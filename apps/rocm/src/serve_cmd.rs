@@ -112,8 +112,8 @@ use crate::{
 ///
 /// Not "exactly when the bail fires", and the difference is only in test-hook
 /// builds: the bail is also waived by `gpu_bail_waived_by_test_hook` in
-/// `serve()`: the scripted Lemonade backend failure, backend install against a
-/// stand-in server, or free-space override; the scripted stand-in engine
+/// `serve()`: backend install against a stand-in server, or free-space
+/// override; the scripted stand-in engine
 /// (`ROCM_E2E_SCRIPTED_ENGINE`), which dies or is stopped after its startup window;
 /// the simulated OOM launch; the stand-in engine that exits during startup; and the
 /// managed engine made to die during startup
@@ -571,22 +571,18 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     //
     // Skipped for cpu_only and when reusing an already-running service (nothing is
     // launched); permissive when availability cannot be probed on this platform
-    // (probe returns `None`). The E2E-only
-    // backend-failure scenario bypasses this host precondition so the black-box
-    // test reaches Lemonade's backend boundary without real GPU hardware, and the
-    // E2E-only launch fault injection (either mode), the startup-exit
-    // stand-in engine and the switch that makes the managed engine die during
-    // startup (`scripted_managed_engine_startup_failure`) likewise stand in for
-    // the GPU they do not have.
+    // (probe returns `None`). The E2E-only launch fault injection (either mode),
+    // the startup-exit stand-in engine and the switch that makes the managed
+    // engine die during startup (`scripted_managed_engine_startup_failure`)
+    // stand in for the GPU they do not have.
     //
-    // The scripted free-space override opens the same waiver: it exists to refuse a
+    // The scripted free-space override waives it too: it exists to refuse a
     // Lemonade install on a drive that cannot hold it, which `rocm serve` only
     // reaches past this bail. So does the scripted backend install against a
     // stand-in `lemond` (`lemonade-installs-14` to `-20`), which stands in for the
     // GPU the lane does not have so serve reaches the backend install.
     let scripted_backend_install = cfg!(feature = "e2e-test-hooks")
         && [
-            "ROCM_E2E_LEMONADE_BACKEND_INSTALL_FAILURE",
             "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT",
             "ROCM_E2E_LEMONADE_FREE_SPACE_BYTES",
         ]

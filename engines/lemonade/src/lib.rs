@@ -78,8 +78,6 @@ pub(crate) const DEFAULT_HOST: &str = "127.0.0.1";
 pub(crate) const DEFAULT_MODEL: &str = "Qwen3-4B-Instruct-2507-GGUF";
 pub(crate) const LLAMACPP_RECIPE: &str = "llamacpp";
 pub(crate) const ROCM_BACKEND_NAME: &str = "rocm";
-#[cfg(feature = "e2e-test-hooks")]
-const BACKEND_INSTALL_FAILURE_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTALL_FAILURE";
 /// The base URL of a stand-in `lemond` the backend install is sent to instead
 /// of the real one, so a scenario can script the event stream it answers with.
 /// The `ROCM_E2E_LEMONADE_*` names this seam uses (this one, and the stall limit and
@@ -443,16 +441,6 @@ fn install_and_record(
 fn install_response(request: InstallRequest) -> Result<InstallResponse> {
     let paths = AppPaths::discover()?;
     paths.ensure()?;
-    // Debug builds expose a deterministic failure seam for the black-box CLI
-    // scenario that pins retry count and terminal recovery guidance. Keep it at
-    // the backend phase: the real defect happens after the embeddable is ready,
-    // and exercising it must not download or alter a runtime on the test host.
-    #[cfg(feature = "e2e-test-hooks")]
-    if std::env::var_os(BACKEND_INSTALL_FAILURE_TEST_ENV).is_some() {
-        crate::llamacpp_backend::install_llamacpp_backend_with_retry(|| {
-            anyhow::bail!("scripted Lemonade backend install failure")
-        })?;
-    }
     // The same seam for a backend install that succeeds: the scenario's stand-in
     // `lemond` answers the real install call, which is reached the way the
     // production caller reaches it (a host and a port, the endpoint key from the
