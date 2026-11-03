@@ -356,8 +356,10 @@ The `.feature` file is both the spec and the test input — cucumber reads it at
    [`tests/e2e.rs`](tests/e2e.rs) plants it (it needs the `rocm-core`
    dev-dependency the library target can't reach). See
    [`fake-uv`](src/bin/fake-uv.rs), [`fake-python`](src/bin/fake-python.rs),
-   [`fake-tailscale`](src/bin/fake-tailscale.rs), and
-   [`fake-gh`](src/bin/fake-gh.rs) for the pattern.
+   [`fake-tailscale`](src/bin/fake-tailscale.rs),
+   [`fake-gh`](src/bin/fake-gh.rs), and
+   [`fake-lemonade`](src/bin/fake-lemonade.rs) (one binary planted under two
+   names, taking its role from `argv[0]`) for the pattern.
 7. If a step asserts a GPU count, derive it at run time, as
    `probe_amd_gpu_count` in [`src/capability.rs`](src/capability.rs) does. Do
    not assert that this count and the PCI bus count are equal or that either
