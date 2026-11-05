@@ -653,7 +653,7 @@ A contract surface: verify all impacted engines after any protocol change here (
 
 ### `crates/rocm-deps`
 
-Pinned versions of the third-party runtimes rocm-cli manages, read from the workspace-root [`runtime-deps.toml`](../runtime-deps.toml) and turned into constants by [`build.rs`](../crates/rocm-deps/build.rs). Only `rocm` and `rocm-engine-lemonade` depend on it; the dashboard TUI does not.
+Pinned versions of the third-party runtimes rocm-cli manages (locked in [`runtimes/mise.lock`](../runtimes/mise.lock), turned into constants at build time by [`pins_gen.rs`](../crates/rocm-deps/src/pins_gen.rs), which [`build.rs`](../crates/rocm-deps/build.rs) runs; see [runtime-dependencies.md](runtime-dependencies.md)). Only `rocm` and `rocm-engine-lemonade` depend on it; the dashboard TUI does not.
 
 | File | Responsibility | Class |
 | --- | --- | --- |
