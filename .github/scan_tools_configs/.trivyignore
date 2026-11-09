@@ -17,3 +17,11 @@
 # This file sits beside the configured trivy.yml, so the scan uses it.
 # A .trivyignore at the repository root applies only when this file is
 # absent; the two are never merged.
+
+# tests/remote-ssh/Dockerfile is the sshd target for the containerised
+# remote-control test lane, never a deployed image: sshd has to start as
+# root to switch to the logged-in user, so "Image user should not be
+# root" does not apply. This is the repository's only Dockerfile; the
+# ID suppresses the rule for every Dockerfile, so revisit it if another
+# one is added.
+DS-0002 exp:2027-11-09
