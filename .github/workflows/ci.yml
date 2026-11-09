@@ -1784,7 +1784,7 @@ jobs:
         run: |
           git add -N runtimes
           if ! git diff --exit-code --stat -- runtimes; then
-            echo "::error::A runtime lock is missing or stale. Commit the files from the 'runtime-locks' artifact, or run 'runtimes/bin/mise run --cd runtimes lock'."
+            echo "::error::A runtime lock is missing or stale, or AMD published a new build of an AMD-only package (those are not held back by a lock's cutoff). Commit the files from the 'runtime-locks' artifact, or run 'runtimes/bin/mise run --cd runtimes lock'."
             exit 1
           fi
 

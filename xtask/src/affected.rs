@@ -151,9 +151,12 @@ pub fn reverse_closure(
 ///   `e2e_readme_lane_lists_match_the_workflows` and
 ///   `ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios`
 ///   (both xtask).
-/// - `docs/runtime-dependencies.md`, `docs/testing/runtime-locks.md` and
-///   `docs/engine-plugins.md`: read by
-///   `the_remediation_command_is_spelled_the_same_everywhere` (xtask).
+/// - `docs/runtime-dependencies.md`: read by
+///   `the_remediation_command_is_spelled_the_same_in_its_checked_files` and
+///   `the_launchers_pin_the_same_mise` (xtask).
+/// - `docs/testing/runtime-locks.md` and `docs/engine-plugins.md`: not read
+///   by a test, but named here anyway since both spell the remediation
+///   command and are edited by most pull requests.
 pub(crate) const XTASK_READ_DOCS: &[&str] = &[
     "MANIFEST.md",
     "CONTRIBUTING.md",
@@ -636,7 +639,7 @@ mod tests {
 
     #[test]
     fn select_runtime_docs_read_by_xtask_force_workspace() {
-        // Read by the_remediation_command_is_spelled_the_same_everywhere.
+        // Read by the_remediation_command_is_spelled_the_same_in_its_checked_files.
         let g = graph();
         for doc in [
             "docs/runtime-dependencies.md",

@@ -786,23 +786,6 @@ pub(crate) mod tests {
         steps.iter().map(|(n, _)| n.as_str()).collect()
     }
 
-    /// The `- '…'` entries of a `dorny/paths-filter` filter named `filter`.
-    fn paths_filter_entries(changes_job: &str, filter: &str) -> Vec<String> {
-        let marker = format!("{filter}:");
-        let mut lines = changes_job.lines().skip_while(|l| l.trim() != marker);
-        let head = lines
-            .next()
-            .unwrap_or_else(|| panic!("no `{filter}` paths filter"));
-        let indent = indent_of(head);
-        lines
-            .take_while(|l| l.trim().is_empty() || indent_of(l) > indent)
-            .filter_map(|l| {
-                let entry = strip_comment(l).trim().strip_prefix("- ")?;
-                Some(strip_quotes(entry.trim()))
-            })
-            .collect()
-    }
-
     /// Runs the commit step's own payload builder — the Python heredoc, taken
     /// from the workflow — on a fixture, so what it commits and deletes is
     /// checked as behaviour and not only as pinned text.
@@ -1010,7 +993,18 @@ pub(crate) mod tests {
             without_comments(&top_level_block(&workflow, "concurrency")).trim(),
             "group: runtime-deps-update\n  cancel-in-progress: false"
         );
-        pinned_step(&propose, "Free disk space for wheel downloads", "");
+        assert_eq!(
+            run_lines(pinned_step(
+                &propose,
+                "Free disk space for wheel downloads",
+                ""
+            )),
+            [
+                "sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL",
+                "df -h /"
+            ],
+            "the step runs in a job that runs upstream code; its script is pinned whole"
+        );
         // Whether a pull request is opened at all hangs on this step's
         // output, so its id and its script are pinned whole.
         let summarise = pinned_step(&propose, "Summarise what moved", "");
@@ -1122,8 +1116,9 @@ pub(crate) mod tests {
                 "rm -rf runtimes/locks",
                 "cp -r \"$RUNNER_TEMP/update/locks\" runtimes/locks",
                 "cargo xtask deps check",
+                "cargo xtask deps diff --base HEAD | cmp - \"$RUNNER_TEMP/update/summary.md\"",
             ],
-            "the check must validate the artifact, then run deps check on it"
+            "the check must validate the artifact, run deps check on it, and recompute its summary"
         );
 
         // `open-pr` holds the write token: exactly these three steps, none of
@@ -1304,6 +1299,30 @@ pub(crate) mod tests {
         );
     }
 
+    /// Every filter a change under `runtimes/` (a Lemonade pin bump, a
+    /// re-lock) must trip, so the jobs that exercise it run on its pull
+    /// request: the Rust tests that check the locks, the heavy lanes, and the
+    /// self-hosted GPU lanes that run the pinned Lemonade. The update
+    /// validator is read by Linux-only xtask tests, so it sits in `rust` too.
+    #[test]
+    fn a_runtimes_change_trips_every_filter_that_tests_it() {
+        // Both workflows classify through the one shared action (see
+        // `both_change_jobs_classify_through_the_shared_action`), so there is
+        // one set of filters to check, not one per workflow.
+        let filters = paths_filters(&read_classify_action());
+        for (filter, entry) in [
+            ("rust", "runtimes/**"),
+            ("heavy", "runtimes/**"),
+            ("rust", "scripts/validate_runtime_update.py"),
+            ("serve", "runtimes/**"),
+        ] {
+            assert!(
+                paths_filter(&filters, filter).contains(&entry.to_owned()),
+                "the classify-changes action's `{filter}` filter must list `{entry}`"
+            );
+        }
+    }
+
     #[test]
     fn runtime_locks_job_is_read_only_and_runs_only_for_runtime_changes() {
         let ci = read_workflow("ci.yml");
@@ -1388,7 +1407,18 @@ pub(crate) mod tests {
             ],
             "runtime-locks' job-level keys (no continue-on-error: the gate must be able to fail)"
         );
-        pinned_step(&steps, "Free disk space for wheel downloads", "");
+        assert_eq!(
+            run_lines(pinned_step(
+                &steps,
+                "Free disk space for wheel downloads",
+                ""
+            )),
+            [
+                "sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL",
+                "df -h /"
+            ],
+            "the step runs in a job that runs upstream code; its script is pinned whole"
+        );
         assert_eq!(
             run_lines(pinned_step(&steps, "Re-lock at the committed pins", "")),
             ["runtimes/bin/mise run --cd runtimes lock"]
@@ -1398,7 +1428,7 @@ pub(crate) mod tests {
             [
                 "git add -N runtimes",
                 "if ! git diff --exit-code --stat -- runtimes; then",
-                "echo \"::error::A runtime lock is missing or stale. Commit the files from the 'runtime-locks' artifact, or run 'runtimes/bin/mise run --cd runtimes lock'.\"",
+                "echo \"::error::A runtime lock is missing or stale, or AMD published a new build of an AMD-only package (those are not held back by a lock's cutoff). Commit the files from the 'runtime-locks' artifact, or run 'runtimes/bin/mise run --cd runtimes lock'.\"",
                 "exit 1",
                 "fi",
             ]
@@ -9551,6 +9581,7 @@ exit "$rc"
             "serve",
             &[
                 "engines/vllm/Cargo.toml",
+                "runtimes/mise.toml",
                 "crates/rocm-core/src/lib.rs",
                 "crates/rocm-engine-protocol/src/lib.rs",
                 "apps/rocm/src/main.rs",
@@ -10305,8 +10336,8 @@ exit "$rc"
                 }
             }
         }
-        let changes = without_comments(job_block(&read_workflow("ci.yml"), "changes"));
-        let runtimes_filter = paths_filter_entries(&changes, "runtimes");
+        let filters = paths_filters(&read_classify_action());
+        let runtimes_filter = paths_filter(&filters, "runtimes");
         for file in crate::affected::XTASK_COMPILED_FILES {
             assert!(root.join(file).is_file(), "{file} does not exist");
             assert!(
@@ -10315,7 +10346,7 @@ exit "$rc"
             );
             assert!(
                 runtimes_filter.iter().any(|entry| entry == file),
-                "{file} is missing from ci.yml's `runtimes` paths filter"
+                "{file} is missing from the classify-changes action's `runtimes` paths filter"
             );
         }
     }

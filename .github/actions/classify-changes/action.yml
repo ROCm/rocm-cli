@@ -274,6 +274,9 @@ runs:
           # they build into `rocm` but cannot change serve behaviour.)
           serve:
             - 'engines/**'
+            # Lemonade's pinned version and digest, compiled in from
+            # runtimes/mise.lock.
+            - 'runtimes/**'
             - 'crates/rocm-core/**'
             - 'crates/rocm-engine-protocol/**'
             - 'apps/rocm/**'
