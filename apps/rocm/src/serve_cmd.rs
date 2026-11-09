@@ -1099,6 +1099,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 api_key: launched_key,
                 notes,
                 ended_launch,
+                docs_rows: crate::services_docs::launch_docs_rows(&paths, &report.service_id),
             };
             // Same intentional one-time key display as `print_managed_launch_plain`
             // in service_launch/start.rs; see its rationale for why the tag below is
@@ -1108,7 +1109,11 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         } else {
             spinner.clear();
             print_shared_memory_default_note(report.shared_memory_default);
-            print_managed_launch_plain(&report, launched_key.as_deref());
+            print_managed_launch_plain(
+                &report,
+                launched_key.as_deref(),
+                &crate::services_docs::launch_docs_rows(&paths, &report.service_id),
+            );
         }
         return Ok(());
     }

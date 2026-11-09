@@ -470,6 +470,10 @@ pub(crate) enum ServicesCommand {
     /// pin when the alignment failed and `rocm serve` fell back to it, so after a
     /// fallback it can differ from the active runtime's. `rocm runtimes list`
     /// shows each runtime's version and which one is active.
+    ///
+    /// Each running server gets a `docs:` line naming the command that serves
+    /// its API docs (`rocm services docs <id>`); a vLLM server also gets an
+    /// `engine docs:` line, the docs vLLM serves itself.
     List {
         /// Include failed, stopped, and old service records.
         #[arg(short, long)]
@@ -481,6 +485,23 @@ pub(crate) enum ServicesCommand {
         /// started, rather than scraping the human table.
         #[arg(long)]
         json: bool,
+    },
+    /// Serve browsable API docs for running local model servers until Ctrl+C.
+    ///
+    /// Serves a loopback-only page (Swagger UI) per running server listing the
+    /// routes it answers, with a working "Try it out" that sends requests
+    /// through the page to the server. Prints the page links, then serves them
+    /// until Ctrl+C; nothing keeps running afterwards and the model servers
+    /// are not touched. Refuses when the named server is not running, or when
+    /// no server is.
+    Docs {
+        /// Service id from `rocm services list`; without it, every running
+        /// server's docs are linked.
+        service_id: Option<String>,
+        /// Port to serve the docs on (127.0.0.1 only). Without it, 11430 is
+        /// used, or a free port when 11430 is taken.
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Show logs for a local model server.
     Logs {

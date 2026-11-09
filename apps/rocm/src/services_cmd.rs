@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 //! `rocm services`: the command handler (`services`), which dispatches the
-//! `list`, `logs`, `stop`, `restart`, `remove` and `prune` subcommands, and
-//! `run_approved_service_action`, the approval-gated stop/restart path (`--yes`,
-//! or a `[y/N]` answer at a terminal), with `finish_service_action`, which
-//! renders its result and fails a stop that could not confirm the server gone.
+//! `list`, `docs` (to `services_docs.rs`), `logs`, `stop`, `restart`, `remove`
+//! and `prune` subcommands, and `run_approved_service_action`, the
+//! approval-gated stop/restart path (`--yes`, or a `[y/N]` answer at a
+//! terminal), with `finish_service_action`, which renders its result and
+//! fails a stop that could not confirm the server gone.
 //!
 //! Relocated from `main.rs`; see `docs/architecture.md`. `ServicesCommand`, the clap enum it matches on,
 //! lives in `cli.rs` with the rest of the `Command`/`Cli` definition.
@@ -64,6 +65,9 @@ pub(crate) fn services(command: Option<ServicesCommand>) -> Result<()> {
                 print!("{}", render_services_text(&paths, all)?);
             }
             Ok(())
+        }
+        ServicesCommand::Docs { service_id, port } => {
+            crate::services_docs::run(&paths, service_id.as_deref(), port)
         }
         ServicesCommand::Logs { service_id, follow } => {
             if follow {

@@ -47,6 +47,7 @@ mod e2e {
     pub mod runtime_side_by_side_steps;
     pub mod runtime_steps;
     pub mod service_cleanup_steps;
+    pub mod service_docs_steps;
     pub mod service_stop_steps;
     pub mod service_unknown_id_steps;
     pub mod serving_steps;
@@ -343,6 +344,19 @@ pub struct E2eWorld {
     /// The size of this machine's `/dev/shm`, in bytes, as a Given measured it,
     /// so a Then can show a fix that only explains itself left it as it was.
     pub shm_allowance_before: Option<u64>,
+    /// A `rocm services docs` a scenario started; it serves until killed,
+    /// which `Drop` does before the isolated tree it reads is removed.
+    pub docs_command: Option<e2e::service_docs_steps::DocsCommand>,
+    /// The API docs link a `service-docs` scenario read from the CLI.
+    pub docs_link: Option<String>,
+    /// A listener holding a port a `service-docs` scenario must find taken:
+    /// the one a refused `rocm services docs` is given, or the default docs
+    /// port. `None` for the default port when another program already holds
+    /// it. Released when the scenario ends.
+    pub held_docs_port: Option<(u16, Option<std::net::TcpListener>)>,
+    /// What a successful real `rocm serve` printed, for steps that check the
+    /// launch output after the server came up.
+    pub serve_stdout: Option<String>,
 }
 
 /// One scenario's resolved expectation plus the identity needed to report it.
@@ -536,6 +550,10 @@ impl Default for E2eWorld {
             automation_daemon: None,
             planted_tree_snapshot: None,
             shm_allowance_before: None,
+            docs_command: None,
+            docs_link: None,
+            held_docs_port: None,
+            serve_stdout: None,
         }
     }
 }
@@ -988,6 +1006,8 @@ impl Drop for E2eWorld {
                 let _ = rocm_core::terminate_recorded_pid(&descendant);
             }
         }
+        // Killed and reaped by its own `Drop`.
+        self.docs_command.take();
         // A scenario that enabled a watcher started a real detached `rocm daemon`,
         // which only exits once the watcher is disabled. If a step failed first,
         // nothing else would stop it, and it would keep polling a config dir
