@@ -29,7 +29,20 @@ first lock" there).
   anything differs, uploading the re-locked files as the `runtime-locks`
   artifact. It downloads every AMD wheel the locks name (about 17 GiB), which
   is why it is path-filtered, does not run on pushes or in the merge queue,
-  and runs on a GitHub-hosted runner rather than locally.
+  and runs on a GitHub-hosted runner rather than locally. The same job, and
+  the weekly update's `check` job, also run `cargo xtask deps
+  verify-downloads`, which downloads every binary `runtimes/mise.lock`
+  records without a build attestation (Lemonade) and fails if its SHA-256
+  differs from the lock; its own tests use a fake download and run with
+  `cargo test -p xtask`.
+- `python scripts/validate_runtime_update.py --self-test`
+  ([script](../../scripts/validate_runtime_update.py); run by the
+  "Acceptance harness self-tests" CI step) covers the script the weekly
+  update workflow uses to refuse an update artifact that changes anything but
+  versions, or whose pull-request summary is not `cargo xtask deps diff`
+  output. The commit step's payload builder is run on a fixture by the
+  xtask test `the_update_commit_replaces_the_pins_and_deletes_only_dropped_locks`;
+  the rest of that workflow runs only from `main`, weekly or when dispatched.
 - The Windows bootstrap launcher,
   [`runtimes/bin/mise.cmd`](../../runtimes/bin/mise.cmd), is run by the
   "Bootstrap mise through the Windows launcher" step of the `windows-debug`
@@ -37,6 +50,7 @@ first lock" there).
   The mise tasks themselves (`lock`, `update`) are not run on Windows.
 
 ```bash
-cargo xtask deps check                      # offline
-runtimes/bin/mise run --cd runtimes lock    # network; slow, see above
+cargo xtask deps check                       # offline
+cargo xtask deps verify-downloads             # network; re-hashes Lemonade
+runtimes/bin/mise run --cd runtimes lock     # network; slow, see above
 ```
