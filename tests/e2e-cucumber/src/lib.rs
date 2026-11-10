@@ -43,6 +43,7 @@ pub mod pty_parent_env;
 pub mod quit_and_wait;
 pub mod reader_failure;
 pub mod runtime_baseline;
+pub mod runtime_pins;
 pub mod runtime_root;
 pub mod send_until;
 pub mod serve_args;
