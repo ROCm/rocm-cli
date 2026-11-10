@@ -157,6 +157,9 @@ pub fn reverse_closure(
 /// - `docs/testing/runtime-locks.md` and `docs/engine-plugins.md`: not read
 ///   by a test, but named here anyway since both spell the remediation
 ///   command and are edited by most pull requests.
+/// - `engines/vllm/src/discover_builds.rs`: a source file, but read as text by
+///   `the_vllm_profile_matches_the_adapters_build_row` (xtask); the crate
+///   graph alone would select only the vLLM engine and its dependents.
 pub(crate) const XTASK_READ_DOCS: &[&str] = &[
     "MANIFEST.md",
     "CONTRIBUTING.md",
@@ -164,6 +167,7 @@ pub(crate) const XTASK_READ_DOCS: &[&str] = &[
     "docs/runtime-dependencies.md",
     "docs/testing/runtime-locks.md",
     "docs/engine-plugins.md",
+    "engines/vllm/src/discover_builds.rs",
 ];
 
 /// Source files outside `xtask/` that xtask compiles in with `#[path]`. The
@@ -497,6 +501,10 @@ mod tests {
             // Present so `select_pins_gen_forces_workspace` tests the
             // compiled-file rule rather than the unknown-path fallback.
             ("rocm-deps".to_string(), "crates/rocm-deps".to_string()),
+            // Present so `select_vllm_build_table_read_by_xtask_forces_workspace`
+            // tests the read-by-xtask rule rather than the unknown-path
+            // fallback.
+            ("rocm-engine-vllm".to_string(), "engines/vllm".to_string()),
             ("app".to_string(), "apps/app".to_string()),
             ("xtask".to_string(), "xtask".to_string()),
         ];
@@ -510,6 +518,7 @@ mod tests {
         rev_deps.insert("app".into(), vec![]);
         rev_deps.insert("xtask".into(), vec![]);
         rev_deps.insert("rocm-deps".into(), vec![]);
+        rev_deps.insert("rocm-engine-vllm".into(), vec![]);
         Graph {
             crate_dirs,
             rev_deps,
@@ -652,6 +661,17 @@ mod tests {
                 "{doc}"
             );
         }
+    }
+
+    #[test]
+    fn select_vllm_build_table_read_by_xtask_forces_workspace() {
+        // Read as text by the_vllm_profile_matches_the_adapters_build_row
+        // (xtask), so selecting only the vLLM engine would skip that test.
+        let g = graph();
+        assert_eq!(
+            select(&["engines/vllm/src/discover_builds.rs".to_string()], &g),
+            Selection::Workspace
+        );
     }
 
     #[test]

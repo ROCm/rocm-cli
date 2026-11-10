@@ -154,29 +154,20 @@ impl Profiles {
     /// edited input is caught offline even when the old lock still happens to
     /// satisfy the requirements.
     pub(crate) fn inputs_digest(&self, name: &str, os: &str, uv_config: &str) -> String {
-        use sha2::Digest as _;
         let profile = &self.profile[name];
         let mut requirements = profile.requirements.clone();
         requirements.sort();
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(format!(
+        let mut input = format!(
             "python={}\nplatform={}\n",
             profile.python,
             profile.platforms.get(os).map_or("", String::as_str)
-        ));
+        );
         for requirement in requirements {
-            hasher.update(format!("requirement={requirement}\n"));
+            input.push_str(&format!("requirement={requirement}\n"));
         }
         // Line endings normalised, so a CRLF checkout digests the same.
-        hasher.update(format!("uv.toml=\n{}", uv_config.replace("\r\n", "\n")));
-        hasher
-            .finalize()
-            .iter()
-            .fold(String::new(), |mut hex, byte| {
-                use std::fmt::Write as _;
-                let _ = write!(hex, "{byte:02x}");
-                hex
-            })
+        input.push_str(&format!("uv.toml=\n{}", uv_config.replace("\r\n", "\n")));
+        rocm_core::crypto::sha256_hex(&input)
     }
 
     /// Every `(profile, os)` pair that must have a lock, in a stable order.

@@ -206,7 +206,6 @@ fn artifacts_digest(
     wheels: &[crate::deps::pylock::Artifact],
     sdist: Option<&crate::deps::pylock::Artifact>,
 ) -> Option<String> {
-    use sha2::Digest as _;
     let mut hashes: Vec<&str> = wheels
         .iter()
         .chain(sdist)
@@ -216,12 +215,8 @@ fn artifacts_digest(
         return None;
     }
     hashes.sort_unstable();
-    let digest = sha2::Sha256::digest(hashes.join("\n").as_bytes());
-    Some(digest.iter().take(6).fold(String::new(), |mut hex, byte| {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    }))
+    let digest = rocm_core::crypto::sha256_hex(hashes.join("\n"));
+    Some(digest[..12].to_string())
 }
 
 fn render(before: &Versions, after: &Versions) -> String {
