@@ -812,6 +812,21 @@ mod tests {
     #[test]
     #[cfg_attr(windows, ignore = "needs jq on PATH; covered on the Linux CI jobs")]
     fn the_update_counts_only_commits_the_workflow_did_not_make() {
+        let has_jq = std::process::Command::new("jq")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_jq {
+            // As in `missing_report_check_flags_only_lanes_that_ran_without_a_report`:
+            // a skip reads as a pass, so on CI a missing `jq` fails loudly.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "`jq` is not on PATH, so the update's ownership filter cannot be \
+                 exercised; install it on this runner"
+            );
+            eprintln!("skipping: no `jq` on PATH");
+            return;
+        }
         let workflow = read_workflow("runtime-deps-update.yml");
         let filter = workflow
             .lines()
@@ -851,7 +866,7 @@ mod tests {
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
-                .expect("jq must be on PATH");
+                .expect("jq was found on PATH above");
             std::io::Write::write_all(child.stdin.as_mut().unwrap(), input.as_bytes()).unwrap();
             let output = child.wait_with_output().unwrap();
             assert!(output.status.success(), "{input}");
