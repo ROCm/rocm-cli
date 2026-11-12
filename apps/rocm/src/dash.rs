@@ -211,7 +211,7 @@ fn runtime_summaries(paths: &AppPaths, config: &RocmCliConfig) -> Vec<RuntimeSum
     let active_key = config.active_runtime_key.as_deref();
     let prev_key = config.previous_runtime_key.as_deref();
     let default_id = config.default_runtime_id.as_deref();
-    // Mirror `render_runtimes_text`: a runtime is active by an explicit
+    // Mirror `runtimes_listing` (runtimes_cmd.rs): a runtime is active by an explicit
     // active_runtime_key, or — absent one — by being the single manifest whose
     // runtime_id matches the configured default_runtime_id.
     let default_matches: Vec<&str> = manifests

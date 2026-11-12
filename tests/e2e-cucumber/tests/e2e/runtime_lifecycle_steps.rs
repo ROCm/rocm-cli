@@ -316,6 +316,21 @@ async fn two_runtimes_second_active(world: &mut E2eWorld) {
     crate::run_rocm_ok(world, &["runtimes", "activate", SECOND_KEY]);
 }
 
+/// Nothing to plant: each scenario starts from an empty isolated root. Asserted
+/// rather than assumed, so a fixture that starts seeding runtimes cannot turn
+/// the empty-registry scenario into one that lists something.
+#[given("no ROCm runtime is registered")]
+async fn no_runtime_registered(world: &mut E2eWorld) {
+    let registry = registry_dir(world);
+    let registered = std::fs::read_dir(&registry).map_or(0, Iterator::count);
+    assert_eq!(
+        registered,
+        0,
+        "the isolated registry {} must start empty",
+        registry.display()
+    );
+}
+
 #[given("two registered runtimes whose keys differ only in letter case")]
 async fn two_case_twin_runtimes(world: &mut E2eWorld) {
     // Distinct families only so each twin gets its own install root.
@@ -581,6 +596,12 @@ async fn activate_upper_twin_exactly(world: &mut E2eWorld) {
 #[when("the user lists the registered runtimes")]
 async fn list_runtimes(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "list"]);
+    record(world, stdout, stderr, rc);
+}
+
+#[when("the user lists the registered runtimes as JSON")]
+async fn list_runtimes_json(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "list", "--json"]);
     record(world, stdout, stderr, rc);
 }
 
@@ -870,6 +891,102 @@ async fn second_marked_rollback(world: &mut E2eWorld) {
         out.contains(&format!("- {SECOND_KEY}")),
         "expected {SECOND_KEY} marked as rollback target, got:\n{out}"
     );
+}
+
+/// The whole of stdout parsed as one JSON value: `serde_json::from_str` refuses
+/// anything but whitespace after the value, so a stray line before or after the
+/// document fails here rather than in a script that pipes it.
+fn listing_json(world: &E2eWorld) -> serde_json::Value {
+    let out = ok_output(world);
+    serde_json::from_str(&out).unwrap_or_else(|error| {
+        panic!(
+            "stdout of `runtimes list --json` is not one JSON document ({error}):\n{}",
+            combined(world)
+        )
+    })
+}
+
+/// The `runtime_key` of every listed runtime whose boolean `flag` is set.
+fn listed_keys_with(listing: &serde_json::Value, flag: &str) -> Vec<String> {
+    listing["runtimes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`runtimes` is not an array:\n{listing:#}"))
+        .iter()
+        .filter(|runtime| runtime[flag] == serde_json::Value::Bool(true))
+        .map(|runtime| {
+            runtime["runtime_key"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a runtime has no runtime_key:\n{listing:#}"))
+                .to_owned()
+        })
+        .collect()
+}
+
+#[then("the output is a single JSON document and nothing else")]
+async fn output_is_one_json_document(world: &mut E2eWorld) {
+    let listing = listing_json(world);
+    assert!(
+        listing.is_object(),
+        "expected a JSON object, got:\n{listing:#}"
+    );
+    let out = world.cli_output.as_deref().unwrap_or_default();
+    assert!(
+        out.ends_with('\n') && !out.ends_with("\n\n"),
+        "the document must end with exactly one newline, got {:?}",
+        out.char_indices()
+            .rev()
+            .nth(3)
+            .map_or(out, |(start, _)| &out[start..])
+    );
+}
+
+#[then("the JSON lists both runtimes")]
+async fn json_lists_both_runtimes(world: &mut E2eWorld) {
+    let listing = listing_json(world);
+    let mut listed: Vec<String> = listing["runtimes"]
+        .as_array()
+        .expect("`runtimes` is an array")
+        .iter()
+        .filter_map(|runtime| runtime["runtime_key"].as_str().map(str::to_owned))
+        .collect();
+    listed.sort();
+    let mut expected = vec![FIRST_KEY.to_owned(), SECOND_KEY.to_owned()];
+    expected.sort();
+    assert_eq!(listed, expected, "{listing:#}");
+}
+
+#[then("the JSON marks the second runtime active and the first as the rollback target")]
+async fn json_marks_active_and_rollback(world: &mut E2eWorld) {
+    let listing = listing_json(world);
+    assert_eq!(
+        listed_keys_with(&listing, "active"),
+        [SECOND_KEY],
+        "{listing:#}"
+    );
+    assert_eq!(
+        listed_keys_with(&listing, "rollback_target"),
+        [FIRST_KEY],
+        "{listing:#}"
+    );
+    assert_eq!(listing["active_runtime_key"], SECOND_KEY, "{listing:#}");
+    assert_eq!(listing["previous_runtime_key"], FIRST_KEY, "{listing:#}");
+}
+
+#[then("the JSON lists no runtimes and no active runtime")]
+async fn json_lists_nothing(world: &mut E2eWorld) {
+    let listing = listing_json(world);
+    assert_eq!(listing["runtimes"], serde_json::json!([]), "{listing:#}");
+    for unset in [
+        "active_runtime_id",
+        "active_runtime_key",
+        "previous_runtime_key",
+    ] {
+        assert_eq!(
+            listing[unset],
+            serde_json::Value::Null,
+            "`{unset}` must be null, not a placeholder:\n{listing:#}"
+        );
+    }
 }
 
 #[then("the CLI refuses and requires --yes")]

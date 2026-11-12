@@ -1598,6 +1598,24 @@ List registered managed or read-only runtimes and their exact side-by-side keys:
 
 ```bash
 rocm runtimes list
+rocm runtimes list --json
+```
+
+`--json` prints the same listing as one JSON document on stdout and nothing
+else: unset values are `null` rather than `<unset>`, each runtime carries
+`active` and `rollback_target` flags computed from the same values the text's
+`*`/`-` markers are drawn from, and the empty-registry next-step hint is
+text-only. The rules every `--json` command follows, and which commands have
+one, are in [json-output.md](json-output.md). Scenarios
+`@id:runtime-lifecycle-list-json-marks-active-and-rollback`
+(`runtime-lifecycle-19`) and `@id:runtime-lifecycle-list-json-empty-registry`
+(`runtime-lifecycle-20`) parse the whole of stdout as one document, so a stray
+line before or after it fails them; `runtime-lifecycle-07` covers the text
+markers for the same state:
+
+```bash
+cargo xtask e2e -- -n "runtime-lifecycle-(07|19|20) "
+cargo test -p rocm --bin rocm runtimes_list_json
 ```
 
 Activate one validated runtime:
@@ -1716,6 +1734,7 @@ Focused unit coverage:
 
 ```bash
 cargo test -p rocm --bin rocm runtime_activation
+cargo test -p rocm --bin rocm runtimes_list_json
 cargo test -p rocm --bin rocm runtime_import
 cargo test -p rocm --bin rocm runtime_adopt
 cargo test -p rocm --bin rocm runtime_install_writes

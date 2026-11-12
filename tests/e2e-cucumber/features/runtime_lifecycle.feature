@@ -262,3 +262,25 @@ Feature: Runtime lifecycle state machine
     And the server is still counted as left on the first runtime
     And the switch to the second runtime was kept
     And the server record still names the first runtime
+
+  # A script reads the runtime list without scraping the table. stdout must hold
+  # one JSON document and nothing else; diagnostics belong on stderr. The active
+  # and rollback flags are the same facts `runtime-lifecycle-07` reads from the
+  # `*`/`-` markers, so the two forms cannot disagree about which runtime is which.
+  @id:runtime-lifecycle-list-json-marks-active-and-rollback
+  Scenario: runtime-lifecycle-19 - A script reads the runtime list as JSON
+    Given two registered runtimes with the second active after the first
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON lists both runtimes
+    And the JSON marks the second runtime active and the first as the rollback target
+
+  # The empty registry is where the text form prints placeholders (`<unset>`)
+  # and a next-step hint; the JSON form has to stay a parseable document with
+  # nulls instead, not fall back to that text.
+  @id:runtime-lifecycle-list-json-empty-registry
+  Scenario: runtime-lifecycle-20 - Listing runtimes as JSON with none registered
+    Given no ROCm runtime is registered
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON lists no runtimes and no active runtime

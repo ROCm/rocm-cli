@@ -111,6 +111,22 @@ Expected result:
 - `rocm runtimes list` shows the runtime key for the installed TheRock venv.
 - The active runtime is ready, or the output gives one clear next command.
 
+Then read the same listing as JSON:
+
+```powershell
+rocm runtimes list --json | python -m json.tool
+rocm runtimes list --json 2>$null
+```
+
+Expected result:
+
+- `python -m json.tool` accepts the output and prints it back; a parse error
+  means something other than the document reached stdout.
+- With stderr discarded (`2>/dev/null` in a Linux shell) the output is the
+  document alone, with no banner, progress or hint lines.
+- The runtime the text form marks `*` has `"active": true`, and it is the only
+  one; the runtime marked `-`, if any, has `"rollback_target": true`.
+
 Optional: an unreadable settings file. Copy `config.json` from the config
 directory aside, cut the original off part-way through, and run `rocm version`
 without `ROCM_CLI_DATA_DIR` set. Expected result:
