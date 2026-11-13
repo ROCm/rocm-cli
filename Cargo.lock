@@ -3757,6 +3757,7 @@ dependencies = [
  "directories",
  "flate2",
  "libc",
+ "object",
  "proptest",
  "rand 0.10.3",
  "regex",
