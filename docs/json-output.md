@@ -56,7 +56,7 @@ commands that do not have it yet.
 | `rocm update` | supported for the check; one compact JSON line, not pretty, and refused with `--apply` and `--dry-run` | supported; the compact form is a known difference from the others | `update-02`, `update-03` |
 | `rocm storage report` | supported; pretty JSON through `JsonOrText` | supported | `json_or_text_impl_renders_the_report_and_serializes_it` |
 | `rocm services list` | supported; pretty JSON. `rocm remote` reads it back over its control channel | supported | `services_json_round_trips_and_applies_the_same_liveness_filter_as_the_table`; `remote-15` (`@requires-docker`) |
-| `rocm runtimes list` | supported; pretty JSON through `JsonOrText` | supported, additive-only, no version field yet | `runtime-lifecycle-19`, `runtime-lifecycle-20`; the `runtimes_list_json_*` unit tests |
+| `rocm runtimes list` | supported; pretty JSON through `JsonOrText` | supported, additive-only, no version field yet | `runtime-lifecycle-19` to `runtime-lifecycle-23` (one document on stdout, the values each runtime was planted with, the `runtime_key` tie-break for equal install times, the flags, the error states, agreement with the text and `rocm examine`); `runtimes_list_json_has_exactly_the_documented_fields_newest_install_first` (the key sets, the paths and the newest-install-first order, which no scenario plants); the other `runtimes_list*` unit tests |
 | `rocm runtimes activate`, `rollback`, `uninstall`, `import`, `adopt` | none | follow-up: they change state, so they need the envelope's result and refusal shapes | — |
 | `rocm services logs` | none | intentionally unsupported: streamed text, and `-f` never ends | — |
 | `rocm services stop`, `restart`, `remove`, `prune` | none | follow-up: needs the envelope, including the refusal path | — |
@@ -75,19 +75,38 @@ The same listing as the text form, as one object:
 
 | Field | Value |
 |---|---|
-| `active_runtime_id` | the configured default runtime id, or `null` |
+| `active_runtime_id` | the configured default runtime id as written in the config, or `null`. Not necessarily the active runtime's `runtime_id`: `active_runtime_key` takes precedence when set, and the id may differ from its runtime's in letter case or match no runtime at all. Read `active` on the runtimes for which one is in use |
 | `active_runtime_key` | the configured active runtime key, or `null` |
-| `previous_runtime_key` | the rollback target's key, or `null` |
+| `previous_runtime_key` | the configured rollback key as written, or `null`; `rollback_target` on the runtimes marks the runtime it selects |
 | `registry`, `marker` | paths of the runtime registry folder and the active-runtime marker |
-| `active_problem` | `null`, or why the active runtime does not resolve: `{"kind": "missing_manifest_for_key", "runtime_key"}`, `{"kind": "missing_manifest_for_id", "runtime_id"}`, or `{"kind": "ambiguous_runtime_id", "runtime_id", "runtime_keys": [...]}` |
-| `runtimes` | one object per registered runtime, newest install first |
+| `active_problem` | `null` when an active runtime resolves (see `active` below). Otherwise, when a key or id is configured, why none resolves: `{"kind": "missing_manifest_for_key", "runtime_key"}` when `active_runtime_key` is set and names no registered runtime, letter case ignored, and `default_runtime_id` does not resolve one either; `{"kind": "missing_manifest_for_id", "runtime_id"}` when only `default_runtime_id` is set and no runtime's id matches it, letter case ignored; `{"kind": "ambiguous_runtime_id", "runtime_id", "runtime_keys": [...]}` when only `default_runtime_id` is set and several runtimes' ids match it |
+| `runtimes` | one object per registered runtime, newest install first, ties broken by `runtime_key` |
 
 Each runtime carries `runtime_key`, `runtime_id`, `version` (as recorded; the
 text adds the build date), `format`, `family`, `mode` (`managed` or
 `read-only`), `status` (`ready` or `unusable`), `unusable_reason` (`null` when
-ready), `toolchain` (`included` or `excluded`), `active`, `rollback_target` and
+ready; otherwise the human-readable message activation would refuse with, for
+a person or a log, not a stable code to match on), `toolchain` (`included` or `excluded`), `active`, `rollback_target` and
 `install_root`. `active` and `rollback_target` are the facts the text marks with
-`*` and `-`; a runtime that is both is shown as `*` in the text. The text's
+`*` and `-`; a runtime that is both is shown as `*` in the text.
+
+Both flags follow the same resolution the CLI acts on, so they name the runtime
+`rocm examine`, activation and uninstall treat as active, and the runtime
+`rocm runtimes rollback` would return to. The `rocm dash` runtime manager marks
+its rows from the same resolution:
+
+- `active`: the runtime whose key is `active_runtime_key`, exactly or else
+  differing only in letter case (the first in list order if several do). When the key is unset or names no runtime,
+  the one runtime whose id is `default_runtime_id`, letter case ignored; none
+  when that matches no runtime or several.
+- `rollback_target`: the runtime whose key is `previous_runtime_key` (with
+  surrounding whitespace ignored), exactly or else the only one differing in
+  letter case; failing that, the only runtime whose id is that value, letter
+  case ignored.
+
+The top-level `active_runtime_key`, `active_runtime_id` and
+`previous_runtime_key` are the configured values as written, which can differ
+from the flagged runtimes' keys in letter case or name nothing. The text's
 next-step hint for an empty registry is not part of the JSON.
 
 The shape is additive-only: fields may be added, none will be renamed or

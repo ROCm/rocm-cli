@@ -1610,12 +1610,30 @@ one, are in [json-output.md](json-output.md). Scenarios
 `@id:runtime-lifecycle-list-json-marks-active-and-rollback`
 (`runtime-lifecycle-19`) and `@id:runtime-lifecycle-list-json-empty-registry`
 (`runtime-lifecycle-20`) parse the whole of stdout as one document, so a stray
-line before or after it fails them; `runtime-lifecycle-07` covers the text
-markers for the same state:
+line before or after it fails them; `runtime-lifecycle-19` also lists the same
+state as text and checks that the `*`/`-` rows name the runtimes the JSON flags,
+and `runtime-lifecycle-07` covers the text markers on their own.
+`@id:runtime-lifecycle-list-json-reports-unusable-runtime`
+(`runtime-lifecycle-21`) deletes a runtime's folder and reads
+`"status": "unusable"` with the reason `install root is missing: <folder>`, and
+`@id:runtime-lifecycle-list-json-reports-missing-active-manifest`
+(`runtime-lifecycle-22`) deletes the active runtime's registry entry and reads
+`active_problem` of kind `missing_manifest_for_key`.
+`@id:runtime-lifecycle-list-agrees-with-examine-on-a-case-differing-active-key`
+(`runtime-lifecycle-23`) rewrites the configured active key in other letter
+case, with the default id naming the other runtime, and checks that the text
+`*`, the JSON `active` flag and `rocm examine`'s `active_runtime_root` all name
+the same runtime. Scenario 19 checks each runtime's values as planted, and
+plants both with one install time, so its order check pins only the
+`runtime_key` tie-break; the newest-install-first order is pinned by the unit
+test `runtimes_list_json_has_exactly_the_documented_fields_newest_install_first`.
+The `rocm dash` runtime manager marks the same runtimes as the list
+(`runtime_summaries_mark_the_runtimes_the_runtime_list_marks`):
 
 ```bash
-cargo xtask e2e -- -n "runtime-lifecycle-(07|19|20) "
-cargo test -p rocm --bin rocm runtimes_list_json
+cargo xtask e2e -- -n "runtime-lifecycle-(07|19|20|21|22|23) "
+cargo test -p rocm --bin rocm runtimes_list
+cargo test -p rocm --bin rocm runtime_summaries
 ```
 
 Activate one validated runtime:
@@ -1734,7 +1752,7 @@ Focused unit coverage:
 
 ```bash
 cargo test -p rocm --bin rocm runtime_activation
-cargo test -p rocm --bin rocm runtimes_list_json
+cargo test -p rocm --bin rocm runtimes_list
 cargo test -p rocm --bin rocm runtime_import
 cargo test -p rocm --bin rocm runtime_adopt
 cargo test -p rocm --bin rocm runtime_install_writes

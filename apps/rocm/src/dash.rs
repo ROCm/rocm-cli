@@ -208,28 +208,18 @@ fn runtime_summaries(paths: &AppPaths, config: &RocmCliConfig) -> Vec<RuntimeSum
     let Ok(manifests) = therock::load_runtime_manifests(paths) else {
         return Vec::new();
     };
-    let active_key = config.active_runtime_key.as_deref();
-    let prev_key = config.previous_runtime_key.as_deref();
-    let default_id = config.default_runtime_id.as_deref();
-    // Mirror `runtimes_listing` (runtimes_cmd.rs): a runtime is active by an explicit
-    // active_runtime_key, or — absent one — by being the single manifest whose
-    // runtime_id matches the configured default_runtime_id.
-    let default_matches: Vec<&str> = manifests
-        .iter()
-        .filter(|m| Some(m.runtime_id.as_str()) == default_id)
-        .map(|m| m.runtime_key.as_str())
-        .collect();
-    let single_default_key = if active_key.is_none() && default_matches.len() == 1 {
-        Some(default_matches[0].to_string())
-    } else {
-        None
-    };
+    // The runtimes the CLI's own commands resolve as active and would roll
+    // back to, read from the same function `rocm runtimes list` uses, so the
+    // runtime manager and the list mark the same rows. That resolution
+    // ignores letter case in keys and ids and falls back to the default id
+    // when the active key names no runtime.
+    let (active_key, rollback_key) =
+        crate::runtime_registry::active_and_rollback_runtime_keys(config, &manifests);
     manifests
         .iter()
         .map(|m| {
-            let active = active_key == Some(m.runtime_key.as_str())
-                || single_default_key.as_deref() == Some(m.runtime_key.as_str());
-            let rollback = prev_key == Some(m.runtime_key.as_str());
+            let active = active_key == Some(m.runtime_key.as_str());
+            let rollback = rollback_key == Some(m.runtime_key.as_str());
             RuntimeSummary {
                 key: m.runtime_key.clone(),
                 id: m.runtime_id.clone(),
@@ -2101,5 +2091,106 @@ mod tests {
         validate_replay_path(&file).expect("a readable file must pass validation");
 
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// The runtime manager marks the runtimes `rocm runtimes list` marks: the
+    /// ones the CLI's own commands resolve as active and would roll back to.
+    /// Each state differs from an exact-match rule, so a dash that matched
+    /// keys exactly would show nothing where the list shows a runtime.
+    #[test]
+    fn runtime_summaries_mark_the_runtimes_the_runtime_list_marks() -> Result<()> {
+        let cases = [
+            (
+                "active key in other letter case",
+                RocmCliConfig {
+                    active_runtime_key: Some("RT-A".to_owned()),
+                    ..RocmCliConfig::default()
+                },
+                Some("rt-a"),
+                None,
+            ),
+            (
+                "stale active key, default id naming rt-b",
+                RocmCliConfig {
+                    active_runtime_key: Some("rt-gone".to_owned()),
+                    default_runtime_id: Some("therock-release:gfx110X-all".to_owned()),
+                    ..RocmCliConfig::default()
+                },
+                Some("rt-b"),
+                None,
+            ),
+            (
+                "rollback key in other letter case",
+                RocmCliConfig {
+                    active_runtime_key: Some("rt-b".to_owned()),
+                    previous_runtime_key: Some("RT-A".to_owned()),
+                    ..RocmCliConfig::default()
+                },
+                Some("rt-b"),
+                Some("rt-a"),
+            ),
+        ];
+        for (index, (state, config, active, rollback)) in cases.into_iter().enumerate() {
+            let (root, paths) = crate::tests::test_paths(&format!("dash-runtime-flags-{index}"));
+            crate::test_support::write_test_pip_runtime(
+                &paths,
+                "rt-a",
+                "therock-release:gfx120X-all",
+                "7.13.0",
+                20,
+            )?;
+            crate::test_support::write_test_pip_runtime(
+                &paths,
+                "rt-b",
+                "therock-release:gfx110X-all",
+                "7.13.0",
+                10,
+            )?;
+            let summaries = runtime_summaries(&paths, &config);
+            let listing =
+                serde_json::to_value(crate::runtimes_cmd::runtimes_listing(&paths, &config)?)?;
+            let _ = std::fs::remove_dir_all(root);
+
+            let dash_flagged = |flag: fn(&RuntimeSummary) -> bool| -> Option<String> {
+                summaries
+                    .iter()
+                    .find(|summary| flag(summary))
+                    .map(|summary| summary.key.clone())
+            };
+            let list_flagged = |flag: &str| -> Option<String> {
+                listing["runtimes"]
+                    .as_array()
+                    .expect("runtimes is an array")
+                    .iter()
+                    .find(|runtime| runtime[flag].as_bool().expect("a boolean flag"))
+                    .map(|runtime| {
+                        runtime["runtime_key"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned()
+                    })
+            };
+            assert_eq!(
+                dash_flagged(|summary| summary.active).as_deref(),
+                active,
+                "{state}: dash active"
+            );
+            assert_eq!(
+                list_flagged("active").as_deref(),
+                active,
+                "{state}: list active"
+            );
+            assert_eq!(
+                dash_flagged(|summary| summary.rollback).as_deref(),
+                rollback,
+                "{state}: dash rollback"
+            );
+            assert_eq!(
+                list_flagged("rollback_target").as_deref(),
+                rollback,
+                "{state}: list rollback"
+            );
+        }
+        Ok(())
     }
 }

@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! `rocm runtimes` command: its dispatch, activate/rollback, and the runtime
-//! list rendering. Import and adopt (and recovering the runtime `rocm setup`
+//! list, which `runtimes_listing` computes once into a `RuntimesListing` that
+//! prints either as the text table or, with `--json`, as that value serialized
+//! (`docs/json-output.md`). Import and adopt (and recovering the runtime `rocm setup`
 //! created) live in `runtime_adopt.rs`, and uninstall in
 //! `runtime_uninstall.rs`. Registry selection and manifest validation live in
 //! `runtime_registry.rs`; the names other modules import from here
@@ -56,6 +58,7 @@ pub(crate) use crate::runtime_registry::{
     runtime_manifest_path, runtime_registry_dir, runtime_usability_status, select_runtime_manifest,
     validate_runtime_manifest_for_activation,
 };
+use crate::runtime_registry::{active_and_rollback_runtime_keys, unusable_status_text};
 pub(crate) use crate::runtime_uninstall::{
     InstallRootDecision, lemonade_record_report_line, should_remove_runtime_install_root,
     uninstall_runtime,
@@ -591,7 +594,9 @@ const ROLLBACK_RUNTIME_MARKER: &str = "-";
 /// given a new meaning (see `docs/json-output.md`).
 #[derive(Debug, Serialize)]
 pub(crate) struct RuntimesListing {
-    /// `default_runtime_id` from the config; `null` when unset.
+    /// `default_runtime_id` from the config, as configured; `null` when unset.
+    /// Not necessarily the active runtime's `runtime_id`: an `active_runtime_key`
+    /// takes precedence, and the id may differ in letter case or match nothing.
     active_runtime_id: Option<String>,
     active_runtime_key: Option<String>,
     previous_runtime_key: Option<String>,
@@ -599,7 +604,8 @@ pub(crate) struct RuntimesListing {
     marker: PathBuf,
     /// Why the configured active runtime cannot be resolved, or `null`.
     active_problem: Option<ActiveRuntimeProblem>,
-    /// Newest install first, as the registry loader sorts them.
+    /// Newest install first, ties broken by `runtime_key`, as the registry
+    /// loader sorts them (`sort_manifests_newest_install_first`).
     runtimes: Vec<RuntimeListingEntry>,
 }
 
@@ -608,12 +614,15 @@ pub(crate) struct RuntimesListing {
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ActiveRuntimeProblem {
-    /// `active_runtime_key` is set but no registered manifest has that key.
+    /// `active_runtime_key` is set, no registered runtime has that key (letter
+    /// case ignored), and `default_runtime_id` does not resolve one either.
     MissingManifestForKey { runtime_key: String },
-    /// No `active_runtime_key`; `default_runtime_id` matches no manifest.
+    /// No `active_runtime_key`; `default_runtime_id` matches no runtime's id,
+    /// letter case ignored.
     MissingManifestForId { runtime_id: String },
     /// No `active_runtime_key`; `default_runtime_id` matches more than one
-    /// manifest, so none is active until one key is activated.
+    /// runtime's id (letter case ignored), so none is active until one key is
+    /// activated.
     AmbiguousRuntimeId {
         runtime_id: String,
         runtime_keys: Vec<String>,
@@ -631,11 +640,17 @@ struct RuntimeListingEntry {
     family: String,
     mode: RuntimeMode,
     status: RuntimeStatus,
-    /// Why the runtime cannot be activated; `null` when `status` is `ready`.
+    /// Why the runtime cannot be activated, as the human-readable message
+    /// activation would fail with (not a stable code); `null` when `status` is
+    /// `ready`.
     unusable_reason: Option<String>,
     /// `included` or `excluded`, the words `toolchain_state_text` uses.
     toolchain: &'static str,
+    /// The runtime `current_runtime_manifest` resolves, which is what every
+    /// command acting on the active runtime uses.
     active: bool,
+    /// The runtime `rocm runtimes rollback` would select for
+    /// `previous_runtime_key`.
     rollback_target: bool,
     install_root: PathBuf,
 }
@@ -674,56 +689,56 @@ pub(crate) fn runtimes_listing(
     recover_setup_runtime_registration(paths, config)?;
     let manifests = therock::load_runtime_manifests(paths)?;
 
-    let active_problem = if let Some(active_runtime_key) = config.active_runtime_key.as_deref() {
-        (!manifests
-            .iter()
-            .any(|manifest| manifest.runtime_key == active_runtime_key))
-        .then(|| ActiveRuntimeProblem::MissingManifestForKey {
-            runtime_key: active_runtime_key.to_owned(),
+    // `active` and `rollback_target` name the runtimes the CLI's own commands
+    // act on, by the same functions: `current_runtime_manifest` is what
+    // `rocm examine`, activation, uninstall and update treat as active, and
+    // `select_runtime_manifest` is what `rocm runtimes rollback` selects for
+    // `previous_runtime_key`. Deriving them here from a rule of the listing's
+    // own let the listing disagree with what those commands then did.
+    //
+    // In words: the active runtime is the one whose key is `active_runtime_key`
+    // (exactly, else the first differing only in letter case); failing that,
+    // the one runtime whose id is `default_runtime_id`, letter case ignored.
+    // The rollback target is the runtime whose key is `previous_runtime_key`
+    // (exactly, else the only one differing in letter case), else the only one
+    // whose id is that value, letter case ignored.
+    let (active_runtime_key, rollback_runtime_key) = {
+        let (active, rollback) = active_and_rollback_runtime_keys(config, &manifests);
+        (active.map(str::to_owned), rollback.map(str::to_owned))
+    };
+    // Reported only when that resolver finds no active runtime although one is
+    // configured, naming the setting it tried first.
+    let active_problem = if active_runtime_key.is_some() {
+        None
+    } else if let Some(runtime_key) = config.active_runtime_key.as_deref() {
+        Some(ActiveRuntimeProblem::MissingManifestForKey {
+            runtime_key: runtime_key.to_owned(),
         })
-    } else if let Some(default_runtime_id) = config.default_runtime_id.as_deref() {
-        let matches = manifests
-            .iter()
-            .filter(|manifest| manifest.runtime_id == default_runtime_id)
-            .collect::<Vec<_>>();
-        match matches.len() {
-            0 => Some(ActiveRuntimeProblem::MissingManifestForId {
-                runtime_id: default_runtime_id.to_owned(),
-            }),
-            1 => None,
-            _ => Some(ActiveRuntimeProblem::AmbiguousRuntimeId {
-                runtime_id: default_runtime_id.to_owned(),
+    } else if let Some(runtime_id) = config.default_runtime_id.as_deref() {
+        let matches = default_runtime_id_matches(config, &manifests);
+        Some(if matches.is_empty() {
+            ActiveRuntimeProblem::MissingManifestForId {
+                runtime_id: runtime_id.to_owned(),
+            }
+        } else {
+            ActiveRuntimeProblem::AmbiguousRuntimeId {
+                runtime_id: runtime_id.to_owned(),
                 runtime_keys: matches
                     .iter()
                     .map(|manifest| manifest.runtime_key.clone())
                     .collect(),
-            }),
-        }
+            }
+        })
     } else {
         None
     };
 
-    let default_runtime_matches = default_runtime_id_matches(config, &manifests);
-    let single_default_runtime_key =
-        if config.active_runtime_key.is_none() && default_runtime_matches.len() == 1 {
-            Some(default_runtime_matches[0].runtime_key.clone())
-        } else {
-            None
-        };
-    drop(default_runtime_matches);
-
     let runtimes = manifests
         .into_iter()
         .map(|manifest| {
-            let active = config
-                .active_runtime_key
-                .as_deref()
-                .is_some_and(|runtime_key| runtime_key == manifest.runtime_key)
-                || single_default_runtime_key.as_deref() == Some(manifest.runtime_key.as_str());
-            let rollback_target = config
-                .previous_runtime_key
-                .as_deref()
-                .is_some_and(|runtime_key| runtime_key == manifest.runtime_key);
+            let active = active_runtime_key.as_deref() == Some(manifest.runtime_key.as_str());
+            let rollback_target =
+                rollback_runtime_key.as_deref() == Some(manifest.runtime_key.as_str());
             // The same check `rocm runtimes activate` applies, so "ready" here
             // means activation would accept it.
             let unusable_reason = validate_runtime_manifest_for_activation(&manifest)
@@ -834,8 +849,9 @@ impl cli_report::JsonOrText for RuntimesListing {
         );
         let _ = writeln!(output);
         for runtime in &self.runtimes {
-            // Active wins when a runtime is both, as it can be after the
-            // active runtime is re-activated.
+            // Active wins when a runtime is both. The CLI's own activate and
+            // rollback never record a runtime as its own rollback target, but
+            // the config file is listed as it is.
             let marker = if runtime.active {
                 Some(ACTIVE_RUNTIME_MARKER)
             } else if runtime.rollback_target {
@@ -846,7 +862,7 @@ impl cli_report::JsonOrText for RuntimesListing {
             let status = match (&runtime.status, &runtime.unusable_reason) {
                 (RuntimeStatus::Ready, _) => "ready".to_owned(),
                 (RuntimeStatus::Unusable, reason) => {
-                    format!("unusable ({})", reason.as_deref().unwrap_or_default())
+                    unusable_status_text(reason.as_deref().unwrap_or_default())
                 }
             };
             cli_report::write_marked_row(
@@ -1452,10 +1468,12 @@ pub(crate) mod tests {
             "previous_runtime_key",
             "active_problem",
         ] {
-            assert_eq!(
-                listing[unset],
-                serde_json::Value::Null,
-                "{unset}:\n{listing:#}"
+            assert_null_field(&listing, unset);
+        }
+        for path in ["registry", "marker"] {
+            assert!(
+                listing.get(path).is_some_and(serde_json::Value::is_string),
+                "`{path}` is always a path:\n{listing:#}"
             );
         }
         assert!(
@@ -1490,7 +1508,7 @@ pub(crate) mod tests {
         );
         assert_eq!(listing["active_runtime_key"], "rt-second");
         assert_eq!(listing["previous_runtime_key"], "rt-first");
-        assert_eq!(listing["active_problem"], serde_json::Value::Null);
+        assert_null_field(&listing, "active_problem");
         let second = listed_runtime(&listing, "rt-second");
         assert_eq!(second["runtime_id"], "therock-release:gfx120X-all");
         assert_eq!(second["version"], "7.13.0");
@@ -1498,7 +1516,7 @@ pub(crate) mod tests {
         assert_eq!(second["family"], "gfx120X-all");
         assert_eq!(second["mode"], "managed");
         assert_eq!(second["status"], "ready");
-        assert_eq!(second["unusable_reason"], serde_json::Value::Null);
+        assert_null_field(second, "unusable_reason");
         assert_eq!(second["toolchain"], "included");
         Ok(())
     }
@@ -1529,8 +1547,8 @@ pub(crate) mod tests {
 
         assert_eq!(runtime_keys_flagged(&listing, "active"), ["rt-gfx120x"]);
         assert_eq!(listing["active_runtime_id"], "therock-release:gfx120X-all");
-        assert_eq!(listing["active_runtime_key"], serde_json::Value::Null);
-        assert_eq!(listing["active_problem"], serde_json::Value::Null);
+        assert_null_field(&listing, "active_runtime_key");
+        assert_null_field(&listing, "active_problem");
         Ok(())
     }
 
@@ -1627,6 +1645,406 @@ pub(crate) mod tests {
                 "  active_status: ambiguous runtime_id=therock-release:gfx120X-all; \
                  activate one runtime_key: rt-newer, rt-older\n"
             ),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// `key` is present in `value` and `null`. Indexing a `serde_json::Value`
+    /// returns `null` for a missing key too, so `value[key] == Value::Null`
+    /// would stay green if the key were dropped from the document.
+    fn assert_null_field(value: &serde_json::Value, key: &str) {
+        assert_eq!(
+            value.as_object().and_then(|object| object.get(key)),
+            Some(&serde_json::Value::Null),
+            "`{key}` must be present and null:\n{value:#}"
+        );
+    }
+
+    /// The `runtime_key`s the text form marks with `glyph`, in listing order.
+    fn runtime_keys_marked(text: &str, glyph: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix(&format!("  {glyph} ")))
+            .filter_map(|row| row.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `rocm runtimes activate` finds the default runtime id regardless of
+    /// letter case (`default_runtime_id_matches`), so the listing must too: a
+    /// config whose id differs from the one manifest only in case has that
+    /// runtime active and no `active_problem`, in both forms. It used to report
+    /// the runtime active and its id missing in the same document.
+    #[test]
+    fn runtimes_list_matches_the_default_id_ignoring_letter_case_as_activation_does() -> Result<()>
+    {
+        let (root, paths) = test_paths("runtime-list-json-default-id-case");
+        write_test_pip_runtime(
+            &paths,
+            "rt-gfx120x",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            10,
+        )?;
+        let config = RocmCliConfig {
+            default_runtime_id: Some("THEROCK-RELEASE:GFX120X-ALL".to_owned()),
+            ..RocmCliConfig::default()
+        };
+        let listing = runtimes_list_json(&paths, &config)?;
+        let text = render_runtimes_text(&paths, &config)?;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(runtime_keys_flagged(&listing, "active"), ["rt-gfx120x"]);
+        assert_null_field(&listing, "active_problem");
+        assert_eq!(
+            runtime_keys_marked(&text, ACTIVE_RUNTIME_MARKER),
+            ["rt-gfx120x"]
+        );
+        assert!(!text.contains("active_status:"), "{text}");
+        Ok(())
+    }
+
+    /// Under the same case-insensitive rule, two runtime ids that differ only in
+    /// letter case both match the default id, so neither is active and the
+    /// listing says why. It used to count only the exact match, reporting no
+    /// problem while marking nothing active.
+    #[test]
+    fn runtimes_list_reports_runtime_ids_differing_only_in_case_as_ambiguous() -> Result<()> {
+        let (root, paths) = test_paths("runtime-list-json-ambiguous-id-case");
+        write_test_pip_runtime(
+            &paths,
+            "rt-upper",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            20,
+        )?;
+        write_test_pip_runtime(
+            &paths,
+            "rt-lower",
+            "therock-release:gfx120x-all",
+            "7.13.0",
+            10,
+        )?;
+        let config = RocmCliConfig {
+            default_runtime_id: Some("therock-release:gfx120X-all".to_owned()),
+            ..RocmCliConfig::default()
+        };
+        let listing = runtimes_list_json(&paths, &config)?;
+        let text = render_runtimes_text(&paths, &config)?;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(
+            listing["active_problem"],
+            serde_json::json!({
+                "kind": "ambiguous_runtime_id",
+                "runtime_id": "therock-release:gfx120X-all",
+                "runtime_keys": ["rt-upper", "rt-lower"]
+            })
+        );
+        assert!(runtime_keys_flagged(&listing, "active").is_empty());
+        assert!(
+            text.contains(
+                "  active_status: ambiguous runtime_id=therock-release:gfx120X-all; \
+                 activate one runtime_key: rt-upper, rt-lower\n"
+            ),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// The runtime `rocm examine`, activation and uninstall treat as active, by
+    /// the resolver they all call.
+    fn resolved_active_key(paths: &AppPaths, config: &RocmCliConfig) -> Result<Option<String>> {
+        let manifests = therock::load_runtime_manifests(paths)?;
+        Ok(current_runtime_manifest(config, &manifests)
+            .map(|manifest| manifest.runtime_key.clone()))
+    }
+
+    /// Writes runtimes `rt-a` (id `...gfx120X-all`) and `rt-b` (id
+    /// `...gfx110X-all`) for the resolution tests below.
+    fn write_two_runtimes_for_resolution(paths: &AppPaths) -> Result<()> {
+        write_test_pip_runtime(paths, "rt-a", "therock-release:gfx120X-all", "7.13.0", 20)?;
+        write_test_pip_runtime(paths, "rt-b", "therock-release:gfx110X-all", "7.13.0", 10)?;
+        Ok(())
+    }
+
+    /// An active key wins over a default id naming another runtime, as it does
+    /// for every command that acts on the active runtime.
+    #[test]
+    fn runtimes_list_follows_the_active_key_over_a_default_id_naming_another_runtime() -> Result<()>
+    {
+        let (root, paths) = test_paths("runtime-list-key-over-default-id");
+        write_two_runtimes_for_resolution(&paths)?;
+        let config = RocmCliConfig {
+            active_runtime_key: Some("rt-a".to_owned()),
+            default_runtime_id: Some("therock-release:gfx110X-all".to_owned()),
+            ..RocmCliConfig::default()
+        };
+        let listing = runtimes_list_json(&paths, &config)?;
+        let text = render_runtimes_text(&paths, &config)?;
+        let resolved = resolved_active_key(&paths, &config)?;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(resolved.as_deref(), Some("rt-a"));
+        assert_eq!(runtime_keys_flagged(&listing, "active"), ["rt-a"]);
+        assert_null_field(&listing, "active_problem");
+        assert_eq!(runtime_keys_marked(&text, ACTIVE_RUNTIME_MARKER), ["rt-a"]);
+        Ok(())
+    }
+
+    /// An active key that differs from its runtime's only in letter case still
+    /// names that runtime for `rocm examine` and activation, so the listing
+    /// marks it active and reports no problem.
+    #[test]
+    fn runtimes_list_resolves_an_active_key_differing_only_in_case_as_examine_does() -> Result<()> {
+        let (root, paths) = test_paths("runtime-list-key-case");
+        write_two_runtimes_for_resolution(&paths)?;
+        let config = RocmCliConfig {
+            active_runtime_key: Some("RT-A".to_owned()),
+            ..RocmCliConfig::default()
+        };
+        let listing = runtimes_list_json(&paths, &config)?;
+        let text = render_runtimes_text(&paths, &config)?;
+        let resolved = resolved_active_key(&paths, &config)?;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(resolved.as_deref(), Some("rt-a"));
+        assert_eq!(runtime_keys_flagged(&listing, "active"), ["rt-a"]);
+        assert_null_field(&listing, "active_problem");
+        assert_eq!(
+            listing["active_runtime_key"], "RT-A",
+            "the config value as written"
+        );
+        assert_eq!(runtime_keys_marked(&text, ACTIVE_RUNTIME_MARKER), ["rt-a"]);
+        assert!(!text.contains("active_status:"), "{text}");
+        Ok(())
+    }
+
+    /// An active key whose runtime is gone falls through to the default id,
+    /// which commands acting on the active runtime then use; the listing marks
+    /// the same runtime and reports nothing unresolved.
+    #[test]
+    fn runtimes_list_falls_back_to_the_default_id_when_the_active_key_is_stale() -> Result<()> {
+        let (root, paths) = test_paths("runtime-list-stale-key-default-id");
+        write_two_runtimes_for_resolution(&paths)?;
+        let config = RocmCliConfig {
+            active_runtime_key: Some("rt-gone".to_owned()),
+            default_runtime_id: Some("therock-release:gfx110X-all".to_owned()),
+            ..RocmCliConfig::default()
+        };
+        let listing = runtimes_list_json(&paths, &config)?;
+        let text = render_runtimes_text(&paths, &config)?;
+        let resolved = resolved_active_key(&paths, &config)?;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(resolved.as_deref(), Some("rt-b"));
+        assert_eq!(runtime_keys_flagged(&listing, "active"), ["rt-b"]);
+        assert_null_field(&listing, "active_problem");
+        assert_eq!(listing["active_runtime_key"], "rt-gone");
+        assert_eq!(runtime_keys_marked(&text, ACTIVE_RUNTIME_MARKER), ["rt-b"]);
+        Ok(())
+    }
+
+    /// `rocm runtimes rollback` selects `previous_runtime_key` with
+    /// `select_runtime_manifest`, which accepts a key differing only in case;
+    /// the listing marks the runtime it would select.
+    #[test]
+    fn runtimes_list_marks_the_runtime_rollback_would_select() -> Result<()> {
+        let (root, paths) = test_paths("runtime-list-rollback-key-case");
+        write_two_runtimes_for_resolution(&paths)?;
+        let config = RocmCliConfig {
+            active_runtime_key: Some("rt-b".to_owned()),
+            previous_runtime_key: Some("RT-A".to_owned()),
+            ..RocmCliConfig::default()
+        };
+        let listing = runtimes_list_json(&paths, &config)?;
+        let text = render_runtimes_text(&paths, &config)?;
+        let manifests = therock::load_runtime_manifests(&paths)?;
+        let selected = select_runtime_manifest(&manifests, "RT-A")?
+            .runtime_key
+            .clone();
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(selected, "rt-a");
+        assert_eq!(runtime_keys_flagged(&listing, "rollback_target"), ["rt-a"]);
+        assert_eq!(listing["previous_runtime_key"], "RT-A");
+        assert_eq!(
+            runtime_keys_marked(&text, ROLLBACK_RUNTIME_MARKER),
+            ["rt-a"]
+        );
+        Ok(())
+    }
+
+    /// Two installed keys can differ only in letter case (runtime-lifecycle
+    /// activates one of them by its exact key). The resolver every command uses
+    /// for the active runtime, and so the listing, must pick the exact one; it
+    /// used to return whichever twin sorted first.
+    #[test]
+    fn current_runtime_manifest_prefers_the_exact_key_over_a_case_twin() -> Result<()> {
+        let (root, paths) = test_paths("runtime-resolve-case-twins");
+        write_test_pip_runtime(
+            &paths,
+            "rt-twin",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            10,
+        )?;
+        write_test_pip_runtime(
+            &paths,
+            "RT-TWIN",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            10,
+        )?;
+        let mut resolved = Vec::new();
+        for key in ["rt-twin", "RT-TWIN"] {
+            let config = RocmCliConfig {
+                active_runtime_key: Some(key.to_owned()),
+                ..RocmCliConfig::default()
+            };
+            resolved.push(resolved_active_key(&paths, &config)?);
+        }
+        let _ = fs::remove_dir_all(root);
+        assert_eq!(
+            resolved,
+            [Some("rt-twin".to_owned()), Some("RT-TWIN".to_owned())]
+        );
+        Ok(())
+    }
+
+    /// The documented shape of `rocm runtimes list --json` (docs/json-output.md):
+    /// exactly these top-level and per-runtime keys, the registry and marker
+    /// paths, each runtime's own install root, and newest install first with
+    /// ties broken by `runtime_key`.
+    #[test]
+    fn runtimes_list_json_has_exactly_the_documented_fields_newest_install_first() -> Result<()> {
+        let (root, paths) = test_paths("runtime-list-json-contract");
+        let mut install_roots = std::collections::BTreeMap::new();
+        for (key, build) in [
+            ("rt-old", 10),
+            ("rt-tie-b", 20),
+            ("rt-new", 30),
+            ("rt-tie-a", 20),
+        ] {
+            let manifest = write_test_pip_runtime(
+                &paths,
+                key,
+                "therock-release:gfx120X-all",
+                "7.13.0",
+                build,
+            )?;
+            install_roots.insert(key, manifest.install_root);
+        }
+        let listing = runtimes_list_json(&paths, &RocmCliConfig::default())?;
+        let _ = fs::remove_dir_all(&root);
+
+        // Compared as sets: the key order of a `serde_json::Map` depends on
+        // whether its `preserve_order` feature is on, and is not documented.
+        let key_set = |value: &serde_json::Value| -> std::collections::BTreeSet<String> {
+            value
+                .as_object()
+                .expect("an object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            key_set(&listing),
+            std::collections::BTreeSet::from(
+                [
+                    "active_runtime_id",
+                    "active_runtime_key",
+                    "previous_runtime_key",
+                    "registry",
+                    "marker",
+                    "active_problem",
+                    "runtimes",
+                ]
+                .map(String::from)
+            )
+        );
+        assert_eq!(
+            listing["registry"],
+            serde_json::to_value(runtime_registry_dir(&paths))?
+        );
+        assert_eq!(
+            listing["marker"],
+            serde_json::to_value(active_runtime_marker_path(&paths))?
+        );
+
+        let runtimes = listing["runtimes"]
+            .as_array()
+            .expect("runtimes is an array");
+        let order: Vec<&str> = runtimes
+            .iter()
+            .map(|runtime| runtime["runtime_key"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(order, ["rt-new", "rt-tie-a", "rt-tie-b", "rt-old"]);
+        for runtime in runtimes {
+            assert_eq!(
+                key_set(runtime),
+                std::collections::BTreeSet::from(
+                    [
+                        "runtime_key",
+                        "runtime_id",
+                        "version",
+                        "format",
+                        "family",
+                        "mode",
+                        "status",
+                        "unusable_reason",
+                        "toolchain",
+                        "active",
+                        "rollback_target",
+                        "install_root",
+                    ]
+                    .map(String::from)
+                )
+            );
+            let key = runtime["runtime_key"].as_str().unwrap_or_default();
+            assert_eq!(
+                runtime["install_root"],
+                serde_json::to_value(&install_roots[key])?,
+                "{key}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A runtime can be both the active one and the recorded rollback target
+    /// when the config says so (the CLI's own activate and rollback never write
+    /// that, but the config file is read as it is). Both JSON flags are true;
+    /// the text has one marker column, and active wins it.
+    #[test]
+    fn runtimes_list_marks_a_runtime_both_active_and_rollback_target_as_active() -> Result<()> {
+        let (root, paths) = test_paths("runtime-list-active-and-rollback");
+        write_test_pip_runtime(
+            &paths,
+            "rt-both",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            10,
+        )?;
+        let config = RocmCliConfig {
+            active_runtime_key: Some("rt-both".to_owned()),
+            previous_runtime_key: Some("rt-both".to_owned()),
+            ..RocmCliConfig::default()
+        };
+        let listing = runtimes_list_json(&paths, &config)?;
+        let text = render_runtimes_text(&paths, &config)?;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(runtime_keys_flagged(&listing, "active"), ["rt-both"]);
+        assert_eq!(
+            runtime_keys_flagged(&listing, "rollback_target"),
+            ["rt-both"]
+        );
+        assert_eq!(
+            runtime_keys_marked(&text, ACTIVE_RUNTIME_MARKER),
+            ["rt-both"]
+        );
+        assert!(
+            runtime_keys_marked(&text, ROLLBACK_RUNTIME_MARKER).is_empty(),
             "{text}"
         );
         Ok(())

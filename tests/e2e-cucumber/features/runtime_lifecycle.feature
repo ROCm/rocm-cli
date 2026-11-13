@@ -265,15 +265,17 @@ Feature: Runtime lifecycle state machine
 
   # A script reads the runtime list without scraping the table. stdout must hold
   # one JSON document and nothing else; diagnostics belong on stderr. The active
-  # and rollback flags are the same facts `runtime-lifecycle-07` reads from the
-  # `*`/`-` markers, so the two forms cannot disagree about which runtime is which.
+  # and rollback flags are the facts the text marks with `*` and `-`, so the
+  # scenario also lists the same state as text and checks that both forms mark
+  # the same runtimes.
   @id:runtime-lifecycle-list-json-marks-active-and-rollback
   Scenario: runtime-lifecycle-19 - A script reads the runtime list as JSON
     Given two registered runtimes with the second active after the first
     When the user lists the registered runtimes as JSON
     Then the output is a single JSON document and nothing else
-    And the JSON lists both runtimes
+    And the JSON lists both runtimes with their planted values, ordered by key
     And the JSON marks the second runtime active and the first as the rollback target
+    And the text listing marks the same runtimes as the JSON
 
   # The empty registry is where the text form prints placeholders (`<unset>`)
   # and a next-step hint; the JSON form has to stay a parseable document with
@@ -284,3 +286,41 @@ Feature: Runtime lifecycle state machine
     When the user lists the registered runtimes as JSON
     Then the output is a single JSON document and nothing else
     And the JSON lists no runtimes and no active runtime
+
+  # A runtime whose folder was deleted outside the CLI stays registered, but
+  # activation would refuse it. A script has to see that from the document
+  # alone, without trying the activation.
+  @id:runtime-lifecycle-list-json-reports-unusable-runtime
+  Scenario: runtime-lifecycle-21 - The JSON runtime list reports a runtime whose folder is gone as unusable
+    Given two registered runtimes with the second active after the first
+    And the first runtime's folder has been deleted
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON reports the first runtime unusable because its folder is missing
+    And the JSON reports the second runtime ready
+
+  # The active runtime's registry entry was removed by hand while the config
+  # still names it. The document has to say so, not just mark nothing active.
+  @id:runtime-lifecycle-list-json-reports-missing-active-manifest
+  Scenario: runtime-lifecycle-22 - The JSON runtime list says when the active runtime's registry entry is gone
+    Given two registered runtimes with the second active after the first
+    And the second runtime's registry entry has been deleted
+    When the user lists the registered runtimes as JSON
+    Then the output is a single JSON document and nothing else
+    And the JSON reports that the active runtime key has no registered runtime
+    And the JSON marks no runtime active
+
+  # The configured active key can name a runtime in different letter case (a
+  # hand edit, or a key typed that way by another tool). Every command that
+  # acts on the active runtime still resolves it to that runtime, and the
+  # configured default id, which names the second runtime, does not override
+  # it. Both forms of the list have to mark the runtime `rocm examine` reports
+  # active, not report the key as missing.
+  @id:runtime-lifecycle-list-agrees-with-examine-on-a-case-differing-active-key
+  Scenario: runtime-lifecycle-23 - The runtime list marks the runtime examine reports active when the configured key differs in letter case
+    Given two registered runtimes with the second active after the first
+    And the configuration names the first runtime as active in different letter case
+    When the user lists the registered runtimes
+    Then the first runtime is marked active
+    And the JSON runtime list marks only the first runtime active
+    And examine reports the first runtime as the active one

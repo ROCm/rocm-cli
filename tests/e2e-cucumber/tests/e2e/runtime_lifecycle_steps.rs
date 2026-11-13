@@ -27,6 +27,10 @@ use crate::E2eWorld;
 // `:` form only in `runtime_id`, which is a manifest field value, never a filename.
 const FIRST_KEY: &str = "release-tarball-gfx942";
 const SECOND_KEY: &str = "release-tarball-gfx1100";
+/// The GPU families `FIRST_KEY` and `SECOND_KEY` are planted with; each family
+/// also names the runtime's install folder (see [`planted_install_root`]).
+const FIRST_FAMILY: &str = "gfx942";
+const SECOND_FAMILY: &str = "gfx1100";
 /// Two keys that differ only in letter case. Each is its own `<key>.json` in the
 /// registry, so the pair can only coexist on a case-sensitive filesystem — which
 /// is why the scenario using them carries `@requires-case-sensitive-fs`.
@@ -66,8 +70,7 @@ fn plant_runtime(world: &E2eWorld, key: &str, family: &str) -> PathBuf {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
         "runtime key must be production-style and safe as a registry filename: {key}"
     );
-    let root = world.isolated_root.as_ref().expect("no isolated root");
-    let install_root = root.path().join(format!("runtime-{family}"));
+    let install_root = planted_install_root(world, family);
     std::fs::create_dir_all(&install_root).expect("failed to create install root");
     std::fs::write(install_root.join("payload.txt"), "payload")
         .expect("failed to write runtime payload");
@@ -78,6 +81,16 @@ fn plant_runtime(world: &E2eWorld, key: &str, family: &str) -> PathBuf {
     std::fs::write(registry.join(format!("{key}.json")), manifest)
         .expect("failed to write runtime manifest");
     install_root
+}
+
+/// Where [`plant_runtime`] puts the install root of a runtime of `family`.
+fn planted_install_root(world: &E2eWorld, family: &str) -> PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join(format!("runtime-{family}"))
 }
 
 /// The runtime registry under the scenario's isolated data dir — where the CLI
@@ -302,14 +315,14 @@ fn write_import_manifest(world: &E2eWorld) -> PathBuf {
 
 #[given("two registered runtimes and none active")]
 async fn two_runtimes(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, "gfx942");
-    plant_runtime(world, SECOND_KEY, "gfx1100");
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
 }
 
 #[given("two registered runtimes with the second active after the first")]
 async fn two_runtimes_second_active(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, "gfx942");
-    plant_runtime(world, SECOND_KEY, "gfx1100");
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
     // Activate first, then second, so `previous_runtime_key` records the first —
     // the state rollback must return to.
     crate::run_rocm_ok(world, &["runtimes", "activate", FIRST_KEY]);
@@ -329,6 +342,50 @@ async fn no_runtime_registered(world: &mut E2eWorld) {
         "the isolated registry {} must start empty",
         registry.display()
     );
+}
+
+#[given("the first runtime's folder has been deleted")]
+async fn first_runtime_folder_deleted(world: &mut E2eWorld) {
+    std::fs::remove_dir_all(planted_install_root(world, FIRST_FAMILY))
+        .expect("failed to delete the first runtime's install root");
+}
+
+#[given("the second runtime's registry entry has been deleted")]
+async fn second_runtime_manifest_deleted(world: &mut E2eWorld) {
+    std::fs::remove_file(registry_dir(world).join(format!("{SECOND_KEY}.json")))
+        .expect("failed to delete the second runtime's manifest");
+}
+
+/// Rewrites `active_runtime_key` in the config the activations wrote, leaving
+/// every other field (the second runtime's `default_runtime_id` among them) as
+/// the CLI saved it. Black-box: the config is edited as JSON on disk.
+#[given("the configuration names the first runtime as active in different letter case")]
+async fn config_names_first_runtime_in_other_case(world: &mut E2eWorld) {
+    let config_path = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("config")
+        .join("config.json");
+    let mut config: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&config_path).expect("failed to read the saved config"),
+    )
+    .expect("the saved config is JSON");
+    // The scenario is only worth running while the default id names the OTHER
+    // runtime: the listing must then follow the key, not the id. The second
+    // activation is what records it, so check it rather than assume it.
+    assert_eq!(
+        config["default_runtime_id"],
+        format!("therock-release:{SECOND_FAMILY}"),
+        "the activation of the second runtime should have recorded its id as the default:\n{config:#}"
+    );
+    config["active_runtime_key"] = serde_json::Value::String(FIRST_KEY.to_ascii_uppercase());
+    std::fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&config).expect("failed to serialize config"),
+    )
+    .expect("failed to write config");
 }
 
 #[given("two registered runtimes whose keys differ only in letter case")]
@@ -362,8 +419,8 @@ async fn two_case_twin_runtimes(world: &mut E2eWorld) {
 
 #[given("two registered runtimes and a local server recorded on the first")]
 async fn two_runtimes_and_service_on_first(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, "gfx942");
-    plant_runtime(world, SECOND_KEY, "gfx1100");
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
     // Planted BEFORE either activation, so the same record covers both halves of
     // the scenario: while the first runtime is the one being activated the
     // server is on it (nothing left behind), and activating the second leaves it
@@ -373,8 +430,8 @@ async fn two_runtimes_and_service_on_first(world: &mut E2eWorld) {
 
 #[given("two registered runtimes and a publicly bound local server recorded on the first")]
 async fn two_runtimes_and_public_service_on_first(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, "gfx942");
-    plant_runtime(world, SECOND_KEY, "gfx1100");
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
     // `0.0.0.0` with no endpoint key file planted is the whole setup. Restarting
     // a public bind that has no key is refused before the stop, so the
     // activation's restart fails while the server is left up on the first
@@ -384,8 +441,8 @@ async fn two_runtimes_and_public_service_on_first(world: &mut E2eWorld) {
 
 #[given("two registered runtimes and a local server recording no runtime")]
 async fn two_runtimes_and_service_without_runtime(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, "gfx942");
-    plant_runtime(world, SECOND_KEY, "gfx1100");
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
     // `runtime_id: None` is the whole setup — a record that predates runtime
     // pinning and so says nothing about which runtime its server loaded.
     write_service_record_with(
@@ -447,7 +504,7 @@ async fn services_cannot_be_read(world: &mut E2eWorld) {
 
 #[given("a registered read-only runtime")]
 async fn one_readonly_runtime(world: &mut E2eWorld) {
-    let install_root = plant_runtime(world, FIRST_KEY, "gfx942");
+    let install_root = plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
     // Stash the install_root path so the uninstall scenario can assert it survives.
     world.model_name = Some(install_root.to_string_lossy().into_owned());
 }
@@ -907,12 +964,20 @@ fn listing_json(world: &E2eWorld) -> serde_json::Value {
 }
 
 /// The `runtime_key` of every listed runtime whose boolean `flag` is set.
+/// Every runtime must carry `flag` as a boolean: read through `runtime[flag]`
+/// alone, a missing or renamed field would count as `false` and an assertion
+/// that nothing is flagged would still pass.
 fn listed_keys_with(listing: &serde_json::Value, flag: &str) -> Vec<String> {
     listing["runtimes"]
         .as_array()
         .unwrap_or_else(|| panic!("`runtimes` is not an array:\n{listing:#}"))
         .iter()
-        .filter(|runtime| runtime[flag] == serde_json::Value::Bool(true))
+        .filter(|runtime| {
+            runtime
+                .get(flag)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| panic!("a runtime has no boolean `{flag}`:\n{listing:#}"))
+        })
         .map(|runtime| {
             runtime["runtime_key"]
                 .as_str()
@@ -932,27 +997,70 @@ async fn output_is_one_json_document(world: &mut E2eWorld) {
     let out = world.cli_output.as_deref().unwrap_or_default();
     assert!(
         out.ends_with('\n') && !out.ends_with("\n\n"),
-        "the document must end with exactly one newline, got {:?}",
-        out.char_indices()
-            .rev()
-            .nth(3)
-            .map_or(out, |(start, _)| &out[start..])
+        "the document must end with exactly one newline, got {out:?}"
     );
 }
 
-#[then("the JSON lists both runtimes")]
+/// `key` is present in `value` and `null`. `value[key]` alone reads a missing
+/// key as `null` too, so it would not notice the key being dropped.
+fn assert_null_field(value: &serde_json::Value, key: &str) {
+    assert_eq!(
+        value.as_object().and_then(|object| object.get(key)),
+        Some(&serde_json::Value::Null),
+        "`{key}` must be present and null:\n{value:#}"
+    );
+}
+
+/// The listed runtime whose `runtime_key` is `key`.
+fn listed_runtime<'a>(listing: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    listing["runtimes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`runtimes` is not an array:\n{listing:#}"))
+        .iter()
+        .find(|runtime| runtime["runtime_key"] == key)
+        .unwrap_or_else(|| panic!("{key} is not listed:\n{listing:#}"))
+}
+
+/// Both planted runtimes, with the values `plant_runtime` wrote. Both are
+/// planted with the same install time, so their order is the documented
+/// tie-break alone (`runtime_key`, so `…-gfx1100` before `…-gfx942`); newest
+/// install first is pinned by the unit test
+/// `runtimes_list_json_has_exactly_the_documented_fields_newest_install_first`.
+#[then("the JSON lists both runtimes with their planted values, ordered by key")]
 async fn json_lists_both_runtimes(world: &mut E2eWorld) {
     let listing = listing_json(world);
-    let mut listed: Vec<String> = listing["runtimes"]
+    let listed: Vec<&str> = listing["runtimes"]
         .as_array()
         .expect("`runtimes` is an array")
         .iter()
-        .filter_map(|runtime| runtime["runtime_key"].as_str().map(str::to_owned))
+        .map(|runtime| runtime["runtime_key"].as_str().unwrap_or_default())
         .collect();
-    listed.sort();
-    let mut expected = vec![FIRST_KEY.to_owned(), SECOND_KEY.to_owned()];
-    expected.sort();
-    assert_eq!(listed, expected, "{listing:#}");
+    assert_eq!(listed, [SECOND_KEY, FIRST_KEY], "{listing:#}");
+    for (key, family) in [(FIRST_KEY, FIRST_FAMILY), (SECOND_KEY, SECOND_FAMILY)] {
+        let runtime = listed_runtime(&listing, key);
+        assert_eq!(
+            runtime["runtime_id"],
+            format!("therock-release:{family}"),
+            "{key}"
+        );
+        assert_eq!(runtime["family"], family, "{key}");
+        assert_eq!(runtime["format"], "tarball", "{key}");
+        assert_eq!(runtime["version"], "1.0.0", "{key}");
+        assert_eq!(runtime["mode"], "read-only", "{key}");
+        assert_eq!(runtime["status"], "ready", "{key}");
+        assert_null_field(runtime, "unusable_reason");
+        // The planted manifest has no `devel` field, which the CLI reads as
+        // a legacy install that included the toolchain.
+        assert_eq!(runtime["toolchain"], "included", "{key}");
+        let install_root = runtime["install_root"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{key} has no install_root:\n{listing:#}"));
+        assert_eq!(
+            Path::new(install_root),
+            planted_install_root(world, family),
+            "{key}"
+        );
+    }
 }
 
 #[then("the JSON marks the second runtime active and the first as the rollback target")]
@@ -980,13 +1088,113 @@ async fn json_lists_nothing(world: &mut E2eWorld) {
         "active_runtime_id",
         "active_runtime_key",
         "previous_runtime_key",
+        "active_problem",
     ] {
-        assert_eq!(
-            listing[unset],
-            serde_json::Value::Null,
-            "`{unset}` must be null, not a placeholder:\n{listing:#}"
+        assert_null_field(&listing, unset);
+    }
+    for path in ["registry", "marker"] {
+        assert!(
+            listing.get(path).is_some_and(serde_json::Value::is_string),
+            "`{path}` is a path even with nothing registered:\n{listing:#}"
         );
     }
+}
+
+/// Lists the same state as text and compares its `*`/`-` rows with the JSON
+/// flags just read, so the two forms are shown to agree, not assumed to.
+#[then("the text listing marks the same runtimes as the JSON")]
+async fn text_marks_match_json(world: &mut E2eWorld) {
+    let listing = listing_json(world);
+    let text = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    let marked = |glyph: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| line.trim_start().strip_prefix(&format!("{glyph} ")))
+            .filter_map(|row| row.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    };
+    let active = listed_keys_with(&listing, "active");
+    // Two empty lists agree too; this step is only evidence where something is
+    // active.
+    assert!(
+        !active.is_empty(),
+        "the JSON marks no runtime active, so there is nothing to compare:\n{listing:#}"
+    );
+    // The text has one marker column and gives it to `*` when a runtime is
+    // both active and the rollback target, so `-` shows only the others.
+    let rollback_only: Vec<String> = listed_keys_with(&listing, "rollback_target")
+        .into_iter()
+        .filter(|key| !active.contains(key))
+        .collect();
+    assert_eq!(marked("*"), active, "{text}");
+    assert_eq!(marked("-"), rollback_only, "{text}");
+}
+
+#[then("the JSON runtime list marks only the first runtime active")]
+async fn json_list_marks_first_active(world: &mut E2eWorld) {
+    let stdout = crate::run_rocm_ok(world, &["runtimes", "list", "--json"]);
+    let listing: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("not one JSON document ({error}):\n{stdout}"));
+    assert_eq!(
+        listed_keys_with(&listing, "active"),
+        [FIRST_KEY],
+        "{listing:#}"
+    );
+    assert_null_field(&listing, "active_problem");
+}
+
+/// `rocm examine` reports the active runtime through `active_runtime_root`,
+/// read from the same resolver the activation and uninstall commands use.
+#[then("examine reports the first runtime as the active one")]
+async fn examine_reports_first_active(world: &mut E2eWorld) {
+    let stdout = crate::run_rocm_ok(world, &["examine"]);
+    let root = planted_install_root(world, FIRST_FAMILY);
+    let reported = super::examine_steps::field_value(&stdout, "active_runtime_root")
+        .unwrap_or_else(|| panic!("examine resolved no active runtime:\n{stdout}"));
+    assert_eq!(Path::new(reported), root, "{stdout}");
+}
+
+#[then("the JSON reports the first runtime unusable because its folder is missing")]
+async fn json_reports_first_unusable(world: &mut E2eWorld) {
+    let listing = listing_json(world);
+    let runtime = listed_runtime(&listing, FIRST_KEY);
+    assert_eq!(runtime["status"], "unusable", "{listing:#}");
+    // The reason is prose for a person, not a code; it is the message
+    // activation refuses with, naming the folder that is gone.
+    let folder = planted_install_root(world, FIRST_FAMILY);
+    assert_eq!(
+        runtime["unusable_reason"],
+        format!("install root is missing: {}", folder.display()),
+        "{listing:#}"
+    );
+}
+
+#[then("the JSON reports the second runtime ready")]
+async fn json_reports_second_ready(world: &mut E2eWorld) {
+    let listing = listing_json(world);
+    let runtime = listed_runtime(&listing, SECOND_KEY);
+    assert_eq!(runtime["status"], "ready", "{listing:#}");
+    assert_null_field(runtime, "unusable_reason");
+}
+
+#[then("the JSON reports that the active runtime key has no registered runtime")]
+async fn json_reports_missing_active_manifest(world: &mut E2eWorld) {
+    let listing = listing_json(world);
+    assert_eq!(
+        listing["active_problem"],
+        serde_json::json!({"kind": "missing_manifest_for_key", "runtime_key": SECOND_KEY}),
+        "{listing:#}"
+    );
+    assert_eq!(listing["active_runtime_key"], SECOND_KEY, "{listing:#}");
+}
+
+#[then("the JSON marks no runtime active")]
+async fn json_marks_none_active(world: &mut E2eWorld) {
+    let listing = listing_json(world);
+    assert!(
+        listed_keys_with(&listing, "active").is_empty(),
+        "{listing:#}"
+    );
 }
 
 #[then("the CLI refuses and requires --yes")]

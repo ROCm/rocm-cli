@@ -559,10 +559,17 @@ pub(crate) fn current_runtime_manifest<'a>(
     config: &RocmCliConfig,
     manifests: &'a [InstalledRuntimeManifest],
 ) -> Option<&'a InstalledRuntimeManifest> {
+    // An exact key first: two installed keys can differ only in letter case,
+    // and the one the user activated by its exact key is the active one.
     if let Some(active_key) = config.active_runtime_key.as_deref()
         && let Some(manifest) = manifests
             .iter()
-            .find(|manifest| manifest.runtime_key.eq_ignore_ascii_case(active_key))
+            .find(|manifest| manifest.runtime_key == active_key)
+            .or_else(|| {
+                manifests
+                    .iter()
+                    .find(|manifest| manifest.runtime_key.eq_ignore_ascii_case(active_key))
+            })
     {
         return Some(manifest);
     }
@@ -572,6 +579,25 @@ pub(crate) fn current_runtime_manifest<'a>(
         [manifest] => Some(*manifest),
         _ => None,
     }
+}
+
+/// The `runtime_key`s of the runtime the CLI treats as active and of the one
+/// `rocm runtimes rollback` would select, by the functions those commands
+/// call ([`current_runtime_manifest`], [`select_runtime_manifest`]). Every view
+/// that marks the two (`rocm runtimes list`, the dash runtime manager) reads
+/// them from here, so none can disagree with what the commands act on.
+pub(crate) fn active_and_rollback_runtime_keys<'a>(
+    config: &RocmCliConfig,
+    manifests: &'a [InstalledRuntimeManifest],
+) -> (Option<&'a str>, Option<&'a str>) {
+    let active =
+        current_runtime_manifest(config, manifests).map(|manifest| manifest.runtime_key.as_str());
+    let rollback = config
+        .previous_runtime_key
+        .as_deref()
+        .and_then(|runtime_key| select_runtime_manifest(manifests, runtime_key).ok())
+        .map(|manifest| manifest.runtime_key.as_str());
+    (active, rollback)
 }
 
 pub(crate) fn default_runtime_id_matches<'a>(
@@ -665,8 +691,15 @@ pub(crate) fn select_runtime_manifest<'a>(
 pub(crate) fn runtime_usability_status(manifest: &InstalledRuntimeManifest) -> String {
     match validate_runtime_manifest_for_activation(manifest) {
         Ok(()) => "ready".to_owned(),
-        Err(error) => format!("unusable ({error})"),
+        Err(error) => unusable_status_text(&error.to_string()),
     }
+}
+
+/// How the text reports name a runtime activation would refuse, given the
+/// reason it would refuse it. `rocm runtimes list` prints the same words from
+/// the reason it also carries in its JSON.
+pub(crate) fn unusable_status_text(reason: &str) -> String {
+    format!("unusable ({reason})")
 }
 
 pub(crate) fn validate_runtime_manifest_for_activation(
