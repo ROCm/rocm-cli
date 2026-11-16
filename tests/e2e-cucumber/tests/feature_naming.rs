@@ -26,6 +26,9 @@ const FEATURE_KEYS: &[(&str, &str)] = &[
     ("bench.feature", "bench"),
     ("bootstrap.feature", "bootstrap"),
     ("chat.feature", "chat"),
+    // Not `update`: `update.feature` owns that key for `rocm update`'s runtime
+    // report, and this file is about rocm-cli's own releases.
+    ("cli_update.feature", "cli-update"),
     ("comfyui.feature", "comfyui"),
     ("config.feature", "config"),
     ("dash.feature", "dash"),

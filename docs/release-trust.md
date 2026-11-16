@@ -285,6 +285,27 @@ the override *logic* does not exist at all in a build without
 environment entirely and unconditionally returns the hardcoded default URL, so
 a stray environment variable can never redirect a production install.
 
+## rocm-cli Release Check Overrides
+
+A tagged release build looks up the latest rocm-cli release on GitHub to say
+when a newer one is published (see
+[cli_release_check.rs](../apps/rocm/src/cli_release_check.rs)). Two inputs
+change that, for fixture-server testing only, and only in builds compiled with
+the `e2e-test-hooks` Cargo feature:
+
+```text
+ROCM_CLI_RELEASE_CHECK_URL_OVERRIDE
+ROCM_CLI_RELEASE_CHECK_VERSION_OVERRIDE
+```
+
+The first replaces the URL of the "latest release" API; the second is the
+release version the running binary counts as, and a value that is not a version
+makes it count as no release. As with the ComfyUI override above, a build
+without `e2e-test-hooks` has no code that reads either variable: it always
+queries the hardcoded GitHub URL and takes its version from the build. The
+check only ever prints a notice and fills `rocm update`'s `cli:` line; it
+downloads and installs nothing, whatever the response says.
+
 ## Dashboard Test Clock File
 
 `rocm dash` checks for one test-only input that, unlike the override above, is

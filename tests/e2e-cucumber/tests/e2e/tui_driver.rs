@@ -220,7 +220,7 @@ impl TuiSession {
         args: &[&str],
         extra_env: &[(&str, &str)],
     ) -> Result<Self, String> {
-        Self::spawn_binary_with_env(world, crate::rocm_binary(), args, extra_env, None)
+        Self::spawn_binary_with_env(world, crate::rocm_binary(), args, extra_env, &[], None)
     }
 
     /// Like [`spawn`](Self::spawn), but spawned with `dir` as the child's
@@ -239,7 +239,7 @@ impl TuiSession {
     /// dash-25); its Configure-path sibling does the same only when nothing
     /// is already staged.
     pub fn spawn_in(world: &E2eWorld, args: &[&str], dir: &Path) -> Result<Self, String> {
-        Self::spawn_binary_with_env(world, crate::rocm_binary(), args, &[], Some(dir))
+        Self::spawn_binary_with_env(world, crate::rocm_binary(), args, &[], &[], Some(dir))
     }
 
     /// Spawn a specific `rocm` binary under a fresh PTY.
@@ -252,17 +252,38 @@ impl TuiSession {
         binary: impl AsRef<std::ffi::OsStr>,
         args: &[&str],
     ) -> Result<Self, String> {
-        Self::spawn_binary_with_env(world, binary, args, &[], None)
+        Self::spawn_binary_with_env(world, binary, args, &[], &[], None)
     }
 
-    /// Backing implementation of [`spawn_binary`] / [`spawn_with_env`]: spawn
-    /// `binary <args>` under a PTY with the isolated environment, then overlay
-    /// `extra_env` on the child.
+    /// As [`spawn_binary`](Self::spawn_binary), but without each of `unset` in
+    /// the environment the child inherits from this harness.
+    ///
+    /// For a scenario whose subject a variable the developer's shell or a lane
+    /// exports would decide, such as the startup-check opt-out
+    /// `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK` in `cli_update_steps.rs`. Only
+    /// the inherited value is removed: the scenario's isolation and
+    /// `world.command_env` are applied afterwards, so a Given step can still
+    /// set the variable on purpose.
+    pub fn spawn_binary_without_inherited(
+        world: &E2eWorld,
+        binary: impl AsRef<std::ffi::OsStr>,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        unset: &[&str],
+    ) -> Result<Self, String> {
+        Self::spawn_binary_with_env(world, binary, args, extra_env, unset, None)
+    }
+
+    /// Backing implementation of [`spawn_binary`] / [`spawn_with_env`] /
+    /// [`spawn_binary_without_inherited`]: spawn `binary <args>` under a PTY
+    /// with the isolated environment, less the inherited `unset` variables,
+    /// then overlay `extra_env` on the child.
     fn spawn_binary_with_env(
         world: &E2eWorld,
         binary: impl AsRef<std::ffi::OsStr>,
         args: &[&str],
         extra_env: &[(&str, &str)],
+        unset: &[&str],
         cwd: Option<&Path>,
     ) -> Result<Self, String> {
         let pair = native_pty_system()
@@ -294,6 +315,11 @@ impl TuiSession {
         // shared libraries, so the two spawn paths behave identically.
         for (key, value) in std::env::vars_os() {
             cmd.env(key, value);
+        }
+        // Removed after the copy above, not skipped in it: `CommandBuilder::new`
+        // starts from this process's environment too.
+        for key in unset {
+            cmd.env_remove(key);
         }
         for (key, value) in world.isolate_env().into_iter().chain(world.pty_env()) {
             cmd.env(key, value);

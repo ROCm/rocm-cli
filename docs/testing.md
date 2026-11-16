@@ -3325,8 +3325,14 @@ cargo test -p rocm --bin rocm render_update_text_reports_all_update_surfaces
 ```
 
 `rocm update` must report runtime checks plus CLI, engine, and model-recipe
-surfaces honestly. `rocm update --apply` remains runtime-only until production
-metadata feeds exist for the other surfaces.
+surfaces honestly. The test renders the report through `render_update_text_with`
+with the `cli:` line of a build that is not a release, so it never reaches the
+network; which `cli_release=` value a release build reports is pinned by the
+tests in [cli_release_check.rs](../apps/rocm/src/cli_release_check.rs), and the
+real report's line by scenarios `update-01` and `cli-update-08` (see
+[rocm-cli Release Notice](#rocm-cli-release-notice)). `rocm update --apply`
+remains runtime-only: rocm-cli itself is updated by re-running its installer,
+and the engine and recipe surfaces have no production metadata feeds yet.
 
 A check changes nothing, and that includes Python. Reading the index for a wheel
 runtime needs the interpreter's wheel tag. A runtime that records a usable Python
@@ -3838,6 +3844,69 @@ toolchain, so install the runtime with `rocm install sdk --devel` (see
 [vllm.md](vllm.md)).
 On native Windows this script prints a JSON skip result; run it from WSL/Linux
 for live ROCm GPU acceptance.
+
+## rocm-cli Release Notice
+
+A tagged release build checks whether a newer rocm-cli release is published
+and, after a command that succeeded in a terminal, says so on stderr; `rocm
+update` reports the same on its `cli:` line
+(`cli_release=newer|current|ahead|unknown|not_a_release`). The logic, its
+gates and its bounds are in
+[cli_release_check.rs](../apps/rocm/src/cli_release_check.rs):
+
+```bash
+cargo test -p rocm --bin rocm cli_release_check
+```
+
+Those tests cover which builds count as a release, the gates (excluded
+commands, the `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK` opt-out, a stderr that is
+not a terminal), the once-a-day check and notice intervals, the installer
+command the notice names (held equal to the README's by
+`installer_commands_match_the_readme`), and the bounds on what the check adds
+after a command: a fetch slower than its bound is dropped, and a record save
+slower than its bound does not cost the notice, while one that fails withholds
+it so an unwritable cache cannot repeat it on every command. The record is
+written without a flush to disk (`write_cache_file_atomically` in
+[atomic_write.rs](../crates/rocm-core/src/atomic_write.rs)): a thread blocked in
+a flush keeps the process from exiting until the flush returns, and on a busy
+disk one was seen to take over ten seconds, and once long enough for
+`rocm version` in a cli-update scenario to hit its 30-second limit. No unit
+test can see that a write skipped its flush; `strace -f -e trace=fsync` on
+those scenarios shows it.
+
+The scenarios are in
+[cli_update.feature](../tests/e2e-cucumber/features/cli_update.feature), with
+steps in [cli_update_steps.rs](../tests/e2e-cucumber/tests/e2e/cli_update_steps.rs):
+
+```bash
+cargo xtask e2e -- -n "cli-update-"
+```
+
+They need the `rocm/e2e-test-hooks` build `cargo xtask e2e` makes, because the
+e2e binary is not a tagged release. That build reads two variables production
+builds ignore:
+
+- `ROCM_CLI_RELEASE_CHECK_VERSION_OVERRIDE` — the release version the binary
+  counts as. A value that is not a version makes it count as no release.
+- `ROCM_CLI_RELEASE_CHECK_URL_OVERRIDE` — the URL of the "latest release" API,
+  pointed at a loopback stand-in that counts the requests it answers.
+
+The harness gives every scenario a non-version
+`ROCM_CLI_RELEASE_CHECK_VERSION_OVERRIDE` (`isolate_env` in
+[e2e.rs](../tests/e2e-cucumber/tests/e2e.rs)), so on a run of a release tag no
+other scenario looks the release up on GitHub or shows the notice, and
+`update-01` still sees `cli_release=not_a_release`; the `cli-update` steps set a
+real version over it. They run on the mock lane ("E2E tests", Linux) on every
+pull request, with no GPU and no network. The scenarios that need a terminal
+run under a pseudo-terminal and are `@requires-os:linux`; cli-update-06 (output
+captured by a script) and cli-update-08 (`rocm update`) carry no OS tag, so a
+Windows lane that runs the full suite runs them too.
+
+One lane is not covered by that override: the Windows "Acceptance install
+lifecycle" step in CI runs a binary built without the hooks, so on a release
+tag it is a real release that ignores the override. A scenario on that lane
+that runs `rocm` in a terminal, or runs `rocm update`, looks the latest release
+up on GitHub there.
 
 ## The Serve Reuse Exemption From The No-GPU Refusal
 

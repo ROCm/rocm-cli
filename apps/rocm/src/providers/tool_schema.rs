@@ -136,7 +136,7 @@ pub(super) fn rocm_openai_tool_definitions() -> Vec<serde_json::Value> {
         ),
         rocm_openai_tool(
             "update_check",
-            "Check whether ROCm CLI knows about newer TheRock runtime versions.",
+            "Check for newer TheRock runtime versions and whether a newer rocm-cli release is published (`rocm update`). Read-only.",
             serde_json::json!({
                 "type": "object",
                 "properties": {},

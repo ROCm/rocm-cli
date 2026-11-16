@@ -151,6 +151,37 @@ directory is on your `PATH`. That is `~/.local/bin` on Linux,
 `%USERPROFILE%\.local\bin` on Windows, or the folder you set with
 `ROCM_CLI_INSTALL_DIR`.
 
+### Newer release notice
+
+A release build of ROCm CLI checks whether a newer ROCm CLI release is
+published, at most once a day. When one is, a command that succeeds in a
+terminal ends with a notice on stderr that names the newer release, the
+release you have, and its release notes, at most once a day for that release.
+To update, re-run the installer you installed with:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ROCm/rocm-cli/main/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/ROCm/rocm-cli/main/install.ps1 | iex
+```
+
+When the installer placed `rocm` somewhere other than `~/.local/bin`, the
+notice gives the command with that folder as `ROCM_CLI_INSTALL_DIR`. The
+notice never updates anything itself.
+
+The check waits about two seconds at most for GitHub, and a failed check is
+silent. It is skipped for builds from a branch, when stderr is not a terminal
+(a script capturing the output), and for `rocm update`, `rocm bootstrap`,
+`rocm completions`, and `rocm uninstall`. `rocm update` reports the same check
+on its `cli:` line instead.
+
+To turn the check off, set `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK` to any
+value. This also turns off the background check for ROCm runtime updates that
+commands run while a ROCm runtime is installed. `rocm update` still checks
+both when you run it.
+
 ## Build from source
 
 Building requires [Rust](https://rustup.rs/); the pinned toolchain in
@@ -780,7 +811,10 @@ old date is a hint to look at the driver, not a finding that it is broken. See
 
 #### Updates
 
-`update` checks for a newer ROCm package.
+`update` checks for a newer ROCm package. Its report also says, on its `cli:`
+line, whether a newer ROCm CLI release is published; `--apply` never updates
+ROCm CLI itself, which is updated by re-running the installer (see
+[Newer release notice](#newer-release-notice)).
 
 | Flag | Description |
 | --- | --- |

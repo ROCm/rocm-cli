@@ -61,6 +61,7 @@ use self::source::{
 pub(crate) use self::update::{
     RuntimeUpdatePlan, maybe_refresh_startup_update_check, recorded_python_version,
     render_update_json, render_update_report, runtime_update_check, runtime_update_plan,
+    startup_update_check_disabled,
 };
 pub(crate) use self::version::runtime_version_display;
 use self::version::{

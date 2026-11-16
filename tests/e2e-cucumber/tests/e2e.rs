@@ -23,6 +23,7 @@ mod e2e {
     pub mod bench_steps;
     pub mod bootstrap_steps;
     pub mod chat_steps;
+    pub mod cli_update_steps;
     pub mod comfyui_steps;
     pub mod config_steps;
     pub mod dash_steps;
@@ -240,6 +241,11 @@ pub struct E2eWorld {
     /// local webhook it listens on. Held here so `Drop` can kill and reap it
     /// whatever the scenario's outcome.
     pub automation_daemon: Option<e2e::automations_steps::AutomationDaemon>,
+    /// The rocm-cli release a `cli-update` scenario set up: the stand-in for
+    /// the published-release API with its request count, and the installed
+    /// copy of the binary. Held here so the stand-in keeps answering for the
+    /// whole scenario and stops when the World drops.
+    pub cli_release: Option<e2e::cli_update_steps::CliRelease>,
 }
 
 /// One scenario's resolved expectation plus the identity needed to report it.
@@ -409,6 +415,7 @@ impl Default for E2eWorld {
             recorded_descendant: None,
             dash_report_refused: None,
             automation_daemon: None,
+            cli_release: None,
         }
     }
 }
@@ -501,6 +508,21 @@ impl E2eWorld {
             env.push(("ROCM_CLI_VLLM_READY_TIMEOUT_SECS", secs.to_string().into()));
             env.push(("ROCM_CLI_AIM_READY_TIMEOUT_SECS", secs.to_string().into()));
         }
+        // On a run of a release tag the binary under test is a release, so
+        // every command in a terminal would look the latest rocm-cli release
+        // up on GitHub, and `rocm update` would too: up to two seconds of real
+        // network per command, a notice on screens other scenarios read, and a
+        // `cli:` line that differs from a branch build's. A value that is not a
+        // version makes the `e2e-test-hooks` build count as no release at all,
+        // so every lane sees what a branch build does. `cli_update.feature`
+        // sets a real version through `command_env`, which is applied after
+        // this. Not the opt-out `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK`: that
+        // also turns off the runtime startup check, and leaves `rocm update`'s
+        // lookup on.
+        env.push((
+            "ROCM_CLI_RELEASE_CHECK_VERSION_OVERRIDE",
+            NOT_A_RELEASE_VERSION.into(),
+        ));
         env
     }
 
@@ -1411,6 +1433,11 @@ fn load_expectations() -> e2e_cucumber::expectation::Expectations {
     e2e_cucumber::expectation::Expectations::parse(&text)
         .unwrap_or_else(|e| panic!("failed to parse expectations.toml: {e}"))
 }
+
+/// What [`E2eWorld::isolate_env`] gives `ROCM_CLI_RELEASE_CHECK_VERSION_OVERRIDE`
+/// so the binary under test counts as no rocm-cli release: anything that does
+/// not parse as a version.
+const NOT_A_RELEASE_VERSION: &str = "not-a-release";
 
 /// Stack for the thread that drives the whole suite.
 ///

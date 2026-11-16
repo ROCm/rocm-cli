@@ -578,6 +578,40 @@ mod tests {
     }
 
     #[test]
+    fn the_cli_release_line_is_not_read_as_a_runtime_update() {
+        // `rocm update`'s `cli:` line reports the published rocm-cli release
+        // (`cli_release_check::render_report_line` in apps/rocm). A newer CLI
+        // is not a ROCm runtime update, so none of its values may flip the
+        // watcher's status or its notify flag.
+        for line in [
+            "cli: installed=0.2.1 latest=0.3.0 cli_release=newer reason=a newer rocm-cli release is published; re-run the rocm-cli installer to update (release notes: https://github.com/ROCm/rocm-cli/releases/tag/v0.3.0)",
+            "cli: installed=0.3.0 latest=0.3.0 cli_release=current reason=this is the latest published rocm-cli release",
+            "cli: installed=0.3.0 latest=0.2.0 cli_release=ahead reason=this build is newer than the latest published rocm-cli release",
+            "cli: installed=0.3.0 cli_release=unknown reason=could not check for a newer rocm-cli release: failed to query",
+            "cli: installed=0.0.0-dev cli_release=not_a_release reason=this build is not a tagged rocm-cli release, so it is not compared with published releases",
+        ] {
+            let value = sandbox_check_updates_value(CommandCapture::from_text(
+                vec!["rocm".to_owned(), "update".to_owned()],
+                0,
+                format!(
+                    "update\n  managed runtimes: none\n  update_surfaces:\n    {line}\n    runtimes: status=none_configured reason=x\n"
+                ),
+                String::new(),
+            ));
+            assert_eq!(
+                value.get("status").and_then(Value::as_str),
+                Some("checked"),
+                "{line}"
+            );
+            assert_eq!(
+                value.get("update_available").and_then(Value::as_bool),
+                Some(false),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn sandbox_driver_plan_value_is_read_only_and_preserves_output() {
         let value = sandbox_driver_plan_value(CommandCapture::from_text(
             vec![

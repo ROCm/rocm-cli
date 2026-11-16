@@ -59,6 +59,10 @@
 //!   `config.json`, say — has its *target* replaced through
 //!   [`write_file_atomically`], so the link survives. A link loop is an error.
 //!
+//! [`write_cache_file_atomically`] is the same write with neither flush, for a
+//! cache that may be lost on a power failure but must not make a command wait
+//! for the disk.
+//!
 //! This makes each file individually atomic. It does not serialize a
 //! read-modify-write across processes: two writers that each read, change and
 //! write the same file are still last-writer-wins.
@@ -228,6 +232,30 @@ pub fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
         |attempt| OsString::from(format!("{temp_id}-{attempt}")),
         || {},
     )
+}
+
+/// [`write_file_atomically`] without either flush, for a cache whose loss only
+/// costs recomputing it.
+///
+/// Still atomic — a reader finds the old complete file or the new one — and it
+/// keeps the permission bits and follows symbolic links as
+/// [`write_file_atomically`] does, but it is not durable: a power loss soon
+/// after can leave the old file, or an empty one, under the name, so the
+/// reader must treat an unreadable file as absent. The point is that it never
+/// waits for the disk. A flush can stall for many seconds behind other
+/// writeback on a busy disk, and a thread blocked in one cannot be abandoned:
+/// the process cannot exit until the flush returns. Use it for a file written
+/// on the way out of a command, where that wait would be the user's.
+pub fn write_cache_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let path = resolve_symlink_target(path)?;
+    let temp_id = process_temp_id();
+    let tmp = stage_file_for_atomic_publish_with_writer(
+        &path,
+        bytes,
+        |attempt| OsString::from(format!("{temp_id}-{attempt}")),
+        Write::write_all,
+    )?;
+    publish_staged_file_with_dir_sync(&tmp, &path, publish_temp_file, |_| {})
 }
 
 /// [`write_file_atomically`] with test seams for the temp name and publish point.
@@ -1538,6 +1566,43 @@ mod tests {
         assert_eq!(config_names, ["config.json"]);
         assert_eq!(hop_names, ["hop.json"]);
         assert_eq!(dotfiles_names, ["rocm-config.json"]);
+    }
+
+    /// The cache writer replaces the file the way the durable one does: the
+    /// new contents under the name, the old permission bits kept, a link's
+    /// target replaced rather than the link, and no temp file left behind.
+    #[cfg(unix)]
+    #[test]
+    fn write_cache_file_atomically_replaces_like_the_durable_writer() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = scratch_dir("cache-write");
+        let target = root.join("real").join("record.json");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = root.join("record.json");
+        symlink(&target, &link).unwrap();
+        let fresh = root.join("missing").join("fresh.json");
+
+        write_cache_file_atomically(&link, b"new").unwrap();
+        write_cache_file_atomically(&fresh, b"first").unwrap();
+
+        let link_kept = fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink();
+        let target_contents = fs::read(&target).unwrap();
+        let target_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        let real_names = names_in(target.parent().unwrap());
+        let fresh_contents = fs::read(&fresh).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(link_kept, "the link was replaced by a file");
+        assert_eq!(target_contents, b"new");
+        assert_eq!(target_mode, 0o600);
+        assert_eq!(real_names, ["record.json"]);
+        assert_eq!(fresh_contents, b"first");
     }
 
     /// A link loop is an error, not a hang, and writes nothing.

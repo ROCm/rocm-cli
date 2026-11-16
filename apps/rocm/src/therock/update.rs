@@ -689,7 +689,9 @@ fn maybe_refresh_startup_update_check_at(
     Ok(Some(record))
 }
 
-fn startup_update_check_disabled() -> bool {
+/// The opt-out shared by this runtime check and the rocm-cli release notice
+/// (`cli_release_check`): any value, including empty, disables both.
+pub(crate) fn startup_update_check_disabled() -> bool {
     std::env::var_os("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK").is_some()
 }
 

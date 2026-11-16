@@ -390,6 +390,8 @@ echo \"Summarize this\" | rocm chat --provider anthropic")]
     /// Check for a newer ROCm package and optionally install it.
     ///
     /// Without --apply or --dry-run, only reports whether an update is available.
+    /// The report also says whether a newer rocm-cli release is published;
+    /// rocm-cli itself is updated by re-running its installer, not by --apply.
     /// Pass --dry-run to preview what --apply would do, --apply to install it, and
     /// add --activate to make the new install the default afterward.
     #[command(after_help = "EXAMPLES:\n  \

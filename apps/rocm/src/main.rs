@@ -20,6 +20,7 @@ mod cli;
 mod cli_args;
 mod cli_audit;
 mod cli_progress;
+mod cli_release_check;
 mod cli_report;
 mod comfyui;
 mod config_cmd;
@@ -314,8 +315,10 @@ fn run() -> Result<()> {
     maybe_migrate_legacy_dashboard_config();
     maybe_notice_legacy_uv_cache();
 
+    // Bare `rocm` and freeform requests are not parsed `Command`s; both take
+    // the release notice (`cli_release_check::applies_to` decides the rest).
     if raw_args.is_empty() {
-        return launch_default();
+        return cli_release_check::with_release_notice(true, launch_default);
     }
 
     let freeform_invocation = parse_freeform_invocation(&raw_args);
@@ -328,10 +331,12 @@ fn run() -> Result<()> {
         if let Some(err) = command_invocation_error(&freeform_invocation.request_args) {
             return Err(clap_exit_code(err));
         }
-        return run_freeform(
-            freeform_invocation.request_args.join(" "),
-            freeform_invocation.approve,
-        );
+        return cli_release_check::with_release_notice(true, || {
+            run_freeform(
+                freeform_invocation.request_args.join(" "),
+                freeform_invocation.approve,
+            )
+        });
     }
     if freeform_invocation.approve {
         bail!(
@@ -339,7 +344,9 @@ fn run() -> Result<()> {
         );
     }
 
-    dispatch(parse_cli()?)
+    let cli = parse_cli()?;
+    let applies = cli_release_check::applies_to(cli.command.as_ref());
+    cli_release_check::with_release_notice(applies, || dispatch(cli))
 }
 
 /// Build the root `rocm` command with its top-level subcommands ordered

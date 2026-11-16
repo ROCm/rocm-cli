@@ -49,6 +49,7 @@ rocmd = { path = "../rocmd" }
 rocm-engine-vllm = { path = "../../engines/vllm" }
 rocm-engine-aim = { path = "../../engines/aim" }
 rpassword.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

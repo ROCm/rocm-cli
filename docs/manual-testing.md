@@ -1835,3 +1835,43 @@ HSA_OVERRIDE_GFX_VERSION=11.0.0 rocm diagnose --json
 
 The e2e scenarios `diagnose-62`, `diagnose-63` and `diagnose-64` run these three
 checks on every lane.
+
+## 15. Newer rocm-cli Release Notice
+
+The notice only appears on a tagged release build, which a branch build is
+not. Use one of:
+
+- a build of a release tag, with a newer release published, or
+- a build with the e2e hooks, pretending to be an older release:
+
+  ```bash
+  cargo build --release -p rocm --features rocm/e2e-test-hooks
+  export ROCM_CLI_RELEASE_CHECK_VERSION_OVERRIDE=0.0.1
+  ```
+
+  Leave `ROCM_CLI_RELEASE_CHECK_URL_OVERRIDE` unset to query GitHub, or point it
+  at a server that answers `{"tag_name": "v9.9.9"}` to choose the latest
+  release yourself.
+
+Use a scratch cache folder so the once-a-day record starts empty
+(`export ROCM_CLI_CACHE_DIR=$(mktemp -d)`) and make sure
+`ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK` is not set. Then, in a terminal:
+
+1. `rocm version` prints its usual output, then a notice on stderr naming the
+   newer release, this one, and the release notes URL. A binary the installer
+   placed (a `.rocm-cli-manifest` beside it) also gets the installer command,
+   with `ROCM_CLI_INSTALL_DIR` set when it is not in `~/.local/bin`; the
+   command must be one you can paste and run. The binary under `target/` has
+   no manifest, so it names the release notes only.
+2. Run `rocm version` again: no notice, and, with your own server, no new
+   request to it.
+3. `rocm version 2>&1 | cat`: no notice, because stderr is not a terminal.
+4. `rocm completions bash`: no notice.
+5. `rocm update`: the `cli:` line reads
+   `cli: installed=0.0.1 latest=… cli_release=newer reason=…`, and the line
+   has no `status=` token.
+6. With `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK=1` and a fresh cache folder,
+   `rocm version` prints no notice and makes no request.
+7. Point `ROCM_CLI_RELEASE_CHECK_URL_OVERRIDE` at a port nothing listens on,
+   with a fresh cache folder: `rocm version` prints its usual output and nothing
+   about the check, and returns within about two seconds of its output.

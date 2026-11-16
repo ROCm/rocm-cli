@@ -4,7 +4,8 @@
 
 //! `rocm update`'s own handler (`update`) and its rendering and activation
 //! logic: the read-only status report (`render_update_text`,
-//! `append_update_surfaces`), the predicate deciding whether `update` should
+//! `append_update_surfaces`, whose `cli:` line is
+//! `cli_release_check::report_line`'s), the predicate deciding whether `update` should
 //! route into the mutating path instead of that report
 //! (`update_should_preview_or_apply`), applying a runtime update
 //! (`apply_runtime_update`, `append_update_activate_summary`), and the
@@ -176,18 +177,26 @@ pub(crate) fn update(
 }
 
 pub(crate) fn render_update_text(paths: &AppPaths) -> Result<String> {
+    render_update_text_with(paths, crate::cli_release_check::report_line)
+}
+
+/// [`render_update_text`] with the `cli:` line's source passed in, so a unit
+/// test can render the report without `report_line` querying the published
+/// release, as it does on a tagged release build.
+fn render_update_text_with(
+    paths: &AppPaths,
+    cli_line: impl FnOnce(&AppPaths) -> String,
+) -> Result<String> {
     let mut output = therock::render_update_report(paths)?;
-    append_update_surfaces(&mut output);
+    append_update_surfaces(&mut output, &cli_line(paths));
     Ok(output)
 }
 
-fn append_update_surfaces(output: &mut String) {
+/// `cli_line` is `cli_release_check::report_line`'s, which checks the published
+/// rocm-cli release; it carries no `status=` token (see that module).
+fn append_update_surfaces(output: &mut String, cli_line: &str) {
     let _ = writeln!(output, "  update_surfaces:");
-    let _ = writeln!(
-        output,
-        "    cli: installed={} status=not_configured reason=repository-owned CLI update feed is not published yet",
-        crate::cli_version_number()
-    );
+    let _ = writeln!(output, "    {cli_line}");
     let engine_ids = engine_inventory()
         .iter()
         .map(|(engine, _)| *engine)
@@ -240,7 +249,7 @@ fn append_update_surfaces(output: &mut String) {
     );
     let _ = writeln!(
         output,
-        "  note: `rocm update --apply` applies runtime updates only; CLI, engine, and recipe update feeds require published metadata before they can mutate state"
+        "  note: `rocm update --apply` applies runtime updates only; rocm-cli itself is updated by re-running its installer, and engine and recipe update feeds require published metadata before they can mutate state"
     );
 }
 
@@ -563,7 +572,14 @@ mod tests {
     fn render_update_text_reports_all_update_surfaces() -> Result<()> {
         let (root, paths) = test_paths("update-surfaces");
 
-        let rendered = render_update_text(&paths)?;
+        // The `cli:` line of a build that is not a release, whatever this test
+        // binary is: on a tagged build `report_line` would query the published
+        // release over the network. That the real report carries
+        // `report_line`'s line is scenario update-01 (`cli_release=not_a_release`
+        // from the e2e binary) and cli-update-08 (`cli_release=newer`).
+        let rendered = render_update_text_with(&paths, |_| {
+            crate::cli_release_check::not_a_release_report_line()
+        })?;
         fs::remove_dir_all(root).ok();
 
         assert!(rendered.contains("update_surfaces:"));
@@ -573,15 +589,19 @@ mod tests {
         let installed = crate::cli_version_number();
         assert!(!installed.contains(' '), "{installed}");
         assert!(crate::cli_version_string().starts_with(&installed));
+        // Which `cli_release=` value a release build reports, and that the line
+        // never carries a `status=` token, is `cli_release_check`'s tests.
         assert!(
-            rendered.contains(&format!("cli: installed={installed} status=not_configured")),
+            rendered.contains(&format!("    cli: installed={installed} ")),
             "{rendered}"
         );
-        assert!(rendered.contains("status=not_configured"));
+        assert!(rendered.contains(" cli_release="), "{rendered}");
+        assert!(!rendered.contains("status=not_configured"), "{rendered}");
         assert!(rendered.contains("engines: status=package_managed"));
         assert!(rendered.contains("model_recipes: status="));
         assert!(rendered.contains("runtimes: status=none_configured"));
         assert!(rendered.contains("`rocm update --apply` applies runtime updates only"));
+        assert!(rendered.contains("rocm-cli itself is updated by re-running its installer"));
         Ok(())
     }
 

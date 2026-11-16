@@ -2,16 +2,19 @@ Feature: Update report
 
   # `rocm update` (with no arguments) prints an update report: which managed
   # runtimes have updates, plus the status of each update feed (CLI, engines,
-  # model recipes, runtimes). The walkthrough verified it correctly distinguishes
-  # published feeds from not-configured ones, but nothing pinned it. Run with no
-  # managed runtimes so the report needs no network — mock lane, every PR.
+  # model recipes, runtimes). The walkthrough verified it tells the feeds apart,
+  # but nothing pinned it. Run with no managed runtimes so the report needs no
+  # network — mock lane, every PR. The e2e binary counts as no tagged release
+  # (the harness says so even on a release-tag run), so its CLI line says it is
+  # not compared with published releases and does not query them;
+  # `cli_update.feature` covers that line for a release.
 
   @id:update-report-distinguishes-feed-status
-  Scenario: update-01 - The update report distinguishes configured from not-configured feeds
+  Scenario: update-01 - The update report states each update feed's own status
     Given a machine with no managed runtimes
     When the user checks for updates
     Then the report shows there are no managed runtimes to update
-    And it reports each update feed's status, marking unpublished feeds as not configured
+    And it reports each update feed's status on that feed's own line
 
   @id:update-json-reports-empty-runtimes
   Scenario: update-02 - The machine-readable update check reports an empty runtimes array

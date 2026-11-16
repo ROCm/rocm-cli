@@ -1143,11 +1143,11 @@ update
   managed runtimes: none
   next step: run `rocm install sdk --channel release --dry-run` to resolve a TheRock runtime
   update_surfaces:
-    cli: installed=0.0.0-dev status=not_configured reason=repository-owned CLI update feed is not published yet
+    cli: installed=0.0.0-dev cli_release=not_a_release reason=this build is not a tagged rocm-cli release, so it is not compared with published releases
     engines: status=package_managed packaged=[lemonade,vllm] reason=first-party engine binaries update with the rocm-cli package; data-dir plugins are user-managed
     model_recipes: status=built_in count=13 reason=external signed recipe index is not configured
     runtimes: status=none_configured reason=TheRock runtime update checks above are the only live update checks in this build
-  note: `rocm update --apply` applies runtime updates only; CLI, engine, and recipe update feeds require published metadata before they can mutate state
+  note: `rocm update --apply` applies runtime updates only; rocm-cli itself is updated by re-running its installer, and engine and recipe update feeds require published metadata before they can mutate state
 ";
 
     fn report(status: &str, channel: &str) -> String {
@@ -2016,7 +2016,12 @@ message=connect timed out after 30 s";
             .is_none(),
             "the update_surfaces summary must not parse as an installed runtime"
         );
-        assert!(RuntimeLine::parse("    cli: installed=0.1.0 status=not_configured").is_none());
+        for cli_line in [
+            "    cli: installed=0.0.0-dev cli_release=not_a_release reason=not a release",
+            "    cli: installed=0.2.1 latest=0.3.0 cli_release=newer reason=re-run the installer",
+        ] {
+            assert!(RuntimeLine::parse(cli_line).is_none(), "{cli_line}");
+        }
         // …and end to end, the real empty report still resolves to a cold install.
         assert_eq!(decide(EMPTY, "release", None), Decision::Install);
     }

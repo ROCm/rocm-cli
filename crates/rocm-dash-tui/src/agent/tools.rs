@@ -395,8 +395,9 @@ rocm_read_tool!(
 rocm_read_tool!(
     UpdateCheckRocmTool,
     "update_check",
-    "Check for an available rocm-cli update (current vs latest version). \
-     Read-only — does not install anything.",
+    "Check for newer TheRock ROCm runtime versions and whether a newer \
+     rocm-cli release is published (`rocm update`). Read-only — does not \
+     install anything.",
     { "type": "object", "properties": {} }
 );
 rocm_read_tool!(
