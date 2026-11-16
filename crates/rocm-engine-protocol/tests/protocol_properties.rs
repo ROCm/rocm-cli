@@ -226,6 +226,7 @@ fn detect_response_strategy() -> impl Strategy<Value = DetectResponse> {
                     tool_calling,
                     quantized_models,
                     reasoning_parser,
+                    tasks: vec![rocm_engine_protocol::ModelTask::Chat],
                 },
                 notes,
             },
@@ -545,6 +546,10 @@ proptest! {
             Just(DevicePolicy::GpuPreferred),
             Just(DevicePolicy::CpuOnly),
         ]),
+        task in prop_oneof![
+            Just(rocm_engine_protocol::ModelTask::Chat),
+            Just(rocm_engine_protocol::ModelTask::Transcription),
+        ],
     ) {
         let request = LaunchRequest {
             service_id: "svc".to_owned(),
@@ -557,6 +562,7 @@ proptest! {
             endpoint_mode: None,
             engine_recipe: None,
             gpu_selection: selection.clone(),
+            task,
         };
         let encoded = serde_json::to_string(&request).expect("encode");
         let decoded: LaunchRequest = serde_json::from_str(&encoded).expect("decode");
@@ -564,6 +570,8 @@ proptest! {
         prop_assert_eq!(decoded.port, port);
         prop_assert_eq!(decoded.gpu_selection, selection);
         prop_assert_eq!(decoded.device_policy, device_policy);
+        // The task survives too; chat travels as an absent field.
+        prop_assert_eq!(decoded.task, task);
     }
 
     /// A request envelope decodes exactly when its method is one of the

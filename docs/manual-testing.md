@@ -489,6 +489,36 @@ promise on the Windows GPU lane with whatever driver that machine has. Only the
 old-driver branch needs this manual check: it needs a machine whose display
 driver is dated before 27 July 2023. The logic is also covered by unit tests.
 
+### Speech-to-text on Lemonade
+
+Serve the smallest Whisper model and transcribe a recording through the
+endpoint the summary prints:
+
+```powershell
+rocm serve whisper-tiny
+curl.exe http://127.0.0.1:11435/v1/audio/transcriptions -F model=Whisper-Tiny -F file=@recording.wav
+rocm services
+```
+
+Expected result:
+
+- The summary's `endpoint` row ends in `/v1/audio/transcriptions` and a `task`
+  row says `speech-to-text`; there are no time-to-first-token or throughput rows.
+- The `curl` call returns JSON whose `text` is the recording's words.
+- `rocm services` lists the server with `task: speech-to-text`, its base
+  `endpoint`, and a `speech-to-text endpoint` line with the same transcription
+  URL as the summary.
+- `rocm chat --provider local --model Whisper-Tiny --prompt hi` is refused and
+  says the model is a speech-to-text model; no chat request is sent to the server.
+- `rocm serve whisper-tiny --engine vllm` is refused before any GPU check and
+  names `rocm serve whisper-tiny --engine lemonade`.
+
+Confirm the GPU did the work by watching GPU utilization (`amd-smi metric` on
+Linux, Task Manager's GPU graph on Windows) while transcribing a recording of a
+minute or more. Do not rely on the `device` field of Lemonade's own
+`/api/v1/health`: Lemonade 11.5.1 derives it from the backend name and reports
+a ROCm Whisper model as `cpu`.
+
 ## 4. Local Server Records
 
 After a managed or foreground serve attempt, inspect local server records:
@@ -970,6 +1000,9 @@ Expected result:
   `POST /v1/chat/completions`, "Try it out" then "Execute" returns a chat
   completion from the served model; the example body already names that model.
 - The page loads with the network disconnected (the docs need no CDN).
+- For a speech-to-text server (`rocm serve whisper`), the page lists
+  `POST /v1/audio/transcriptions` and no chat routes; choosing a WAV file under
+  "Try it out" and pressing "Execute" returns its transcript.
 - For a server started with `--require-api-key` (an endpoint key), "Execute"
   is refused until the key is entered under "Authorize".
 - With a second `rocm services docs` already holding port 11430, a new one

@@ -564,6 +564,25 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         host_gpu_summary.as_ref(),
     );
     let selected_engine = serve_engine.engine.clone();
+    // A model outside the catalog keeps the behaviour it always had: it is
+    // served, and probed, as a chat model.
+    let task = shared_recipe
+        .as_ref()
+        .map(ModelRecipeRecord::model_task)
+        .transpose()?
+        .unwrap_or_default();
+    // Before the GPU gate and any engine preparation, so a speech-to-text model
+    // sent to an engine that cannot serve one fails with the reason on every
+    // host — not with a GPU or runtime error that hides it.
+    if !task.is_chat() {
+        crate::serve_task::ensure_engine_serves_task(
+            &paths,
+            &selected_engine,
+            task,
+            &model,
+            shared_recipe.as_ref(),
+        )?;
+    }
     // Before runtime resolution and any launch: an engine the platform gate rules
     // out (vLLM on native Windows) must not reach a "no active runtime" error or
     // a background server that dies with no output.
@@ -780,6 +799,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                     device_policy: Some(device_policy.clone()),
                     recipe_override: None,
                     engine_recipe: engine_recipe.clone(),
+                    task,
                 },
             )?;
             // Liveness + engine + canonical id says a service *matches*; it does
@@ -1016,6 +1036,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 device_policy: Some(device_policy),
                 recipe_override: None,
                 engine_recipe,
+                task,
             },
         )?,
     };
@@ -1051,6 +1072,9 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         println!("  resolved model: {}", resolve.canonical_model_id);
         println!("  engine: {selected_engine}");
         println!("{}", serve_engine_selection_line(&serve_engine));
+        if !task.is_chat() {
+            println!("  task: {}", task.display_name());
+        }
         println!("  host: {host}");
         match port {
             Some(port) => println!("  port: {port}"),
@@ -1157,6 +1181,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             launch_lock,
             require_api_key,
             gpu_refusal_waived_for_reuse,
+            task,
             wait,
             // Named with the id the launch resolved to: an already-starting
             // server keeps its own, not the one generated above. The spinner
@@ -1236,7 +1261,13 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             // Best-effort inference smoke test, on by default (opt out with
             // `--no-smoke-test`). Only meaningful for a freshly-ready server we
             // just launched; skipped when metrics could not be shown anyway.
-            let metrics = if !no_smoke_test && !report.already_running && report.status == "ready" {
+            // The smoke test streams a chat completion; a speech-to-text server
+            // was already proven by a test transcription before it reported ready.
+            let metrics = if task.is_chat()
+                && !no_smoke_test
+                && !report.already_running
+                && report.status == "ready"
+            {
                 spinner.set_label("Running smoke test…");
                 // The local provider resolves the endpoint key from the per-service
                 // 0600 key file by service id, so the smoke test authenticates
@@ -1261,16 +1292,25 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             notes.extend(engine_env_notes.iter().cloned());
             // Published by the serving process shortly after the engine lists its
             // model. A service that was already running published it long ago, so
-            // only a fresh launch is waited for.
-            let anthropic_endpoint = rocm_core::wait_for_published_anthropic_endpoint(
-                &paths.service_engine_state_path(&selected_engine, &report.service_id),
-                if report.already_running || report.status != "ready" {
-                    std::time::Duration::ZERO
-                } else {
-                    std::time::Duration::from_secs(5)
-                },
-            );
-            if anthropic_endpoint.is_none() && !report.already_running && report.status == "ready" {
+            // only a fresh launch is waited for. A speech-to-text service never
+            // publishes one, so nothing is waited for or reported missing.
+            let anthropic_endpoint = if task.is_chat() {
+                rocm_core::wait_for_published_anthropic_endpoint(
+                    &paths.service_engine_state_path(&selected_engine, &report.service_id),
+                    if report.already_running || report.status != "ready" {
+                        std::time::Duration::ZERO
+                    } else {
+                        std::time::Duration::from_secs(5)
+                    },
+                )
+            } else {
+                None
+            };
+            if task.is_chat()
+                && anthropic_endpoint.is_none()
+                && !report.already_running
+                && report.status == "ready"
+            {
                 notes.push(
                     "the Anthropic-compatible endpoint was not published yet; it appears as \
                      `anthropic endpoint:` in `rocm services list` once the engine lists its model"
@@ -1308,7 +1348,8 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 engine: selected_engine.clone(),
                 requested_model: model,
                 api_model: resolve.served_model_name().to_owned(),
-                chat_endpoint: format!("{}/chat/completions", report.endpoint_url),
+                endpoint: format!("{}{}", report.endpoint_url, task.api_route()),
+                task,
                 anthropic_endpoint,
                 service_id: report.service_id.clone(),
                 status: report.status.clone(),
@@ -1330,6 +1371,10 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 launched_key.as_deref(),
                 &crate::services_docs::launch_docs_rows(&paths, &report.service_id),
             );
+            if let Some(line) = crate::service_hints::task_endpoint_line(task, &report.endpoint_url)
+            {
+                println!("{line}");
+            }
         }
         return Ok(());
     }
@@ -1349,6 +1394,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         launch_lock,
         require_api_key,
         gpu_refusal_waived_for_reuse,
+        task,
         |paths, service_id| {
             run_internal_sandbox_tool(
                 paths,

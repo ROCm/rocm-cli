@@ -879,6 +879,7 @@ mod tests {
                 tool_calling: false,
                 quantized_models: "vllm-supported".to_owned(),
                 reasoning_parser: false,
+                tasks: vec![rocm_core::ModelTask::Chat],
             },
             notes: Vec::new(),
         };

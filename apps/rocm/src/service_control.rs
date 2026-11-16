@@ -62,7 +62,7 @@ use crate::engine_runtime_select::apply_app_path_env;
 use crate::engine_runtime_select::{app_path_env_var_refs, app_path_env_var_values};
 use crate::engine_runtime_select::{
     http_post_local_service_json, managed_service_launcher_path, parse_engine_recipe_json_arg,
-    wait_for_service_http_ready,
+    wait_for_task_service_http_ready,
 };
 use crate::engines_cmd::env_root_for_service;
 use crate::gpu_policy::parse_device_policy;
@@ -496,6 +496,7 @@ fn restart_child_argv(record: &ManagedServiceRecord) -> Result<Vec<String>> {
         recipe.as_ref(),
         &record.engine_state_path,
         Some(&record.log_path),
+        record.task,
     )
 }
 
@@ -579,6 +580,12 @@ fn restart_internal_managed_service_inner(
     #[cfg(windows)]
     let _ = spawn_override;
     let record = load_service_for_restart(paths, service_id, runtime_pin)?;
+    // Before the stop, so a restart this build cannot finish leaves the
+    // server running.
+    record
+        .task
+        .ensure_servable()
+        .with_context(|| format!("did not restart `{service_id}`"))?;
     // Preserve the endpoint key across the restart: `stop_internal_managed_service`
     // deletes the key file (correct on a real stop), but a restart must bring the
     // service back on the same public host with the same auth. Capture it first and
@@ -754,7 +761,8 @@ fn restart_internal_managed_service_inner(
     // on its port again, so there is nothing left for the lock to protect, and
     // the readiness wait below can block for many seconds.
     drop(launch_lock);
-    let readiness = wait_for_service_http_ready(
+    let readiness = wait_for_task_service_http_ready(
+        started.task,
         &started.engine,
         &started.host,
         started.port,
@@ -1041,6 +1049,37 @@ mod tests {
         );
         let _ = fs::remove_dir_all(root);
         Ok(())
+    }
+
+    #[test]
+    fn restart_refuses_a_task_from_a_newer_rocm_cli_before_stopping_it() {
+        // A task this build cannot name has no serve path here: stopping the
+        // server first would take it down for good.
+        let (root, paths) = test_paths("restart-unknown-task");
+        paths.ensure().unwrap();
+        let service_id = "svc-newer-task";
+        let mut record = stop_test_record(&paths, service_id);
+        record.task = rocm_core::ModelTask::Unknown;
+        record.write().unwrap();
+
+        let mut stopped = false;
+        let error = restart_internal_managed_service_with(&paths, service_id, None, |_| {
+            stopped = true;
+            bare_termination(Vec::new(), true)
+        })
+        .expect_err("a task this build does not know cannot be restarted");
+        let rendered = format!("{error:#}");
+        let on_disk = raw_manifest(&paths, service_id);
+        let _ = fs::remove_dir_all(root);
+        assert!(
+            rendered.contains("did not restart `svc-newer-task`"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("a newer rocm-cli"), "{rendered}");
+        // The claims in that message, checked against the state they describe.
+        assert!(!stopped, "nothing was stopped");
+        assert_eq!(on_disk.restart_count, 0, "no restart was recorded");
+        assert_eq!(on_disk.task, rocm_core::ModelTask::Unknown);
     }
 
     #[test]
@@ -2191,6 +2230,45 @@ mod tests {
         assert!(
             rendered.contains("spawn intercepted by test"),
             "a live service on another port must not block the restart: {rendered}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_restarted_speech_to_text_service_is_relaunched_with_its_task() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-restart-task-argv-{}",
+            rocm_core::unix_time_millis()
+        ));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-whisper",
+            "lemonade",
+            "whisper-tiny",
+            "Whisper-Tiny",
+            "127.0.0.1",
+            11435,
+            "managed",
+            0,
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.task = rocm_core::ModelTask::Transcription;
+        let speech = restart_child_argv(&record)?;
+        record.task = rocm_core::ModelTask::Chat;
+        let chat = restart_child_argv(&record)?;
+
+        assert_eq!(argv_flag_value(&speech, "--task"), Some("transcription"));
+        assert_eq!(
+            argv_flag_value(&chat, "--task"),
+            None,
+            "a chat restart keeps the argv it always had"
         );
         Ok(())
     }

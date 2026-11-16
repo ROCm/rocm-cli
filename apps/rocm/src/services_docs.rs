@@ -381,7 +381,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
 
         for (engine, routes) in &reported {
-            assert_eq!(&rocmd::documented_route_paths(engine), routes, "{engine}");
+            assert_eq!(
+                &rocmd::documented_route_paths(engine, rocm_core::ModelTask::Chat),
+                routes,
+                "{engine}"
+            );
         }
         // Lemonade's health route differs from the others: an engine
         // reporting another engine's routes cannot pass for its own.

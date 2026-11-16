@@ -360,18 +360,31 @@ pub(crate) fn run_builtin_engine_serve_http(
     state_path: PathBuf,
     log_path: Option<PathBuf>,
     engine_recipe: Option<EngineRecipeHint>,
+    task: rocm_core::ModelTask,
 ) -> Result<()> {
     let parsed_policy = parse_device_policy(Some(device_policy))?;
-    // Every engine is fronted the same way, so the Anthropic endpoint is started
-    // here once rather than inside each adapter. It runs on a thread of this
-    // process, which is the service's supervisor: it ends when the service does.
-    rocmd::anthropic_proxy::spawn_alongside_engine(rocmd::anthropic_proxy::AnthropicProxyConfig {
-        host: host.clone(),
-        engine_port: port,
-        served_model: model_ref.clone(),
-        state_path: state_path.clone(),
-        probe_api_key: rocm_engine_protocol::resolve_endpoint_api_key(),
-    });
+    if engine != "lemonade" && !task.is_chat() {
+        bail!(
+            "the {engine} engine in rocm-cli serves chat models only; it cannot serve a {} model",
+            task.display_name()
+        );
+    }
+    // Every chat engine is fronted the same way, so the Anthropic endpoint is
+    // started here once rather than inside each adapter. It runs on a thread of
+    // this process, which is the service's supervisor: it ends when the service
+    // does. A speech-to-text server has no chat completions for it to translate
+    // `/v1/messages` onto, so it gets none.
+    if task.is_chat() {
+        rocmd::anthropic_proxy::spawn_alongside_engine(
+            rocmd::anthropic_proxy::AnthropicProxyConfig {
+                host: host.clone(),
+                engine_port: port,
+                served_model: model_ref.clone(),
+                state_path: state_path.clone(),
+                probe_api_key: rocm_engine_protocol::resolve_endpoint_api_key(),
+            },
+        );
+    }
     match engine {
         "lemonade" => rocm_engine_lemonade::builtin_serve_http(
             service_id,
@@ -385,6 +398,7 @@ pub(crate) fn run_builtin_engine_serve_http(
             state_path,
             log_path,
             engine_recipe,
+            task,
         ),
         "vllm" => rocm_engine_vllm::builtin_serve_http(
             service_id,
@@ -430,6 +444,7 @@ pub(crate) fn builtin_engine_serve_http_args(
     engine_recipe: Option<&EngineRecipeHint>,
     state_path: &Path,
     log_path: Option<&Path>,
+    task: rocm_core::ModelTask,
 ) -> Result<Vec<String>> {
     let mut args = vec![
         "__engine-serve-http".to_owned(),
@@ -454,6 +469,10 @@ pub(crate) fn builtin_engine_serve_http_args(
     args.extend(["--state-path".to_owned(), state_path.display().to_string()]);
     if let Some(log_path) = log_path {
         args.extend(["--log-path".to_owned(), log_path.display().to_string()]);
+    }
+    // Omitted for chat so a chat launch keeps the argv it always had.
+    if !task.is_chat() {
+        args.extend(["--task".to_owned(), task.as_str().to_owned()]);
     }
     Ok(args)
 }
@@ -499,5 +518,29 @@ mod tests {
 
         assert_eq!(discovered, Some(primary_path));
         Ok(())
+    }
+
+    #[test]
+    fn the_builtin_vllm_child_refuses_a_speech_to_text_model_before_starting() {
+        let error = run_builtin_engine_serve_http(
+            "vllm",
+            "svc".to_owned(),
+            "Whisper-Tiny".to_owned(),
+            "127.0.0.1".to_owned(),
+            0,
+            "gpu_required",
+            Vec::new(),
+            None,
+            None,
+            PathBuf::from("state.json"),
+            None,
+            None,
+            rocm_core::ModelTask::Transcription,
+        )
+        .expect_err("vLLM serves chat models only");
+        assert!(
+            error.to_string().contains("serves chat models only"),
+            "{error}"
+        );
     }
 }

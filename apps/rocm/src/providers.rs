@@ -292,8 +292,11 @@ impl ProviderAdapter for LocalProvider<'_> {
     fn status(&self) -> Result<ProviderStatus> {
         let services = ready_local_services(self.paths)?;
         let builtin_ready = services.iter().any(local_service_is_builtin_assistant);
+        // Only chat models: this lists what chat can use, and a speech-to-text
+        // server listed here would be offered as one.
         let mut models = services
             .into_iter()
+            .filter(|record| record.task.is_chat())
             .map(|record| record.served_model_name().to_owned())
             .collect::<Vec<_>>();
         models.sort();
@@ -480,10 +483,25 @@ fn select_local_chat_service(
                     .as_deref()
                     .is_some_and(|served| served.eq_ignore_ascii_case(model))
         });
-        return services
-            .into_iter()
-            .next()
-            .context("local provider has no ready managed service for this request");
+        if let Some(chat) = services.iter().position(|service| service.task.is_chat()) {
+            return Ok(services.swap_remove(chat));
+        }
+        if let Some(other) = services.first() {
+            let kind = other.task.display_name();
+            let article = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
+            bail!(
+                "`{model}` is served by `{}` as {article} {kind} model, not a chat model; chat \
+                 needs a chat model: serve one (the built-in assistant is `rocm serve \
+                 {BUILTIN_ASSISTANT_MODEL_ALIAS}`) and run chat again without --model, or pass \
+                 --model with a chat service",
+                other.service_id,
+            );
+        }
+        bail!("local provider has no ready managed service for this request");
     }
     services.retain(local_service_is_builtin_assistant);
     services.sort_by_key(local_service_priority);
@@ -496,7 +514,7 @@ fn select_local_chat_service(
 }
 
 const fn local_service_is_builtin_assistant(service: &ManagedServiceRecord) -> bool {
-    local_service_priority(service) != usize::MAX
+    service.task.is_chat() && local_service_priority(service) != usize::MAX
 }
 
 const fn local_service_priority(service: &ManagedServiceRecord) -> usize {
@@ -536,6 +554,22 @@ fn ready_local_services(paths: &AppPaths) -> Result<Vec<ManagedServiceRecord>> {
         // filtered out here (an anonymous /v1/models would 401) before
         // `LocalProvider` can send the bearer token.
         let endpoint_api_key = crate::endpoint_keys::endpoint_api_key(paths, &record.service_id);
+        // A server that does not serve chat is listed only so chat can say why
+        // it will not use it; whether it can transcribe is not chat's question,
+        // so it costs one model listing here, never an inference probe.
+        if !record.task.is_chat() {
+            if matches!(record.status.as_str(), "ready" | "running")
+                && rocm_core::managed_service_endpoint_model_ready(
+                    &record,
+                    endpoint_api_key.as_deref(),
+                    LOCAL_SERVICE_READY_TIMEOUT,
+                )
+                .unwrap_or(false)
+            {
+                services.push(record);
+            }
+            continue;
+        }
         let outcome = if matches!(record.status.as_str(), "ready" | "running") {
             managed_service_endpoint_readiness(
                 &mut record,
@@ -1251,6 +1285,109 @@ mod tests {
     }
 
     #[test]
+    fn local_provider_refuses_a_speech_to_text_service_named_as_the_chat_model() -> Result<()> {
+        let (root, paths) = temp_app_paths("local-provider-speech-service");
+        paths.ensure()?;
+        let server = spawn_models_only_server("Whisper-Tiny")?;
+
+        let mut whisper = ManagedServiceRecord::new(
+            &paths,
+            "svc-whisper",
+            "lemonade",
+            "Whisper-Tiny",
+            "Whisper-Tiny",
+            "127.0.0.1",
+            server.port(),
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        whisper.task = rocm_core::ModelTask::Transcription;
+        whisper.status = "ready".to_owned();
+        whisper.write()?;
+
+        let error = select_local_chat_service(&paths, Some("Whisper-Tiny"))
+            .expect_err("a speech-to-text service is not a chat target")
+            .to_string();
+        assert!(
+            error
+                .contains("is served by `svc-whisper` as a speech-to-text model, not a chat model"),
+            "{error}"
+        );
+        // The remediation names the built-in assistant; that serving it makes
+        // `rocm chat` work is what
+        // `local_provider_default_chat_requires_builtin_qwen_assistant` proves.
+        assert!(error.contains("rocm serve qwen"), "{error}");
+
+        // Nor is it listed among the models the local chat provider offers.
+        let status = LocalProvider { paths: &paths }.status()?;
+        assert!(status.models.is_empty(), "{:?}", status.models);
+        assert_eq!(status.auth_status, "no_ready_local_service");
+
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A chat service and a newer speech-to-text service answering to the
+    /// same model name: chat picks the chat service, and the speech service
+    /// costs chat one model listing and no transcription.
+    #[test]
+    fn local_provider_picks_the_chat_service_over_a_newer_speech_service_of_the_same_name()
+    -> Result<()> {
+        let (root, paths) = temp_app_paths("local-provider-chat-over-speech");
+        paths.ensure()?;
+        let chat_server = spawn_models_only_server("Shared-Model")?;
+        let speech_server = spawn_models_only_server("Shared-Model")?;
+        for (service_id, port, task, created) in [
+            (
+                "svc-chat",
+                chat_server.port(),
+                rocm_core::ModelTask::Chat,
+                1,
+            ),
+            (
+                "svc-speech",
+                speech_server.port(),
+                rocm_core::ModelTask::Transcription,
+                2,
+            ),
+        ] {
+            let mut record = ManagedServiceRecord::new(
+                &paths,
+                service_id,
+                "lemonade",
+                "Shared-Model",
+                "Shared-Model",
+                "127.0.0.1",
+                port,
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            record.task = task;
+            record.status = "ready".to_owned();
+            record.created_at_unix_ms = created;
+            record.write()?;
+        }
+
+        let selected = select_local_chat_service(&paths, Some("Shared-Model"));
+        let speech_requests = speech_server.stop()?;
+        chat_server.stop()?;
+        let _ = std::fs::remove_dir_all(root);
+
+        assert_eq!(selected?.service_id, "svc-chat");
+        assert_eq!(
+            speech_requests, 1,
+            "the speech service is asked for its model list only"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn local_provider_default_chat_requires_builtin_qwen_assistant() -> Result<()> {
         let (root, paths) = temp_app_paths("local-provider-default-qwen");
         paths.ensure()?;
@@ -1917,7 +2054,8 @@ mod tests {
                 engine: "vllm".to_owned(),
                 requested_model: "Qwen/Qwen3.5".to_owned(),
                 api_model: "Qwen/Qwen3.5".to_owned(),
-                chat_endpoint: "http://127.0.0.1:8000/v1/chat/completions".to_owned(),
+                endpoint: "http://127.0.0.1:8000/v1/chat/completions".to_owned(),
+                task: rocm_core::ModelTask::Chat,
                 anthropic_endpoint: None,
                 service_id: "svc-ready".to_owned(),
                 status: "ready".to_owned(),

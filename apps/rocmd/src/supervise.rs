@@ -132,7 +132,22 @@ fn supervise_service_on(
     // set by a stop issued since — and `ManagedServiceRecord::new` starting it
     // at `None` would quietly withdraw that stop and hand the service straight
     // back to the daemon's recovery.
-    record.stop_requested_unix_ms = existing.and_then(|existing| existing.stop_requested_unix_ms);
+    record.stop_requested_unix_ms = existing
+        .as_ref()
+        .and_then(|existing| existing.stop_requested_unix_ms);
+    // The task is carried over for the same reason: `new` starts every record
+    // as chat, and a recovered speech-to-text service relaunched and written
+    // back as chat would be loaded through the chat path and offered to chat
+    // clients from then on. The registry is the only place the task is kept
+    // between runs, so a record that is not there yet is a chat service.
+    record.task = existing.map(|existing| existing.task).unwrap_or_default();
+    // Before the manifest write, so an unrecoverable record keeps the task a
+    // newer rocm-cli wrote instead of being relaunched with one this build
+    // cannot name.
+    record
+        .task
+        .ensure_servable()
+        .with_context(|| format!("not recovering `{}`", record.service_id))?;
     // Refuse a keyless public respawn before the manifest write, so a refused
     // attempt leaves the recorded restart_count and timestamps intact instead of
     // clobbering them with a record no live process will ever back. The spawn
@@ -158,18 +173,14 @@ fn supervise_service_on(
 
     let mut command = ProcessCommand::new(rocm_binary);
     command
-        .args(engine_serve_http_args(
+        .args(engine_child_args(
+            &record,
             &engine,
-            &record.service_id,
             &canonical_model_id,
-            &record.host,
-            record.port,
             &device_policy,
-            &record.gpu_indices,
             runtime_id.as_deref(),
             env_id.as_deref(),
             engine_recipe_json.as_deref(),
-            &record.engine_state_path,
         ))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
@@ -287,6 +298,35 @@ fn record_supervised_exit(
     })
 }
 
+/// The engine child's argv for the service `record` describes. The record's
+/// own fields — its address, GPUs, state file and task — are read here rather
+/// than passed one by one, so the task the registry carried over reaches the
+/// child: a speech-to-text service relaunched without it comes back as chat.
+fn engine_child_args(
+    record: &ManagedServiceRecord,
+    engine: &str,
+    canonical_model_id: &str,
+    device_policy: &str,
+    runtime_id: Option<&str>,
+    env_id: Option<&str>,
+    engine_recipe_json: Option<&str>,
+) -> Vec<String> {
+    engine_serve_http_args(
+        engine,
+        &record.service_id,
+        canonical_model_id,
+        &record.host,
+        record.port,
+        device_policy,
+        &record.gpu_indices,
+        runtime_id,
+        env_id,
+        engine_recipe_json,
+        &record.engine_state_path,
+        record.task,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn engine_serve_http_args(
     engine: &str,
@@ -300,6 +340,7 @@ fn engine_serve_http_args(
     env_id: Option<&str>,
     engine_recipe_json: Option<&str>,
     state_path: &Path,
+    task: rocm_core::ModelTask,
 ) -> Vec<String> {
     let mut args = vec![
         "__engine-serve-http".to_owned(),
@@ -323,6 +364,11 @@ fn engine_serve_http_args(
         engine_recipe_json,
     ));
     args.extend(["--state-path".to_owned(), state_path.display().to_string()]);
+    // Omitted for chat so a chat restart keeps the argv it always had; a
+    // speech-to-text service must come back as one.
+    if !task.is_chat() {
+        args.extend(["--task".to_owned(), task.as_str().to_owned()]);
+    }
     args
 }
 
@@ -518,6 +564,12 @@ fn restart_managed_service_via(
     spawn_override: Option<&SpawnOverride<'_>>,
     lock_timeout: Duration,
 ) -> Result<()> {
+    // First, before the lock or any write: a task a newer rocm-cli wrote has no
+    // serve path here, and rewriting the record would replace it with `unknown`.
+    record
+        .task
+        .ensure_servable()
+        .with_context(|| format!("not recovering `{}`", record.service_id))?;
     let rocmd_binary = host.rocmd_binary()?;
     let _launch_lock =
         rocm_core::FileLock::acquire_bounded(paths.managed_launch_lock_path(), lock_timeout)?;
@@ -1244,6 +1296,7 @@ mod tests {
             Some("env-1"),
             Some(engine_recipe_json),
             Path::new("state.json"),
+            rocm_core::ModelTask::Chat,
         );
 
         assert!(
@@ -1275,6 +1328,7 @@ mod tests {
             None,
             None,
             Path::new("state.json"),
+            rocm_core::ModelTask::Chat,
         );
 
         assert!(
@@ -1294,6 +1348,7 @@ mod tests {
             None,
             None,
             Path::new("state.json"),
+            rocm_core::ModelTask::Chat,
         );
         assert!(!auto.iter().any(|arg| arg == "--gpu"));
     }
@@ -2994,5 +3049,186 @@ mod tests {
             "recovery must still reach a spawned supervisor despite the bound port"
         );
         Ok(())
+    }
+
+    /// Recovery rebuilds the record from its arguments, and those carry no
+    /// task: the one on disk must survive, or a recovered speech-to-text
+    /// service is relaunched and recorded as a chat service.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervise_service_first_write_keeps_a_speech_to_text_task() -> Result<()> {
+        let (root, paths) = temp_app_paths("supervise-first-write-keeps-task");
+        paths.ensure()?;
+        fs::create_dir_all(paths.services_dir())?;
+
+        let service_id = "svc-supervise-first-write-task";
+        let mut seeded = identity_probe_record(&paths, service_id, 11449);
+        seeded.task = rocm_core::ModelTask::Transcription;
+        seeded.write()?;
+        // Stop `supervise_service` right after its first write; see
+        // `supervise_service_persists_the_supervisor_identity_token`.
+        fs::create_dir_all(&seeded.log_path)?;
+
+        let outcome = supervise_service_on(
+            &DaemonHost::test_binary_standing_in_for_rocm(),
+            &paths,
+            service_id.to_owned(),
+            "lemonade".to_owned(),
+            "Whisper-Tiny".to_owned(),
+            "Whisper-Tiny".to_owned(),
+            None,
+            None,
+            "127.0.0.1".to_owned(),
+            11449,
+            "gpu_required".to_owned(),
+            None,
+            None,
+        );
+        let persisted = load_service_record(&paths, service_id);
+        fs::remove_dir_all(root).ok();
+
+        assert!(outcome.is_err(), "the log path is a directory");
+        assert_eq!(persisted?.task, rocm_core::ModelTask::Transcription);
+        Ok(())
+    }
+
+    #[test]
+    fn supervise_service_does_not_recover_a_task_from_a_newer_rocm_cli() -> Result<()> {
+        let (root, paths) = temp_app_paths("supervise-unknown-task");
+        paths.ensure()?;
+        fs::create_dir_all(paths.services_dir())?;
+
+        let service_id = "svc-supervise-unknown-task";
+        let mut seeded = identity_probe_record(&paths, service_id, 11450);
+        seeded.restart_count = 3;
+        seeded.write()?;
+        let manifest = paths.service_manifest_path(service_id);
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        raw["task"] = serde_json::Value::from("text-to-speech");
+        fs::write(&manifest, serde_json::to_vec_pretty(&raw)?)?;
+        // A barrier, as in the first-write tests: were the refusal gone, the
+        // supervisor would stop at its log file instead of starting an engine.
+        fs::create_dir_all(&seeded.log_path)?;
+
+        let outcome = supervise_service_on(
+            &DaemonHost::test_binary_standing_in_for_rocm(),
+            &paths,
+            service_id.to_owned(),
+            "lemonade".to_owned(),
+            "future-model".to_owned(),
+            "future-model".to_owned(),
+            None,
+            None,
+            "127.0.0.1".to_owned(),
+            11450,
+            "gpu_required".to_owned(),
+            None,
+            None,
+        );
+        let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        fs::remove_dir_all(root).ok();
+
+        let error = format!(
+            "{:#}",
+            outcome.expect_err("an unknown task is not recovered")
+        );
+        assert!(error.contains("not recovering"), "{error}");
+        assert!(error.contains("a newer rocm-cli"), "{error}");
+        // Refused before the record was rewritten or anything launched.
+        assert_eq!(
+            persisted["task"], "text-to-speech",
+            "the newer task is kept"
+        );
+        assert_eq!(persisted["restart_count"], 3);
+        Ok(())
+    }
+
+    /// An approved restart proposal reaches the restart without the watcher's
+    /// guard in front of it, so the restart refuses a task a newer rocm-cli
+    /// wrote itself, before its lock, its record write or a supervisor.
+    #[test]
+    fn a_restart_refuses_a_task_from_a_newer_rocm_cli_before_writing_anything() -> Result<()> {
+        let (root, paths) = temp_app_paths("restart-unknown-task");
+        paths.ensure()?;
+        fs::create_dir_all(paths.services_dir())?;
+        let service_id = "svc-restart-unknown-task";
+        let mut seeded = identity_probe_record(&paths, service_id, 11451);
+        seeded.status = "failed".to_owned();
+        seeded.write()?;
+        let manifest = paths.service_manifest_path(service_id);
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        raw["task"] = serde_json::Value::from("text-to-speech");
+        fs::write(&manifest, serde_json::to_vec_pretty(&raw)?)?;
+        let mut record = load_service_record(&paths, service_id)?;
+
+        let outcome = restart_managed_service_on(
+            &paths,
+            &mut record,
+            &DaemonHost::test_binary_standing_in_for_rocm(),
+        );
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        fs::remove_dir_all(root).ok();
+
+        let error = format!(
+            "{:#}",
+            outcome.expect_err("an unknown task is not restarted")
+        );
+        assert!(error.contains("not recovering"), "{error}");
+        assert_eq!(after["task"], "text-to-speech", "the newer task is kept");
+        assert_eq!(after["status"], "failed", "not marked recovering");
+        assert_eq!(after["restart_count"], 0, "no restart was counted");
+        Ok(())
+    }
+
+    #[test]
+    fn the_engine_child_of_a_speech_to_text_record_is_launched_with_its_task() {
+        let (root, paths) = temp_app_paths("engine-child-args-task");
+        let mut record = identity_probe_record(&paths, "svc-whisper", 11452);
+        record.task = rocm_core::ModelTask::Transcription;
+        let args = engine_child_args(
+            &record,
+            "lemonade",
+            "Whisper-Tiny",
+            "gpu_required",
+            None,
+            None,
+            None,
+        );
+        fs::remove_dir_all(root).ok();
+        let at = args
+            .iter()
+            .position(|arg| arg == "--task")
+            .expect("the record's task must reach the child");
+        assert_eq!(args[at + 1], "transcription");
+    }
+
+    #[test]
+    fn a_speech_to_text_restart_carries_its_task_to_the_engine_child() {
+        let args = |task| {
+            engine_serve_http_args(
+                "lemonade",
+                "svc",
+                "Whisper-Tiny",
+                "127.0.0.1",
+                11435,
+                "gpu_required",
+                &[],
+                None,
+                None,
+                None,
+                Path::new("state.json"),
+                task,
+            )
+        };
+        let transcription = args(rocm_core::ModelTask::Transcription);
+        let at = transcription
+            .iter()
+            .position(|arg| arg == "--task")
+            .expect("the task must reach the child");
+        assert_eq!(transcription[at + 1], "transcription");
+        assert!(
+            !args(rocm_core::ModelTask::Chat).contains(&"--task".to_owned()),
+            "a chat restart keeps the argv it always had"
+        );
     }
 }

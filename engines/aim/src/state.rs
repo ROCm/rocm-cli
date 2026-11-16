@@ -253,6 +253,7 @@ fn inference_verified(
 ) -> bool {
     let endpoint_api_key = rocm_engine_protocol::resolve_endpoint_api_key();
     rocm_core::engine_state_inference_verified(
+        rocm_core::ModelTask::Chat,
         state_path,
         state,
         endpoint_url,

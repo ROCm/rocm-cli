@@ -15,6 +15,7 @@ Use this skill when answering ROCm CLI local assistant questions.
 - Use `comfyui status` or `port_status` for ComfyUI and port 8188.
 - Interpret `running_state=running` as running, `running_state=starting` as starting, `running_state=not_running` as not running, and no matching row as unknown or not managed by ROCm CLI.
 - Treat `localhost` and `127.0.0.1` as the same loopback endpoint.
+- A server whose task is not chat (`task: speech-to-text` in `services list`, `task=speech-to-text` in a tool row) is not a chat server: never offer it for chat or build a chat URL from its endpoint; the route it answers is its `<task> endpoint:` line or `task_endpoint=`.
 
 ## Setup And Install
 

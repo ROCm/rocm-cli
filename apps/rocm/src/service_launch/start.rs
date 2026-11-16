@@ -54,6 +54,7 @@ pub(crate) fn start_managed_service(
     launch_lock: rocm_core::FileLock,
     require_api_key: bool,
     gpu_refusal_waived_for_reuse: bool,
+    task: rocm_core::ModelTask,
     wait_until_ready: bool,
     on_wait_begin: &mut dyn FnMut(&str, u16),
     on_wait_tick: &mut dyn FnMut(Duration),
@@ -91,6 +92,7 @@ pub(crate) fn start_managed_service(
         engine_recipe,
         require_api_key,
         gpu_refusal_waived_for_reuse,
+        task,
     )
     .inspect_err(|_| {
         drop_orphaned_endpoint_key_on_already_running(paths, service_id, endpoint_api_key);
@@ -376,6 +378,7 @@ mod tests {
             launch_lock,
             false,
             false,
+            rocm_core::ModelTask::Chat,
             false,
             &mut |_, _| {},
             &mut |_elapsed| {},
@@ -453,6 +456,7 @@ mod tests {
                     launch_lock,
                     false,
                     false,
+                    rocm_core::ModelTask::Chat,
                     |_, _| unreachable!("the spawn fails before a Ctrl-C could stop it"),
                 )
             } else {
@@ -473,6 +477,7 @@ mod tests {
                     launch_lock,
                     false,
                     false,
+                    rocm_core::ModelTask::Chat,
                     false,
                     &mut |_, _| {},
                     &mut |_elapsed| {},
@@ -488,6 +493,115 @@ mod tests {
             assert!(
                 lock_was_held.get(),
                 "the launch lock must be held at spawn (attached: {attached})"
+            );
+        }
+        Ok(())
+    }
+
+    /// A fresh speech-to-text launch, background or attached, records its task
+    /// and hands it to the engine child: without both, the server is loaded
+    /// and probed as a chat model. Observed at the instant production spawns.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_speech_to_text_launch_records_its_task_and_passes_it_to_the_child() -> Result<()> {
+        let resolve = ResolveModelResponse {
+            canonical_model_id: "Whisper-Tiny".to_owned(),
+            served_model_id: None,
+            task: "transcription".to_owned(),
+            source: "lemonade".to_owned(),
+            revision: "main".to_owned(),
+            loader: "whispercpp".to_owned(),
+            trust_remote_code: false,
+            chat_template_mode: "none".to_owned(),
+            dtype: "ggml".to_owned(),
+            device_policy: DevicePolicy::GpuRequired,
+            estimated_memory: "unknown".to_owned(),
+            launch_defaults: serde_json::json!({}),
+            engine_recipe: None,
+            warnings: Vec::new(),
+        };
+        for attached in [false, true] {
+            let (root, paths) = test_paths("speech-launch-task");
+            paths.ensure()?;
+            let service_id = if attached {
+                "lemonade-whisper-attached"
+            } else {
+                "lemonade-whisper-start"
+            };
+            let manifest_paths = paths.clone();
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let observed = seen.clone();
+            TEST_SPAWN_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(std::rc::Rc::new(move |command| {
+                    let args: Vec<String> = command
+                        .get_args()
+                        .map(|arg| arg.to_string_lossy().into_owned())
+                        .collect();
+                    let recorded = ManagedServiceRecord::read_manifest(&manifest_paths, service_id)
+                        .ok()
+                        .map(|record| record.task);
+                    *observed.borrow_mut() = Some((args, recorded));
+                    Err(io::Error::other("spawn intercepted by test"))
+                }));
+            });
+            let launch_lock = rocm_core::FileLock::acquire(paths.managed_launch_lock_path())?;
+            let result = if attached {
+                run_attached_service(
+                    &paths,
+                    "lemonade",
+                    service_id,
+                    "whisper-tiny",
+                    &resolve,
+                    "127.0.0.1",
+                    serve_port::PortRequest::Auto,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    launch_lock,
+                    false,
+                    false,
+                    rocm_core::ModelTask::Transcription,
+                    |_, _| unreachable!("the spawn fails before a Ctrl-C could stop it"),
+                )
+            } else {
+                start_managed_service(
+                    &paths,
+                    "lemonade",
+                    service_id,
+                    "whisper-tiny",
+                    &resolve,
+                    "127.0.0.1",
+                    serve_port::PortRequest::Auto,
+                    &resolve.device_policy,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    launch_lock,
+                    false,
+                    false,
+                    rocm_core::ModelTask::Transcription,
+                    false,
+                    &mut |_, _| {},
+                    &mut |_elapsed| {},
+                )
+                .map(|_| ())
+            };
+            TEST_SPAWN_HOOK.with(|hook| *hook.borrow_mut() = None);
+            let _ = fs::remove_dir_all(root);
+            assert!(result.is_err(), "the intercepted spawn fails");
+            let (args, recorded) = seen.borrow_mut().take().expect("the child was spawned");
+            let at = args
+                .iter()
+                .position(|arg| arg == "--task")
+                .unwrap_or_else(|| panic!("no --task in {args:?} (attached: {attached})"));
+            assert_eq!(args[at + 1], "transcription", "attached: {attached}");
+            assert_eq!(
+                recorded,
+                Some(rocm_core::ModelTask::Transcription),
+                "the published record carries the task (attached: {attached})"
             );
         }
         Ok(())

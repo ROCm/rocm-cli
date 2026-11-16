@@ -111,6 +111,10 @@ struct DeterministicServiceRow {
     pub(crate) status: String,
     pub(crate) running_state: String,
     pub(crate) endpoint: String,
+    /// The server's task, when the row names one (`task=`); empty reads as chat.
+    pub(crate) task: String,
+    /// The route a non-chat server answers (`task_endpoint=`), or `none`.
+    pub(crate) task_endpoint: String,
 }
 
 fn parse_deterministic_service_rows(tool_text: &str) -> Vec<DeterministicServiceRow> {
@@ -133,6 +137,8 @@ fn parse_deterministic_service_rows(tool_text: &str) -> Vec<DeterministicService
                             "status" => row.status = value.to_owned(),
                             "running_state" => row.running_state = value.to_owned(),
                             "endpoint" => row.endpoint = value.to_owned(),
+                            "task" => row.task = value.to_owned(),
+                            "task_endpoint" => row.task_endpoint = value.to_owned(),
                             _ => {}
                         }
                     }
@@ -164,6 +170,15 @@ fn parse_deterministic_service_rows(tool_text: &str) -> Vec<DeterministicService
             row.model = value.trim().to_owned();
         } else if let Some(value) = trimmed.strip_prefix("endpoint:") {
             row.endpoint = value.trim().to_owned();
+        } else if let Some(value) = trimmed.strip_prefix("task:") {
+            row.task = value.trim().to_owned();
+        } else if let Some(value) = (!row.task.is_empty())
+            .then(|| trimmed.strip_prefix(&format!("{} endpoint:", row.task)))
+            .flatten()
+        {
+            // `rocm services list`'s `  <task> endpoint: <url>` line, which
+            // follows its `task:` line.
+            row.task_endpoint = value.trim().to_owned();
         }
     }
     if let Some(row) = current {
@@ -523,6 +538,19 @@ pub(crate) fn deterministic_comfyui_tool_summary(tool_text: &str) -> Option<Stri
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// What a summary must add for a server that does not serve chat: its task,
+/// and the route it answers or that none is known. Empty for a chat server
+/// (or a row that names no task), whose base URL a chat client already uses.
+fn non_chat_service_note(row: &DeterministicServiceRow) -> String {
+    if row.task.is_empty() || row.task == "chat" {
+        return String::new();
+    }
+    match row.task_endpoint.as_str() {
+        "" | "none" => format!(", not a chat model (task: {})", row.task),
+        route => format!(", not chat (task: {}; answers on {route})", row.task),
+    }
+}
+
 fn deterministic_services_tool_summary(tool_text: &str) -> Option<String> {
     if !tool_text.contains("Local Servers")
         && !tool_text.contains("managed_services:")
@@ -545,11 +573,12 @@ fn deterministic_services_tool_summary(tool_text: &str) -> Option<String> {
         ));
         for row in live.iter().take(4) {
             lines.push(format!(
-                "    {} {} ({}) at {}.",
+                "    {} {} ({}) at {}{}.",
                 row.engine,
                 row.model,
                 row.running_state,
-                empty_as_unknown(&row.endpoint)
+                empty_as_unknown(&row.endpoint),
+                non_chat_service_note(row)
             ));
         }
     }
@@ -680,6 +709,79 @@ vllm: not_installed
         assert_eq!(rows[0].status, "ready");
         assert_eq!(rows[0].running_state, "running");
         assert_eq!(rows[0].endpoint, "127.0.0.1:8000");
+    }
+
+    #[test]
+    fn a_speech_to_text_service_is_summarised_with_its_route_not_as_a_chat_endpoint() {
+        let summary = deterministic_services_tool_summary(
+            "services:\n  - service_id=svc-asr engine=lemonade model=whisper status=ready \
+             running_state=running endpoint=http://127.0.0.1:11436/v1 task=speech-to-text \
+             task_endpoint=http://127.0.0.1:11436/v1/audio/transcriptions\n  - service_id=svc-qwen \
+             engine=vllm model=qwen status=ready running_state=running \
+             endpoint=http://127.0.0.1:8000/v1 task=chat\n  - service_id=svc-future \
+             engine=lemonade model=future status=ready running_state=running \
+             endpoint=http://127.0.0.1:11437/v1 task=unrecognised task_endpoint=none\n",
+        )
+        .expect("a services summary");
+        assert!(
+            summary.contains(
+                "lemonade whisper (running) at http://127.0.0.1:11436/v1, not chat (task: \
+                 speech-to-text; answers on http://127.0.0.1:11436/v1/audio/transcriptions)."
+            ),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("vllm qwen (running) at http://127.0.0.1:8000/v1."),
+            "{summary}"
+        );
+        // A task with no known route says so, rather than naming `none` as one.
+        assert!(
+            summary.contains(
+                "lemonade future (running) at http://127.0.0.1:11437/v1, not a chat model \
+                 (task: unrecognised)."
+            ),
+            "{summary}"
+        );
+    }
+
+    /// The multi-line shape is what `rocm services list` prints, which the
+    /// assistant is told to run: its `task:` and `<task> endpoint:` lines must
+    /// reach the summary too, and a task with no known route says so.
+    #[test]
+    fn the_services_list_shape_carries_a_speech_server_task_and_route_into_the_summary() {
+        let summary = deterministic_services_tool_summary(
+            "\
+Local Servers
+- svc-asr
+  status: ready
+  engine: lemonade
+  model: whisper
+  endpoint: http://127.0.0.1:11436/v1
+  task: speech-to-text
+  speech-to-text endpoint: http://127.0.0.1:11436/v1/audio/transcriptions
+- svc-future
+  status: ready
+  engine: lemonade
+  model: future
+  endpoint: http://127.0.0.1:11437/v1
+  task: unrecognised
+",
+        )
+        .expect("a services summary");
+        assert!(
+            summary.contains(
+                "lemonade whisper (running) at http://127.0.0.1:11436/v1, not chat (task: \
+                 speech-to-text; answers on http://127.0.0.1:11436/v1/audio/transcriptions)."
+            ),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(
+                "lemonade future (running) at http://127.0.0.1:11437/v1, not a chat model \
+                 (task: unrecognised)."
+            ),
+            "{summary}"
+        );
     }
 
     #[test]

@@ -613,10 +613,17 @@ names (running that restart needs an engine to start, so no scenario does):
 cargo xtask e2e -- -n "service-docs-"
 ```
 
+`service-docs-12` covers a speech-to-text server: its docs list the
+transcription route with an audio upload and no chat routes, and an upload
+through them is transcribed.
+
 The `docs:` line `rocm serve` prints in its plain (piped) output is followed,
 and every GET route the docs list is tried through them against a real engine,
 by the last step of the GPU serve canaries `serve-05` (vLLM), `serve-07`
-(Lemonade) and the nightly `serve-26` (AIM), which only run on GPU lanes. On
+(Lemonade), the nightly `serve-26` (AIM), and for a speech-to-text server
+`speech-02` in
+[speech_serving.feature](../tests/e2e-cucumber/features/speech_serving.feature),
+which only run on GPU lanes. On
 Linux Lemonade lanes `serve-07` is an expected failure for an unrelated known
 issue, so there a broken docs line would not turn the lane red: the Lemonade
 check is effective on the Windows Lemonade lanes, and `serve-05` on the vLLM
@@ -3813,6 +3820,38 @@ Windows:
 ```bash
 cargo xtask e2e -- -n '(diagnose-48)'
 ```
+
+## Speech-to-text Serving
+
+Focused coverage for model tasks and speech-to-text serving:
+
+```bash
+cargo test -p rocm-core model_task
+cargo test -p rocm-core speech_to_text
+cargo test -p rocm-engine-protocol capabilities_from_an_engine_without_tasks
+cargo test -p rocm-engine-lemonade speech::
+cargo test -p rocm-engine-lemonade resolve_model_dispatches_on_the_requested_task
+cargo test -p rocm-engine-vllm refuse_a_speech_to_text_model
+cargo test -p rocm-engine-aim refuse_a_speech_to_text_model
+cargo test -p rocm --bin rocm speech
+cargo test -p rocm --bin rocm task
+cargo test -p rocm-dash-tui speech_to_text
+cargo test -p rocmd newer_rocm_cli
+cargo test -p rocmd speech_to_text
+cargo test -p e2e-cucumber --lib transcription_upload
+```
+
+The user-facing behaviour is in `speech-01` to `speech-03`
+([speech_serving.feature](../tests/e2e-cucumber/features/speech_serving.feature)),
+`chat-17`, `chat-18`, `bench-07` and `service-docs-12`. All but `speech-02` run
+on every lane (`chat-18` on Linux lanes): `speech-01` needs no server at all,
+and the others run against a mock speech-to-text server. `speech-02` serves
+Whisper-Tiny on a real GPU and needs the Lemonade GPU lanes
+(`@requires-gpu @requires-engine:lemonade`).
+
+Running a subset with `cargo xtask e2e -- -n <pattern>` bypasses the
+capability filter, so a `@requires-gpu` scenario the pattern matches runs, and
+fails, on a host without a GPU. Read its failure as "not applicable here".
 
 ## Model Fit Preflight
 

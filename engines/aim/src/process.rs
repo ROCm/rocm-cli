@@ -57,7 +57,21 @@ fn lookup_image_metadata(image_ref: &str) -> Result<AimImageMetadata> {
     crate::registry::fetch_image_metadata(&image_ref)
 }
 
+/// rocm-cli serves only chat models through AIM. `rocm serve` checks the
+/// engine's advertised tasks before it gets here; this is the engine's own
+/// backstop for a caller that skips that check.
+fn require_chat_task(task: rocm_engine_protocol::ModelTask) -> Result<()> {
+    if task.is_chat() {
+        return Ok(());
+    }
+    bail!(
+        "the AIM engine in rocm-cli serves chat models only; it cannot serve a {} model",
+        task.display_name()
+    )
+}
+
 pub(crate) fn resolve_model_response(request: ResolveModelRequest) -> Result<ResolveModelResponse> {
+    require_chat_task(request.task)?;
     resolve_model_response_with(request, lookup_image_metadata)
 }
 
@@ -156,6 +170,7 @@ pub(crate) fn parse_engine_recipe_json(value: Option<String>) -> Result<Option<E
 }
 
 pub(crate) fn launch_service(request: LaunchRequest) -> Result<LaunchResponse> {
+    require_chat_task(request.task)?;
     require_nonempty(&request.service_id, "service_id")?;
     require_nonempty(&request.model_ref, "model_ref")?;
     let engine_recipe = accepted_engine_recipe(request.engine_recipe)?;
@@ -593,7 +608,43 @@ mod tests {
             device_policy,
             recipe_override: None,
             engine_recipe: None,
+            task: rocm_engine_protocol::ModelTask::Chat,
         }
+    }
+
+    #[test]
+    fn resolve_and_launch_refuse_a_speech_to_text_model() {
+        // Refused before the image is looked up, so no registry is reached.
+        let error = resolve_model_response(ResolveModelRequest {
+            task: rocm_engine_protocol::ModelTask::Transcription,
+            ..resolve_request(Some(DevicePolicy::GpuRequired))
+        })
+        .expect_err("AIM must not resolve a speech-to-text model");
+        assert!(
+            error
+                .to_string()
+                .contains("serves chat models only; it cannot serve a speech-to-text model"),
+            "{error}"
+        );
+
+        let error = launch_service(LaunchRequest {
+            service_id: "svc".to_owned(),
+            env_id: None,
+            runtime_id: None,
+            model_ref: "org/aim-foo:1".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            device_policy: Some(DevicePolicy::GpuRequired),
+            endpoint_mode: None,
+            engine_recipe: None,
+            gpu_selection: None,
+            task: rocm_engine_protocol::ModelTask::Transcription,
+        })
+        .expect_err("AIM must not launch a speech-to-text model");
+        assert!(
+            error.to_string().contains("serves chat models only"),
+            "{error}"
+        );
     }
 
     fn metadata(accelerator_type: Option<&str>, canonical_name: Option<&str>) -> AimImageMetadata {

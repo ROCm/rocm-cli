@@ -37,6 +37,7 @@ pub mod log_tail;
 pub mod managed_runtime;
 pub mod model_catalog;
 pub mod model_readiness;
+pub mod model_task;
 pub mod net;
 pub mod openmpi;
 pub mod os_release;
@@ -119,7 +120,8 @@ pub use endpoint_readiness::{
     EndpointReadiness, EndpointReadinessOutcome, INFERENCE_PROBE_TIMEOUT,
     engine_state_inference_verified, managed_service_endpoint_model_ready,
     managed_service_endpoint_readiness, merge_json_state_file, openai_chat_completion_probe,
-    openai_chat_completion_status, openai_models_endpoint_has_model,
+    openai_chat_completion_status, openai_inference_probe, openai_inference_status,
+    openai_models_endpoint_has_model, openai_transcription_status, silent_wav_16khz_mono,
 };
 pub use examine::{
     Examination, FrameworkProbe, WSL_PLATFORM_NOTE, gfx_is_apu_family, probe_wsl_distro_from_host,
@@ -173,11 +175,13 @@ pub use model_catalog::{
     platform_matches_gfx_family, resolve_builtin_model_recipe, resolve_model_recipe,
     resolve_model_recipe_artifact, verify_model_recipe_index_signature,
 };
+pub use model_task::ModelTask;
 pub use net::{
-    DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts, connect_tcp_stream,
+    DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts, MultipartFile, connect_tcp_stream,
     format_host_for_url, format_host_port, format_http_base_url, http_get_text,
-    http_get_text_with_auth, http_get_with_auth, http_post_json_with_auth, parse_http_endpoint,
-    read_http_response_bounded, write_all_tcp_stream,
+    http_get_text_with_auth, http_get_with_auth, http_post_json_with_auth,
+    http_post_multipart_with_auth, parse_http_endpoint, read_http_response_bounded,
+    write_all_tcp_stream,
 };
 pub use paths::{AppPaths, engine_plugin_dirs};
 pub use proc_lifecycle::{

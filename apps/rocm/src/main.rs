@@ -62,6 +62,7 @@ mod serve_cmd;
 mod serve_port;
 mod serve_recipe;
 mod serve_summary;
+mod serve_task;
 mod service_control;
 mod service_hints;
 mod service_launch;
@@ -723,6 +724,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             state_path,
             log_path,
             engine_recipe_json,
+            task,
         }) => run_builtin_engine_serve_http(
             &engine,
             service_id,
@@ -736,6 +738,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             state_path,
             log_path,
             parse_engine_recipe_json_arg(engine_recipe_json)?,
+            rocm_core::ModelTask::parse(&task)?,
         ),
         Some(Command::EngineStdio { engine }) => run_builtin_engine_stdio(&engine),
         Some(Command::InternalStatus) => {

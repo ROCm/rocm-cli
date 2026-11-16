@@ -343,10 +343,23 @@ pub(crate) fn run_lemonade_backend_install(
     backend: &str,
     process_env: &LemonadeProcessEnvironment,
 ) -> Result<()> {
+    run_lemonade_recipe_backend_install(manifest, host, port, LLAMACPP_RECIPE, backend, process_env)
+}
+
+/// `lemonade backends install <recipe>:<backend>` against a running server.
+pub(crate) fn run_lemonade_recipe_backend_install(
+    manifest: &LemonadeInstallManifest,
+    host: &str,
+    port: u16,
+    recipe: &str,
+    backend: &str,
+    process_env: &LemonadeProcessEnvironment,
+) -> Result<()> {
     let mut command = backend_install_command(
         manifest,
         host,
         port,
+        recipe,
         backend,
         process_env,
         OutputConsoles::detect(),
@@ -367,10 +380,12 @@ pub(crate) fn run_lemonade_backend_install(
 /// own output. `consoles` and `hide_window` are parameters so a test can assert
 /// whether the window is hidden for each console state; the one production
 /// caller passes the real streams and [`hide_child_console_window`].
+#[allow(clippy::too_many_arguments)]
 fn backend_install_command(
     manifest: &LemonadeInstallManifest,
     host: &str,
     port: u16,
+    recipe: &str,
     backend: &str,
     process_env: &LemonadeProcessEnvironment,
     consoles: OutputConsoles,
@@ -384,7 +399,7 @@ fn backend_install_command(
         .arg(port.to_string())
         .arg("backends")
         .arg("install")
-        .arg(format!("{LLAMACPP_RECIPE}:{backend}"))
+        .arg(format!("{recipe}:{backend}"))
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -455,16 +470,24 @@ pub(crate) fn run_lemonade_model_load(
     log_path: Option<&Path>,
     process_env: &LemonadeProcessEnvironment,
 ) -> Result<()> {
+    run_lemonade_load_command(
+        manifest,
+        &lemonade_model_load_args(host, port, model_ref, backend, engine_recipe),
+        log_path,
+        process_env,
+    )
+}
+
+/// Run a `lemonade ... load ...` invocation, sending its output to the service
+/// log when there is one.
+pub(crate) fn run_lemonade_load_command(
+    manifest: &LemonadeInstallManifest,
+    args: &[String],
+    log_path: Option<&Path>,
+    process_env: &LemonadeProcessEnvironment,
+) -> Result<()> {
     let mut command = ProcessCommand::new(&manifest.lemonade);
-    command
-        .args(lemonade_model_load_args(
-            host,
-            port,
-            model_ref,
-            backend,
-            engine_recipe,
-        ))
-        .stdin(Stdio::null());
+    command.args(args).stdin(Stdio::null());
     if let Some(log_path) = log_path {
         let log = fs::OpenOptions::new()
             .create(true)
@@ -548,7 +571,7 @@ fn lemonade_model_load_args(
     args
 }
 
-fn query_health_json(host: &str, port: u16) -> Result<Value> {
+pub(crate) fn query_health_json(host: &str, port: u16) -> Result<Value> {
     let endpoint = format_http_base_url(host, port);
     let endpoint_api_key = rocm_engine_protocol::resolve_endpoint_api_key();
     let body = http_get_text_with_auth(
@@ -673,6 +696,9 @@ pub(crate) fn serve_http_command_args(request: &ServeHttpRequest) -> Vec<String>
             serde_json::to_string(engine_recipe).expect("engine recipe serializes"),
         ]);
     }
+    if !request.task.is_chat() {
+        args.extend(["--task".to_owned(), request.task.as_str().to_owned()]);
+    }
     args
 }
 
@@ -728,6 +754,7 @@ mod tests {
             &test_manifest(),
             "127.0.0.1",
             8123,
+            LLAMACPP_RECIPE,
             "rocm",
             &LemonadeProcessEnvironment::default(),
             consoles,
@@ -912,6 +939,7 @@ mod tests {
             state_path: PathBuf::from("state.json"),
             log_path: Some(PathBuf::from("service.log")),
             engine_recipe: None,
+            task: rocm_core::ModelTask::Chat,
         };
         let args = serve_http_command_args(&request);
         assert!(args.contains(&"--runtime-id".to_owned()));
@@ -919,5 +947,20 @@ mod tests {
         assert!(args.contains(&"--env-id".to_owned()));
         assert!(args.contains(&"env".to_owned()));
         assert!(!args.iter().any(|arg| arg == "cpu"));
+        assert!(
+            !args.contains(&"--task".to_owned()),
+            "a chat launch keeps the argument list it always had"
+        );
+
+        let transcription = ServeHttpRequest {
+            task: rocm_core::ModelTask::Transcription,
+            ..request
+        };
+        let args = serve_http_command_args(&transcription);
+        let task_at = args
+            .iter()
+            .position(|arg| arg == "--task")
+            .expect("a speech-to-text launch must carry its task to the child");
+        assert_eq!(args[task_at + 1], "transcription");
     }
 }

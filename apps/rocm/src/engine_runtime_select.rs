@@ -13,10 +13,10 @@
 //! environment variables every managed child inherits
 //! (`app_path_env_vars`/`app_path_env_var_values`/`app_path_env_var_refs`/
 //! `apply_app_path_env`), and polling a freshly launched service until it can
-//! actually answer inference requests (`wait_for_service_http_ready`,
+//! actually answer inference requests (`wait_for_task_service_http_ready`,
 //! `wait_for_service_http_ready_with_progress`,
 //! `service_http_readiness_paths`, `http_get_local_service`,
-//! `http_post_local_service_json`, `service_http_readiness_response_ready`,
+//! `http_post_local_service_json`, `service_http_readiness_response_ready_for_task`,
 //! `lemonade_health_ready_for_model`, `model_list_ready_for_model`,
 //! `service_model_gpu_ready`, `service_model_reports_rocm_backend`,
 //! `service_model_names_match`).
@@ -76,14 +76,16 @@
 //! `daemon_run_argv` is `pub(crate)`, read from `main.rs`'s `dispatch()`;
 //! `managed_service_launcher_path` is `pub(crate)`, read from
 //! `service_launch.rs` and `service_control.rs`'s `restart_internal_managed_service_with`.
-//! `wait_for_service_http_ready` is `pub(crate)`, read from `service_control.rs`'s
-//! `restart_internal_managed_service_with`; `wait_for_service_http_ready_with_progress`
+//! `wait_for_task_service_http_ready` is `pub(crate)`, read from `service_control.rs`'s
+//! `restart_internal_managed_service_with`; `wait_for_service_http_ready`, its chat
+//! form, is test-only; `wait_for_service_http_ready_with_progress`
 //! is `pub(crate)`, read from `service_launch.rs`. `http_post_local_service_json`
 //! is `pub(crate)`, read from `service_control.rs`'s `unload_lemonade_service_model`.
 //! `service_model_names_match` is `pub(crate)`, read from `chat/turn.rs`.
 //! `service_http_readiness_paths`, `http_get_local_service`,
-//! `service_http_readiness_response_ready`, `lemonade_health_ready_for_model`,
-//! `model_list_ready_for_model`, `service_model_gpu_ready`, and
+//! `service_http_readiness_response_ready_for_task` (its chat form
+//! `service_http_readiness_response_ready` is test-only),
+//! `lemonade_health_ready_for_model`, `model_list_ready_for_model`, `service_model_gpu_ready`, and
 //! `service_model_reports_rocm_backend` have no callers outside this module
 //! and stay private.
 //!
@@ -331,6 +333,7 @@ pub(crate) fn apply_app_path_env(command: &mut ProcessCommand, paths: &AppPaths)
     }
 }
 
+#[cfg(test)]
 pub(crate) fn wait_for_service_http_ready(
     engine: &str,
     host: &str,
@@ -339,7 +342,29 @@ pub(crate) fn wait_for_service_http_ready(
     endpoint_api_key: Option<&str>,
     timeout: Duration,
 ) -> EndpointReadiness {
+    wait_for_task_service_http_ready(
+        rocm_core::ModelTask::Chat,
+        engine,
+        host,
+        port,
+        canonical_model_id,
+        endpoint_api_key,
+        timeout,
+    )
+}
+
+/// [`wait_for_service_http_ready`] for a service of any task.
+pub(crate) fn wait_for_task_service_http_ready(
+    task: rocm_core::ModelTask,
+    engine: &str,
+    host: &str,
+    port: u16,
+    canonical_model_id: &str,
+    endpoint_api_key: Option<&str>,
+    timeout: Duration,
+) -> EndpointReadiness {
     wait_for_service_http_ready_with_progress(
+        task,
         engine,
         host,
         port,
@@ -365,7 +390,9 @@ pub(crate) fn wait_for_service_http_ready(
 /// maps each engine to the right listing path. `endpoint_api_key` is sent as a
 /// bearer token so both the listing check and the inference probe still succeed
 /// against a public endpoint that requires authentication.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_for_service_http_ready_with_progress(
+    task: rocm_core::ModelTask,
     engine: &str,
     host: &str,
     port: u16,
@@ -391,7 +418,8 @@ pub(crate) fn wait_for_service_http_ready_with_progress(
                 Duration::from_millis(750),
             )
             .is_ok_and(|(status, body)| {
-                service_http_readiness_response_ready(
+                service_http_readiness_response_ready_for_task(
+                    task,
                     engine,
                     path,
                     status,
@@ -402,7 +430,8 @@ pub(crate) fn wait_for_service_http_ready_with_progress(
         });
         if listed {
             best = EndpointReadiness::Listing;
-            if rocm_core::openai_chat_completion_probe(
+            if rocm_core::openai_inference_probe(
+                task,
                 &endpoint,
                 canonical_model_id,
                 endpoint_api_key,
@@ -493,7 +522,34 @@ pub(crate) fn http_post_local_service_json(
     Ok((status, body.to_owned()))
 }
 
+#[cfg(test)]
 fn service_http_readiness_response_ready(
+    engine: &str,
+    path: &str,
+    status: u16,
+    body: &str,
+    canonical_model_id: &str,
+) -> bool {
+    service_http_readiness_response_ready_for_task(
+        rocm_core::ModelTask::Chat,
+        engine,
+        path,
+        status,
+        body,
+        canonical_model_id,
+    )
+}
+
+/// Whether one readiness response shows the model loaded, judged for its task.
+///
+/// On Lemonade a speech-to-text model is listed only by `/v1/health`, loaded
+/// through `whispercpp` on a GPU backend: Lemonade's `/v1/models` lists every
+/// downloaded model, loaded or not, so it says nothing about a Whisper model.
+/// Any other engine that advertises speech-to-text is judged by its
+/// `/v1/models`, as its chat models are; either way the transcription probe
+/// that follows decides whether it actually serves.
+fn service_http_readiness_response_ready_for_task(
+    task: rocm_core::ModelTask,
     engine: &str,
     path: &str,
     status: u16,
@@ -502,6 +558,10 @@ fn service_http_readiness_response_ready(
 ) -> bool {
     if status != 200 {
         return false;
+    }
+    if task == rocm_core::ModelTask::Transcription && engine == "lemonade" {
+        return path == "/v1/health"
+            && lemonade_health_has_transcription_model(body, canonical_model_id);
     }
     match (engine, path) {
         ("lemonade", "/v1/health") => lemonade_health_ready_for_model(body, canonical_model_id),
@@ -525,6 +585,28 @@ fn lemonade_health_ready_for_model(body: &str, canonical_model_id: &str) -> bool
                     .filter_map(|field| model.get(field).and_then(serde_json::Value::as_str))
                     .any(|loaded| service_model_names_match(loaded, canonical_model_id));
                 name_matches && service_model_reports_rocm_backend(model)
+            })
+        })
+}
+
+fn lemonade_health_has_transcription_model(body: &str, canonical_model_id: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return false;
+    };
+    value
+        .get("all_models_loaded")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|models| {
+            models.iter().any(|model| {
+                let field = |key: &str| model.get(key).and_then(serde_json::Value::as_str);
+                field("model_name")
+                    .is_some_and(|loaded| service_model_names_match(loaded, canonical_model_id))
+                    && field("recipe") == Some("whispercpp")
+                    && model
+                        .get("recipe_options")
+                        .and_then(|options| options.get("whispercpp_backend"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|backend| matches!(backend, "rocm" | "vulkan"))
             })
         })
 }
@@ -856,6 +938,132 @@ mod tests {
         assert_eq!(status_for_readiness(readiness), "ready");
         drop(server);
         Ok(())
+    }
+
+    #[test]
+    fn speech_to_text_readiness_waits_for_whisper_and_probes_with_a_transcription() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        // Shaped like Lemonade serving Whisper-Tiny on `whispercpp:vulkan`, as
+        // captured from 11.5.1: `/v1/health` lists the model with its backend,
+        // and a chat request to it is refused with 400 — which the old
+        // chat-only wait read as serving.
+        const HEALTH: &str = r#"{"all_models_loaded":[{"model_name":"Whisper-Tiny","recipe":"whispercpp","device":"gpu","type":"transcription","recipe_options":{"ctx_size":4096,"whispercpp_backend":"vulkan"}}]}"#;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_seen = Arc::clone(&seen);
+        let server = thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                // Drain the whole request: the probe uploads a WAV file, and
+                // closing on a partial read would fail its write.
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(200)))
+                    .ok();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 8192];
+                while let Ok(read) = stream.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let (status_line, body) = if line.starts_with("GET /v1/health ") {
+                    ("HTTP/1.1 200 OK", HEALTH)
+                } else if line.starts_with("POST /v1/audio/transcriptions ") {
+                    ("HTTP/1.1 200 OK", r#"{"text":" [BLANK_AUDIO]"}"#)
+                } else if line.starts_with("POST /v1/chat/completions ") {
+                    ("HTTP/1.1 400 Bad Request", r#"{"error":"not an LLM"}"#)
+                } else {
+                    ("HTTP/1.1 404 Not Found", "{}")
+                };
+                server_seen.lock().unwrap().push(line);
+                let _ = write!(
+                    stream,
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+
+        let readiness = wait_for_task_service_http_ready(
+            rocm_core::ModelTask::Transcription,
+            "lemonade",
+            "127.0.0.1",
+            port,
+            "Whisper-Tiny",
+            None,
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(readiness, EndpointReadiness::Serving);
+        assert_eq!(status_for_readiness(readiness), "ready");
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|line| line.starts_with("POST /v1/audio/transcriptions ")),
+            "readiness must be proven by a transcription: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|line| !line.contains("/chat/completions")),
+            "no chat request may be sent to a speech-to-text server: {seen:?}"
+        );
+        drop(server);
+        Ok(())
+    }
+
+    #[test]
+    fn a_whisper_model_on_lemonades_cpu_build_is_not_listed_as_ready() {
+        let health = |backend: &str| {
+            format!(
+                r#"{{"all_models_loaded":[{{"model_name":"Whisper-Tiny","recipe":"whispercpp","recipe_options":{{"whispercpp_backend":"{backend}"}}}}]}}"#
+            )
+        };
+        let ready = |body: &str| {
+            service_http_readiness_response_ready_for_task(
+                rocm_core::ModelTask::Transcription,
+                "lemonade",
+                "/v1/health",
+                200,
+                body,
+                "Whisper-Tiny",
+            )
+        };
+        assert!(ready(&health("rocm")));
+        assert!(ready(&health("vulkan")));
+        assert!(
+            !ready(&health("cpu")),
+            "the CPU build is never a ready GPU service"
+        );
+        assert!(
+            !service_http_readiness_response_ready_for_task(
+                rocm_core::ModelTask::Transcription,
+                "lemonade",
+                "/v1/models",
+                200,
+                r#"{"data":[{"id":"Whisper-Tiny"}]}"#,
+                "Whisper-Tiny",
+            ),
+            "Lemonade lists every downloaded model, so the listing proves nothing"
+        );
+        // Another engine that advertises speech-to-text is judged by its model
+        // list, as its chat models are, before the transcription probe runs.
+        assert!(service_http_readiness_response_ready_for_task(
+            rocm_core::ModelTask::Transcription,
+            "example-plugin",
+            "/v1/models",
+            200,
+            r#"{"data":[{"id":"Whisper-Tiny"}]}"#,
+            "Whisper-Tiny",
+        ));
     }
 
     #[test]

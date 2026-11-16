@@ -289,7 +289,7 @@ form works depends on the engine your GPU selects.
 | `rocm fix [<fix-id>]` | Apply a fix reported by `rocm diagnose` |
 | `rocm install sdk` | Install TheRock ROCm wheels into a managed Python environment |
 | `rocm install driver` | Install the AMD kernel driver on Linux; on Windows, report the display driver version and age (installs nothing) |
-| `rocm serve <model>` | Start a local OpenAI-compatible model server (plus a text-only Anthropic `/v1/messages` endpoint) |
+| `rocm serve <model>` | Start a local OpenAI-compatible model server (plus, for a chat model, a text-only Anthropic `/v1/messages` endpoint) |
 | `rocm remote serve <machine> <model>` | Serve a model on another GPU machine over your private network |
 | `rocm dash` | Open the full-screen telemetry dashboard |
 | `rocm bench load --endpoint <url>` | Load-test a local OpenAI-compatible endpoint |
@@ -993,8 +993,8 @@ rocm serve <model> [--engine lemonade|vllm|aim]
                    [--engine-env KEY=VALUE]...
 ```
 
-Alongside the OpenAI-compatible endpoint, a served model gets an
-Anthropic-compatible `/v1/messages` endpoint, shown as `anthropic endpoint:` in
+Alongside the OpenAI-compatible endpoint, a served chat model gets an
+Anthropic-compatible `/v1/messages` endpoint (a speech-to-text model does not), shown as `anthropic endpoint:` in
 `rocm services list` and in the interactive `rocm serve` summary (a fresh launch
 waits briefly for it; if it is not there yet, check `rocm services list`). It is
 a text-only, non-streaming endpoint. It is a base URL: point an
@@ -1087,7 +1087,9 @@ By default the server runs in the background under ROCm CLI's supervision and
 prints a deployment summary: a progress indicator while it starts, then a table
 with the status, the engine, the API-qualified model name, the full inference
 endpoint, the command that serves the server's API docs (see API docs below),
-and a quick smoke test (time to first token and approximate tokens per second). Control
+and a quick smoke test (time to first token and approximate tokens per second; a
+speech-to-text model is checked with a test transcription before it reports
+ready, and its summary names the task instead). Control
 returns to your shell with the server still running; manage it later with `rocm
 services` (below).
 
@@ -1159,6 +1161,30 @@ The selected GPU is exposed to the engine through `HIP_VISIBLE_DEVICES`. Serving
 one model across multiple GPUs is not supported. Because selection uses the
 `amd-smi` ordinal but is applied through `HIP_VISIBLE_DEVICES`, ROCm CLI warns
 when `ROCR_VISIBLE_DEVICES` is set, because the two orderings can diverge.
+
+#### Speech-to-text models
+
+`rocm serve whisper` serves Whisper Large-v3-Turbo through Lemonade
+(`rocm serve whisper-tiny` serves the smallest Whisper model). A
+speech-to-text server answers the OpenAI-compatible
+`POST /v1/audio/transcriptions` route instead of chat. The deployment summary
+prints that endpoint and names the task in place of the chat timing rows, and
+`rocm services list` prints it beside the server's base URL:
+
+```
+curl http://127.0.0.1:11435/v1/audio/transcriptions \
+  -F model=Whisper-Large-v3-Turbo -F file=@recording.wav
+```
+
+Lemonade runs Whisper on its ROCm whisper.cpp build, or its Vulkan build when it
+reports ROCm unsupported for the GPU; its CPU build is never selected, and
+`rocm serve` refuses to start without a usable AMD GPU. vLLM serves chat
+models only, so `rocm serve whisper --engine vllm` is refused with the command
+that works. `rocm chat`, the Console chat pane, and `rocm bench load` need a
+chat model: they do not use a speech-to-text server. `rocm chat` says so when
+you name one, and `rocm bench load` when the model it would measure (the one you
+pass with `--model`, or the first the endpoint lists) is one; the Console chat
+pane skips it.
 
 #### Reuse is exempt from the no-GPU refusal
 
@@ -1368,9 +1394,10 @@ Press Ctrl+C to stop serving the docs; the model servers keep running.
 Without a service id it links every running server. It refuses, and serves
 nothing, when the named server is not running or when no server is.
 
-The page lists the routes the server answers (the model list, chat and text
-completions, and the engine's health check), with request examples already
-filled in with the served model. "Try it out" sends the request through the
+The page lists the routes the server answers (the model list, the engine's
+health check, and chat and text completions, or for a speech-to-text server the
+transcription route, whose "Try it out" takes an audio file upload), with
+request examples already filled in with the served model. "Try it out" sends the request through the
 docs page to the server, so it works for every engine without enabling
 cross-origin access on the server; for a server started with an endpoint key,
 enter the key under "Authorize" (it is kept only until the page is closed).
@@ -1457,6 +1484,10 @@ multi-turn, long-context tool traffic and isn't comparable to `*-agent-bench`
 quality harnesses.
 
 Flags and output for `rocm bench load`:
+
+- The endpoint must serve a chat model: a catalog speech-to-text model, named
+  with `--model` or found first in the endpoint's model list, is refused up
+  front with the reason.
 
 - `--endpoint` is the OpenAI-compatible URL shown by `rocm services list` (a
   plain host address without `/v1` also works). Only `http://` is accepted;

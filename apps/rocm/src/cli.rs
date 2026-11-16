@@ -273,6 +273,8 @@ pub(crate) enum Command {
         log_path: Option<PathBuf>,
         #[arg(long)]
         engine_recipe_json: Option<String>,
+        #[arg(long, default_value = "chat")]
+        task: String,
     },
     #[command(name = "__engine-stdio", hide = true)]
     EngineStdio { engine: String },
@@ -423,13 +425,14 @@ rocm model --verbose"
     },
     /// Start a local OpenAI-compatible model server.
     ///
-    /// Picks an engine and ROCm runtime automatically unless overridden. A text-only,
-    /// non-streaming Anthropic `/v1/messages` endpoint is published beside the OpenAI
-    /// one (see `rocm services list`). By default the
-    /// server runs as a managed background service and prints a deployment summary
-    /// (status, endpoint, the `rocm services docs` command for its API docs, model, and
-    /// smoke-test metrics); use --verbose to stream engine
-    /// logs in this terminal instead. When streaming, press Ctrl-D to detach and leave the
+    /// Picks an engine and ROCm runtime automatically unless overridden. A speech-to-text model
+    /// such as `whisper` is served through Lemonade and answers on `/v1/audio/transcriptions`,
+    /// which the summary prints, instead of chat. For a chat model, a text-only, non-streaming
+    /// Anthropic `/v1/messages` endpoint is published beside the OpenAI one (see `rocm services
+    /// list`). By default the server runs as a managed background service and prints a deployment
+    /// summary (status, endpoint, the `rocm services docs` command for its API docs, model, and,
+    /// for a chat model, smoke-test metrics); use --verbose to stream engine logs in this terminal
+    /// instead. When streaming, press Ctrl-D to detach and leave the
     /// server running, or Ctrl-C to stop it. If that stop answers that it could not confirm
     /// the server exited, it says so on stderr and exits with an error; if the stop itself
     /// fails, it says why on stderr, signals the server process directly and exits 0,
@@ -2257,6 +2260,40 @@ mod tests {
                 assert_eq!(host, DEFAULT_LOCAL_HOST);
             }
             other => panic!("expected EngineServeHttp, got {other:?}"),
+        }
+    }
+
+    /// The argv a launch builds for its engine child is the argv this command
+    /// parses: a speech-to-text launch's `--task` must arrive as its task, and
+    /// a chat launch, which omits it, must still read as chat.
+    #[test]
+    fn hidden_engine_serve_command_reads_the_task_its_launcher_passes() {
+        for (task, expected) in [
+            (rocm_core::ModelTask::Transcription, "transcription"),
+            (rocm_core::ModelTask::Chat, "chat"),
+        ] {
+            let args = crate::engine_ipc::builtin_engine_serve_http_args(
+                "lemonade",
+                "svc-1",
+                "Whisper-Tiny",
+                "127.0.0.1",
+                11435,
+                &rocm_engine_protocol::DevicePolicy::GpuRequired,
+                &[],
+                None,
+                None,
+                None,
+                std::path::Path::new("state.json"),
+                None,
+                task,
+            )
+            .expect("launch argv builds");
+            let cli = Cli::try_parse_from(std::iter::once("rocm".to_owned()).chain(args))
+                .expect("the launch argv parses");
+            match cli.command {
+                Some(Command::EngineServeHttp { task, .. }) => assert_eq!(task, expected),
+                other => panic!("expected EngineServeHttp, got {other:?}"),
+            }
         }
     }
 

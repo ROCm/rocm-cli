@@ -183,6 +183,7 @@ pub(super) fn spawn_managed_engine_child(
     engine_recipe: Option<&EngineRecipeHint>,
     require_api_key: bool,
     gpu_refusal_waived_for_reuse: bool,
+    task: rocm_core::ModelTask,
 ) -> Result<ManagedSpawn> {
     paths.ensure()?;
     fs::create_dir_all(paths.services_dir())?;
@@ -332,6 +333,7 @@ pub(super) fn spawn_managed_engine_child(
     record.gpu_indices = gpu_indices.to_vec();
     record.served_model_id = resolve.served_model_id.clone();
     record.engine_recipe_json = requested_recipe_json;
+    record.task = task;
     // The flag the user actually passed, carried through rather than re-derived.
     //
     // Deriving it from key-file presence looked equivalent and was not:
@@ -445,6 +447,7 @@ fn launch_managed_engine_child_locked(
         engine_recipe,
         &record.engine_state_path,
         Some(&record.log_path),
+        record.task,
     )?;
     let engine_envs_root = env_root_for_service(paths, engine, runtime_id, env_id)?;
     // Hand the child the *path* to the endpoint key file (public bind only) via the
@@ -657,6 +660,7 @@ mod tests {
                 None,
                 false,
                 false,
+                rocm_core::ModelTask::Chat,
             )
         };
 
@@ -750,6 +754,7 @@ mod tests {
             Some(&requested_recipe),
             false,
             false,
+            rocm_core::ModelTask::Chat,
         );
         let _ = fs::remove_dir_all(root);
 
@@ -836,6 +841,7 @@ mod tests {
             // The demand that used to be silently discarded.
             true,
             false,
+            rocm_core::ModelTask::Chat,
         );
         let _ = fs::remove_dir_all(root);
 
@@ -932,6 +938,7 @@ mod tests {
             None,
             true,
             false,
+            rocm_core::ModelTask::Chat,
         );
 
         // This guard fires before any child is spawned, so `record.engine_pid`
@@ -1047,6 +1054,7 @@ mod tests {
                 None,
                 false,
                 false,
+                rocm_core::ModelTask::Chat,
             );
 
             if result.is_ok() && std::time::Instant::now() < deadline {
@@ -1174,6 +1182,7 @@ mod tests {
             None,
             false,
             false,
+            rocm_core::ModelTask::Chat,
         );
         drop(launch_lock);
         holder.join().expect("holder thread")?;

@@ -285,6 +285,7 @@ pub(super) fn wait_for_record_ready(
 ) -> EndpointReadiness {
     let probe = |on_tick: &mut dyn FnMut(Duration)| {
         wait_for_service_http_ready_with_progress(
+            record.task,
             &record.engine,
             &record.host,
             record.port,

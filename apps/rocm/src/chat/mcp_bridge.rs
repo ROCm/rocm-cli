@@ -121,14 +121,18 @@ fn render_services_tool_result_text(records: &[ManagedServiceRecord]) -> String 
     for record in records {
         let _ = writeln!(
             output,
-            "  - service_id={} engine={} model={} canonical_model={} status={} running_state={} endpoint={}",
+            "  - service_id={} engine={} model={} canonical_model={} status={} running_state={} endpoint={}{}",
             record.service_id,
             record.engine,
             record.model_ref,
             record.canonical_model_id,
             record.status,
             managed_service_running_state(&record.status),
-            record.endpoint_url
+            record.endpoint_url,
+            // `endpoint=` stays the base URL, as `rocm services list` prints
+            // it; a server that does not serve chat names its own route beside
+            // it, so the assistant never builds a chat URL for it.
+            crate::service_hints::task_tool_tokens(record.task, &record.endpoint_url)
         );
     }
     output
@@ -833,13 +837,14 @@ fn run_chat_port_status_tool(
         for service in &matching_services {
             let _ = writeln!(
                 text,
-                "  - service_id={} engine={} model={} status={} running_state={} endpoint={}",
+                "  - service_id={} engine={} model={} status={} running_state={} endpoint={}{}",
                 service.service_id,
                 service.engine,
                 service.model_ref,
                 service.status,
                 managed_service_running_state(&service.status),
-                service.endpoint_url
+                service.endpoint_url,
+                crate::service_hints::task_tool_tokens(service.task, &service.endpoint_url)
             );
         }
     }
@@ -1017,6 +1022,43 @@ mod tests {
         assert!(rendered.contains("status_meaning: ready/running = running"));
         assert!(rendered.contains("engine=vllm"));
         assert!(rendered.contains("running_state=running"));
+        assert!(rendered.contains("task=chat"), "{rendered}");
+        assert!(
+            rendered.contains("endpoint=http://127.0.0.1:11435/v1 task=chat\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn services_tool_names_a_speech_to_text_server_by_its_task_and_route() {
+        let (_root, paths) = test_paths("services-tool-speech");
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-whisper",
+            "lemonade",
+            "whisper",
+            "Whisper-Large-v3-Turbo",
+            "127.0.0.1",
+            11436,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        record.task = rocm_core::ModelTask::Transcription;
+
+        let rendered = render_services_tool_result_text(&[record]);
+
+        assert!(rendered.contains("task=speech-to-text"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "endpoint=http://127.0.0.1:11436/v1 task=speech-to-text \
+                 task_endpoint=http://127.0.0.1:11436/v1/audio/transcriptions\n"
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -1348,6 +1390,50 @@ mod tests {
         assert!(text.contains("managed_services:"), "{text}");
         assert!(text.contains("service_id=svc-comfyui"), "{text}");
         assert!(text.contains("running_state=starting"), "{text}");
+        Ok(())
+    }
+
+    /// `port_status` is the tool the assistant reads for "what is on this
+    /// port"; a speech-to-text server found there must not read as a chat
+    /// endpoint, so its row names the task and the route it answers.
+    #[test]
+    fn port_status_names_a_speech_to_text_server_by_its_task_and_route() -> Result<()> {
+        let (root, paths) = test_paths("port-status-speech");
+        paths.ensure()?;
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-whisper",
+            "lemonade",
+            "whisper",
+            "Whisper-Tiny",
+            "127.0.0.1",
+            18189,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        record.task = rocm_core::ModelTask::Transcription;
+        record.write()?;
+
+        let call = providers::ChatToolCall {
+            id: Some("port-check".to_owned()),
+            name: "port_status".to_owned(),
+            arguments: serde_json::json!({ "host": "localhost", "port": 18189 }),
+        };
+        let result = run_chat_port_status_tool(&paths, &call)?;
+        let text = mcp_tool_result_text(&result);
+        let _ = fs::remove_dir_all(root);
+
+        assert!(
+            text.contains(
+                "endpoint=http://127.0.0.1:18189/v1 task=speech-to-text \
+                 task_endpoint=http://127.0.0.1:18189/v1/audio/transcriptions"
+            ),
+            "{text}"
+        );
         Ok(())
     }
 }

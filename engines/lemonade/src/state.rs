@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Context, Result, bail};
-use rocm_core::{AppPaths, format_http_base_url};
+use rocm_core::{AppPaths, ModelTask, format_http_base_url};
 use rocm_engine_protocol::{ENGINE_RECIPE_CONTRACT_VERSION, EngineRecipeHint};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -41,12 +41,25 @@ pub(crate) fn inference_verified(
         return false;
     };
     rocm_core::engine_state_inference_verified(
+        task_from_state(state),
         state_path,
         state,
         &format_http_base_url(&host, port),
         model_ref,
         rocm_engine_protocol::resolve_endpoint_api_key().as_deref(),
     )
+}
+
+/// The task recorded in service state. State written before the task existed
+/// belongs to a chat service; a value this build cannot parse was written by a
+/// newer one and reads as [`ModelTask::Unknown`], never as chat, so the
+/// service is not probed as a chat model.
+pub(crate) fn task_from_state(state: Option<&Value>) -> ModelTask {
+    state
+        .and_then(|value| value_string(value, "task"))
+        .map_or(ModelTask::Chat, |task| {
+            ModelTask::parse(&task).unwrap_or(ModelTask::Unknown)
+        })
 }
 
 pub(crate) fn write_running_state(
@@ -77,6 +90,7 @@ pub(crate) fn write_running_state(
             "runtime_executable": runtime.manifest.lemond,
             "log_path": request.log_path.as_ref().map(|path| path.display().to_string()),
             "engine_recipe": request.engine_recipe,
+            "task": request.task,
             "started_at_unix_ms": current_unix_millis(),
             // Kernel start-times captured while each PID is alive. Paired with the
             // PIDs, they identify these exact processes across PID recycling so a
@@ -445,6 +459,24 @@ mod tests {
         assert_eq!(
             parse_http_endpoint("http://[::1]:11435/v1"),
             Some(("::1".to_owned(), 11435))
+        );
+    }
+
+    #[test]
+    fn state_without_a_task_belongs_to_a_chat_service() {
+        assert_eq!(task_from_state(None), ModelTask::Chat);
+        assert_eq!(task_from_state(Some(&json!({}))), ModelTask::Chat);
+        assert_eq!(
+            task_from_state(Some(&json!({"task": "transcription"}))),
+            ModelTask::Transcription
+        );
+    }
+
+    #[test]
+    fn a_task_this_build_cannot_name_is_not_read_as_chat() {
+        assert_eq!(
+            task_from_state(Some(&json!({"task": "text-to-speech"}))),
+            ModelTask::Unknown
         );
     }
 }

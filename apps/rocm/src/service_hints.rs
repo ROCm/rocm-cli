@@ -91,6 +91,47 @@ pub(crate) fn service_action_past_tense(tool: &str) -> &'static str {
     }
 }
 
+/// The `  <task> endpoint: <url>` line printed beside a server's `endpoint`
+/// line when the server does not serve chat: chat clients append
+/// `/chat/completions` to the base URL, which such a server does not have, so
+/// this names the route it does answer. `None` for chat, and for a task this
+/// build cannot name a route for. Every multi-line surface that names a
+/// server's endpoint (the serve summary's plain and attached output, `rocm
+/// services list`) prints it; the one-line tool surfaces carry the same facts
+/// as [`task_tool_tokens`].
+pub(crate) fn task_endpoint_line(task: rocm_core::ModelTask, endpoint_url: &str) -> Option<String> {
+    (!task.is_chat() && !task.api_route().is_empty()).then(|| {
+        format!(
+            "  {} endpoint: {endpoint_url}{}",
+            task.display_name(),
+            task.api_route()
+        )
+    })
+}
+
+/// The ` task=<task>` token, and for a server that does not serve chat a
+/// ` task_endpoint=<url>` token, that the assistant's one-line service rows
+/// (the `services` and `port_status` tools) append after `endpoint=`. Like
+/// [`task_endpoint_line`], it leaves `endpoint=` as the base URL on every row
+/// and names the route a non-chat server answers beside it, never instead of
+/// it. A task this build cannot name a route for gets `task_endpoint=none`, so
+/// the row says outright that no route is known rather than leaving the base
+/// URL to be read as a chat endpoint.
+pub(crate) fn task_tool_tokens(task: rocm_core::ModelTask, endpoint_url: &str) -> String {
+    if task.is_chat() {
+        return format!(" task={}", task.display_name());
+    }
+    let route = task.api_route();
+    if route.is_empty() {
+        format!(" task={} task_endpoint=none", task.display_name())
+    } else {
+        format!(
+            " task={} task_endpoint={endpoint_url}{route}",
+            task.display_name()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +176,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_a_server_that_does_not_serve_chat_gets_a_task_endpoint_line() {
+        assert_eq!(
+            task_endpoint_line(
+                rocm_core::ModelTask::Transcription,
+                "http://127.0.0.1:11435/v1"
+            )
+            .as_deref(),
+            Some("  speech-to-text endpoint: http://127.0.0.1:11435/v1/audio/transcriptions")
+        );
+        assert_eq!(
+            task_endpoint_line(rocm_core::ModelTask::Chat, "http://h/v1"),
+            None
+        );
+        assert_eq!(
+            task_endpoint_line(rocm_core::ModelTask::Unknown, "http://h/v1"),
+            None,
+            "no route to name"
+        );
+    }
+
+    #[test]
+    fn tool_rows_keep_the_base_url_and_name_a_non_chat_route_beside_it() {
+        let base = "http://127.0.0.1:11435/v1";
+        assert_eq!(
+            task_tool_tokens(rocm_core::ModelTask::Chat, base),
+            " task=chat"
+        );
+        assert_eq!(
+            task_tool_tokens(rocm_core::ModelTask::Transcription, base),
+            " task=speech-to-text task_endpoint=http://127.0.0.1:11435/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            task_tool_tokens(rocm_core::ModelTask::Unknown, base),
+            " task=unrecognised task_endpoint=none"
+        );
     }
 }

@@ -86,6 +86,14 @@ Treat `ready` and `running` as running, `starting` and `recovering` as starting,
 `failed` and `stopped` as not running, and no matching service as unknown or not
 managed by rocm-cli.
 
+A service's `endpoint` is its base URL. A server whose task is not chat is not a
+chat server: do not offer it for chat or build a `/chat/completions` URL from it.
+`services list` shows that as a `task:` line (for example `task: speech-to-text`)
+followed by the route it answers (`speech-to-text endpoint: <url>`); a chat
+server has no `task:` line. The `services` and `port_status` tools show it as
+`task=` on every row, with `task_endpoint=` for a non-chat server (`none` when
+this rocm-cli does not know its route).
+
 The assistant can read recent ComfyUI install/run logs without changing local
 state:
 

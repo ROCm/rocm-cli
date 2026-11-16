@@ -456,6 +456,18 @@ pub(crate) fn render_services_text(paths: &AppPaths, all: bool) -> Result<String
         let _ = writeln!(output, "  engine: {}", record.engine);
         let _ = writeln!(output, "  model: {}", record.model_ref);
         let _ = writeln!(output, "  endpoint: {}", record.endpoint_url);
+        if !record.task.is_chat() {
+            // `endpoint` stays the base URL for every service, so tools that
+            // take one keep working. Chat clients append `/chat/completions` to
+            // it, which a speech-to-text server does not have, so name the
+            // route it does serve.
+            let _ = writeln!(output, "  task: {}", record.task.display_name());
+            if let Some(line) =
+                crate::service_hints::task_endpoint_line(record.task, &record.endpoint_url)
+            {
+                let _ = writeln!(output, "{line}");
+            }
+        }
         if let Some(anthropic) = &record.anthropic_endpoint_url {
             let _ = writeln!(
                 output,

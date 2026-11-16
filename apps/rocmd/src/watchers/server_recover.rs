@@ -200,6 +200,26 @@ fn handle_server_recover_event_with_record(
             {
                 return Ok(());
             }
+            // A service whose task a newer rocm-cli wrote has no serve path in
+            // this build. Refuse it here, before the restart rewrites its record
+            // (which would bump `restart_count` and replace the task this build
+            // cannot name with `unknown`) and before a supervisor is spawned only
+            // to refuse it and leave the record `recovering` for the next tick.
+            if let Err(error) = record.task.ensure_servable() {
+                return crate::persistence::record_event(
+                    paths,
+                    state,
+                    "server-recover",
+                    "error",
+                    "restart_managed_service_refused",
+                    &format!(
+                        "cannot recover managed service {} on {}:{} after \
+                         {recovery_reason_display}: {error}",
+                        record.service_id, record.host, record.port
+                    ),
+                    Some(record.service_id.clone()),
+                );
+            }
             // A public service whose endpoint key is gone can never be recovered:
             // the respawn guard in `supervise_service` refuses it by design.
             // Report it and stop, rather than letting a permanent failure
@@ -315,6 +335,13 @@ pub(crate) fn find_recoverable_service(
     let now = unix_time_millis();
     for record in crate::persistence::load_managed_services(paths)? {
         if record.mode != "managed" || stop_requested(&record) {
+            continue;
+        }
+        // A task a newer rocm-cli wrote has no serve path here, so every
+        // recovery of it is refused. Selecting it anyway would refuse it again
+        // on every tick and, like a candidate inside its backoff below, starve
+        // the services after it.
+        if record.task.ensure_servable().is_err() {
             continue;
         }
         // A candidate still inside its restart backoff would only be skipped by
@@ -868,6 +895,112 @@ mod tests {
         fs::remove_dir_all(root).ok();
         assert_eq!(found.0.service_id, "svc-starting");
         assert_eq!(found.1, "manifest_status_starting_stale");
+        Ok(())
+    }
+
+    /// A failed record whose task a newer rocm-cli wrote, beside an older
+    /// failed chat record. Returns the manifest path of the newer one.
+    fn seed_future_task_beside_a_recoverable_service(
+        paths: &AppPaths,
+    ) -> Result<std::path::PathBuf> {
+        for (service_id, port, created) in [("svc-chat", 11437, 1), ("svc-future-task", 11436, 2)] {
+            let mut record = ManagedServiceRecord::new(
+                paths,
+                service_id,
+                "lemonade",
+                "some-model",
+                "some-model",
+                "127.0.0.1",
+                port,
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            record.status = "failed".to_owned();
+            record.created_at_unix_ms = created;
+            record.write()?;
+        }
+        let manifest = paths.service_manifest_path("svc-future-task");
+        let mut on_disk: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        on_disk["task"] = Value::from("text-to-speech");
+        fs::write(&manifest, serde_json::to_vec_pretty(&on_disk)?)?;
+        Ok(manifest)
+    }
+
+    /// Recovery of a task this build cannot serve is refused every time, so
+    /// the scan passes over it: picking it would refuse it again on every tick
+    /// and starve the recoverable service behind it.
+    #[test]
+    fn the_recovery_scan_passes_over_a_task_from_a_newer_rocm_cli() -> Result<()> {
+        let (root, paths) = temp_app_paths("server-recover-scan-unknown-task");
+        paths.ensure()?;
+        seed_future_task_beside_a_recoverable_service(&paths)?;
+
+        let found = find_recoverable_service(&paths);
+        fs::remove_dir_all(root).ok();
+
+        let (record, _) = found?.expect("the chat service is still recoverable");
+        assert_eq!(record.service_id, "svc-chat");
+        Ok(())
+    }
+
+    /// A recovery event naming such a service — raised before the scan passed
+    /// over it, say — is refused by the watcher itself, before the restart
+    /// rewrites the record or spawns a supervisor: the task string survives,
+    /// nothing is counted as a restart, and the refusal is recorded instead.
+    #[test]
+    fn contained_recovery_refuses_a_task_from_a_newer_rocm_cli_without_touching_its_record()
+    -> Result<()> {
+        let (root, paths) = temp_app_paths("server-recover-unknown-task");
+        paths.ensure()?;
+        let manifest = seed_future_task_beside_a_recoverable_service(&paths)?;
+        let mut state = AutomationRuntimeState {
+            running: true,
+            automations_enabled: true,
+            daemon_pid: 1,
+            started_at_unix_ms: 1,
+            last_tick_unix_ms: 1,
+            local_webhook_endpoint: None,
+            active_watchers: vec![WatcherRuntimeSnapshot {
+                id: "server-recover".to_owned(),
+                enabled: true,
+                mode: WatcherMode::Contained,
+                summary: "recover".to_owned(),
+                last_event: None,
+                last_event_unix_ms: None,
+            }],
+        };
+        let event = AutomationTriggerEvent {
+            at_unix_ms: unix_time_millis(),
+            kind: "service.manifest_recoverable".to_owned(),
+            source: "managed_service".to_owned(),
+            watcher_hint: Some("server-recover".to_owned()),
+            service_id: Some("svc-future-task".to_owned()),
+            reason: Some("manifest_status_failed".to_owned()),
+            payload: serde_json::json!({}),
+        };
+
+        let outcome =
+            handle_server_recover_event(&paths, WatcherMode::Contained, &mut state, &event);
+        let after: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        let events = rocm_core::load_recent_automation_events(&paths, 8)?;
+        fs::remove_dir_all(root).ok();
+
+        outcome?;
+        assert_eq!(after["task"], "text-to-speech", "the newer task is kept");
+        assert_eq!(after["status"], "failed", "not marked recovering");
+        assert_eq!(after["restart_count"], 0, "no restart was counted");
+        let refused = events
+            .iter()
+            .find(|event| event.action == "restart_managed_service_refused")
+            .expect("the refusal is recorded");
+        assert!(
+            refused.message.contains("a newer rocm-cli"),
+            "{}",
+            refused.message
+        );
         Ok(())
     }
 

@@ -713,8 +713,12 @@ async fn named_docs_command_opens(world: &mut E2eWorld) {
     );
 }
 
-#[then("the API docs command printed when it started opens the server's API docs")]
-async fn serve_printed_docs_command_opens(world: &mut E2eWorld) {
+/// Runs the API docs command `rocm serve` printed, checks the docs list every
+/// one of `routes` and none of `absent`, and sends every GET
+/// route the docs document through the docs page, health included, so "Try it
+/// out" is proven to reach the real engine. A docs page listing another
+/// engine's health route would fail there.
+async fn serve_printed_docs_command_opens(world: &mut E2eWorld, routes: &[&str], absent: &[&str]) {
     let stdout = world.serve_stdout.clone().expect("no serve output");
     let args = docs_command_in(&stdout)
         .unwrap_or_else(|| panic!("`rocm serve` printed no API docs command:\n{stdout}"));
@@ -724,10 +728,18 @@ async fn serve_printed_docs_command_opens(world: &mut E2eWorld) {
         .unwrap_or_else(|| panic!("the docs command names no server: {args:?}"));
     let link = start_docs_command(world, &args, &service_id, Some(free_port()));
     let (origin, openapi) = openapi_behind(&link).await;
-    assert_chat_routes_listed(&openapi);
-    // Every route the docs document for a GET, health included, answers when
-    // tried through the docs: a docs page listing another engine's health
-    // route would fail here.
+    for route in routes {
+        assert!(
+            openapi["paths"].get(*route).is_some(),
+            "the docs do not list {route}:\n{openapi:#}"
+        );
+    }
+    for route in absent {
+        assert!(
+            openapi["paths"].get(*route).is_none(),
+            "the docs list {route}, which this server does not serve:\n{openapi:#}"
+        );
+    }
     let server = openapi["servers"][0]["url"]
         .as_str()
         .expect("the docs name a server to send requests to")
@@ -748,4 +760,69 @@ async fn serve_printed_docs_command_opens(world: &mut E2eWorld) {
             answer.status()
         );
     }
+}
+
+#[then("the API docs command printed when it started opens the server's chat API docs")]
+async fn serve_printed_chat_docs_command_opens(world: &mut E2eWorld) {
+    serve_printed_docs_command_opens(
+        world,
+        &["/v1/models", "/v1/chat/completions", "/v1/completions"],
+        &["/v1/audio/transcriptions"],
+    )
+    .await;
+}
+
+#[then("the API docs command printed when it started opens the server's speech-to-text API docs")]
+async fn serve_printed_speech_docs_command_opens(world: &mut E2eWorld) {
+    serve_printed_docs_command_opens(
+        world,
+        &["/v1/models", "/v1/audio/transcriptions"],
+        &["/v1/chat/completions", "/v1/completions"],
+    )
+    .await;
+}
+
+#[then("the API docs list the transcription route and no chat routes")]
+async fn docs_list_transcription_only(world: &mut E2eWorld) {
+    let link = world.docs_link.clone().expect("no docs link");
+    let (_, openapi) = openapi_behind(&link).await;
+    let upload = &openapi["paths"]["/v1/audio/transcriptions"]["post"]["requestBody"]["content"]["multipart/form-data"]
+        ["schema"]["properties"];
+    assert_eq!(
+        upload["file"]["format"], "binary",
+        "the transcription route offers no audio upload:\n{openapi:#}"
+    );
+    for chat_route in ["/v1/chat/completions", "/v1/completions"] {
+        assert!(
+            openapi["paths"].get(chat_route).is_none(),
+            "a speech-to-text server's docs list {chat_route}:\n{openapi:#}"
+        );
+    }
+}
+
+#[then("a recording uploaded through the API docs is transcribed")]
+async fn recording_uploaded_through_docs(world: &mut E2eWorld) {
+    let link = world.docs_link.clone().expect("no docs link");
+    let (origin, openapi) = openapi_behind(&link).await;
+    let server = openapi["servers"][0]["url"]
+        .as_str()
+        .expect("the docs name a server to send requests to");
+    let model = openapi["paths"]["/v1/audio/transcriptions"]["post"]["requestBody"]["content"]
+        ["multipart/form-data"]["schema"]["properties"]["model"]["default"]
+        .as_str()
+        .expect("the upload form fills in the model")
+        .to_owned();
+    let (status, body) = crate::e2e::speech_steps::transcribe(
+        &format!("{origin}{server}/v1/audio/transcriptions"),
+        &model,
+    )
+    .await;
+    assert_eq!(status, 200, "the upload through the docs failed: {body}");
+    // The mock's own transcript, so the answer came from the server the docs
+    // describe and the upload reached its transcription route whole.
+    assert_eq!(
+        body.get("text").and_then(Value::as_str),
+        Some(e2e_cucumber::mock_server::MOCK_TRANSCRIPT),
+        "the answer is not that server's transcript: {body}"
+    );
 }

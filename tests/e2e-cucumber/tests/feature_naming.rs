@@ -56,6 +56,9 @@ const FEATURE_KEYS: &[(&str, &str)] = &[
     ("service_record_cleanup.feature", "service-cleanup"),
     ("service_stop.feature", "service-stop"),
     ("service_unknown_id.feature", "service-unknown"),
+    // Not `serve`: `model_serving.feature` owns that key. Speech models get
+    // their own file so their scenarios number on their own.
+    ("speech_serving.feature", "speech"),
     ("storage.feature", "storage"),
     ("therock_next_generation.feature", "therock-next"),
     ("uninstall.feature", "uninstall"),

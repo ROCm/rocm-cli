@@ -64,6 +64,7 @@ pub(crate) fn run_attached_service(
     launch_lock: rocm_core::FileLock,
     require_api_key: bool,
     gpu_refusal_waived_for_reuse: bool,
+    task: rocm_core::ModelTask,
     stop_service: impl FnOnce(&AppPaths, &str) -> Result<serde_json::Value>,
 ) -> Result<()> {
     let spawn = spawn_managed_engine_child(
@@ -81,6 +82,7 @@ pub(crate) fn run_attached_service(
         resolve.engine_recipe.as_ref(),
         require_api_key,
         gpu_refusal_waived_for_reuse,
+        task,
     )
     // Mirrors `start_managed_service`'s cleanup: a pre-spawn
     // failure (port reserved/in use, range exhausted, other bind error) returns
@@ -104,6 +106,11 @@ pub(crate) fn run_attached_service(
             println!("model already being served");
             println!("  service_id: {}", report.service_id);
             println!("  endpoint: {}", report.endpoint_url);
+            // The live service serves this same engine+model, so it has the
+            // task this request resolved to.
+            if let Some(line) = service_hints::task_endpoint_line(task, &report.endpoint_url) {
+                println!("{line}");
+            }
             for (label, value) in crate::services_docs::launch_docs_rows(paths, &report.service_id)
             {
                 println!("  {label}: {value}");
@@ -143,8 +150,14 @@ pub(crate) fn run_attached_service(
     // coordinates and the streaming hint rather than repeating it.
     let endpoint = format!("{}/v1", format_http_base_url(host, port));
     let docs_rows = crate::services_docs::launch_docs_rows(paths, &service_id);
+    // Printed beside `endpoint`, never instead of it, so the base URL keeps one
+    // meaning on every surface; see `render_services_text`.
+    let task_endpoint_line = service_hints::task_endpoint_line(task, &endpoint);
     println!("  service_id: {service_id}");
     println!("  endpoint: {endpoint}");
+    if let Some(line) = &task_endpoint_line {
+        println!("{line}");
+    }
     for (label, value) in &docs_rows {
         println!("  {label}: {value}");
     }
@@ -176,6 +189,9 @@ pub(crate) fn run_attached_service(
             println!("detached - server still running");
             println!("  service_id: {service_id}");
             println!("  endpoint: {endpoint}");
+            if let Some(line) = &task_endpoint_line {
+                println!("{line}");
+            }
             for (label, value) in &docs_rows {
                 println!("  {label}: {value}");
             }
@@ -756,6 +772,7 @@ mod tests {
             launch_lock,
             false,
             false,
+            rocm_core::ModelTask::Chat,
             |_, _| unreachable!("the launch fails before a Ctrl-C could stop it"),
         );
         let Err(error) = result else {

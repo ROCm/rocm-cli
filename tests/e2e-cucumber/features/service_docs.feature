@@ -7,8 +7,9 @@ Feature: API docs for running model servers
 
   # Each scenario runs the docs command on a free port of its own, so parallel
   # scenarios never share docs. The command `rocm serve` prints is followed on
-  # the GPU serve canaries serve-05 (vLLM), serve-07 (Lemonade) and the nightly
-  # serve-26 (AIM), whose last step opens it against the real engine.
+  # the GPU serve canaries serve-05 (vLLM), serve-07 (Lemonade), the nightly
+  # serve-26 (AIM) and, for a speech-to-text server, speech-02, whose last step
+  # opens it against the real engine.
 
   @id:service-docs-link-opens-chat-routes
   Scenario: service-docs-01 - The docs command the services list names opens docs listing the server's chat routes
@@ -112,3 +113,12 @@ Feature: API docs for running model servers
     When the user serves that same model again attached to its output
     Then the output names the API docs command and the engine's own docs for the running server
     And the API docs command it names opens that server's API docs
+
+  # The docs follow the server's task: a speech-to-text server's "Try it out"
+  # is an audio upload with its model filled in, and lists no chat routes.
+  @id:service-docs-speech-to-text-upload
+  Scenario: service-docs-12 - A speech-to-text server's API docs offer an audio upload instead of chat
+    Given a speech-to-text model is being served and registered with the CLI
+    When the user runs the API docs command the services list names for the running server
+    Then the API docs list the transcription route and no chat routes
+    And a recording uploaded through the API docs is transcribed

@@ -126,6 +126,72 @@ pub fn http_post_json_with_auth(
     endpoint_api_key: Option<&str>,
     timeout: Duration,
 ) -> Result<HttpResponseParts> {
+    let payload = serde_json::to_vec(body).context("failed to serialize HTTP JSON body")?;
+    http_post_bytes_with_auth(
+        endpoint_url,
+        path,
+        "application/json",
+        &payload,
+        endpoint_api_key,
+        timeout,
+    )
+}
+
+/// POST a `multipart/form-data` body of text `fields` plus one file part.
+pub fn http_post_multipart_with_auth(
+    endpoint_url: &str,
+    path: &str,
+    fields: &[(&str, &str)],
+    file: MultipartFile<'_>,
+    endpoint_api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<HttpResponseParts> {
+    const BOUNDARY: &str = "rocm-cli-multipart-boundary-7d3f1c";
+    let mut payload = Vec::new();
+    for (name, value) in fields {
+        payload.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    payload.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            file.field, file.filename, file.content_type
+        )
+        .as_bytes(),
+    );
+    payload.extend_from_slice(file.bytes);
+    payload.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    http_post_bytes_with_auth(
+        endpoint_url,
+        path,
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+        &payload,
+        endpoint_api_key,
+        timeout,
+    )
+}
+
+/// The file part of a [`http_post_multipart_with_auth`] request.
+#[derive(Debug, Clone, Copy)]
+pub struct MultipartFile<'a> {
+    pub field: &'a str,
+    pub filename: &'a str,
+    pub content_type: &'a str,
+    pub bytes: &'a [u8],
+}
+
+fn http_post_bytes_with_auth(
+    endpoint_url: &str,
+    path: &str,
+    content_type: &str,
+    payload: &[u8],
+    endpoint_api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<HttpResponseParts> {
     let deadline = Instant::now() + timeout;
     let (host, port) = parse_http_endpoint(endpoint_url)
         .with_context(|| format!("unsupported endpoint URL `{endpoint_url}`"))?;
@@ -135,12 +201,13 @@ pub fn http_post_json_with_auth(
         Some(key) => format!("Authorization: Bearer {key}\r\n"),
         None => String::new(),
     };
-    let payload = serde_json::to_string(body).context("failed to serialize HTTP JSON body")?;
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n{auth_header}Connection: close\r\n\r\n{payload}",
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: {content_type}\r\nAccept: application/json\r\nContent-Length: {}\r\n{auth_header}Connection: close\r\n\r\n",
         payload.len()
     );
-    write_all_tcp_stream(&mut stream, request.as_bytes())
+    let mut request = head.into_bytes();
+    request.extend_from_slice(payload);
+    write_all_tcp_stream(&mut stream, &request)
         .with_context(|| format!("failed to write HTTP POST {path}"))?;
     let response = read_http_response_bounded(&mut stream, deadline)
         .with_context(|| format!("failed to read HTTP POST {path}"))?;
