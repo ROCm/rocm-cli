@@ -21,9 +21,10 @@
 //! self-contained object with no `NEEDED` entries (no libstdc++) that loads on
 //! any Linux of the same architecture.
 //!
-//! Without a C++ compiler the stub is left empty and a warning is printed, which
-//! disables the shim at runtime. Setting [`REQUIRE_STUB_ENV`] to `1` turns that
-//! into a build failure on a Linux target; the CI jobs that build shipped Linux
+//! When the stub cannot be built (no C++ compiler, or the compiler fails or
+//! produces nothing) it is left empty and a cargo warning gives the reason,
+//! which disables the shim at runtime. Setting [`REQUIRE_STUB_ENV`] to `1` turns
+//! that into a build failure on a Linux target; the CI jobs that build shipped Linux
 //! binaries set it, so a release can never silently lose the shim.
 
 #![allow(
@@ -42,6 +43,9 @@ const STUB_SOURCE: &str = "mpi_cxx_stub.cpp";
 /// When set to `1`, failing to build the stub on a Linux target fails the build
 /// instead of embedding an empty stub.
 const REQUIRE_STUB_ENV: &str = "ROCM_CLI_REQUIRE_MPI_CXX_STUB";
+
+/// Appended to the failure reason only when no C++ compiler was found.
+const INSTALL_ADVICE: &str = "install a C++ compiler (g++ or clang++) or set CXX";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -64,13 +68,12 @@ fn main() {
         assert!(
             env::var(REQUIRE_STUB_ENV).as_deref() != Ok("1"),
             "rocm-core: OpenMPI C++ bindings (libmpi_cxx) stub not built: {reason}; \
-{REQUIRE_STUB_ENV}=1 requires it. Install a C++ compiler (g++ or clang++) or set CXX."
+{REQUIRE_STUB_ENV}=1 requires it."
         );
         let _ = fs::write(&stub_path, b"");
         println!(
             "cargo:warning=rocm-core: OpenMPI C++ bindings (libmpi_cxx) stub not built: {reason}; \
-PyTorch may fail to import on hosts with OpenMPI 5.x. Install a C++ compiler (g++ or clang++) \
-to build it."
+PyTorch may fail to import on hosts with OpenMPI 5.x."
         );
     }
 }
@@ -84,7 +87,7 @@ fn build_stub(stub_path: &Path) -> Result<(), String> {
     let compiler = cc::Build::new()
         .cpp(true)
         .try_get_compiler()
-        .map_err(|error| format!("no C++ compiler: {error}"))?;
+        .map_err(|error| format!("no C++ compiler: {error}; {INSTALL_ADVICE}"))?;
 
     let status = compiler
         .to_command()
@@ -98,7 +101,12 @@ fn build_stub(stub_path: &Path) -> Result<(), String> {
         .arg(stub_path)
         .arg(&src_path)
         .status()
-        .map_err(|error| format!("spawn C++ compiler: {error}"))?;
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                format!("C++ compiler not found: {error}; {INSTALL_ADVICE}")
+            }
+            _ => format!("spawn C++ compiler: {error}"),
+        })?;
 
     if !status.success() {
         return Err(format!("C++ compiler exited with {status}"));

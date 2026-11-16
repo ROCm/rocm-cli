@@ -240,9 +240,10 @@ pub const MPI_CXX_STUB_NAME: &str = "libmpi_cxx.so.40";
 
 /// Locate a real `libmpi_cxx.so.40` (the OpenMPI 4.x C++ bindings) in `dirs`.
 ///
-/// Only that exact file name counts. torch needs the `.so.40` soname, so a
-/// `libmpi_cxx.so.20` from an older OpenMPI or a bare `libmpi_cxx.so` dev
-/// symlink cannot satisfy it, and the stub is still required on such a host.
+/// Only that exact file name counts, and only when it resolves: torch needs the
+/// `.so.40` soname, so a `libmpi_cxx.so.20` from an older OpenMPI, a bare
+/// `libmpi_cxx.so` dev symlink or a dangling `libmpi_cxx.so.40` symlink cannot
+/// satisfy it, and the stub is still required on such a host.
 /// Returns `None` when no such library exists, which is the case on OpenMPI 5.x
 /// (it removed the C++ bindings entirely).
 #[cfg(target_os = "linux")]
@@ -260,8 +261,8 @@ fn symlink_points_to(link: &Path, target: &Path) -> bool {
 
 /// Prebuilt `libmpi_cxx.so.40` stub defining the legacy OpenMPI C++ binding
 /// symbols PyTorch references, compiled from `mpi_cxx_stub.cpp` by `build.rs`.
-/// Empty when the build host had no C++ compiler, in which case the shim is
-/// disabled.
+/// Empty when `build.rs` could not build it (no C++ compiler, or the compiler
+/// failed; its cargo warning says which), in which case the shim is disabled.
 #[cfg(target_os = "linux")]
 const MPI_CXX_STUB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmpi_cxx_stub.so"));
 
@@ -310,7 +311,7 @@ fn write_compat_file(compat_dir: &Path, name: &str, bytes: &[u8]) -> Option<Path
 /// resolve torch.
 ///
 /// Returns `None` (no-op) when a real `libmpi_cxx.so.40` is already present
-/// (OpenMPI 4.x), when no stub was embedded (no C++ compiler at build time), or
+/// (OpenMPI 4.x), when no stub was embedded (`build.rs` could not build it), or
 /// when the stub cannot be written. Otherwise it writes `libmpi_cxx.so.40` inside
 /// `compat_dir` and returns `compat_dir` for the caller to add to the loader
 /// path. The operation is idempotent and replaces a stale symlink left by older
@@ -332,7 +333,7 @@ fn ensure_mpi_cxx_compat_with<P: AsRef<Path>>(
     if find_libmpi_cxx_in(scan_dirs).is_some() {
         return None;
     }
-    // No stub embedded (build host lacked a C++ compiler); cannot synthesize the
+    // No stub embedded (`build.rs` could not build it); cannot synthesize the
     // C++ bindings here.
     if stub.is_empty() {
         return None;
@@ -1307,24 +1308,37 @@ mod tests {
         "ompi_op_set_cxx_callback",
     ];
 
-    /// The stub's exported (global, defined) dynamic symbols, its soname, and
-    /// its `NEEDED` entries.
+    /// What the dynamic loader sees of the stub.
     #[cfg(target_os = "linux")]
-    fn read_stub_dynamic_info(
-        data: &[u8],
-    ) -> (
-        std::collections::BTreeSet<String>,
-        Option<String>,
-        Vec<String>,
-    ) {
+    struct StubDynamicInfo {
+        /// Global symbols the stub defines.
+        exported: std::collections::BTreeSet<String>,
+        /// Symbols the stub references but does not define, weak ones included.
+        undefined: std::collections::BTreeSet<String>,
+        soname: Option<String>,
+        needed: Vec<String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_stub_dynamic_info(data: &[u8]) -> StubDynamicInfo {
         use object::read::elf::{Dyn as _, ElfFile64};
         use object::{Object as _, ObjectSymbol as _};
 
         let file = ElfFile64::<object::Endianness>::parse(data).expect("stub is an ELF64 object");
-        let symbols = file
+        let name = |symbol: &object::read::elf::ElfSymbol64<'_, '_, object::Endianness>| {
+            symbol.name().expect("symbol name").to_owned()
+        };
+        let exported = file
             .dynamic_symbols()
             .filter(|symbol| symbol.is_definition() && symbol.is_global())
-            .map(|symbol| symbol.name().expect("symbol name").to_owned())
+            .map(|symbol| name(&symbol))
+            .collect();
+        // The iterator skips the null symbol at index 0, so every entry here
+        // is a real reference the loader would have to resolve.
+        let undefined = file
+            .dynamic_symbols()
+            .filter(object::ObjectSymbol::is_undefined)
+            .map(|symbol| name(&symbol))
             .collect();
 
         let endian = file.endian();
@@ -1352,35 +1366,88 @@ mod tests {
                 needed.push(value);
             }
         }
-        (symbols, soname, needed)
+        StubDynamicInfo {
+            exported,
+            undefined,
+            soname,
+            needed,
+        }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn embedded_mpi_cxx_stub_exports_exactly_the_symbols_torch_needs() {
-        // The build script embeds an empty stub (disabling the shim) when there
-        // is no C++ compiler, so `cargo test` still runs on such a host. CI
-        // always has one, so an empty stub there is a build regression.
+        // The build script embeds an empty stub (disabling the shim) when it
+        // cannot build one: no C++ compiler, or the compiler failed. `cargo
+        // test` still runs on such a host, but not where the stub is required:
+        // on CI, or with `ROCM_CLI_REQUIRE_MPI_CXX_STUB=1`. `build.rs` reads
+        // that variable at build time, so when both run from one shell the
+        // build itself fails first; the check here covers a test binary built
+        // without it and then run with it set.
         if MPI_CXX_STUB.is_empty() {
+            let required = std::env::var_os("CI").is_some()
+                || std::env::var("ROCM_CLI_REQUIRE_MPI_CXX_STUB").as_deref() == Ok("1");
             assert!(
-                std::env::var_os("CI").is_none(),
-                "the libmpi_cxx stub is empty: build.rs found no C++ compiler on CI"
+                !required,
+                "the libmpi_cxx stub is empty: build.rs could not build it; its cargo \
+                 warning (`cargo build -p rocm-core -vv`) gives the reason"
             );
-            eprintln!("SKIPPED: no C++ compiler at build time, so the libmpi_cxx stub is empty");
+            eprintln!(
+                "SKIPPED: build.rs could not build the libmpi_cxx stub (see its cargo warning), \
+                 so it is empty"
+            );
             return;
         }
 
-        let (symbols, soname, needed) = read_stub_dynamic_info(MPI_CXX_STUB);
+        let info = read_stub_dynamic_info(MPI_CXX_STUB);
         let expected: std::collections::BTreeSet<String> = EXPECTED_MPI_CXX_STUB_SYMBOLS
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        assert_eq!(symbols, expected, "exported symbols of the libmpi_cxx stub");
-        assert_eq!(soname.as_deref(), Some(MPI_CXX_STUB_NAME));
-        assert!(
-            needed.is_empty(),
-            "stub must not need other libraries: {needed:?}"
+        assert_eq!(
+            info.exported, expected,
+            "exported symbols of the libmpi_cxx stub"
         );
+        assert_eq!(info.soname.as_deref(), Some(MPI_CXX_STUB_NAME));
+        assert!(
+            info.needed.is_empty(),
+            "stub must not need other libraries: {:?}",
+            info.needed
+        );
+        // `-nostdlib` drops NEEDED entries but not references: a stub that
+        // calls into libstdc++ (say, `operator delete`) still links, carries
+        // an undefined `_ZdlPv`, and makes torch's import fail on it.
+        assert!(
+            info.undefined.is_empty(),
+            "stub must not reference symbols it does not define: {:?}",
+            info.undefined
+        );
+    }
+
+    /// The public entry points against the host they run on; the tests above
+    /// drive `ensure_mpi_cxx_compat_with` directly. What this catches depends on
+    /// the host. On a host without a real `libmpi_cxx.so.40` (most CI runners)
+    /// it catches `ensure_mpi_cxx_compat` passing the wrong stub bytes and
+    /// `real_libmpi_cxx_present` answering `true`, but not either one ignoring
+    /// the scan directories (passing none, or answering `false`): those only
+    /// change the result on a host that has the real library.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn public_mpi_cxx_entry_points_use_the_host_scan_dirs_and_embedded_stub() {
+        let real = find_libmpi_cxx_in(LIBMPI_SCAN_DIRS).is_some();
+        assert_eq!(real_libmpi_cxx_present(), real);
+
+        let compat = tempfile::tempdir().unwrap();
+        let compat_dir = compat.path().join("compat");
+        let result = ensure_mpi_cxx_compat(&compat_dir);
+        let written = compat_dir.join(MPI_CXX_STUB_NAME);
+        if real || MPI_CXX_STUB.is_empty() {
+            assert_eq!(result, None);
+            assert!(!written.exists());
+        } else {
+            assert_eq!(result, Some(compat_dir));
+            assert_eq!(std::fs::read(&written).unwrap(), MPI_CXX_STUB);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1427,6 +1494,29 @@ mod tests {
         let compat = tempfile::tempdir().unwrap();
         std::fs::write(lib_dir.path().join("libmpi_cxx.so.20"), b"old").unwrap();
         std::fs::write(lib_dir.path().join("libmpi_cxx.so"), b"dev").unwrap();
+
+        assert_eq!(
+            ensure_mpi_cxx_compat_with(compat.path(), &[lib_dir.path()], b"STUB"),
+            Some(compat.path().to_path_buf())
+        );
+        assert_eq!(
+            std::fs::read(compat.path().join("libmpi_cxx.so.40")).unwrap(),
+            b"STUB"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mpi_cxx_compat_writes_stub_over_a_dangling_real_library_symlink() {
+        // A `libmpi_cxx.so.40` symlink whose target is gone (a half-removed
+        // OpenMPI 4.x) cannot be loaded, so it does not count as a real library.
+        let lib_dir = tempfile::tempdir().unwrap();
+        let compat = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            lib_dir.path().join("libmpi_cxx.so.40.30.0"),
+            lib_dir.path().join("libmpi_cxx.so.40"),
+        )
+        .unwrap();
 
         assert_eq!(
             ensure_mpi_cxx_compat_with(compat.path(), &[lib_dir.path()], b"STUB"),

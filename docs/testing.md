@@ -17,6 +17,17 @@ also what the `windows-debug` job of the required `windows-build-and-test` lane
 does. See [Tests that touch the environment](#tests-that-touch-the-environment)
 before writing a test that sets an environment variable.
 
+On Linux, `embedded_mpi_cxx_stub_exports_exactly_the_symbols_torch_needs` in
+[openmpi.rs](../crates/rocm-core/src/openmpi.rs) needs a working C++ compiler at build
+time, because [build.rs](../crates/rocm-core/build.rs) builds the `libmpi_cxx` stub it
+checks; with an empty stub it skips locally but fails when `CI` is set or
+`ROCM_CLI_REQUIRE_MPI_CXX_STUB=1`. Its neighbour
+`public_mpi_cxx_entry_points_use_the_host_scan_dirs_and_embedded_stub` checks the
+public `ensure_mpi_cxx_compat` and `real_libmpi_cxx_present` against the host. On a
+host without a real `libmpi_cxx.so.40`, which covers most CI runners, it cannot tell
+whether they search the host's library directories at all; only a host with that
+library exercises that.
+
 Production code must not call `unwrap` or `expect`: the workspace
 [Cargo.toml](../Cargo.toml) enables clippy's `unwrap_used` and `expect_used`, and
 [clippy.toml](../clippy.toml) allows both in tests, where a failure should panic.

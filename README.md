@@ -251,6 +251,10 @@ directory is on your `PATH`. That is `~/.local/bin` on Linux,
 
 Building requires [Rust](https://rustup.rs/); the pinned toolchain in
 `rust-toolchain.toml` (currently 1.96.0) installs automatically through `rustup`.
+On Linux it also needs a C++ compiler (`g++` or `clang++`), which builds the
+`libmpi_cxx` compatibility stub vLLM's PyTorch needs on hosts with OpenMPI 5.x.
+Without one the build still succeeds but prints a warning and leaves the stub
+out; CONTRIBUTING.md has the details.
 
 ```bash
 git clone https://github.com/ROCm/rocm-cli

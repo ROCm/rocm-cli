@@ -806,21 +806,53 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
         )
     }
 
-    /// Where each shipped release build in a workflow gets `AWS_LC_SYS_USE_SYSTEM`
-    /// from, as one message per way it can fail to be `0`.
+    /// Which shipped release builds a pinned build variable must reach.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PinnedScope {
+        /// Every shipped release build, native or containerised.
+        AllShipped,
+        /// Only the builds that run cargo inside a manylinux container. Nothing
+        /// here tells a Linux build from a Windows one, so a shipped Linux build
+        /// moved out of the container is caught only by the caller's expected
+        /// step count dropping.
+        ManylinuxContainer,
+    }
+
+    /// A build-time variable every shipped release build in its scope must
+    /// resolve to `value`, and forward into its manylinux container.
+    struct PinnedBuildEnv<'a> {
+        var: &'a str,
+        value: &'a str,
+        scope: PinnedScope,
+        /// What a build that misses the value ships, for the failure message.
+        consequence: &'a str,
+    }
+
+    /// Where each shipped release build in `pin.scope` gets `pin.var` from, as
+    /// one message per way it can fail to be `pin.value`, and whether a build
+    /// that runs in a manylinux container forwards it there.
     ///
-    /// `aws-lc-sys` 0.46+ links an AWS-LC it detects on the build host
-    /// (`OPENSSL_DIR` or pkg-config) unless the variable is `0`, so a shipped
-    /// binary could depend on whatever that host provides. GitHub resolves the
-    /// value step, then job, then workflow, so each build step is judged on its
-    /// own against that order. A manylinux container inherits none of them: a
-    /// dropped `-e AWS_LC_SYS_USE_SYSTEM` reverts that build to host detection
-    /// with no other symptom.
-    fn aws_lc_opt_out_violations(workflow: &str, text: &str, expected_steps: usize) -> Vec<String> {
-        const VAR: &str = "AWS_LC_SYS_USE_SYSTEM";
+    /// GitHub resolves the value step, then job, then workflow, so each build
+    /// step is judged on its own against that order. A manylinux container
+    /// inherits none of them, so its `docker run` must pass `-e VAR` (or
+    /// `--env VAR`, or either with `=value`): a dropped forward reverts that
+    /// build to the default with no other symptom.
+    fn pinned_build_env_violations(
+        workflow: &str,
+        text: &str,
+        pin: &PinnedBuildEnv,
+        expected_steps: usize,
+    ) -> Vec<String> {
+        let PinnedBuildEnv {
+            var,
+            value: wanted,
+            scope,
+            consequence,
+        } = *pin;
+        let key = format!("{var}:");
         let entry = |line: &str| {
             line.trim()
-                .strip_prefix("AWS_LC_SYS_USE_SYSTEM:")
+                .strip_prefix(key.as_str())
                 .map(|value| strip_quotes(strip_comment(value).trim()))
         };
         let workflow_value = text
@@ -835,7 +867,7 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
             .collect();
 
         let mut violations = Vec::new();
-        let mut shipped_steps = 0;
+        let mut counted_steps = 0;
         for job in job_ids {
             let block = job_block(text, job);
             // Entries of a job-level `env:` sit at indent 6; a step's own keys
@@ -845,44 +877,61 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
                 .filter(|line| indent_of(line) == 6)
                 .find_map(entry);
             for step in shipped_release_build_steps(block) {
-                shipped_steps += 1;
+                let flags = container_build_flags(&step);
+                if scope == PinnedScope::ManylinuxContainer && flags.is_none() {
+                    continue;
+                }
+                counted_steps += 1;
                 let value = step_env(&step)
-                    .get(VAR)
+                    .get(var)
                     .cloned()
                     .or_else(|| job_value.clone())
                     .or_else(|| workflow_value.clone());
-                if value.as_deref() != Some("0") {
+                if value.as_deref() != Some(wanted) {
                     violations.push(format!(
-                        "{workflow}: a shipped release build resolves `{VAR}` to {value:?} from \
-                         its step, job and workflow env, not \"0\":\n{step}"
+                        "{workflow}: a shipped release build resolves `{var}` to {value:?} from \
+                         its step, job and workflow env, not {wanted:?}, so {consequence}:\n{step}"
                     ));
                 }
-                let Some(flags) = container_build_flags(&step) else {
+                let Some(flags) = flags else {
                     continue;
                 };
                 let forwarded = flags.windows(2).any(|pair| {
                     matches!(pair[0].as_str(), "-e" | "--env")
-                        && (pair[1] == VAR || pair[1] == format!("{VAR}=0"))
+                        && (pair[1] == var || pair[1] == format!("{var}={wanted}"))
                 });
                 if !forwarded {
                     violations.push(format!(
-                        "{workflow}: the manylinux container build does not forward `{VAR}` \
-                         (`-e {VAR}`), so it builds against whatever AWS-LC the host \
-                         provides:\n{step}"
+                        "{workflow}: the manylinux container build does not forward `{var}` \
+                         (`-e {var}`), so {consequence}:\n{step}"
                     ));
                 }
             }
         }
-        if shipped_steps != expected_steps {
+        if counted_steps != expected_steps {
             violations.push(format!(
                 "{workflow}: expected {expected_steps} shipped release build steps, found \
-                 {shipped_steps}. A step is counted when a line runs `cargo build` with \
+                 {counted_steps}. A step is counted when a line runs `cargo build` with \
                  `--release` or `-r`; if a build was added or removed, update the count and \
-                 make sure it pins `{VAR}`, and if one was reshaped so it is no longer \
+                 make sure it pins `{var}`, and if one was reshaped so it is no longer \
                  recognised, teach `is_release_cargo_build` its spelling instead"
             ));
         }
         violations
+    }
+
+    /// `aws-lc-sys` 0.46+ links an AWS-LC it detects on the build host
+    /// (`OPENSSL_DIR` or pkg-config) unless `AWS_LC_SYS_USE_SYSTEM` is `0`, so a
+    /// shipped binary could depend on whatever that host provides.
+    const AWS_LC_OPT_OUT: PinnedBuildEnv<'static> = PinnedBuildEnv {
+        var: "AWS_LC_SYS_USE_SYSTEM",
+        value: "0",
+        scope: PinnedScope::AllShipped,
+        consequence: "it builds against whatever AWS-LC the host provides",
+    };
+
+    fn aws_lc_opt_out_violations(workflow: &str, text: &str, expected_steps: usize) -> Vec<String> {
+        pinned_build_env_violations(workflow, text, &AWS_LC_OPT_OUT, expected_steps)
     }
 
     #[test]
@@ -893,6 +942,149 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
                 aws_lc_opt_out_violations(workflow, &read_workflow(workflow), expected_steps);
             assert!(violations.is_empty(), "{}", violations.join("\n\n"));
         }
+    }
+
+    /// The variable `crates/rocm-core/build.rs` reads to make a missing C++
+    /// compiler fail the build instead of embedding an empty `libmpi_cxx` stub,
+    /// and the value that arms it, both read from that build script so the
+    /// workflows are checked against what it actually reads.
+    fn mpi_cxx_stub_requirement() -> (String, String) {
+        let path = repo_root().join("crates/rocm-core/build.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        parse_mpi_cxx_stub_requirement(&source).unwrap_or_else(|missing| {
+            panic!(
+                "{} no longer contains `{missing}`. This parser reads the variable \
+                 name and its arming value from that exact text: if build.rs \
+                 changed how it declares or compares the variable, update the \
+                 patterns in `parse_mpi_cxx_stub_requirement` to match",
+                path.display()
+            )
+        })
+    }
+
+    /// The `(name, value)` pair from build.rs `source`, or the pattern that was
+    /// not found.
+    fn parse_mpi_cxx_stub_requirement(source: &str) -> Result<(String, String), &'static str> {
+        let quoted_after = |prefix: &'static str| -> Result<String, &'static str> {
+            let rest = &source[source.find(prefix).ok_or(prefix)? + prefix.len()..];
+            Ok(rest[..rest.find('"').ok_or(prefix)?].to_owned())
+        };
+        Ok((
+            quoted_after("const REQUIRE_STUB_ENV: &str = \"")?,
+            quoted_after("env::var(REQUIRE_STUB_ENV).as_deref() != Ok(\"")?,
+        ))
+    }
+
+    /// The rocm-core stub test re-reads the variable at test time; it must
+    /// spell the same name and arming value as build.rs, or a rename there
+    /// would leave the test checking a variable nothing sets.
+    #[test]
+    fn stub_test_reads_the_variable_build_rs_reads() {
+        let (var, value) = mpi_cxx_stub_requirement();
+        let path = repo_root().join("crates/rocm-core/src/openmpi.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let expected = format!("std::env::var(\"{var}\").as_deref() == Ok(\"{value}\")");
+        assert!(
+            source.contains(&expected),
+            "{} no longer contains `{expected}`: its stub test must read the \
+             variable crates/rocm-core/build.rs reads",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn shipped_linux_release_builds_require_the_mpi_cxx_stub() {
+        let (var, value) = mpi_cxx_stub_requirement();
+        let pin = PinnedBuildEnv {
+            var: &var,
+            value: &value,
+            scope: PinnedScope::ManylinuxContainer,
+            consequence: "a build host without a C++ compiler ships a binary whose \
+                          libmpi_cxx shim is silently empty",
+        };
+        // The one manylinux Linux bundle build of each workflow.
+        for (workflow, expected_steps) in [("release.yml", 1), ("nightly.yml", 1), ("ci.yml", 1)] {
+            let violations = pinned_build_env_violations(
+                workflow,
+                &read_workflow(workflow),
+                &pin,
+                expected_steps,
+            );
+            assert!(violations.is_empty(), "{}", violations.join("\n\n"));
+        }
+    }
+
+    #[test]
+    fn mpi_cxx_stub_requirement_is_parsed_from_the_build_script_text() {
+        let synthetic = "const REQUIRE_STUB_ENV: &str = \"SOME_OTHER_VAR\";\n\
+                         if env::var(REQUIRE_STUB_ENV).as_deref() != Ok(\"yes\") {}\n";
+        assert_eq!(
+            parse_mpi_cxx_stub_requirement(synthetic),
+            Ok(("SOME_OTHER_VAR".to_owned(), "yes".to_owned()))
+        );
+        assert!(
+            parse_mpi_cxx_stub_requirement("const REQUIRE_STUB_ENV: &str = \"X\";").is_err(),
+            "a build script that no longer compares the variable is reported"
+        );
+        // And the real build script pins the pair the workflows set.
+        assert_eq!(
+            mpi_cxx_stub_requirement(),
+            ("ROCM_CLI_REQUIRE_MPI_CXX_STUB".to_owned(), "1".to_owned())
+        );
+    }
+
+    #[test]
+    fn manylinux_scope_checks_only_container_builds() {
+        let pin = PinnedBuildEnv {
+            var: "X",
+            value: "1",
+            scope: PinnedScope::ManylinuxContainer,
+            consequence: "it breaks",
+        };
+        let workflow = |step_env: &str, flag: &str| {
+            format!(
+                "jobs:\n  build:\n    steps:\n      - name: Native\n        run: cargo build --release -p rocm\n      - name: Linux\n{step_env}        run: |\n          docker run --rm \\\n            {flag} \\\n            quay.io/pypa/manylinux2014_x86_64 \\\n            /bin/bash -lc 'cargo build --release -p rocm'\n"
+            )
+        };
+        let set = "        env:\n          X: \"1\"\n";
+        let check = |text: &str| pinned_build_env_violations("t.yml", text, &pin, 1);
+
+        assert!(
+            check(&workflow(set, "-e X")).is_empty(),
+            "native build is out of scope"
+        );
+        assert_eq!(check(&workflow("", "-e X")).len(), 1, "unset");
+        assert_eq!(
+            check(&workflow("        env:\n          X: \"0\"\n", "-e X")).len(),
+            1,
+            "wrong value"
+        );
+        assert_eq!(
+            check(&workflow("        env:\n          Y: \"1\"\n", "-e X")).len(),
+            1,
+            "misspelled name"
+        );
+        assert_eq!(
+            check(&workflow(set, "-e CARGO_HOME=/c")).len(),
+            1,
+            "not forwarded"
+        );
+        assert!(check(&workflow(set, "--env X=1")).is_empty());
+        for flag in ["-e X=0", "--env X=0"] {
+            assert_eq!(
+                check(&workflow(set, flag)).len(),
+                1,
+                "{flag}: forwarding overrides the step value"
+            );
+        }
+        let native_only = "jobs:\n  build:\n    steps:\n      - name: Native\n        run: cargo build --release -p rocm\n";
+        assert_eq!(
+            check(native_only).len(),
+            1,
+            "no container build: the step count catches it"
+        );
     }
 
     #[test]

@@ -1842,8 +1842,8 @@ mod tests {
     fn apply_therock_env_writes_libmpi_cxx_stub_when_needed() -> Result<()> {
         // Whether this host needs the `libmpi_cxx.so.40` stub depends on host
         // state this test does not control: a real `libmpi_cxx.so.40` already
-        // present, or no stub embedded at compile time (no C++ compiler on the
-        // build host). Use `ensure_mpi_cxx_compat` itself as the oracle,
+        // present, or no stub embedded at compile time (rocm-core's build.rs
+        // could not build it). Use `ensure_mpi_cxx_compat` itself as the oracle,
         // against a throwaway directory so probing does not touch the
         // directory this test actually asserts on. When it answers `None`
         // here, `apply_therock_env`'s own call cannot write a stub either, and
