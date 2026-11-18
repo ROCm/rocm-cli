@@ -78,10 +78,10 @@ cargo xtask pre-push-check test --dry-run --base origin/main
 
 The manifest hooks only run when you change the dependency graph. They *rewrite* the generated file instead of only reporting that it is stale. When that happens, the commit stops so you can re-stage the refreshed file.
 
-The `THIRD_PARTY_NOTICES.txt` hook also needs the pinned generator. Without it, the hook skips and CI remains the gate:
+The `THIRD_PARTY_NOTICES.txt` hook also needs the pinned generator. Without it, the hook skips and CI remains the gate for that hook, but the AGENTS.md section 8 gate needs it:
 
 ```bash
-cargo install cargo-about@0.9.1 --locked --features cli   # optional, for THIRD_PARTY_NOTICES.txt
+cargo install cargo-about@0.9.1 --locked --features cli   # for THIRD_PARTY_NOTICES.txt and `cargo xtask tpn --check`
 ```
 
 The license-headers hook (`hawkeye`) runs on every commit and push, whatever is staged. It has no file-type filter, because `hawkeye` always scans the whole working tree per `licenserc.toml`, including untracked files that aren't gitignored. An unrelated unheadered file, even one not yet committed, can therefore block an otherwise unrelated commit. A clean CI checkout never has untracked files, so this hook can be stricter locally than CI is.
@@ -146,7 +146,7 @@ Run the tests with these commands:
 | Rust (all crates) | `cargo test` |
 | Lint and format check | `prek run --all-files` |
 
-See the [test guide](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md) for the full set of tests and the [manual testing guide](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md) for manual QA steps.
+See the [test guide](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md) for the full set of tests and the [manual testing guide](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md) for manual QA steps. [AGENTS.md section 8](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) has the minimum quality gate; this table lists only some of its commands.
 
 ## Making changes
 
@@ -155,7 +155,7 @@ To contribute a change:
 1. **Fork** the repository and create a branch from `main`.
 2. **Make your changes.** Keep commits focused, with one logical change per commit.
 3. **Add or update tests** for any new behavior.
-4. **Run the relevant test suite** before opening a PR.
+4. **Run at least the minimum quality gate** ([AGENTS.md section 8](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md), "Verification Matrix For This Repo"), plus the suites relevant to your change, before opening a PR.
 5. **Open a pull request** against `main` with a clear title and description following the Conventional Commits format.
 
 ### Commit signing and sign-off
