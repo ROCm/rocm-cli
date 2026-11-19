@@ -2657,11 +2657,12 @@ flaky = true
         ));
     }
 
-    /// The two rows for the Windows Lemonade backend problems (written while 11.5.1
-    /// was pinned, kept until a nightly shows them stale) apply to native
+    /// The two rows for the Windows Lemonade problems, runtime-16's failed backend
+    /// alignment and serve-06's large-model serve, apply to native
     /// Windows with lemonade and to nothing else: not to Linux hosts (including one whose
     /// default engine is vLLM, where the engine named is what decides), and they are not
-    /// `flaky` (an XPASS means the cause is gone and the row is stale). Only serve-06's
+    /// `flaky` (an XPASS fails the lane as stale; for runtime-16 the comment above its
+    /// row says what that does and does not mean). Only serve-06's
     /// row sets `serve_timeout_secs`, so the known-bad Windows serve stops waiting out the
     /// scenario's 2400s tag.
     #[test]
