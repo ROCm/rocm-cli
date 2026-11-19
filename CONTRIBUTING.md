@@ -52,10 +52,10 @@ The pre-push hooks (`cargo clippy`, the e2e harness clippy, and `cargo test`) ch
 
 The hooks check the whole workspace when:
 
-- A change cannot be confined to specific crates (the lockfile, the root manifest, the toolchain file, workflow files, a doc an xtask test reads, or a path no crate owns).
+- A change cannot be confined to specific crates (the lockfile, the root manifest, the toolchain file, `clippy.toml`, workflow files, a doc an xtask test reads, or a path no crate owns).
 - The affected crates cannot be determined at all, for example because the remote branch tip is not fetched locally or the pushed range lists no changed files.
 
-The hooks also add the crates whose tests read files from outside their own crate. Any Rust file adds `xtask`, whose contract tests scan every source file. `README.md`, `docs/`, and `skills/` add `rocm` and `xtask`, and `skills/rocm-doctor/` adds `e2e-cucumber`, which the hooks only lint: the hook's `cargo test` never includes `e2e-cucumber`, so the hook never runs its `skill_reference` test. CI runs it in the Linux test job and in the Windows debug job, whose build and test steps run for any change under `skills/`. A push that changes no Rust file runs none of the cargo steps, whatever else it changes (a lockfile-only push included).
+The hooks also add the crates whose tests read files from outside their own crate. Any Rust file adds `xtask`, whose contract tests scan every source file. `README.md`, `docs/`, and `skills/` add `rocm` and `xtask`, and `skills/rocm-doctor/` adds `e2e-cucumber`, which the hooks only lint: the hook's `cargo test` never includes `e2e-cucumber`, so the hook never runs its `skill_reference` test. CI runs it in the Linux test job and in the Windows debug job, whose build and test steps run for any change under `skills/`. A push that changes no Rust file runs none of the cargo steps, whatever else it changes (a lockfile-only push included), except that a change to `clippy.toml` runs the two clippy steps.
 
 A step that already passed on this exact content is skipped, and says so. After a green run, the step records a stamp under the clone's `.git` directory, where every worktree shares it. The stamp is keyed on:
 
