@@ -2231,8 +2231,8 @@ exits, a download stops advancing, or the startup deadline passes). When the
 server is ready it prints a deployment summary: a table with the status, the
 engine and the backend device the engine reports (for example
 `rocm gpu 0 (AMD Instinct MI300X)`, or `vulkan (AMD Radeon Graphics)` where the
-engine pinned no GPU ordinal), the full inference endpoint, the API-qualified
-model name, the command that serves the server's API docs (see API docs below),
+engine pinned no GPU ordinal), the API-qualified model name, the full inference
+endpoint, the command that serves the server's API docs (see API docs below),
 and a quick smoke test (time to first token and approximate tokens
 per second). The device is read back from the running engine, so it is that
 engine's own account of the backend it was launched on rather than an
