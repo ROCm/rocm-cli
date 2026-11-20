@@ -15,7 +15,7 @@
 pub(crate) use crate::cli_args::{
     DevicePolicyArg, DiagnoseEngineArg, FrameworkArg, InstallFormat, Provider, SandboxToolArg,
 };
-use crate::{bootstrap, chat, remote};
+use crate::{bootstrap, chat, comfyui, remote, storage};
 use clap::{Parser, Subcommand};
 use rocm_core::DEFAULT_LOCAL_HOST;
 use std::path::PathBuf;
@@ -2641,26 +2641,6 @@ mod tests {
         let error = Cli::try_parse_from(["rocm", "update", "--json", "--timeout-secs", "0"])
             .expect_err("zero timeout-secs is rejected");
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
-    }
-
-    /// `--any-age` and an explicit `--older-than-hours` would be two answers to
-    /// one question; clap has to reject the pair rather than silently pick one.
-    #[test]
-    fn services_prune_rejects_any_age_with_an_explicit_age() {
-        let error = Cli::try_parse_from([
-            "rocm",
-            "services",
-            "prune",
-            "--any-age",
-            "--older-than-hours",
-            "5",
-        ])
-        .expect_err("the two age arguments must conflict");
-        let rendered = error.to_string();
-        assert!(
-            rendered.contains("--any-age") && rendered.contains("--older-than-hours"),
-            "the conflict must name both arguments:\n{rendered}"
-        );
     }
 
     #[test]
