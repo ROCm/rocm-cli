@@ -95,7 +95,14 @@ impl std::error::Error for EngineDiedAtStartup {}
 /// handle `CreateProcessW` returned — so a death at startup reads the same on
 /// each, exit status included. `None` means the engine was still running, or
 /// (on Windows) that its state could not be read, which is treated as running.
-fn fail_if_engine_died_at_startup(startup_exit: Option<ExitStatus>, log_path: &Path) -> Result<()> {
+///
+/// `rocm services restart` reports its engine's startup death through here too
+/// (`service_control::fail_restart_if_engine_died_at_startup`), so a restart
+/// and a launch word it the same way.
+pub(crate) fn fail_if_engine_died_at_startup(
+    startup_exit: Option<ExitStatus>,
+    log_path: &Path,
+) -> Result<()> {
     let Some(status) = startup_exit else {
         return Ok(());
     };
@@ -138,7 +145,7 @@ fn engine_died_at_startup(error: &anyhow::Error) -> bool {
 /// `GetExitCodeProcess` yields a bare `u32`, which is what
 /// `ExitStatusExt::from_raw` takes on Windows.
 #[cfg(windows)]
-fn managed_startup_exit(spawn: &rocm_core::DetachedSpawn) -> Option<ExitStatus> {
+pub(crate) fn managed_startup_exit(spawn: &rocm_core::DetachedSpawn) -> Option<ExitStatus> {
     use std::os::windows::process::ExitStatusExt as _;
 
     spawn.early_exit_code.map(ExitStatus::from_raw)

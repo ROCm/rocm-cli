@@ -5001,6 +5001,11 @@ cargo test -p rocm --bin rocm stop_records_its_marker_on_disk_before_any_process
 cargo test -p rocm --bin rocm stop_does_not_confirm_when_a_restart_recorded_new_processes_meanwhile
 cargo test -p rocm --bin rocm stop_final_write_keeps_what_others_wrote_while_it_ran
 cargo test -p rocm --bin rocm restart_does_not_start_an_engine_over_an_unconfirmed_stop
+cargo test -p rocm --bin rocm a_restart_whose_engine_died_at_startup_fails_and_leaves_the_record_stopped
+cargo test -p rocm --bin rocm a_restart_whose_engine_is_still_running_passes_the_startup_check
+cargo test -p rocm --bin rocm a_restart_whose_engine_died_keeps_what_others_wrote_during_its_check
+cargo test -p rocm --bin rocm a_restart_whose_child_exits_at_startup_reports_it_and_leaves_the_service_stopped
+cargo test -p rocm-core an_abandoned_relaunch_reads_stopped_and_ends_its_generation
 cargo test -p rocm --bin rocm restart_readiness_write_keeps_a_stop_asked_for_while_it_waited
 cargo test -p rocm --bin rocm restart_readiness_write_leaves_a_stop_that_finished_meanwhile
 cargo test -p rocm --bin rocm restart_reports_a_child_it_could_not_record_and_writes_nothing

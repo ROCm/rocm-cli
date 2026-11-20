@@ -616,6 +616,18 @@ impl ManagedServiceRecord {
         self.status = "stopped".to_owned();
     }
 
+    /// Mark a relaunch whose engine died at startup as over: the record reads
+    /// `stopped`, as [`Self::mark_launch_abandoned`] leaves a failed launch, for
+    /// the same reason (`rocmd`'s recovery scan would respawn a `failed` one),
+    /// and no longer carries the relaunch generation
+    /// ([`Self::relaunch_started_unix_ms`]), since that relaunch will never
+    /// publish. The processes the record names are left as they are: a restart
+    /// whose child died before it was recorded names none.
+    pub fn mark_relaunch_abandoned(&mut self) {
+        self.mark_launch_abandoned();
+        self.relaunch_started_unix_ms = None;
+    }
+
     /// Whether this live record reserves `port` — the sole collision check
     /// shared by the CLI's restart re-check and `rocmd`'s recovery re-check.
     /// See [`Self::is_live`]'s doc for the data-freshness gap between the two
@@ -1129,6 +1141,23 @@ mod tests {
         let first = relaunching.relaunch_started_unix_ms;
         relaunching.begin_relaunch();
         assert!(relaunching.relaunch_started_unix_ms > first);
+    }
+
+    /// A relaunch whose engine died at startup ends as a `stopped` record with
+    /// no relaunch generation: `failed` would be respawned by `rocmd`'s
+    /// recovery, and the generation would claim a relaunch still under way.
+    #[test]
+    fn an_abandoned_relaunch_reads_stopped_and_ends_its_generation() {
+        let mut relaunching = probe_test_record(11441);
+        relaunching.clear_recorded_processes();
+        "stopped".clone_into(&mut relaunching.status);
+        relaunching.begin_relaunch();
+
+        relaunching.mark_relaunch_abandoned();
+
+        assert_eq!(relaunching.status, "stopped");
+        assert_eq!(relaunching.relaunch_started_unix_ms, None);
+        assert!(!relaunching.is_live());
     }
 
     /// A restart supersedes the stop that was settled under it: the stamp a

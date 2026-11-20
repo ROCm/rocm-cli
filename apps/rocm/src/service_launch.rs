@@ -73,16 +73,19 @@ pub(crate) use helper_autostart::{
 };
 pub(crate) use launch_transaction::{managed_service_reuse_refusal, no_usable_gpu_refusal};
 pub(crate) use readiness::{e2e_simulate_oom_launch, e2e_simulate_startup_exit};
-pub(crate) use spawn::scripted_managed_engine_startup_failure;
+#[cfg(windows)]
+pub(crate) use spawn::managed_startup_exit;
+pub(crate) use spawn::{
+    MANAGED_ENGINE_STARTUP_SETTLE, fail_if_engine_died_at_startup,
+    scripted_managed_engine_startup_failure,
+};
 #[cfg(not(windows))]
 pub(crate) use spawn::{
-    attach_background_stdio, detach_background_command, managed_engine_startup_failure_detail,
-    managed_service_process_command,
+    attach_background_stdio, detach_background_command, managed_service_process_command,
 };
-// The helper is platform-independent, but outside tests nothing on Windows
-// calls it through this path, so a plain re-export there would be unused. The
-// `services_text` log-tail tests call it and are compiled on Windows too.
-#[cfg(all(windows, test))]
+// Outside this module only the `services_text` log-tail tests call it; the
+// launch and the restart reach it through `fail_if_engine_died_at_startup`.
+#[cfg(test)]
 pub(crate) use spawn::managed_engine_startup_failure_detail;
 pub(crate) use start::{
     print_managed_launch_plain, start_managed_service, wait_begin_client_config,

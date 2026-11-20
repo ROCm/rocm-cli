@@ -955,6 +955,14 @@ Expected result:
 Unset the variable afterwards; a build without `--features e2e-test-hooks`
 ignores it.
 
+`rocm services restart <service-id> --yes` runs the same check on the engine it
+starts, on Windows and Linux alike: a restarted engine that exits within its
+first 200 ms fails the restart with the same `managed engine exited immediately
+...; inspect <log path>` error, and `rocm services list --all` then shows the
+service as `stopped`, not `failed`, so `rocmd` does not bring it back on its own.
+The scripted death above does not reach the restart, so seeing this by hand
+needs an engine that really fails at startup.
+
 To see the stop-during-start case, run `rocm serve <model> --managed` in one
 terminal and, while it is still waiting for the server, `rocm services stop
 <service-id> --yes` from another. The serve exits non-zero with an error that

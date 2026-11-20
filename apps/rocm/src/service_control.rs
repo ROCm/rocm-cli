@@ -66,11 +66,15 @@ use crate::engines_cmd::env_root_for_service;
 use crate::gpu_policy::parse_device_policy;
 use crate::managed_service_status::load_managed_services;
 use crate::service_hints;
-use crate::service_launch::ensure_public_service_has_endpoint_key;
+#[cfg(windows)]
+use crate::service_launch::managed_startup_exit;
+use crate::service_launch::{
+    MANAGED_ENGINE_STARTUP_SETTLE, ensure_public_service_has_endpoint_key,
+    fail_if_engine_died_at_startup,
+};
 #[cfg(not(windows))]
 use crate::service_launch::{
-    attach_background_stdio, detach_background_command, managed_engine_startup_failure_detail,
-    managed_service_process_command,
+    attach_background_stdio, detach_background_command, managed_service_process_command,
 };
 use crate::services_text::{
     internal_stop_server_value, load_managed_service, read_managed_service_manifest,
@@ -462,8 +466,9 @@ fn restart_launch_lock_timeout() -> Duration {
 }
 
 /// Replaces the child `spawn()` of a restart (non-Windows only; Windows spawns
-/// through `rocm_core::spawn_detached_no_inherit`). Test-only seam, so a test
-/// can observe the leased port at the exact instant production would spawn.
+/// through `rocm_core::spawn_detached_no_inherit_watching_startup`). Test-only
+/// seam, so a test can observe the leased port at the exact instant production
+/// would spawn.
 type RestartSpawnOverride<'a> =
     dyn Fn(&mut std::process::Command) -> io::Result<std::process::Child> + 'a;
 
@@ -625,8 +630,23 @@ fn restart_internal_managed_service_inner(
         if let Some(key_file) = endpoint_key_file.as_deref() {
             env_refs.push((rocm_engine_protocol::ENDPOINT_API_KEY_FILE_ENV, key_file));
         }
-        rocm_core::spawn_detached_no_inherit(&current_exe, &serve_args, &env_refs)
-            .context("failed to restart managed engine process")?
+        // Watched through the process handle `CreateProcessW` returned, as the
+        // launch does: re-checking the pid after a sleep could find another
+        // process that reused it, and report a dead engine as running.
+        let spawn = rocm_core::spawn_detached_no_inherit_watching_startup(
+            &current_exe,
+            &serve_args,
+            &env_refs,
+            MANAGED_ENGINE_STARTUP_SETTLE,
+        )
+        .context("failed to restart managed engine process")?;
+        fail_restart_if_engine_died_at_startup(
+            paths,
+            &stopped_record,
+            managed_startup_exit(&spawn),
+            &record.log_path,
+        )?;
+        spawn.pid
     };
     #[cfg(not(windows))]
     let child_pid = {
@@ -646,26 +666,18 @@ fn restart_internal_managed_service_inner(
             None => command.spawn(),
         }
         .context("failed to restart managed engine process")?;
-        thread::sleep(Duration::from_millis(200));
-        if let Some(status) = child
+        thread::sleep(MANAGED_ENGINE_STARTUP_SETTLE);
+        let startup_exit = child
             .try_wait()
-            .context("failed to check restarted engine startup state")?
-        {
-            update_restarting_record(paths, &stopped_record, |current| {
-                current.status = "failed".to_owned();
-            })?;
-            bail!(
-                "{}",
-                managed_engine_startup_failure_detail(
-                    &format!(" with status {status}"),
-                    &record.log_path
-                )
-            );
-        }
+            .context("failed to check restarted engine startup state")?;
+        fail_restart_if_engine_died_at_startup(
+            paths,
+            &stopped_record,
+            startup_exit,
+            &record.log_path,
+        )?;
         child.id()
     };
-    #[cfg(windows)]
-    thread::sleep(Duration::from_millis(200));
     // Recorded before the readiness wait, so a stop issued during it finds the
     // new child rather than the processes already stopped.
     let started = record_restarted_child(paths, &stopped_record, runtime_pin, child_pid)?;
@@ -682,6 +694,47 @@ fn restart_internal_managed_service_inner(
         restart_readiness_timeout(),
     );
     record_restart_readiness(paths, &started, readiness)
+}
+
+/// Fail the restart when its startup check saw the new engine exit, naming the
+/// engine's log, as a launch does ([`fail_if_engine_died_at_startup`]).
+///
+/// Runs before the child is recorded, so a dead engine's pid, which may already
+/// name another process, never reaches the record. The record its confirmed
+/// stop left is marked `stopped` and its relaunch generation ended
+/// ([`ManagedServiceRecord::mark_relaunch_abandoned`]): a `failed` record would
+/// be respawned by `rocmd`'s recovery scan after the restart was reported as
+/// failed. The endpoint key the restart restored is kept, so a later
+/// `rocm services restart` brings the service back with the same auth.
+///
+/// The write is guarded like every other restart write
+/// ([`update_restarting_record`]): a stop asked for during the check keeps its
+/// marker, and a record that names other processes or another relaunch
+/// generation by then is left as it is. A failed write is reported alongside
+/// the engine's death rather than in place of it.
+///
+/// Shared by both platforms and free of any platform API, so its unit tests run
+/// on the Windows lane too.
+fn fail_restart_if_engine_died_at_startup(
+    paths: &AppPaths,
+    stopped: &ManagedServiceRecord,
+    startup_exit: Option<std::process::ExitStatus>,
+    log_path: &std::path::Path,
+) -> Result<()> {
+    let Err(died) = fail_if_engine_died_at_startup(startup_exit, log_path) else {
+        return Ok(());
+    };
+    match update_restarting_record(
+        paths,
+        stopped,
+        ManagedServiceRecord::mark_relaunch_abandoned,
+    ) {
+        Ok(_) => Err(died),
+        Err(write_error) => Err(died.context(format!(
+            "could not mark `{}` stopped after its restarted engine died ({write_error:#})",
+            stopped.service_id
+        ))),
+    }
 }
 
 /// Apply one of a restart's own changes to the record as it is on disk now,
@@ -1981,6 +2034,181 @@ mod tests {
         record.status = "stopped".to_owned();
         record.write().unwrap();
         raw_manifest(paths, service_id)
+    }
+
+    /// An `ExitStatus` for `code`, built the way each platform's startup check
+    /// gets one: `try_wait` on Unix, the watched spawn's exit code on Windows.
+    fn startup_exit_status(code: u8) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(i32::from(code) << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(u32::from(code))
+        }
+    }
+
+    /// The record a restart's confirmed stop leaves once the relaunch has
+    /// begun: `stopped`, naming no process, carrying the relaunch generation.
+    fn relaunching_restart_record(paths: &AppPaths, service_id: &str) -> ManagedServiceRecord {
+        let mut record = stop_test_record(paths, service_id);
+        record.status = "stopped".to_owned();
+        record.clear_recorded_processes();
+        record.begin_relaunch();
+        record.write().unwrap();
+        raw_manifest(paths, service_id)
+    }
+
+    /// A restarted engine seen dead at startup fails the restart, naming its
+    /// log, and leaves the record `stopped` rather than `failed`: `rocmd`'s
+    /// recovery scan respawns a `failed` record, which would bring back the
+    /// service the user was just told did not restart. The relaunch generation
+    /// ends, no process is recorded, and the endpoint key stays for a later
+    /// restart. Platform-free, so it runs on the Windows lane too, where the
+    /// restart used to have no startup check at all.
+    #[test]
+    fn a_restart_whose_engine_died_at_startup_fails_and_leaves_the_record_stopped() {
+        let (root, paths) = test_paths("restart-died-at-startup");
+        paths.ensure().unwrap();
+        let service_id = "svc-restart-died-at-startup";
+        let stopped = relaunching_restart_record(&paths, service_id);
+        fs::write(&stopped.log_path, "error: model file not found\n").unwrap();
+        endpoint_keys::store_endpoint_api_key(&paths, service_id, "key-123").unwrap();
+
+        let result = fail_restart_if_engine_died_at_startup(
+            &paths,
+            &stopped,
+            Some(startup_exit_status(3)),
+            &stopped.log_path,
+        );
+        let on_disk = raw_manifest(&paths, service_id);
+        let key = endpoint_keys::endpoint_api_key(&paths, service_id);
+        let _ = fs::remove_dir_all(root);
+
+        let rendered = format!("{:#}", result.expect_err("a dead engine fails the restart"));
+        assert!(rendered.contains("exited immediately"), "{rendered}");
+        assert!(
+            rendered.contains(&stopped.log_path.display().to_string()),
+            "{rendered}"
+        );
+        assert!(rendered.contains("model file not found"), "{rendered}");
+        assert_eq!(on_disk.status, "stopped");
+        assert_eq!(on_disk.relaunch_started_unix_ms, None);
+        assert_eq!(on_disk.supervisor_pid, 0, "no dead pid is recorded");
+        assert_eq!(on_disk.engine_pid, None, "no dead pid is recorded");
+        assert_eq!(key.as_deref(), Some("key-123"));
+    }
+
+    /// An engine still running at the end of the startup window passes the
+    /// check and leaves the record for the restart to publish.
+    #[test]
+    fn a_restart_whose_engine_is_still_running_passes_the_startup_check() {
+        let (root, paths) = test_paths("restart-alive-at-startup");
+        paths.ensure().unwrap();
+        let service_id = "svc-restart-alive-at-startup";
+        let stopped = relaunching_restart_record(&paths, service_id);
+
+        let result =
+            fail_restart_if_engine_died_at_startup(&paths, &stopped, None, &stopped.log_path);
+        let on_disk = raw_manifest(&paths, service_id);
+        let _ = fs::remove_dir_all(root);
+
+        result.unwrap();
+        assert_eq!(
+            on_disk.relaunch_started_unix_ms, stopped.relaunch_started_unix_ms,
+            "the record is left for the publish"
+        );
+    }
+
+    /// The death's write is guarded like the restart's others: a stop asked for
+    /// during the startup check keeps its marker, and a record another restart
+    /// has moved to its own generation is not written at all. Either way the
+    /// restart still fails naming the engine's log.
+    #[test]
+    fn a_restart_whose_engine_died_keeps_what_others_wrote_during_its_check() {
+        let (root, paths) = test_paths("restart-died-guarded");
+        paths.ensure().unwrap();
+        let service_id = "svc-restart-died-guarded";
+        let stopped = relaunching_restart_record(&paths, service_id);
+
+        let mut stop_asked = stopped.clone();
+        stop_asked.stop_requested_unix_ms = Some(42);
+        stop_asked.write().unwrap();
+        let under_stop = fail_restart_if_engine_died_at_startup(
+            &paths,
+            &stopped,
+            Some(startup_exit_status(1)),
+            &stopped.log_path,
+        );
+        let after_stop = raw_manifest(&paths, service_id);
+
+        let mut moved = stopped.clone();
+        moved.begin_relaunch();
+        moved.write().unwrap();
+        let moved = raw_manifest(&paths, service_id);
+        let under_move = fail_restart_if_engine_died_at_startup(
+            &paths,
+            &stopped,
+            Some(startup_exit_status(1)),
+            &stopped.log_path,
+        );
+        let after_move = raw_manifest(&paths, service_id);
+        let _ = fs::remove_dir_all(root);
+
+        for result in [under_stop, under_move] {
+            let rendered = format!("{:#}", result.expect_err("the restart still fails"));
+            assert!(rendered.contains("exited immediately"), "{rendered}");
+        }
+        assert_eq!(after_stop.stop_requested_unix_ms, Some(42));
+        assert_eq!(after_stop.relaunch_started_unix_ms, None);
+        assert_eq!(
+            after_move.relaunch_started_unix_ms, moved.relaunch_started_unix_ms,
+            "another restart's generation is left as it is"
+        );
+    }
+
+    /// The production restart, driven to a child that exits during its startup
+    /// window: the restart fails naming the log, and the record reads `stopped`,
+    /// naming no process. The restart used to mark it `failed` here.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_restart_whose_child_exits_at_startup_reports_it_and_leaves_the_service_stopped()
+    -> Result<()> {
+        let (root, paths) = test_paths("restart-child-exits-at-startup");
+        paths.ensure()?;
+        let service_id = "svc-restart-child-exits-at-startup";
+        stop_test_record(&paths, service_id).write()?;
+
+        let spawn: &RestartSpawnOverride<'_> = &|_command| {
+            std::process::Command::new("sh")
+                .args(["-c", "exit 3"])
+                .stdin(Stdio::null())
+                .spawn()
+        };
+        let result = restart_internal_managed_service_inner(
+            &paths,
+            service_id,
+            None,
+            |_| bare_termination(Vec::new(), true),
+            Some(spawn),
+        );
+        let on_disk = raw_manifest(&paths, service_id);
+        let _ = fs::remove_dir_all(root);
+
+        let rendered = format!("{:#}", result.expect_err("a dead child fails the restart"));
+        assert!(rendered.contains("exited immediately"), "{rendered}");
+        assert!(
+            rendered.contains(&on_disk.log_path.display().to_string()),
+            "{rendered}"
+        );
+        assert_eq!(on_disk.status, "stopped");
+        assert_eq!(on_disk.relaunch_started_unix_ms, None);
+        assert_eq!(on_disk.supervisor_pid, 0);
+        assert_eq!(on_disk.engine_pid, None);
+        Ok(())
     }
 
     #[test]
