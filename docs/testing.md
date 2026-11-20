@@ -5005,9 +5005,10 @@ The harness applies the matching OS requirement itself; do not select these
 with cucumber's `--tags`/`-n` flags, because those bypass the suite's custom
 expectation and applicability resolver.
 
-Fish profile setup and the manual page in `install.sh` are covered on their
-own by [`tests/install-sh/run.sh`](../tests/install-sh/run.sh). That script
-signs a local bundle, points the installer at a temporary home, and checks:
+Fish profile setup and the manual page in [`install.sh`](../install.sh) are
+covered on their own by
+[`tests/install-sh/run.sh`](../tests/install-sh/run.sh). That script signs a
+local bundle, points the installer at a temporary home, and checks:
 
 - a bash, zsh, or ksh login shell still updates its own profile and, with
   `fish` on `PATH`, also writes the fish `PATH` block and records both
@@ -5067,7 +5068,10 @@ signs a local bundle, points the installer at a temporary home, and checks:
   run the installer again or `man rocm` hint;
 - a profile that cannot be created still gets the page, but not the
   `man rocm` hint, since a new terminal would not have the install folder on
-  `PATH` for `man` to find it.
+  `PATH` for `man` to find it;
+- download-only mode (`ROCM_CLI_DOWNLOAD_ONLY=1`), fetching the bundle over
+  `file://` with the host's `curl`, hands over the bundle and installs, records
+  and mentions no manual page; without `curl` the script prints `not checked`.
 
 It needs no network or GPU. Set `INSTALL_SH` to run it against another copy of
 the installer. The Linux `build-and-test` job runs it when the change touches

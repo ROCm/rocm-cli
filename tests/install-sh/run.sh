@@ -12,6 +12,7 @@
 # print completions, or a fish config that cannot be written, must not stop the
 # install or be reported as done. Every install also gets the rocm(1) manual
 # page beside the install folder, on the same terms as the completions.
+# Download-only installs nothing, the manual page included.
 #
 # Usage: tests/install-sh/run.sh
 # Set INSTALL_SH to test another copy of the installer (mutation checks).
@@ -759,6 +760,41 @@ if grep -q '^man ' "${rl_home}/cwd/rel-bin/.rocm-cli-path-edit" 2>/dev/null; the
 fi
 if [ "${FAILURES}" -eq "${failures_before}" ]; then
   pass "a relative install folder skips the manual page with a note"
+fi
+
+# Download-only fetches and verifies the bundle and stops: it installs nothing,
+# so it writes, records and mentions no manual page. ROCM_CLI_ARCHIVE is
+# emptied because the installer refuses it together with download-only, and the
+# bundle is fetched over file:// with the host's curl instead.
+if dl_curl="$(command -v curl)"; then
+  failures_before="${FAILURES}"
+  dl_home="${WORK}/homes/download-only"
+  dl_log="${WORK}/download-only.log"
+  mkdir -p "${WORK}/curl-bin"
+  ln -s "${dl_curl}" "${WORK}/curl-bin/curl"
+  install_case "${dl_log}" "${dl_home}" /bin/bash "${WORK}/curl-bin:${BASE_PATH}" 1 \
+    "ROCM_CLI_ARCHIVE=" \
+    "ROCM_CLI_DOWNLOAD_ONLY=1" \
+    "ROCM_CLI_DOWNLOAD_BASE=file://${WORK}" \
+    "ROCM_CLI_DOWNLOAD_DIR=${dl_home}/downloads" \
+    "ROCM_CLI_TARGET_OS=Linux" \
+    "ROCM_CLI_TARGET_ARCH=x86_64"
+  [ -f "${dl_home}/downloads/rocm-cli-linux-amd64.tar.gz" ] || fail "download-only did not hand over the bundle"
+  assert_log_contains "${dl_log}" "downloaded: ${dl_home}/downloads/rocm-cli-linux-amd64.tar.gz" "download-only did not report the bundle"
+  assert_absent_file "${dl_home}/.local/bin/rocm" "download-only installed rocm"
+  if find "${dl_home}" -name rocm.1 | grep -q .; then
+    fail "download-only wrote a manual page"
+  fi
+  if find "${dl_home}" -name .rocm-cli-path-edit | grep -q .; then
+    fail "download-only wrote an uninstall record"
+  fi
+  assert_log_lacks "${dl_log}" "manual page" "download-only mentioned the manual page"
+  assert_log_lacks "${dl_log}" "man rocm" "download-only suggested man rocm"
+  if [ "${FAILURES}" -eq "${failures_before}" ]; then
+    pass "download-only writes, records and mentions no manual page"
+  fi
+else
+  echo "not checked: download-only needs curl on the host"
 fi
 
 # The login shell's own profile is recorded only when it holds the installer's

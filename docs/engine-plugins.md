@@ -319,7 +319,7 @@ Installer policy:
   start with that marker as it is, prints a note, and records nothing for it.
   A custom `ROCM_CLI_SHELL_PROFILE` replaces only the login shell's profile;
   fish's is still updated.
-  On Linux, `install.sh` also writes the `rocm(1)` manual page to
+  On Linux, [`install.sh`](../install.sh) also writes the `rocm(1)` manual page to
   `share/man/man1/rocm.1` under the folder above the install folder
   (`~/.local/share/man/man1/rocm.1` for the default `~/.local/bin`), starting
   with a roff comment line naming the install folder, and records it as a
