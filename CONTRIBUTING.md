@@ -55,7 +55,13 @@ The hooks check the whole workspace when:
 - A change cannot be confined to specific crates (the lockfile, the root manifest, the toolchain file, `clippy.toml`, workflow files, a doc an xtask test reads, or a path no crate owns).
 - The affected crates cannot be determined at all, for example because the remote branch tip is not fetched locally or the pushed range lists no changed files.
 
-The hooks also add the crates whose tests read files from outside their own crate. Any Rust file adds `xtask`, whose contract tests scan every source file. `README.md`, `docs/`, and `skills/` add `rocm` and `xtask`, and `skills/rocm-doctor/` adds `e2e-cucumber`, which the hooks only lint: the hook's `cargo test` never includes `e2e-cucumber`, so the hook never runs its `skill_reference` test. CI runs it in the Linux test job and in the Windows debug job, whose build and test steps run for any change under `skills/`. A push that changes no Rust file runs none of the cargo steps, whatever else it changes (a lockfile-only push included), except that a change to `clippy.toml` runs the two clippy steps.
+The hooks also add the crates whose tests read files from outside their own crate, as CI's selection does:
+
+- Any Rust file adds `xtask`, whose contract tests scan every source file.
+- `README.md`, `docs/`, and `skills/` add `rocm` and `xtask`.
+- `skills/rocm-doctor/` adds `e2e-cucumber`, which the hooks only lint. The hook's `cargo test` never includes `e2e-cucumber`, so the hook never runs its `skill_reference` test. CI runs it in the Linux test job and in the Windows debug job, whose build and test steps run for any change under `skills/`.
+
+A push that changes no Rust file runs none of the cargo steps, whatever else it changes (a lockfile-only push included), except that a change to `clippy.toml` runs the two clippy steps.
 
 A step that already passed on this exact content is skipped, and says so. After a green run, the step records a stamp under the clone's `.git` directory, where every worktree shares it. The stamp is keyed on:
 
@@ -70,7 +76,7 @@ Stamps are used and written only when the working tree is clean, because cargo c
 
 A skip shows that this tree passed those checks earlier, not that they ran during this push. The `cargo test --workspace` and `cargo clippy --workspace` commands you run by hand are unaffected. When you want proof that the checks ran for this push, run `cargo xtask pre-push-check <step> --rerun`, or set `ROCM_PRE_PUSH_RERUN=1` for the hook. Either one ignores the stamps, drops this step's earlier pass so that a failed rerun cannot leave it to skip the next run, and records a fresh pass when the step succeeds. `SKIP=<hook id>` still skips a hook outright, and the commit-signature hook runs on every push.
 
-A green hook is an early warning, not the gate. On pull requests, CI lints the whole workspace, but its Linux test job runs only the affected crates. The whole workspace's tests run in the Windows debug job when the change matches CI's `heavy` category (any Rust file does; a change only to prose docs such as `README.md` or `docs/*.md`, outside `docs/keys/`, does not), in the merge queue, and on `main`. To see what a push would check without compiling anything, run the following command (the steps are `clippy`, `clippy-e2e`, and `test`):
+A green hook is an early warning, not the gate. On pull requests, CI lints the whole workspace, but its Linux test job runs only the affected crates. The whole workspace's tests run in the Windows debug job when the change matches CI's `heavy` category, in the merge queue, and on `main`. Any Rust file matches `heavy`. A change only to prose docs such as `README.md` or `docs/*.md`, outside `docs/keys/`, does not. To see what a push would check without compiling anything, run the following command (the steps are `clippy`, `clippy-e2e`, and `test`):
 
 ```bash
 cargo xtask pre-push-check test --dry-run --base origin/main

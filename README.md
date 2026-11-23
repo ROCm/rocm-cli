@@ -241,7 +241,7 @@ rocm version
 
 The output shows the ROCm CLI version with its release tag or branch and commit
 hash (a release build leads with its release version, such as
-`0.2.1 (v0.2.1, 1cde824)`; a build from `main` leads with `0.0.0-dev`), the ROCm
+`0.3.0 (v0.3.0, 07f72bb)`; a build from `main` leads with `0.0.0-dev`), the ROCm
 SDK that ROCm CLI would use on this computer, and the GPU driver version. A
 successful install prints the CLI version line. The SDK and driver lines read
 `not detected` when none is found, which is expected on a computer where you
@@ -697,6 +697,7 @@ position.
   contributed to any match in the report. That includes a match past `--top`,
   so all the rows shown can carry the line when the only match the text
   contributed to was cut off.
+
 - `--engine` names the engine the symptom came from (only `vllm` is
   accepted; it needs `--symptom` or `--symptom-file`). An engine's own error
   is often a line any program could print, such as a PyTorch out-of-memory
@@ -1684,10 +1685,10 @@ including vLLM's own `/invocations`, `/tokenize` and `/metrics`. The exceptions
 are `GET`/`HEAD /health` and CORS preflights: the `/health` liveness check
 stays open.
 
-An AIM container gets this check through `AIM_ENGINE_ARGS`. One whose image
-does not apply it fails to start and its container is removed, rather than
-serving with only `/v1` protected. A key-protected AIM launch also refuses to
-start when it cannot read the image's config, or when `AIM_ENGINE_ARGS` (from
+An AIM container gets this check through `AIM_ENGINE_ARGS`. One whose image does
+not apply it fails to start and its container is removed, rather than serving
+with only `/v1` protected. A key-protected AIM launch also refuses to start when
+it cannot read the image's config, or when `AIM_ENGINE_ARGS` (from
 `--engine-env` or the image) is not a JSON object or already names a
 `middleware`.
 
@@ -1724,19 +1725,17 @@ the running service, or stop it first to serve on the new port.
 
 #### Foreground, background, and waiting
 
-By default the server runs in the background under ROCm CLI's supervision. For
-a fresh launch in a terminal it first prints the service id, how to follow its
-log (`rocm logs --service <service-id> --follow`) and, for a public bind, the
-API key. While it starts, the status line follows the engine: a download, a
-weight load, or the latest log line, until the server is ready or that wait
-fails (the engine exits, a download stops advancing, or the startup deadline
-passes).
+By default the server runs in the background under ROCm CLI's supervision. For a
+fresh launch in a terminal it first prints the service id, how to follow its log
+(`rocm logs --service <service-id> --follow`) and, for a public bind, the API
+key.
 
-When the server is ready it prints a deployment summary: a table with the
-status, the full inference endpoint, the API-qualified model name, and a quick
-smoke test (time to first token and approximate tokens per second). Control
-returns to your shell with the server still running; manage it later with
-`rocm services` (below).
+While it starts, the status line follows the engine: a download, a weight load,
+or the latest log line, until the server is ready or that wait fails (the engine
+exits, a download stops advancing, or the startup deadline passes). When the
+server is ready it prints a deployment summary: a table with the status, the
+full inference endpoint, the API-qualified model name, and a quick smoke test
+(time to first token and approximate tokens per second).
 
 On an interactive terminal, if the smoke test cannot complete, the summary is
 headed `(smoke test failed)`, shows the status as `started, smoke test failed`
@@ -1748,12 +1747,18 @@ listed under
 in the testing guide.
 
 A model that is still loading is not reported as a finished "not ready"
-summary. The wait fails, and `rocm serve` exits non-zero, when the engine
-reports failure or its process exits, when a download percent stops advancing
-for 3 minutes (a line at 100% counts as loading), when the endpoint has not
-listed the model and there is no engine log for 5 minutes, when a load log line
-stops changing for 5 minutes with the endpoint not yet listing the model, or
-after 30 minutes in all. A stall leaves the server running: the message names
+summary. The wait fails, and `rocm serve` exits non-zero, when:
+
+- the engine reports failure or its process exits;
+- a download percent stops advancing for 3 minutes (a line at 100% counts as
+  loading);
+- the endpoint has not listed the model and there is no engine log for 5
+  minutes;
+- a load log line stops changing for 5 minutes with the endpoint not yet listing
+  the model; or
+- 30 minutes have passed in all.
+
+A stall leaves the server running: the message names
 `rocm logs --service <service-id>` and `rocm services stop <service-id> --yes`,
 and the background helper does not restart a live server for being slow until
 those 30 minutes pass.
@@ -1761,9 +1766,11 @@ those 30 minutes pass.
 Engine log lines shown on the status line have credentials (the endpoint key,
 `--api-key` and token values, `hf_` tokens) masked. Once the server lists the
 model, the wait checks whether it can answer with a one-token request, first
-right away and then at growing intervals up to every 15 seconds. Piped output,
-or a stderr that is not a terminal (`2>log`), keeps the 45-second wait and
-reports the server as it stood then.
+right away and then at growing intervals up to every 15 seconds.
+
+Piped output, or a stderr that is not a terminal (`2>log`), keeps the 45-second
+wait and reports the server as it stood then. Control returns to your shell with
+the server still running; manage it later with `rocm services` (below).
 
 `--verbose` (or `--foreground`) instead attaches to the server in the current
 terminal and streams every engine log line. Use it to debug a startup problem.
@@ -2366,27 +2373,28 @@ A reinstall also behaves as follows:
   `rocm comfyui start` launched is running or still starting, and its dry run
   says so; stop it with `rocm comfyui stop` first. This is checked before the
   download and again just before the code is replaced, so a ComfyUI started
-  during the download is caught too.
-- **Unreadable running record.** If rocm-cli's saved record of that ComfyUI
+  during the download is caught too. If ROCm CLI's saved record of that ComfyUI
   cannot be parsed (a `running.json` that is truncated, empty or otherwise not a
-  record rocm-cli wrote), the reinstall says so and is not refused, since the
-  record names no process that `stop` could stop either. `status` and the answer
-  to `rocm "what is the comfyui status"` then report the running state as
-  unknown, naming the file, and `logs` still shows the saved logs. To tell
-  whether anything else might be the ComfyUI it started, `status`, that answer
-  and `rocm comfyui stop` check only ComfyUI's default address,
+  record ROCm CLI wrote), the reinstall says so and is not refused, because the
+  record names no process that `stop` could stop either.
+- **A record that cannot be parsed.** `status` and the answer to
+  `rocm "what is the comfyui status"` then report the running state as unknown,
+  naming the file, and `logs` still shows the saved logs. To tell whether
+  anything else might be the ComfyUI it started, `status`, that answer and
+  `rocm comfyui stop` check only ComfyUI's default address,
   `http://127.0.0.1:8188`. If nothing answers there, `rocm comfyui stop` moves
   the record aside to `running.json.unreadable` in the same `state` folder
-  (replacing one moved there before) without stopping any process. If something
-  does answer, rocm-cli cannot tell whether that is the ComfyUI it started, so
-  `stop` leaves the record in place and exits non-zero, saying to stop what
-  answers there yourself and run `rocm comfyui stop` again, or, if what answers
-  is not that ComfyUI, to move the record aside yourself. A reinstall over such
-  a record does not wait for any of this: it goes ahead even if a ComfyUI is
-  still running from the folder, and may replace its code under it. A
-  `running.json` that cannot be read at all (permission denied, say), or
-  something other than a file at its path, is reported as an error rather than
-  as no record.
+  (replacing one moved there before) without stopping any process.
+  If something does answer, ROCm CLI cannot tell whether that is the ComfyUI it
+  started, so `stop` leaves the record in place and exits non-zero. It says to
+  stop what answers there yourself and run `rocm comfyui stop` again, or, if
+  what answers is not that ComfyUI, to move the record aside yourself. A
+  reinstall over such a record does not wait for any of this: it goes ahead even
+  if a ComfyUI is still running from the folder, and may replace its code under
+  it.
+- **A record that cannot be read at all.** A `running.json` that cannot be read
+  (permission denied, say), or something other than a file at its path, is
+  reported as an error rather than as no record.
 - **Interrupted or stopped part-way.** If a reinstall is interrupted, or stops
   (because a file it must delete or move is in use, say), `start` refuses to
   launch the half-replaced folder. `start`, `status`, the answer to
@@ -2452,14 +2460,15 @@ one. On Windows, a replace that fails part-way can instead leave the new
 settings in a `config.json.tmp-*` file beside it, which the error names: rename
 it back to `config.json` before running another command.
 
-Commands that change settings at the same time, from two terminals or a
-script, take turns: each reads the file only once the previous change is
-saved, so none of them undoes another's change. One that waits more than 30
-seconds for its turn stops with an error saying it did not save its change to
-the file. The turn-taking goes through `config.json.lock` beside the file, so a
-config directory where that file cannot be created, such as a read-only one,
-refuses every settings change. The lock file can stay there and must not be
-deleted while a command is running.
+Commands that change settings at the same time, from two terminals or a script,
+take turns. Each reads the file only once the previous change is saved, so none
+of them undoes another's change. One that waits more than 30 seconds for its
+turn stops with an error saying it did not save its change to the file.
+
+The turn-taking goes through `config.json.lock` beside the file, so a config
+directory where that file cannot be created, such as a read-only one, refuses
+every settings change. The lock file can stay there and must not be deleted
+while a command is running.
 
 If the file exists but cannot be read (a bad hand edit, for example), ROCm CLI
 reports it and does not save over it, so the settings in it are never replaced
@@ -2537,11 +2546,12 @@ input is redirected), it says nothing about a next step.
 It does not create the folders it reports on: with `--keep-binaries`, on a
 computer where ROCm CLI never ran, it says there is nothing to remove. Outside
 an interactive terminal, when there is something to remove, it refuses with
-exit code 1 and removes nothing unless you pass `--yes`; the refusal ends with a
-`Try:` line that is the same command with `--yes` added. Run either `Try:` line
-in the same environment as the refused command: it repeats the flags, not
-variables such as `HOME` or `ROCM_CLI_CONFIG_DIR` set in front of the command,
-and without them it removes the default folders.
+exit code 1 and removes nothing unless you pass `--yes`. The refusal ends with a
+`Try:` line that is the same command with `--yes` added.
+
+Run either `Try:` line in the same environment as the refused command. It
+repeats the flags, not variables such as `HOME` or `ROCM_CLI_CONFIG_DIR` set in
+front of the command, and without them it removes the default folders.
 
 Each `--keep-*` flag skips the removal of one category:
 
