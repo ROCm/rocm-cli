@@ -1866,7 +1866,10 @@ async fn user_serves_with_failing_lemonade_preparation(world: &mut E2eWorld) {
 /// later.
 #[when("the user serves a model with Lemonade and waits for the engine")]
 async fn user_serves_with_lemonade_and_waits(world: &mut E2eWorld) {
-    let (mut stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+    // Off the executor: with `--wait`, a late engine death is caught only once the
+    // readiness wait ends, and a synchronous wait that long would stall every
+    // scenario running beside this one.
+    let (mut stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
         world,
         &[
             "serve",
@@ -1876,7 +1879,8 @@ async fn user_serves_with_lemonade_and_waits(world: &mut E2eWorld) {
             "--managed",
             "--wait",
         ],
-    );
+    )
+    .await;
     if rc != 0 && !stderr.contains("no usable AMD GPU detected") {
         match engine_death_report(&stderr) {
             EngineDeathReport::LogTailQuoted => {}
