@@ -84,7 +84,8 @@ mkdir -p "${BUNDLE}"
 # when the installer hands `rocm` its own stdin, which under `curl | sh` is the
 # rest of the script. The manual page does the same with $HOME/.stub-man-page,
 # which can also say `plan-once`: print a request plan and exit 0, as a rocm
-# built before `__man-page` existed does.
+# built before `__man-page` existed does; or `other-title-once`: print a roff
+# page titled for another program, which the installer must not take for rocm's.
 cat > "${BUNDLE}/rocm" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "__man-page" ] && [ "$#" -eq 1 ]; then
@@ -100,6 +101,12 @@ if [ "${1:-}" = "__man-page" ] && [ "$#" -eq 1 ]; then
     # A rocm built before the verb existed reads it as a request.
     plan-once)
       printf '%s\n' 'request plan' '  request: __man-page' '  note: No ROCm action matched this request.'
+      exit 0
+      ;;
+    # Starts with `.TH ROCM`, but not with the `.TH ROCM 1 ` the installer
+    # checks for.
+    other-title-once)
+      printf '%s\n' '.TH ROCMD 1 "" "rocmd stub" "ROCm CLI"' '.SH NAME' 'rocmd \- stub manual page'
       exit 0
       ;;
   esac
@@ -688,6 +695,26 @@ assert_log_lacks "${op_log}" "man rocm" "an old rocm's request plan suggested ma
 assert_eq "old rocm manual page record lines" "$(man_record_count "${op_home}")" 0
 if [ "${FAILURES}" -eq "${failures_before}" ]; then
   pass "a rocm too old to print a manual page installs none and offers no retry"
+fi
+
+# Output that is roff but whose title is not exactly `.TH ROCM 1 ` is not
+# rocm's page either: it is reported and not installed, the same as a request
+# plan. This is what pins the whole prefix the installer checks.
+failures_before="${FAILURES}"
+ot_home="${WORK}/homes/other-title-man"
+ot_log="${WORK}/other-title-man.log"
+ot_path="$(man_page_path "${ot_home}")"
+mkdir -p "${ot_home}"
+printf '%s\n' other-title-once > "${ot_home}/.stub-man-page"
+install_case "${ot_log}" "${ot_home}" /bin/bash "${BASE_PATH}" 1
+assert_absent_file "${ot_home}/.stub-man-page" "the other-title manual page was never attempted"
+assert_absent_file "${ot_path}" "a page titled for another program was installed as rocm's"
+[ -x "${ot_home}/.local/bin/rocm" ] || fail "a page titled for another program stopped the install"
+assert_log_contains "${ot_log}" "note: manual page not installed: this version of rocm does not provide one" "a page titled for another program was not reported"
+assert_log_lacks "${ot_log}" "manual page installed:" "a page titled for another program was reported installed"
+assert_eq "other-title manual page record lines" "$(man_record_count "${ot_home}")" 0
+if [ "${FAILURES}" -eq "${failures_before}" ]; then
+  pass "a page whose title is not rocm's section-1 title is not installed"
 fi
 
 # A rocm.1 that is already there and did not come from this installer is the
