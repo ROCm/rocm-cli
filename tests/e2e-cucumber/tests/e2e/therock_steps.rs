@@ -2742,6 +2742,116 @@ const EMPTY_INSTALL_FOLDER: &str = "empty-install-folder";
 const ROCM_CLI_MADE_FOLDER: &str = "rocm-cli-made-prefix";
 /// A folder holding someone else's venv, such as a downloaded or cloned tree.
 const CLONED_VENV_FOLDER: &str = "cloned-venv";
+/// A `--prefix` that does not exist until `install sdk` creates it.
+const NEW_PREFIX_FOLDER: &str = "new-prefix";
+
+/// [`NEW_PREFIX_FOLDER`]'s path, without creating it ([`install_folder`]
+/// does), canonical through its existing parent as the install resolves it.
+fn new_prefix_folder(world: &E2eWorld) -> std::path::PathBuf {
+    root(world)
+        .canonicalize()
+        .expect("failed to resolve the scenario root")
+        .join(NEW_PREFIX_FOLDER)
+}
+
+/// Whether `folder` holds ROCm CLI's root marker as the regular file the
+/// install writes.
+fn holds_root_marker(folder: &Path) -> bool {
+    std::fs::symlink_metadata(folder.join(".rocm-cli-root")).is_ok_and(|meta| meta.is_file())
+}
+
+#[when("the user previews installing the SDK into a folder that does not exist yet")]
+async fn preview_sdk_install_into_new_prefix(world: &mut E2eWorld) {
+    let folder = new_prefix_folder(world);
+    run_sdk_install_into(world, &folder, true);
+}
+
+#[then("the preview plans a new Python environment in a folder that holds only ROCm CLI's marker")]
+async fn preview_plans_marked_new_prefix(world: &mut E2eWorld) {
+    let folder = new_prefix_folder(world);
+    let reported = reported(world);
+    assert_eq!(world.cli_rc, Some(0), "the preview failed:\n{reported}");
+    assert!(
+        reported.contains("python_env: create a new Python environment in an empty folder\n"),
+        "the preview did not plan a new environment:\n{reported}"
+    );
+    assert!(
+        reported.contains(&format!(
+            "  command: uv venv --python {} {} --allow-existing && ",
+            root(world).join("fake-python").join("python3.14").display(),
+            folder.display()
+        )),
+        "the previewed uv venv command is not the one the install runs into its marked folder:\n{reported}"
+    );
+    assert!(!folder.exists(), "a preview created the folder");
+}
+
+#[when("the user installs the SDK into the folder that did not exist")]
+async fn install_sdk_into_new_prefix(world: &mut E2eWorld) {
+    let folder = new_prefix_folder(world);
+    install_sdk_into(world, &folder);
+}
+
+#[then(
+    "the install stops after creating the folder, marked as ROCm CLI's own, with a Python environment in it"
+)]
+async fn install_stops_with_marked_prefix(world: &mut E2eWorld) {
+    let folder = new_prefix_folder(world);
+    let reported = reported(world);
+    // The fake uv fails the package step, after the venv is created.
+    assert_ne!(world.cli_rc, Some(0), "the install succeeded:\n{reported}");
+    assert!(
+        holds_root_marker(&folder),
+        "the folder the install created is not marked as ROCm CLI's own:\n{reported}"
+    );
+    assert!(
+        folder.join("bin").join("python").is_file() && folder.join("pyvenv.cfg").is_file(),
+        "no Python environment was created in the folder:\n{reported}"
+    );
+    assert!(
+        !folder.join(".rocm-cli-runtime.json").exists(),
+        "a stopped install recorded a finished one, so the retry proves nothing about the marker"
+    );
+}
+
+#[given("the Python in the folder ROCm CLI created no longer runs")]
+async fn new_prefix_python_breaks(world: &mut E2eWorld) {
+    let folder = new_prefix_folder(world);
+    plant_python_that_no_longer_runs(world, &folder);
+}
+
+#[then("the install rebuilds the environment in the folder it created and keeps ROCm CLI's marker")]
+async fn install_rebuilds_marked_prefix(world: &mut E2eWorld) {
+    let folder = new_prefix_folder(world);
+    let reported = reported(world);
+    let line = format!(
+        "Existing Python environment at {} cannot be used as it is (found a Python at {} that does not run); rebuilding only its venv files (kept: .rocm-cli-root).",
+        folder.display(),
+        folder.join("bin").join("python").display()
+    );
+    assert!(
+        reported.contains(&line),
+        "the install did not rebuild the folder it created:\n{reported}"
+    );
+    assert!(
+        !reported.contains("refusing to"),
+        "the install refused a folder ROCm CLI created:\n{reported}"
+    );
+    // The line says the marker was kept and the venv rebuilt; the disk agrees.
+    assert!(
+        holds_root_marker(&folder),
+        "the marker is gone although the install reported keeping it"
+    );
+    assert_ne!(
+        std::fs::read_to_string(folder.join("bin").join("python")).ok(),
+        Some(python_that_no_longer_runs(world)),
+        "the Python that no longer runs is still there:\n{reported}"
+    );
+    assert!(
+        folder.join("bin").join("python").is_file(),
+        "no new Python environment was created:\n{reported}"
+    );
+}
 
 fn install_folder(world: &E2eWorld, name: &str) -> std::path::PathBuf {
     let folder = root(world).join(name);

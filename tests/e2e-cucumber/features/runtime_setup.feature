@@ -858,3 +858,25 @@ Feature: Runtime configuration
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     When the user previews installing the SDK into an empty folder with ROCM_CLI_PYTHON relative to the current folder
     Then the preview accepts that Python and plans a new Python environment
+
+  # `install sdk` creates a missing `--prefix` holding only ROCm CLI's
+  # `.rocm-cli-root` marker before `uv venv` fills it, so `uv venv` gets
+  # `--allow-existing`, and the preview shows that command. An install that
+  # stops after creating the venv leaves no runtime manifest; the marker is
+  # then the proof ROCm CLI made the folder, so a retry rebuilds the venv in
+  # place instead of refusing a folder ROCm CLI created. The rebuild line names
+  # the marker as kept, asserted together with the disk. Same hermetic setup
+  # and Linux-only reason as runtime-34; the fake uv fails the package step,
+  # which is the stop under test. A link by the marker's name is not proof:
+  # that row is in `venv_rebuild_deletes_only_venv_files_and_only_from_an_owned_folder`
+  # in `apps/rocm/src/therock/venv.rs`.
+  @id:runtime-install-sdk-marked-prefix-retry @requires-os:linux
+  Scenario: runtime-40 - Retrying an SDK install whose first attempt stopped rebuilds the environment in the folder it created
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    When the user previews installing the SDK into a folder that does not exist yet
+    Then the preview plans a new Python environment in a folder that holds only ROCm CLI's marker
+    When the user installs the SDK into the folder that did not exist
+    Then the install stops after creating the folder, marked as ROCm CLI's own, with a Python environment in it
+    Given the Python in the folder ROCm CLI created no longer runs
+    When the user installs the SDK into the folder that did not exist
+    Then the install rebuilds the environment in the folder it created and keeps ROCm CLI's marker

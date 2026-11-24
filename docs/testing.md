@@ -1642,8 +1642,12 @@ record; `a_dry_run_runs_no_python_from_the_install_folder_while_searching` in
   cannot tell which torch a reused venv would keep, and runs nothing.
 
 `runtime-39` uses the same setup with a launcher outside every install folder:
-a `ROCM_CLI_PYTHON` relative to the folder the CLI runs in is accepted. All six
-are Linux-only because those stand-ins are shell scripts. Which preview plans
+a `ROCM_CLI_PYTHON` relative to the folder the CLI runs in is accepted.
+`runtime-40` installs into a `--prefix` that does not exist yet: the preview
+shows `uv venv --allow-existing` for the folder the install creates holding
+only `.rocm-cli-root`, the install stops at the package step with the folder
+marked and a venv in it, and a retry after its Python breaks rebuilds the venv
+in place and keeps the marker. All seven are Linux-only because those stand-ins are shell scripts. Which preview plans
 print the `torch_kept:` line, one row per folder shape, is
 `a_preview_under_the_alignment_opt_out_cannot_tell_whether_torch_is_kept` in
 [wheel.rs](../apps/rocm/src/therock/resolve/wheel.rs), and
