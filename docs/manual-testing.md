@@ -2393,6 +2393,11 @@ Expected result:
   example `rocm completions fish > <that path>`, which writes no installer
   marker line), the review lists it under `Left alone:` as not written by the
   installer, and the file stays (scenario `lifecycle-33`).
+- The manual page works the same way. If you replace `man1/rocm.1` with your
+  own file before uninstalling (for example `rocm __man-page > <that path>`,
+  which writes no installer marker line), the review lists it under
+  `Left alone:` as not written by the installer, uninstall does not report
+  removing it, and the file stays (scenario `lifecycle-66`).
 - If the `completions` folder cannot be written to (`chmod 0555` it), the
   uninstall prints `warning: could not remove shell completions <path>`,
   still removes everything else, and ends with `uninstall complete`

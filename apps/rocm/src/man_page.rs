@@ -112,7 +112,7 @@ fn render(root: clap::Command, w: &mut impl Write) -> io::Result<()> {
         .display_name("rocm")
         .subcommand_value_name("command");
     let commands = commands_section(&cmd, preview.as_deref());
-    let version = cmd.get_version().unwrap_or_default().replace('"', "'");
+    let version = title_field(cmd.get_version().unwrap_or_default());
     // Written here rather than by `Man::render_title`, which leaves an empty
     // date unquoted, so the source and manual shift into the wrong fields.
     writeln!(w, "{TITLE_PREFIX}\"\" \"rocm {version}\" \"ROCm CLI\"")?;
@@ -127,6 +127,16 @@ fn render(root: clap::Command, w: &mut impl Write) -> io::Result<()> {
     environment_section().to_writer(w)?;
     exit_status_section().to_writer(w)?;
     see_also_section().to_writer(w)
+}
+
+/// `text` made safe inside a quoted `.TH` argument. The `roff` crate quotes
+/// a control line's arguments but escapes nothing in them, so this line is
+/// written by hand: a backslash becomes roff's `\e`, which prints one, and a
+/// double quote, which would otherwise end the argument, becomes an
+/// apostrophe (groff reads `""` there as a quote, but other roff
+/// implementations need not).
+fn title_field(text: &str) -> String {
+    text.replace('\\', "\\e").replace('"', "'")
 }
 
 /// The paragraph of the `--help` epilogue that says what `[preview]` means,
@@ -623,5 +633,17 @@ mod tests {
         assert!(title.ends_with("\" \"ROCm CLI\""), "{title}");
         let version = crate::cli_version_string();
         assert!(title.contains(&version), "{title} does not carry {version}");
+    }
+
+    /// A backslash or double quote in the version cannot break the title
+    /// line: the backslash prints as itself and the quote cannot end the
+    /// field early.
+    #[test]
+    fn a_title_field_escapes_backslashes_and_quotes() {
+        assert_eq!(title_field(r#"1.0 (a\nb "x")"#), r"1.0 (a\enb 'x')");
+        assert_eq!(
+            title_field("0.2.1 (v0.2.1 abc1234)"),
+            "0.2.1 (v0.2.1 abc1234)"
+        );
     }
 }
