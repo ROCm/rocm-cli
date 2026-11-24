@@ -158,6 +158,15 @@ pub(super) fn write_fake_uv_creating_venv(
     let script = format!(
         r#"#!/bin/sh
 if [ "$1" = "venv" ] && [ "$2" = "--python" ]; then
+  # Like uv 0.10: a folder with entries is refused unless --allow-existing.
+  if [ -n "$(/bin/ls -A "$4" 2>/dev/null)" ] && [ "$5" != "--allow-existing" ]; then
+    echo "A directory already exists at: $4" >&2
+    exit 2
+  fi
+  # Records whether ROCm CLI's root marker was already in place when it ran.
+  if [ -f "$4/.rocm-cli-root" ]; then
+    : > "$4/.marked-before-uv"
+  fi
   /bin/mkdir -p "$4/bin"
   /bin/cat > "$4/bin/python" <<PY
 #!/bin/sh

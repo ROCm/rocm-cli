@@ -720,11 +720,47 @@ Feature: Runtime configuration
     When the user dry-runs a release SDK install pinned to an earlier ROCm 7 release
     Then the SDK preview reports canonical release provenance
 
+  # ROCMAI-437. When Lemonade's ROCm backend cannot be aligned to the active ROCm
+  # version, the install reverts to the pinned backend and force-reinstalls it.
+  # The revert leaves the pin different from the active version, so before the
+  # failure was remembered every later install (and every `rocm serve` that
+  # installs Lemonade) ran both tiers' downloads and the forced reinstall again.
+  # The first install here is the failure; the second is the one under test.
+  # The failure is remembered for 24 hours; the unit tests in
+  # engines/lemonade/src/backend_alignment.rs cover expiry, another ROCm
+  # version, an unreadable record, a failed install
+  # after the skip, and the opt-out.
+  #
+  # Technical details: the version the alignment targets is overridden to
+  # 7.99.0 through the `rocm/e2e-test-hooks` variable
+  # ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION, so every tier fails on every lane
+  # without planting a runtime in the shared runtime tree. The Given's reinstall
+  # starts from a clean runtime tree; that `--reinstall` removes the record, as
+  # the notice says, is unit-tested by
+  # `reinstall_removes_the_record_of_a_failed_alignment` in
+  # engines/lemonade/src/install.rs, since on a fresh runner there is no record
+  # for this scenario's reinstall to remove. Same lane as runtime-16 and
+  # runtime-17: a real managed SDK and real backend downloads. `@requires-bare-metal` because under WSL2
+  # Lemonade selects its Vulkan backend and never attempts the alignment.
+  @id:runtime-lemonade-backend-alignment-failure-remembered @requires-gpu @requires-bare-metal @requires-engine:lemonade @nightly
+  Scenario: runtime-33 - A Lemonade backend that could not be aligned is not retried by the next install
+    Given a managed runtime is active
+    And the active ROCm version is one Lemonade publishes no backend build for
+    And reinstalling Lemonade has already failed to align its backend to that version
+    When the user installs the Lemonade engine
+    Then the install reuses Lemonade's pinned backend without trying the alignment again
+    And the user is told the alignment failed and how to try it again
+
   # `install sdk --prefix` uses the folder it is given as-is, and rebuilds the
   # Python environment in it when the one already there no longer runs. That
   # rebuild used to delete the whole folder, whoever made it — reported for a
   # home folder whose `~/bin/python` fails `--version`. The install now refuses
-  # a folder ROCm CLI cannot show it created, and the second half takes the
+  # a folder ROCm CLI cannot show it created, and the home folder itself before
+  # that, as a protected location (`HOME` is this folder, so that is the
+  # refusal asserted here; runtime-36 and the table in
+  # `venv_rebuild_deletes_only_venv_files_and_only_from_an_owned_folder` in
+  # `apps/rocm/src/therock/venv.rs` cover the ownership refusal). The second
+  # half takes the
   # refusal's own advice to prove it is a way forward, not a dead end. The
   # `--dry-run` preview comes first: it has to predict that refusal from the
   # folder's files, without running the folder's Python, and print
@@ -737,7 +773,7 @@ Feature: Runtime configuration
   # decision under test. Linux-only because those fakes and the broken Python
   # are shell scripts.
   @id:runtime-install-sdk-refuses-unowned-prefix @requires-os:linux
-  Scenario: runtime-33 - Installing into a home folder with a broken Python refuses rather than deleting it
+  Scenario: runtime-34 - Installing into a home folder with a broken Python refuses rather than deleting it
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And the user's home folder holds their files and a Python that no longer runs
     When the user previews installing the SDK into their home folder
@@ -753,10 +789,10 @@ Feature: Runtime configuration
   # it prints names what it kept — asserted together with the disk. The preview
   # runs nothing from the folder, so it cannot tell reuse from a rebuild; it
   # says so and shows the `uv venv --allow-existing` a rebuild runs. Same hermetic setup and
-  # Linux-only reason as runtime-33; the fake uv refuses a non-empty folder
+  # Linux-only reason as runtime-34; the fake uv refuses a non-empty folder
   # without `--allow-existing` and wipes it on `--clear`, as uv 0.10 does.
   @id:runtime-install-sdk-rebuild-keeps-comfyui-data @requires-os:linux
-  Scenario: runtime-34 - Rebuilding a broken environment ROCm CLI created keeps the ComfyUI data in its folder
+  Scenario: runtime-35 - Rebuilding a broken environment ROCm CLI created keeps the ComfyUI data in its folder
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And a folder ROCm CLI installed into holds ComfyUI models and a Python that no longer runs
     When the user previews installing the SDK into the folder ROCm CLI installed into
@@ -773,12 +809,12 @@ Feature: Runtime configuration
   # the install gives if it is not reused. The planted Python records every
   # run, and the Then checks the record together with the line.
   #
-  # Same hermetic setup and Linux-only reason as runtime-33. The interpreter
+  # Same hermetic setup and Linux-only reason as runtime-34. The interpreter
   # search a preview runs is held to the same rule by the unit test
   # `a_dry_run_runs_no_python_from_the_install_folder_while_searching` in
   # `apps/rocm/src/therock/python.rs`.
   @id:runtime-install-preview-runs-nothing-from-prefix @requires-os:linux
-  Scenario: runtime-35 - Previewing an SDK install into a folder holding another Python environment runs nothing from it
+  Scenario: runtime-36 - Previewing an SDK install into a folder holding another Python environment runs nothing from it
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And the user's folder holds a Python environment ROCm CLI did not make
     When the user previews installing the SDK into that folder
@@ -789,10 +825,10 @@ Feature: Runtime configuration
   # `bin/python`; the same holds for one found on `PATH`), the preview stops
   # rather than run it, and says why. The planted Python records every run, and
   # the Then checks the record together with the message. Same hermetic setup
-  # and Linux-only reason as runtime-33; the `PATH` and bare-name cases are unit
+  # and Linux-only reason as runtime-34; the `PATH` and bare-name cases are unit
   # tested by `a_dry_run_runs_no_python_from_the_install_folder_while_searching`.
   @id:runtime-install-preview-stops-at-prefix-python @requires-os:linux
-  Scenario: runtime-36 - Previewing an SDK install whose Python is inside the install folder stops without running it
+  Scenario: runtime-37 - Previewing an SDK install whose Python is inside the install folder stops without running it
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And the user's folder holds a Python environment ROCm CLI did not make
     When the user previews installing the SDK into that folder with that folder's Python as ROCM_CLI_PYTHON
@@ -804,9 +840,9 @@ Feature: Runtime configuration
   # runs nothing from the install folder, so with the opt-out set it says it
   # cannot tell, rather than asking the folder's Python. The planted Python
   # records every run, and the Then checks the record together with the line.
-  # Same hermetic setup and Linux-only reason as runtime-33.
+  # Same hermetic setup and Linux-only reason as runtime-34.
   @id:runtime-install-preview-opt-out-runs-nothing-from-prefix @requires-os:linux
-  Scenario: runtime-37 - Previewing an SDK install with the torch alignment opt-out runs nothing from the install folder
+  Scenario: runtime-38 - Previewing an SDK install with the torch alignment opt-out runs nothing from the install folder
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And the user's folder holds a Python environment ROCm CLI did not make
     When the user previews installing the SDK into that folder with the torch alignment opt-out set
@@ -816,9 +852,9 @@ Feature: Runtime configuration
   # runs the command from. The check that the Python can create a virtual
   # environment starts it in a folder of its own, and a relative path read from
   # there names nothing, so the Python was reported as unusable although it
-  # works. Same hermetic setup and Linux-only reason as runtime-33.
+  # works. Same hermetic setup and Linux-only reason as runtime-34.
   @id:runtime-install-preview-relative-python @requires-os:linux
-  Scenario: runtime-38 - Previewing an SDK install with ROCM_CLI_PYTHON relative to the current folder uses that Python
+  Scenario: runtime-39 - Previewing an SDK install with ROCM_CLI_PYTHON relative to the current folder uses that Python
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     When the user previews installing the SDK into an empty folder with ROCM_CLI_PYTHON relative to the current folder
     Then the preview accepts that Python and plans a new Python environment

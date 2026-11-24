@@ -27,6 +27,7 @@
 
 use super::summaries::managed_service_running_state;
 use crate::automations::{render_automations_text, render_daemon_text};
+use crate::engine_runtime_select::rocm_child_app_path_env;
 use crate::freeform_planner::{format_structured_tool_call, plan_freeform_request_with_context};
 use crate::managed_service_status::{load_managed_services, managed_service_is_live};
 use crate::rocm_argv::{chat_cli_arg_value, chat_cli_has_flag};
@@ -36,7 +37,7 @@ use crate::services_text::{
     render_services_text,
 };
 use crate::tool_policy::{
-    ChatRocmCommandAction, chat_install_prefix_is_system, chat_rocm_command_action,
+    ChatRocmCommandAction, chat_install_prefix_protection, chat_rocm_command_action,
     chat_tool_call_is_read_only, json_string, rocm_chat_tool_requested_args,
     validate_chat_tool_call,
 };
@@ -253,7 +254,8 @@ pub(crate) fn run_internal_mcp_call(
             // same `StructuredRequestPlan`, so a provider-assisted plan (not
             // guaranteed deterministic across calls) cannot describe one
             // command in `text` and a different one in `action`.
-            let (text, action) = plan_freeform_request_with_context(&request, paths, &config);
+            let (text, action, planned_args) =
+                plan_freeform_request_with_context(&request, paths, &config);
             let action = action.map(|action| {
                 serde_json::json!({
                     "args": action.args,
@@ -268,6 +270,10 @@ pub(crate) fn run_internal_mcp_call(
                     "request": request,
                     "text": text,
                     "action": action,
+                    // Every action's argv, as its `tool_call:` line in `text`
+                    // prints it, so a caller can hold a model's request to the
+                    // model-only rules (`tool_policy::validate_model_chosen_plan`).
+                    "planned_args": planned_args,
                 }),
             ))
         }
@@ -504,7 +510,12 @@ fn run_rocm_capture_for_paths(
     args: &[&str],
     timeout: Duration,
 ) -> Result<CommandCapture> {
-    rocm_core::run_rocm_capture_with_env(args, &paths.env_vars(), timeout)
+    let vars = rocm_child_app_path_env(paths);
+    let env = vars
+        .iter()
+        .map(|(key, value)| (*key, Path::new(value)))
+        .collect::<Vec<_>>();
+    rocm_core::run_rocm_capture_with_env(args, &env, timeout)
 }
 
 fn run_rocm_command_for_paths(
@@ -530,7 +541,7 @@ fn run_rocm_command_for_paths(
     }
 }
 
-fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<String> {
+pub(crate) fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<String> {
     let config = RocmCliConfig::load(paths).unwrap_or_default();
     match args {
         [] => bail!("rocm command requires at least one argument"),
@@ -553,13 +564,21 @@ fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<St
         // whole context, so the one tool call a small model reaches for when
         // asked what it can run ended the turn with a provider error. The
         // verbose dump is still reachable, but only when it was asked for.
+        //
+        // Both measure the host the same way `Command::Model` in `main.rs`
+        // does. An assistant asked what this machine can run must get the
+        // answer a person typing `rocm model` gets, and the recommendation
+        // list is narrowed to the host's memory — so passing no host facts
+        // here would hand the assistant the unnarrowed list while the terminal
+        // showed the narrowed one.
         [command]
             if command.eq_ignore_ascii_case("model") || command.eq_ignore_ascii_case("models") =>
         {
+            let (gpu_gib, host_ram_gib) = crate::model_fit::host_model_listing_facts();
             Ok(render_model_registry_text_with_context_and_host(
                 Some(paths),
-                None,
-                None,
+                gpu_gib,
+                host_ram_gib,
             ))
         }
         [command, flag]
@@ -567,10 +586,11 @@ fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<St
                 || command.eq_ignore_ascii_case("models"))
                 && flag.eq_ignore_ascii_case("--verbose") =>
         {
+            let (gpu_gib, host_ram_gib) = crate::model_fit::host_model_listing_facts();
             Ok(render_model_registry_verbose_text_with_context_and_host(
                 Some(paths),
-                None,
-                None,
+                gpu_gib,
+                host_ram_gib,
             ))
         }
         [command] if command.eq_ignore_ascii_case("daemon") => {
@@ -666,7 +686,7 @@ fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<St
             if command.eq_ignore_ascii_case("uninstall")
                 && rest.iter().any(|arg| arg.eq_ignore_ascii_case("--dry-run")) =>
         {
-            render_uninstall_dry_run(paths)
+            render_uninstall_dry_run(paths, rest)
         }
         [command] if command.eq_ignore_ascii_case("setup") => {
             render_setup_status_text(paths, &config)
@@ -749,9 +769,9 @@ fn internal_mcp_install_sdk_args(
     ];
     if let Some(prefix) = json_string(arguments, "prefix") {
         let prefix_path = Path::new(&prefix);
-        if chat_install_prefix_is_system(prefix_path) {
+        if let Some(why) = chat_install_prefix_protection(prefix_path) {
             bail!(
-                "install_sdk prefix `{}` is a system folder; choose a user folder instead",
+                "install_sdk prefix `{}` is {why}; choose a user folder instead",
                 prefix_path.display()
             );
         }
@@ -1369,8 +1389,13 @@ mod tests {
     /// context. Asking a small model "which LLMs can this machine support"
     /// makes it call exactly this, so the one question the tool exists for
     /// used to end in a provider context-overflow error.
+    ///
+    /// Scope, stated plainly because the first assertion below reads stronger
+    /// than it is: this pins *which renderer* the tool uses, not that the
+    /// listing was narrowed to the host. The narrowing is `model-catalog-09`'s,
+    /// on a lane that can plant a capacity.
     #[test]
-    fn chat_model_tool_returns_the_curated_list_rocm_model_prints() {
+    fn chat_model_tool_returns_the_curated_listing_not_the_verbose_dump() {
         let (_root, paths) = test_paths("mcp-model-curated");
 
         let result = run_internal_mcp_call(
@@ -1382,13 +1407,24 @@ mod tests {
         .expect("read-only rocm_command model should run");
         let text = mcp_tool_result_text(&result);
 
-        // The same recipes, from the same renderer `rocm model` calls.
-        let curated = render_model_registry_text_with_context_and_host(Some(&paths), None, None);
+        // A consistency check, and only that: the expected value is built from
+        // the same renderer, on the same host facts, that production just used,
+        // so the two agree whenever the tool calls that renderer at all. It
+        // cannot detect a MISSING narrowing -- on a host the test process reads
+        // no GPU for, both sides are the unnarrowed listing and this still
+        // passes. `model-catalog-09` is the guard for the narrowing itself, on
+        // a lane that can plant a capacity.
+        let (gpu_gib, host_ram_gib) = crate::model_fit::host_model_listing_facts();
+        let curated =
+            render_model_registry_text_with_context_and_host(Some(&paths), gpu_gib, host_ram_gib);
         assert!(
             text.contains(curated.trim()),
             "the tool must return what `rocm model` prints:\n{text}"
         );
-        // And not the per-recipe diagnostics, which are what made it huge.
+        // This is the assertion that discriminates, and the one this test is
+        // named for: the per-recipe diagnostics are what made the dump huge, so
+        // a tool that fell back to `--verbose` fails here regardless of what
+        // the host measured.
         assert!(
             !text.contains("aliases=["),
             "the verbose dump must not be the default:\n{text}"

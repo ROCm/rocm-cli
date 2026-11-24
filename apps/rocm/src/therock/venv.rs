@@ -22,6 +22,41 @@ use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// [`ensure_uv_venv`], marking `install_root` as ROCm CLI's own when this
+/// call is what created it. An SDK `--prefix` becomes the data folder
+/// `rocm uninstall` later judges; a folder that already existed is not
+/// marked, since ROCm CLI did not make it.
+///
+/// The folder is created here, by [`rocm_core::create_marked_root`], before
+/// `uv venv` runs: its `create_dir` fails when anything is already there, so
+/// a folder someone else makes at any moment before is never marked. `uv venv`
+/// then fills the folder, which holds only the marker ([`venv_folder_state`]
+/// treats that as empty, and [`ensure_uv_venv`] passes `--allow-existing` for
+/// it).
+pub(super) fn ensure_marked_uv_venv(
+    paths: &AppPaths,
+    uv: &Path,
+    python_launcher: &Path,
+    install_root: &Path,
+) -> Result<()> {
+    if !install_root.exists() {
+        rocm_core::create_marked_root(install_root)?;
+    }
+    ensure_uv_venv(paths, uv, python_launcher, install_root)
+}
+
+/// Whether `install_root` holds ROCm CLI's marker and nothing else: the state
+/// [`ensure_marked_uv_venv`] leaves a folder in before `uv venv` fills it.
+fn holds_only_the_marker(install_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(install_root) else {
+        return false;
+    };
+    let names: Vec<_> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .collect();
+    names.len() == 1 && names[0] == rocm_core::ROCM_CLI_ROOT_MARKER
+}
+
 pub(super) fn ensure_uv_venv(
     paths: &AppPaths,
     uv: &Path,
@@ -54,7 +89,11 @@ pub(super) fn ensure_uv_venv(
             true
         }
     };
-    let args = uv_venv_command_args(python_launcher, install_root, rebuilding);
+    let args = uv_venv_command_args(
+        python_launcher,
+        install_root,
+        rebuilding || holds_only_the_marker(install_root),
+    );
     run_command_with_env(
         uv,
         args.iter()
@@ -265,12 +304,21 @@ enum VenvFolder {
 /// ROCm CLI may delete from AND it can show it made the folder:
 ///
 /// 1. not a protected system location, by its given spelling or by where it
-///    really resolves (`rocm_core::runtime_install_root_is_protected`); and
-/// 2. either ROCm CLI's in-tree runtime manifest from a wheel install,
-///    naming this very folder, or a place inside ROCm CLI's own managed
-///    runtimes folder. The second covers an install that failed after
+///    really resolves (`rocm_core::runtime_protected_location`); and
+/// 2. ROCm CLI's in-tree runtime manifest from a wheel install, naming this
+///    very folder; or a place inside ROCm CLI's own managed runtimes folder;
+///    or ROCm CLI's root marker (`rocm_core::ROCM_CLI_ROOT_MARKER`, written by
+///    [`ensure_marked_uv_venv`] into a `--prefix` it creates) with no runtime
+///    manifest at all. The last two cover an install that failed after
 ///    creating the venv but before writing its manifest: nobody else puts a
-///    venv there.
+///    venv there, and the root marker is what `rocm uninstall` already
+///    accepts as leave to remove the whole folder. A root marker beside a
+///    manifest that names another folder or a tarball install proves nothing
+///    about a venv here, so it does not count.
+///
+/// A folder holding the root marker and nothing else is the state
+/// [`ensure_marked_uv_venv`] leaves before `uv venv` runs, so it counts as
+/// empty.
 ///
 /// `pyvenv.cfg` is not a condition. Anyone's venv has one, so it proves
 /// nothing about who made it; and a clear that removed it before failing must
@@ -287,13 +335,15 @@ fn venv_folder_state(
     install_root: &Path,
     python_finding: &str,
 ) -> Result<VenvFolder> {
-    if !folder_has_entries(install_root)? {
+    if !folder_has_entries(install_root)? || holds_only_the_marker(install_root) {
         return Ok(VenvFolder::Empty);
     }
     refuse_protected_venv_rebuild(install_root)?;
     let marker = runtime_ownership_marker_finding(install_root);
     let in_managed_root = install_root_is_in_managed_wheel_root(paths, install_root);
-    if marker == MarkerFinding::WheelHere || in_managed_root {
+    let created_here = marker == MarkerFinding::Missing
+        && install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
+    if marker == MarkerFinding::WheelHere || in_managed_root || created_here {
         return Ok(VenvFolder::Owned);
     }
     bail!(unowned_venv_rebuild_refusal(
@@ -342,12 +392,15 @@ fn refuse_protected_venv_rebuild(install_root: &Path) -> Result<()> {
     let resolved = install_root.canonicalize().ok();
     let protected = std::iter::once(install_root)
         .chain(resolved.as_deref())
-        .find(|candidate| rocm_core::runtime_install_root_is_protected(candidate));
-    if let Some(protected) = protected {
+        .find_map(|candidate| {
+            rocm_core::runtime_protected_location(candidate).map(|why| (candidate, why))
+        });
+    if let Some((protected, why)) = protected {
         bail!(
-            "refusing to rebuild the Python environment at {}: {} is a protected system location. Nothing was changed. Choose an empty folder with --prefix instead, for example `rocm install sdk --prefix <empty-folder>`",
+            "refusing to rebuild the Python environment at {}: {} is {}. Nothing was changed. Choose an empty folder with --prefix instead, for example `rocm install sdk --prefix <empty-folder>`",
             install_root.display(),
-            protected.display()
+            protected.display(),
+            why.describe()
         );
     }
     Ok(())
@@ -561,10 +614,20 @@ pub(super) fn dry_run_venv_plan(
         "rebuild only the venv files ROCm CLI created here: remove {cleared} first, which the command does not show, then create the venv with --allow-existing; everything else in the folder is kept"
     );
     match (shape, venv_folder_state(paths, install_root, &finding)) {
+        // A missing folder is created holding only ROCm CLI's root marker
+        // before `uv venv` runs (`ensure_marked_uv_venv`), so the install
+        // passes `--allow-existing` for it as for a folder already in that
+        // state.
         (_, Ok(VenvFolder::Empty)) => DryRunVenvPlan {
             python_env: "create a new Python environment in an empty folder".to_owned(),
             reuse_undecided: false,
-            lines: vec![("command", with_venv(false)), ("env", uv_venv_env())],
+            lines: vec![
+                (
+                    "command",
+                    with_venv(!install_root.exists() || holds_only_the_marker(install_root)),
+                ),
+                ("env", uv_venv_env()),
+            ],
         },
         (Some(found), Ok(VenvFolder::Owned)) => DryRunVenvPlan {
             python_env: format!("{rebuild} (found {found})"),
@@ -618,6 +681,83 @@ mod tests {
         write_fake_uv_creating_venv,
     };
     use rocm_core::unix_time_millis;
+
+    /// The SDK folder an install creates is marked as ROCm CLI's own, and the
+    /// marker is already in place when `uv venv` runs, so there is no moment
+    /// in which a folder someone else made could be taken for ROCm CLI's. A
+    /// folder that was already there is not marked: an empty one gets a venv,
+    /// one holding someone else's files is refused, and a marked one whose
+    /// venv went stale is rebuilt in place and keeps its marker.
+    #[test]
+    #[cfg(unix)]
+    fn a_created_install_root_is_marked_and_an_existing_one_is_not() {
+        let (root, paths) = venv_rebuild_sandbox("marked-root");
+        let python_launcher =
+            write_fake_python_reporting(&root, "python3.14", "cp314", "Python 3.14.5").unwrap();
+        let uv = write_fake_uv_creating_venv(&root, "uv", "cp314", "Python 3.14.5").unwrap();
+        let marked = |folder: &Path| folder.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
+
+        let fresh = root.join("prefix");
+        ensure_marked_uv_venv(&paths, &uv, &python_launcher, &fresh).unwrap();
+        assert!(
+            marked(&fresh),
+            "the install folder this install created is not marked"
+        );
+        assert!(
+            fresh.join(".marked-before-uv").is_file(),
+            "the marker was not in place when `uv venv` ran"
+        );
+        assert!(venv_python_path(&fresh).is_file());
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        ensure_marked_uv_venv(&paths, &uv, &python_launcher, &empty).unwrap();
+        assert!(
+            !marked(&empty),
+            "an empty folder that already existed was marked"
+        );
+        assert!(venv_python_path(&empty).is_file());
+
+        let someone_elses = root.join("someone-elses");
+        fs::create_dir_all(someone_elses.join("bin")).unwrap();
+        write_fake_python_reporting(
+            &someone_elses.join("bin"),
+            "python",
+            "cp312",
+            "Python 3.12.10",
+        )
+        .unwrap();
+        let before = tree_snapshot(&someone_elses);
+        assert!(
+            ensure_marked_uv_venv(&paths, &uv, &python_launcher, &someone_elses).is_err(),
+            "a folder ROCm CLI did not make was rebuilt"
+        );
+        assert_eq!(
+            tree_snapshot(&someone_elses),
+            before,
+            "someone else's folder changed"
+        );
+
+        let rebuilt = root.join("rebuilt");
+        fs::create_dir_all(rebuilt.join("bin")).unwrap();
+        write_fake_python_reporting(&rebuilt.join("bin"), "python", "cp312", "Python 3.12.10")
+            .unwrap();
+        fs::write(rebuilt.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"").unwrap();
+        ensure_marked_uv_venv(&paths, &uv, &python_launcher, &rebuilt).unwrap();
+        assert_eq!(
+            wheel_compatibility_for_python(&venv_python_path(&rebuilt))
+                .map(|compat| compat.python_tag)
+                .ok()
+                .as_deref(),
+            Some("cp314"),
+            "the stale venv in a marked folder was not rebuilt"
+        );
+        assert!(
+            marked(&rebuilt),
+            "rebuilding a marked venv dropped its marker"
+        );
+        fs::remove_dir_all(root).ok();
+    }
 
     #[test]
     #[cfg(unix)]
@@ -1321,17 +1461,39 @@ exit 1
         let env_line = "env: UV_VENV_CLEAR=0 for `uv venv`, as the install sets it so that a UV_VENV_CLEAR=1 in the environment cannot make uv clear the folder; set it before running the command".to_owned();
         let rebuild = "rebuild only the venv files ROCm CLI created here: remove bin, Scripts, lib, lib64, Lib, include, Include, CACHEDIR.TAG, pyvenv.cfg first, which the command does not show, then create the venv with --allow-existing; everything else in the folder is kept";
 
-        // Missing folder: a fresh venv.
-        let empty = root.join("missing");
-        let (env, lines) = plan(&empty);
+        // Missing folder: a fresh venv. The install creates the folder
+        // holding only ROCm CLI's root marker before `uv venv` runs, so the
+        // command it shows passes --allow-existing.
+        let missing = root.join("missing");
+        let (env, lines) = plan(&missing);
         assert_eq!(env, "create a new Python environment in an empty folder");
         assert_eq!(
             lines,
             [
-                format!("command: {}", venv_command(&empty, "")),
+                format!("command: {}", venv_command(&missing, " --allow-existing")),
                 env_line.clone()
             ]
         );
+
+        // A folder in that marker-only state is empty too, with the same
+        // command; an empty folder that already existed gets the plain one.
+        let marker_only = root.join("marker-only");
+        fs::create_dir_all(&marker_only).unwrap();
+        fs::write(marker_only.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"").unwrap();
+        let (env, lines) = plan(&marker_only);
+        assert_eq!(env, "create a new Python environment in an empty folder");
+        assert_eq!(
+            lines[0],
+            format!(
+                "command: {}",
+                venv_command(&marker_only, " --allow-existing")
+            )
+        );
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let (env, lines) = plan(&empty);
+        assert_eq!(env, "create a new Python environment in an empty folder");
+        assert_eq!(lines[0], format!("command: {}", venv_command(&empty, "")));
 
         // Someone's folder with a Python but no pyvenv.cfg: certainly refused.
         let home = root.join("home");
@@ -1851,6 +2013,16 @@ exit 1
             OtherFolder,
             TarballHere,
             WheelHere,
+            /// ROCm CLI's root marker (`.rocm-cli-root`), which
+            /// `ensure_marked_uv_venv` writes into a `--prefix` it creates,
+            /// and no runtime manifest: an install that failed before
+            /// writing one.
+            Root,
+            /// The root marker beside each kind of runtime manifest that does
+            /// not prove a wheel venv here.
+            RootGarbage,
+            RootOtherFolder,
+            RootTarball,
         }
         #[derive(Debug, Clone, Copy, PartialEq)]
         enum Expect {
@@ -1859,7 +2031,10 @@ exit 1
             Reused,
         }
         use Expect::{Rebuilt, Refused, Reused};
-        use Marker::{Garbage, Missing, OtherFolder, TarballHere, WheelHere};
+        use Marker::{
+            Garbage, Missing, OtherFolder, Root, RootGarbage, RootOtherFolder, RootTarball,
+            TarballHere, WheelHere,
+        };
         use Venv::{
             BrokenPython, ForeignPrefix, Leftover, NoPython, Only, PythonWithoutCfg, Working,
         };
@@ -1916,10 +2091,34 @@ exit 1
             (Leftover,         OtherFolder, true,    Rebuilt),
             (Leftover,         TarballHere, true,    Rebuilt),
             (Leftover,         WheelHere,   true,    Rebuilt),
+            // The root marker alone proves ROCm CLI created the folder; beside
+            // a runtime manifest that does not prove a wheel venv here, the
+            // manifest decides.
+            (BrokenPython,     Root,        false,   Rebuilt),
+            (BrokenPython,     RootGarbage, false,   Refused),
+            (BrokenPython,     RootOtherFolder, false,   Refused),
+            (BrokenPython,     RootTarball, false,   Refused),
+            (PythonWithoutCfg, Root,        false,   Rebuilt),
+            (PythonWithoutCfg, RootGarbage, false,   Refused),
+            (PythonWithoutCfg, RootOtherFolder, false,   Refused),
+            (PythonWithoutCfg, RootTarball, false,   Refused),
+            (ForeignPrefix,    Root,        false,   Rebuilt),
+            (ForeignPrefix,    RootGarbage, false,   Refused),
+            (ForeignPrefix,    RootOtherFolder, false,   Refused),
+            (ForeignPrefix,    RootTarball, false,   Refused),
+            (NoPython,         Root,        false,   Rebuilt),
+            (NoPython,         RootGarbage, false,   Refused),
+            (NoPython,         RootOtherFolder, false,   Refused),
+            (NoPython,         RootTarball, false,   Refused),
+            (Leftover,         Root,        false,   Rebuilt),
+            (Leftover,         RootGarbage, false,   Refused),
+            (Leftover,         RootOtherFolder, false,   Refused),
+            (Leftover,         RootTarball, false,   Refused),
             // A venv that works is reused wherever it is: nothing is deleted.
             (Working,          Missing,     false,   Reused),
             (Working,          WheelHere,   false,   Reused),
             (Working,          Missing,     true,    Reused),
+            (Working,          Root,        false,   Reused),
             // A folder that holds anything at all, and no proof ROCm CLI
             // made it, is refused, as `main` refuses it.
             (Only("README.md"), Missing,    false,   Refused),
@@ -1986,6 +2185,21 @@ exit 1
                 OtherFolder => write_runtime_marker(&install_root, &root.join("other"), "wheel"),
                 TarballHere => write_runtime_marker(&install_root, &install_root, "tarball"),
                 WheelHere => write_runtime_marker(&install_root, &install_root, "wheel"),
+                Root | RootGarbage | RootOtherFolder | RootTarball => {
+                    fs::write(install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"").unwrap();
+                    match marker {
+                        RootGarbage => {
+                            fs::write(install_root.join(".rocm-cli-runtime.json"), "{}").unwrap();
+                        }
+                        RootOtherFolder => {
+                            write_runtime_marker(&install_root, &root.join("other"), "wheel");
+                        }
+                        RootTarball => {
+                            write_runtime_marker(&install_root, &install_root, "tarball");
+                        }
+                        _ => {}
+                    }
+                }
             }
             let (uv, uv_log) = write_logging_fake_uv(&root);
             let launcher = cp312_launcher(&root);
@@ -2014,6 +2228,12 @@ exit 1
                     );
                     assert!(install_root.join("pyvenv.cfg").is_file(), "{shape}");
                     assert!(venv_python_path(&install_root).is_file(), "{shape}");
+                    if matches!(marker, Root) {
+                        assert!(
+                            install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file(),
+                            "{shape}: the rebuild dropped ROCm CLI's root marker"
+                        );
+                    }
                 }
                 Refused | Reused => {
                     assert_eq!(result.is_ok(), expected == Reused, "{shape}: {result:?}");
