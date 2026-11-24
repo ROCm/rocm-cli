@@ -84,15 +84,27 @@ Feature: API docs for running model servers
     When the user opens the engine docs the services list names for the running server
     Then the model server's own API docs page opens
 
+  # The link sits beside the `endpoint`, which a real launch names on the bind
+  # address; the stand-in record keeps its `endpoint` on loopback so the
+  # services list can reach it, hence the assertion is on the bind address.
+  @id:service-docs-engine-docs-on-bind-address
+  Scenario: service-docs-12 - A server bound to every interface has its engine docs named on that address
+    Given a model is being served
+    And the model is registered with the CLI as bound to every interface
+    When the user lists running services
+    Then the engine docs the services list names are on the address the server was bound to
+
   # The refusal names the restart command `rocm services list --all` prints for
   # the server. Following the restart through needs a real engine to start,
   # which no lane without a GPU has.
   @id:service-docs-refused-for-stopped-server
-  Scenario: service-docs-09 - Asking for the docs of a stopped server names how to start it again
+  Scenario: service-docs-09 - Asking for the docs of a stopped server names how to start it again, before anything is served
     Given a model is being served
     And the model is registered with the CLI as a stopped server
+    And another program is listening on the port the API docs are asked to serve on
     When the user asks for the API docs of the stopped server
     Then the API docs command is refused, naming the command that restarts the server
+    And the refusal comes before the command tried to serve on its port
     And the services list the refusal names shows the server stopped, with that restart command
 
   # `rocm serve` of a model that is already running reuses the server and

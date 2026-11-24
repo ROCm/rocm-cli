@@ -276,6 +276,14 @@ async fn register_stopped_server(world: &mut E2eWorld) {
     });
 }
 
+#[given("the model is registered with the CLI as bound to every interface")]
+async fn register_server_on_every_interface(world: &mut E2eWorld) {
+    world.register_mock_service_with(ServiceRecordOptions {
+        host: Some("0.0.0.0"),
+        ..ServiceRecordOptions::default()
+    });
+}
+
 #[given("another program is listening on the port the API docs are asked to serve on")]
 async fn another_program_holds_given_port(world: &mut E2eWorld) {
     let listener =
@@ -379,16 +387,7 @@ fn send_ctrl_c(_: &Child) {
 
 #[when("the user asks for the API docs of the stopped server")]
 async fn user_asks_docs_for_stopped_server(world: &mut E2eWorld) {
-    // Held for the call, as in the other refusal scenarios: a command that
-    // served instead of refusing fails on the port rather than serving
-    // until the lane times out.
-    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("failed to hold a port");
-    let port = held.local_addr().expect("held port").port().to_string();
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["services", "docs", "e2e-mock", "--port", &port]);
-    drop(held);
-    world.cli_output = Some(format!("{stdout}{stderr}"));
-    world.cli_rc = Some(rc);
+    run_refused_docs_command(world, &["services", "docs", "e2e-mock"]);
 }
 
 /// `rocm serve` of the model the planted live record serves, which reuses it.
@@ -602,6 +601,20 @@ async fn refused_before_serving(world: &mut E2eWorld) {
     }
 }
 
+#[then("the engine docs the services list names are on the address the server was bound to")]
+async fn engine_docs_on_bind_address(world: &mut E2eWorld) {
+    let listing = world.cli_output.as_deref().expect("no services list");
+    let port = world.mock.as_ref().expect("no model server").port();
+    // Not the loopback address the bind maps to: a remote client is given
+    // the same host to replace as in `endpoint_url`.
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.trim() == format!("engine docs: http://0.0.0.0:{port}/docs")),
+        "{listing}"
+    );
+}
+
 #[then("the API docs command says the docs stopped")]
 async fn docs_command_says_stopped(world: &mut E2eWorld) {
     let output = world.cli_output.as_deref().expect("no output");
@@ -706,15 +719,11 @@ async fn docs_refused_naming_restart(world: &mut E2eWorld) {
     assert_ne!(world.cli_rc, Some(0), "{output}");
     assert!(
         output.contains(
-            "Server `e2e-mock` is not running (status: stopped), so it has no API docs. \
-             Start it again with `rocm services restart e2e-mock --yes`; \
-             `rocm services list --all` shows it."
+            "Server `e2e-mock` is not running (status: stopped), so it has no API docs; \
+             `rocm services list --all` shows it.\n\n\
+             Try: rocm services restart e2e-mock --yes"
         ),
         "{output}"
-    );
-    assert!(
-        !output.contains("API docs for running model servers"),
-        "nothing was served: {output}"
     );
 }
 
@@ -722,18 +731,21 @@ async fn docs_refused_naming_restart(world: &mut E2eWorld) {
 async fn followed_list_shows_stopped_server(world: &mut E2eWorld) {
     let output = world.cli_output.clone().expect("no output");
     let commands = quoted_rocm_commands(&output);
-    let [restart, list] = commands.as_slice() else {
-        panic!("the refusal names a restart and a list command: {output}");
+    let [list] = commands.as_slice() else {
+        panic!("the refusal names one list command: {output}");
     };
+    let restart = rocm_core::recovery_hint::try_command(&output)
+        .unwrap_or_else(|| panic!("the refusal ends in no Try: footer: {output}"));
     let list: Vec<&str> = list.iter().map(String::as_str).collect();
     let listing = crate::run_rocm_ok(world, &list);
     assert!(
         listing.contains("- e2e-mock") && listing.contains("status: stopped"),
         "the list the refusal names shows the stopped server:\n{listing}"
     );
-    // The list's own way back for the server is the command the refusal named.
+    // The list's own way back for the server is the command the refusal's
+    // footer names.
     assert!(
-        listing.contains(&format!("restart: rocm {}", restart.join(" "))),
+        listing.contains(&format!("restart: {restart}")),
         "{listing}"
     );
 }
