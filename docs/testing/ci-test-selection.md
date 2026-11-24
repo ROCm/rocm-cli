@@ -71,8 +71,9 @@ job's `cargo nextest` over the selection and in the `windows-debug` job's `cargo
 whose steps run when the `heavy` category matches, as every `skills/` change does, while the hook's `test` step
 never tests `e2e-cucumber`, so in the hook this entry only adds the two clippy steps),
 `apps/rocm/Cargo.toml` also selects `xtask` (its `e2e-test-hooks` contract reads `rocm`'s feature
-list), the e2e PowerShell fixture also selects `rocm-core` (its tests `include_str!` it), and the e2e
-Lemonade install steps and serving steps also select `rocm-engine-lemonade` (its
+list), the e2e PowerShell fixture also selects `rocm-core` (its tests `include_str!` it), the fake Lemonade
+runtime's backends table in the e2e fixtures also selects `rocm-engine-lemonade` (its tests
+`include_str!` it), and the e2e Lemonade install steps and serving steps also select `rocm-engine-lemonade` (its
 `alignment_record` tests `include_str!` them to check that the record's file name and the reinstall
 command they hard-code still match the engine's, and its `backend_install` tests check the names of
 the scripted-install seam against the same steps), `apps/rocm/src/serve_cmd.rs` also selects
