@@ -312,17 +312,18 @@ enum VenvFolder {
 ///    or ROCm CLI's root marker (`rocm_core::ROCM_CLI_ROOT_MARKER`, written by
 ///    [`ensure_marked_uv_venv`] into a `--prefix` it creates) with no runtime
 ///    manifest at all. The last two cover an install that failed after
-///    creating the venv but before writing its manifest: nobody else puts a
-///    venv in the managed folder, and the root marker is what `rocm uninstall`
-///    already accepts as leave to remove the whole folder. It counts only as
+///    creating the venv but before writing its manifest. Nobody else puts a
+///    venv in the managed runtimes folder; and the root marker is written only
+///    into a folder ROCm CLI creates, and is what `rocm uninstall` already
+///    accepts as leave to remove that whole folder. The marker counts only as
 ///    the regular file ROCm CLI writes, judged by `rocm uninstall`'s own
-///    `is_root_marker`: a link by that name could point at any file. A root marker beside a
-///    manifest that names another folder or a tarball install proves nothing
-///    about a venv here, so it does not count.
+///    `is_root_marker`: a link by that name could point at any file. Beside a
+///    manifest that names another folder or a tarball install, the marker
+///    proves nothing about a venv here, so it does not count.
 ///
 /// A folder holding the root marker and nothing else is the state
 /// [`ensure_marked_uv_venv`] leaves before `uv venv` runs, so it counts as
-/// empty.
+/// empty; a link by the marker's name alone does not, and is refused.
 ///
 /// `pyvenv.cfg` is not a condition. Anyone's venv has one, so it proves
 /// nothing about who made it; and a clear that removed it before failing must
@@ -476,7 +477,7 @@ fn unowned_venv_rebuild_refusal(
         MarkerFinding::WheelHere => "a .rocm-cli-runtime.json for this folder".to_owned(),
     });
     format!(
-        "refusing to create the Python environment at {}: the folder is not empty and ROCm CLI cannot show it holds a ROCm CLI install (found {}), so it will not delete or overwrite what is in it. Nothing was changed. Choose an empty folder, or one where a ROCm CLI install finished, with --prefix, for example `rocm install sdk --prefix <empty-folder>`",
+        "refusing to create the Python environment at {}: the folder is not empty and ROCm CLI cannot show it holds a ROCm CLI install (found {}), so it will not delete or overwrite what is in it. Nothing was changed. Choose an empty folder, or one a ROCm CLI install made, with --prefix, for example `rocm install sdk --prefix <empty-folder>`",
         install_root.display(),
         found.join("; ")
     )
@@ -998,7 +999,7 @@ exit 1
         let error = ensure_uv_venv(&paths, &uv, &launcher, &refused)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("Choose an empty folder, or one where a ROCm CLI install finished"));
+        assert!(error.contains("Choose an empty folder, or one a ROCm CLI install made"));
         let refused_before = tree_snapshot(&refused);
 
         let empty = root.join("empty-folder");
@@ -2049,6 +2050,8 @@ exit 1
             Working,
             /// Nothing but this one entry.
             Only(&'static str),
+            /// No entry at all besides what the marker column plants.
+            Bare,
         }
         #[derive(Debug, Clone, Copy)]
         enum Marker {
@@ -2083,7 +2086,7 @@ exit 1
             RootTarball, TarballHere, WheelHere,
         };
         use Venv::{
-            BrokenPython, ForeignPrefix, Leftover, NoPython, Only, PythonWithoutCfg, Working,
+            Bare, BrokenPython, ForeignPrefix, Leftover, NoPython, Only, PythonWithoutCfg, Working,
         };
         #[rustfmt::skip]
         let table = [
@@ -2169,6 +2172,9 @@ exit 1
             (BrokenPython,     RootLink,    false,   Refused),
             (Leftover,         RootLink,    false,   Refused),
             (NoPython,         RootLink,    false,   Refused),
+            // A link by the marker's name and nothing else is not the
+            // marker-only folder `ensure_marked_uv_venv` leaves: it is refused.
+            (Bare,             RootLink,    false,   Refused),
             // A folder that holds anything at all, and no proof ROCm CLI
             // made it, is refused, as `main` refuses it.
             (Only("README.md"), Missing,    false,   Refused),
@@ -2193,23 +2199,27 @@ exit 1
             };
             fs::create_dir_all(&install_root).unwrap();
             let cfg = || fs::write(install_root.join("pyvenv.cfg"), "home = /x\n").unwrap();
-            if let Only(entry) = venv {
-                if entry == ".git" {
-                    fs::create_dir_all(install_root.join(".git").join("objects")).unwrap();
-                } else {
-                    fs::write(install_root.join(entry), b"not a venv").unwrap();
+            match venv {
+                Bare => {}
+                Only(entry) => {
+                    if entry == ".git" {
+                        fs::create_dir_all(install_root.join(".git").join("objects")).unwrap();
+                    } else {
+                        fs::write(install_root.join(entry), b"not a venv").unwrap();
+                    }
                 }
-            } else {
-                fs::create_dir_all(install_root.join("lib").join("python3.12")).unwrap();
-                fs::write(
-                    install_root.join("lib").join("python3.12").join("stale.py"),
-                    b"old",
-                )
-                .unwrap();
-                for user_path in user_paths {
-                    let path = install_root.join(user_path);
-                    fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    fs::write(&path, format!("user data: {user_path}")).unwrap();
+                _ => {
+                    fs::create_dir_all(install_root.join("lib").join("python3.12")).unwrap();
+                    fs::write(
+                        install_root.join("lib").join("python3.12").join("stale.py"),
+                        b"old",
+                    )
+                    .unwrap();
+                    for user_path in user_paths {
+                        let path = install_root.join(user_path);
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        fs::write(&path, format!("user data: {user_path}")).unwrap();
+                    }
                 }
             }
             match venv {
@@ -2227,7 +2237,7 @@ exit 1
                     plant_working_venv_python(&install_root, &install_root);
                     cfg();
                 }
-                Leftover | Only(_) => {}
+                Leftover | Only(_) | Bare => {}
             }
             match marker {
                 Missing => {}

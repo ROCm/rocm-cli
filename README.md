@@ -960,8 +960,8 @@ check the old venv failed. If that clearing stops part-way, the next install
 sees an incomplete venv and clears it again. Any other non-empty folder, or one
 in a protected location (a system folder, your home folder itself, or a folder
 containing it), is refused with nothing changed, and the
-refusal names what it found; choose an empty folder, or one where a ROCm CLI
-install finished, instead.
+refusal names what it found; choose an empty folder, or one a ROCm CLI install
+made, instead.
 
 `--dry-run` runs nothing from the install folder, since the folder can hold any
 `bin/python`. It reads the folder's files and reports which of these will
