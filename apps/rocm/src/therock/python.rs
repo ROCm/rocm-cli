@@ -860,12 +860,17 @@ impl LookupPurpose<'_> {
         else {
             return Ok(());
         };
-        let location = match (candidate.parent(), candidate.file_name()) {
-            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-                rocm_core::resolve_path_through_symlinks(parent).join(name)
-            }
-            _ => return Ok(()),
+        // A bare name (`python3`) has an empty parent: the current directory,
+        // which may be the install folder itself (`--prefix .`).
+        let Some(name) = candidate.file_name() else {
+            return Ok(());
         };
+        let parent = candidate
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let location = rocm_core::resolve_path_through_symlinks(&parent).join(name);
         let prefix = rocm_core::resolve_path_through_symlinks(prefix);
         if rocm_core::runtime_path_is_same_or_inside(&location, &prefix) {
             bail!(
@@ -1017,12 +1022,19 @@ fn python_path_candidates(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Every file named `program` in `search_dirs`, as an absolute path. An empty
+/// or relative `PATH` entry is read against the current directory, as POSIX
+/// reads it, and the path is made absolute here: left relative, a bare
+/// `python3` from an empty entry has no folder for the preview guard to judge
+/// (`LookupPurpose::refuse_preview_python_in_prefix`), and running it would
+/// search `PATH` again instead of running the file found.
 fn resolve_program_on_path(program: &str, search_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let candidates = program_path_candidates(program);
     search_dirs
         .iter()
         .flat_map(|dir| candidates.iter().map(move |candidate| dir.join(candidate)))
         .filter(|path| path.is_file())
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
         .map(|path| normalize_runtime_path_for_host(&path))
         .collect()
 }
@@ -3018,6 +3030,43 @@ echo Python 3.12.10
         verify_python_can_create_venv(&relative)
             .expect("a relative interpreter that works from here is usable");
         fs::remove_dir_all(root).ok();
+    }
+
+    /// An empty `PATH` entry means the current directory on Unix, and a
+    /// search through it once yielded the bare name `python3`. The preview
+    /// guard read that as having no folder and let it through, and running it
+    /// searched `PATH` again. The search now yields an absolute path, and the
+    /// guard places a bare candidate in the current directory, so a preview
+    /// whose `--prefix` is that directory refuses it either way.
+    #[test]
+    fn a_python_found_through_an_empty_path_entry_is_placed_in_the_current_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert!(
+            cwd.join("Cargo.toml").is_file(),
+            "cargo runs tests from the crate root"
+        );
+        assert_eq!(
+            resolve_program_on_path("Cargo.toml", &[PathBuf::new()]),
+            vec![normalize_runtime_path_for_host(&cwd.join("Cargo.toml"))],
+            "an empty PATH entry yields a path a later run cannot look up again"
+        );
+        let preview = LookupPurpose::Preview { prefix: Some(&cwd) };
+        let error = preview
+            .refuse_preview_python_in_prefix(Path::new("python3"), "PATH")
+            .expect_err("a bare candidate in the install folder was let through")
+            .to_string();
+        assert!(
+            error.starts_with("this preview did not check the Python from PATH at python3: it is inside the install folder"),
+            "{error}"
+        );
+        assert!(
+            LookupPurpose::Preview {
+                prefix: Some(&cwd.join("elsewhere"))
+            }
+            .refuse_preview_python_in_prefix(Path::new("python3"), "PATH")
+            .is_ok(),
+            "a bare candidate outside the install folder was refused"
+        );
     }
 
     /// What the probe is handed, on every platform: a relative path with a
