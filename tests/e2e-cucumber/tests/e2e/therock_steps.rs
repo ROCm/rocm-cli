@@ -3047,11 +3047,38 @@ async fn preview_shows_rebuild_in_place(world: &mut E2eWorld) {
         reported.contains("  env: UV_VENV_CLEAR=0 for `uv venv`, as the install sets it so that a UV_VENV_CLEAR=1 in the environment cannot make uv clear the folder"),
         "the preview did not name the variable the install sets for uv venv:\n{reported}"
     );
-    assert!(
-        folder.join("lib").is_dir() && folder.join("pyvenv.cfg").is_file(),
-        "a preview changed the folder"
+    assert_planted_venv_unchanged(world, &folder);
+    assert_eq!(
+        std::fs::read_to_string(
+            folder
+                .join("lib")
+                .join("python3.12")
+                .join("site-packages")
+                .join("stale.py")
+        )
+        .ok()
+        .as_deref(),
+        Some("old"),
+        "a preview changed the folder's venv"
     );
     assert_no_prefix_python_ran(world, &reported);
+}
+
+/// Fails the step unless the `bin/python` and `pyvenv.cfg` planted in `folder`
+/// are still there with the content they were planted with.
+fn assert_planted_venv_unchanged(world: &E2eWorld, folder: &Path) {
+    assert_eq!(
+        std::fs::read_to_string(folder.join("bin").join("python")).ok(),
+        Some(python_that_no_longer_runs(world)),
+        "a preview changed the folder's bin/python"
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("pyvenv.cfg"))
+            .ok()
+            .as_deref(),
+        Some("home = /usr/bin\n"),
+        "a preview changed the folder's pyvenv.cfg"
+    );
 }
 
 #[given("the user's folder holds a Python environment ROCm CLI did not make")]
@@ -3117,7 +3144,7 @@ async fn preview_cannot_tell_kept_torch(world: &mut E2eWorld) {
         "the previewed command does not carry the torch stack the line says it does:\n{reported}"
     );
     assert_no_prefix_python_ran(world, &reported);
-    assert!(folder.join("bin").join("python").is_file() && folder.join("pyvenv.cfg").is_file());
+    assert_planted_venv_unchanged(world, &folder);
 }
 
 #[when(
@@ -3162,7 +3189,7 @@ async fn preview_stops_before_running_folder_python(world: &mut E2eWorld) {
         "the preview did not say why it stopped:\n{reported}"
     );
     assert_no_prefix_python_ran(world, &reported);
-    assert!(folder.join("bin").join("python").is_file() && folder.join("pyvenv.cfg").is_file());
+    assert_planted_venv_unchanged(world, &folder);
 }
 
 #[then(
@@ -3192,7 +3219,7 @@ async fn preview_runs_nothing_from_cloned_venv(world: &mut E2eWorld) {
         Some("a project the user downloaded".to_owned()),
         "a preview changed the folder"
     );
-    assert!(folder.join("bin").join("python").is_file() && folder.join("pyvenv.cfg").is_file());
+    assert_planted_venv_unchanged(world, &folder);
 }
 
 #[when("the user installs the SDK into the folder ROCm CLI installed into")]
