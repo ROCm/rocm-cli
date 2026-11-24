@@ -1188,9 +1188,12 @@ served before refusing would fail on the port instead, `06` sends Ctrl+C
 answers, `07` holds port 11430 and checks the command says so and serves on a
 free port (`@serial`, since every scenario shares that port), `08` opens the
 `engine docs` link `rocm services list` prints, which the stand-in server
-answers as vLLM would, and `09` asks for a stopped server's docs and follows the
-`rocm services list --all` the refusal names to the restart command it also
-names (running that restart needs an engine to start, so no scenario does):
+answers as vLLM would, and `09` asks for a stopped server's docs on a held port,
+as `04` and `05` do, and follows the `rocm services list --all` the refusal
+names to the restart command its `Try:` footer names (running that restart
+needs an engine to start, so no scenario does), and `12` lists a server bound
+to `0.0.0.0` and checks its `engine docs` link is named on `0.0.0.0`, as its
+endpoint is, rather than on the loopback address the bind maps to:
 
 ```bash
 cargo xtask e2e -- -n "service-docs-"

@@ -20,6 +20,7 @@
 use std::io::Write as _;
 
 use anyhow::{Context, Result, bail};
+use rocm_core::recovery_hint::with_try;
 use rocm_core::{AppPaths, ManagedServiceRecord};
 
 use crate::managed_service_status::load_managed_services;
@@ -146,12 +147,14 @@ fn docs_targets<'a>(
             match records.iter().find(|r| r.service_id == service_id) {
                 // Stopped servers are listed only with `--all`; the restart
                 // command is the one that list prints for this server.
-                Some(record) => bail!(
-                    "Server `{service_id}` is not running (status: {}), so it has no API docs. \
-                     Start it again with `{}`; `rocm services list --all` shows it.",
-                    record.status,
-                    crate::service_hints::service_action_hint("restart", service_id)
-                ),
+                Some(record) => bail!(with_try(
+                    format_args!(
+                        "Server `{service_id}` is not running (status: {}), so it has no \
+                         API docs; `rocm services list --all` shows it.",
+                        record.status
+                    ),
+                    &crate::service_hints::service_action_hint("restart", service_id)
+                )),
                 // The not-found error every service-id command shares.
                 None => Err(rocm_core::ManagedServiceNotFound {
                     service_id: service_id.to_owned(),
@@ -208,6 +211,7 @@ fn is_addr_in_use(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rocm_core::recovery_hint::try_command;
     use std::cell::RefCell;
 
     fn record(paths: &AppPaths, id: &str, status: &str) -> ManagedServiceRecord {
@@ -253,9 +257,15 @@ mod tests {
         let stopped = docs_targets(&records, Some("svc-stopped")).unwrap_err();
         assert_eq!(
             stopped.to_string(),
-            "Server `svc-stopped` is not running (status: stopped), so it has no API docs. \
-             Start it again with `rocm services restart svc-stopped --yes`; \
-             `rocm services list --all` shows it."
+            "Server `svc-stopped` is not running (status: stopped), so it has no API docs; \
+             `rocm services list --all` shows it.\n\n\
+             Try: rocm services restart svc-stopped --yes"
+        );
+        // That the footer is the restart `rocm services list --all` prints for
+        // the server is scenario service-docs-09, which reads it back this way.
+        assert_eq!(
+            try_command(&stopped.to_string()),
+            Some("rocm services restart svc-stopped --yes")
         );
         let unknown = docs_targets(&records, Some("nope")).unwrap_err();
         assert_eq!(
@@ -338,12 +348,24 @@ mod tests {
         let mut lemonade = record(&paths, "svc-lemonade", "ready");
         lemonade.engine = "lemonade".to_owned();
         lemonade.write().unwrap();
+        let mut remote = record(&paths, "svc-remote", "ready");
+        remote.host = "0.0.0.0".to_owned();
+        remote.write().unwrap();
 
         assert_eq!(
             launch_docs_rows(&paths, "svc-vllm"),
             [
                 ("docs", "rocm services docs svc-vllm".to_owned()),
                 ("engine docs", "http://127.0.0.1:8000/docs".to_owned()),
+            ]
+        );
+        // On the host the server was started on, as `rocm serve`'s
+        // `endpoint` row above it is, not the loopback address it maps to.
+        assert_eq!(
+            launch_docs_rows(&paths, "svc-remote"),
+            [
+                ("docs", "rocm services docs svc-remote".to_owned()),
+                ("engine docs", "http://0.0.0.0:8000/docs".to_owned()),
             ]
         );
         assert_eq!(

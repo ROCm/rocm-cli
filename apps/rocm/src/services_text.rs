@@ -1832,8 +1832,9 @@ pub(crate) mod tests {
 
     /// The `docs:` line names `rocm services docs` for a running server only,
     /// and the `engine docs:` line appears only for vLLM, the one engine that
-    /// serves docs of its own. That the named command serves the docs is
-    /// scenario service-docs-01, which runs the printed line.
+    /// serves docs of its own, named on the same host as `endpoint:`. That
+    /// the named command serves the docs is scenario service-docs-01, which
+    /// runs the printed line.
     #[test]
     fn services_list_names_the_docs_command_only_for_running_servers() -> Result<()> {
         let mut rendered = Vec::new();
@@ -1870,8 +1871,13 @@ pub(crate) mod tests {
             vllm.contains("\n  docs: rocm services docs svc-x\n"),
             "{vllm}"
         );
+        // On the bind host, as the `endpoint:` line above it is.
         assert!(
-            vllm.contains("\n  engine docs: http://127.0.0.1:11436/docs\n"),
+            vllm.contains("\n  endpoint: http://0.0.0.0:11436/v1\n"),
+            "{vllm}"
+        );
+        assert!(
+            vllm.contains("\n  engine docs: http://0.0.0.0:11436/docs\n"),
             "{vllm}"
         );
         assert!(

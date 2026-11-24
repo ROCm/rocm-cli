@@ -339,14 +339,25 @@ fn mark_as_not_frameable(mut response: Response) -> Response {
     response
 }
 
+/// Whether a `Host` header is a loopback name, with or without a port. What
+/// follows the name must be nothing or `:` and digits, so a header such as
+/// `127.0.0.1:1.evil.example` is not read as `127.0.0.1`.
 fn host_header_is_loopback(host: &str) -> bool {
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or_default()
+    let (name, after) = if let Some(rest) = host.strip_prefix('[') {
+        let Some(split) = rest.split_once(']') else {
+            return false;
+        };
+        split
     } else {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
+        host.split_at(host.find(':').unwrap_or(host.len()))
     };
-    name.eq_ignore_ascii_case("localhost")
-        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    let port_is_valid = after.is_empty()
+        || after
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    port_is_valid
+        && (name.eq_ignore_ascii_case("localhost")
+            || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 /// Whether an `Origin` header names one of this server's own pages. Browsers
@@ -604,6 +615,8 @@ async fn forward_to(
     let Some(path) = raw_forwarded_path(uri.path()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // Passed on verbatim, empty segments included: `api//x` reaches `//x` on
+    // the server, which answers it as it would answer anyone else.
     let mut target = format!("{}/{path}", record.local_base_url());
     if let Some(query) = uri.query() {
         target.push('?');
@@ -821,7 +834,7 @@ fn completion_example(model: &str) -> Value {
 
 /// Where each engine documents more than rocm-cli describes.
 fn engine_docs_note(record: &ManagedServiceRecord) -> String {
-    if let Some(own_docs) = record.engine_docs_url() {
+    if let Some(own_docs) = record.local_engine_docs_url() {
         return format!(
             "vLLM also documents every route it serves, beyond the ones listed here, at \
              [{own_docs}]({own_docs})."
@@ -1083,6 +1096,8 @@ mod tests {
             Some("v1/models/Qwen%2FQwen3.5%3Fx")
         );
         assert_eq!(raw_forwarded_path("/services/svc-1/api/"), Some(""));
+        // An empty segment is the request's, so it is kept, not collapsed.
+        assert_eq!(raw_forwarded_path("/services/svc-1/api//x"), Some("/x"));
         assert_eq!(raw_forwarded_path("/services/svc-1/docs/x"), None);
     }
 
@@ -1286,6 +1301,16 @@ mod tests {
             );
         }
         assert!(note("aim").contains("AIM"));
+        // The page is opened on this machine, so a server bound to every
+        // interface is linked on loopback, not on the bind address
+        // `rocm services list` prints.
+        let mut remote = record(&paths, "a", "vllm", 8000);
+        remote.host = "0.0.0.0".to_owned();
+        let remote_note = engine_docs_note(&remote);
+        assert!(
+            remote_note.contains("[http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)"),
+            "{remote_note}"
+        );
         fs::remove_dir_all(root).ok();
     }
 
@@ -1305,6 +1330,11 @@ mod tests {
             "192.168.1.5:11430",
             "[2001:db8::1]:11430",
             "",
+            // A loopback name followed by something other than a port.
+            "127.0.0.1:1234.evil.example",
+            "localhost:",
+            "[::1]evil.example",
+            "[::1",
         ] {
             assert!(!host_header_is_loopback(host), "{host}");
         }

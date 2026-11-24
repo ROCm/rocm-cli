@@ -1607,14 +1607,15 @@ Expected result:
 
 - The deployment summary has a `docs` row under `endpoint` naming
   `rocm services docs <service-id>`, plus an `engine docs` row ending in
-  `/docs` when the engine is vLLM. `rocm services list` shows the same lines
-  for that server.
+  `/docs` when the engine is vLLM, on the same host as `endpoint` (for a
+  server started with `--host 0.0.0.0`, `http://0.0.0.0:<port>/docs`).
+  `rocm services list` shows the same lines for that server.
 - `rocm serve <model> --verbose` of a model that is not yet running prints the
   `docs:` line after `endpoint:`, and again in the "detached - server still
   running" block after Ctrl-D. (Serving a model that is already running, piped
   or with `--verbose`, is scenarios `service-docs-10` and `11`.)
-- `rocm services docs <service-id>` for a stopped server is refused, naming
-  `rocm services restart <service-id> --yes`; running that brings the server
+- `rocm services docs <service-id>` for a stopped server is refused, ending in
+  `Try: rocm services restart <service-id> --yes`; running that brings the server
   back, and the docs command then serves its docs.
 - `rocm services docs <service-id>` prints a link and keeps running. Opening the
   link in a browser shows the server's routes. Under

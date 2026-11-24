@@ -1813,11 +1813,18 @@ orchestration below.
 `rocm services docs` serves interactive API docs for the running model servers,
 in the foreground, until you press Ctrl+C. `rocm serve` names the command next
 to the endpoint, and `rocm services list` repeats it for each running server
-(`--json` prints the records alone, without it):
+(`--json` prints the records alone, without it). `rocm serve`'s summary:
 
 ```
   endpoint  http://127.0.0.1:11435/v1/chat/completions
   docs      rocm services docs <service-id>
+```
+
+and the same server in `rocm services list`:
+
+```
+  endpoint: http://127.0.0.1:11435/v1
+  docs: rocm services docs <service-id>
 ```
 
 Run it to get the links:
@@ -1841,7 +1848,9 @@ enter the key under "Authorize" (it is kept only until the page is closed).
 The root page lists every running server, judged as `rocm services list` judges
 it; a server that stops or exits drops off about a second later. vLLM also
 documents its full API at its own `/docs` page: `rocm serve` and
-`rocm services list` print it as `engine docs`, and the docs page links to it.
+`rocm services list` print it as `engine docs`, on the same host as the
+`endpoint` beside it (`0.0.0.0` for a server started with `--host 0.0.0.0`),
+and the docs page links to it.
 
 The docs listen on 127.0.0.1 only, answer browser requests only from their own
 pages, cannot be framed by other sites, and work offline. They use port 11430,
