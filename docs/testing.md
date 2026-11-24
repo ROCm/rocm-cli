@@ -5066,6 +5066,10 @@ local bundle, points the installer at a temporary home, and checks:
   before `__man-page` existed prints a request plan, gets a note that this
   version of rocm does not provide a page, with no page, record line, note to
   run the installer again or `man rocm` hint;
+- a `rocm` that prints a roff page titled for another program
+  (`.TH ROCMD 1 …`, which starts like rocm's but not with the whole
+  `.TH ROCM 1 ` the installer checks for) gets the same note, and no page or
+  record line;
 - a profile that cannot be created still gets the page, but not the
   `man rocm` hint, since a new terminal would not have the install folder on
   `PATH` for `man` to find it;
