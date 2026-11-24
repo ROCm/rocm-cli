@@ -151,7 +151,9 @@ The guard accepts `ScopedTestEnv` or **any** static named `*_TEST_LOCK` taken
 inside the test body. The suffix is the rule, so a new lock
 is recognised the day it is declared rather than when someone remembers to add
 it to a list. The exemption is per test function, not per file: one test taking
-a lock does not cover its neighbours.
+a lock does not cover its neighbours. "Taken" means acquired: a `*_TEST_LOCK`
+counts only with a `.lock(` in the same statement, so `let _x = &SOME_TEST_LOCK;`
+names a lock without holding it and does not satisfy the guard.
 
 Two things the shape above gets right, both of which the guard checks only
 partly:
@@ -170,14 +172,19 @@ it reads what the panicking one left behind. `rocm-core`'s `RestoredEnvVar`
 unwinding runs it; prefer it where one exists. It restores but does not
 serialize, so the lock is still yours to take.
 
-Keep the mutation and the lock in the same test body. Three known blind spots,
-all of which the scan reports nothing for:
+Keep the mutation and the lock in the same test body. The scan reports nothing
+for any of these known blind spots:
 
 - A `#[test]` that delegates its mutation to a helper — the helper's body is a
   different scope, so the scan cannot see the two together. It matches call
   text, so a wrapper hides the mutation until the wrapper itself is named in the
   scanner's `MUTATIONS` list, as `RestoredEnvVar::set(` is. Add a new restoring
   helper to that list, or it is outside the guard.
+- A guard held by the test whose `Drop` mutates the environment — the mutation
+  runs in the `Drop` impl, which the scan never enters. List the call that
+  builds the guard in `MUTATIONS`, as `UnsetKeyOnExit::arm(` and
+  `EnvVarGuard::set(` are, and build it only through that call: constructing
+  the type directly leaves no listed text to match, and nothing enforces this.
 - A harness attribute that does not end in `test`, such as `#[test_case(..)]` or
   `#[rstest]`. Neither is used in this tree.
 - `#[cfg_attr(unix, test)]`, for the same reason: the attribute's path reads as
@@ -1296,7 +1303,10 @@ skill's catalog table; CI runs that test in the `test` job's `cargo nextest` ove
 and in the `windows-debug` job's `cargo test --workspace --all-targets`, whose steps run when the
 `heavy` category matches, as every `skills/` change does, while the hook's `test`
 step never tests `e2e-cucumber`, so in the hook this entry only adds the two clippy steps), and the
-e2e PowerShell fixture also selects `rocm-core` (its tests `include_str!` it). The table is `CROSS_CRATE_READS` in
+e2e PowerShell fixture also selects `rocm-core` (its tests `include_str!` it), and the e2e
+Lemonade install steps and serving steps also select `rocm-engine-lemonade` (its
+`alignment_record` tests `include_str!` them to check that the record's file name and the reinstall
+command they hard-code still match the engine's). The table is `CROSS_CRATE_READS` in
 [cross_crate_reads.rs](../xtask/src/cross_crate_reads.rs), and a unit test scans the workspace for
 `include_str!`, `include_bytes!`, manifest-relative reads and `repo_root().join("...")` calls in
 code (not in comments or string literals) that leave their crate and fails unless each one is
@@ -1305,8 +1315,9 @@ the reader is not skipped), and fails on a path Windows resolves differently (a 
 in `.` or a space), so a new cross-crate read cannot be added without a decision. A second test
 holds every table entry to that `rust` category.
 The scan has limits. A path held in a const (`.github/scripts/gpu-preflight.sh`, read through
-`SHARED_PREFLIGHT`) is not seen at all; its `rust` glob is pinned only by a per-glob sample test,
-which checks the glob is there, not that a test reads the file. And a read whose path is
+`SHARED_PREFLIGHT`) is not seen at all; the per-glob sample test pins that file's glob and checks
+the glob is there, not that a test reads the file (the `.github/scripts/**` glob is also held
+by the literal reads of `settle-e2e-lanes.sh`). And a read whose path is
 written out (an `include_str!` literal, a `CARGO_MANIFEST_DIR` chain ending in literal
 `.join("...")` segments, or `repo_root().join("...")` with a literal path) is checked file by
 file, but a test that derives the repo root in one place and joins the rest elsewhere (the result
@@ -2601,6 +2612,29 @@ The default is 256 cases; `ROCM_DELETION_PROP_CASES` raises it for a deeper
 local run, and a lower value is ignored. They are Unix-only because they plant
 symlinks.
 
+The uninstall properties also point roots at the sandbox's own home folder
+(directly, relative to the working directory, through `..`, and through a
+symlinked parent folder) and plant shared caches inside and outside the
+removed roots. They check that a
+protected root refuses the whole uninstall and removes nothing, that no file
+ROCm CLI did not create is deleted, and that the review says a shared cache
+WILL BE DELETED exactly when the removal deletes it.
+
+The protected-location rules live in `rocm-core` and are property-tested
+there against oracles restated from each policy, over seeds that include other
+users' homes, `/mnt`, `/run`, `/srv`, `/usr/local` and deeper system
+descendants, for several homes (including `/`). Runtime folders are refused
+inside the runtime system list; `rocm uninstall`'s roots are refused inside its
+own list (checked before any home allowance), at shared top-level folders and
+mounted drives, and in other users' homes, and need the `.rocm-cli-root`
+marker anywhere else outside home:
+
+```bash
+cargo test -p rocm-core --lib runtime::tests::delete_guard_properties
+cargo test -p rocm --bin rocm uninstall_
+cargo test -p rocm --bin rocm shared_cache
+```
+
 The `uninstall-NN` E2E scenarios (`features/uninstall.feature`) check the same
 behaviour through the built binary, confined to the scenario's own folder,
 including a folder that cannot be checked stopping the uninstall before
@@ -2617,7 +2651,7 @@ line naming the same uninstall with `--yes` (and without `--force`), and
 `uninstall-16` (Linux, the `--yes` refusal) and `uninstall-17` (the `--force`
 refusal) run that line as printed and check it removes the config folder and
 keeps the data folder. The assistant's uninstall preview
-ends differently, since it has no flag to offer: it says removal needs approval,
+ends differently, since it has no command line to offer: it says removal needs approval,
 which `lifecycle_read_mutate_split_is_honest` in [tool_policy.rs](../apps/rocm/src/tool_policy.rs) backs.
 `uninstall-13` to `uninstall-15` drive the confirmation prompt under a
 pseudo-terminal, which is the only way to reach it, and pin the shared `[y/N]`
@@ -2626,6 +2660,20 @@ with Ctrl-D, and for a plain no, each together with the config folder being left
 in place. They run on the default mock lane; the helper's other callers (`rocm fix`,
 the SDK-overwrite prompt) share it and are covered by its unit tests in
 [confirm.rs](../crates/rocm-core/src/confirm.rs).
+`uninstall-19` to `uninstall-25` cover the protected-location refusal: the top
+of the filesystem as the data folder, refused in a dry run (`uninstall-19`); the
+home folder, refused with the home file and config folder left in place, saying
+ROCm CLI never removes that folder, and the advised `--keep-data` then
+succeeding (`uninstall-20`); shared caches inside the
+cache folder named as deleted, then kept by `--keep-cache` and really deleted
+without it (`uninstall-21`); a data folder of `.` run from home, refused with
+nothing removed (`uninstall-22`); an unmarked folder outside home, refused with
+it left in place and without a claim that it is never removed, then, once the
+marker the refusal names is created, planned and really removed (`uninstall-23`); the
+dashboard's approved-command path naming `setup.therock_venv`, with the home
+file and config folder left in place (`uninstall-24`); and a data setting naming
+a file through a home-folder link to `/proc`, refused as the system file it
+really is with the config folder left in place (`uninstall-25`).
 The `uninstall` command does not start the file logger, which would otherwise
 create the data folder's `logs` folder before the plan is built:
 
@@ -3012,7 +3060,7 @@ cleanup terminating the engine it then names, run on the required Windows lane t
 The `watched_detached_spawn_*` tests, and the one that drives the watch's failed wait
 and failed exit-code read (`observe_early_exit_*`), run on the required Windows lane.
 
-`serve-67` (`@id:serve-managed-engine-dies-at-startup`) is the black-box half: an
+`serve-69` (`@id:serve-managed-engine-dies-at-startup`) is the black-box half: an
 `e2e-test-hooks` build scripts the managed engine's death (the spawned `rocm`
 gets an argument it rejects), and the scenario checks that the serve fails naming
 the engine's own log, that the record left on disk reads `stopped` and names no
@@ -3022,7 +3070,7 @@ self-hosted Windows lane; the required `windows-build-and-test` lane builds
 without the hooks and does not. Run it locally with:
 
 ```bash
-cargo xtask e2e -- -n "serve-67 "
+cargo xtask e2e -- -n "serve-69 "
 ```
 
 Serve resolver focused tests:
@@ -3303,6 +3351,64 @@ has. The Windows Strix Halo e2e lane's prewarm step (`rocm engines install
 lemonade` against the shared tree) reaches the restore only on a runner whose
 shared tree still holds a stale pin; on a healthy runner the install succeeds and
 the restore never runs, so a green lane does not show that it works.
+
+Lemonade failed-alignment record focused tests (ROCMAI-437; a failed
+alignment is not repeated by the next install for 24 hours; see
+[Lemonade backend alignment on engine install](engine-plugins.md#lemonade-backend-alignment-on-engine-install)):
+
+```bash
+cargo test -p rocm-engine-lemonade --lib -- alignment_record:: \
+  backend_alignment::tests::a_record backend_alignment::tests::an_unreadable_record \
+  backend_alignment::tests::with_no_record backend_alignment::tests::a_failed_alignment_is_not_repeated \
+  backend_alignment::tests::a_skipped_alignment backend_alignment::tests::the_opt_out_leaves_a_record \
+  backend_alignment::tests::a_verified_alignment_removes_the_record \
+  backend_alignment::tests::align_revert_restores_the_backend_dir \
+  install::tests::reinstall_removes_the_record_of_a_failed_alignment
+```
+
+The filters are module-qualified because a bare `record` also matches unrelated
+tests of Lemonade's install record and server state.
+
+The tests are in
+[alignment_record.rs](../engines/lemonade/src/alignment_record.rs) and
+[backend_alignment.rs](../engines/lemonade/src/backend_alignment.rs), one per
+state of the record described in the section linked above, and their names say
+which: no record (`with_no_record_the_alignment_runs_as_before`), one that
+applies (the regression test,
+`a_failed_alignment_is_not_repeated_by_the_next_install_within_a_day`: the
+second install calls no alignment tier and installs without forcing, and its
+notice is asserted with the pin file), one that applies checked before the
+backend probe starts `lemond`
+(`a_record_that_applies_skips_before_the_backend_probe_runs`), one for another
+ROCm version, one for another pin
+(`a_record_for_another_pin_does_not_skip_the_alignment`), one from another
+Lemonade version
+(`a_record_from_another_lemonade_version_does_not_skip_the_alignment`), one a
+day old, one an early exit never consults (one table test,
+a row per exit, with an unreadable record on disk), an unreadable one past
+those exits (removed with a warning on every path: probe error, Vulkan and
+ROCm, in `an_unreadable_record_is_removed_with_one_warning_on_every_path`; and,
+on the ROCm-probe path only, the probe asserting from inside that the removal
+and warning came first, in
+`an_unreadable_record_is_removed_and_reported_before_the_backend_probe_runs`), one that cannot be removed either, one that cannot be written, one
+a later verified alignment removes, one that cannot be removed after that
+alignment, a revert whose install fails writing none (asserted in
+`align_revert_restores_the_backend_dir_when_the_fallback_install_fails`), the
+opt-out leaving one alone, and a skipped alignment whose install fails
+(`a_skipped_alignment_whose_install_fails_reports_the_error_and_claims_nothing`:
+its error chain asserted in three rows, `lemond` not starting, a transient
+failure and the backend retry's own advice, each with the kept record and no
+notice). Removal by `--reinstall` is
+`reinstall_removes_the_record_of_a_failed_alignment` in
+[install.rs](../engines/lemonade/src/install.rs), and
+`the_record_file_name_matches_the_one_the_e2e_steps_hard_code` reads the e2e
+steps' copy of the record's file name, so the two cannot drift. The scenario
+`runtime-lemonade-backend-alignment-failure-remembered` (runtime-33 in
+[runtime_setup.feature](../tests/e2e-cucumber/features/runtime_setup.feature))
+runs the two installs for real on the `@nightly @requires-gpu` Lemonade lanes
+(not under WSL2); it targets ROCm 7.99.0 through
+`ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION`, compiled only into the
+`rocm/e2e-test-hooks` build.
 
 vLLM endpoint-key coverage: `VLLM_API_KEY` on its own makes vLLM check the key
 only under a fixed set of path prefixes (`/v1` and a few others), while the
@@ -5577,6 +5683,41 @@ others assert on the outcome the smoke test returns.
 cargo xtask e2e -- -n "serve-60"
 ```
 
+### Managed-engine crash vs. stop (ROCMAI-541)
+
+A managed engine that dies *after* its early-startup window used to be
+indistinguishable from one that is merely slow: `rocm serve --verbose` printed
+"server process exited" and exited 0, and on Windows the child's stdout/stderr
+were attached to nothing, so the reason never reached the service log at all.
+These two scenarios pin both halves of the fix, and they are companions — each
+is the other's control, since both land in the same
+`AttachOutcome::ServerExited` arm and only the stop marker tells them apart:
+
+- serve-67, `@id:serve-scripted-death-after-startup` — a managed child that dies
+  after startup must fail the attach loudly: non-zero exit, the crash named, and
+  `failed` on both the service record and the engine state file.
+- serve-68, `@id:serve-scripted-external-stop-while-attached` — a `rocm services
+  stop` issued from another shell during the same window must stay a clean stop:
+  exit 0 and no `failed` stamp. `AttachOutcome::Stop` fires only from the
+  attached session's *own* keystroke reader, and piped stdio has none, so an
+  external stop lands in the crash arm and would otherwise be reported as one.
+
+Both carry `@requires-no-gpu`, so the GitHub-hosted mock lane is where they get
+their live coverage. Neither needs a GPU or a real engine: the scripted-engine
+hook (`ROCM_E2E_SCRIPTED_ENGINE`, with `ROCM_E2E_SCRIPTED_ENGINE_DEATH_MS`,
+compiled only under the `e2e-test-hooks` feature — see
+`run_scripted_e2e_engine_serve_http` in
+[engine_ipc.rs](../apps/rocm/src/engine_ipc.rs)) stands in for the whole
+Lemonade/vLLM dispatch, so a real `__engine-serve-http` child still spawns and
+still clears both platforms' early-startup liveness checks before it dies.
+[serve_cmd.rs](../apps/rocm/src/serve_cmd.rs)'s `scripted_engine_death` bypasses
+the no-GPU pre-flight and the self-managed-engine install that would otherwise
+refuse these on that lane.
+
+To run them on a host that *does* have a GPU, mask it so the harness resolves to
+its no-GPU premise — `HIP_VISIBLE_DEVICES="" cargo xtask e2e -- -n "serve-(67|68)"`
+— otherwise `@requires-no-gpu` skips them.
+
 ## Two Dashboards Share One Telemetry Daemon
 
 Every live `rocm dash` of a user points at one unix socket, and the telemetry
@@ -5733,6 +5874,30 @@ itself (as `dash-37` does), so the runner's GPU does not change the outcome:
 
 ```bash
 cargo xtask e2e -- -n "dash-(5[6-9]|6[0-2])"
+```
+
+## Dashboard Letter Shortcuts With Caps Lock
+
+With Caps Lock on, a terminal sends the uppercase letter (on Unix the same
+event as Shift), so the dashboard folds a letter shortcut's case before
+matching it, with `shortcut_key` in
+[widgets.rs](../crates/rocm-dash-tui/src/ui/widgets.rs) (ROCMAI-1288). Text
+entry never goes through it, Ctrl+C cancels only as lowercase (Ctrl+Shift+C
+is the terminal's copy), and `G` keeps its own binding, so `g` with Caps Lock
+on jumps to the last row. The dashboard and its modals
+([actions.rs](../crates/rocm-dash-tui/src/app/actions.rs)), the launcher and
+each manager under `crates/rocm-dash-tui/src/ui/` have a
+`caps_lock_letters_trigger_the_same_*` unit test; the job console's case is in
+`console_key_outcomes` ([job_console.rs](../crates/rocm-dash-tui/src/ui/job_console.rs)),
+the focused-host close guard's in `focused_close_keys_swallowed_while_job_runs`
+([focus.rs](../crates/rocm-dash-tui/src/app/focus.rs)), and
+`uppercase_g_keeps_its_own_binding` covers `G`. End to end, `dash-66` in
+[dash.feature](../tests/e2e-cucumber/features/dash.feature) opens the services
+manager with `S` and quits with `Q`, sent once, so it fails on a timeout if
+either is ignored. It carries only `@requires-os:linux`:
+
+```bash
+cargo xtask e2e -- -n "dash-66"
 ```
 
 ## Diagnose Engine Provenance
@@ -6625,6 +6790,13 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   against is a shared ceiling rather than free memory, so the weaker claim is
   visible to a user reading the estimate rather than only to the verdict.
 
+  `diagnose-87` is the human-readable twin of `diagnose-86`: it asks the same
+  question in text form and requires the report to name the shared pool, say it
+  is shared, and carry the `ESTIMATED: fits` label its figures imply, so that
+  branch of the text report runs on every Linux lane rather than only on
+  integrated-GPU hardware. The planted pool is far larger than the tiny file, so
+  only the "fits" polarity is exercised there.
+
 Scenario `diagnose-51` points `HF_ENDPOINT` at a loopback stand-in that counts
 requests, and shows that `rocm diagnose --report --model owner/repo:QUANT` makes
 none and says on stderr that `--model` was ignored, while the same question
@@ -6639,10 +6811,12 @@ isolated directory and assert the shape and the sizes (weights and KV cache are
 exact), and that a host that measured its GPU gets a comparison while one that
 could not is told why. Which branch runs depends on the lane: the GPU-less
 hosted runners take the "could not compare" one (the text report must then read
-UNDETERMINED), and the MI300X self-hosted lane (`E2E tests (MI300X, ...)` in
-`e2e-selfhosted.yml`) takes the compared one, where the text report must read
-ESTIMATED. The "does not fit" half depends on the host's VRAM, so it is covered
-by the unit tests, not by a scenario. Nothing in either runs against a real GPU
+UNDETERMINED), and a lane that measures its GPU takes the compared one, where
+the text report must read ESTIMATED: the MI300X self-hosted lane
+(`E2E tests (MI300X, ...)` in `e2e-selfhosted.yml`) against dedicated VRAM, and
+the Linux Strix Halo lanes against the shared pool. The "does not fit" half
+depends on the host's VRAM, so it is covered by the unit tests, not by a
+scenario. Nothing in either runs against a real GPU
 load; see [manual-testing.md](manual-testing.md) for the check that does.
 
 Scenarios `diagnose-53` to `diagnose-56` cover the refusals, all host-independent:
