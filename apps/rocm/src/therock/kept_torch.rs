@@ -20,6 +20,7 @@
 //! on this module.
 
 use super::process::capture_python_stdout_with_env;
+use super::venv::shown_from_folder;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -38,11 +39,13 @@ pub(super) struct KeptTorch {
 
 impl KeptTorch {
     /// The stack as it is named in the plan and the progress line, for example
-    /// `torch 2.11.0+gitd0c8b1f, torchvision 0.24.1+d801a34`.
+    /// `torch 2.11.0+gitd0c8b1f, torchvision 0.24.1+d801a34`. The versions are
+    /// read from the environment's own package metadata, so they are escaped
+    /// like any other text read from the install folder.
     pub(super) fn describe(&self) -> String {
         self.installed
             .iter()
-            .map(|(name, version)| format!("{name} {version}"))
+            .map(|(name, version)| format!("{name} {}", shown_from_folder(version)))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -227,6 +230,11 @@ mod tests {
         })
         .expect("a torch to keep");
         assert_eq!(kept.describe(), "torch 2.11.0+gitd0c8b1f, triton 3.6.0");
+        // A version is the environment's own text: a control character in it
+        // is printed as an escape.
+        let hostile = kept_torch_stack(true, || held(&[("torch", "2.11.0\u{1b}[2J")]))
+            .expect("a torch to keep");
+        assert_eq!(hostile.describe(), "torch 2.11.0\\u{1b}[2J");
         assert_eq!(
             install_specs(&specs(), Some(&kept)),
             vec!["rocm[libraries,device-gfx942]==7.14.1".to_owned()],

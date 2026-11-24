@@ -179,8 +179,8 @@ fn existing_venv_reuse(install_root: &Path, python_launcher: &Path) -> Result<()
         return Err(format!(
             "a Python at {} that reports wheel tag {} where {} is required",
             env_python.display(),
-            existing.python_tag,
-            required.python_tag
+            shown_from_folder(&existing.python_tag),
+            shown_from_folder(&required.python_tag)
         ));
     }
     Ok(())
@@ -479,12 +479,13 @@ fn unowned_venv_rebuild_refusal(
 }
 
 /// Text read from the install folder (a marker's recorded path or format, a
-/// Python's `sys.prefix`, the names of the entries kept), made safe to print.
+/// Python's `sys.prefix` or wheel tag, the names of the entries kept, the
+/// torch versions `KeptTorch::describe` names), made safe to print.
 /// The folder may be anyone's, and these lines reach a terminal and, through
 /// `install_sdk_dry_run`, the assistant's model; a terminal control, format or
 /// line-separator character in them is shown as its `\u{..}` escape instead of
 /// acting, the same set the tool-argument check refuses.
-fn shown_from_folder(text: &str) -> String {
+pub(super) fn shown_from_folder(text: &str) -> String {
     text.chars()
         .map(|character| {
             if crate::shell_quote::has_terminal_control_character(
@@ -1707,6 +1708,45 @@ exit 1
             "{error:?}"
         );
         assert_eq!(shown_from_folder("C:\\envs\\rocm"), "C:\\envs\\rocm");
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// The wheel tag a folder's own Python reports is text that folder chose
+    /// too: a Python that answers the `sys.prefix` probe with this folder and
+    /// the tag probe with control characters reaches the wheel-tag line of the
+    /// refusal, which prints them escaped like every other value read from
+    /// the folder.
+    #[test]
+    #[cfg(unix)]
+    fn a_refusal_prints_a_reported_wheel_tag_with_control_characters_escaped() {
+        let (root, paths) = venv_rebuild_sandbox("tag-text");
+        let folder = root.join("cloned");
+        let python = venv_python_path(&folder);
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        rocm_core::fake_executable::write_fake_executable(
+            &python,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then\n  case \"$2\" in *sys.prefix*) echo \"{}\" ;; *) printf 'cp\\033[2J\\342\\200\\256312\\n' ;; esac\n  exit 0\nfi\necho Python 3.12.10\n",
+                folder.display()
+            ),
+        )
+        .unwrap();
+        fs::write(folder.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let (uv, uv_log) = write_logging_fake_uv(&root);
+        let error = ensure_uv_venv(&paths, &uv, &cp312_launcher(&root), &folder)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "that reports wheel tag cp\\u{1b}[2J\\u{202e}312 where cp312 is required"
+            ),
+            "{error}"
+        );
+        assert!(
+            !crate::shell_quote::has_terminal_control_character(&error),
+            "{error:?}"
+        );
+        assert!(!uv_log.exists(), "uv ran over a refused folder");
         fs::remove_dir_all(root).ok();
     }
 
