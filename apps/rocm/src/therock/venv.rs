@@ -54,7 +54,9 @@ fn holds_only_the_marker(install_root: &Path) -> bool {
     let names: Vec<_> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
         .collect();
-    names.len() == 1 && names[0] == rocm_core::ROCM_CLI_ROOT_MARKER
+    names.len() == 1
+        && names[0] == rocm_core::ROCM_CLI_ROOT_MARKER
+        && crate::uninstall_plan::is_root_marker(install_root)
 }
 
 pub(super) fn ensure_uv_venv(
@@ -311,8 +313,10 @@ enum VenvFolder {
 ///    [`ensure_marked_uv_venv`] into a `--prefix` it creates) with no runtime
 ///    manifest at all. The last two cover an install that failed after
 ///    creating the venv but before writing its manifest: nobody else puts a
-///    venv there, and the root marker is what `rocm uninstall` already
-///    accepts as leave to remove the whole folder. A root marker beside a
+///    venv in the managed folder, and the root marker is what `rocm uninstall`
+///    already accepts as leave to remove the whole folder. It counts only as
+///    the regular file ROCm CLI writes, judged by `rocm uninstall`'s own
+///    `is_root_marker`: a link by that name could point at any file. A root marker beside a
 ///    manifest that names another folder or a tarball install proves nothing
 ///    about a venv here, so it does not count.
 ///
@@ -341,8 +345,8 @@ fn venv_folder_state(
     refuse_protected_venv_rebuild(install_root)?;
     let marker = runtime_ownership_marker_finding(install_root);
     let in_managed_root = install_root_is_in_managed_wheel_root(paths, install_root);
-    let created_here = marker == MarkerFinding::Missing
-        && install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
+    let created_here =
+        marker == MarkerFinding::Missing && crate::uninstall_plan::is_root_marker(install_root);
     if marker == MarkerFinding::WheelHere || in_managed_root || created_here {
         return Ok(VenvFolder::Owned);
     }
@@ -2063,6 +2067,9 @@ exit 1
             RootGarbage,
             RootOtherFolder,
             RootTarball,
+            /// A link named like the root marker, pointing at a file outside
+            /// the folder: anyone can plant one, so it proves nothing.
+            RootLink,
         }
         #[derive(Debug, Clone, Copy, PartialEq)]
         enum Expect {
@@ -2072,8 +2079,8 @@ exit 1
         }
         use Expect::{Rebuilt, Refused, Reused};
         use Marker::{
-            Garbage, Missing, OtherFolder, Root, RootGarbage, RootOtherFolder, RootTarball,
-            TarballHere, WheelHere,
+            Garbage, Missing, OtherFolder, Root, RootGarbage, RootLink, RootOtherFolder,
+            RootTarball, TarballHere, WheelHere,
         };
         use Venv::{
             BrokenPython, ForeignPrefix, Leftover, NoPython, Only, PythonWithoutCfg, Working,
@@ -2159,6 +2166,9 @@ exit 1
             (Working,          WheelHere,   false,   Reused),
             (Working,          Missing,     true,    Reused),
             (Working,          Root,        false,   Reused),
+            (BrokenPython,     RootLink,    false,   Refused),
+            (Leftover,         RootLink,    false,   Refused),
+            (NoPython,         RootLink,    false,   Refused),
             // A folder that holds anything at all, and no proof ROCm CLI
             // made it, is refused, as `main` refuses it.
             (Only("README.md"), Missing,    false,   Refused),
@@ -2240,6 +2250,11 @@ exit 1
                         _ => {}
                     }
                 }
+                RootLink => std::os::unix::fs::symlink(
+                    root.join("sentinel"),
+                    install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER),
+                )
+                .unwrap(),
             }
             let (uv, uv_log) = write_logging_fake_uv(&root);
             let launcher = cp312_launcher(&root);

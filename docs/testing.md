@@ -1651,7 +1651,7 @@ print the `torch_kept:` line, one row per folder shape, is
 [python.rs](../apps/rocm/src/therock/python.rs) runs the path anchoring on
 every platform. The
 folder decision itself (empty, refused with the condition named, owned by the
-wheel marker) reads only files, so
+wheel manifest or by the `.rocm-cli-root` marker) reads only files, so
 `the_venv_folder_decision_reads_files_on_every_platform` runs it on every
 platform, the Windows CI job included, with that platform's venv layout; no
 Windows test runs a preview or a rebuild against a planted interpreter.

@@ -919,8 +919,8 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         #[arg(long, default_value = "wheel")]
         format: InstallFormat,
         /// Full folder path where the ROCm Python environment should be created.
-        /// Use an empty folder or one where a ROCm CLI install finished; any
-        /// other non-empty folder is refused with nothing changed.
+        /// Use an empty folder or one a ROCm CLI install made; any other
+        /// non-empty folder is refused with nothing changed.
         #[arg(long)]
         prefix: Option<std::path::PathBuf>,
         /// Exact TheRock package version to install; with none, the channel's
