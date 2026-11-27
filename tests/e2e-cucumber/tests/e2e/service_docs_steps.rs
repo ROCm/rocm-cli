@@ -797,7 +797,7 @@ async fn named_docs_command_opens(world: &mut E2eWorld) {
 
 #[then("the API docs command printed when it started opens the server's API docs")]
 async fn serve_printed_docs_command_opens(world: &mut E2eWorld) {
-    let stdout = world.serve_stdout.clone().expect("no serve output");
+    let stdout = world.serve_summary.clone().expect("no serve output");
     let args = docs_command_in(&stdout)
         .unwrap_or_else(|| panic!("`rocm serve` printed no API docs command:\n{stdout}"));
     let service_id = args

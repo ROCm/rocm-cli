@@ -45,7 +45,13 @@ fn linked_runtimes_target(world: &E2eWorld) -> std::path::PathBuf {
         .path()
         .join("data")
         .join("real-runtimes");
-    let resolved = real.canonicalize().unwrap_or(real);
+    canonical_without_verbatim(&real)
+}
+
+/// `path` canonicalized, minus the verbatim `\\?\` prefix Windows adds (see
+/// [`linked_runtimes_target`] for why), or `path` itself if it cannot be.
+pub(crate) fn canonical_without_verbatim(path: &std::path::Path) -> std::path::PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let text = resolved.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return std::path::PathBuf::from(format!(r"\\{rest}"));
@@ -2054,5 +2060,31 @@ async fn assert_no_runtime_registered(world: &mut E2eWorld) {
     assert!(
         stdout.contains("installed: none") || stdout.contains("managed_runtimes: 0"),
         "the refused adoption left a runtime registered:\n{stdout}"
+    );
+}
+
+/// Having removed every `--family` the user could try, the refusal has to leave
+/// somewhere to go — and that somewhere must be true on whatever host runs it.
+///
+/// This scenario asks for `--family gfx90c`, which is refused by
+/// `unsupported_requested_target_message` before any host probe runs, so the
+/// runner's own GPU has no bearing on the refusal. That makes this lane the
+/// proof that the refusal does not predict a backend: these runners are
+/// ROCm-capable, so an earlier draft's "`rocm serve <model>` runs on Lemonade's
+/// Vulkan backend" was being asserted green here on exactly the kind of host
+/// where it is false. `rocm examine` holds either way, and is the command that
+/// reports the real support level this PR added.
+#[then("the refusal points at examining what this host supports")]
+async fn assert_unsupported_family_points_at_examine(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    assert!(
+        output.contains("rocm examine"),
+        "the refusal took every package family away, so it must leave the user a \
+         next step:\n{output}"
+    );
+    assert!(
+        !output.contains("rocm serve"),
+        "this refusal never looked at the host's GPU, so it must not predict \
+         which backend serving would use here:\n{output}"
     );
 }

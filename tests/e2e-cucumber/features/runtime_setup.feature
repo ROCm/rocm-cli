@@ -441,11 +441,21 @@ Feature: Runtime configuration
   # build" is absent however the run then ends. The second guards the weaker
   # failure where a refusal is printed but still dangles a family name in front
   # of the user.
+  #
+  # ROCMAI-550 added a third Then. Having taken every package family away, the
+  # refusal now has to leave the user somewhere to go, and it points at `rocm
+  # examine`. That is a remediation line naming a command, so AGENTS.md §3 wants
+  # it asserted where the refusal is actually produced rather than only against
+  # the formatter -- this is the one door of the two that a lane can open, so it
+  # is asserted here. It also pins the negative: this branch refuses a requested
+  # target before probing the host at all, so it must not predict which backend
+  # serving would use on a runner whose own GPU is ROCm-capable.
   @id:runtime-install-sdk-refuses-unsupported-gpu-target
   Scenario: runtime-19 - Asking for a GPU target ROCm does not build is refused outright
     When the user dry-runs an SDK install for the gfx90c Vega iGPU
     Then the install is refused as having no ROCm build for that GPU
     And the refusal offers no package family to install instead
+    And the refusal points at examining what this host supports
 
   # When the machine already has its own (unmanaged) ROCm and that ROCm is newer
   # than the SDK the install picks, the preview says why the older SDK is
@@ -719,3 +729,34 @@ Feature: Runtime configuration
     Given a machine with an AMD GPU
     When the user dry-runs a release SDK install pinned to an earlier ROCm 7 release
     Then the SDK preview reports canonical release provenance
+
+  # ROCMAI-437. When Lemonade's ROCm backend cannot be aligned to the active ROCm
+  # version, the install reverts to the pinned backend and force-reinstalls it.
+  # The revert leaves the pin different from the active version, so before the
+  # failure was remembered every later install (and every `rocm serve` that
+  # installs Lemonade) ran both tiers' downloads and the forced reinstall again.
+  # The first install here is the failure; the second is the one under test.
+  # The failure is remembered for 24 hours; the unit tests in
+  # engines/lemonade/src/backend_alignment.rs cover expiry, another ROCm
+  # version, an unreadable record, a failed install
+  # after the skip, and the opt-out.
+  #
+  # Technical details: the version the alignment targets is overridden to
+  # 7.99.0 through the `rocm/e2e-test-hooks` variable
+  # ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION, so every tier fails on every lane
+  # without planting a runtime in the shared runtime tree. The Given's reinstall
+  # starts from a clean runtime tree; that `--reinstall` removes the record, as
+  # the notice says, is unit-tested by
+  # `reinstall_removes_the_record_of_a_failed_alignment` in
+  # engines/lemonade/src/install.rs, since on a fresh runner there is no record
+  # for this scenario's reinstall to remove. Same lane as runtime-16 and
+  # runtime-17: a real managed SDK and real backend downloads. `@requires-bare-metal` because under WSL2
+  # Lemonade selects its Vulkan backend and never attempts the alignment.
+  @id:runtime-lemonade-backend-alignment-failure-remembered @requires-gpu @requires-bare-metal @requires-engine:lemonade @nightly
+  Scenario: runtime-33 - A Lemonade backend that could not be aligned is not retried by the next install
+    Given a managed runtime is active
+    And the active ROCm version is one Lemonade publishes no backend build for
+    And reinstalling Lemonade has already failed to align its backend to that version
+    When the user installs the Lemonade engine
+    Then the install reuses Lemonade's pinned backend without trying the alignment again
+    And the user is told the alignment failed and how to try it again

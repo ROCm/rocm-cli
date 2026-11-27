@@ -53,6 +53,7 @@ mod model_fit;
 mod prompt_text;
 mod provider_keys;
 mod providers;
+mod python_install;
 mod remote;
 mod rocm_argv;
 mod runtime_adopt;
@@ -62,6 +63,7 @@ mod runtime_services;
 mod runtime_uninstall;
 mod runtimes_cmd;
 mod serve_cmd;
+mod serve_device_probe;
 mod serve_port;
 mod serve_progress;
 mod serve_recipe;
@@ -69,6 +71,7 @@ mod serve_summary;
 mod service_control;
 mod service_hints;
 mod service_launch;
+mod service_log_follow;
 mod service_records;
 mod services_cmd;
 mod services_docs;
@@ -106,13 +109,11 @@ mod update_cmd;
 // `update_cmd.rs`'s `apply_runtime_update`/`append_update_activate_summary`
 // call into `runtimes_cmd` directly too, via their own imports rather than
 // this re-export. `env_root_for_service`, `attach_background_stdio`,
-// `detach_background_command`, `managed_engine_startup_failure_detail`,
-// `managed_service_process_command`, and
-// `ensure_public_service_has_endpoint_key` are no longer needed here either:
-// their only caller outside `dispatch()`, `restart_internal_managed_service`
-// (and the endpoint-key check inside it), moved out to `services_text.rs` and
-// has since moved on to `service_control.rs`, which reaches them via its own
-// imports instead.
+// `detach_background_command`, `managed_engine_startup_failure_detail`, and
+// `managed_service_process_command` are no longer needed here either: their
+// only caller outside `dispatch()`, `restart_internal_managed_service`, moved
+// out to `services_text.rs` and has since moved on to `service_control.rs`,
+// which reaches them via its own imports instead.
 // `record_cli_audit_event`, `cli_lifecycle_log_path` and `sanitize_log_value`
 // (from `cli_audit.rs`) are re-imported so other modules keep reaching them as
 // `crate::<name>`.
@@ -173,13 +174,14 @@ use crate::model_fit::{
 use crate::runtimes_cmd::{current_runtime_manifest, runtimes};
 use crate::serve_cmd::{ServeArgs, serve};
 use crate::service_control::run_internal_sandbox_tool;
+use crate::service_log_follow::follow_service_logs;
 // Reached only as `super::run_approved_service_action` from
 // `advised_commands.rs`'s test, so a non-test build does not carry it.
 #[cfg(test)]
 use crate::services_cmd::run_approved_service_action;
 use crate::services_cmd::services;
 use crate::services_text::{
-    follow_service_logs, render_internal_status_text, render_logs_browser_text, render_logs_text,
+    render_internal_status_text, render_logs_browser_text, render_logs_text,
     render_service_logs_text,
 };
 use crate::setup_cmd::{render_setup_status_text, setup};
@@ -1529,7 +1531,10 @@ pub(crate) mod tests {
 
     use super::*;
 
-    use crate::cli::PermissionsModeArg;
+    // From `cli_args`, its definition, rather than through `cli`'s re-export:
+    // the subcommand that names it now lives in `cli/subcommands.rs`, so `cli`
+    // itself no longer reaches the type.
+    use crate::cli_args::PermissionsModeArg;
     use clap::ValueEnum;
     use rocm_core::{ManagedServiceRecord, PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS};
 

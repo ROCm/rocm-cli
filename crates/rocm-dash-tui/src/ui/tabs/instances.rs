@@ -452,6 +452,8 @@ pub(in crate::ui) mod tests {
 
     pub(in crate::ui) fn mk_state(instances: HashMap<String, Instance>, sel: usize) -> AppState {
         AppState {
+            quit_confirm_scroll: 0,
+            quit_confirm_max_scroll: std::cell::Cell::new(0),
             services_past_attempts: 0,
             managed_registry_probe: None,
             launcher_hosted: false,
@@ -498,6 +500,7 @@ pub(in crate::ui) mod tests {
             chat_max_scroll: 0,
             chat_follow: true,
             chat_llm: None,
+            chat_endpoint_managed: false,
             chat_consent: crate::app::ChatConsent::Unavailable,
             chat_detect_offer: None,
             chat_detecting: false,

@@ -13,16 +13,12 @@
 //! keeps reaching them as `crate::Command`, `crate::Provider` and so on.
 
 pub(crate) use crate::cli_args::{
-    DevicePolicyArg, DiagnoseEngineArg, FrameworkArg, InstallFormat, PermissionsModeArg, Provider,
-    SandboxToolArg, TelemetryModeArg, WatcherModeArg,
+    DevicePolicyArg, DiagnoseEngineArg, FrameworkArg, InstallFormat, Provider, SandboxToolArg,
 };
-use crate::{bootstrap, chat, comfyui, remote, storage};
+use crate::{bootstrap, chat, remote};
 use clap::{Parser, Subcommand};
 use rocm_core::DEFAULT_LOCAL_HOST;
 use std::path::PathBuf;
-
-mod services;
-pub(crate) use services::ServicesCommand;
 
 /// User-selectable serving engines, in the order shown in `--help` and shell
 /// completions. Used as the clap `value_parser` for every user-facing argument
@@ -70,11 +66,18 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Check this computer's GPU, ROCm install, engines, and setup folders.
     ///
-    /// A GPU that is recognized but has no ROCm build at all - `gfx90c`, the
-    /// Vega iGPU in Renoir, Lucienne, Cezanne and Barcelo APUs - is reported on
-    /// a `rocm_support` line saying so, so that an empty
-    /// `compatible_therock_family` does not read as a failed probe. Such a GPU
-    /// still works through the Vulkan backend.
+    /// A `rocm_support` line is printed on every host, at one of five
+    /// levels: ROCm/HIP-supported, Vulkan-only, Vulkan-unconfirmed, no GPU
+    /// backend, or unknown. The three middle levels are decided by probing for
+    /// a Vulkan driver rather than by the gfx table: a GPU that is recognized
+    /// but has no ROCm build at all (`gfx90c`, the Vega iGPU in Renoir,
+    /// Lucienne, Cezanne and Barcelo APUs) runs through Lemonade's Vulkan
+    /// backend only if a driver is actually installed. Vulkan-unconfirmed means
+    /// the probe could not reach an answer, which is not the same as finding
+    /// none. Unknown covers both no GPU detected and a target this build's
+    /// catalog does not recognize: those are detection gaps, not a verdict on
+    /// the hardware, which is why an empty `compatible_therock_family` does not
+    /// read as a failed probe.
     Examine {
         /// Emit the machine-readable Examination JSON (for diagnosis tooling).
         #[arg(long)]
@@ -91,18 +94,22 @@ pub(crate) enum Command {
         #[arg(long, value_enum, default_value_t = FrameworkArg::Auto)]
         framework: FrameworkArg,
     },
-    /// Diagnose known ROCm/PyTorch/llama.cpp failure modes against a closed catalog.
+    /// Check this machine against a closed catalog of known ROCm/PyTorch/llama.cpp failure modes.
     ///
     /// Matches this machine against a fixed catalog of known misconfigurations and
-    /// ranks what it finds. It can only recognise failure modes that are in the
-    /// catalog: no match means "not recognised", not "nothing is wrong" - in that
-    /// case it points you at where to report the symptom.
+    /// ranks what it finds. Nothing has to have failed first: with no `--symptom`
+    /// it examines the machine as it is. A diagnosis applies no fix and installs
+    /// nothing; `rocm fix` is the step that changes the machine. It can only
+    /// recognise catalogued failure modes: no match means "not recognised", not
+    /// "nothing is wrong" - then it points you at where to report the symptom.
     ///
     /// Each cause is printed with an `id:` and an `apply with:` command. The
     /// leading `#1`, `#2` are ranking positions for reading order only; `rocm fix`
-    /// takes the id, not the position.
+    /// takes the id, not the position. An established cause that leaves the GPU
+    /// unreachable is listed first, and the closing line names the first cause.
     Diagnose {
-        /// Raw error text from the user; sharpens keyword scoring.
+        /// Raw error text from the user; sharpens keyword scoring. A few failure
+        /// modes show only in such text (a vLLM out-of-memory error, for one).
         ///
         /// A shell reads this text before `rocm` does, so quotes, `$(...)`
         /// and a leading `-` in a pasted error can be changed, run, or taken
@@ -218,8 +225,8 @@ pub(crate) enum Command {
         /// neither case against
         /// what other processes have left free. Applies to a GGUF outside the
         /// catalog (a curated model's memory minimum is fixed, and says so);
-        /// `rocm serve` has no context-size option yet, so this answers the
-        /// question without changing what serve does.
+        /// `rocm serve` has no context-size option, but on an integrated GPU
+        /// it sizes the window itself, which may differ from this.
         #[arg(
             long,
             value_name = "TOKENS",
@@ -531,16 +538,19 @@ rocm model --verbose"
     /// first prints the service id and how to follow its log; while it starts, the status line
     /// follows what the engine is doing (download, load, or the latest log line) until
     /// the server is ready or that wait fails. A ready server then prints a deployment
-    /// summary (status, engine, model, endpoint, the `rocm services docs` command
-    /// for its API docs, and smoke-test metrics). A wait that fails
+    /// summary (status, endpoint, model, the `rocm services docs` command for its
+    /// API docs, smoke-test metrics, and the backend device
+    /// the engine reports). That device line is read back from the running server, so it
+    /// is omitted until the engine can say; `rocm services list` shows it once known.
+    /// A wait that fails
     /// while the server is still running names `rocm logs` and `rocm services stop`
     /// instead of a finished "not ready" summary. Use --verbose to stream engine
     /// logs in this terminal instead. When streaming, press Ctrl-D to detach and leave the
     /// server running, or Ctrl-C to stop it. If that stop answers that it could not confirm
     /// the server exited, it says so on stderr and exits with an error; if the stop itself
     /// fails, it says why on stderr, signals the server process directly and exits 0,
-    /// noting on stderr if that signal fails too. Inspect or stop servers later with
-    /// `rocm services`.
+    /// noting on stderr if that signal fails too. A server that dies on its own instead exits non-zero,
+    /// quotes the end of its log and is marked `failed`. Inspect or stop servers later with `rocm services`.
     ///
     /// Under --device gpu_required (the default) this command refuses on a host with no
     /// usable AMD GPU. Reusing an already-running managed server is the one exception: it
@@ -625,9 +635,9 @@ rocm serve qwen --verbose --device gpu_required")]
         /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
-        /// `starting` after 45 seconds. Also waits on a matching server that is already starting. Fails with a
-        /// pointer to the logs if the server exits first. Cannot be
-        /// combined with --foreground or --verbose, which already stay attached.
+        /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits
+        /// first, a crash fails with a pointer to the logs, while a stop from elsewhere reports it was stopped before
+        /// it became ready and names no logs. Cannot be combined with --foreground or --verbose, which stay attached.
         #[arg(long, conflicts_with_all = ["foreground", "verbose"])]
         wait: bool,
         /// Stream every engine log line in this terminal instead of a deployment summary.
@@ -818,10 +828,7 @@ rocm logs --search error timeout")]
     /// warning). It also undoes the PATH change the installer made (its marked
     /// shell-profile block, or the user PATH entry it recorded adding on
     /// Windows), unless other programs share the install folder.
-    #[command(after_help = "EXAMPLES:\n  \
-rocm uninstall --dry-run\n  \
-rocm uninstall\n  \
-rocm uninstall --keep-data --yes")]
+    #[command(after_help = crate::uninstall::UNINSTALL_AFTER_HELP)]
     Uninstall {
         /// Do not ask for interactive confirmation. Without it, the command
         /// asks `[y/N]` (default: no) in an interactive terminal; outside one,
@@ -861,534 +868,15 @@ rocm uninstall --keep-data --yes")]
     },
 }
 
-#[derive(Subcommand, Debug)]
-pub(crate) enum BenchCommand {
-    /// Run a concurrency sweep (RAW serving throughput, synthetic single-shot
-    /// requests - not agent-shaped, not comparable to *-agent-bench harnesses).
-    ///
-    /// Measures RAW serving throughput (synthetic single-shot requests, vLLM
-    /// benchmark_serving shape). It does NOT reproduce agent-shaped, multi-turn,
-    /// long-context tool traffic and is not comparable to the *-agent-bench quality
-    /// harnesses.
-    Load {
-        /// OpenAI-compatible endpoint, e.g. http://127.0.0.1:8000/v1 (as shown by
-        /// `rocm services list`). A plain host address without /v1 also works.
-        #[arg(long, value_name = "URL")]
-        endpoint: String,
-        /// Model name (defaults to the first model the endpoint reports)
-        #[arg(long)]
-        model: Option<String>,
-        /// Concurrency levels to sweep, comma-separated
-        #[arg(long, value_delimiter = ',', default_value = "1,8,32,64", value_parser = clap::value_parser!(u32).range(1..=128))]
-        concurrency: Vec<u32>,
-        /// Input sequence length in tokens
-        #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=32768))]
-        isl: u32,
-        /// Output sequence length in tokens
-        #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=32768))]
-        osl: u32,
-        /// Requests per concurrency cell
-        #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..=10000))]
-        requests: u32,
-        /// Output CSV file (default: ~/.rocm/bench/results.csv, the
-        /// daemon-tailed path that populates the dashboard's Bench panel)
-        #[arg(long, value_name = "FILE")]
-        out: Option<PathBuf>,
-        /// Ramp concurrency automatically (1,2,4,8,16,32,64,128), stopping at saturation.
-        ///
-        /// Ignores --concurrency when set. Stops early when gen_tps plateaus
-        /// or the request queue backs up.
-        #[arg(long)]
-        auto_ramp: bool,
-    },
-}
+mod subcommands;
 
-#[derive(Subcommand, Debug)]
-pub(crate) enum InstallTarget {
-    /// Install TheRock ROCm wheels into a Python folder managed by ROCm CLI.
-    #[command(after_help = "EXAMPLES:\n  \
-rocm install sdk\n  \
-rocm install sdk --channel nightly --build-date 2026-08-19\n  \
-rocm install sdk --family gfx1100 --dry-run\n  \
-rocm install sdk --version 7.14.1 --family gfx110X-all\n  \
-rocm install sdk --devel\n  \
-rocm install sdk --version 10.0.0 --python-version 3.12")]
-    Sdk {
-        /// TheRock ROCm SDK channel to install from: `release` or `nightly`.
-        ///
-        /// This picks the ROCm SDK stream only. It is separate from the channel
-        /// the `rocm` binary itself was installed from (`install.sh`,
-        /// `install.ps1`); `rocm update` updates SDK runtimes, not the binary.
-        #[arg(long, default_value = "release")]
-        channel: String,
-        /// Package format to install [possible values: wheel, tarball].
-        #[arg(long, default_value = "wheel")]
-        format: InstallFormat,
-        /// Full folder path where the ROCm Python environment should be created.
-        #[arg(long)]
-        prefix: Option<std::path::PathBuf>,
-        /// Exact TheRock package version to install; with none, the channel's
-        /// newest build. An earlier ROCm 7 release such as 7.14.1 is supported,
-        /// for a wheel install only.
-        #[arg(long, conflicts_with = "build_date")]
-        version: Option<String>,
-        /// Pick the TheRock package built on this date; nightlies from before
-        /// 2026-08-23 are still installable, for a wheel install only.
-        #[arg(long, value_name = "YYYY-MM-DD", conflicts_with = "version")]
-        build_date: Option<String>,
-        /// TheRock GPU package family to install, such as gfx1200.
-        ///
-        /// ROCm 10 and newer, which an install with no `--version` gets, need
-        /// an exact arch such as `gfx1200`; a label such as gfx110X-all is for
-        /// an earlier ROCm 7 (wheel installs only).
-        ///
-        /// A GPU target ROCm publishes no build for is refused rather than
-        /// mapped to a near neighbour: `--family gfx90c` - the Vega iGPU in
-        /// Renoir, Lucienne, Cezanne and Barcelo APUs - fails and installs
-        /// nothing, instead of substituting another family. A plain `rocm
-        /// install sdk` reports the same refusal when it detects such a GPU.
-        #[arg(long)]
-        family: Option<String>,
-        /// Python version for a ROCm 10 or newer install, one of 3.10 to 3.14.
-        ///
-        /// ROCm 10 installs use Python 3.14 unless you name another, because
-        /// vLLM, flash-attn and amd-aiter for ROCm 10 are published for 3.14
-        /// only. With another version the SDK and PyTorch install and run, but
-        /// the vLLM engine does not: the engine install that follows an SDK
-        /// install on a vLLM GPU is skipped, and `rocm engines install vllm`
-        /// refuses that runtime. Re-run without this flag to switch it to 3.14.
-        /// Wheel installs only; a ROCm 7 install is built for Python 3.12.
-        #[arg(long, value_name = "X.Y")]
-        python_version: Option<String>,
-        /// Also install the ROCm compiler, headers, and static libraries for
-        /// building GPU code. Roughly doubles the wheel download; already
-        /// included by `--format tarball`.
-        ///
-        /// This does not add the toolchain to a runtime you already have: a
-        /// runtime is identified by the packages it was installed from, so
-        /// passing --devel over an existing plain install of the same version
-        /// creates a SECOND side-by-side runtime and activates it. Remove the
-        /// one you do not want with `rocm runtimes uninstall <runtime-key>`;
-        /// `rocm runtimes list` shows which is which.
-        #[arg(long)]
-        devel: bool,
-        /// Resolve the install plan without changing files.
-        ///
-        /// Downloads no uv and prepares no Python. For ROCm 10 and newer on a
-        /// host with no uv installed, the plan marks the package versions it
-        /// would need uv to choose, and everything made from them, as not
-        /// resolved.
-        #[arg(long)]
-        dry_run: bool,
-        /// Approve replacing the current active default ROCm runtime (and
-        /// required system-package installs such as OpenMPI for vLLM) without
-        /// prompting; required outside an interactive terminal whenever a
-        /// managed runtime is already the active default - including when this
-        /// install targets a different GPU family or channel, which takes over
-        /// the active default just the same. An install with no active default
-        /// runtime never prompts.
-        #[arg(long)]
-        yes: bool,
-        /// Approve replacing the current active default ROCm runtime, and only
-        /// that: unlike --yes it does not approve system-package installs, so it
-        /// never runs sudo. ROCm CLI's own non-interactive surfaces (chat, MCP,
-        /// the dashboard) pass this, because they spawn `rocm` with no terminal
-        /// and so have no way to answer a sudo password prompt; a missing system
-        /// package stays a warning there, as it was before. --yes implies this.
-        #[arg(long)]
-        approve_replacing_active_default: bool,
-    },
-    /// Preview or install Linux AMD driver support. On Windows it installs
-    /// nothing: it reports the AMD display driver version and date and whether
-    /// the driver is old.
-    Driver {
-        /// Use the DKMS driver wrapper flow.
-        #[arg(long)]
-        dkms: bool,
-        /// Apply the plan. This command never asks for confirmation: without
-        /// --yes it prints the plan and changes nothing, in a terminal or not.
-        #[arg(long)]
-        yes: bool,
-        /// Show what would happen without changing files.
-        #[arg(long)]
-        dry_run: bool,
-        /// Check and repair driver setup where supported.
-        #[arg(long)]
-        reconcile: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum EnginesCommand {
-    /// Show local model engines and whether they are ready.
-    List,
-    /// Install the selected engine into ROCm CLI's managed engine folder.
-    #[command(after_help = "EXAMPLES:\n  \
-rocm engines install lemonade\n  \
-rocm engines install vllm --reinstall")]
-    Install {
-        /// Engine name.
-        #[arg(value_parser = SUPPORTED_ENGINES)]
-        engine: String,
-        /// ROCm runtime key to install against.
-        #[arg(long)]
-        runtime_id: Option<String>,
-        /// Python version to use for engine setup.
-        #[arg(long)]
-        python_version: Option<String>,
-        /// Reinstall even if the engine already exists.
-        #[arg(long)]
-        reinstall: bool,
-        /// Approve the system-package installs vLLM needs (OpenMPI, libatomic,
-        /// libnuma), including a sudo password prompt. This command never asks
-        /// for confirmation. Without --yes, a Linux host with root or
-        /// passwordless sudo installs a missing package anyway, and one that
-        /// would need a password prints the commands to run while the install
-        /// continues. With --yes, a failed OpenMPI install is an error; a
-        /// failed libatomic or libnuma install only warns. On Windows these
-        /// installs are skipped.
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Open a shell with the selected engine environment activated.
-    Shell {
-        /// Engine name.
-        #[arg(value_parser = SUPPORTED_ENGINES)]
-        engine: String,
-        /// ROCm runtime key to use.
-        #[arg(long, conflicts_with = "env_id")]
-        runtime_id: Option<String>,
-        /// Engine environment id to use.
-        #[arg(long, conflicts_with = "runtime_id")]
-        env_id: Option<String>,
-        /// Shell executable to launch.
-        #[arg(long)]
-        shell: Option<String>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum RuntimesCommand {
-    /// Show ROCm runtimes known to ROCm CLI.
-    ///
-    /// Each runtime is listed with its version (and build date), GPU family,
-    /// mode and toolchain, then its channel, package source, source layout
-    /// generation and exact GPU target as its manifest recorded them. A fact
-    /// recorded nowhere, or recorded blank, is shown as `unrecorded`; nothing
-    /// is guessed from other facts.
-    List {
-        /// Print the runtime list as JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Use the selected ROCm runtime by default.
-    Activate {
-        /// Runtime key or friendly runtime selector.
-        runtime: String,
-        /// Restart running local servers so they use the newly active runtime.
-        #[arg(long)]
-        restart_services: bool,
-        /// Approve restarting running local servers. Pass it with
-        /// --restart-services, which is refused without it, in a terminal or
-        /// not; this command never prompts.
-        //
-        // `requires` rather than a silent no-op: unlike `runtimes uninstall`,
-        // where `--yes` skips a real prompt, activation has nothing to confirm
-        // on its own, so a bare `--yes` here means the user believes they asked
-        // for something they did not.
-        #[arg(long, requires = "restart_services")]
-        yes: bool,
-    },
-    /// Switch back to the previously selected ROCm runtime.
-    #[command(
-        after_help = "NOTE: rollback has no history - it remembers only the runtime you just \
-left, so it cannot undo more than one activation."
-    )]
-    Rollback {
-        /// Restart running local servers so they use the restored runtime.
-        #[arg(long)]
-        restart_services: bool,
-        /// Approve restarting running local servers. Pass it with
-        /// --restart-services, which is refused without it, in a terminal or
-        /// not; this command never prompts.
-        #[arg(long, requires = "restart_services")]
-        yes: bool,
-    },
-    /// Remove a ROCm runtime from ROCm CLI.
-    #[command(alias = "remove")]
-    Uninstall {
-        /// Runtime key or friendly runtime selector.
-        runtime: String,
-        /// Do not ask for interactive confirmation. Without it, the command
-        /// asks `[y/N]` (default: no) in an interactive terminal; outside one
-        /// it prints the plan and refuses with exit 1, removing nothing.
-        #[arg(long)]
-        yes: bool,
-        /// Show what would be removed without deleting anything.
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Add a ROCm runtime from a saved manifest file.
-    Import {
-        /// Manifest file path.
-        manifest: PathBuf,
-        /// Replace an existing record with the same key.
-        #[arg(long)]
-        replace: bool,
-    },
-    /// Add an existing Python ROCm folder without modifying it.
-    Adopt {
-        /// Python executable inside the existing ROCm environment.
-        #[arg(long)]
-        python: PathBuf,
-        /// Python environment folder. Taken from --python when that sits in a bin or Scripts folder; required otherwise.
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Runtime id to assign.
-        #[arg(long)]
-        runtime_id: Option<String>,
-        /// Runtime key to assign.
-        #[arg(long)]
-        runtime_key: Option<String>,
-        /// Channel label to assign.
-        #[arg(long)]
-        channel: Option<String>,
-        /// Replace an existing record with the same key.
-        #[arg(long)]
-        replace: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum StorageCommand {
-    /// Show what is using disk space.
-    Report {
-        /// Emit the machine-readable storage JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Remove older ROCm installs, keeping the most recent ones.
-    #[command(name = "remove-old-installs", alias = "remove-old-runtimes")]
-    RemoveOldInstalls {
-        /// How many recent installs to keep for each channel, format, GPU
-        /// family, and toolchain choice.
-        ///
-        /// "Recent" means most recently installed, not highest version, so
-        /// after a deliberate downgrade the older version counts as the newer
-        /// install. A `--devel` install and a plain one are separate runtimes
-        /// and get separate counts, so a newer runtime-only install never
-        /// evicts the toolchain. The one in use and the rollback target are
-        /// always kept on top of this count, whatever it is set to.
-        #[arg(long, default_value_t = storage::DEFAULT_KEEP)]
-        keep: usize,
-        /// Show what would happen without changing files.
-        #[arg(long)]
-        dry_run: bool,
-        /// Do not ask for confirmation. Without it, the command asks `[y/N]`
-        /// (default: no) in an interactive terminal; outside one, when there
-        /// is something to remove, it prints the plan and refuses with exit 1,
-        /// removing nothing.
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Remove downloaded files that ROCm CLI can fetch again.
-    #[command(name = "remove-downloads", alias = "remove-downloaded-files")]
-    RemoveDownloads {
-        /// Show what would happen without changing files.
-        #[arg(long)]
-        dry_run: bool,
-        /// Do not ask for confirmation. Without it, the command asks `[y/N]`
-        /// (default: no) in an interactive terminal; outside one, when there
-        /// is something to remove, it prints the plan and refuses with exit 1,
-        /// removing nothing.
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum ComfyuiCommand {
-    /// Show whether ComfyUI is installed or running.
-    Status,
-    /// Print the ComfyUI models folder path.
-    #[command(name = "models-path", alias = "models")]
-    ModelsPath,
-    /// Show recent ComfyUI logs.
-    Logs {
-        /// Number of recent log lines to show.
-        #[arg(long, default_value_t = 80)]
-        lines: usize,
-    },
-    /// Install ComfyUI into ROCm CLI's app folder.
-    Install {
-        /// ROCm runtime key or id to use (see `rocm runtimes list`).
-        #[arg(long)]
-        runtime_id: Option<String>,
-        /// Replace ComfyUI's code even if it is already installed. Only what the installed
-        /// ComfyUI release shipped is deleted. Models, user (saved workflows), output, input,
-        /// custom_nodes, datasets and extra_model_paths.yaml are kept, and anything else of
-        /// yours is left in place; an entry of yours named like code the new release adds is
-        /// renamed to `<name>.rocm-cli-kept-<time>`. An install made before rocm-cli recorded
-        /// what its release shipped instead replaces whatever has the names the new release
-        /// ships, and lists it. Refused while the ComfyUI started by `rocm comfyui start` is
-        /// running or still starting, checked before the download and again just before the code
-        /// is replaced, unless rocm-cli's saved record of it cannot be parsed, which it then says;
-        /// a record that cannot be read at all (a directory at its path, permission denied) is an
-        /// error naming the file.
-        /// Over an existing install, a download that is not a ComfyUI release (no main.py) is
-        /// discarded and the install is left as it was.
-        #[arg(long)]
-        reinstall: bool,
-        /// Show what would happen without changing files.
-        #[arg(long)]
-        dry_run: bool,
-        /// Accepted for consistency with other mutating commands; installing never prompts.
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Start ComfyUI and print its local URL.
-    Start {
-        /// Host address to bind.
-        #[arg(long, default_value = comfyui::default_host())]
-        host: String,
-        /// TCP port to bind.
-        #[arg(long, default_value_t = comfyui::default_port())]
-        port: u16,
-        /// Do not try to open a browser window.
-        #[arg(long)]
-        no_open_browser: bool,
-        /// Accepted for consistency with other mutating commands; starting never prompts.
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Stop a ROCm CLI-managed ComfyUI server.
-    ///
-    /// If rocm-cli's saved record of the ComfyUI it started cannot be parsed, it
-    /// stops no process, since the record names none, and checks only the
-    /// default address: if nothing answers there it moves the record aside to
-    /// `running.json.unreadable`; if something does, it keeps the record and
-    /// exits non-zero. A record that cannot be read at all (a directory at its
-    /// path, permission denied) is an error naming the file.
-    Stop {
-        /// Accepted for consistency with other mutating commands; stopping never prompts.
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-// The doc comments below are `--help` output, one of the four user-facing
-// surfaces that describe these commands. When a command's flags, defaults,
-// arguments, or observable behaviour change here, change the other three in the
-// same commit too (AGENTS.md section 5): README.md, docs/testing.md, and
-// docs/manual-testing.md. `--help` is the one most often left behind, because
-// it is the only one of the four that is not a Markdown file.
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum AutomationsCommand {
-    /// Show background checks and pending review requests.
-    List,
-    /// Enable a background check.
-    Enable {
-        /// Background check id.
-        watcher: String,
-        /// How the check should behave.
-        #[arg(long)]
-        mode: Option<WatcherModeArg>,
-    },
-    /// Disable a background check.
-    Disable {
-        /// Background check id.
-        watcher: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum ConfigCommand {
-    /// Show saved settings.
-    Show,
-    /// Set the preferred ROCm install for one engine.
-    SetEngine {
-        /// Engine name.
-        #[arg(value_parser = SUPPORTED_ENGINES)]
-        engine: String,
-        /// ROCm runtime key to use.
-        #[arg(long, conflicts_with = "env_id")]
-        runtime_id: Option<String>,
-        /// Engine environment id to use.
-        #[arg(long, conflicts_with = "runtime_id")]
-        env_id: Option<String>,
-        /// Clear this engine's preferred ROCm install.
-        #[arg(long)]
-        clear: bool,
-    },
-    /// Choose the default local model engine.
-    SetDefaultEngine {
-        /// Engine name.
-        #[arg(value_parser = SUPPORTED_ENGINES)]
-        engine: String,
-    },
-    /// Clear the saved default engine.
-    ClearDefaultEngine,
-    /// Choose the default ROCm install.
-    SetDefaultRuntime {
-        /// Runtime key from `rocm runtimes list`.
-        runtime_id: String,
-    },
-    /// Clear the saved default ROCm install.
-    ClearDefaultRuntime,
-    /// Choose local GPU telemetry mode.
-    SetTelemetry {
-        /// Telemetry mode.
-        mode: TelemetryModeArg,
-    },
-    /// Choose the assistant permissions mode (ask vs full access).
-    SetPermissions {
-        /// Permissions mode.
-        mode: PermissionsModeArg,
-    },
-    /// Choose the provider used for ambiguous natural-language plans.
-    SetPlannerProvider {
-        /// Provider name.
-        provider: Provider,
-    },
-    /// Clear the planner provider.
-    ClearPlannerProvider,
-    /// Enable an assistant provider.
-    EnableProvider {
-        /// Provider name.
-        provider: Provider,
-    },
-    /// Disable an assistant provider.
-    DisableProvider {
-        /// Provider name.
-        provider: Provider,
-    },
-    /// Save an API key for a provider.
-    SetProviderKey {
-        /// Provider name.
-        provider: Provider,
-    },
-    /// Remove a saved provider API key.
-    ClearProviderKey {
-        /// Provider name.
-        provider: Provider,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum SetupCommand {
-    /// Show first-time setup status.
-    Status,
-    /// Clear recorded setup completion/dismissal state.
-    ///
-    /// Does not by itself re-trigger onboarding in the TUI; open it manually
-    /// from `rocm dash`'s Observe tab with `n`.
-    Reset {
-        /// Accepted for consistency with other mutating commands; resetting never prompts.
-        #[arg(long)]
-        yes: bool,
-    },
-}
+// Re-exported so the move stays invisible to callers: every other module
+// reaches these as `crate::ServicesCommand`, `crate::InstallTarget` and so
+// on, and the root `Command` above names them directly.
+pub(crate) use subcommands::{
+    AutomationsCommand, BenchCommand, ComfyuiCommand, ConfigCommand, EnginesCommand, InstallTarget,
+    RuntimesCommand, ServicesCommand, SetupCommand, StorageCommand,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1960,10 +1448,18 @@ mod tests {
         }
     }
 
-    /// `rocm diagnose --model` tells the user that `rocm serve` takes no context
-    /// size, KV cache type or GPU layer count and passes none to the engine
+    /// `rocm diagnose --model` tells the user that `rocm serve` has no
+    /// context-size, KV cache type or GPU layer count option
     /// (`SERVE_OPTIONS_NOTE` and `SERVE_CONTEXT_NOTE` in `gguf_fit.rs`). This
     /// fails when `rocm serve` gains one of them, so the notes are updated with it.
+    ///
+    /// It can only see the option. Parsing an argv says nothing about what
+    /// `rocm serve` hands the engine, which is how the notes came to claim it
+    /// passed no context size at all long after the Lemonade route began
+    /// computing one for an integrated GPU. That half is guarded where the
+    /// window is computed, by
+    /// `the_serve_notes_do_not_deny_the_window_this_module_passes` in
+    /// `engines/lemonade/src/context_size.rs`.
     #[test]
     fn serve_takes_no_estimate_options_yet() {
         let serve = |extra: &[&str]| {
@@ -2665,11 +2161,81 @@ mod tests {
         assert!(rows.contains(&"rocm uninstall"), "{examples}");
     }
 
+    /// Every system folder `rocm uninstall --help` names is one the uninstall
+    /// really refuses as a system location. The list is abbreviated (`...`),
+    /// so README carries the whole of it; `uninstall_plan.rs`'s
+    /// `readme_names_every_uninstall_system_root` holds README to the code.
+    /// Each platform's names are checked on that platform's lane.
+    #[test]
+    fn uninstall_help_names_only_folders_it_refuses() {
+        let mut command = cli_command();
+        let help = command
+            .find_subcommand_mut("uninstall")
+            .expect("uninstall subcommand")
+            .render_long_help()
+            .to_string()
+            .replace('\n', " ");
+        let list = help
+            .split_once("system location (")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map_or_else(
+                || panic!("no system-location list in:\n{help}"),
+                |(list, _)| list,
+            );
+        let names: Vec<&str> = list
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != "...")
+            .collect();
+        assert!(
+            names.contains(&"/usr") && names.contains(&"Windows"),
+            "{list}"
+        );
+        for name in names {
+            let path = if name.starts_with('/') {
+                if !cfg!(unix) {
+                    continue;
+                }
+                std::path::PathBuf::from(name)
+            } else {
+                if !cfg!(windows) {
+                    continue;
+                }
+                std::path::PathBuf::from(format!("{}/{name}", rocm_core::windows_system_drive()))
+            };
+            assert_eq!(
+                rocm_core::uninstall_root_verdict(&path, None, &[]),
+                rocm_core::UninstallRootVerdict::Refused(rocm_core::ProtectedLocation::System),
+                "--help names {name} as a system location"
+            );
+        }
+    }
+
     #[test]
     fn update_rejects_zero_timeout_secs() {
         let error = Cli::try_parse_from(["rocm", "update", "--json", "--timeout-secs", "0"])
             .expect_err("zero timeout-secs is rejected");
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    /// `--any-age` and an explicit `--older-than-hours` would be two answers to
+    /// one question; clap has to reject the pair rather than silently pick one.
+    #[test]
+    fn services_prune_rejects_any_age_with_an_explicit_age() {
+        let error = Cli::try_parse_from([
+            "rocm",
+            "services",
+            "prune",
+            "--any-age",
+            "--older-than-hours",
+            "5",
+        ])
+        .expect_err("the two age arguments must conflict");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("--any-age") && rendered.contains("--older-than-hours"),
+            "the conflict must name both arguments:\n{rendered}"
+        );
     }
 
     #[test]
@@ -2753,6 +2319,69 @@ mod tests {
         }
     }
 
+    /// ROCMAI-541: the log-remediation lines printed next to a crash told users
+    /// to run `rocm logs <service_id>`, which has never selected a service —
+    /// `rocm logs` takes `--service`, and its positional argument is a
+    /// free-text search query, so the recommended command ran and quietly
+    /// searched for the id. Nothing caught it because no test ever parsed the
+    /// commands the output recommends.
+    ///
+    /// Both surviving spellings are genuine and both are kept: `rocm services
+    /// logs <id>` is the services-cluster form and `rocm logs --service <id>`
+    /// the top-level one. What has to hold is that whichever a message names
+    /// actually parses as a way to read that service's log.
+    #[test]
+    fn the_log_commands_the_crash_messages_name_actually_parse() {
+        // Parsing is not the property under test — the buggy spelling parsed
+        // too. What has to hold is that the id reaches the field that actually
+        // selects a service, so each form is asserted on its *resolved* value.
+        for argv in [
+            ["rocm", "services", "logs", "svc-1"].as_slice(),
+            ["rocm", "services", "logs", "svc-1", "--follow"].as_slice(),
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|error| panic!("`{}` must parse: {error}", argv.join(" ")));
+            match parsed.command {
+                Some(Command::Services {
+                    command: Some(ServicesCommand::Logs { service_id, .. }),
+                }) => assert_eq!(
+                    service_id,
+                    "svc-1",
+                    "`{}` must select svc-1",
+                    argv.join(" ")
+                ),
+                other => panic!("`{}` must be services/logs, got {other:?}", argv.join(" ")),
+            }
+        }
+        for argv in [
+            ["rocm", "logs", "--service", "svc-1"].as_slice(),
+            ["rocm", "logs", "--service", "svc-1", "--follow"].as_slice(),
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|error| panic!("`{}` must parse: {error}", argv.join(" ")));
+            match parsed.command {
+                Some(Command::Logs { service, .. }) => assert_eq!(
+                    service.as_deref(),
+                    Some("svc-1"),
+                    "`{}` must select svc-1",
+                    argv.join(" ")
+                ),
+                other => panic!("`{}` must be logs, got {other:?}", argv.join(" ")),
+            }
+        }
+
+        // The form the bug used. It parses, which is precisely why the defect
+        // was silent: it selects no service, so it cannot be recommended as a
+        // way to read one's log.
+        let parsed = Cli::try_parse_from(["rocm", "logs", "svc-1"])
+            .expect("the positional form parses as a search query");
+        assert!(
+            matches!(parsed.command, Some(Command::Logs { service: None, .. })),
+            "the positional form selects no service: {:?}",
+            parsed.command
+        );
+    }
+
     /// ROCMAI-543: the clap doc comments are the largest single surface of
     /// user-facing text this fix rewrote, and nothing exercised them — no test
     /// renders `--help` at all. Walking the whole command tree, rather than
@@ -2795,5 +2424,69 @@ mod tests {
         }
 
         assert_ascii_help(&mut Cli::command(), "rocm");
+    }
+
+    /// Sibling of `every_help_text_in_the_command_tree_is_ascii`, for the same
+    /// reason one level down: clap renders a doc comment verbatim, with no
+    /// markdown processing anywhere in its pipeline, so `**every**` written in
+    /// a doc comment reaches the user's terminal as literal asterisks. That had
+    /// already happened on `Examine`, where the ASCII test could not see it
+    /// because `*` and `_` are ASCII.
+    ///
+    /// Only `**` and `__` are rejected, and only those: they have no honest
+    /// use in plain help text. A single `*` does (`gfx110*`, a glob in an
+    /// example), and backticks are the repo's deliberate house style for
+    /// quoting commands in help, so neither is banned here.
+    ///
+    /// The hidden `__engine-*` subcommands are a real `__` in rendered help —
+    /// their own usage lines print their names — so each command's internal
+    /// names are removed before the search rather than the check being
+    /// dropped. The list is read off the command tree, not hard-coded, so a
+    /// new hidden command does not make this fail spuriously.
+    #[test]
+    fn no_help_text_in_the_command_tree_contains_markdown_emphasis() {
+        fn assert_no_markdown_emphasis(cmd: &mut clap::Command, path: &str) {
+            let mut internal: Vec<String> = cmd
+                .get_subcommands()
+                .map(|sub| sub.get_name().to_owned())
+                .filter(|name| name.starts_with("__"))
+                .collect();
+            if cmd.get_name().starts_with("__") {
+                internal.push(cmd.get_name().to_owned());
+            }
+
+            // Both renderings, for the same reason as the ASCII test: `-h`
+            // truncates at the first paragraph, so emphasis in a later one is
+            // only visible in the long form.
+            for rendered in [cmd.render_help(), cmd.render_long_help()] {
+                let mut rendered = rendered.to_string();
+                for name in &internal {
+                    rendered = rendered.replace(name.as_str(), "");
+                }
+                for marker in ["**", "__"] {
+                    assert!(
+                        !rendered.contains(marker),
+                        "`{path} --help` must not contain markdown emphasis (`{marker}`); \
+                         clap renders doc comments verbatim, so the user sees the markup \
+                         itself: {rendered}"
+                    );
+                }
+            }
+            // Collect first: `find_subcommand_mut` needs a mutable borrow that
+            // cannot overlap the iterator borrowing `cmd`.
+            let names: Vec<String> = cmd
+                .get_subcommands()
+                .map(|sub| sub.get_name().to_owned())
+                .collect();
+            for name in names {
+                let child_path = format!("{path} {name}");
+                let child = cmd
+                    .find_subcommand_mut(&name)
+                    .expect("subcommand name was just enumerated from this command");
+                assert_no_markdown_emphasis(child, &child_path);
+            }
+        }
+
+        assert_no_markdown_emphasis(&mut Cli::command(), "rocm");
     }
 }

@@ -1125,6 +1125,18 @@ const fn whole_mib_offered(gib: f64) -> f64 {
     gib.mul_add(1024.0, 1e-6).floor()
 }
 
+/// How [`evidence_lines`] opens the memory line for a shared pool.
+///
+/// The line gives the memory an estimate was compared with, for an integrated
+/// GPU that allocates from a shared pool. The figure in MiB follows it directly.
+/// Public so the end-to-end label check reads the report with the same text the
+/// report is built from.
+pub const SHARED_POOL_OPENING: &str = "the pool this host's integrated GPU allocates from has ";
+
+/// As [`SHARED_POOL_OPENING`], for a card with dedicated VRAM.
+pub const DEDICATED_VRAM_OPENING: &str =
+    "the GPU with the most dedicated VRAM that ROCm can see has ";
+
 /// The evidence lines for an estimate, in the report's own voice.
 #[must_use]
 pub fn evidence_lines(estimate: &ContextEstimate) -> Vec<String> {
@@ -1167,15 +1179,15 @@ pub fn evidence_lines(estimate: &ContextEstimate) -> Vec<String> {
         let offered = whole_mib_offered(available);
         lines.push(if estimate.available_is_shared_pool {
             format!(
-                "the pool this host's integrated GPU allocates from has {offered} MiB ({}) in \
-                 total; that is a ceiling it shares with the operating system, and memory other \
-                 processes already hold is not subtracted",
+                "{SHARED_POOL_OPENING}{offered} MiB ({}) in total; that is a ceiling it shares \
+                 with the operating system, and memory other processes already hold is not \
+                 subtracted",
                 format_gib(available)
             )
         } else {
             format!(
-                "the GPU with the most dedicated VRAM that ROCm can see has {offered} MiB ({}) \
-                 in total; memory other processes already hold is not subtracted",
+                "{DEDICATED_VRAM_OPENING}{offered} MiB ({}) in total; memory other processes \
+                 already hold is not subtracted",
                 format_gib(available)
             )
         });
@@ -1221,19 +1233,33 @@ pub const ESTIMATE_CAVEAT: &str = "these are estimates from the file's metadata,
 
 /// The standing note about `rocm serve` when there are suggestions.
 ///
-/// The options they name are the engine's, and `rocm serve` does not pass them
-/// through today. `serve_takes_no_estimate_options_yet` in `apps/rocm/src/cli.rs` fails
-/// when `rocm serve` gains one of them, so this text cannot go stale unnoticed.
-pub const SERVE_OPTIONS_NOTE: &str = "`rocm serve` does not take a context size, KV cache type or \
-     GPU layer count yet, and passes none to the engine, so a model it serves gets the engine's \
-     own default context; the options named above are llama.cpp's own llama-server flags";
+/// The options they name are the engine's, and `rocm serve` has no flag for any
+/// of them today — which is a statement about its command line, not about what
+/// reaches the engine. On a host whose integrated GPU shares its memory with the
+/// operating system, `rocm serve` computes a llama.cpp context window itself and
+/// passes it on both serving routes (`context_size` in `engines/lemonade`), so
+/// these notes say the *option* is missing and name that sizing, rather than
+/// claiming nothing is passed.
+///
+/// Two tests keep them from going stale, because neither can see both halves:
+/// `serve_takes_no_estimate_options_yet` in `apps/rocm/src/cli.rs` fails when
+/// `rocm serve` gains one of the options, and
+/// `the_serve_notes_do_not_deny_the_window_this_module_passes` in
+/// `engines/lemonade/src/context_size.rs` fails when this text goes back to
+/// denying that a computed window reaches the engine.
+pub const SERVE_OPTIONS_NOTE: &str = "`rocm serve` has no context-size, KV cache type or GPU \
+     layer count option yet, so a model it serves gets the engine's own default context -- \
+     except on an integrated GPU, where the load is sized automatically from the memory the GPU \
+     shares with the operating system; the options named above are llama.cpp's own llama-server \
+     flags";
 
 /// The same fact for an estimate with no suggestions: the context size it was
-/// sized for is not one `rocm serve` would use. Pinned by the same test as
+/// sized for is not one `rocm serve` would use. Pinned by the same tests as
 /// [`SERVE_OPTIONS_NOTE`].
-pub const SERVE_CONTEXT_NOTE: &str = "`rocm serve` does not take a context size yet and passes \
-     none to the engine, so a model it serves gets the engine's own default context, which can \
-     differ from the size estimated here";
+pub const SERVE_CONTEXT_NOTE: &str = "`rocm serve` has no context-size option yet, so a model it \
+     serves gets the engine's own default context -- or, on an integrated GPU, a window sized \
+     automatically from the memory the GPU shares with the operating system; either can differ \
+     from the size estimated here";
 
 #[cfg(test)]
 mod tests {
@@ -1743,6 +1769,59 @@ mod tests {
             assert_eq!(
                 says_dedicated, !shared,
                 "shared={shared}: the evidence line names the wrong kind of memory:\n{evidence}"
+            );
+        }
+    }
+
+    /// The end-to-end label check recognises a compared estimate by the
+    /// opening of the memory line, and reads the figure that follows it. It
+    /// does so through the public opening constants, so this pins what the
+    /// check relies on: the real renderer is built from those constants (not
+    /// from a literal that could drift), the figure follows the opening
+    /// directly, and the other kind of opening is absent. The wording itself
+    /// is deliberately not pinned; it lives in one place, the constants.
+    ///
+    /// The line is printed whenever a figure was measured, including when the
+    /// estimate then reports `CannotEstimate` (the second half): a reader that
+    /// takes the line as proof of a compared estimate has to rely on the
+    /// estimate being one that can be sized, which a dense model is.
+    #[test]
+    fn the_memory_line_is_built_from_the_shared_openings_and_the_figure_follows() {
+        let (header, size) = llama(GIB_U as usize / 1024);
+        for (memory, opening, other) in [
+            (
+                AcceleratorMemory::Unified {
+                    gtt_total_gib: 24.0,
+                },
+                SHARED_POOL_OPENING,
+                DEDICATED_VRAM_OPENING,
+            ),
+            (
+                AcceleratorMemory::Dedicated(24.0),
+                DEDICATED_VRAM_OPENING,
+                SHARED_POOL_OPENING,
+            ),
+        ] {
+            let mut estimate = estimate(&header, size, 4096, KvCacheType::F16, memory);
+            assert_ne!(
+                estimate.outcome,
+                EstimateOutcome::CannotEstimate,
+                "premise: a dense model is sized, so the line means it was compared"
+            );
+            let evidence = evidence_lines(&estimate).join("\n");
+            assert!(!evidence.contains(other), "{evidence}");
+            let at = evidence
+                .find(opening)
+                .unwrap_or_else(|| panic!("no `{opening}` in:\n{evidence}"))
+                + opening.len();
+            let figure = evidence[at..].split_whitespace().next();
+            assert_eq!(figure, Some("24576"), "{evidence}");
+
+            estimate.outcome = EstimateOutcome::CannotEstimate;
+            let evidence = evidence_lines(&estimate).join("\n");
+            assert!(
+                evidence.contains(opening),
+                "the line is printed for an undetermined estimate too:\n{evidence}"
             );
         }
     }
