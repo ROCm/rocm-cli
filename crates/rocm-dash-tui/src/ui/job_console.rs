@@ -18,7 +18,7 @@ use ratatui::widgets::Paragraph;
 
 use rocm_dash_core::state::{JobState, JobStatus, SideEffect, State, StateEvent};
 
-use crate::app::{ScrollTarget, ScrollbarHandle};
+use crate::app::{ScrollTarget, ScrollbarHandle, TailViewport};
 use crate::ui::exec::display_args;
 use crate::ui::panel::{centered_rect, draw_popup_frame};
 use crate::ui::theme::{Theme, readable_text_on};
@@ -127,27 +127,74 @@ fn status_label(job: &JobState, theme: &Theme) -> (String, ratatui::style::Color
     (job.status.label(), theme.job_status_color(&job.status))
 }
 
+/// Where a console is scrolled to, and whether it is still chasing the tail.
+///
+/// The three travel together because they are one answer: a following console
+/// derives its vertical offset from the content rather than keeping its own,
+/// so handing the renderer the offset without the flag would let it draw a
+/// position that is already stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsoleScroll {
+    /// First visible output line.
+    pub vertical: u16,
+    /// First visible column — log lines wider than the console pan sideways
+    /// rather than wrapping.
+    pub horizontal: u16,
+    /// Whether the vertical axis is still pinned to the newest output line.
+    pub follow: bool,
+}
+
+/// What a console frame measured about its own vertical axis, for the caller
+/// to store back onto `AppState`.
+///
+/// The console pans over a buffer that grows underneath it, so the offset it
+/// should render at is not knowable until the body has been laid out — only
+/// this function knows how many rows the body kept after the header, the footer
+/// and the popup frame took theirs. Rather than have the caller re-derive that
+/// geometry and risk the two drifting apart, the frame reports what it used.
+#[derive(Debug)]
+pub struct ConsoleFrame {
+    /// Scrollbars drawn this frame, for the caller to record so a mouse
+    /// click/drag can hit-test them.
+    pub handles: Vec<ScrollbarHandle>,
+    /// The vertical offset actually rendered at — the incoming one, or the tail
+    /// if the console was following.
+    pub scroll: u16,
+    /// Largest vertical offset that still fills the body.
+    pub max_scroll: u16,
+    /// Whether the console is still pinned to the newest output line.
+    pub follow: bool,
+}
+
 /// Render the job console centered over `area`.
 ///
-/// `scroll` is `(vertical_line, horizontal_col)` of the first visible cell (the
-/// caller clamps it). `tick_count` drives the running-job progress spinner.
-/// `exit` is what the owning overlay does when the user leaves, which only the
-/// footer hint depends on. Returns the scrollbar handles drawn this frame so
-/// the caller can record them for mouse hit-testing.
+/// While `scroll.follow` holds, the incoming vertical offset is overridden with
+/// the tail, which is what keeps a streaming job's latest line on screen
+/// without the user scrolling. `tick_count` drives the running-job progress
+/// spinner. `exit` is what the owning overlay does when the user leaves, which
+/// the footer hint depends on.
 pub fn draw_job_console(
     f: &mut Frame,
     area: Rect,
     job: &JobState,
-    scroll: (u16, u16),
+    scroll: ConsoleScroll,
     tick_count: u64,
     exit: ConsoleExit,
     theme: &Theme,
-) -> Vec<ScrollbarHandle> {
+) -> ConsoleFrame {
     let popup = centered_rect(90, 84, 140, 40, area);
     let title = format!("{} {}", job.cmd, display_args(&job.args));
     let inner = draw_popup_frame(f, popup, title.trim(), theme);
     if inner.height == 0 {
-        return Vec::new();
+        // Nothing was laid out, so nothing was measured. Hand the caller its own
+        // state back rather than a bound of zero, which would yank a scrolled
+        // console to the top the moment the window became readable again.
+        return ConsoleFrame {
+            handles: Vec::new(),
+            scroll: scroll.vertical,
+            max_scroll: scroll.vertical,
+            follow: scroll.follow,
+        };
     }
 
     let rows = Layout::default()
@@ -235,12 +282,24 @@ pub fn draw_job_console(
         .map(|l| l.chars().count())
         .max()
         .unwrap_or(0);
+    // Resolve the vertical offset against the body we just laid out, before
+    // anything is drawn with it: a following console renders at the tail, and
+    // every consumer below — the scrollbar thumb, the paragraph, the handle the
+    // mouse hit-tests — has to agree on the same offset or the bar and the text
+    // disagree about where the view is. Lines are not wrapped here (the console
+    // pans horizontally instead), so one output line is one row.
+    let view = TailViewport::measure(
+        job.output.len(),
+        rows[1].height as usize,
+        scroll.vertical,
+        scroll.follow,
+    );
     let vbody = crate::ui::panel::vertical_scrollbar(
         f,
         rows[1],
-        job.output.len(),
-        rows[1].height as usize,
-        scroll.0 as usize,
+        view.rendered_rows,
+        view.viewport_rows,
+        usize::from(view.scroll),
         theme,
     );
     let body = crate::ui::panel::horizontal_scrollbar(
@@ -248,10 +307,13 @@ pub fn draw_job_console(
         vbody,
         content_w,
         vbody.width as usize,
-        scroll.1 as usize,
+        scroll.horizontal as usize,
         theme,
     );
-    f.render_widget(Paragraph::new(lines).scroll(scroll), body);
+    f.render_widget(
+        Paragraph::new(lines).scroll((view.scroll, scroll.horizontal)),
+        body,
+    );
 
     // Report the drawn bars so the caller can hit-test mouse clicks/drags.
     let handles = [
@@ -259,8 +321,8 @@ pub fn draw_job_console(
             rows[1],
             vbody,
             false,
-            job.output.len(),
-            rows[1].height as usize,
+            view.rendered_rows,
+            view.viewport_rows,
             ScrollTarget::Console,
         ),
         ScrollbarHandle::new(
@@ -279,14 +341,21 @@ pub fn draw_job_console(
     // differs by owner, so the hint is picked from `exit` rather than hard-coded
     // to the common case: saying "keeps running" over a console whose Esc opens
     // a confirmation would describe behaviour the key no longer has.
-    let hints = match (matches!(job.status, JobStatus::Running), exit) {
-        (true, ConsoleExit::Immediate) => {
-            "Esc close (keeps running) · Ctrl+C cancel · wheel / PgUp·PgDn scroll"
-        }
-        (true, ConsoleExit::Confirmed) => {
-            "Esc leave (asks first) · Ctrl+C cancel · wheel / PgUp·PgDn scroll"
-        }
-        (false, _) => "Enter/Esc dismiss · wheel / PgUp·PgDn scroll",
+    let running = matches!(job.status, JobStatus::Running);
+    let keys = match (running, exit) {
+        (true, ConsoleExit::Immediate) => "Esc close (keeps running) · Ctrl+C cancel",
+        (true, ConsoleExit::Confirmed) => "Esc leave (asks first) · Ctrl+C cancel",
+        (false, _) => "Enter/Esc dismiss",
+    };
+    // A running console the user has scrolled back from stops moving while the
+    // job keeps writing, which is indistinguishable from a job that has stalled.
+    // Say which it is, and name the key that gets back to the live end. Only
+    // while running: on a finished job nothing more is coming, so "paused" would
+    // describe a wait that is not happening.
+    let hints = if running && !view.follow {
+        format!("paused · PgDn to follow · {keys}")
+    } else {
+        format!("{keys} · wheel / PgUp·PgDn scroll")
     };
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -296,7 +365,12 @@ pub fn draw_job_console(
         rows[2],
     );
 
-    handles.into_iter().flatten().collect()
+    ConsoleFrame {
+        handles: handles.into_iter().flatten().collect(),
+        scroll: view.scroll,
+        max_scroll: view.max_scroll,
+        follow: view.follow,
+    }
 }
 
 #[cfg(test)]
@@ -484,7 +558,19 @@ mod tests {
         let backend = TestBackend::new(100, 30);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| {
-            draw_job_console(f, f.area(), job, (0, 0), 0, ConsoleExit::Immediate, &t);
+            draw_job_console(
+                f,
+                f.area(),
+                job,
+                ConsoleScroll {
+                    vertical: 0,
+                    horizontal: 0,
+                    follow: true,
+                },
+                0,
+                ConsoleExit::Immediate,
+                &t,
+            );
         })
         .unwrap();
         let buf = term.backend().buffer().clone();
@@ -528,7 +614,19 @@ mod tests {
             let backend = TestBackend::new(100, 30);
             let mut term = Terminal::new(backend).unwrap();
             term.draw(|f| {
-                draw_job_console(f, f.area(), job, (0, 0), 0, exit, &t);
+                draw_job_console(
+                    f,
+                    f.area(),
+                    job,
+                    ConsoleScroll {
+                        vertical: 0,
+                        horizontal: 0,
+                        follow: true,
+                    },
+                    0,
+                    exit,
+                    &t,
+                );
             })
             .unwrap();
             let out: String = term
@@ -575,7 +673,19 @@ mod tests {
         let backend = TestBackend::new(100, 30);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| {
-            draw_job_console(f, f.area(), job, (0, 0), 0, ConsoleExit::Immediate, &t);
+            draw_job_console(
+                f,
+                f.area(),
+                job,
+                ConsoleScroll {
+                    vertical: 0,
+                    horizontal: 0,
+                    follow: true,
+                },
+                0,
+                ConsoleExit::Immediate,
+                &t,
+            );
         })
         .unwrap();
         let buf = term.backend().buffer().clone();
@@ -611,7 +721,19 @@ mod tests {
         let backend = TestBackend::new(100, 30);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| {
-            draw_job_console(f, f.area(), job, (0, 0), 0, ConsoleExit::Immediate, &t);
+            draw_job_console(
+                f,
+                f.area(),
+                job,
+                ConsoleScroll {
+                    vertical: 0,
+                    horizontal: 0,
+                    follow: true,
+                },
+                0,
+                ConsoleExit::Immediate,
+                &t,
+            );
         })
         .unwrap();
         let buf = term.backend().buffer().clone();
@@ -627,6 +749,202 @@ mod tests {
         assert!(
             out.contains('!'),
             "a nonzero exit banner should carry a distinct glyph: {out:?}"
+        );
+    }
+
+    /// A job with `lines` output lines, still running.
+    fn streaming_job(lines: usize) -> State {
+        let mut s = State::default();
+        s.apply(StateEvent::StartJob {
+            id: "j".into(),
+            cmd: "rocm".into(),
+            args: vec!["logs".into()],
+        });
+        for i in 0..lines {
+            s.apply(StateEvent::JobLine {
+                id: "j".into(),
+                line: format!("line {i}"),
+            });
+        }
+        s
+    }
+
+    /// Draw one console frame over an 80x30 terminal and return both the screen
+    /// text and what the frame measured.
+    fn render_console(job: &JobState, vertical: u16, follow: bool) -> (String, ConsoleFrame) {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let t = theme();
+        let backend = TestBackend::new(80, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut frame = None;
+        term.draw(|f| {
+            frame = Some(draw_job_console(
+                f,
+                f.area(),
+                job,
+                ConsoleScroll {
+                    vertical,
+                    horizontal: 0,
+                    follow,
+                },
+                0,
+                ConsoleExit::Immediate,
+                &t,
+            ));
+        })
+        .unwrap();
+        let out: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        (out, frame.expect("draw ran"))
+    }
+
+    #[test]
+    fn a_streaming_console_shows_its_newest_line_without_being_scrolled() {
+        // ROCMAI-1476 scenario 1. The console opens at offset 0 and nothing but
+        // this moves it, so a buffer deeper than the body used to leave the
+        // newest line permanently off screen while the job was still writing.
+        let s = streaming_job(200);
+        let job = s.job("j").unwrap();
+
+        let (out, _) = render_console(job, 0, true);
+
+        assert!(
+            out.contains("line 199"),
+            "a following console must show the newest line: {out:?}"
+        );
+        assert!(
+            !out.contains("line 0 "),
+            "and it must have moved off the start of the buffer: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_console_scrolled_back_holds_its_place_while_output_keeps_arriving() {
+        // ROCMAI-1476 scenario 2: following is not allowed to fight the reader.
+        let mut s = streaming_job(100);
+        let held = {
+            let job = s.job("j").unwrap();
+            let (out, frame) = render_console(job, 20, false);
+            assert!(out.contains("line 20"), "renders where asked: {out:?}");
+            assert_eq!(frame.scroll, 20);
+            assert!(!frame.follow);
+            frame.scroll
+        };
+
+        for i in 100..160 {
+            s.apply(StateEvent::JobLine {
+                id: "j".into(),
+                line: format!("line {i}"),
+            });
+        }
+        let job = s.job("j").unwrap();
+        let (out, frame) = render_console(job, held, false);
+
+        assert_eq!(frame.scroll, 20, "60 new lines must not move the reader");
+        assert!(out.contains("line 20"), "still reading the same place");
+        assert!(
+            !out.contains("line 159"),
+            "the tail has not yanked the view"
+        );
+    }
+
+    #[test]
+    fn a_paused_console_says_so_and_names_the_key_that_resumes() {
+        // ROCMAI-1476 scenario 2's other half. A console the reader scrolled
+        // back from stops moving while the job keeps writing, which looks
+        // exactly like a job that has hung — so it has to say which it is.
+        let s = streaming_job(100);
+        let job = s.job("j").unwrap();
+
+        let (paused, _) = render_console(job, 20, false);
+        assert!(
+            paused.contains("paused · PgDn to follow"),
+            "a paused console must say so and name the key: {paused:?}"
+        );
+
+        let (following, frame) = render_console(job, 0, true);
+        assert!(frame.follow, "fixture check: this frame is following");
+        assert!(
+            !following.contains("paused"),
+            "a following console must not claim to be paused: {following:?}"
+        );
+        assert!(
+            following.contains("Esc close (keeps running)"),
+            "the exit promise survives the new wording: {following:?}"
+        );
+    }
+
+    #[test]
+    fn a_finished_console_never_claims_to_be_paused() {
+        // Nothing more is coming, so "paused · PgDn to follow" would describe a
+        // wait that is not happening. The dismiss hint is what belongs here.
+        let mut s = streaming_job(100);
+        s.apply(StateEvent::JobDone {
+            id: "j".into(),
+            code: 0,
+        });
+        let job = s.job("j").unwrap();
+
+        let (out, _) = render_console(job, 20, false);
+
+        assert!(
+            !out.contains("paused"),
+            "a finished job has no tail to fall behind: {out:?}"
+        );
+        assert!(out.contains("Enter/Esc dismiss"), "{out:?}");
+    }
+
+    #[test]
+    fn returning_to_the_tail_resumes_following() {
+        // ROCMAI-1476 scenario 3, at the render seam: a frame handed an offset
+        // past the bound reports itself following again, which is what makes
+        // the next appended line pull the view down.
+        let s = streaming_job(100);
+        let job = s.job("j").unwrap();
+
+        let (_, frame) = render_console(job, u16::MAX, false);
+
+        assert_eq!(frame.scroll, frame.max_scroll);
+        assert!(frame.follow, "clamping onto the tail resumes following");
+    }
+
+    #[test]
+    fn the_tail_fills_the_body_rather_than_stranding_one_line_at_the_top() {
+        // ROCMAI-1476 scenario 4. The old bound was the line count, so the
+        // bottom of the scroll put the last line on the body's first row with
+        // an empty console under it.
+        let s = streaming_job(100);
+        let job = s.job("j").unwrap();
+
+        let (out, frame) = render_console(job, 0, true);
+
+        let bar = frame
+            .handles
+            .iter()
+            .find(|h| h.target == ScrollTarget::Console)
+            .expect("100 lines overflow the body, so a bar is drawn");
+        assert_eq!(
+            usize::from(frame.max_scroll) + bar.viewport_len,
+            bar.content_len,
+            "at the bound the remaining lines exactly fill the body — a bound \
+             of content-1 would leave the body all but empty",
+        );
+        // And the user can see that: a console at its tail shows a body's worth
+        // of lines, not a single line stranded on the first row.
+        let shown = (0..100usize)
+            .filter(|i| out.contains(&format!("line {i} ")))
+            .count();
+        assert!(
+            shown >= bar.viewport_len - 1,
+            "the tail should fill the body, only {shown} of {} rows carry a line: {out:?}",
+            bar.viewport_len,
         );
     }
 }

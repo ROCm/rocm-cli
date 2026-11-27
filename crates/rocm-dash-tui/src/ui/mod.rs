@@ -308,7 +308,7 @@ pub(crate) fn manager_rect(body: Rect) -> Rect {
 /// mutually exclusive (only one `Some` at a time), so this draws at most one.
 /// `rect` is the ROCm/Serving Details pane when inline, or a centered overlay
 /// rect when a manager was opened from a non-domain tab. No-op when none open.
-fn draw_active_manager(f: &mut Frame, rect: Rect, state: &AppState, theme: &Theme) {
+fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &Theme) {
     if !state.has_open_overlay() {
         return;
     }
@@ -322,18 +322,30 @@ fn draw_active_manager(f: &mut Frame, rect: Rect, state: &AppState, theme: &Them
     // Console sub-view: whichever manager is streaming a job shows the shared
     // job console here, panned by the single `console_scroll`/`console_hscroll`
     // source. Centralized so the 13 managers don't each duplicate the branch.
-    if let Some(job) = state.active_job_id().and_then(|id| state.jobs.job(id)) {
+    if let Some(job_id) = state.active_job_id().map(ToOwned::to_owned)
+        && let Some(job) = state.jobs.job(&job_id)
+    {
         let exit = state.console_exit();
-        let handles = job_console::draw_job_console(
+        let frame = job_console::draw_job_console(
             f,
             rect,
             job,
-            (state.console_scroll, state.console_hscroll),
+            job_console::ConsoleScroll {
+                vertical: state.console_scroll,
+                horizontal: state.console_hscroll,
+                follow: state.console_follow,
+            },
             state.tick_count,
             exit,
             theme,
         );
-        state.scrollbars.borrow_mut().extend(handles);
+        // Store the frame's own measurement back: the key handlers clamp
+        // against `console_max_scroll` and the follow state decides where the
+        // next frame renders, and only the frame knew the body's real height.
+        state.console_scroll = frame.scroll;
+        state.console_max_scroll = frame.max_scroll;
+        state.console_follow = frame.follow;
+        state.scrollbars.borrow_mut().extend(frame.handles);
         return;
     }
     if let Some(sm) = &state.services {

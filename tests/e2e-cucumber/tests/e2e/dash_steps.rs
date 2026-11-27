@@ -4619,3 +4619,131 @@ async fn close_diagnose_screen(world: &mut E2eWorld) {
         .await
         .unwrap_or_else(|e| panic!("the Diagnose screen is still open after Escape: {e}"));
 }
+
+// ---------------------------------------------------------------------------
+// ROCMAI-1476 — a streaming dialog follows its job's newest output.
+// ---------------------------------------------------------------------------
+
+/// The Logs dialog's search-box footer, on screen exactly while the dialog is
+/// still asking for a search term. Its disappearance is what says the job
+/// console has replaced it — a marker that holds whether or not the job is
+/// still running, unlike the console's own footer, which rewords the moment
+/// `rocm logs` exits.
+const LOGS_SEARCH_FOOTER: &str = "type to search · Enter view · Esc close";
+
+/// The first thing `rocm logs` prints after its title. A dialog showing it is a
+/// dialog sitting at the start of the output; a dialog that followed its job to
+/// the newest line has scrolled it off the top.
+///
+/// Chosen over naming a planted log line because the tail of `rocm logs` is
+/// assembled from several sources whose order is the command's business, while
+/// this block is unconditionally first.
+const LOGS_OUTPUT_HEAD: &str = "File locations:";
+
+/// Enough planted lines that `rocm logs` prints far more than the dialog can
+/// show at the geometry this scenario shrinks to (a dozen rows of body). The
+/// command pages its matching lines, so this is about overflowing the dialog,
+/// not about every line reaching the screen.
+const PLANTED_LOG_LINES: usize = 40;
+
+#[given("recorded command logs with more output than a dialog window can show")]
+async fn plant_logs_longer_than_a_dialog(world: &mut E2eWorld) {
+    use std::fmt::Write as _;
+
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root for the planted logs");
+    let cli_logs = root.path().join("data").join("logs").join("cli");
+    std::fs::create_dir_all(&cli_logs).expect("failed to create the cli logs dir");
+    let mut body = String::new();
+    for i in 1..=PLANTED_LOG_LINES {
+        let _ = writeln!(body, "2026-01-01T00:00:00 planted dialog log line {i:03}");
+    }
+    std::fs::write(cli_logs.join("e2e-dialog-scroll.log"), body)
+        .expect("failed to write the planted log file");
+}
+
+#[when("the user shrinks the terminal so the dialog cannot show everything")]
+async fn shrink_for_the_dialog(world: &mut E2eWorld) {
+    session(world)
+        .use_overflow_size()
+        .unwrap_or_else(|e| panic!("failed to shrink the terminal: {e}"));
+}
+
+#[when("the user opens the logs dialog")]
+async fn open_logs_dialog(world: &mut E2eWorld) {
+    let tui = session(world);
+    // `l` opens the Logs dialog, but only from the Observe tab, so the step
+    // before this one is load-bearing. Idempotent while the search box has
+    // focus — a printable key there only appends to the search term, and `l`
+    // appended twice still runs `rocm logs --search ll`, so this is sent once
+    // and waited on rather than resent.
+    tui.send("l")
+        .unwrap_or_else(|e| panic!("failed to send the logs dialog key: {e}"));
+    tui.wait_for_screen(LOGS_SEARCH_FOOTER, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the logs dialog did not open: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to run the logs search: {e}"));
+    tui.wait_until_gone(LOGS_SEARCH_FOOTER, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the logs console never replaced the search box: {e}"));
+}
+
+#[then("the dialog is showing the end of the output rather than its beginning")]
+async fn dialog_shows_the_end_of_the_output(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_for_screen_where(
+        "the dialog has moved off the start of the output",
+        |screen| !screen.contains(LOGS_OUTPUT_HEAD),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "the dialog is still parked on the first lines its job printed, \
+             so a job that keeps writing would never show its newest line: {e}"
+        )
+    });
+}
+
+#[when("the user scrolls the dialog back to the beginning")]
+async fn scroll_the_dialog_back(world: &mut E2eWorld) {
+    // PgUp, resent until the start of the output is on screen. Idempotent at
+    // the top of the buffer, which is what `send_until` requires.
+    session(world)
+        .send_until("\x1b[5~", LOGS_OUTPUT_HEAD, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("failed to scroll the dialog back: {e}"));
+}
+
+#[then("the dialog is showing the beginning of the output")]
+async fn dialog_shows_the_beginning_of_the_output(world: &mut E2eWorld) {
+    let screen = session(world).screen_text();
+    assert!(
+        screen.contains(LOGS_OUTPUT_HEAD),
+        "the dialog should have stayed where the reader scrolled it:\n{screen}"
+    );
+}
+
+#[when("the user scrolls the dialog to the end")]
+async fn scroll_the_dialog_to_the_end(world: &mut E2eWorld) {
+    // PgDn, resent until the start of the output is off screen again.
+    // Idempotent at the bottom of the buffer.
+    let tui = session(world);
+    let deadline = Instant::now() + default_timeout();
+    loop {
+        tui.send("\x1b[6~")
+            .unwrap_or_else(|e| panic!("failed to scroll the dialog down: {e}"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !tui.screen_text().contains(LOGS_OUTPUT_HEAD) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "paging down never reached the end of the output:\n{}",
+            tui.screen_text()
+        );
+    }
+}

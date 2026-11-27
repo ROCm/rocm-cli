@@ -33,9 +33,16 @@ impl AppState {
         self.bench_run = None;
         self.approval = None;
         self.quit_confirm = None;
-        // A fresh overlay starts its console at the top.
+        // A fresh overlay starts its console following the tail. Its job has
+        // produced nothing yet, so the tail and the top are the same row, and
+        // staying on it is what keeps the newest line on screen as output
+        // arrives. The bound is cleared with them: the next frame measures it,
+        // and a stale one from the previous overlay's job would clamp this
+        // one's first keypress against a buffer that no longer exists.
         self.console_scroll = 0;
         self.console_hscroll = 0;
+        self.console_max_scroll = 0;
+        self.console_follow = true;
     }
 
     /// The job id of the manager that is currently showing its console (if any).
@@ -751,6 +758,32 @@ mod tests {
         assert!(
             s.quit_confirm.is_none(),
             "close_overlays must clear quit_confirm"
+        );
+    }
+
+    #[test]
+    fn a_freshly_opened_overlay_starts_its_console_following_the_tail() {
+        // ROCMAI-1476: every manager opens through `close_overlays`, so this is
+        // the single place that decides whether a console streams or sits
+        // still. Opening paused would reproduce the original bug exactly —
+        // output arrives, the view never moves — and no render test would catch
+        // it, because they all pass `follow` in explicitly.
+        let mut s = st();
+        s.console_scroll = 42;
+        s.console_max_scroll = 99;
+        s.console_follow = false;
+
+        s.close_overlays();
+
+        assert!(
+            s.console_follow,
+            "a new console must follow its job's output from the first line"
+        );
+        assert_eq!(s.console_scroll, 0, "and start from an empty buffer");
+        assert_eq!(
+            s.console_max_scroll, 0,
+            "a bound measured against the previous overlay's job must not \
+             survive into this one's first keypress"
         );
     }
 }

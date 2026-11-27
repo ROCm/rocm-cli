@@ -60,6 +60,7 @@ mod update_check;
 pub(crate) use actions::request_quit;
 pub use actions::{KeyAction, handle_mouse, tab_bar_hit};
 pub use event_loop::run;
+pub(crate) use scroll::TailViewport;
 pub use terminal::{PreExitHookGuard, set_pre_exit_hook, spawn_termination_watcher};
 pub(crate) use terminal::{
     SHUTTING_DOWN, exit_on_ctrl_c, is_ctrl_c, lock_terminal_writer, restore_terminal,
@@ -156,6 +157,16 @@ pub struct AppState {
     /// Horizontal scroll offset (columns) of the active job console — log lines
     /// drawn wider than the console wrap off-screen, so the wheel/H-wheel pans.
     pub console_hscroll: u16,
+    /// Last-measured upper bound for `console_scroll`, written back by the
+    /// renderer each frame (see `ui::job_console::draw_job_console`), mirroring
+    /// `chat_max_scroll`. Measured against the viewport, so it is the offset at
+    /// which the newest output line is the last row on screen.
+    pub console_max_scroll: u16,
+    /// Whether the job console keeps itself pinned to the newest output line as
+    /// the job streams. True while an overlay's console is at the tail — which
+    /// is where it opens — and false from the moment the user scrolls back,
+    /// until they return to the bottom.
+    pub console_follow: bool,
     /// Monotonic UI repaint counter, incremented once per tick (~250ms). Drives
     /// frame-based animation (e.g. the job-console braille progress spinner)
     /// without threading a clock through the render path.
@@ -418,6 +429,8 @@ impl AppState {
             instance_detail_max_scroll: 0,
             console_scroll: 0,
             console_hscroll: 0,
+            console_max_scroll: 0,
+            console_follow: true,
             tick_count: 0,
             dock_logs_scroll: 0,
             last_dock_area: None,
