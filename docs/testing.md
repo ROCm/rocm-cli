@@ -4972,6 +4972,56 @@ python scripts/nightly_canary.py --self-test
 What the scheduled canary checks, who is told and how to rerun it are in
 [ci-hardware-testing.md](ci-hardware-testing.md#nightly-stream-canary).
 
+### Install-to-first-token measurement
+
+The weekly install-to-first-token measurement has a self-test that needs no
+network, GPU or install. It drives the step logic, the clean check and the
+wiki publisher against fakes (a run that succeeds, one that stops at each
+step, a step past its deadline, a machine that is not clean, a job killed
+mid-step, a job that got no runner, a platform with no weekly run, a re-run in
+the same week, and earlier weeks left byte for byte as they were). It runs
+real child processes for the command runner (an exit code passed through,
+stderr kept out of the parsed output, a timeout that ends the command's own
+children, a background child holding the output pipe that does not hold the
+step) and serves a streamed chat reply from a local HTTP server on 127.0.0.1
+to the first-token request. The Windows-only decisions (the `taskkill` tree
+kill, the process group, keeping the harness's Python off `PATH`) are pure
+functions it checks on every OS; on Windows the timeout case runs the real
+`taskkill`. It also checks that the installer one-liners and Quickstart
+commands it runs are still the ones README.md documents, that each entry of
+the published list of differences from the Quickstart holds for the commands
+it runs, and that each measure job's `timeout-minutes` covers its steps'
+deadlines. CI runs it on Linux and
+Windows, and for every README.md change:
+
+```bash
+python scripts/install_to_first_token.py --self-test
+```
+
+`measure` installs rocm-cli, a ROCm runtime and a model, so run it only on a
+machine you mean to use that way, with no rocm-cli, runtime or model on it
+(otherwise it reports what it found and times nothing). It writes the record
+to `--out` and exits 0 when it timed the first token:
+
+```bash
+python3 scripts/install_to_first_token.py measure --platform strix-halo-ubuntu --out record.json
+```
+
+`publish` writes a week's records and the page into a wiki checkout, so a
+change to the page can be previewed against a scratch folder. `--records` is
+searched for `*.json` records at any depth; without `--lane-results` (the
+settle job's output), a platform with no record there is shown as having left
+none:
+
+```bash
+mkdir -p /path/to/scratch-wiki /path/to/records && cp record.json /path/to/records/
+python3 scripts/install_to_first_token.py publish --wiki /path/to/scratch-wiki --records /path/to/records --week 2026-W48
+```
+
+What is measured, what clean means, the page and how to rerun the scheduled
+run are in
+[ci-hardware-testing.md](ci-hardware-testing.md#install-to-first-token-measurement).
+
 The issue-triage script has a network-free self-test too (its behavior is
 described in [issue-triage.md](issue-triage.md)):
 

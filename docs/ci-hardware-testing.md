@@ -187,6 +187,131 @@ The release-candidate rung's `release/**` trigger merged in PR #415, so
 always tracking the channel's latest build (ROCMAI-430; see "Triggers"
 below for the full `sdk_version: [current, n-1, n-2]` matrix mechanism).
 
+## Install-to-first-token measurement
+
+[`install-to-first-token.yml`](../.github/workflows/install-to-first-token.yml)
+runs every Sunday at 12:00 UTC (and on `workflow_dispatch`) and measures how
+long a clean machine takes from starting the rocm-cli installer to the first
+streamed token from a served model. It follows the README
+[Quickstart](../README.md#quickstart) on the release channel, with the
+differences listed below, using
+[`install_to_first_token.py`](../scripts/install_to_first_token.py) `measure`:
+
+1. `install-cli`: the README's installer one-liner (`curl … install.sh | sh`
+   on Linux, `irm … install.ps1 | iex` on Windows), then `rocm version`. The
+   timer starts immediately before the one-liner.
+2. `examine`: `rocm examine --json`, which names the GPU, the driver and the
+   engine. The engine picks the Quickstart model: `qwen` on Lemonade,
+   `Qwen/Qwen2.5-1.5B-Instruct` on vLLM.
+3. `install-sdk`: `rocm install sdk --yes`, after which `rocm examine` must
+   report `active_runtime_status: ready`.
+4. `serve`: `rocm serve <model>`, then waiting until the endpoint
+   `rocm services list --json` reports answers `GET /models`.
+5. `first-token`: a `stream: true` chat completion to that endpoint. The timer
+   stops at the first non-empty `delta.content`.
+
+Where that differs from the Quickstart (`QUICKSTART_DIFFERENCES` in the script,
+which the page prints too, and whose every entry the self-test checks against
+the commands `measure` runs and the README text):
+
+- `rocm install sdk --yes` instead of `rocm install sdk`: the job has no
+  terminal to answer the confirmation prompt.
+- `rocm examine --json` in Quickstart step 2 instead of `rocm examine`, to
+  read the engine, GPU and driver; the check after the SDK install is the plain
+  `rocm examine` the Quickstart shows.
+- Instead of opening a new terminal, the folder the installer reports
+  (`install_dir:`) is put first on `PATH` for every later command.
+- After `rocm serve <model>` returns, it waits for the endpoint to answer
+  `GET /models`. Unless both its output and its stderr are terminals,
+  `rocm serve` stops waiting after a fixed budget whether or not the model is
+  ready; on a terminal it follows the startup until the model is ready or a
+  stall or its deadline ends the wait (`ServeStartupPolicy::for_background_serve`
+  in [`serve_progress.rs`](../apps/rocm/src/serve_progress.rs)). The harness's
+  output is not a terminal.
+- Instead of `rocm chat`, it sends its own streamed chat request to that
+  endpoint, since the timer stops at the first streamed token.
+- Quickstart step 6, `rocm services stop <id> --yes`, is not timed, takes the
+  id from `rocm services list --json`, and runs whenever `rocm serve` was
+  started, after a step that failed too: the server outlives `rocm serve` and
+  the harness, and a local run's machine is not thrown away the way a CI host
+  is. A stop that fails is a warning in the job log, not on the page.
+
+Each step has its own deadline (`STEP_DEADLINE_SECS` in the script), and their
+sum stays under the measure job's `timeout-minutes` (the script's self-test
+checks the workflow), so a step that hangs is recorded as the step it stopped
+at rather than lost to the job timeout. A command still running at its step's
+deadline is killed with its process group on Linux, or its process tree
+(`taskkill /T`) on Windows. A process that left them is not reached: on Linux
+the server `rocm serve` starts runs in a session of its own
+(`detach_command_session` in
+[`process.rs`](../crates/rocm-core/src/process.rs)), and on Windows it is no
+longer in the tree once `rocm serve` has exited. That server is stopped with
+`rocm services stop` instead (above). The script rewrites
+its record whenever a step starts or ends, and the job uploads it under
+`if: always()`, so a cancelled or timed-out job still names the step it was in.
+A step that fails stops the run: only the waits in `serve` and `first-token`
+poll the endpoint until their deadline, and no command is retried.
+
+**Clean means** nothing from an earlier install, checked before the timer
+starts (`find_leftovers` in the script):
+
+- no `rocm` or `rocmd` on `PATH`, and none in the installer's folder
+  (`ROCM_CLI_INSTALL_DIR`, or by default `~/.local/bin`, which on Windows is
+  `%USERPROFILE%\.local\bin`);
+- no rocm-cli folder: `~/.rocm` on both platforms, and the folder any of
+  `ROCM_CLI_CONFIG_DIR`, `ROCM_CLI_DATA_DIR` or `ROCM_CLI_CACHE_DIR` names.
+  Setting any of those three is reported too, since a machine following the
+  Quickstart sets none of them;
+- no Hugging Face cache: the folder `HF_HOME` names (or `~/.cache/huggingface`
+  without it), and the one `HUGGINGFACE_HUB_CACHE` names;
+- no uv cache: the folders `UV_CACHE_DIR` and `ROCM_CLI_UV_CACHE_DIR` name, and
+  uv's default, which is `$XDG_CACHE_HOME/uv` (or `~/.cache/uv`) on Linux, and
+  `%LOCALAPPDATA%\uv\cache` on Windows, where `~/.cache/uv` is checked as well.
+
+A machine that is not clean is not timed; the page names what was found. On
+Windows the harness's own Python is kept off the commands' `PATH`, since a
+clean machine has none.
+
+**Platforms.** The measure jobs run on the DevLab Dispatch Strix Halo pools the
+per-PR Strix lanes use (`measure-strix-ubuntu`, `measure-strix-windows`; their
+`runs-on` is pinned to `e2e-gpu-strix-ubuntu`'s and `e2e-gpu-strix-windows`'s
+by `install_to_first_token_measures_on_the_per_pr_strix_pools` in
+[`workflow_contract.rs`](../xtask/src/workflow_contract.rs)), where each job
+gets a fresh host. The Windows job uses the host's `python`. MI300X on Ubuntu
+and Strix Halo on WSL2 are on the page as not measured, with the reason "no
+weekly run on this platform yet", until a job measures them (`TARGETS` in the
+script).
+
+**The wiki page.** The `publish-wiki` job writes one JSON record per platform
+for the ISO week under `install-to-first-token/<week>/` in the wiki repository
+and regenerates the
+[Install to first token](https://github.com/ROCm/rocm-cli/wiki/Install-to-First-Token)
+page from every record: newest week first, one column per platform, then each
+week's step durations, GPU and driver. A re-run in the same week replaces that
+week's records; earlier weeks are never rewritten. A platform whose job got no
+runner (the settle job, the same
+[`settle-e2e-lanes.sh`](../.github/scripts/settle-e2e-lanes.sh) the nightly
+uses, reports it `abandoned` or `absent`) is shown as stopped at `runner`; one
+whose job ended without uploading a record says so with the job's result. Only
+scheduled and dispatched runs of `main` in this repository publish, and the
+publish job is the only one with `contents: write`. A rejected push (a nightly
+job pushed to the wiki first) is retried after fetching the wiki again.
+
+A pull request from a branch of this repository that changes the workflow or
+the script runs the measure jobs only, to try them; it never publishes. Their
+`if:` skips a pull request from a fork or from Dependabot, as the e2e lanes do;
+since a pull request runs its own copy of the workflow, that is not what keeps
+a fork's code off the self-hosted pool (see [Fork safety](#fork-safety)).
+
+**Who is told.** A failed scheduled run (a step stopped, the machine was not
+clean, or publishing failed) emails the person who last changed the workflow's
+schedule and shows red on the Actions tab; nothing else routes the alert yet.
+Whoever owns the nightly lanes (the `nightly.yml` owner) owns this one.
+
+**Rerun.** Actions, "Install to first token", "Run workflow" on `main`; a run
+in the same week replaces that week's records. Locally, see
+[testing.md](testing.md#install-to-first-token-measurement).
+
 ## Platforms
 
 The E2E suite (BDD scenarios in Gherkin `.feature` files backed by Rust step
@@ -909,7 +1034,9 @@ does not dispatch self-hosted-runner jobs from an external fork's
 `pull_request` event without approval (see the repository setting below). The hardware jobs only run
 against branches and PRs within the repository (and on `workflow_dispatch`,
 which requires write access to trigger), unless a maintainer approves a fork
-run (see below). A same-repo PR's token can be granted write scopes, and only the
+run (see below). The approval setting is the safeguard: a job's own `if:`, such as
+the fork check on `install-to-first-token.yml`'s measure jobs, comes from the
+pull request's copy of the workflow, which a fork can change. A same-repo PR's token can be granted write scopes, and only the
 GitHub-hosted queue lane `e2e-gpu-queue` holds one (`actions: write`, to dispatch
 the queue run) in `e2e-selfhosted.yml`; the self-hosted jobs, which run PR code,
 hold read scopes only. Whether GitHub requires approval for every fork run or only a first-time

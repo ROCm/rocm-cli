@@ -1656,14 +1656,46 @@ jobs:
         }
     }
 
-    /// Both self-hosted workflows that run GPU lanes, so a lane added to either is
-    /// covered. `nightly-queue.yml` and `queue-run.yml` also run self-hosted but
-    /// run no GPU lane; `assert_queue_workflow_holds_no_credential` covers them.
+    /// Both self-hosted workflows that run GPU E2E lanes, so a lane added to
+    /// either is covered by the checks about the E2E suite (its GPU preflight,
+    /// `E2E_EXPECT_GPU`, report artifacts, shared caches). `nightly-queue.yml`
+    /// and `queue-run.yml` also run self-hosted but run no GPU lane;
+    /// `assert_queue_workflow_holds_no_credential` covers them. A check about
+    /// the runner rather than the suite reads [`workflows_running_self_hosted`]
+    /// instead, so a workflow that is not an E2E workflow is held to it too.
     fn self_hosted_workflows() -> [(&'static str, String); 2] {
         [
             ("e2e-selfhosted.yml", read_workflow("e2e-selfhosted.yml")),
             ("nightly.yml", read_workflow("nightly.yml")),
         ]
+    }
+
+    /// Every workflow with at least one job whose `runs-on` names a self-hosted
+    /// label (`SELF_HOSTED_LABELS`), read from the directory so a workflow added
+    /// later is covered the day it lands.
+    fn workflows_running_self_hosted() -> Vec<(String, String)> {
+        all_workflows()
+            .into_iter()
+            .filter(|(_, text)| !self_hosted_e2e_jobs(text).is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn workflows_running_self_hosted_finds_every_self_hosted_workflow() {
+        let names: Vec<String> = workflows_running_self_hosted()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        for expected in [
+            "e2e-selfhosted.yml",
+            "install-to-first-token.yml",
+            "nightly.yml",
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "{expected} runs self-hosted jobs but was not found: {names:?}"
+            );
+        }
     }
 
     #[test]
@@ -6182,8 +6214,10 @@ fi
         //
         // Derived like its siblings: a new lane is covered the day it lands,
         // and only a lane whose labels are ALL generic fails, so pinning a new
-        // hardware label needs no change here.
-        for (workflow, text) in self_hosted_workflows() {
+        // hardware label needs no change here. Read from every workflow that
+        // runs self-hosted, not only the two E2E workflows: a job measuring on
+        // hardware it does not name is wrong whatever it runs.
+        for (workflow, text) in workflows_running_self_hosted() {
             for (job, runs_on) in self_hosted_e2e_jobs(&text) {
                 let labels = flattened_list_items(&runs_on);
                 assert!(
@@ -7834,6 +7868,7 @@ fi
                 "docs/vllm.md",
                 "docs/wsl.md",
                 ".readthedocs.yaml",
+                "scripts/install_to_first_token.py",
                 ".github/workflows/ci.yml",
                 ".github/actions/classify-changes/action.yml",
             ],
@@ -9800,6 +9835,13 @@ fi
                 "windows-release",
                 "Wheel builder self-test",
                 &["build_wheel.py --self-test"],
+                &[],
+                HEAVY,
+            ),
+            (
+                "windows-release",
+                "Install-to-first-token self-test",
+                &["install_to_first_token.py --self-test"],
                 &[],
                 HEAVY,
             ),
@@ -15120,5 +15162,415 @@ esac
             log.contains("cargo fetch --locked --target aarch64-unknown-linux-gnu\n"),
             "{log}"
         );
+    }
+
+    // ---- install-to-first-token.yml: the weekly measurement and its wiki page
+
+    const ITFT_WORKFLOW: &str = "install-to-first-token.yml";
+    const ITFT_SCRIPT: &str = "scripts/install_to_first_token.py";
+
+    /// The publish job writes to the public wiki with a `contents: write` token,
+    /// so it runs only for this repository's `main` and never for a pull
+    /// request, whose measure jobs run the pull request's own script. The settle
+    /// job skips on pull requests too, which keeps the canceller from running
+    /// there.
+    #[test]
+    fn install_to_first_token_publishes_only_from_main_and_never_on_pull_request() {
+        let text = read_workflow(ITFT_WORKFLOW);
+        assert_eq!(
+            job_if(job_block(&text, "publish-wiki")),
+            "${{ !cancelled() && needs.measure-settled.result != 'skipped' \
+             && github.event_name != 'pull_request' && github.repository == 'ROCm/rocm-cli' \
+             && github.ref == 'refs/heads/main' }}",
+            "publish-wiki's guard must stay exactly this: never on pull_request, only this \
+             repository's main, and still when the settle job failed (the page then says \
+             which platforms left no record)"
+        );
+        assert_eq!(
+            job_if(job_block(&text, "measure-settled")),
+            "github.event_name != 'pull_request'",
+            "the settle job must skip on pull_request, so nothing that needs it runs there"
+        );
+        assert!(
+            !top_level_block(&text, "on").contains("pull_request_target"),
+            "{ITFT_WORKFLOW} must not run on pull_request_target"
+        );
+    }
+
+    /// `contents: write` reaches exactly one job, the one that pushes to the
+    /// wiki; the only other write is the canceller's `actions: write`.
+    #[test]
+    fn install_to_first_token_grants_contents_write_only_to_the_publish_job() {
+        let text = read_workflow(ITFT_WORKFLOW);
+        assert_eq!(
+            permission_mapping(&text, "permissions:"),
+            BTreeMap::from([("contents".to_owned(), "read".to_owned())]),
+            "{ITFT_WORKFLOW}'s top-level permissions must be `contents: read` only"
+        );
+        let mut writers = Vec::new();
+        for job in job_ids(&text) {
+            let block = job_block(&text, &job);
+            if !block.lines().any(|line| line == "    permissions:") {
+                continue;
+            }
+            for (name, access) in permission_mapping(block, "    permissions:") {
+                if access == "write" {
+                    writers.push(format!("{job}: {name}"));
+                }
+            }
+        }
+        assert_eq!(
+            writers,
+            [
+                "publish-wiki: contents",
+                "cancel-abandoned-measurements: actions"
+            ],
+            "{ITFT_WORKFLOW}: only the publish job may write contents, and only the \
+             canceller may write anything else (actions, to cancel the run)"
+        );
+    }
+
+    /// The measure jobs are read only through the settle job, which must list
+    /// every one of them by the name the API reports, and the script must know
+    /// each job as the lane of one of its targets, so the page reads the settle
+    /// job's result into the right column.
+    #[test]
+    fn install_to_first_token_reads_its_measure_jobs_through_the_settle_job() {
+        let text = read_workflow(ITFT_WORKFLOW);
+        let lanes = self_hosted_e2e_jobs(&text);
+        assert_eq!(
+            lanes
+                .iter()
+                .map(|(job, _)| job.as_str())
+                .collect::<Vec<_>>(),
+            ["measure-strix-ubuntu", "measure-strix-windows"],
+            "{ITFT_WORKFLOW}'s self-hosted jobs changed; update this list, the settle job's \
+             LANES and the script's TARGETS together"
+        );
+        for job in job_ids(&text) {
+            let needs = job_needs(job_block(&text, &job));
+            for (lane, _) in &lanes {
+                assert!(
+                    !needs.contains(lane),
+                    "{ITFT_WORKFLOW} job `{job}` needs measure job `{lane}` directly, so a job \
+                     queued on an offline pool would hold it for 24 hours"
+                );
+            }
+        }
+        let settle = job_block(&text, "measure-settled");
+        let expected: Vec<String> = lanes
+            .iter()
+            .map(|(job, _)| format!("{job}={}", job_scalar(job_block(&text, job), "name")))
+            .collect();
+        assert_eq!(
+            block_scalar_lines(settle, "LANES"),
+            expected,
+            "measure-settled's LANES must list every measure job as `job id=display name`; \
+             one missing is never waited for, and a misspelt name reads as `absent`"
+        );
+        assert!(
+            settle.contains("run: bash .github/scripts/settle-e2e-lanes.sh"),
+            "measure-settled must use the shared settle script"
+        );
+        let minutes = |block: &str, key: &str| -> u32 {
+            env_value(block, key)
+                .parse()
+                .unwrap_or_else(|_| panic!("{key} is a whole number of minutes"))
+        };
+        let queue = minutes(settle, "QUEUE_DEADLINE_MINUTES");
+        let hard = minutes(settle, "HARD_DEADLINE_MINUTES");
+        let lane_run = minutes(settle, "LANE_RUN_MINUTES");
+        let cap: u32 = job_scalar(settle, "timeout-minutes").parse().unwrap();
+        let longest = lanes
+            .iter()
+            .map(|(job, _)| {
+                job_scalar(job_block(&text, job), "timeout-minutes")
+                    .parse::<u32>()
+                    .unwrap_or_else(|_| panic!("`{job}` has a numeric timeout-minutes"))
+            })
+            .max()
+            .expect("at least one measure job");
+        assert!(
+            lane_run >= longest,
+            "LANE_RUN_MINUTES ({lane_run}) must cover the measure jobs' cap ({longest})"
+        );
+        assert!(
+            queue + longest <= hard,
+            "a job starting just inside the queue deadline ({queue}m) must finish \
+             ({longest}m) before the hard deadline ({hard}m)"
+        );
+        assert!(
+            hard < cap,
+            "the settle script's hard deadline ({hard}m) must come before its job's cap ({cap}m)"
+        );
+
+        let script = std::fs::read_to_string(repo_root().join(ITFT_SCRIPT))
+            .unwrap_or_else(|e| panic!("reading {ITFT_SCRIPT}: {e}"));
+        for (job, _) in &lanes {
+            let name = job_scalar(job_block(&text, job), "name");
+            assert!(
+                script.contains(&format!("lane=\"{job}\",\n"))
+                    && script.contains(&format!("lane_name=\"{name}\",\n")),
+                "{ITFT_SCRIPT}'s TARGETS has no target with lane=\"{job}\" and \
+                 lane_name=\"{name}\", so its results would never reach a column of the page"
+            );
+        }
+
+        let cancel = job_block(&text, "cancel-abandoned-measurements");
+        let mut others: Vec<String> = job_ids(&text)
+            .into_iter()
+            .filter(|job| job != "cancel-abandoned-measurements")
+            .filter(|job| !lanes.iter().any(|(lane, _)| lane == job))
+            .collect();
+        let mut needs = job_needs(cancel);
+        others.sort();
+        needs.sort();
+        assert_eq!(
+            needs, others,
+            "the canceller must need every job except the measure jobs it cancels"
+        );
+    }
+
+    /// A measure job that stops, is cancelled or times out must still upload
+    /// the record it last wrote, which names the step it was in; and it leaves
+    /// no token on the self-hosted host.
+    #[test]
+    fn every_install_to_first_token_measure_job_uploads_its_record_under_always() {
+        let text = read_workflow(ITFT_WORKFLOW);
+        for (job, _) in self_hosted_e2e_jobs(&text) {
+            let steps = job_steps(job_block(&text, &job))
+                .unwrap_or_else(|| panic!("measure job `{job}` has a `steps:` list"));
+            let uploads: Vec<&(String, String)> = steps
+                .iter()
+                .filter(|(_, step)| step_key(step, "uses").starts_with("actions/upload-artifact@"))
+                .collect();
+            assert_eq!(
+                uploads.len(),
+                1,
+                "measure job `{job}` must upload exactly one record artifact"
+            );
+            let (name, step) = uploads[0];
+            assert_eq!(
+                step_key(step, "if"),
+                "always()",
+                "measure job `{job}`'s upload step `{name}` must run under `if: always()`"
+            );
+            let (_, checkout) = steps
+                .iter()
+                .find(|(_, step)| step_key(step, "uses").starts_with("actions/checkout@"))
+                .unwrap_or_else(|| panic!("measure job `{job}` checks out the script"));
+            assert!(
+                checkout.contains("persist-credentials: false"),
+                "measure job `{job}` must not persist a token on the self-hosted host"
+            );
+        }
+    }
+
+    /// The measure jobs run on the same DevLab Dispatch pools as the per-PR
+    /// Strix lanes, as the workflow's comments and docs/ci-hardware-testing.md
+    /// say; nothing else pins that claim.
+    #[test]
+    fn install_to_first_token_measures_on_the_per_pr_strix_pools() {
+        let per_pr = read_workflow("e2e-selfhosted.yml");
+        let text = read_workflow(ITFT_WORKFLOW);
+        for (per_pr_job, measure_job) in [
+            ("e2e-gpu-strix-ubuntu", "measure-strix-ubuntu"),
+            ("e2e-gpu-strix-windows", "measure-strix-windows"),
+        ] {
+            let expected = runs_on_values(job_block(&per_pr, per_pr_job));
+            assert!(
+                expected
+                    .iter()
+                    .any(|value| value.contains("devlab-dispatch")),
+                "{per_pr_job} is on the DevLab Dispatch pool: {expected:?}"
+            );
+            assert_eq!(
+                runs_on_values(job_block(&text, measure_job)),
+                expected,
+                "{measure_job}'s runs-on must match {per_pr_job}'s exactly"
+            );
+        }
+    }
+
+    /// The direct entries of the mapping `{key}:` inside one step (`with:`,
+    /// `env:`), unquoted and without trailing comments.
+    fn step_mapping(step: &str, key: &str) -> BTreeMap<String, String> {
+        let lines: Vec<&str> = step.lines().collect();
+        let marker = format!("{key}:");
+        let mut entries = BTreeMap::new();
+        let Some(at) = lines.iter().position(|l| strip_comment(l).trim() == marker) else {
+            return entries;
+        };
+        let indent = indent_of(lines[at]);
+        for line in &lines[at + 1..] {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            if indent_of(line) <= indent {
+                break;
+            }
+            if indent_of(line) != indent + 2 {
+                continue;
+            }
+            if let Some((name, value)) = line.trim().split_once(':') {
+                entries.insert(
+                    name.trim().to_owned(),
+                    strip_quotes(strip_comment(value).trim()),
+                );
+            }
+        }
+        entries
+    }
+
+    /// The one step of `steps` that `uses:` an action starting with `action`.
+    fn only_step_using<'a>(steps: &'a [(String, String)], action: &str, job: &str) -> &'a str {
+        let found: Vec<&(String, String)> = steps
+            .iter()
+            .filter(|(_, step)| step_key(step, "uses").starts_with(action))
+            .collect();
+        assert_eq!(found.len(), 1, "`{job}` has exactly one `{action}` step");
+        &found[0].1
+    }
+
+    /// What the publisher reads is what the measure jobs write: each measure
+    /// job uploads the folder its `--out` record is in under a name the
+    /// download pattern matches, the publish job downloads into the folder it
+    /// hands the script, waits for the settle job and passes its lane results
+    /// through. Each link fails silently otherwise: the page would show every
+    /// platform as having left no record.
+    #[test]
+    fn install_to_first_token_publish_reads_what_the_measure_jobs_upload() {
+        let text = read_workflow(ITFT_WORKFLOW);
+        let publish = job_block(&text, "publish-wiki");
+        assert_eq!(
+            job_needs(publish),
+            ["measure-settled"],
+            "publish-wiki must need the settle job (and nothing else): without it, it \
+             publishes before any record exists and reads no lane results"
+        );
+        let steps = job_steps(publish).expect("publish-wiki has steps");
+        let download = step_mapping(
+            only_step_using(&steps, "actions/download-artifact@", "publish-wiki"),
+            "with",
+        );
+        let pattern = download
+            .get("pattern")
+            .expect("the download names a pattern");
+        let prefix = pattern
+            .strip_suffix('*')
+            .filter(|prefix| !prefix.contains(['*', '?', '[']))
+            .unwrap_or_else(|| panic!("the download pattern is `<prefix>*`, got `{pattern}`"));
+        let records = download.get("path").expect("the download names a path");
+
+        let (_, push) = steps
+            .iter()
+            .find(|(name, _)| name == "Push the page to the wiki")
+            .expect("publish-wiki has its push step");
+        assert_eq!(
+            step_env(push).get("LANE_RESULTS").map(String::as_str),
+            Some("${{ needs.measure-settled.outputs.lane_results }}"),
+            "the push step must hand the publisher the settle job's lane results"
+        );
+        assert_eq!(
+            step_env(push).get("RUN_URL").map(String::as_str),
+            Some(
+                "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            ),
+            "the push step must hand the publisher this run's URL"
+        );
+        let script = run_block(push)
+            .expect("the push step has a block-scalar run")
+            .join("\n");
+        let publish_call = normalized_whitespace(&script).replace("\\ ", "");
+        assert!(
+            publish_call.contains(&format!(
+                "scripts/install_to_first_token.py publish --wiki wiki --records {records} \
+                 --lane-results \"$LANE_RESULTS\" --run-url \"$RUN_URL\""
+            )),
+            "the publisher must read the downloaded folder `{records}` and the lane \
+             results: {publish_call}"
+        );
+
+        for (job, _) in self_hosted_e2e_jobs(&text) {
+            let steps = job_steps(job_block(&text, &job)).expect("measure job has steps");
+            let upload = step_mapping(
+                only_step_using(&steps, "actions/upload-artifact@", &job),
+                "with",
+            );
+            let name = upload.get("name").expect("the upload is named");
+            assert!(
+                name.starts_with(prefix),
+                "`{job}` uploads `{name}`, which the download pattern `{pattern}` misses"
+            );
+            let uploaded = upload
+                .get("path")
+                .expect("the upload names a path")
+                .trim_end_matches('/')
+                .to_owned();
+            let (_, measure) = steps
+                .iter()
+                .find(|(name, _)| name == "Measure install to first token")
+                .unwrap_or_else(|| panic!("`{job}` has its measure step"));
+            let command = normalized_whitespace(measure).replace('\\', "/");
+            let out = command
+                .split("--out ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or_else(|| panic!("`{job}`'s measure step passes --out"));
+            assert_eq!(
+                out.rsplit_once('/').map(|(dir, _)| dir),
+                Some(uploaded.as_str()),
+                "`{job}` writes its record to `{out}` but uploads `{uploaded}/`"
+            );
+        }
+    }
+
+    /// The self-test checks the script's commands against README.md, and
+    /// build-and-test runs it only for `heavy` changes, which a README-only
+    /// change is not; docs-build, gated on the `docs` category that holds
+    /// README.md (pinned by CATEGORY_SAMPLES), runs it for those.
+    #[test]
+    fn a_readme_change_runs_the_install_to_first_token_self_test() {
+        let ci = read_workflow("ci.yml");
+        let docs_build = job_block(&ci, "docs-build");
+        assert_eq!(
+            job_if(docs_build),
+            "github.event_name != 'workflow_dispatch' && needs.changes.outputs.docs == 'true'",
+            "docs-build is gated on the `docs` category, and on nothing looser"
+        );
+        let steps = job_steps(docs_build).expect("docs-build has steps");
+        assert!(
+            steps.iter().any(|(_, step)| {
+                step_key(step, "run") == "python3 scripts/install_to_first_token.py --self-test"
+                    && step_key(step, "if").is_empty()
+                    && step_key(step, "continue-on-error").is_empty()
+            }),
+            "docs-build must run the install-to-first-token self-test unconditionally and \
+             let it fail the job, or a README.md change that breaks its cross-check goes \
+             unchecked"
+        );
+    }
+
+    /// The measure jobs skip a pull request from a fork or from Dependabot,
+    /// with the pull-request terms e2e-selfhosted.yml's same-repository jobs use
+    /// (`e2e-gpu-queue`'s `if:`). A courtesy that keeps this workflow in line
+    /// with the e2e lanes, not the safeguard: a pull_request run uses the pull
+    /// request's own copy of the workflow. GitHub's approval setting for fork
+    /// runs is what keeps a fork's code off the self-hosted pool
+    /// (docs/ci-hardware-testing.md, "Fork safety").
+    #[test]
+    fn install_to_first_token_never_measures_a_fork_pull_request() {
+        let text = read_workflow(ITFT_WORKFLOW);
+        let lanes = self_hosted_e2e_jobs(&text);
+        assert!(!lanes.is_empty(), "{ITFT_WORKFLOW} has measure jobs");
+        for (job, _) in lanes {
+            assert_eq!(
+                job_if(job_block(&text, &job)),
+                "github.event_name != 'pull_request' || \
+                 (github.event.pull_request.head.repo.full_name == github.repository \
+                 && github.actor != 'dependabot[bot]')",
+                "`{job}` must skip a pull request whose head is not in this repository"
+            );
+        }
     }
 }

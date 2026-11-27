@@ -379,6 +379,10 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         run: python scripts/nightly_canary.py --self-test
 
+      - name: Install-to-first-token self-test
+        if: needs.changes.outputs.heavy == 'true'
+        run: python scripts/install_to_first_token.py --self-test
+
       - name: Issue triage self-test
         if: needs.changes.outputs.heavy == 'true'
         run: python scripts/triage_issue.py --self-test
@@ -863,6 +867,13 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
         run: python .\scripts\build_wheel.py --self-test
+
+      # Here as well as on Linux: the Windows measure job runs this script with
+      # the Windows paths, installer command and process handling.
+      - name: Install-to-first-token self-test
+        if: needs.changes.outputs.heavy == 'true'
+        shell: pwsh
+        run: python .\scripts\install_to_first_token.py --self-test
 
       - name: Pinned key consistency check
         if: needs.changes.outputs.heavy == 'true'
@@ -1723,6 +1734,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The install-to-first-token self-test holds the commands it runs to the
+      # README's installer one-liners and Quickstart. build-and-test runs it for
+      # `heavy` changes, a category README.md is not in; this job runs for every
+      # README.md change (the `docs` category), so a README edit that breaks the
+      # cross-check fails here. Stdlib only, so it needs no setup.
+      - name: Install-to-first-token self-test (README cross-check)
+        run: python3 scripts/install_to_first_token.py --self-test
 
       - name: Cache pip packages
         id: cache-pip
