@@ -1389,11 +1389,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             print!("{}", serve_summary::render_summary(&summary));
         } else {
             spinner.clear();
-            print_managed_launch_plain(
-                &report,
-                launched_key.as_deref(),
-                &crate::services_docs::launch_docs_rows(&paths, &report.service_id),
-            );
+            print_managed_launch_plain(&paths, &report, launched_key.as_deref());
         }
         return Ok(());
     }

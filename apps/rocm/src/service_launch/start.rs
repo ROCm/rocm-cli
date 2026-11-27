@@ -284,14 +284,16 @@ const fn announces_wait(wait_until_ready: bool, policy: &ServeStartupPolicy) -> 
 /// Reproduce the original plain, line-by-line managed-launch output. Used for
 /// non-interactive output (piped, CI, the chat assistant's `serve --managed`),
 /// where the animated summary is inappropriate. The interactive path renders the
-/// summary table via [`crate::serve_summary`] instead.
+/// summary table via [`crate::serve_summary`] instead. The `docs` rows are
+/// the ones that table shows, from [`crate::services_docs::launch_docs_rows`].
 pub(crate) fn print_managed_launch_plain(
+    paths: &rocm_core::AppPaths,
     report: &ManagedLaunchReport,
     endpoint_api_key: Option<&str>,
-    docs_rows: &[(&str, String)],
 ) {
+    let docs_rows = crate::services_docs::launch_docs_rows(paths, &report.service_id);
     let print_docs_rows = || {
-        for (label, value) in docs_rows {
+        for (label, value) in &docs_rows {
             println!("  {label}: {value}");
         }
     };
