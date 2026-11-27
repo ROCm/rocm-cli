@@ -291,7 +291,17 @@ Follow these steps:
 
    - `active_runtime_status`: `ready` means a managed ROCm runtime is already
      active, so you can skip step 3. `unset` means no managed ROCm runtime is
-     installed yet, so continue with step 3.
+     active yet, so continue with step 3. Any other value means a runtime is
+     recorded but can't be used:
+     - `unusable (<reason>)` gives the reason the runtime fails ROCm CLI's
+       check. Continue with step 3 to install a runtime that replaces it.
+     - `missing_manifest` means the manifest of the configured runtime is
+       missing. Continue with step 3 to install a runtime that replaces it.
+     - `ambiguous_runtime_id` means the default runtime ID matches more than one
+       installed runtime. Run `rocm runtimes activate <runtime_key>` with one of
+       the keys on the `active_runtime_matches` line.
+
+     `rocm runtimes list` shows each installed runtime and its status.
    - `effective_default_engine`: `lemonade` or `vllm`. The engine decides which
      model you serve in step 4.
 
