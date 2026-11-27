@@ -2552,7 +2552,7 @@ Lemonade copies ROCm CLI keeps (ROCMAI-825), all on the mock lane:
   full, as `-10` does. It checks that the install says the active ROCm SDK is
   offered to Lemonade and that no root is staged, because Lemonade accepts that
   SDK root as it is. It runs only on the Windows lane; the Linux mock lane skips it.
-- `lemonade-installs-13` plants a tree of the pinned Lemonade larger than the
+- `lemonade-installs-13` (Linux) plants a tree of the pinned Lemonade larger than the
   refusal threshold in the data folder, reports a nearly full drive and
   reinstalls. It checks the reinstall is refused (the old copy's space does not
   count while the new one is extracted beside it) and that every file of the
