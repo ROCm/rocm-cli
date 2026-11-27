@@ -25,14 +25,14 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 syn.workspace = true
 toml = "1.1"
-
-# `cargo xtask package` builds `.tar.gz` on Unix and `.zip` on Windows, so each
-# archive backend is pulled in only for the platform that emits that format.
-[target.'cfg(not(windows))'.dependencies]
+# `cargo xtask package` builds `.tar.gz` on Unix and `.zip` on Windows. Both
+# archive backends are dependencies on every platform, so both writers in
+# `src/package/archive.rs` are compiled, linted and tested on Linux and on
+# Windows; a writer built only for the platform that ships its format would
+# reach the compiler on that platform alone. `rocm-engine-lemonade` already
+# depends on all three on every platform, so the workspace gains no crate.
 flate2 = "1.1"
 tar = "0.4"
-
-[target.'cfg(windows)'.dependencies]
 # Narrow to the deflate backend only; the default `zip` features pull in several
 # extra compression codecs the bundle does not need.
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
