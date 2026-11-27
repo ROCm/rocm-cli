@@ -76,7 +76,7 @@ pub mod windows_driver;
 pub use amd_smi::{amd_smi_json, device_readable_bounded, resolve_amd_smi_binary};
 pub use anthropic_endpoint::{
     ANTHROPIC_ENDPOINT_MODE_STATE_KEY, ANTHROPIC_ENDPOINT_URL_STATE_KEY, AnthropicEndpointMode,
-    anthropic_endpoint_ready, wait_for_published_anthropic_endpoint,
+    anthropic_endpoint_ready, publish_anthropic_endpoint, wait_for_published_anthropic_endpoint,
 };
 pub use automation::{
     AuditEventRecord, AutomationEventRecord, AutomationProposalRecord, AutomationRuntimeState,
@@ -126,7 +126,10 @@ pub use download::{
     download_file_streaming, download_file_streaming_with_progress, download_file_to_path,
     download_file_to_path_with_progress,
 };
-pub use endpoint_key::{endpoint_api_key_has_forbidden_chars, generate_endpoint_api_key};
+pub use endpoint_key::{
+    ServiceStart, endpoint_api_key_has_forbidden_chars, ensure_public_service_has_endpoint_key,
+    generate_endpoint_api_key, is_public_bind_host,
+};
 pub use endpoint_readiness::{
     EndpointReadiness, EndpointReadinessOutcome, INFERENCE_PROBE_TIMEOUT,
     JSON_STATE_LOCK_FILE_NAME, JsonStateFileRefused, JsonStateRefusal, SERVE_STARTUP_DEADLINE,
@@ -138,9 +141,15 @@ pub use examine::{
     Examination, FrameworkProbe, WSL_PLATFORM_NOTE, gfx_is_apu_family, probe_wsl_distro_from_host,
 };
 pub use fix::{
-    CATALOG_CONTRACT_VERSION, CatalogManifest, DRY_RUN_NOTICE, FixOptions, ManifestEntry,
-    ManifestPlatform, NON_INTERACTIVE_REFUSAL, apply as apply_fix, catalog_manifest,
-    catalog_manifest_json, exit as fix_exit, fix_plan_text, list_recipes as list_fix_recipes,
+    CATALOG_CONTRACT_VERSION, CatalogManifest, DRY_RUN_NOTICE, FixOptions, FixPreview,
+    ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL, apply as apply_fix, catalog_manifest,
+    catalog_manifest_json, exit as fix_exit, fix_plan_text, fix_preview_text,
+    list_recipes as list_fix_recipes,
+};
+pub use gfx_target::{
+    GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,
+    VULKAN_UNCONFIRMED_NEXT_STEP, VULKAN_UNCONFIRMED_NEXT_STEP_WITH_DISPLAY_DRIVER,
+    gpu_support_level, gpu_support_level_for_examine, gpu_support_level_for_host_gpu,
 };
 pub use gfx_target::{
     extract_first_gfx_token, gfx_target_has_no_rocm_build, known_therock_families,
@@ -149,12 +158,13 @@ pub use gfx_target::{
 pub use hardware_root::host_path;
 pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DriverSummary, ExamineSummary, HostGpuSummary, WSL_ROCDXG_READY, WindowsGpuListing,
-    WslHostDriverProbe, WslSummary, default_engine_for_host, default_engine_for_platform,
-    detect_gpu_driver_version, detect_host_gfx_target, detect_host_gpu_diagnostics,
-    detect_host_gpu_summary, detect_host_unified_memory_gib, detect_system_ram_gib,
-    has_usable_amd_gpu, is_amdgpu_device, is_wsl_host, preferred_serve_engine_for_host_gpu_summary,
-    usable_amd_gpu_indices, windows_amd_gpu_listing,
+    DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice, VulkanEvidence, VulkanStatus,
+    VulkanSupport, WSL_ROCDXG_READY, WindowsGpuListing, WslHostDriverProbe, WslSummary,
+    default_engine_for_host, default_engine_for_platform, detect_gpu_driver_version,
+    detect_host_gfx_target, detect_host_gpu_diagnostics, detect_host_gpu_summary,
+    detect_host_unified_memory_gib, detect_system_ram_gib, detect_vulkan_support,
+    has_usable_amd_gpu, is_amdgpu_device, is_wsl_host, pinned_gpu_name,
+    preferred_serve_engine_for_host_gpu_summary, usable_amd_gpu_indices, windows_amd_gpu_listing,
 };
 #[cfg(any(target_os = "linux", test))]
 use host_gpu::{KfdGpuNode, kfd_gpu_nodes_in};
