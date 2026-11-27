@@ -210,6 +210,12 @@ The WSL entries, in the order a broken stack usually reveals them:
 | `fix-wsl-5-distro-too-old` | The distro release is below the floor in the [prerequisites](#prerequisites) above |
 | `fix-wsl-6-host-driver-too-old` | The distro-side plumbing is complete but the Windows host driver is missing or too old |
 
+Every entry above except `fix-wsl-5-distro-too-old` means nothing in the distro
+can reach the GPU, so when one of them clears the match threshold it is listed
+before any other finding, including one that scores higher, such as
+`fix-19-shm-too-small` in a container started without `/dev/dxg`, and the
+closing line names the first one listed.
+
 Nine entries that are not WSL-specific also run on WSL: `fix-1-arch`,
 `fix-2-unset-override`, `fix-6-path`, `fix-8-wheel-rocm`, `fix-16-vllm-oom`,
 `fix-17-torch-dlpack`, `fix-18-comgr-conflict`, `fix-19-shm-too-small`, and
@@ -222,11 +228,16 @@ read nothing from the environment or the ROCm install. `fix-18-comgr-conflict` a
 [Diagnose a distro from Windows](#diagnose-a-distro-from-windows) later in this
 section).
 
-`fix-19-shm-too-small` is not a WSL entry, but WSL2 ships the same 64 MiB `/dev/shm` a container does, and a
-serving workload needs gigabytes of it. It reports below 1 GiB, so a WSL2 user
-can meet it on an otherwise healthy stack. Its guidance names the container and
-bare-metal cases; under WSL2 the remedy is the host one, remounting `/dev/shm`
-larger and adding the matching `/etc/fstab` line inside the distro.
+`fix-19-shm-too-small` is not a WSL entry. WSL2 mounts `/dev/shm` with no size
+limit of its own, so it gets half the VM's memory, which on a VM of ordinary
+size is well above the 1 GiB the entry reports below. It fires on WSL2 only
+when the allowance is under 1 GiB: inside a container running in the distro
+(Docker's default is 64 MiB), after a remount, or in a VM given about 2 GB or
+less in `.wslconfig` (`/dev/shm` is half the memory the kernel reports, and the
+kernel keeps part of what the VM is given for itself). Its guidance names the
+container and bare-metal cases; outside a container, under WSL2 the remedy is
+the host one, remounting `/dev/shm` larger and adding the matching
+`/etc/fstab` line inside the distro.
 
 `fix-18-comgr-conflict` also applies on WSL2: a wheel copy and a system copy of
 the code object manager library collide there exactly as they do on bare

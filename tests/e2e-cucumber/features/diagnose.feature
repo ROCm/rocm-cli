@@ -1324,3 +1324,164 @@ Feature: Diagnosing failures and listing fixes
     When the user asks the CLI whether that file would run at 2048 tokens with a q8_0 KV cache, in human-readable form
     Then the text report compares the estimate with the shared pool's ceiling and says the pool is shared
     And the report is labelled an estimate, or undetermined with the figures, and is never ready or blocked
+
+  # WSL2 mounts /dev/shm with no size limit of its own, so it gets the kernel's
+  # default of half the VM's memory -- not the 64 MB a container starts with.
+  # The CLI and the docs used to say WSL2 ships that container default, which
+  # sent a WSL user who read the fix looking for a shortage their machine did
+  # not have. The check itself always read the measured size. What this checks
+  # is that the diagnosis agrees with the machine in front of it, and that the
+  # reason the fix prints says only one thing about WSL2, the pinned sentence
+  # that it gives /dev/shm half the VM's memory -- a wording pin; the first
+  # step's measurement is what shows that sentence true of this machine. The
+  # fix is still offered on WSL2, because a container in the distro, a small
+  # VM or a remount can shrink the allowance; the unit test
+  # `on_wsl2_the_shm_finding_follows_the_measured_allowance_not_a_container_default`
+  # holds that a shrunk allowance there is still reported.
+  #
+  # @requires-wsl, not @requires-os:linux: the premise is WSL2's own default, and
+  # a bare-metal lane would be asserting something about a different platform.
+  # The first step measures the allowance and the VM's memory itself, and fails
+  # with both figures when the allowance is not about half the memory (a
+  # remount) or is under 1 GiB (a VM given about 2 GB or less), so such a lane
+  # says why.
+  @id:diagnose-wsl-usual-shared-memory-is-not-reported-short @requires-wsl
+  Scenario: diagnose-88 - A WSL machine with its usual shared memory is not told it is short, and the fix explains what WSL2 gives it
+    Given a WSL machine whose shared memory is the usual half of its memory
+    When the user asks for a diagnosis without pasting an error, in machine-readable form
+    Then the shared memory allowance is not reported as too small
+    When the user asks the CLI to apply the fix for a shared memory allowance that is too small
+    Then the CLI explains that it will not make the change itself
+    And nothing on the machine is changed
+    And this machine's shared memory allowance is what it was
+    And the reason the fix gives says WSL2 normally gives half the VM's memory
+
+  # `rocm diagnose --help` tells a user who has hit no failure that the command
+  # is for them too: with no `--symptom` it reports what it finds on the
+  # machine as it is, and a diagnosis applies no fix and installs nothing. The
+  # help line alone would only pin the wording, so the same scenario holds the
+  # command to both halves of it. The machine carries the unneeded GPU override
+  # diagnose-62 plants, a misconfiguration every lane reads from the
+  # environment, so a diagnosis with nothing pasted has something to find on
+  # Linux, Windows and WSL alike. "Installs nothing" is checked as what the CLI
+  # owns: its settings and data folders, where a saved setting or an installed
+  # runtime would land, are compared file by file before and after. The cache
+  # folder is left out, because CI shares it between scenarios running at once,
+  # and so is the CLI's own log, which every command opens.
+  # Changes outside the CLI's folders are not observed here. What keeps a
+  # diagnosis from applying a fix is that `rocm_core::apply_fix` has one
+  # caller, `fix` in apps/rocm/src/diagnose_cmd.rs, which only `rocm fix`
+  # dispatches to (diagnose-08 holds that a fix asks first).
+  @id:diagnose-runs-before-a-failure-and-installs-nothing
+  Scenario: diagnose-89 - A user who has hit no failure is told to diagnose anyway, and the diagnosis finds a misconfiguration and installs nothing
+    Given a machine with a known misconfiguration in its environment
+    When the user asks how to diagnose this machine
+    Then the help says the machine can be diagnosed before anything has failed, and that only a fix changes it
+    When the user diagnoses the machine without describing a failure
+    Then the misconfiguration on the machine is reported, with a fix to apply
+    And the CLI's own settings and installs are left as they were
+
+  # A container on WSL that was started without the GPU device cannot reach the
+  # GPU at all, and until that is put right nothing the report says about the
+  # workload can be tried. The pasted out-of-memory error scores far higher,
+  # though, and the report used to rank it first and close with "Next step:
+  # run `rocm fix fix-16-vllm-oom`", sending the user to tune memory on a GPU
+  # their container cannot see (ROCMAI-785).
+  #
+  # The machine is planted: a host root whose kernel string reads as WSL2, with
+  # a docker marker and no `/dev/dxg`, which every Linux lane can stand up.
+  # The report the ticket came from had a 64 MiB `/dev/shm` outranking the
+  # missing device instead, and that shape cannot be planted: `/dev/shm` is
+  # measured from this process's own mount, deliberately not through the host
+  # root (`hardware_root.rs`). The out-of-memory finding stands in for it as the
+  # higher-scoring finding, and being HIGH it also reaches the closing line's
+  # "Next step" branch, which the shared-memory one would not. The
+  # shared-memory host is pinned in rocm-core by
+  # `in_a_docker_container_on_wsl_without_a_gpu_the_missing_device_ranks_first`.
+  @id:diagnose-a-gpu-the-program-cannot-reach-is-ranked-first @requires-os:linux
+  Scenario: diagnose-90 - A GPU the program cannot reach is ranked first and named as the next step
+    Given a container on a WSL machine that was started without the GPU
+    And a user whose vLLM server ran out of GPU memory
+    When the user asks the CLI to diagnose that symptom on that machine
+    Then the cause ranked first is that the GPU is not exposed to the container, above the out-of-memory finding that scores higher
+    And the closing advice names that cause, and the CLI accepts the fix it names on that machine
+
+  # The host the pool read exists for, and the one none of diagnose-81 to
+  # diagnose-87 describes: a machine where nothing reports the GPU's memory at
+  # all. That is a Windows laptop whose integrated GPU has no ROCm build --
+  # `amd-smi` ships inside the SDK, so an unsupported part has no telemetry to
+  # read a carve-out from. Such a host used to be told "the GPU memory on this
+  # host could not be read", with a plan whose one step was to run the telemetry
+  # it does not have; every one of those machines got the same dead end.
+  #
+  # The pool the GPU shares is a different counter and is readable without any
+  # of that, and the kernel topology still names the part, which is what says
+  # the pool belongs to a GPU that allocates from it rather than to a discrete
+  # card beside it. So the answer is a verdict against the pool, as on any other
+  # integrated GPU.
+  #
+  # Simulated as the same APU and the same 60 GiB pool diagnose-81 plants, with
+  # every VRAM counter taken away: that is the Linux spelling of the shape, so
+  # it runs on lanes that have no Windows APU. Linux-gated for the reason
+  # diagnose-81 is -- the simulation seam re-roots Linux paths only.
+  @id:diagnose-model-an-apu-with-no-memory-telemetry-is-still-measured @requires-os:linux
+  Scenario: diagnose-91 - An integrated GPU whose memory nothing reports is still judged on the pool it shares
+    Given a machine whose only GPU shares system memory and reports no memory telemetry
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the memory the answer was reached against is the pool the GPU shares
+    And the model is reported as degraded, because the pool is shared rather than set aside
+
+  # A device the user can already read and write is not a group-membership
+  # problem, whatever groups the user is in. The render-group cause only ever
+  # added score for missing groups, so it was offered here, with a closing
+  # "run `rocm fix fix-4-render-group`" directive asking for sudo and a
+  # re-login. A pasted permission error on the device still raises it; that
+  # half is unit tested (`a_kfd_permission_symptom_still_raises_it_on_a_writable_device`
+  # in crates/rocm-core/src/diagnose/linux.rs).
+  #
+  # The host is simulated like diagnose-40's: a `/dev/kfd` planted under the
+  # scenario's own root, and stand-in `stat`, `id` and `getent` ahead of the
+  # real ones, so the device's mode and owner, the user's groups and the groups
+  # the host has are the scenario's on every lane. The Then step first checks
+  # that the CLI's own inspection sees the device as writable by a user in no
+  # GPU group, the state that used to raise the cause. Not `@requires-bare-metal`:
+  # with the planted root a WSL2 lane examines the simulated machine, as it
+  # does in diagnose-40.
+  @id:diagnose-render-group-not-offered-for-a-writable-device @requires-os:linux
+  Scenario: diagnose-92 - A GPU device the user can already open is not diagnosed as a group-membership problem
+    Given a machine whose GPU compute device every user can read and write, with the user in no GPU group
+    When the user asks the CLI to diagnose the machine, in machine-readable form
+    Then adding the user to a GPU group is not offered as a cause
+
+  # `rocm diagnose` printed a `usermod` line built from the device's owning
+  # group (`video,video` here) while `rocm fix fix-4-render-group` ran its own
+  # hard-coded `render,video`, so the user approved one command and got another.
+  # Both now come from one resolver, which names only groups the host has. The
+  # device belongs to `video`, not the usual `render`, which is where the two
+  # used to differ. Simulated as in diagnose-92; the preview runs nothing, and
+  # the stand-in `sudo` and `usermod` would only record and fail if it did.
+  @id:diagnose-and-fix-propose-the-same-groups @requires-os:linux
+  Scenario: diagnose-93 - The diagnosis and the fix it names propose adding the user to the same groups
+    Given a machine whose GPU compute device belongs to the video group, which the user is not in
+    When the user compares the diagnosis with a preview of the fix it names
+    Then both propose adding the user to the device's own group, once, in the same command
+
+  # A proposed remedy has to name a group that exists on the machine. When the
+  # device belongs to a group the local group database does not name, `stat`
+  # answers the literal `UNKNOWN`, and the diagnosis used to print that lookup
+  # failure as a group the user could join. Fixed by #302 (EAI-8240): the
+  # lookup failure now falls back to `render`. This guards the fix.
+  #
+  # The device is a plain file under a simulated host root and a stand-in `stat`
+  # answers for it, and a stand-in `getent` holds the machine's group database
+  # (`render` and `video`), so neither the lane's own groups nor its GPU matter:
+  # this runs on every Linux lane, GPU or not -- WSL2
+  # included, as `@requires-os:linux` matches a host whose `os_family` is
+  # `linux` and WSL2's is. Every `rocm` call in the scenario carries the planted
+  # host root.
+  @id:diagnose-commands-name-a-real-group @requires-os:linux
+  Scenario: diagnose-94 - Every group named in a diagnosis is one the machine recognises
+    Given a machine whose GPU device belongs to a group the machine cannot name
+    When the user diagnoses a device-permission failure on that machine
+    Then every group named in the remedy exists on the machine

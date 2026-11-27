@@ -383,9 +383,45 @@ checks, which cannot be made anywhere else:
 
 - `rocm examine` shows `detected_gfx_target: gfx90c` with an empty
   `compatible_therock_family`, plus a `rocm_support` line saying the GPU is
-  detected but not supported by ROCm and that the Vulkan backend can still be
-  used. A `<unknown>` target, or a missing `rocm_support` line, means detection
-  regressed.
+  detected but not supported by ROCm. A `<unknown>` target, or a missing
+  `rocm_support` line, means detection regressed. That line is printed on
+  **every** host, at one of five levels — ROCm/HIP-supported, Vulkan-only,
+  Vulkan-unconfirmed, no-GPU-backend, or unknown — so on a supported card or a
+  machine with no GPU it must still be there, saying the level that host's
+  hardware implies rather than being absent.
+
+  Which of the three middle levels this machine gets is **not** decided by the
+  gfx table: `rocm examine` probes for a Vulkan driver, so the answer depends on
+  what is installed. This is the check that cannot be made in CI, because no
+  lane has this silicon. Walk it in both directions:
+
+  - With the AMD display driver (Windows) or Mesa RADV (Linux) installed, the
+    line says models can still run through Vulkan and **names the driver**, and
+    `rocm examine --json` shows `summary.vulkan.status` as `available` with the
+    device under `summary.vulkan.devices`. Then actually run
+    `rocm serve <model> --engine lemonade` — the point of the claim is that it
+    is true, and this is the only place it can be confirmed against real
+    hardware.
+  - With the driver removed but `vulkaninfo` still installed, expect the
+    *could-not-confirm* wording on Linux rather than a confirmed absence, and it
+    must **not** still name a driver. This is the known gap recorded on
+    examine-62, measured rather than assumed: a real `vulkaninfo` with no
+    reachable driver prints "Found no drivers!" and exits **1**, and the probe
+    counts only an exit-0 run as having answered, so the host is classed
+    inconclusive. Telling "no drivers" apart from "the tool is broken" needs the
+    loader's own message, which the shared capture discards. Seeing "could not
+    confirm" here is correct, not a regression.
+  - With neither installed, the line says the check could not be made — the same
+    level as the bullet above — and tells you to install a Vulkan driver, while
+    pointing at running `vulkaninfo` yourself to see what it reports. It must
+    **not** say the driver is absent, and it must **not** tell you to *install*
+    `vulkaninfo`: on the host above, that tool is already there, so that advice
+    could never clear the state. The absence claim is the Windows-laptop case
+    ROCMAI-550 came from, and declaring absence there is the regression
+    `VulkanUnconfirmed` exists to prevent.
+
+  A software rasteriser (`lavapipe`, `swiftshader`) must never be reported as a
+  GPU path in any of the three.
 - A plain `rocm install sdk`, with no `--family`, gives the same refusal with
   the wording for a *detected* GPU rather than a requested one.
 - `rocm diagnose` reports `info-20-gpu-no-rocm-support`, naming `gfx90c` and
@@ -488,12 +524,28 @@ Lemonade is the default local assistant/server engine. Serve a small assistant
 model with the managed runtime:
 
 ```powershell
-rocm serve qwen --engine lemonade --device gpu_required --foreground --port 11435
+rocm serve qwen --engine lemonade --device gpu_required --port 11435
 ```
 
 Expected result:
 
-- The engine uses its selected supported GPU backend, ROCm or Vulkan.
+- The engine uses its selected supported GPU backend, ROCm or Vulkan. The
+  deployment summary's `device:` row is the engine's own account of the backend
+  it was launched on (Lemonade reads back the `backend_requested` it recorded),
+  so check it by reading that row rather than inferring it from the absence of a
+  fallback warning. Every engine reports it in the same
+  `<backend> [gpu <n>] [(<gpu name>)]` shape — so expect something like
+  `rocm gpu 0 (AMD Instinct MI300X)`, with the ordinal omitted when the launch
+  pinned none (no `--gpu`, nothing recorded in the engine's `gpu_indices`) and
+  the name omitted when the host probe could not read one or the machine has
+  more than one AMD GPU (where naming one could name the wrong one). `rocm
+  services` shows the same `device` while it runs. The first word is the half
+  that decides this check.
+- The whole `device:` row may be missing from the deployment summary, and that
+  is not a failure of this check: the engine reports no device until it has
+  verified it can serve, which a model still loading its weights has not. Run
+  `rocm services list` and read the row there instead — the check is on what the
+  row says, not on which surface said it first.
 - The run does not fall back to CPU, and does not select a stale ROCm binary
   when the installed runtime selects Vulkan.
 - If the GPU cannot be used, the command fails with a clear error.
@@ -516,9 +568,16 @@ in `MSVCP140.dll`), the Visual C++ runtime on the machine is probably older than
 fix-21-msvc-redist-outdated` prints the update plan and changes nothing. After
 the update, restart Lemonade and repeat the serve command above.
 
-With that foreground server stopped, check that a catalogued recipe reaches
-Lemonade with a build it can load, from a short name alone — no `--engine`, no
-quantization variant typed by hand:
+That server is in the background — `rocm serve` returns to the shell once it is
+ready — so stop it before continuing, or it keeps the GPU and port 11435:
+
+```powershell
+rocm services stop <service-id> --yes
+```
+
+With it stopped, check that a catalogued recipe reaches Lemonade with a build
+it can load, from a short name alone — no `--engine`, no quantization variant
+typed by hand:
 
 ```powershell
 rocm serve qwen-small --managed
@@ -2207,6 +2266,19 @@ Expected result:
   (scenario `lifecycle-34`).
 - With `rocm uninstall --keep-binaries`, the review says the `PATH` change and
   fish completions stay too, and they do (scenario `lifecycle-25`).
+- Run from a Python environment (a `pyvenv.cfg` at the environment's root, or a
+  `RECORD` in its `site-packages` listing the executable, as `pip`, `pipx` and
+  `uv tool` leave), `rocm uninstall --dry-run` says `binary removal skipped
+  because <path> sits in a Python environment` and names `pip uninstall
+  rocm-cli`, `pipx uninstall rocm-cli` and `uv tool uninstall rocm-cli`. No
+  binary and no `PATH` change is planned, and `--force-dev-binaries` does not
+  change that (scenario `uninstall-26`). The same binary in an ordinary install
+  folder is still planned for removal (scenario `uninstall-27`). To check it by
+  hand, `python -m venv /tmp/v`, copy `rocm` and `rocmd` into `/tmp/v/bin`
+  (`Scripts` on Windows) and run
+  `/tmp/v/bin/rocm uninstall --dry-run --keep-config --keep-data --keep-cache`.
+  A Windows `pipx` or `uv tool` launcher copied to a folder with no Python
+  environment around it is not recognised ([release-trust.md](release-trust.md)).
 - On a home folder ROCm CLI never touched, the dry run says
   `Nothing managed by rocm-cli would be removed.` and leaves the home folder
   empty (scenario `uninstall-06`): run
@@ -2428,8 +2500,10 @@ Expected result:
   hundred MiB at best. That is one model on one card, not a bound; a different
   model, GPU or build can land elsewhere. At a size well above what loads, the
   report should say `does not fit` and list what would make it fit.
-- `rocm serve` is unchanged: it takes no context-size option, and the report
-  names llama.cpp's options only as llama.cpp's.
+- `rocm serve` still takes no context-size option, and the report names
+  llama.cpp's options only as llama.cpp's. On an integrated GPU the serve itself
+  does choose a window — see the `Context window:` check below — so the size the
+  report estimated and the size the model is served with need not agree.
 
 Also check the refusals: `owner/repo` with no `:QUANT` reads nothing and, with a
 `--context-size`, says a quantization is needed; a repository that does not
@@ -2510,6 +2584,27 @@ HSA_OVERRIDE_GFX_VERSION=11.0.0 rocm diagnose --json
 The e2e scenarios `diagnose-62`, `diagnose-63` and `diagnose-64` run these three
 checks on every lane.
 
+### 15a. A GPU the container cannot reach ranks first
+
+On WSL2 with Docker, start a container without the GPU device, which also
+leaves it Docker's default 64 MiB `/dev/shm`, and diagnose from inside it with
+a Linux `rocm` binary mounted in:
+
+```bash
+docker run --rm -v "$(command -v rocm)":/usr/local/bin/rocm:ro ubuntu:24.04 rocm diagnose
+```
+
+- `#1` is `fix-wsl-1-gpu-not-exposed`, whose evidence says this is a container
+  that was not given `/dev/dxg`, even though `fix-19-shm-too-small` below it
+  scores higher.
+- The closing line tells you to run `rocm fix fix-wsl-1-gpu-not-exposed` and
+  calls it the top-ranked cause; it does not name the shared-memory fix. Before
+  ROCMAI-785 both the ranking and that line put `fix-19-shm-too-small` first.
+
+The e2e scenario `diagnose-90` runs the ranking on a planted host on every
+Linux lane, with a pasted out-of-memory error as the higher-scoring finding,
+because a planted host cannot shrink `/dev/shm`.
+
 ## 16. Dashboard Chat With A Small-Context Local Model
 
 Needs a local OpenAI-compatible endpoint serving a model with a small context
@@ -2545,12 +2640,26 @@ Expected result:
   The model's answer should say the output was partial and point at running the
   command in a terminal — it must not present a cut list as a complete one.
 
-- To see the overflow message, point the Chat tab at a model with a very small
-  context (serve one with `--ctx-size 2048`) and ask the same question. The
-  transcript should read `A ROCm check returned more text than this model can
-  read (N of M tokens). Try a more specific question, or a model with a larger
-  context.` — and `rocm-cli.log` should still carry the provider's own body
-  with `exceed_context_size_error` in it.
+- To see the overflow message, point the Chat tab at an endpoint with a very
+  small context (for example a `llama-server --ctx-size 2048` serving any small
+  GGUF) and send any message. The transcript should read `This request is
+  larger than the model's context window (N of M tokens). The assistant's
+  built-in instructions and any long ROCm check result both count toward it.
+  Try a more specific question, or use a model served with a larger context.`
+  — and `rocm-cli.log` should still carry the provider's own body with
+  `exceed_context_size_error` in it.
+
+- To see the context chosen on an integrated GPU (a Ryzen 4000/5000 laptop on
+  Windows, whose Vega iGPU has no ROCm build, is the case it was written for),
+  serve the built-in assistant (`rocm serve Qwen3-4B-Instruct-2507-GGUF`) and
+  read the service log from `rocm services logs <service-id>`. It should show
+  `Context window: N tokens, chosen from the model file and the X GiB of memory
+  this integrated GPU shares with the operating system.` (N a multiple of 256,
+  no more than 32768, and above the roughly 4,400 tokens the Chat tab's own
+  prompt takes), followed by Lemonade's `n_ctx_slot = N` with the same N, not the
+  4096 it picks when it cannot read memory. A plain greeting in the Chat tab
+  should get an answer rather than the overflow message. On a host with a
+  discrete GPU the `Context window:` line must be absent.
 
 ## 17. Serve Smoke Test Failure
 
@@ -2606,14 +2715,18 @@ them by hand on a release build.
 
 Linux, a helper that never finishes. Stand a hanging `sudo` in for the real
 one, on a `PATH` that holds nothing else (so the run is not as root and changes
-no group):
+no group). The fix reads the owner of `/dev/kfd` and the host's groups before it
+runs anything, so `stat` and `getent` stand-ins answer `render`, and `render`
+and `video`:
 
 ```bash
 ROCM=$(command -v rocm)
 FAKE=$(mktemp -d)
 printf '#!/bin/sh\nexec /bin/sleep 600\n' > "$FAKE/sudo"
 printf '#!/bin/sh\nexit 1\n' > "$FAKE/usermod"
-chmod +x "$FAKE/sudo" "$FAKE/usermod"
+printf '#!/bin/sh\necho "crw-rw----|root|render"\n' > "$FAKE/stat"
+printf '#!/bin/sh\necho render:x:110:\necho video:x:44:\n' > "$FAKE/getent"
+chmod +x "$FAKE/sudo" "$FAKE/usermod" "$FAKE/stat" "$FAKE/getent"
 PATH="$FAKE" "$ROCM" fix fix-4-render-group --yes; echo "exit $?"
 ```
 
@@ -2625,6 +2738,22 @@ Expected result:
 - The exit code is 4. Nothing says `NOT changed`, and there is no
   `Added <user> to render,video.` line.
 - `pgrep -f 'sleep 600'` finds nothing afterwards.
+
+Linux, no group to name. Make `stat` answer `UNKNOWN` (a group with no name)
+and take `render` out of the `getent` stand-in, then preview the fix:
+
+```bash
+printf '#!/bin/sh\necho "crw-rw----|root|UNKNOWN"\n' > "$FAKE/stat"
+printf '#!/bin/sh\necho video:x:44:\nexit 2\n' > "$FAKE/getent"
+PATH="$FAKE" "$ROCM" fix fix-4-render-group --dry-run; echo "exit $?"
+```
+
+Expected result: there is no `Will run:` line, stderr says ``No group to add
+<user> to: /dev/kfd is owned by 'UNKNOWN', which is not a group name, and the
+host has no 'render' group. Nothing was changed.``, and the exit code is 3.
+With the `getent` stand-in removed, stderr instead says ``Could not read the
+current group database: getent could not be started: it was not found; nothing
+was changed.`` and the exit code is 4.
 
 Windows, a read that fails. In a PowerShell window, empty `PATH` for that window
 only and start `rocm.exe` by its full path:

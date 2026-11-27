@@ -139,6 +139,12 @@ pub struct Fix {
     pub needs: Option<String>,
     pub notes: Vec<String>,
     pub verify: String,
+    /// The host cannot take this fix as it stands, so `rocm fix <fix_id>` will
+    /// say why and change nothing (fix-4 when no group can be named). Not
+    /// serialized: it only steers `take_applicability_from_the_catalog`, which
+    /// then reports the class and `auto_applicable` the CLI will honour.
+    #[serde(skip)]
+    pub unavailable_here: bool,
 }
 
 /// A single scored match against the failure-mode catalog.
@@ -180,7 +186,11 @@ pub struct Route {
 /// The full diagnosis output (mirrors `diagnose.py --json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnoseReport {
-    /// All nonzero-score diagnoses, highest score first.
+    /// All nonzero-score diagnoses, ranked: those that cleared
+    /// [`MIN_SCORE_FOR_MATCH`] first, a finding that the process has no working
+    /// path to the GPU ahead of the others, each group by score descending; then
+    /// the rest by score descending. `run_all_checks` in `diagnose/catalog.rs`
+    /// sorts it, from each entry's `Precedence` there.
     ///
     /// Every checker that fired at all lands here, including ones scoring below
     /// [`MIN_SCORE_FOR_MATCH`] — so a non-empty `matched` does NOT mean a cause
