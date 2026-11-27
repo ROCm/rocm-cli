@@ -51,7 +51,8 @@ use super::super::version::{
     ParsedVersion, compare_version_strings, is_stable_runtime_version, parse_version,
 };
 use super::next_hint::{
-    NextLayoutRecovery, RecoveryFormat, VersionUnsatisfied, wheel_resolution_failure_context,
+    NextLayoutRecovery, RecoveryFormat, ReleaseListing, VersionUnsatisfied,
+    wheel_resolution_failure_context,
 };
 use super::torchaudio::{TorchaudioPin, torchaudio_pin};
 use super::uv_access::{
@@ -836,8 +837,7 @@ fn resolve_pip_runtime_plan(
             layout,
             &source.index_url,
             version_selector,
-            None,
-            None,
+            ReleaseListing::Unreadable,
             recovery,
         )
     })?;
@@ -854,27 +854,33 @@ fn resolve_pip_runtime_plan(
         &uv,
     )
     .map_err(|error| {
-        let unsatisfied = VersionUnsatisfied::find(&error);
         // Only a failure the hint will answer pays for the framework listings.
-        let candidates =
-            (layout == SourceLayout::Next && unsatisfied.is_some() && recovery.suggests_releases())
-                .then(|| {
-                    releases_with_full_stack(
-                        paths,
-                        &source.index_url,
-                        &rocm_versions,
-                        wheel_compatibility,
-                        download_timeout_secs,
-                    )
-                })
-                .flatten();
+        let candidates;
+        let releases = match VersionUnsatisfied::find(&error) {
+            Some(unsatisfied) if layout == SourceLayout::Next && recovery.suggests_releases() => {
+                candidates = releases_with_full_stack(
+                    paths,
+                    &source.index_url,
+                    &rocm_versions,
+                    wheel_compatibility,
+                    download_timeout_secs,
+                );
+                match candidates.as_deref() {
+                    Some(published) => ReleaseListing::Read {
+                        published,
+                        unsatisfied,
+                    },
+                    None => ReleaseListing::Unreadable,
+                }
+            }
+            _ => ReleaseListing::NotConsulted,
+        };
         let context = wheel_resolution_failure_context(
             channel,
             layout,
             &source.index_url,
             version_selector,
-            candidates.as_deref(),
-            unsatisfied,
+            releases,
             recovery,
         );
         error.context(context)
@@ -3034,8 +3040,10 @@ sdk install
             SourceLayout::Next,
             THEROCK_NEXT_PIP_INDEX_BASE,
             Some(&line),
-            Some(&published),
-            Some(&unsatisfied),
+            ReleaseListing::Read {
+                published: &published,
+                unsatisfied: &unsatisfied,
+            },
             WHEEL_AT_GFX1201,
         );
         assert!(
@@ -3060,8 +3068,7 @@ sdk install
             SourceLayout::Canonical,
             THEROCK_RELEASE_PIP_INDEX_BASE,
             None,
-            Some(&published),
-            None,
+            ReleaseListing::NotConsulted,
             WHEEL_AT_GFX1201,
         );
         assert!(canonical.contains("--channel nightly"), "{canonical}");
@@ -3072,19 +3079,19 @@ sdk install
     /// version advice: only the source it searched. An undetermined device
     /// target, a `uv` that could not be fetched and an unreachable index each
     /// fail again on any release, so naming one would send the user to a
-    /// re-run that meets the same error. The end-to-end case, an update whose
-    /// runtime records no exact arch, is therock-next-28.
+    /// re-run that meets the same error. `resolve_pip_runtime_plan` consults no
+    /// listing for such a failure, so it passes [`ReleaseListing::NotConsulted`],
+    /// and the context must not claim a listing was unreadable. The end-to-end
+    /// case, an update whose runtime records no exact arch, is therock-next-28.
     #[test]
     fn a_next_layout_failure_no_version_can_clear_suggests_no_version() {
         let line = RuntimeVersionSelector::version("10.1").unwrap();
-        let published = vec!["10.0.0".to_owned(), "10.1.0".to_owned()];
         let context = wheel_resolution_failure_context(
             TheRockChannel::Release,
             SourceLayout::Next,
             THEROCK_NEXT_PIP_INDEX_BASE,
             Some(&line),
-            Some(&published),
-            None,
+            ReleaseListing::NotConsulted,
             WHEEL_AT_GFX1201,
         );
         assert_eq!(
@@ -3094,14 +3101,14 @@ sdk install
             )
         );
 
-        // The listing itself could not be read: say so, still without a version.
+        // A listing the suggestion needed could not be read: say so, still
+        // without a version.
         let unreadable = wheel_resolution_failure_context(
             TheRockChannel::Release,
             SourceLayout::Next,
             THEROCK_NEXT_PIP_INDEX_BASE,
             Some(&line),
-            None,
-            None,
+            ReleaseListing::Unreadable,
             WHEEL_AT_GFX1201,
         );
         assert!(
@@ -3127,14 +3134,17 @@ sdk install
             Some("10.3.0a20261111"),
             "no torchaudio built for ROCm 10.3.0a20261111 is published".to_owned(),
         );
-        for (selector, listing) in [(None, Some(published.as_slice())), (None, None)] {
+        let read = ReleaseListing::Read {
+            published: &published,
+            unsatisfied: &unsatisfied,
+        };
+        for releases in [read, ReleaseListing::Unreadable] {
             let context = wheel_resolution_failure_context(
                 TheRockChannel::Nightly,
                 SourceLayout::Next,
                 THEROCK_NEXT_PIP_INDEX_BASE,
-                selector,
-                listing,
-                Some(&unsatisfied),
+                None,
+                releases,
                 nightly,
             );
             assert_eq!(

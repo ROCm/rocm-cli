@@ -2728,13 +2728,15 @@ async fn failure_names_missing_device_target_without_version_advice(world: &mut 
         reported.contains(&format!("from next-layout source {}", next_pip_base(world))),
         "the refusal did not name the next-layout source:\n{reported}"
     );
-    // No release can clear this, and `rocm update` takes no `--family`.
+    // No release can clear this, and `rocm update` takes no `--family`. The
+    // release listing was readable, so the refusal must not claim otherwise.
     for absent in [
         "--version",
         "re-run with `--family`",
         "Install one of them",
         "Re-run with one of them",
         "nightly",
+        "Could not read the releases",
     ] {
         assert!(
             !reported.contains(absent),

@@ -270,50 +270,74 @@ pub(super) fn canonical_wheel_resolution_hint(channel: TheRockChannel) -> String
     hint
 }
 
+/// What a next-layout wheel failure knows about the releases it could suggest
+/// instead. Each variant prints differently, so a caller names which one holds
+/// rather than leaving one `None` to mean both "not looked up" and "could not
+/// be read".
+#[derive(Clone, Copy)]
+pub(super) enum ReleaseListing<'a> {
+    /// No listing was consulted, because the failure is not one this context
+    /// suggests a release for: it is not a [`VersionUnsatisfied`], or it was
+    /// raised on the canonical layout or the nightly channel.
+    NotConsulted,
+    /// The failure needed a listing that could not be read: the `rocm` listing
+    /// itself, or the framework listings `wheel.rs`'s
+    /// `releases_with_full_stack` filters it with.
+    Unreadable,
+    /// The failure is a [`VersionUnsatisfied`], and `published` holds the
+    /// releases a re-run may name.
+    Read {
+        published: &'a [String],
+        unsatisfied: &'a VersionUnsatisfied,
+    },
+}
+
 /// The context added when wheel resolution fails.
 ///
 /// A ROCm >= 10 pin already refused `--channel nightly` before resolution
 /// (`select_source_layout`), so the canonical hint's nightly suggestion must
 /// not be what a next-layout failure prints. On the next layout, a nightly
 /// failure gets the source line alone (see
-/// [`NextLayoutRecovery::suggests_releases`]). On the release channel:
-/// - `published` is `None` when the `rocm` listing itself could not be read,
-///   and the context says no other version can be suggested.
-/// - `unsatisfied` is the [`VersionUnsatisfied`] in the failure's chain. Only
-///   such a failure is followed by [`next_layout_unsatisfied_hint`]'s list of
-///   releases to try, because only it can be cleared by another `--version`.
-/// - Any other failure gets the source line alone. Its own message (an
-///   undetermined device target, a `uv` that could not run, an unreachable
-///   index) is the advice, and a version suggestion would send the user to a
-///   re-run that meets the same failure.
+/// [`NextLayoutRecovery::suggests_releases`]). On the release channel the
+/// [`ReleaseListing`] decides:
+/// - [`ReleaseListing::Read`]: the failure can be cleared by another
+///   `--version`, and [`next_layout_unsatisfied_hint`] lists releases to try.
+/// - [`ReleaseListing::Unreadable`]: the context says no other version can be
+///   suggested, because the releases could not be read.
+/// - [`ReleaseListing::NotConsulted`]: the source line alone. The failure's own
+///   message (an undetermined device target, a `uv` that could not run, an
+///   unreachable index) is the advice, and a version suggestion would send the
+///   user to a re-run that meets the same failure.
 pub(super) fn wheel_resolution_failure_context(
     channel: TheRockChannel,
     layout: SourceLayout,
     index_url: &str,
     version_selector: Option<&RuntimeVersionSelector>,
-    published: Option<&[String]>,
-    unsatisfied: Option<&VersionUnsatisfied>,
+    releases: ReleaseListing<'_>,
     recovery: NextLayoutRecovery<'_>,
 ) -> String {
     let (source_label, hint) = match layout {
         SourceLayout::Next => {
-            let hint = match (published, unsatisfied) {
+            let hint = match releases {
                 _ if !recovery.suggests_releases() => None,
-                (None, _) => Some(next_layout_unsatisfied_hint(
+                ReleaseListing::NotConsulted => None,
+                ReleaseListing::Unreadable => Some(next_layout_unsatisfied_hint(
                     version_selector,
                     None,
                     None,
                     recovery,
                     None,
                 )),
-                (Some(published), Some(unsatisfied)) => Some(next_layout_unsatisfied_hint(
+                ReleaseListing::Read {
+                    published,
+                    unsatisfied,
+                } => Some(next_layout_unsatisfied_hint(
                     version_selector,
                     Some(published),
                     unsatisfied.attempted(),
                     recovery,
                     None,
                 )),
-                (Some(_), None) => None,
             };
             ("next-layout source", hint)
         }
