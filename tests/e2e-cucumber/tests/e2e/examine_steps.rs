@@ -1757,7 +1757,9 @@ async fn assert_no_amdgpu_fault_evidence(world: &mut E2eWorld) {
 ///
 /// Which door answers each row: the RX 7900 XTX its marketing name (its device
 /// id is not in the device-id table); the Raphael iGPU its device id alone
-/// (`pci.ids` has no name for it here); Krackan Point and Renoir their device
+/// (planted as the bare `Device` an `lspci` prints when its `pci.ids` predates
+/// the part; a current `pci.ids` names `164e` "Raphael", which the name table
+/// would also resolve); Krackan Point and Renoir their device
 /// ids (`1114`, `1636`), which the scan asks before the name, so their
 /// codenames are never consulted here; and Mendocino its codename alone, its
 /// device id (`1506`) being in no table. So the RX 7900 XTX row fails alone if

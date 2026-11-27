@@ -107,10 +107,12 @@ const AMD_LSPCI_DEVICES: &[(&str, &str, &str, bool)] = &[
     ("Device", "1586", "gfx1151", true),
 ];
 
-/// Corpus rows that nothing can identify: no `pci.ids` name, and an id the
-/// device-id table does not map. They stay in the corpus for the parsing and
-/// totality properties, and are excluded from the classification sweeps.
-const UNIDENTIFIABLE_LSPCI_DEVICES: &[&str] = &["Device"];
+/// Corpus rows that nothing can identify: neither the name `lspci` prints nor
+/// the device id is in a lookup table. They stay in the corpus for the parsing
+/// and totality properties, and are excluded from the classification sweeps.
+/// `unidentifiable_lspci_rows_are_exactly_the_listed_ones` keeps the list
+/// complete.
+const UNIDENTIFIABLE_LSPCI_DEVICES: &[&str] = &["Aqua Vanjaram [Instinct MI300X]", "Device"];
 
 /// PCI classes an `lspci -nn` line can carry: the ones the probe enumerates,
 /// and last the bridge it must not.
@@ -193,8 +195,17 @@ const AMD_MARKETING_NAMES: &[(&str, &str, bool, Option<&str>)] = &[
     ("AMD Radeon 8040S Graphics", "gfx1151", true, None),
     ("AMD Radeon 8050S Graphics", "gfx1151", true, None),
     ("AMD Radeon 8060S Graphics", "gfx1151", true, None),
+    // Resolved by its `8060S`, which the table lists ahead of `ryzen ai max`.
     (
         "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+        "gfx1151",
+        true,
+        None,
+    ),
+    // Only `ryzen ai max` names this one, and its `(TM)` sits between the
+    // pattern's words.
+    (
+        "AMD Ryzen(TM) AI Max+ 395 w/ Radeon(TM) Graphics",
         "gfx1151",
         true,
         None,
@@ -700,6 +711,11 @@ proptest! {
 
     /// Classification does not depend on spelling: case, inner/outer
     /// whitespace and vendor decorations name the same device.
+    ///
+    /// This holds the matcher's normalization, not any table row: it compares
+    /// two readings of one name, so it passes whether or not the name
+    /// resolves. The rows are held to
+    /// ground truth by `apu_answers_match_ground_truth` and the sweeps below.
     #[test]
     fn classification_is_spelling_invariant((name, truth) in marketing_name_spelled_differently()) {
         let canonical = classify_amd_marketing_name(truth.0);
@@ -758,6 +774,9 @@ proptest! {
     /// on every real row the id and the name agree, so "id first" and "name
     /// first" give the same target. That order is pinned by the hand-built
     /// disagreeing pair in `windows_gpu_probe_prefers_the_pci_id_match_when_one_exists`.
+    /// Nor does it reach the install side's name-tier ranking, which a row
+    /// whose id resolves never enters: that is held by the `windows_inventory`
+    /// ranking tests.
     #[test]
     fn examine_and_the_install_probe_read_a_windows_row_alike(
         (name, gfx, apu, device_id) in proptest::sample::select(windows_corpus()),
@@ -778,6 +797,28 @@ proptest! {
 // Exhaustive sweeps: the whole corpus, so a failure lists every case rather
 // than the one minimal case a shrinker settles on.
 // ---------------------------------------------------------------------------
+
+/// [`UNIDENTIFIABLE_LSPCI_DEVICES`] lists exactly the `lspci` corpus rows the
+/// scan resolves no target for, so a row the sweeps skip is one nothing can
+/// identify, and a row a table learns to identify leaves the list.
+#[test]
+fn unidentifiable_lspci_rows_are_exactly_the_listed_ones() {
+    for (device, id, _gfx, _is_apu) in AMD_LSPCI_DEVICES {
+        let line = format!(
+            "0000:03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. \
+             [AMD/ATI] {device} [1002:{id}] (rev c1)"
+        );
+        let mut e = Examination::default();
+        apply_lspci_gpus(&mut e, &line);
+        let resolved = e.gpus.first().is_some_and(|gpu| !gpu.gfx_target.is_empty());
+        assert_eq!(
+            UNIDENTIFIABLE_LSPCI_DEVICES.contains(device),
+            !resolved,
+            "{device} [{id}]: listed as unidentifiable={}, scan resolved a target={resolved}",
+            UNIDENTIFIABLE_LSPCI_DEVICES.contains(device),
+        );
+    }
+}
 
 /// Every APU in the corpora is classified as one, by every door.
 #[test]
