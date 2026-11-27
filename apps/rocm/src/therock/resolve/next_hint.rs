@@ -124,12 +124,12 @@ const NEXT_LAYOUT_HINT_MAX_LISTED: usize = 5;
 /// that publish torch, torchvision and torchaudio for this Python and platform
 /// (`wheel.rs`'s `rocm_versions_with_full_stack`), and the hint says so: a
 /// release without them would fail the same way. Whether `uv` then finds an
-/// installable set is known only when the suggestion runs. `attempted` is the release the failure recorded,
-/// and the hint leaves it out. It also leaves out any release
-/// [`layout_serving`] would not route back to this layout on the request's
-/// channel, so a re-run searches the same layout. Callers reach it only for
-/// the release channel ([`NextLayoutRecovery::suggests_releases`]). When nothing else qualifies, the hint says so and
-/// names no command.
+/// installable set is known only when the suggestion runs. `attempted` is the
+/// release the failure recorded, and the hint leaves it out. It also leaves out
+/// any release [`layout_serving`] would not route back to this layout on the
+/// request's channel, so a re-run searches the same layout. Callers reach it
+/// only for the release channel ([`NextLayoutRecovery::suggests_releases`]).
+/// When nothing else qualifies, the hint says so and names no command.
 ///
 /// The command depends on the caller:
 /// - A pinned install (`version_selector` is `Some`) is told which
@@ -273,8 +273,8 @@ pub(super) fn canonical_wheel_resolution_hint(channel: TheRockChannel) -> String
 /// What a next-layout wheel failure knows about the releases it could suggest
 /// instead. Each variant prints differently, so a caller names which one holds
 /// rather than leaving one `None` to mean both "not looked up" and "could not
-/// be read".
-#[derive(Clone, Copy)]
+/// be read". Off the next-layout release path, [`wheel_resolution_failure_context`]
+/// suggests no release whichever variant it is given.
 pub(super) enum ReleaseListing<'a> {
     /// No listing was consulted, because the failure is not one this context
     /// suggests a release for: it is not a [`VersionUnsatisfied`], or it was
@@ -287,9 +287,35 @@ pub(super) enum ReleaseListing<'a> {
     /// The failure is a [`VersionUnsatisfied`], and `published` holds the
     /// releases a re-run may name.
     Read {
-        published: &'a [String],
+        published: Vec<String>,
         unsatisfied: &'a VersionUnsatisfied,
     },
+}
+
+impl<'a> ReleaseListing<'a> {
+    /// The listing state for a failed resolution on `layout`. Only a
+    /// [`VersionUnsatisfied`] on the next layout's release channel calls `load`,
+    /// so a failure the hint will not answer pays for no framework listings.
+    /// `load` returns `None` when a listing could not be read.
+    pub(super) fn for_failure(
+        error: &'a anyhow::Error,
+        layout: SourceLayout,
+        recovery: NextLayoutRecovery<'_>,
+        load: impl FnOnce() -> Option<Vec<String>>,
+    ) -> Self {
+        match VersionUnsatisfied::find(error) {
+            Some(unsatisfied) if layout == SourceLayout::Next && recovery.suggests_releases() => {
+                match load() {
+                    Some(published) => Self::Read {
+                        published,
+                        unsatisfied,
+                    },
+                    None => Self::Unreadable,
+                }
+            }
+            _ => Self::NotConsulted,
+        }
+    }
 }
 
 /// The context added when wheel resolution fails.
@@ -313,7 +339,7 @@ pub(super) fn wheel_resolution_failure_context(
     layout: SourceLayout,
     index_url: &str,
     version_selector: Option<&RuntimeVersionSelector>,
-    releases: ReleaseListing<'_>,
+    releases: &ReleaseListing<'_>,
     recovery: NextLayoutRecovery<'_>,
 ) -> String {
     let (source_label, hint) = match layout {
@@ -333,7 +359,7 @@ pub(super) fn wheel_resolution_failure_context(
                     unsatisfied,
                 } => Some(next_layout_unsatisfied_hint(
                     version_selector,
-                    Some(published),
+                    Some(published.as_slice()),
                     unsatisfied.attempted(),
                     recovery,
                     None,
@@ -370,6 +396,57 @@ mod tests {
         exact_arch: Some("gfx1200"),
         include_devel: false,
     };
+
+    /// `resolve_pip_runtime_plan` builds its [`ReleaseListing`] here, so each
+    /// outcome is checked with the error shapes it sees: a marked failure whose
+    /// listing loads or does not, an unmarked one, and a marked one off the
+    /// next-layout release path. Only the first two may call `load`.
+    #[test]
+    fn release_listing_reads_releases_only_for_a_version_clearable_next_layout_failure() {
+        let marked = || {
+            anyhow::Error::new(VersionUnsatisfied::new(
+                Some("10.1.0"),
+                "no torchaudio built for ROCm 10.1.0 is published".to_owned(),
+            ))
+            .context("resolving the wheel stack")
+        };
+        let loads = || Some(versions(&["10.0.0"]));
+
+        let error = marked();
+        match ReleaseListing::for_failure(&error, SourceLayout::Next, WHEEL_AT_GFX1200, loads) {
+            ReleaseListing::Read {
+                published,
+                unsatisfied,
+            } => {
+                assert_eq!(published, versions(&["10.0.0"]));
+                assert_eq!(unsatisfied.attempted(), Some("10.1.0"));
+            }
+            _ => panic!("a marked next-layout failure with a readable listing must be Read"),
+        }
+
+        let error = marked();
+        assert!(matches!(
+            ReleaseListing::for_failure(&error, SourceLayout::Next, WHEEL_AT_GFX1200, || None),
+            ReleaseListing::Unreadable
+        ));
+
+        let unmarked = anyhow::anyhow!("could not determine an exact device target");
+        let nightly = NextLayoutRecovery {
+            channel: TheRockChannel::Nightly,
+            ..WHEEL_AT_GFX1200
+        };
+        let error = marked();
+        for (error, layout, recovery) in [
+            (&unmarked, SourceLayout::Next, WHEEL_AT_GFX1200),
+            (&error, SourceLayout::Canonical, WHEEL_AT_GFX1200),
+            (&error, SourceLayout::Next, nightly),
+        ] {
+            let listing = ReleaseListing::for_failure(error, layout, recovery, || {
+                panic!("no listing may be read for a failure the hint does not answer")
+            });
+            assert!(matches!(listing, ReleaseListing::NotConsulted));
+        }
+    }
 
     /// Every state the hint can be reached in. The rules under test: it never
     /// suggests the release the failure recorded, never names a command when

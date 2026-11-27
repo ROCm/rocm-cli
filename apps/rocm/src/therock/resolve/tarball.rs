@@ -241,9 +241,9 @@ fn select_tarball_candidate(
 /// That is the only failure it wraps, and on the release channel a different
 /// `--version` can clear it, so there the next layout's failure is always
 /// followed by the list of releases to try; a nightly one is not (see
-/// `NextLayoutRecovery::suggests_releases`). No archive was picked, so no release counts as attempted. The
-/// suggested command is a tarball install. It carries no `devel` extras,
-/// because a tarball has none.
+/// `NextLayoutRecovery::suggests_releases`). No archive was picked, so no
+/// release counts as attempted. The suggested command is a tarball install. It
+/// carries no `devel` extras, because a tarball has none.
 fn tarball_resolution_failure_context(
     channel: TheRockChannel,
     layout: SourceLayout,

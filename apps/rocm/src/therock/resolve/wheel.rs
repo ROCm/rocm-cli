@@ -837,7 +837,7 @@ fn resolve_pip_runtime_plan(
             layout,
             &source.index_url,
             version_selector,
-            ReleaseListing::Unreadable,
+            &ReleaseListing::Unreadable,
             recovery,
         )
     })?;
@@ -854,33 +854,21 @@ fn resolve_pip_runtime_plan(
         &uv,
     )
     .map_err(|error| {
-        // Only a failure the hint will answer pays for the framework listings.
-        let candidates;
-        let releases = match VersionUnsatisfied::find(&error) {
-            Some(unsatisfied) if layout == SourceLayout::Next && recovery.suggests_releases() => {
-                candidates = releases_with_full_stack(
-                    paths,
-                    &source.index_url,
-                    &rocm_versions,
-                    wheel_compatibility,
-                    download_timeout_secs,
-                );
-                match candidates.as_deref() {
-                    Some(published) => ReleaseListing::Read {
-                        published,
-                        unsatisfied,
-                    },
-                    None => ReleaseListing::Unreadable,
-                }
-            }
-            _ => ReleaseListing::NotConsulted,
-        };
+        let releases = ReleaseListing::for_failure(&error, layout, recovery, || {
+            releases_with_full_stack(
+                paths,
+                &source.index_url,
+                &rocm_versions,
+                wheel_compatibility,
+                download_timeout_secs,
+            )
+        });
         let context = wheel_resolution_failure_context(
             channel,
             layout,
             &source.index_url,
             version_selector,
-            releases,
+            &releases,
             recovery,
         );
         error.context(context)
@@ -3040,8 +3028,8 @@ sdk install
             SourceLayout::Next,
             THEROCK_NEXT_PIP_INDEX_BASE,
             Some(&line),
-            ReleaseListing::Read {
-                published: &published,
+            &ReleaseListing::Read {
+                published,
                 unsatisfied: &unsatisfied,
             },
             WHEEL_AT_GFX1201,
@@ -3068,7 +3056,7 @@ sdk install
             SourceLayout::Canonical,
             THEROCK_RELEASE_PIP_INDEX_BASE,
             None,
-            ReleaseListing::NotConsulted,
+            &ReleaseListing::NotConsulted,
             WHEEL_AT_GFX1201,
         );
         assert!(canonical.contains("--channel nightly"), "{canonical}");
@@ -3091,7 +3079,7 @@ sdk install
             SourceLayout::Next,
             THEROCK_NEXT_PIP_INDEX_BASE,
             Some(&line),
-            ReleaseListing::NotConsulted,
+            &ReleaseListing::NotConsulted,
             WHEEL_AT_GFX1201,
         );
         assert_eq!(
@@ -3108,7 +3096,7 @@ sdk install
             SourceLayout::Next,
             THEROCK_NEXT_PIP_INDEX_BASE,
             Some(&line),
-            ReleaseListing::Unreadable,
+            &ReleaseListing::Unreadable,
             WHEEL_AT_GFX1201,
         );
         assert!(
@@ -3135,7 +3123,7 @@ sdk install
             "no torchaudio built for ROCm 10.3.0a20261111 is published".to_owned(),
         );
         let read = ReleaseListing::Read {
-            published: &published,
+            published,
             unsatisfied: &unsatisfied,
         };
         for releases in [read, ReleaseListing::Unreadable] {
@@ -3144,7 +3132,7 @@ sdk install
                 SourceLayout::Next,
                 THEROCK_NEXT_PIP_INDEX_BASE,
                 None,
-                releases,
+                &releases,
                 nightly,
             );
             assert_eq!(
