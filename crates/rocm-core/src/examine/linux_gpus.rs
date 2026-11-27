@@ -949,8 +949,10 @@ fn apply_kernel_gpu_membership(e: &mut Examination, nodes: &[crate::KfdGpuNode])
         //   path that concludes "discrete" from a target, and only because it
         //   is correcting a verdict that came from the same wrong guess.
         // - Filling an empty target: the scan's verdict was not derived from a
-        //   target at all -- a default `false` for a name the table does not
-        //   know, or `true` from an APU codename such as Renoir -- so
+        //   target at all. The scan itself gives an entry with no target the
+        //   default `false` (every name-table row names a target, so it no
+        //   longer pairs a codename's `true` with an empty one), but the rule
+        //   does not assume that, so a `true` reached any other way is kept.
         //   [`apu_verdict_from_target`] decides: an APU-family target
         //   makes it `Some(true)` (a nameless Strix Halo "Device" row would
         //   otherwise read as discrete), and any other keeps the scan's verdict.
@@ -1283,9 +1285,11 @@ mod tests {
                     false,
                     "0000:67:00.0",
                 ),
-                // Filling with a target outside every APU family keeps the
-                // scan's `true` from a codename: gfx1170, a part newer than
-                // the list, is a target `gfx_is_apu_family` does not name.
+                // Filling with a target outside every APU family keeps a
+                // `true` the entry already had: gfx1170, a part newer than the
+                // list, is a target `gfx_is_apu_family` does not name. The scan
+                // no longer produces `true` with an empty target, so the entry
+                // is built directly to pin the rule.
                 entry("AMD Picasso", "", true, "0000:69:00.0"),
                 // ...and an entry with no verdict keeps none: a target outside
                 // the APU families is no claim of discrete.

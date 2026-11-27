@@ -37,6 +37,12 @@ pub fn extract_first_gfx_token(text: &str) -> Option<String> {
 /// APUs. Callers use it to say "detected, but not supported by ROCm" instead of
 /// treating the GPU as undetected or suggesting a package family for it.
 ///
+/// It is not every APU target without a build of its own. gfx902 and gfx909
+/// (Raven Ridge, Picasso) are APUs too, but `normalize_therock_family` still
+/// files them under the data-center `gfx90X-dcgpu` family through its `gfx90`
+/// catch-all, so this answers `false` for them. Whether that family can serve
+/// them is ROCm/rocm-cli#519.
+///
 /// The `normalize_therock_family` half of that sentence is a real conjunct, not
 /// a restatement: if the gfx90c arm there were ever removed and the target fell
 /// back into the loose `gfx90` catch-all, this would answer `false` and every
@@ -576,8 +582,18 @@ pub(crate) const AMD_MARKETING_GFX_TARGETS: &[AmdMarketingGfxTarget] = &[
     },
 ];
 
+/// Lowercases `value`, drops the trademark, registered and copyright marks a
+/// vendor string carries (`Ryzen(TM) AI Max`, `Radeon(R)`), and turns every
+/// other non-alphanumeric run into one space, so a pattern's words match
+/// however the name is decorated. Without the mark removal, `(TM)` would leave
+/// a `tm` token between `ryzen` and `ai max`, and a multi-word pattern would
+/// not match. A mark written as the symbol itself is already a separator.
 fn normalize_marketing_name_for_match(value: &str) -> String {
     value
+        .to_ascii_lowercase()
+        .replace("(tm)", " ")
+        .replace("(r)", " ")
+        .replace("(c)", " ")
         .chars()
         .map(|ch| match ch {
             'a'..='z' | '0'..='9' => ch,
@@ -1030,6 +1046,29 @@ mod tests {
         assert_eq!(
             VULKAN_ONLY_SUPPORT_CLAIM,
             "not supported by ROCm; the Vulkan backend can still be used"
+        );
+    }
+
+    /// A vendor mark between a pattern's words does not stop the match: the
+    /// `(TM)` in AMD's own `Ryzen(TM) AI Max` spelling would otherwise leave a
+    /// `tm` token inside `ryzen ai max`.
+    #[test]
+    fn a_trademark_mark_between_a_patterns_words_does_not_stop_the_match() {
+        for name in [
+            "AMD Ryzen(TM) AI Max+ 395 w/ Radeon(TM) Graphics",
+            "AMD Ryzen(R) AI Max PRO 390",
+            "AMD Ryzen(tm) AI Max 385",
+        ] {
+            assert_eq!(
+                gfx_target_from_amd_marketing_name(name),
+                Some("gfx1151"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            gfx_target_from_amd_marketing_name("AMD Radeon(TM) Graphics"),
+            None,
+            "dropping the mark must not make the generic iGPU name resolve"
         );
     }
 

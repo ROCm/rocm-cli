@@ -1024,6 +1024,14 @@ Class Name:                Display
     /// `parse_windows_display_gfx_target` reports gfx90c for this host, so the
     /// adapter `preferred_amd_display` names must be the iGPU the target came
     /// from, not whichever unrecognised adapter happens to be listed first.
+    ///
+    /// This guards the ranking's last recognised tier, not the change that
+    /// moved name-recognised gfx90c down to it: main's ranking, whose name tier
+    /// took any name match, picks the same adapter here. What fails it is that
+    /// tier losing its name clause, which would leave a name-recognised gfx90c
+    /// ranked with the adapters nothing recognises. The demotion itself is
+    /// covered by `windows_display_parser_does_not_let_a_named_vega_igpu_hide_a_discrete_card`
+    /// and `an_adapter_identified_by_its_device_id_is_not_ranked_by_its_name`.
     #[test]
     fn a_named_vega_igpu_outranks_an_unrecognised_adapter_in_both_install_probes() {
         let unrecognised = "AMD Radeon Pro Unlisted";
