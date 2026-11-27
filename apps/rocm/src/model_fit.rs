@@ -228,8 +228,12 @@ fn host_accelerator_memory(
 /// readable here yet.
 pub(crate) fn host_model_listing_facts() -> (Option<f64>, Option<f64>) {
     #[cfg(feature = "e2e-test-hooks")]
-    if let Some(forced_gib) = simulated_listing_gpu_gib() {
-        return (Some(forced_gib), rocm_core::detect_system_ram_gib());
+    if let Some(forced) = simulated_listing_gpu() {
+        let gpu_gib = match forced {
+            SimulatedListingGpu::Gib(gib) => Some(gib),
+            SimulatedListingGpu::Unreadable => None,
+        };
+        return (gpu_gib, rocm_core::detect_system_ram_gib());
     }
     let vram = gpu_vram_usage();
     let host_gpu_summary = detect_host_gpu_summary(None);
@@ -254,28 +258,48 @@ pub(crate) fn host_model_listing_facts() -> (Option<f64>, Option<f64>) {
 }
 
 /// E2E hook: `ROCM_E2E_FORCE_GPU_TOTAL_GIB` states outright how much GPU memory
-/// the listing is selected against, overriding every measurement above.
+/// the listing is selected against, overriding every measurement above. The
+/// value `unreadable` states the opposite verdict: a host whose GPU memory could
+/// not be read, so the listing has no figure to narrow on.
 ///
 /// Without it the narrowed listing has no live coverage anywhere. The mock lane
 /// has no GPU, so `usable_amd_gpu_indices` reports none and
 /// [`classify_accelerator_memory`] correctly discards any planted row as a card
-/// no mask makes visible; the GPU lanes cannot be made small, and the MI300X box
-/// has no `amd-smi` and an unreadable `mem_info_vram_total`, so it measures
-/// nothing either. Planting raw telemetry therefore reaches no verdict on any
-/// available lane -- only stating the verdict does.
+/// no mask makes visible; the GPU lanes cannot be made small, and a lane whose
+/// GPU `gpu_vram_usage` can read (through `amd-smi` or the DRM sysfs fallback)
+/// measures its real memory, as the MI300X lane did when model-catalog-08 ran
+/// there unplanted, so an unreadable host is no more reachable there than a
+/// small one. Planting raw telemetry therefore reaches no verdict on any
+/// available lane -- only stating the verdict does, the unmeasured one
+/// included.
 ///
 /// What that costs: the scenarios behind this hook exercise the selection and
 /// the notices, not the measurement. `classify_accelerator_memory` keeps its own
 /// unit tests for the measurement, which this deliberately bypasses rather than
 /// re-stages. Compiled only into the `e2e-test-hooks` binary.
 #[cfg(feature = "e2e-test-hooks")]
-fn simulated_listing_gpu_gib() -> Option<f64> {
-    let total_gib: u32 = std::env::var("ROCM_E2E_FORCE_GPU_TOTAL_GIB")
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(f64::from(total_gib))
+fn simulated_listing_gpu() -> Option<SimulatedListingGpu> {
+    parse_simulated_listing_gpu(&std::env::var("ROCM_E2E_FORCE_GPU_TOTAL_GIB").ok()?)
+}
+
+/// What `ROCM_E2E_FORCE_GPU_TOTAL_GIB` states about the host: its GPU memory
+/// outright, or that it could not be read.
+#[cfg(feature = "e2e-test-hooks")]
+#[derive(Debug, PartialEq)]
+enum SimulatedListingGpu {
+    Gib(f64),
+    Unreadable,
+}
+
+/// `None` means the value states nothing, so the host is measured as usual.
+#[cfg(feature = "e2e-test-hooks")]
+fn parse_simulated_listing_gpu(value: &str) -> Option<SimulatedListingGpu> {
+    let value = value.trim();
+    if value == "unreadable" {
+        return Some(SimulatedListingGpu::Unreadable);
+    }
+    let total_gib: u32 = value.parse().ok()?;
+    Some(SimulatedListingGpu::Gib(f64::from(total_gib)))
 }
 
 /// The pure classification behind [`host_accelerator_memory`], split out so it
@@ -302,7 +326,34 @@ fn classify_accelerator_memory(
 ) -> AcceleratorMemory {
     let Some(vram) = vram else {
         if gpu_reported {
-            return AcceleratorMemory::Unknown;
+            // No `amd-smi` rows (a Windows host whose GPU has no ROCm build ships
+            // none), so nothing says how much memory the card has -- except that
+            // the gfx target names an APU, whose pool is read without them.
+            if !gfx_target.is_some_and(rocm_core::gfx_is_apu_family) {
+                // Not known to be an APU, so there is no second pool to fall
+                // back on and no telemetry of any kind: `amd-smi metric --json`
+                // is a real next step here.
+                return AcceleratorMemory::Unknown;
+            }
+            // A mask that hides every card is "no GPU is visible", as on both
+            // branches below: not a pool anyone can allocate from, and not a
+            // reading failure to report either.
+            if usable_indices.is_some_and(<[u32]>::is_empty) {
+                return AcceleratorMemory::None;
+            }
+            let Some(gtt_total_gib) = unified_gib else {
+                // An APU whose pool this host does not answer for -- the reader
+                // attributes the figure to a single adapter or DRM card, so a
+                // host pairing the APU with a discrete card lands here too. Not
+                // `Unknown`: that variant's remediation is "run `amd-smi metric
+                // --json`", and this is the one host class that has no
+                // `amd-smi` to run -- having shipped none is why this branch was
+                // taken at all. Sending it there is the circle
+                // `model_readiness.rs`'s `UnifiedMemoryUnreadable` exists to
+                // break, exactly as on the carve-out branch below.
+                return AcceleratorMemory::UnifiedMemoryUnreadable;
+            };
+            return AcceleratorMemory::Unified { gtt_total_gib };
         }
         return AcceleratorMemory::None;
     };
@@ -456,6 +507,16 @@ fn unsupported_here_for(engine: &str, ruled_out: PlatformRuleOut) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "e2e-test-hooks")]
+    #[test]
+    fn the_listing_hook_can_state_a_figure_or_an_unreadable_host() {
+        use SimulatedListingGpu::{Gib, Unreadable};
+        assert_eq!(parse_simulated_listing_gpu("8"), Some(Gib(8.0)));
+        assert_eq!(parse_simulated_listing_gpu(" 1 "), Some(Gib(1.0)));
+        assert_eq!(parse_simulated_listing_gpu("unreadable"), Some(Unreadable));
+        assert_eq!(parse_simulated_listing_gpu("garbage"), None);
+    }
 
     /// Hosts whose engine choice differs, so the assertion below is exercised on
     /// more than one branch of `select_serve_engine`.
@@ -947,18 +1008,62 @@ mod tests {
 
     /// No VRAM telemetry at all, but the examination positively saw an AMD
     /// GPU: unmeasurable, not absent. A readable aperture does not rescue this
-    /// -- without the `amd-smi`/sysfs rows there is nothing saying this host is
-    /// an APU, and attributing a shared pool to an unidentified GPU would be a
-    /// guess.
+    /// when nothing identifies the GPU as an APU -- attributing a shared pool to
+    /// an unidentified or discrete GPU would be a guess.
     #[test]
     fn classify_accelerator_memory_reports_unknown_when_gpu_present_but_unmeasured() {
         for aperture in [None, Some(60.0)] {
-            assert_eq!(
-                classify_accelerator_memory(None, None, true, None, aperture),
-                AcceleratorMemory::Unknown,
-                "aperture {aperture:?}"
-            );
+            for gfx in [None, Some("gfx1100"), Some("gfx942")] {
+                assert_eq!(
+                    classify_accelerator_memory(None, gfx, true, None, aperture),
+                    AcceleratorMemory::Unknown,
+                    "aperture {aperture:?}, gfx {gfx:?}"
+                );
+            }
         }
+    }
+
+    /// A Windows APU without a ROCm build has no `amd-smi` rows, but its gfx
+    /// target names it an APU and the DXGI/GTT pool is readable: that pool is
+    /// the memory, not `Unknown`. Without a readable pool, or when a mask hides
+    /// every card, it stays `Unknown`.
+    #[test]
+    fn an_apu_without_amd_smi_rows_reports_its_shared_pool() {
+        assert_eq!(
+            classify_accelerator_memory(None, Some("gfx90c"), true, None, Some(7.7)),
+            AcceleratorMemory::Unified { gtt_total_gib: 7.7 }
+        );
+        assert_eq!(
+            classify_accelerator_memory(None, Some("gfx90c"), true, Some(&[0]), Some(7.7)),
+            AcceleratorMemory::Unified { gtt_total_gib: 7.7 }
+        );
+        // The pool is unreadable too. `amd-smi` shipped no rows, so "run
+        // `amd-smi metric --json`" -- what `Unknown` asks for -- is the one
+        // remediation this host can never carry out.
+        assert_eq!(
+            classify_accelerator_memory(None, Some("gfx90c"), true, None, None),
+            AcceleratorMemory::UnifiedMemoryUnreadable
+        );
+        // A mask that leaves no card is "no GPU is visible", not a pool and not
+        // a reading failure.
+        assert_eq!(
+            classify_accelerator_memory(None, Some("gfx90c"), true, Some(&[]), Some(7.7)),
+            AcceleratorMemory::None
+        );
+        // Nothing says this is an APU, so there is no second pool to reach for
+        // and `amd-smi` really is the next step.
+        assert_eq!(
+            classify_accelerator_memory(None, Some("gfx1100"), true, None, None),
+            AcceleratorMemory::Unknown
+        );
+        assert_eq!(
+            classify_accelerator_memory(None, None, true, None, Some(7.7)),
+            AcceleratorMemory::Unknown
+        );
+        assert_eq!(
+            classify_accelerator_memory(None, Some("gfx90c"), false, None, Some(7.7)),
+            AcceleratorMemory::None
+        );
     }
 
     /// No VRAM telemetry and no evidence of an AMD GPU: there is nothing to

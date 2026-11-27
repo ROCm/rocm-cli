@@ -65,8 +65,7 @@ mod test_support;
 pub(crate) use attach::run_attached_service;
 pub(crate) use endpoint_auth::{
     drop_orphaned_endpoint_key_on_already_running, ensure_public_bind_engine_supported,
-    ensure_public_service_has_endpoint_key, is_loopback_host, resolve_endpoint_auth,
-    validate_bind_host,
+    is_loopback_host, resolve_endpoint_auth, validate_bind_host,
 };
 pub(crate) use helper_autostart::{
     ensure_background_helper_running, ensure_background_helper_running_quiet,
@@ -78,6 +77,10 @@ pub(crate) use readiness::{
     managed_service_stop_was_requested,
 };
 pub(crate) use spawn::scripted_managed_engine_startup_failure;
+// Platform-independent, and named on every target by `serve_device_probe.rs`'s
+// `serve_device_after_launch` — so it must NOT ride along with the
+// `cfg(not(windows))` block below, where a Linux build cannot see it go missing.
+pub(crate) use spawn::ManagedLaunchReport;
 #[cfg(not(windows))]
 pub(crate) use spawn::{
     attach_background_stdio, detach_background_command, managed_service_process_command,
