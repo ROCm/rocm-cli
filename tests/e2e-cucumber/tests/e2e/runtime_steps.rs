@@ -181,8 +181,8 @@ async fn setup_runtime_with_engine(world: &mut E2eWorld) {
     assert_engine_ready(world);
 }
 
-/// Point a pre-warmed shared tree at its canonical runtime when nothing is
-/// active yet.
+/// Point this scenario at the runtime a pre-warmed shared tree pins when
+/// nothing is active yet.
 ///
 /// The pre-warm activates what it installs, but the marker lives in the shared
 /// tree while `active_runtime_key` is read per scenario, and a repaired tree
@@ -190,9 +190,14 @@ async fn setup_runtime_with_engine(world: &mut E2eWorld) {
 /// refuses to auto-select from more than one runtime and every serve behind this
 /// precondition fails for a reason that names none of this.
 ///
-/// The tree's marker wins over the newest installed runtime: activating the
-/// newest rewrites the shared `active.json`, so a release `n-2` leg pinned to
-/// 7.14.1 would serve on a newer SDK from the first scenario on (rocm-cli#1131).
+/// Which runtime is `runtime_key_when_unset`'s call: the one the tree's
+/// `active.json` marker pins while the registry still holds it, and only when the
+/// tree names none, the newest canonical wheel runtime in `rocm runtimes list`.
+/// The marker comes first because `rocm runtimes activate` rewrites the shared
+/// `active.json` (for a symlinked scenario that marker is the shared one, see the
+/// doc of `E2eWorld::activate_shared_runtime`), so activating the newest installed
+/// runtime would move a release `n-2` leg pinned to 7.14.1 onto a newer SDK for
+/// every scenario after it (rocm-cli#1131).
 fn activate_shared_runtime_if_unset(world: &mut E2eWorld, runtimes: &str) {
     if !runtimes.contains("active_runtime_key: <unset>") {
         return;
