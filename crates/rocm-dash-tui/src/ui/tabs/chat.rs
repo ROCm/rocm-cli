@@ -23,6 +23,19 @@ use crate::ui::theme::Theme;
 /// Block glyph used to mark the text-entry caret while focused.
 const CURSOR_GLYPH: &str = "▋";
 
+/// Transcript panel title when no backend is built and nothing can be named.
+const TITLE_PREFIX: &str = "Chat";
+/// Appended when the model id is the resolver's placeholder rather than a name
+/// the endpoint actually reported, so the placeholder cannot read as a model.
+const UNRESOLVED_MODEL_SUFFIX: &str = " (endpoint reported no model)";
+/// Stand-in for the above where the panel is too narrow to carry it.
+const UNRESOLVED_MODEL_SHORT: &str = "(model unknown)";
+/// Below this width a named title is all frame and ellipsis, so the bare
+/// prefix says more than a one-letter stub of the model would.
+const MIN_NAMED_TITLE: usize = 10;
+/// Cells the rounded frame's corners and title notch take off the top row.
+const TITLE_FRAME_COST: usize = 4;
+
 pub fn draw(f: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     // Until the user consents to the detected endpoint, the tab shows a gate /
     // empty-state instead of the transcript+input surface.
@@ -254,9 +267,56 @@ impl ChatViewport {
     }
 }
 
+/// Shorten `s` to `max` cells, spending the last one on an ellipsis so the cut
+/// is visible.
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let keep: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{keep}…")
+}
+
+/// Build the transcript panel title, naming the model the live backend sends
+/// to. `panel_width` is the panel's outer width, which bounds the top row.
+///
+/// Pure, so the narrow-terminal and placeholder cases are unit-testable
+/// without a `Frame`.
+fn transcript_title(model: Option<&str>, panel_width: u16) -> String {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return TITLE_PREFIX.to_string();
+    };
+    let budget = usize::from(panel_width).saturating_sub(TITLE_FRAME_COST);
+    let unresolved = model == crate::llm::DEFAULT_CHAT_MODEL;
+
+    let full = if unresolved {
+        format!("{TITLE_PREFIX} — {model}{UNRESOLVED_MODEL_SUFFIX}")
+    } else {
+        format!("{TITLE_PREFIX} — {model}")
+    };
+    if full.chars().count() <= budget {
+        return full;
+    }
+    // Truncating the placeholder would strand "local-model" looking like a
+    // real name, which is the one thing the suffix exists to prevent.
+    if unresolved {
+        let short = format!("{TITLE_PREFIX} — {UNRESOLVED_MODEL_SHORT}");
+        return if short.chars().count() <= budget {
+            short
+        } else {
+            TITLE_PREFIX.to_string()
+        };
+    }
+    if budget < MIN_NAMED_TITLE {
+        return TITLE_PREFIX.to_string();
+    }
+    ellipsize(&full, budget)
+}
+
 /// Render the scrolling transcript. Empty state shows an actionable hint.
 fn draw_transcript(f: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
-    let inner = panel::bento(f, area, Some("Chat"), BoxRole::Secondary, false, theme);
+    let title = transcript_title(state.chat_active_model.as_deref(), area.width);
+    let inner = panel::bento(f, area, Some(&title), BoxRole::Secondary, false, theme);
 
     let lines = if state.chat.is_empty() {
         vec![
@@ -502,6 +562,119 @@ mod tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect()
+    }
+
+    /// An accepted chat whose live backend reports `model`.
+    fn chatting_with(model: &str) -> AppState {
+        let mut s = AppState::new("t".into(), "default-dark".into());
+        s.active_tab = crate::app::ActiveTab::Chat;
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: model.into(),
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        s.chat_active_model = Some(model.to_string());
+        s
+    }
+
+    #[test]
+    fn title_names_the_model_the_backend_reports() {
+        assert_eq!(
+            transcript_title(Some("Llama-3.2-3B"), 80),
+            "Chat — Llama-3.2-3B"
+        );
+    }
+
+    #[test]
+    fn title_is_bare_when_no_backend_is_built() {
+        assert_eq!(transcript_title(None, 80), "Chat");
+        // A backend that reports an empty or blank id names nothing either.
+        assert_eq!(transcript_title(Some(""), 80), "Chat");
+        assert_eq!(transcript_title(Some("   "), 80), "Chat");
+    }
+
+    #[test]
+    fn title_marks_the_placeholder_as_a_model_the_endpoint_never_named() {
+        let title = transcript_title(Some(crate::llm::DEFAULT_CHAT_MODEL), 80);
+        assert!(
+            title.contains(crate::llm::DEFAULT_CHAT_MODEL),
+            "the id actually being sent stays visible: {title:?}"
+        );
+        assert!(
+            title.contains("no model"),
+            "the placeholder must not read as a real model name: {title:?}"
+        );
+    }
+
+    #[test]
+    fn a_narrowed_placeholder_title_never_strands_the_bare_placeholder() {
+        // Wide enough for the short stand-in but not the full suffix. The
+        // failure this guards is truncating down to "Chat — local-model",
+        // which reads exactly like a model the endpoint named.
+        let title = transcript_title(Some(crate::llm::DEFAULT_CHAT_MODEL), 30);
+        assert!(
+            !title.contains(crate::llm::DEFAULT_CHAT_MODEL),
+            "a title too narrow for the caveat must drop the id with it: {title:?}"
+        );
+        assert_eq!(title, "Chat — (model unknown)");
+        // Narrower still: nothing honest fits, so claim nothing.
+        assert_eq!(
+            transcript_title(Some(crate::llm::DEFAULT_CHAT_MODEL), 12),
+            "Chat"
+        );
+    }
+
+    #[test]
+    fn a_long_model_name_is_shortened_to_the_panel_width() {
+        let long = "org/some-extremely-long-model-identifier-v3-instruct-awq";
+        for width in [20_u16, 40, 64, 80] {
+            let title = transcript_title(Some(long), width);
+            assert!(
+                title.chars().count() <= usize::from(width) - 4,
+                "width {width}: title {title:?} overruns the top row"
+            );
+        }
+        let title = transcript_title(Some(long), 40);
+        assert!(title.starts_with("Chat — org/"), "{title:?}");
+        assert!(title.ends_with('…'), "the cut is marked: {title:?}");
+    }
+
+    #[test]
+    fn a_panel_too_narrow_to_name_anything_falls_back_to_the_bare_title() {
+        assert_eq!(transcript_title(Some("Llama-3.2-3B"), 10), "Chat");
+        assert_eq!(transcript_title(Some("Llama-3.2-3B"), 0), "Chat");
+    }
+
+    #[test]
+    fn the_model_name_reaches_the_rendered_chat_surface() {
+        let mut s = chatting_with("Llama-3.2-3B");
+        s.chat.push(ChatTurn::user("hi"));
+        let out = render_str(&mut s);
+        assert!(
+            out.contains("Llama-3.2-3B"),
+            "the model answering is named on screen: {out:?}"
+        );
+    }
+
+    #[test]
+    fn the_rendered_name_follows_the_backend_not_the_configured_endpoint() {
+        // What `/provider anthropic` leaves behind: `chat_llm` still points at
+        // the local endpoint it replaced, while the live backend is elsewhere.
+        let mut s = chatting_with("Llama-3.2-3B");
+        s.chat_active_model = Some("claude-sonnet-4-6".to_string());
+        let out = render_str(&mut s);
+        assert!(
+            out.contains("claude-sonnet-4-6"),
+            "the backend actually answering is named: {out:?}"
+        );
+        assert!(
+            !out.contains("Llama-3.2-3B"),
+            "the replaced endpoint's model must not be named: {out:?}"
+        );
     }
 
     #[test]

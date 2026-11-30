@@ -329,3 +329,21 @@ Feature: Chat and endpoint detection
     Then the chat request names the model the service was launched with
     When the user quits interactive chat
     Then interactive chat exits successfully
+
+  # The model name was only ever on the consent gate, which is gone the moment
+  # the user accepts it — from then on the panel said just "Chat". With
+  # `/detect` and `/provider` both able to swap the backend mid-session, a user
+  # had no way to tell which model answered.
+  #
+  # The unit tests beside the title build its text directly, so nothing held the
+  # real TUI to putting that text on screen once a live backend was attached.
+  # This drives the real terminal and reads the name off the rendered panel.
+  @id:chat-names-the-connected-model @requires-os:linux
+  Scenario: chat-26 - The chat names the model it is connected to
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat names the model that is answering
+    When the user quits interactive chat
+    Then interactive chat exits successfully

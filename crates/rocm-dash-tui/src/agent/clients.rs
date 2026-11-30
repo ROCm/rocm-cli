@@ -411,6 +411,10 @@ impl<H> AgentClient for RigAgentClient<H>
 where
     H: rig::http_client::HttpClientExt + Clone + Default + std::fmt::Debug + Send + Sync + 'static,
 {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
     async fn complete(
         &self,
         history: &[ChatTurn],
@@ -625,6 +629,10 @@ impl<H> AgentClient for ChatGptAgentClient<H>
 where
     H: rig::http_client::HttpClientExt + Clone + Default + std::fmt::Debug + Send + Sync + 'static,
 {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
     async fn complete(
         &self,
         history: &[ChatTurn],
@@ -757,6 +765,10 @@ impl<H> AgentClient for AnthropicAgentClient<H>
 where
     H: rig::http_client::HttpClientExt + Clone + Default + std::fmt::Debug + Send + Sync + 'static,
 {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
     async fn complete(
         &self,
         history: &[ChatTurn],
@@ -803,7 +815,13 @@ pub struct MockAgentClient {
     fail: bool,
     cited: Vec<String>,
     approval: Option<MockApprovalTrigger>,
+    /// Reported by [`AgentClient::model`]; `None` falls back to
+    /// [`MOCK_MODEL`]. `Option` so `failing()` can stay a `const fn`.
+    model: Option<String>,
 }
+
+/// Model id the offline mock reports when none was set.
+const MOCK_MODEL: &str = "mock";
 
 impl MockAgentClient {
     /// A mock that returns a fixed canned reply.
@@ -813,6 +831,17 @@ impl MockAgentClient {
             fail: false,
             cited: Vec::new(),
             approval: None,
+            model: None,
+        }
+    }
+
+    /// Report `model` instead of the default, so a test can tell two mock
+    /// backends apart by the name the UI would show for each.
+    #[must_use]
+    pub fn with_model(self, model: impl Into<String>) -> Self {
+        Self {
+            model: Some(model.into()),
+            ..self
         }
     }
 
@@ -824,6 +853,7 @@ impl MockAgentClient {
             fail: false,
             cited: vec![tool_name.into()],
             approval: None,
+            model: None,
         }
     }
 
@@ -855,12 +885,17 @@ impl MockAgentClient {
             fail: true,
             cited: Vec::new(),
             approval: None,
+            model: None,
         }
     }
 }
 
 #[async_trait]
 impl AgentClient for MockAgentClient {
+    fn model(&self) -> &str {
+        self.model.as_deref().unwrap_or(MOCK_MODEL)
+    }
+
     async fn complete(
         &self,
         history: &[ChatTurn],

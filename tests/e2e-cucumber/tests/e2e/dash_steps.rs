@@ -3156,6 +3156,20 @@ async fn managed_model_response_displayed(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("the managed model's response did not appear: {e}"));
 }
 
+#[then("the chat names the model that is answering")]
+async fn chat_names_the_answering_model(world: &mut E2eWorld) {
+    let model = world
+        .model_name
+        .clone()
+        .expect("the scenario's Given must record which model is served");
+    session(world)
+        .wait_for_screen(&model, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never named the model it is connected to ({model}): {e}")
+        });
+}
+
 /// The sentence the Chat tab shows in place of a provider's context-overflow
 /// body, copied from `context_overflow_message` in
 /// `crates/rocm-dash-tui/src/app/chat_runtime.rs` because this crate does not

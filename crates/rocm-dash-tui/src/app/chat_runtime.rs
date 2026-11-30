@@ -294,7 +294,19 @@ impl ChatRuntime {
         };
 
         let local_agent = agent.clone();
-        Self { agent, local_agent }
+        let rt = Self { agent, local_agent };
+        rt.sync_active_model(state);
+        rt
+    }
+
+    /// Mirror the live backend's model id onto `AppState` for the renderer,
+    /// which cannot reach the agent (it lives here, not on the state).
+    ///
+    /// Called at every site that assigns `self.agent`, and reading from
+    /// whichever agent ended up installed, so the revert-on-failure paths need
+    /// no handling of their own.
+    fn sync_active_model(&self, state: &mut AppState) {
+        state.chat_active_model = self.agent.as_ref().map(|a| a.model().to_string());
     }
 
     /// Drain a `/provider` switch (Phase 8). Rebuild the live `agent` for the
@@ -351,6 +363,7 @@ impl ChatRuntime {
                     }
                 }
             }
+            self.sync_active_model(state);
         }
     }
 
@@ -411,6 +424,7 @@ impl ChatRuntime {
                         .to_string(),
                 ),
             }
+            self.sync_active_model(state);
         }
     }
 
@@ -645,6 +659,58 @@ mod tests {
     }
 
     #[test]
+    fn switching_provider_republishes_the_model_the_new_backend_sends() {
+        let (tx, _rx) = channel();
+        let local: SharedAgent = Arc::new(MockAgentClient::new("local").with_model("Llama-3.2-3B"));
+        let mut rt = ChatRuntime {
+            agent: Some(local.clone()),
+            local_agent: Some(local),
+        };
+        let mut s = st();
+        s.chat_active_model = Some("Llama-3.2-3B".to_string());
+        s.provider_switch = Some(ProviderSwitch {
+            previous: ChatProvider::Local,
+            target: ChatProvider::Anthropic,
+        });
+
+        rt.drain_provider_switch(&mut s, &args_with_anthropic_key(Some("dummy-key")), &tx);
+
+        // The renderer reads this field; left stale it would keep naming the
+        // local model while Anthropic answers.
+        assert_eq!(
+            s.chat_active_model.as_deref(),
+            rt.agent.as_ref().map(|a| a.model()),
+            "the published model follows the installed backend"
+        );
+        assert_ne!(s.chat_active_model.as_deref(), Some("Llama-3.2-3B"));
+    }
+
+    #[test]
+    fn a_failed_switch_leaves_the_published_model_on_the_backend_still_serving() {
+        let (tx, _rx) = channel();
+        let current: SharedAgent = Arc::new(MockAgentClient::new("r").with_model("gpt-5"));
+        let mut rt = ChatRuntime {
+            agent: Some(current),
+            local_agent: None,
+        };
+        let mut s = st();
+        s.chat_active_model = Some("gpt-5".to_string());
+        s.provider_switch = Some(ProviderSwitch {
+            previous: ChatProvider::Openai,
+            target: ChatProvider::Anthropic,
+        });
+
+        // No key, so the build fails and `agent` is never reassigned.
+        rt.drain_provider_switch(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            s.chat_active_model.as_deref(),
+            Some("gpt-5"),
+            "a switch that did not happen must not rename the chat"
+        );
+    }
+
+    #[test]
     fn switching_back_to_local_restores_the_saved_local_agent() {
         let (tx, _rx) = channel();
         let local = mock("local");
@@ -719,6 +785,34 @@ mod tests {
             "no revert on success"
         );
         assert_eq!(last_turn(&s), &ChatTurn::system("switched to local"));
+    }
+
+    #[test]
+    fn accepting_a_detected_endpoint_republishes_its_model() {
+        let (tx, _rx) = channel();
+        let stale: SharedAgent = Arc::new(MockAgentClient::new("cloud").with_model("gpt-5"));
+        let mut rt = ChatRuntime {
+            agent: Some(stale.clone()),
+            local_agent: Some(stale),
+        };
+        let mut s = st();
+        s.chat_active_model = Some("gpt-5".to_string());
+        s.chat_llm = Some(crate::llm::LlmConfig {
+            base_url: "http://127.0.0.1:13305/v1".to_string(),
+            model: "Qwen3-Coder-30B".to_string(),
+            api_key: None,
+            auth_header: None,
+        });
+        s.chat_endpoint_rebuild = Some(ChatProvider::Openai);
+        s.active_provider = ChatProvider::Local;
+
+        rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            s.chat_active_model.as_deref(),
+            Some("Qwen3-Coder-30B"),
+            "the newly accepted engine's model is what the chat now names"
+        );
     }
 
     #[test]
