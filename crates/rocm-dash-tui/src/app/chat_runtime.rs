@@ -148,6 +148,7 @@ impl ChatRuntime {
                 Some(crate::llm::LlmConfig {
                     base_url: "mock://offline-demo".to_string(),
                     model: "mock-agent".to_string(),
+                    model_named: true,
                     api_key: None,
                     auth_header: None,
                 }),
@@ -172,7 +173,11 @@ impl ChatRuntime {
                         }),
                     },
                     chat_tx.clone(),
-                ),
+                )
+                // Must match the mock config's model above: the chat tab titles
+                // itself from the agent, so a different id here shows the demo
+                // talking to a model its own endpoint line never mentions.
+                .with_model("mock-agent"),
             ) as SharedAgent)
         } else {
             // An endpoint we launched ourselves (managed-services registry) takes
@@ -307,6 +312,10 @@ impl ChatRuntime {
     /// no handling of their own.
     fn sync_active_model(&self, state: &mut AppState) {
         state.chat_active_model = self.agent.as_ref().map(|a| a.model().to_string());
+        state.chat_model_is_placeholder = self
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.model_is_placeholder());
     }
 
     /// Drain a `/provider` switch (Phase 8). Rebuild the live `agent` for the
@@ -532,6 +541,14 @@ mod tests {
         assert_eq!(cfg.base_url, "mock://offline-demo");
         assert_eq!(cfg.model, "mock-agent");
         assert_eq!(s.chat_consent, ChatConsent::Accepted);
+        // Startup is the first thing a user sees, so the name has to be
+        // published here and not only once a switch republishes it.
+        assert_eq!(
+            s.chat_active_model.as_deref(),
+            Some("mock-agent"),
+            "startup publishes the backend's model for the chat tab to name, \
+             and it is the one the mock endpoint advertises"
+        );
 
         let reply = agent
             .complete(&[ChatTurn::user("hello")], s.state_snapshot())
@@ -658,6 +675,49 @@ mod tests {
         );
     }
 
+    /// The stand-in travels as a flag on the config, not as a recognisable
+    /// string, so a model genuinely called `local-model` is reported as named.
+    #[test]
+    fn whether_the_model_is_a_stand_in_follows_the_config_not_the_id() {
+        let agent_for = |model: &str, model_named: bool| -> SharedAgent {
+            Arc::new(
+                crate::agent::RigAgentClient::new(
+                    crate::llm::LlmConfig {
+                        base_url: "http://127.0.0.1:8000/v1".to_string(),
+                        model: model.to_string(),
+                        model_named,
+                        api_key: None,
+                        auth_header: None,
+                    },
+                    crate::agent::InferenceParams::default(),
+                    None,
+                    None,
+                )
+                .expect("build rig client"),
+            )
+        };
+
+        // Nothing named one: the endpoint stayed silent and the resolver's
+        // stand-in went on the wire.
+        let mut s = st();
+        ChatRuntime {
+            agent: Some(agent_for(crate::llm::DEFAULT_CHAT_MODEL, false)),
+            local_agent: None,
+        }
+        .sync_active_model(&mut s);
+        assert!(s.chat_model_is_placeholder);
+
+        // The same id, but configured or reported by name — captioning this
+        // "the endpoint reported no model" would be false.
+        let mut s = st();
+        ChatRuntime {
+            agent: Some(agent_for(crate::llm::DEFAULT_CHAT_MODEL, true)),
+            local_agent: None,
+        }
+        .sync_active_model(&mut s);
+        assert!(!s.chat_model_is_placeholder);
+    }
+
     #[test]
     fn switching_provider_republishes_the_model_the_new_backend_sends() {
         let (tx, _rx) = channel();
@@ -694,7 +754,11 @@ mod tests {
             local_agent: None,
         };
         let mut s = st();
-        s.chat_active_model = Some("gpt-5".to_string());
+        // Deliberately stale, and different from what the serving backend
+        // reports: a drain that republishes must correct it to "gpt-5", and
+        // one that skips the sync leaves this untouched. Seeding it with
+        // "gpt-5" instead would pass either way.
+        s.chat_active_model = Some("stale-from-an-earlier-switch".to_string());
         s.provider_switch = Some(ProviderSwitch {
             previous: ChatProvider::Openai,
             target: ChatProvider::Anthropic,
@@ -706,7 +770,8 @@ mod tests {
         assert_eq!(
             s.chat_active_model.as_deref(),
             Some("gpt-5"),
-            "a switch that did not happen must not rename the chat"
+            "a failed switch still republishes the backend that is serving, so \
+             the chat never names one that is not answering"
         );
     }
 
@@ -760,6 +825,7 @@ mod tests {
         s.chat_llm = Some(crate::llm::LlmConfig {
             base_url: "http://127.0.0.1:8000/v1".to_string(),
             model: "m".to_string(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         });
@@ -800,6 +866,7 @@ mod tests {
         s.chat_llm = Some(crate::llm::LlmConfig {
             base_url: "http://127.0.0.1:13305/v1".to_string(),
             model: "Qwen3-Coder-30B".to_string(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         });

@@ -70,6 +70,8 @@ pub(super) fn build_chat_agent(
                     .clone()
                     .filter(|m| !m.is_empty())
                     .unwrap_or_else(|| OPENAI_DEFAULT_MODEL.to_string()),
+                // Configured, or OpenAI's own real default — never a stand-in.
+                model_named: true,
                 api_key: Some(api_key),
                 auth_header: None,
             };
@@ -89,6 +91,11 @@ pub(super) fn build_chat_agent(
             let cfg = crate::llm::LlmConfig {
                 base_url: String::new(),
                 model: args.chat_model.clone().unwrap_or_default(),
+                // Inert on this path: the Anthropic backend reads neither this
+                // nor `model`'s emptiness, resolving its own default and
+                // reporting it as named. Set truthfully anyway, so a future
+                // refactor that does read it does not inherit a wrong value.
+                model_named: true,
                 api_key: args.anthropic_api_key.clone(),
                 auth_header: None,
             };
@@ -256,7 +263,7 @@ async fn managed_chat_config(picked: &ManagedChatEndpoint) -> Option<crate::llm:
         .and_then(|models| crate::llm::pick_served_model(&models, picked.model.as_deref()));
     served
         .or_else(|| picked.model.clone())
-        .map(|model| crate::llm::detected_llm_config(&picked.base_url, &model))
+        .map(|model| crate::llm::detected_llm_config(&picked.base_url, Some(&model)))
 }
 
 /// Probe for a local chat engine, returning a ready [`LlmConfig`] or `None`.
@@ -297,10 +304,10 @@ async fn detect_local_chat_with_probe(
     // is per-engine; for Lemonade `rocm_dash_collectors::lemonade::LemonadeHealth`
     // already parses that, but nothing here identifies which engine answered the
     // probe, so wiring it in needs an engine-identification step this does not have.
-    let model = fetch_first_model(base)
-        .await
-        .unwrap_or_else(|| crate::llm::DEFAULT_CHAT_MODEL.to_string());
-    Some(crate::llm::detected_llm_config(base, &model))
+    // `None` here is the endpoint declining to say what it serves, which the
+    // config records rather than papering over with the stand-in.
+    let model = fetch_first_model(base).await;
+    Some(crate::llm::detected_llm_config(base, model.as_deref()))
 }
 
 /// Whether startup should run the local-engine auto-detection swap.
@@ -393,6 +400,8 @@ pub(super) fn with_discovered_model(
         && let Some(model) = discovered
     {
         llm.model = model;
+        // The endpoint named it, even though no flag did.
+        llm.model_named = true;
     }
     llm
 }
@@ -562,7 +571,7 @@ mod tests {
     }
 
     fn placeholder_config() -> crate::llm::LlmConfig {
-        crate::llm::detected_llm_config("http://127.0.0.1:11435/v1", crate::llm::DEFAULT_CHAT_MODEL)
+        crate::llm::detected_llm_config("http://127.0.0.1:11435/v1", None)
     }
 
     #[test]
@@ -677,7 +686,7 @@ mod tests {
     #[tokio::test]
     async fn configured_endpoint_adopts_served_model_when_no_model_set() {
         let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
-        let cfg = crate::llm::detected_llm_config(&base, crate::llm::DEFAULT_CHAT_MODEL);
+        let cfg = crate::llm::detected_llm_config(&base, None);
         let out = discover_configured_chat_model(cfg, None, true).await;
         assert_eq!(out.model, "served-model-id");
     }
@@ -688,7 +697,7 @@ mod tests {
     #[tokio::test]
     async fn configured_endpoint_preserves_explicit_model() {
         let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
-        let cfg = crate::llm::detected_llm_config(&base, "user-model");
+        let cfg = crate::llm::detected_llm_config(&base, Some("user-model"));
         let out = discover_configured_chat_model(cfg, Some("user-model"), true).await;
         assert_eq!(out.model, "user-model");
     }
@@ -699,10 +708,7 @@ mod tests {
     /// timeout). base_url and the placeholder model are left untouched.
     #[tokio::test]
     async fn configured_endpoint_unreachable_is_never_replaced() {
-        let cfg = crate::llm::detected_llm_config(
-            "http://127.0.0.1:9/v1",
-            crate::llm::DEFAULT_CHAT_MODEL,
-        );
+        let cfg = crate::llm::detected_llm_config("http://127.0.0.1:9/v1", None);
         let out = discover_configured_chat_model(cfg.clone(), None, false).await;
         assert_eq!(out.base_url, cfg.base_url);
         assert_eq!(out.model, crate::llm::DEFAULT_CHAT_MODEL);
