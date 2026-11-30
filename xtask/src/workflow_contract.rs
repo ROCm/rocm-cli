@@ -11375,11 +11375,14 @@ fi
     /// it instead of a CI run. Its entry names a test target by file name, so the
     /// target must still exist. Its `files:` filter is checked against fixed
     /// sample paths: it must match a `.feature` file directly under
-    /// `tests/e2e-cucumber/features/` and the guard itself, and must not match a
-    /// `.feature` file under a directory that only contains that path further
-    /// down (which the `^` anchor rules out), a name that continues past
-    /// `.feature` (which the `$` anchor rules out), or a `.feature` file or
-    /// README elsewhere in the crate. It stays at pre-commit and in `local-tools`,
+    /// `tests/e2e-cucumber/features/` and the guard itself, and must not match
+    /// either under a directory that only contains that path further down (which
+    /// the `^` anchor rules out), a name that continues past `.feature` or `.rs`
+    /// (which the `$` anchor rules out), or a `.feature` file or README elsewhere
+    /// in the crate. It must also match a `.feature` file nested under
+    /// `features/<sub>/`, which the guard refuses: `feature_files_in` in
+    /// feature_naming.rs fails on any subdirectory of `features/` rather than
+    /// skipping it. It stays at pre-commit and in `local-tools`,
     /// and sets none of `types:`, `types_or:`, `exclude:` or `always_run:`, so
     /// `files:` alone decides when it fires.
     #[test]
@@ -11445,6 +11448,7 @@ fi
         for path in [
             "tests/e2e-cucumber/features/chat.feature",
             "tests/e2e-cucumber/features/new_area.feature",
+            "tests/e2e-cucumber/features/sub/x.feature",
             "tests/e2e-cucumber/tests/feature_naming.rs",
         ] {
             assert!(
@@ -11454,7 +11458,9 @@ fi
         }
         for path in [
             "vendor/tests/e2e-cucumber/features/x.feature",
+            "vendor/tests/e2e-cucumber/tests/feature_naming.rs",
             "tests/e2e-cucumber/features/x.feature.orig",
+            "tests/e2e-cucumber/tests/feature_naming.rs.bak",
             "tests/e2e-cucumber/src/x.feature",
             "tests/e2e-cucumber/README.md",
         ] {
