@@ -471,8 +471,7 @@ fn install_response(request: InstallRequest) -> Result<InstallResponse> {
         // the install offers. An environment that cannot be resolved is left
         // out of the notice; the steps below resolve it again and report why.
         if let Ok(process_env) = crate::process::lemonade_process_environment() {
-            preflight.offered_sdk = process_env.offered_sdk;
-            preflight.sdk_offer_failure = process_env.offer_failure;
+            preflight.sdk_offer = process_env.sdk_offer;
         }
         for line in preflight.notice_lines() {
             eprintln!("{line}");

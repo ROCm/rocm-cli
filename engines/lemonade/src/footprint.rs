@@ -32,7 +32,7 @@ use crate::install::{
     installed_runtime_version, lemonade_root, lemond_path_in, manifest_path, needs_extraction,
     runtime_dir_in,
 };
-use crate::sdk_root::OfferedSdk;
+use crate::sdk_root::SdkOfferStatus;
 
 /// Download size of an install that fetches the llama.cpp ROCm backend: the
 /// embeddable archive plus the backend. Lemonade printed `Total: 4.7 GB`
@@ -81,15 +81,13 @@ pub(crate) struct InstallPreflight {
     pub(crate) replaced_bytes: u64,
     /// Free bytes on the drive holding `target_root`, when known.
     pub(crate) available: Option<u64>,
-    /// The managed ROCm SDK Lemonade is offered as its ROCm runtime
-    /// ([`crate::sdk_root`]), when there is one it will accept. Set by the
-    /// caller from the same process environment the install then runs with, so
-    /// the notice says what the install does.
-    pub(crate) offered_sdk: Option<OfferedSdk>,
-    /// Why the active ROCm SDK could not be offered to Lemonade, when there is
-    /// one and offering it failed (the root could not be staged). Lemonade then
-    /// gets the SDK root as it is, which it does not accept on Linux.
-    pub(crate) sdk_offer_failure: Option<String>,
+    /// What offering the active managed ROCm SDK to Lemonade as its ROCm runtime
+    /// came to ([`crate::sdk_root`]): offered, or could not be (the root could
+    /// not be staged, so Lemonade gets the SDK root as it is, which it does not
+    /// accept on Linux), or nothing to say. Set by the caller from the same
+    /// process environment the install then runs with, so the notice says what
+    /// the install does.
+    pub(crate) sdk_offer: SdkOfferStatus,
 }
 
 /// Outcome of comparing the preflight's free space with the install's size.
@@ -144,8 +142,7 @@ pub(crate) fn plan_install_preflight(
         other_install_listed,
         replaced_bytes,
         available,
-        offered_sdk: None,
-        sdk_offer_failure: None,
+        sdk_offer: SdkOfferStatus::NotOffered,
     })
 }
 
@@ -228,23 +225,26 @@ impl InstallPreflight {
                 disk_text(),
             ),
         ];
-        if let Some(sdk) = self.offered_sdk.as_ref() {
-            // The figures above are what a fresh ROCm runtime costs, which is
-            // what is downloaded when the SDK's version is not the one the
-            // backend is built for. The line says both, so neither is a surprise.
-            lines.push(match sdk.version.as_deref() {
-                Some(version) => format!(
-                    "  The active ROCm SDK ({version}) is offered to Lemonade as its ROCm runtime. When its ROCm version matches the one the backend is built for, only the llama.cpp backend is downloaded and those sizes do not apply; when it does not, Lemonade downloads a ROCm runtime of its own."
-                ),
-                // A root with no version file is taken whatever its version, so
-                // there is no mismatch for Lemonade to answer with a download.
-                None => "  The active ROCm SDK is offered to Lemonade as its ROCm runtime. Its version could not be read, so Lemonade takes it as it is: only the llama.cpp backend is downloaded and those sizes do not apply.".to_owned(),
-            });
-        }
-        if let Some(failure) = self.sdk_offer_failure.as_ref() {
-            lines.push(format!(
+        match &self.sdk_offer {
+            SdkOfferStatus::Offered(sdk) => {
+                // The figures above are what a fresh ROCm runtime costs, which is
+                // what is downloaded when the SDK's version is not the one the
+                // backend is built for. The line says both, so neither is a surprise.
+                lines.push(match sdk.version.as_deref() {
+                    Some(version) => format!(
+                        "  The active ROCm SDK ({version}) is offered to Lemonade as its ROCm runtime. When its ROCm version matches the one the backend is built for, only the llama.cpp backend is downloaded and those sizes do not apply; when it does not, Lemonade downloads a ROCm runtime of its own."
+                    ),
+                    // A root with no version file is taken whatever its version, so
+                    // there is no mismatch for Lemonade to answer with a download.
+                    None => "  The active ROCm SDK is offered to Lemonade as its ROCm runtime. Its version could not be read, so Lemonade takes it as it is: only the llama.cpp backend is downloaded and those sizes do not apply.".to_owned(),
+                });
+            }
+            SdkOfferStatus::Failed(failure) => lines.push(format!(
                 "  Lemonade will not reuse the active ROCm SDK ({failure}), so it downloads a ROCm runtime of its own."
-            ));
+            )),
+            // No SDK, or one `offer_sdk` leaves unclaimed (see its silent
+            // outcomes): nothing is said about an SDK either way.
+            SdkOfferStatus::NotOffered => {}
         }
         if self.replaced_bytes > 0 {
             lines.push(format!(
@@ -270,7 +270,7 @@ impl InstallPreflight {
     /// figures include the ROCm runtime Lemonade would otherwise download, which
     /// an SDK of the matching version spares it.
     const fn reuse_caveat(&self) -> &'static str {
-        if self.offered_sdk.is_some() {
+        if matches!(self.sdk_offer, SdkOfferStatus::Offered(_)) {
             " Those sizes include a ROCm runtime that the active ROCm SDK may spare Lemonade."
         } else {
             ""
@@ -533,6 +533,7 @@ fn forget_install_record_inside_with(
 mod tests {
     use super::*;
     use crate::install::{LemonadeInstallManifest, write_manifest};
+    use crate::sdk_root::OfferedSdk;
 
     fn paths_in(root: &Path) -> AppPaths {
         AppPaths {
@@ -734,8 +735,7 @@ mod tests {
             other_install_listed: false,
             replaced_bytes,
             available,
-            offered_sdk: None,
-            sdk_offer_failure: None,
+            sdk_offer: SdkOfferStatus::NotOffered,
         }
     }
 
@@ -749,7 +749,7 @@ mod tests {
         assert!(!without.contains("ROCm SDK"), "{without}");
 
         let mut preflight = preflight_with(Some(100 * GIB), 0);
-        preflight.offered_sdk = Some(OfferedSdk {
+        preflight.sdk_offer = SdkOfferStatus::Offered(OfferedSdk {
             version: Some("10.1.0".to_owned()),
         });
         let notice = preflight.notice_lines().join("\n");
@@ -777,7 +777,7 @@ mod tests {
         // A root accepted without a version file is offered without one, and
         // Lemonade takes such a root whatever its version: the line does not
         // threaten a download.
-        preflight.offered_sdk = Some(OfferedSdk { version: None });
+        preflight.sdk_offer = SdkOfferStatus::Offered(OfferedSdk { version: None });
         let notice = preflight.notice_lines().join("\n");
         assert!(
             notice.contains("The active ROCm SDK is offered to Lemonade"),
@@ -797,7 +797,7 @@ mod tests {
     #[test]
     fn the_notice_says_when_the_active_sdk_could_not_be_offered() {
         let mut preflight = preflight_with(Some(100 * GIB), 0);
-        preflight.sdk_offer_failure = Some("no room to stage".to_owned());
+        preflight.sdk_offer = SdkOfferStatus::Failed("no room to stage".to_owned());
         let notice = preflight.notice_lines().join("\n");
         assert!(
             notice.contains(
@@ -815,7 +815,7 @@ mod tests {
         let warning_for = |offered: bool, available: u64| {
             let mut preflight = preflight_with(Some(available), 0);
             if offered {
-                preflight.offered_sdk = Some(OfferedSdk {
+                preflight.sdk_offer = SdkOfferStatus::Offered(OfferedSdk {
                     version: Some("10.1.0".to_owned()),
                 });
             }

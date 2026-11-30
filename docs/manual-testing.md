@@ -644,9 +644,12 @@ the pin in `resources/backend_versions.json`), run
 - With an SDK of another `major.minor` version (for example 10.2.0 against a 10.1
   pin that cannot be aligned), the notice says the same, but the backend install
   shows a `[2/2] ROCm runtime` step: Lemonade downloaded its own.
-- On Windows, the same install shows `[1/1]`, and `lemond` was started with
-  `ROCM_PATH` set to the SDK's `_rocm_sdk_core` folder (the Environment tab of
-  Process Explorer's properties for `lemond.exe`).
+- On Windows, the same install shows `[1/1]`. The `lemond` that `rocm serve`
+  starts afterwards is deliberately not given `ROCM_PATH` or the SDK's `PATH`
+  entries (the Environment tab of Process Explorer's properties for
+  `lemond.exe` shows the parent's values, not the SDK's `_rocm_sdk_core`
+  folder), and `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` loads
+  the model.
 
 To check the refusal of a Linux or WSL host too old for the pinned Lemonade
 server (no download needed): the pinned build needs glibc 2.38 and OpenSSL 3

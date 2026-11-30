@@ -62,6 +62,24 @@ pub(crate) struct OfferedSdk {
     pub(crate) version: Option<String>,
 }
 
+/// What offering the active managed SDK to Lemonade came to, as the install
+/// notice reports it. One value, so "offered" and "could not be offered" cannot
+/// both be recorded at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum SdkOfferStatus {
+    /// Nothing to say: no managed SDK is active, or [`offer_sdk`] decided there
+    /// is nothing Lemonade would accept (see its silent outcomes). The notice
+    /// then mentions no SDK at all, neither offered nor refused.
+    #[default]
+    NotOffered,
+    /// `ROCM_PATH` is a root Lemonade's probe accepts, so it can skip its own
+    /// ROCm download for a matching version.
+    Offered(OfferedSdk),
+    /// Staging a root for the SDK failed, with the reason. `ROCM_PATH` is the
+    /// SDK's own root, which is what it was before the SDK was offered.
+    Failed(String),
+}
+
 /// What `ROCM_PATH` should be for Lemonade, and whether Lemonade will take it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SdkOffer {
@@ -85,6 +103,14 @@ pub(crate) struct SdkOffer {
 ///
 /// Errors only when staging a root fails on disk; the caller falls back to
 /// exporting the SDK root unchanged, which is what it did before this existed.
+///
+/// Three outcomes are `Ok` with nothing offered and say nothing in the install
+/// notice ([`SdkOfferStatus::NotOffered`]), because nothing is being claimed and
+/// nothing went wrong on disk: the SDK has no readable version file, Windows has
+/// no root Lemonade accepts, and Linux has no HIP runtime to link to. Each is
+/// commented where it is decided, and pinned by a test named there. In all three
+/// `ROCM_PATH` stays at the SDK's own root and Lemonade downloads its own ROCm
+/// runtime, as it did before.
 pub(crate) fn offer_sdk(
     stage_parent: &Path,
     sdk_root: &Path,
@@ -104,14 +130,30 @@ pub(crate) fn offer_sdk(
     };
     // A staged root with no version file would be taken for any version of
     // ROCm, so without the SDK's own version there is nothing safe to stage.
+    // Silent in the notice on purpose: no reuse is claimed, and nothing failed.
+    // Pinned by `an_sdk_with_no_version_is_not_staged` and the scenario
+    // `lemonade-installs-11`.
     let Some(version) = version else {
         return Ok(unavailable());
     };
     #[cfg(unix)]
     {
+        // Only the Linux probe has a root to stage. On a Windows root Lemonade
+        // does not accept (no `amdhip64*.dll` in `bin` or `lib`; the wheel SDK
+        // has `bin\amdhip64_7.dll`, so none that was seen), there is no
+        // equivalent of the link below, so the SDK root is passed on unchanged.
+        // This arm is reached on a Unix build only when a test passes
+        // `windows = true`: production passes `rocm_core::runtime_is_windows()`.
+        // Silent in the notice, like the others. Pinned by
+        // `a_windows_root_lemonade_does_not_accept_is_passed_on_unchanged`.
         if windows {
             return Ok(unavailable());
         }
+        // No `libamdhip64.so*` in the root's `lib` or `lib64`, or in the SDK's
+        // other library directories: nothing to link the staged root to. The
+        // wheel layout the SDK has on Linux carries `libamdhip64.so.7`, so this
+        // is a broken or unfamiliar SDK, not an expected one. Silent in the
+        // notice, like the others. Pinned by `an_sdk_with_no_hip_runtime_is_not_staged`.
         let Some(hip_runtime) = find_hip_runtime(sdk_root, library_entries) else {
             return Ok(unavailable());
         };
@@ -129,7 +171,9 @@ pub(crate) fn offer_sdk(
     #[cfg(not(unix))]
     {
         // Only the Linux probe needs a root of this kind; Windows offers the
-        // SDK root itself above, or leaves Lemonade to its own download.
+        // SDK root itself above, or leaves Lemonade to its own download (the
+        // same silent outcome as the Windows arm of the Unix build, pinned by
+        // `a_windows_root_lemonade_does_not_accept_is_passed_on_unchanged`).
         let _ = (stage_parent, library_entries, version);
         Ok(unavailable())
     }
@@ -542,6 +586,33 @@ mod tests {
             }
         );
         assert!(!stage_parent.exists());
+    }
+
+    /// A Windows root without a HIP DLL Lemonade accepts is passed on unchanged
+    /// and offered as nothing: there is no Windows equivalent of the staged root,
+    /// so the answer is the same on a Unix build (where `windows` is a test
+    /// parameter) and on a Windows one.
+    #[test]
+    fn a_windows_root_lemonade_does_not_accept_is_passed_on_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        // The right folder and the version file, but a DLL name the probe rejects.
+        // A Linux-style HIP library is there too, so a Unix build that went on to
+        // stage a root for it, instead of stopping at the Windows platform, would
+        // offer the SDK and fail this test.
+        let root = windows_wheel_sdk(dir.path(), "amdhip64_backup.dll");
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(root.join("lib").join("libamdhip64.so.7"), b"hip").unwrap();
+        assert!(!lemonade_accepts_rocm_root(&root, true));
+        let stage_parent = dir.path().join("lemonade");
+        let offer = offer_sdk(&stage_parent, &root, &[], true).unwrap();
+        assert_eq!(
+            offer,
+            SdkOffer {
+                rocm_root: root,
+                offered: None
+            }
+        );
+        assert!(!stage_parent.exists(), "nothing is staged for Windows");
     }
 
     /// With no HIP runtime to link to there is nothing to stage, and the SDK

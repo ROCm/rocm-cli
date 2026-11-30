@@ -2556,12 +2556,15 @@ Lemonade copies ROCm CLI keeps (ROCMAI-825), all on the mock lane:
   becomes active; two registered runtimes are covered by a unit test.
 
 The variables Windows hands a logged `lemond` start are unit-tested in
-[process.rs](../engines/lemonade/src/process.rs): the arguments and variables
-(`a_logged_windows_start_is_given_the_lemonade_environment`, Linux), and the
-spawn itself, which runs a script and reads the log
-(`a_logged_lemond_start_on_windows_receives_the_lemonade_environment`, on the
+[process.rs](../engines/lemonade/src/process.rs): which variables are withheld
+(`the_logged_windows_start_withholds_only_the_sdk_variables`), the arguments and
+variables built (`a_logged_windows_start_is_given_the_pinning_and_not_the_sdk`,
+Linux), and the spawn itself, which runs a script and reads the log
+(`a_logged_lemond_start_on_windows_receives_the_pinning_and_not_the_sdk`, on the
 Windows job). The one line in `spawn_lemond_unchecked` that connects the two
-compiles only on Windows and has no test of its own.
+compiles only on Windows and has no test of its own. The Windows end-to-end job
+is what exercises serving with the start's environment (`serve-07` and the other
+Lemonade serve scenarios there).
 
 Run them alone with `cargo xtask e2e -- -n "lemonade-installs-"`.
 

@@ -19,7 +19,7 @@ use std::time::Duration;
 use crate::device_policy::device_policy_name;
 use crate::install::LemonadeInstallManifest;
 use crate::runtime_dir::{ParentRuntimeEnvironment, child_runtime_dir_var};
-use crate::sdk_root::OfferedSdk;
+use crate::sdk_root::SdkOfferStatus;
 use crate::state::{MAX_TAIL_READ, parse_http_endpoint, resolve_lemonade_model_ref};
 use crate::{LLAMACPP_RECIPE, ServeHttpRequest};
 
@@ -34,12 +34,12 @@ pub(crate) struct LemonadeProcessEnvironment {
     /// What `ROCM_PATH` is set to: the managed SDK's root, or a root staged for it
     /// (see [`crate::sdk_root`]).
     rocm_root: Option<PathBuf>,
-    /// The managed SDK, when `rocm_root` is a root Lemonade's own probe accepts,
-    /// so it can reuse the SDK instead of downloading a ROCm runtime of its own.
-    pub(crate) offered_sdk: Option<OfferedSdk>,
-    /// Why the managed SDK could not be offered, when it could not: the install
-    /// notice says so. `rocm_root` is then the SDK's own root.
-    pub(crate) offer_failure: Option<String>,
+    /// What offering the managed SDK came to: offered when `rocm_root` is a root
+    /// Lemonade's own probe accepts, so it can reuse the SDK instead of
+    /// downloading a ROCm runtime of its own; failed, with the reason, when the
+    /// root could not be staged (`rocm_root` is then the SDK's own root). The
+    /// install notice reports it.
+    pub(crate) sdk_offer: SdkOfferStatus,
     pub(crate) path_entries: Vec<PathBuf>,
     pub(crate) library_entries: Vec<PathBuf>,
     pub(crate) gpu_indices: Vec<u32>,
@@ -222,11 +222,35 @@ fn spawn_lemond_unchecked(
         .map(LemondChild::Child)
 }
 
+/// The variables that name the managed SDK to `lemond`: the root, and the
+/// directories put on `PATH` in front of the parent's.
+#[cfg(any(windows, test))]
+const SDK_VARS: [&str; 2] = ["ROCM_PATH", "PATH"];
+
+/// `vars` without the ones that name the managed SDK ([`SDK_VARS`]).
+///
+/// A Windows `lemond` start that logs its output is given the rest of the
+/// Lemonade environment, `HIP_VISIBLE_DEVICES` (GPU pinning) and
+/// `LEMONADE_API_KEY` (how it is told to require a key), which it was given none
+/// of before. It is not given the SDK. With `ROCM_PATH` set, `lemond` 2026.44.1
+/// took the SDK as its ROCm runtime ("Explicitly-selected system ROCm") and
+/// refused to load any model from the runtime directory the managed install
+/// uses: "ROCm cannot run from this cache directory ... is 155 characters, but
+/// this ROCm install needs it to be 117 or fewer". The Windows end-to-end job
+/// for this change failed on that, and the same job without it, where `lemond`
+/// started with the parent's environment, loaded the model. The start therefore
+/// stays as it was for the SDK until that limit is understood; the start without
+/// a log, and the install, still apply the whole environment.
+#[cfg(any(windows, test))]
+fn without_sdk_vars(vars: EnvironmentVars) -> EnvironmentVars {
+    vars.into_iter()
+        .filter(|(name, _)| !SDK_VARS.contains(name))
+        .collect()
+}
+
 /// The arguments and the environment a Windows `lemond` start that logs its
-/// output runs with. The environment is the one the other start applies:
-/// `ROCM_PATH` and the SDK's directories on `PATH` are how `lemond` finds the
-/// managed SDK, `HIP_VISIBLE_DEVICES` pins the GPUs, and `LEMONADE_API_KEY` is how
-/// it is told to require a key.
+/// output runs with: the Lemonade environment the other start applies, less the
+/// variables that name the managed SDK ([`without_sdk_vars`] says why).
 #[cfg(any(windows, test))]
 fn windows_logged_start(
     manifest: &LemonadeInstallManifest,
@@ -242,7 +266,7 @@ fn windows_logged_start(
         "--port".to_owned(),
         port.to_string(),
     ];
-    let vars = lemonade_process_environment_vars(process_env, parent)?;
+    let vars = without_sdk_vars(lemonade_process_environment_vars(process_env, parent)?);
     Ok((args, vars))
 }
 
@@ -250,6 +274,16 @@ fn windows_logged_start(
 /// value that is a path only in being an `OsStr`. The helper builds the
 /// child's environment block from the parent's plus these, replacing a variable
 /// of the same name whatever its case.
+///
+/// The helper's parameter is `&Path` because it was written for path-valued
+/// variables, and it writes each value with `Path::display()`, which is lossy
+/// for text that is not valid Unicode. That does not matter for what reaches it
+/// from here: `HIP_VISIBLE_DEVICES` is digits and commas, and `LEMONADE_API_KEY`
+/// comes from `rocm_engine_protocol::resolve_endpoint_api_key`, a `String`, so
+/// it is valid Unicode and prints unchanged. A value read from the environment
+/// as an `OsString` (the `PATH` the SDK adds to, withheld on this start by
+/// [`without_sdk_vars`]) could lose an unpaired surrogate, which is why this
+/// conversion is not given one.
 #[cfg(any(windows, test))]
 fn windows_env_overrides<'a>(
     vars: &'a [(&'static str, OsString)],
@@ -427,7 +461,7 @@ pub(crate) fn lemonade_process_environment() -> Result<LemonadeProcessEnvironmen
 ///
 /// A root that cannot be staged is not an error: `ROCM_PATH` is then the SDK's own
 /// root, which is what it was before the SDK was offered, and the reason is kept in
-/// `offer_failure` for the install notice. Printing it here would repeat it for
+/// `sdk_offer` for the install notice. Printing it here would repeat it for
 /// every environment built, and would claim a download in places (a server start)
 /// where none follows.
 fn process_environment_for(
@@ -435,9 +469,8 @@ fn process_environment_for(
     env: ManagedRuntimeEnvironment,
     windows: bool,
 ) -> LemonadeProcessEnvironment {
-    let mut offer_failure = None;
-    let (rocm_root, offered_sdk) = match env.rocm_root {
-        None => (None, None),
+    let (rocm_root, sdk_offer) = match env.rocm_root {
+        None => (None, SdkOfferStatus::NotOffered),
         Some(sdk_root) => {
             match crate::sdk_root::offer_sdk(
                 lemonade_root,
@@ -445,18 +478,19 @@ fn process_environment_for(
                 &env.library_entries,
                 windows,
             ) {
-                Ok(offer) => (Some(offer.rocm_root), offer.offered),
-                Err(error) => {
-                    offer_failure = Some(format!("{error:#}"));
-                    (Some(sdk_root), None)
-                }
+                Ok(offer) => (
+                    Some(offer.rocm_root),
+                    offer
+                        .offered
+                        .map_or(SdkOfferStatus::NotOffered, SdkOfferStatus::Offered),
+                ),
+                Err(error) => (Some(sdk_root), SdkOfferStatus::Failed(format!("{error:#}"))),
             }
         }
     };
     LemonadeProcessEnvironment {
         rocm_root,
-        offered_sdk,
-        offer_failure,
+        sdk_offer,
         path_entries: env.path_entries,
         library_entries: env.library_entries,
         gpu_indices: Vec::new(),
@@ -1055,6 +1089,7 @@ pub(crate) fn spawn_serve_http_background(
 mod tests {
     use super::*;
     use crate::DEFAULT_MODEL;
+    use crate::sdk_root::OfferedSdk;
     use rocm_engine_protocol::DevicePolicy;
     use serde_json::json;
 
@@ -1223,11 +1258,12 @@ mod tests {
     /// The Windows spawn helper takes the variables as a separate argument, and
     /// the start that logs `lemond`'s output was passing it none. This is the
     /// conversion of the variable set into that argument: every variable, with
-    /// its value, in order. The start itself is covered by
-    /// `a_logged_windows_start_is_given_the_lemonade_environment` (the arguments
-    /// and variables it passes, Linux) and the Windows-only
-    /// `a_logged_lemond_start_on_windows_receives_the_lemonade_environment` (the
-    /// spawn). The one line that hands the first to the second, in
+    /// its value, in order. Which variables the start passes is covered by
+    /// `the_logged_windows_start_withholds_only_the_sdk_variables` (the filter)
+    /// and `a_logged_windows_start_is_given_the_pinning_and_not_the_sdk` (the
+    /// arguments and variables it builds, Linux), and the spawn by the
+    /// Windows-only `a_logged_lemond_start_on_windows_receives_the_pinning_and_not_the_sdk`.
+    /// The one line that hands the first to the second, in
     /// `spawn_lemond_unchecked`, compiles only on Windows and has no test of its own.
     #[test]
     fn every_variable_becomes_a_windows_override_with_its_value() {
@@ -1249,21 +1285,20 @@ mod tests {
     }
 
     /// The real Windows spawn, with the real helper: a child started with a log
-    /// sees the variables it was given, replacing the parent's of the same name.
-    /// The variables are the ones `windows_logged_start` builds, which is what
-    /// `spawn_lemond_unchecked` passes. The SDK's directory is a real one,
-    /// because the `PATH` the variables carry keeps only entries that exist. Runs
-    /// on the Windows CI job, the only place this code is compiled.
+    /// sees the variables it was given and not the ones withheld. The variables
+    /// are the ones `windows_logged_start` builds, which is what
+    /// `spawn_lemond_unchecked` passes. Runs on the Windows CI job, the only
+    /// place this code is compiled.
     #[cfg(windows)]
     #[test]
-    fn a_logged_lemond_start_on_windows_receives_the_lemonade_environment() {
+    fn a_logged_lemond_start_on_windows_receives_the_pinning_and_not_the_sdk() {
         let dir = crate::test_support::scratch_dir("lemond-logged-env");
         let script = dir.join("emit.bat");
         // A .bat run through cmd with one path argument, as rocm-core's own
         // Windows log test does: `CreateProcessW` cannot run a .bat directly.
         fs::write(
             &script,
-            "@echo off\r\necho rocm_path=%ROCM_PATH%\r\necho path=%PATH%\r\n",
+            "@echo off\r\necho hip=%HIP_VISIBLE_DEVICES%\r\necho rocm_path=%ROCM_PATH%\r\necho path=%PATH%\r\n",
         )
         .unwrap();
         let log = dir.join("lemond.log");
@@ -1272,6 +1307,7 @@ mod tests {
         let env = LemonadeProcessEnvironment {
             rocm_root: Some(PathBuf::from(r"C:\sdk\_rocm_sdk_core")),
             path_entries: vec![sdk_bin.clone()],
+            gpu_indices: vec![1],
             ..LemonadeProcessEnvironment::default()
         };
         let (_, vars) = windows_logged_start(
@@ -1296,31 +1332,58 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
         assert!(status.success(), "{status}: {output}");
         assert!(
-            output.contains(r"rocm_path=C:\sdk\_rocm_sdk_core"),
-            "ROCM_PATH did not reach the child:\n{output}"
+            output.contains("hip=1"),
+            "the GPU pinning did not reach the child:\n{output}"
+        );
+        // The parent's own `ROCM_PATH` and `PATH` may be set, so what is asserted
+        // is that the SDK this start was built with is in neither.
+        assert!(
+            !output.contains(r"C:\sdk\_rocm_sdk_core"),
+            "ROCM_PATH reached the child:\n{output}"
         );
         assert!(
-            output
+            !output
                 .to_lowercase()
-                .contains(&format!("path={};", sdk_bin.display()).to_lowercase()),
-            "the SDK's directory is not first on the child's PATH:\n{output}"
+                .contains(&sdk_bin.display().to_string().to_lowercase()),
+            "the SDK's directory reached the child's PATH:\n{output}"
+        );
+    }
+
+    /// The variables that name the managed SDK are dropped and every other one is
+    /// kept, in order: the pinning and the key are what the start gains by being
+    /// given an environment at all.
+    #[test]
+    fn the_logged_windows_start_withholds_only_the_sdk_variables() {
+        let vars: EnvironmentVars = vec![
+            ("ROCM_PATH", OsString::from(r"C:\sdk\_rocm_sdk_core")),
+            ("PATH", OsString::from(r"C:\sdk\bin;C:\Windows")),
+            ("HIP_VISIBLE_DEVICES", OsString::from("0,1")),
+            ("LEMONADE_API_KEY", OsString::from("secret")),
+        ];
+        assert_eq!(
+            without_sdk_vars(vars),
+            vec![
+                ("HIP_VISIBLE_DEVICES", OsString::from("0,1")),
+                ("LEMONADE_API_KEY", OsString::from("secret")),
+            ]
         );
     }
 
     /// The Windows start that logs `lemond`'s output is given the arguments of
-    /// the server and the whole Lemonade environment: `ROCM_PATH`, the SDK's
-    /// `PATH` entries, the GPU pinning. It was given none of the variables.
-    /// Runs where a confined parent environment exists (Linux); the Windows-only
-    /// spawn test below builds the same variables on its own gate.
+    /// the server and the Lemonade environment less the managed SDK: the GPU
+    /// pinning, and neither `ROCM_PATH` nor the SDK's `PATH` entries (see
+    /// [`without_sdk_vars`] for why). Runs where a confined parent environment
+    /// exists (Linux); the Windows-only spawn test builds the same variables on
+    /// its own gate.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_logged_windows_start_is_given_the_lemonade_environment() {
+    fn a_logged_windows_start_is_given_the_pinning_and_not_the_sdk() {
         let dir = crate::test_support::scratch_dir("windows-logged-start");
         let sdk_bin = dir.join("bin");
         fs::create_dir_all(&sdk_bin).unwrap();
         let env = LemonadeProcessEnvironment {
             rocm_root: Some(dir.join("_rocm_sdk_core")),
-            path_entries: vec![sdk_bin.clone()],
+            path_entries: vec![sdk_bin],
             gpu_indices: vec![1],
             ..LemonadeProcessEnvironment::default()
         };
@@ -1335,14 +1398,8 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| value.to_string_lossy().into_owned())
         };
-        assert_eq!(
-            var("ROCM_PATH").as_deref(),
-            Some(&*dir.join("_rocm_sdk_core").to_string_lossy())
-        );
-        assert!(
-            var("PATH").is_some_and(|path| path.starts_with(&*sdk_bin.to_string_lossy())),
-            "{vars:?}"
-        );
+        assert_eq!(var("ROCM_PATH"), None, "{vars:?}");
+        assert_eq!(var("PATH"), None, "{vars:?}");
         assert_eq!(var("HIP_VISIBLE_DEVICES").as_deref(), Some("1"));
     }
 
@@ -1384,8 +1441,8 @@ mod tests {
             "{staged:?}"
         );
         assert_eq!(
-            env.offered_sdk,
-            Some(OfferedSdk {
+            env.sdk_offer,
+            SdkOfferStatus::Offered(OfferedSdk {
                 version: Some("10.1.0".to_owned())
             })
         );
@@ -1428,17 +1485,14 @@ mod tests {
 
         let env = process_environment_for(&lemonade_root, managed_environment(&sdk, vec![]), false);
         assert_eq!(env.rocm_root, Some(sdk));
-        assert_eq!(env.offered_sdk, None);
         // The reason is kept for the install notice, which prints it (see
         // `the_notice_says_when_the_active_sdk_could_not_be_offered` in
         // `footprint.rs`); nothing is printed here, where it would repeat for
         // every environment built.
         assert!(
-            env.offer_failure
-                .as_deref()
-                .is_some_and(|reason| !reason.is_empty()),
+            matches!(&env.sdk_offer, SdkOfferStatus::Failed(reason) if !reason.is_empty()),
             "{:?}",
-            env.offer_failure
+            env.sdk_offer
         );
         fs::remove_dir_all(&dir).ok();
     }
@@ -1452,7 +1506,33 @@ mod tests {
             false,
         );
         assert_eq!(env.rocm_root, None);
-        assert_eq!(env.offered_sdk, None);
+        assert_eq!(env.sdk_offer, SdkOfferStatus::NotOffered);
+    }
+
+    /// An SDK Lemonade would not accept, and for which nothing can be staged, is
+    /// neither offered nor reported as a failure: `ROCM_PATH` stays at the SDK's
+    /// own root and the install notice says nothing about it (the silent
+    /// outcomes documented on `offer_sdk`).
+    #[test]
+    fn an_sdk_lemonade_does_not_accept_leaves_the_notice_silent() {
+        let dir = crate::test_support::scratch_dir("process-env-silent");
+        let sdk = dir.join("_rocm_sdk_core");
+        fs::create_dir_all(sdk.join("bin")).unwrap();
+        fs::create_dir_all(sdk.join(".info")).unwrap();
+        fs::write(sdk.join("bin").join("amdhip64_backup.dll"), b"hip").unwrap();
+        fs::write(sdk.join(".info").join("version"), "10.1.0\n").unwrap();
+
+        let env = process_environment_for(
+            &dir.join("lemonade"),
+            ManagedRuntimeEnvironment {
+                rocm_root: Some(sdk.clone()),
+                ..ManagedRuntimeEnvironment::default()
+            },
+            true,
+        );
+        assert_eq!(env.rocm_root, Some(sdk));
+        assert_eq!(env.sdk_offer, SdkOfferStatus::NotOffered);
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// Build the real backend-install command for a console state and report

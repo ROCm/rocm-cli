@@ -1466,7 +1466,10 @@ copies the SDK's version; the libraries llama.cpp loads still come from the
 SDK. An SDK whose version differs, for example one newer than any Lemonade
 llama.cpp ROCm build, is not reused: Lemonade downloads its own ROCm runtime
 as it always did, and `rocm storage report` lists it with the rest of the
-Lemonade tree. The install notice below says whether the SDK is offered.
+Lemonade tree. The install notice below says whether the SDK is offered. On
+Windows only the install is given the SDK; the `lemond` that `rocm serve` starts
+is not (see
+[Lemonade and the active ROCm SDK](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-and-the-active-rocm-sdk)).
 
 Before Lemonade writes a new install, whether from
 `rocm engines install lemonade` or the first `rocm serve` that needs it, it

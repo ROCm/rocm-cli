@@ -279,13 +279,14 @@ file (`.info/version`, `share/rocm/version` or `version`) names the same
 `major.minor` as `backend_versions.json`'s `therock.version`, or when the root
 has no version file. The engine sets `ROCM_PATH` for every process it starts
 for Lemonade (`lemonade_process_environment_vars` in
-[process.rs](../engines/lemonade/src/process.rs)) and the alignment above sets
+[process.rs](../engines/lemonade/src/process.rs)), except the Windows `lemond`
+start that logs its output (see below), and the alignment above sets
 the pin to the SDK's version, so the managed SDK is reused whenever the two
 versions match. [sdk_root.rs](../engines/lemonade/src/sdk_root.rs) covers the
 one part of the probe the SDK does not meet:
 
 - On Windows the SDK root's `bin` holds `amdhip64_7.dll`, which the probe
-  accepts, so `ROCM_PATH` is the SDK root itself.
+  accepts, so `ROCM_PATH` is the SDK root itself for the install.
 - On Linux the probe wants an unversioned `libamdhip64.so` in `lib` or `lib64`
   and the wheel layout has only `libamdhip64.so.7`. The engine stages
   `<data>/engines/lemonade/sdk-root/<digest of the SDK root>/` with
@@ -311,6 +312,16 @@ match, and Lemonade's own `[1/1]` or `[2/2]` progress shows which happened.
 On Windows the SDK's `amdhip64_7.dll` and `amd_comgr_3.dll` are not copied next
 to Lemonade's server as Lemonade does for its own runtime, so the driver's
 copies in `System32` load; the other libraries come from the SDK.
+
+The Windows `lemond` start that logs its output, which is how `rocm serve`
+starts the Lemonade server on the router route, is given `HIP_VISIBLE_DEVICES` and `LEMONADE_API_KEY` (it was
+given no variables at all before) but not `ROCM_PATH` or the SDK's `PATH`
+entries. With `ROCM_PATH` set, `lemond` 2026.44.1 took the SDK as its ROCm
+runtime and refused to load a model from a runtime directory longer than the SDK
+install allows (155 characters against a limit of 117 in the Windows end-to-end
+job), which the same job did not hit without it. Until that limit is understood
+the serving `lemond` runs with the parent's environment for the SDK, as it did
+before; the install still offers the SDK as described above.
 
 ## Pinned runtime versions
 

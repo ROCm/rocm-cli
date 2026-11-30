@@ -49,6 +49,46 @@ fn data_folder_tree(world: &E2eWorld) -> PathBuf {
     data_dir(world).join("engines").join("lemonade")
 }
 
+/// Where `rocm engines install lemonade` writes in this scenario: under the
+/// planted runtime when exactly one runtime is registered (the engine takes the
+/// sole ready runtime as its install root when none is active or default, see
+/// `env_root_for_self_managed_engine` in `apps/rocm/src/engine_install_env.rs`),
+/// and in the data folder's own tree when none is.
+///
+/// Asserting that "nothing was downloaded" against the data folder's tree while a
+/// runtime is registered checks a directory the install never touches, so a
+/// download into the runtime's tree would pass. The target is also read back from
+/// the notice the install prints ([`assert_notice_names_target`]), so a rule that
+/// drifted from the engine's fails there instead of silently checking the wrong
+/// folder.
+fn install_target(world: &E2eWorld) -> PathBuf {
+    let registered = std::fs::read_dir(data_dir(world).join("runtimes").join("registry"))
+        .map_or(0, |entries| entries.flatten().count());
+    if registered == 1 {
+        runtime_tree(world)
+    } else {
+        data_folder_tree(world)
+    }
+}
+
+/// The install notice's first line names the folder the install writes into
+/// (`Installing Lemonade <version> into <folder>`); it has to be the one
+/// [`install_target`] says, or the assertions that follow look in the wrong place.
+fn assert_notice_names_target(world: &E2eWorld, target: &std::path::Path, output: &str) {
+    let expected = format!(" into {}", target.display());
+    assert!(
+        output
+            .lines()
+            .any(|line| line.starts_with("Installing Lemonade ") && line.ends_with(&expected)),
+        "the install notice does not name `{}` as where it writes, so the check that \
+         nothing was downloaded there would look in the wrong folder (runtime tree: `{}`, \
+         data folder tree: `{}`):\n{output}",
+        target.display(),
+        runtime_tree(world).display(),
+        data_folder_tree(world).display()
+    );
+}
+
 fn runtime_install_root(world: &E2eWorld) -> PathBuf {
     data_dir(world)
         .join("runtimes")
@@ -133,9 +173,11 @@ async fn assert_lemonade_install_refused(world: &mut E2eWorld) {
         Some(0),
         "the install must fail when the drive cannot hold it:\n{output}"
     );
-    let tree = data_folder_tree(world);
-    // The claim "Nothing was downloaded" is checked against the disk: no
-    // archive cache and no extracted runtime.
+    // The claim "Nothing was downloaded" is checked against the disk, in the
+    // folder the install announces it writes into: no archive cache and no
+    // extracted runtime.
+    let tree = install_target(world);
+    assert_notice_names_target(world, &tree, &output);
     assert!(
         !tree.join("downloads").exists(),
         "an archive was downloaded despite the refusal:\n{output}"
@@ -196,6 +238,8 @@ async fn assert_lemonade_install_refused_for_host_libraries(world: &mut E2eWorld
             "missing `{expected}`:\n{output}"
         );
     }
+    // This refusal comes before the install notice is printed, and no runtime is
+    // planted in this scenario, so the install's target is the data folder's tree.
     let tree = data_folder_tree(world);
     assert!(
         !tree.join("downloads").exists(),
