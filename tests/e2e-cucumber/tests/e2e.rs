@@ -55,6 +55,7 @@ mod e2e {
     pub mod symptom_file_steps;
     pub mod therock_steps;
     pub mod tui_driver;
+    pub mod uninstall_python_steps;
     pub mod uninstall_steps;
     pub mod update_steps;
     pub mod vllm_tensorizer_steps;
@@ -88,6 +89,14 @@ pub struct E2eWorld {
     pub artifact_marker_path: Option<PathBuf>,
     pub endpoint: Option<String>,
     pub model_name: Option<String>,
+    /// Stdout of the `rocm serve` that this scenario's Given step launched,
+    /// kept so a Then can assert on the deployment summary it printed.
+    ///
+    /// Separate from `cli_output`, which belongs to the scenario's When step:
+    /// these serves happen in a *precondition*, and overwriting `cli_output`
+    /// from a Given would change what every existing Then on those scenarios
+    /// reads. `None` when the scenario served nothing.
+    pub serve_summary: Option<String>,
     pub chat_response: Option<serde_json::Value>,
     /// The reply to a request sent to the served model's Anthropic-compatible
     /// `/v1/messages` endpoint.
@@ -98,6 +107,13 @@ pub struct E2eWorld {
     pub cli_output: Option<String>,
     pub cli_outputs: Option<Vec<String>>,
     pub cli_stderr: Option<String>,
+    /// Output of a SECOND command, for a scenario whose point is that two commands
+    /// agree: the human `examine` report against its `--json` form, help examples
+    /// against the model listing. Usually that command's stdout.
+    ///
+    /// Keep `cli_stderr` for what a command wrote to stderr: a step that reads a
+    /// second command's stdout out of it looks like a claim about stderr.
+    pub cli_other_output: Option<String>,
     pub cli_rc: Option<i32>,
     /// One entry per `rocm serve` run a scenario made, with the stderr and exit
     /// code `cli_outputs` has no room for (see `e2e_cucumber::serve_plan`).
@@ -231,10 +247,16 @@ pub struct E2eWorld {
     /// field rather than borrowing `model_name`, which means a served model and
     /// has nothing to do with a user's error report.
     pub skill_symptom: Option<String>,
+    /// The eval replay of `rocm fix` that skill-08 holds the real command to, and
+    /// what the command printed. See `e2e::skill_steps`.
+    pub skill_apply: Option<e2e::skill_steps::ApplyReplay>,
     /// The `therock.version` Lemonade's `backend_versions.json` held after
     /// runtime-33's failed alignment had reverted it, so the install that follows
     /// can be held to leaving exactly that pin in place.
     pub lemonade_pin_after_failed_alignment: Option<String>,
+    /// The Lemonade runtime tree runtime-33's install reported, so a failed
+    /// check can attach what the tree holds (see `lemonade_runtime_evidence`).
+    pub lemonade_runtime_dir: Option<PathBuf>,
     /// The pasted error a diagnose-59 or diagnose-60 scenario hands to
     /// `rocm diagnose --symptom-file`. Its own field for the reason
     /// `skill_symptom` is.
@@ -259,6 +281,12 @@ pub struct E2eWorld {
     /// reads the record, but a real `rocm services stop e2e-mock --yes` would
     /// then signal the harness process itself.
     pub recorded_process: Option<std::process::Child>,
+    /// The scripted-engine `service_id` a serve step captured from the CLI's
+    /// own printed output (ROCMAI-541) — not by scanning the services dir
+    /// for "the newest record" after the fact, which a concurrent recovery
+    /// mechanism could make ambiguous. Set as soon as the id is known; read
+    /// by the later `Then` steps instead of re-deriving it.
+    pub scripted_service_id: Option<String>,
     /// The identity of a process the recorded one started (`service-stop-07`'s
     /// `ping`). Teardown ends it on its own account, because a stop that fails
     /// to take it down leaves it running with a dead parent, where nothing else
@@ -272,9 +300,14 @@ pub struct E2eWorld {
     /// local webhook it listens on. Held here so `Drop` can kill and reap it
     /// whatever the scenario's outcome.
     pub automation_daemon: Option<e2e::automations_steps::AutomationDaemon>,
-    /// Every file of a Lemonade tree a Given planted, with its bytes, so a Then
-    /// can show a refused install left that tree exactly as it was.
+    /// Every file of a tree, with its bytes, recorded before a command runs so
+    /// a Then can show the command left that tree exactly as it was: a planted
+    /// Lemonade tree a refused install must not touch, or the CLI's settings
+    /// and data folders a diagnosis must not change (diagnose-89).
     pub planted_tree_snapshot: Option<Vec<(PathBuf, Vec<u8>)>>,
+    /// The size of this machine's `/dev/shm`, in bytes, as a Given measured it,
+    /// so a Then can show a fix that only explains itself left it as it was.
+    pub shm_allowance_before: Option<u64>,
 }
 
 /// One scenario's resolved expectation plus the identity needed to report it.
@@ -411,12 +444,14 @@ impl Default for E2eWorld {
             artifact_marker_path: None,
             endpoint: None,
             model_name: None,
+            serve_summary: None,
             chat_response: None,
             anthropic_response: None,
             anthropic_stream: None,
             cli_output: None,
             cli_outputs: None,
             cli_stderr: None,
+            cli_other_output: None,
             cli_rc: None,
             serve_runs: None,
             cli_elapsed: None,
@@ -445,15 +480,19 @@ impl Default for E2eWorld {
             side_by_side: None,
             skill_reference: None,
             skill_symptom: None,
+            skill_apply: None,
             lemonade_pin_after_failed_alignment: None,
+            lemonade_runtime_dir: None,
             symptom_paste: None,
             symptom_file_runs: Vec::new(),
             helper_identity: None,
             recorded_process: None,
+            scripted_service_id: None,
             recorded_descendant: None,
             dash_report_refused: None,
             automation_daemon: None,
             planted_tree_snapshot: None,
+            shm_allowance_before: None,
         }
     }
 }
@@ -846,7 +885,8 @@ impl Drop for E2eWorld {
         // hence the returned status is discarded here. The serve retry, where a
         // failed stop changes the next attempt's meaning, does read it.
         if let Some(root) = &self.isolated_root {
-            stop_managed_services(root.path());
+            let env = self.isolate_env();
+            stop_managed_services(root.path(), &env);
         }
         // A scenario that made the audit directory read-only must give it back
         // before the TempDir below tries to remove it, even if a step panicked.
@@ -874,7 +914,10 @@ impl Drop for E2eWorld {
 /// record existed yet, or the stop failed, the next attempt runs against a device
 /// the previous one still owns, and the run must say so rather than let it look
 /// like a genuinely broken serve.
-fn stop_managed_services(root: &std::path::Path) -> String {
+fn stop_managed_services(
+    root: &std::path::Path,
+    env: &[(&'static str, std::ffi::OsString)],
+) -> String {
     let services_dir = root.join("data").join("services");
     let entries = match std::fs::read_dir(&services_dir) {
         Ok(entries) => entries,
@@ -906,9 +949,14 @@ fn stop_managed_services(root: &std::path::Path) -> String {
         }
         let mut cmd = std::process::Command::new(rocm_binary());
         cmd.args(["services", "stop", service_id, "--yes"]);
-        cmd.env("ROCM_CLI_CONFIG_DIR", root.join("config"));
-        cmd.env("ROCM_CLI_DATA_DIR", root.join("data"));
-        cmd.env("ROCM_CLI_CACHE_DIR", root.join("cache"));
+        // The scenario's own environment (`E2eWorld::isolate_env`), not a rebuilt
+        // subset of it: the cache directory in particular is not always
+        // `root/cache` (a CI lane redirects it to a shared dir, see `cache_dir_for`),
+        // so a hand-rolled copy runs the stop against a different cache
+        // directory than the scenario used.
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
         outcomes.push(match cmd.output() {
             Ok(out) if out.status.success() => format!("{service_id}: stopped"),
             Ok(out) => format!(
