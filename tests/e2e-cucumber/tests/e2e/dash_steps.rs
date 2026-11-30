@@ -4646,11 +4646,24 @@ const LOGS_OUTPUT_HEAD: &str = "File locations:";
 /// overshooting is safe and the steps need no assertion of their own.
 const SCROLL_PAGES: usize = 15;
 
-/// Enough planted lines that `rocm logs` prints far more than the dialog can
-/// show at the geometry this scenario shrinks to (a dozen rows of body). The
-/// command pages its matching lines, so this is about overflowing the dialog,
-/// not about every line reaching the screen.
+/// Planted lines. `rocm logs` reads only the last twelve of any one command
+/// log and then pages the result, so most of these never reach the screen —
+/// the overflow the scenario needs comes from the command's own header block
+/// plus that page, not from this count. It is set well above twelve so the
+/// tail the dialog *does* show is unambiguously ours.
 const PLANTED_LOG_LINES: usize = 40;
+
+/// A line from the matching-lines block `rocm logs` prints last. On screen
+/// only once the output has arrived *and* the dialog is showing its end, which
+/// is what makes it a positive anchor rather than an absence that is also true
+/// of a console that has not printed anything yet.
+///
+/// Deliberately the entry's source prefix rather than the planted text after
+/// it: the console pans horizontally instead of wrapping, so at this width
+/// every entry is cut off long before its line number. The header block names
+/// the same file as `cli/e2e-dialog-scroll.log`, a different string, so this
+/// cannot match up there.
+const LOGS_OUTPUT_TAIL: &str = "command log e2e-dialog-scroll.log:";
 
 #[given("recorded command logs with more output than a dialog window can show")]
 async fn plant_logs_longer_than_a_dialog(world: &mut E2eWorld) {
@@ -4706,18 +4719,36 @@ async fn open_logs_dialog(world: &mut E2eWorld) {
 #[then("the dialog is showing the end of the output rather than its beginning")]
 async fn dialog_shows_the_end_of_the_output(world: &mut E2eWorld) {
     let tui = session(world);
+    // Anchored on a positive marker before the negative one, because an
+    // absence is trivially true of a marker that never appeared — and there
+    // is a real window where that holds: the Logs dialog sets its `active_job`
+    // in the same tick as `StartJob`, so the console renders an empty ring
+    // before the subprocess writes a line, and "the head is not on screen" is
+    // satisfied by a console showing nothing at all. The driver's own
+    // `wait_until_gone` carries the same warning.
+    //
+    // `LOGS_OUTPUT_TAIL` is the last line `rocm logs` prints here, so it is on
+    // screen only once the output has arrived AND the view is at its end. The
+    // absence below then says the view is not *also* showing the start, which
+    // is what distinguishes a followed console from a short one.
     tui.wait_for_screen_where(
-        "the dialog has moved off the start of the output",
-        |screen| !screen.contains(LOGS_OUTPUT_HEAD),
+        "the dialog shows the last line of its job's output",
+        |screen| screen.contains(LOGS_OUTPUT_TAIL),
         default_timeout(),
     )
     .await
     .unwrap_or_else(|e| {
         panic!(
-            "the dialog is still parked on the first lines its job printed, \
-             so a job that keeps writing would never show its newest line: {e}"
+            "the dialog never showed the end of its job's output, so it is \
+             still parked where it opened: {e}"
         )
     });
+    let screen = tui.screen_text();
+    assert!(
+        !screen.contains(LOGS_OUTPUT_HEAD),
+        "the dialog is showing the start of the output as well as the end, so \
+         it has not moved:\n{screen}"
+    );
 }
 
 #[when("the user scrolls the dialog back to the beginning")]

@@ -163,8 +163,10 @@ impl AppState {
 
     /// Put the shared console view back to "following an empty buffer".
     ///
-    /// The one writer of all four console-view fields, so no caller can reset
-    /// three of them and leave the fourth carrying the previous job's state.
+    /// The one place that *resets* all four console-view fields, so no caller
+    /// can clear three and leave the fourth carrying the previous run's state.
+    /// The renderer also writes three of them, but only to store back a
+    /// measurement it just made (`ui::draw_active_manager`); it never resets.
     pub(crate) const fn reset_console_view(&mut self) {
         self.console_scroll = 0;
         self.console_hscroll = 0;
@@ -207,10 +209,17 @@ impl AppState {
     /// Apply an absolute console offset against the latest measured viewport and
     /// derive follow-tail state from whether it lands on the bottom.
     ///
-    /// The console's counterpart to [`AppState::set_chat_scroll`]. Every path
-    /// that moves the vertical offset — the pan above, a scrollbar grab — goes
-    /// through here, so none of them can move the view off the tail without
-    /// also pausing the follow (or back onto it without resuming).
+    /// The console's counterpart to [`AppState::set_chat_scroll`]. Every
+    /// *input* path that moves the vertical offset — the pan above, a
+    /// scrollbar grab — goes through here, so none of them can move the view
+    /// off the tail without also pausing the follow, or back onto it without
+    /// resuming.
+    ///
+    /// The renderer is the exception and is deliberately not routed here: it
+    /// writes the offset and the follow flag together from the measurement it
+    /// just took, under `TailViewport`'s sticky rule rather than this
+    /// equality. Only it knows the laid-out height, which is the whole reason
+    /// the measurement lives there.
     pub(super) fn set_console_scroll(&mut self, position: usize) {
         self.console_scroll = u16::try_from(position)
             .unwrap_or(u16::MAX)

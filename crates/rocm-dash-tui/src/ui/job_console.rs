@@ -143,12 +143,15 @@ fn status_label(job: &JobState, theme: &Theme) -> (String, ratatui::style::Color
 /// horizontal one in — so the two are resolved together rather than in draw
 /// order.
 ///
-/// One pass reaches the fixed point, and that is a property worth stating
-/// rather than a loop worth writing. Starting from the full height, either the
-/// horizontal bar is absent — in which case the height never changed, so a
-/// second pass sees identical inputs — or it is present, in which case a
-/// second pass can only narrow the body further, and a narrower body cannot
-/// un-draw a horizontal bar. Either way the answer is already settled.
+/// One pass is enough, and the reason is narrower than "it converges".
+/// Predicting the vertical bar against the *undivided* height can only be
+/// wrong in one direction and in one band: when the output is exactly as tall
+/// as the undivided body, so the prediction says no bar and the drawn body —
+/// a row shorter, if a horizontal bar appears — needs one. In that band the
+/// unpredicted vertical bar narrows the width by a single column, and the
+/// horizontal bar's own test (`content_w > width`) already held at the wider
+/// value, so it holds at the narrower one too. The horizontal outcome, which
+/// is all this function returns, is therefore the same either way.
 fn body_rows(area: Rect, lines: usize, content_w: usize) -> u16 {
     let vbody = Rect {
         width: area.width
@@ -388,9 +391,9 @@ pub fn draw_job_console(
     // to the common case: saying "keeps running" over a console whose Esc opens
     // a confirmation would describe behaviour the key no longer has.
     let running = matches!(job.status, JobStatus::Running);
-    let keys = match (running, exit) {
-        (true, ConsoleExit::Immediate) => "Esc close (keeps running) · Ctrl+C cancel",
-        (true, ConsoleExit::Confirmed) => "Esc leave (asks first) · Ctrl+C cancel",
+    let exit_hint = match (running, exit) {
+        (true, ConsoleExit::Immediate) => "Esc close (keeps running)",
+        (true, ConsoleExit::Confirmed) => "Esc leave (asks first)",
         (false, _) => "Enter/Esc dismiss",
     };
     // A running console the user has scrolled back from stops moving while the
@@ -398,12 +401,20 @@ pub fn draw_job_console(
     // Say which it is, and name the key that gets back to the live end. Only
     // while running: on a finished job nothing more is coming, so "paused" would
     // describe a wait that is not happening.
-    // The scroll hints stay in both wordings: a paused reader is the one most
-    // likely to still be moving around, so dropping them is backwards.
+    //
+    // Ordered by what it costs to lose, because this line is not wrapped and a
+    // narrow terminal truncates its tail: the popup is 90% of the width capped
+    // at 140, so an 80-column terminal leaves about 70 columns and the paused
+    // wording is the longer of the two. `Ctrl+C cancel` therefore comes before
+    // the exit prose — losing the only on-screen way to stop a running job is
+    // the worst thing the truncation can take — and the scroll hint, which a
+    // reader who has already scrolled has demonstrably found, comes last.
     let hints = if running && !view.follow {
-        format!("paused · End to follow · {keys} · wheel / PgUp·PgDn scroll")
+        format!("paused · Ctrl+C cancel · End to follow · {exit_hint} · wheel / PgUp·PgDn scroll")
+    } else if running {
+        format!("{exit_hint} · Ctrl+C cancel · wheel / PgUp·PgDn scroll")
     } else {
-        format!("{keys} · wheel / PgUp·PgDn scroll")
+        format!("{exit_hint} · wheel / PgUp·PgDn scroll")
     };
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -892,6 +903,41 @@ mod tests {
     }
 
     #[test]
+    fn the_vertical_bar_is_counted_when_deciding_the_horizontal_one() {
+        // `body_rows` subtracts the vertical bar's column before asking
+        // whether the content is wider than the body. Skipping that term is
+        // invisible at most geometries and wrong in a narrow band: content
+        // exactly as wide as the undivided body fits by that measure, but not
+        // once the vertical bar has taken its column — so the horizontal bar
+        // appears, takes a row nobody budgeted for, and the newest line goes
+        // under it. 80x30 gives a 70-column body, so 70-character lines sit
+        // exactly on that boundary.
+        let mut s = State::default();
+        s.apply(StateEvent::StartJob {
+            id: "j".into(),
+            cmd: "rocm".into(),
+            args: vec!["install".into()],
+        });
+        for i in 0..200 {
+            // Pad to exactly 70 columns, the body's width before the vertical
+            // bar takes one of them.
+            s.apply(StateEvent::JobLine {
+                id: "j".into(),
+                line: format!("{:<70}", format!("line {i}")),
+            });
+        }
+        let job = s.job("j").unwrap();
+
+        let (out, frame) = render_console(job, 0, true);
+
+        assert!(frame.follow, "fixture check: this frame is following");
+        assert!(
+            out.contains("line 199"),
+            "the newest line must survive a horizontal bar the vertical one provoked: {out:?}"
+        );
+    }
+
+    #[test]
     fn output_one_line_past_the_body_stays_reachable() {
         // The nastier half of the same defect. With the output just one line
         // taller than the body, measuring against the undivided area makes
@@ -1021,7 +1067,7 @@ mod tests {
 
         let (paused, _) = render_console(job, 20, false);
         assert!(
-            paused.contains("paused · End to follow"),
+            paused.contains("paused · Ctrl+C cancel · End to follow"),
             "a paused console must say so and name the key: {paused:?}"
         );
 
@@ -1035,6 +1081,60 @@ mod tests {
             following.contains("Esc close (keeps running)"),
             "the exit promise survives the new wording: {following:?}"
         );
+    }
+
+    #[test]
+    fn neither_footer_wording_loses_the_cancel_key_at_a_narrow_width() {
+        // The footer is one unwrapped line, so a narrow terminal truncates its
+        // tail. `Ctrl+C cancel` is the only on-screen way to stop a running
+        // job, and the paused wording is the longer of the two — so it is the
+        // one that drops it, in exactly the state where the reader is already
+        // confused about whether the job is still alive. 80 columns is an
+        // ordinary terminal and leaves the popup about 70.
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let s = streaming_job(100);
+        let job = s.job("j").unwrap();
+        let t = theme();
+
+        let render = |follow: bool, cols: u16| {
+            let mut term = Terminal::new(TestBackend::new(cols, 30)).unwrap();
+            term.draw(|f| {
+                draw_job_console(
+                    f,
+                    f.area(),
+                    job,
+                    ConsoleScroll {
+                        vertical: 20,
+                        horizontal: 0,
+                        follow,
+                    },
+                    0,
+                    ConsoleExit::Immediate,
+                    &t,
+                );
+            })
+            .unwrap();
+            let out: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect();
+            out
+        };
+
+        for cols in [70, 80, 100] {
+            for follow in [true, false] {
+                let out = render(follow, cols);
+                assert!(
+                    out.contains("Ctrl+C cancel"),
+                    "the cancel key must survive at {cols} columns (follow={follow}): {out:?}"
+                );
+            }
+        }
     }
 
     #[test]
