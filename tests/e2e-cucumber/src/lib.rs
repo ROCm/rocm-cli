@@ -203,11 +203,12 @@ pub fn cli_failure_report(args: &[&str], rc: i32, stdout: &str, stderr: &str) ->
 
 /// What a failed `rocm services stop` said on stderr, on one line.
 ///
-/// The first line that starts with `Error:` comes first: `main` in
+/// The first unindented line that starts with `Error:` comes first: `main` in
 /// `apps/rocm/src/main.rs` (`render_error_for_terminal`) puts that prefix on the
 /// report, whose header is `Local server stop not confirmed` for an unconfirmed
-/// stop. The other non-blank lines follow in their original order, and the
-/// lines are trimmed and joined with ` | `. Those other lines are the only
+/// stop. The match is made before trimming, so an indented `Error:` line is a
+/// detail, not the header. The other non-blank lines follow in their original
+/// order, and the lines are trimmed and joined with ` | `. Those other lines are the only
 /// account of why the stop was not confirmed (which process is still running,
 /// that the engine's own stop failed and how, what was kept):
 /// `render_unconfirmed_service_stop` in `apps/rocm/src/services_text.rs`
@@ -224,6 +225,19 @@ pub fn stop_failure_summary(stderr: &str) -> String {
     }
     let trimmed: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
     clip(&trimmed.join(" | "), STOP_FAILURE_SUMMARY_MAX_CHARS)
+}
+
+/// The per-service outcomes of a stop, one service per line.
+///
+/// A newline, not `"; "`: the detail lines a failed stop quotes can contain
+/// `"; "` themselves (`render_unconfirmed_service_stop` in
+/// `apps/rocm/src/services_text.rs`, the "did not complete; rocm does not keep
+/// this warning" wording), so a `"; "` between services would read as part of
+/// the previous service's detail. Each outcome is one line already
+/// ([`stop_failure_summary`] joins a stop's lines with ` | `), so the newline
+/// is the only line break in the result.
+pub fn join_stop_outcomes(outcomes: &[String]) -> String {
+    outcomes.join("\n")
 }
 
 /// The most characters [`stop_failure_summary`] returns, before its ellipsis.
@@ -293,7 +307,8 @@ pub use e2e_report as report;
 mod tests {
     use super::{
         STOP_FAILURE_SUMMARY_MAX_CHARS, chat_response_is_successful, cli_failure_report,
-        lifecycle_binary_dir, number_after_phrase, stop_failure_summary, user_path_write_region,
+        join_stop_outcomes, lifecycle_binary_dir, number_after_phrase, stop_failure_summary,
+        user_path_write_region,
     };
     use std::path::Path;
 
@@ -347,6 +362,30 @@ mod tests {
             stop_failure_summary(&exact),
             exact,
             "a summary at the limit is not clipped"
+        );
+    }
+
+    #[test]
+    fn join_stop_outcomes_puts_each_service_on_its_own_line() {
+        // Two failed stops whose details contain `"; "` themselves, as the
+        // production wording does: each service still ends at a line break.
+        let first = format!(
+            "aim-1: STOP FAILED (rc=1) {}",
+            stop_failure_summary(
+                "Error: Local server stop not confirmed\n  \
+                 not confirmed: process 7 exited; rocm does not keep this warning\n"
+            )
+        );
+        let second = "aim-2: stopped".to_owned();
+        assert_eq!(
+            join_stop_outcomes(&[first, second]),
+            "aim-1: STOP FAILED (rc=1) Error: Local server stop not confirmed | \
+             not confirmed: process 7 exited; rocm does not keep this warning\n\
+             aim-2: stopped"
+        );
+        assert_eq!(
+            join_stop_outcomes(&["aim-1: stopped".to_owned()]),
+            "aim-1: stopped"
         );
     }
 
