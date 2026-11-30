@@ -1298,9 +1298,16 @@ fn chat_install_prefix_is_system(prefix: &Path) -> bool {
     chat_install_prefix_protection(prefix).is_some()
 }
 
-/// Why the local assistant may not install into `prefix`, if it may not: the
-/// runtime-folder rule `rocm runtimes uninstall` applies to the same folder,
-/// since an install folder is one a later uninstall or venv rebuild may remove.
+/// Why the local assistant may not install into `prefix`, if it may not: an
+/// empty path, or a protected location by the lexical test
+/// (`rocm_core::runtime_protected_location`) on the prefix as written, against
+/// the home folder as spelled. That is only part of the floor the runtime-folder
+/// rule (`runtime_uninstall::runtime_folder_is_established_ours`) applies at
+/// deletion time, which also judges the folder as resolved through links, and
+/// none of its ownership half (the managed layout or the `.rocm-cli-root`
+/// marker). The prefix is a path the model chose, which this check does not
+/// touch the filesystem to resolve, and ownership cannot apply to a folder the
+/// proposed install has not made and that may not exist yet.
 pub(crate) fn chat_install_prefix_protection(prefix: &Path) -> Option<&'static str> {
     if prefix.as_os_str().is_empty() {
         return Some("an empty path");

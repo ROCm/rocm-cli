@@ -1040,7 +1040,10 @@ To tell the two apart:
   neither evicts the other.
 
 To reclaim the space, uninstall the one you don't want with
-`rocm runtimes uninstall <runtime-key>`.
+`rocm runtimes uninstall <runtime-key>`. For a runtime installed with
+`--prefix` into a folder that ROCm CLI did not mark as its own (see "Install
+location"), the uninstall is refused and names the `.rocm-cli-root` file to
+create first (see "Runtime management").
 
 #### Approval prompt
 
@@ -1067,10 +1070,45 @@ version. An upgrade or downgrade keeps the previous install on disk. Only a
 same-version reinstall reuses the same root.
 
 `--prefix` changes this. The folder you name is used as-is for every version, so
-successive installs into one prefix replace each other in place. If the venv
-already there no longer runs its own Python, it is removed outright and rebuilt.
-The approval prompt doesn't cover this, because it asks only about changing the
+successive installs into one prefix replace each other in place. When ROCm CLI
+creates the prefix folder itself, it writes a `.rocm-cli-root` file into it to
+mark it as its own. It also writes that file into a prefix folder that already
+existed and was completely empty, but only once the install has succeeded. A
+prefix that already held anything is never marked, and neither is a folder
+whose install failed.
+
+If the prefix already holds a venv that no longer runs its own Python, or was
+made for a different Python than the install needs, the venv has to be deleted
+and rebuilt. ROCm CLI does that only when the folder holds that file or is one
+of the runtime folders ROCm CLI installs in its own data folder, the rule
+`rocm runtimes uninstall` uses. In any other prefix, such as a folder that held
+files before the install or one an older release created without the file, the
+install stops and leaves the folder untouched (older releases deleted and
+rebuilt it). Choose another `--prefix`, a new folder that, once links are
+resolved, is not in a system location and is neither your home folder nor a
+folder containing it, and re-run. Re-running with the same prefix stops the
+same way, unless ROCm CLI did create it and you first create the
+`.rocm-cli-root` file the message names. When the rebuild is needed in a
+folder that is, or resolves to, a system location such as `/opt` or `/usr` or
+a folder inside one, your home folder, a folder containing it, or the top of
+the filesystem, the install stops the same way, file or not, and says why. For
+a runtime folder in ROCm CLI's data folder (an install without `--prefix`),
+the message names `ROCM_CLI_DATA_DIR` instead, to point at another data folder.
+A prefix that holds files but no venv Python at all is not deleted by ROCm CLI:
+the install asks `uv venv` to create the venv in the folder as it is, and stops
+if `uv` refuses. `--dry-run` does not predict any of these stops. The approval
+prompt doesn't cover the rebuild, because it asks only about changing the
 active default runtime, not about what a named prefix loses.
+
+A known limitation: on a host where `HOME` names a home folder reached through
+a link into a system location, such as `HOME=/home/alice` with `/home` linking
+to `/var/home`, ROCm CLI records runtime folders with links resolved
+(`/var/home/alice/...`), and judges those against the home folder as `HOME`
+spells it, so they count as being in a system location. It then refuses to
+uninstall such a runtime, leaves it alone in `rocm storage remove-old-installs`,
+and refuses to rebuild its venv. Older releases did the first two as well;
+the venv refusal is new (they rebuilt the venv). Setting `HOME` to the resolved folder (`/var/home/alice`) avoids
+it.
 
 #### Which Python `install sdk` uses
 
@@ -1365,6 +1403,31 @@ Outside an interactive terminal it prints the plan and refuses with exit code 1,
 removing nothing, so `--yes` is required there. `--dry-run` prints the plan and
 exits without prompting or making changes.
 
+`runtimes uninstall` deletes a runtime's folder only when ROCm CLI can show it
+created that folder: it is one of the runtime folders ROCm CLI installs in its
+own data folder, or it holds a `.rocm-cli-root` file, which ROCm CLI writes into
+an SDK `--prefix` folder it creates, or into an empty one an install filled.
+For a runtime whose folder is neither, the uninstall is refused with exit code
+1, with `--yes`, at the prompt and with `--dry-run` alike: the runtime stays
+registered, the settings are unchanged, and no file is touched. The plan and
+the refusal name the `.rocm-cli-root` file to create if ROCm CLI did create
+that folder; once it exists, re-running the uninstall removes the folder.
+`rocm runtimes list` shows such a runtime with an `uninstall: refused` line
+naming the same file. This covers runtimes installed with `--prefix` by older
+releases, which wrote no such file, and any install into a folder that already
+held files: older releases deleted those folders on uninstall.
+
+A folder that is, or resolves to, the top of the filesystem, your home folder,
+a folder containing it, or a system location such as `/usr` or `/var` or a
+folder inside one (unless it is inside your home folder) is never deleted,
+marker or not, and no file is named. Nor is an uninstall carried out when the
+folder's `.rocm-cli-runtime.json` cannot be read or parsed. In both cases the
+uninstall is refused with the reason and the runtime stays registered. Two
+kinds of runtime are only unregistered instead, whatever their folder: an
+external, imported or adopted one, and one whose folder's
+`.rocm-cli-runtime.json` is missing or names a different runtime. Their folder
+is left in place and the result says why.
+
 `adopt` registers an existing TheRock-based Python environment as a managed
 runtime. It does not work with standard ROCm package installs (for example,
 `/opt/rocm`); use `rocm install sdk` instead. Without `--root`, the environment
@@ -1390,7 +1453,13 @@ is required there. `--dry-run` never asks.
 
 `remove-old-installs` keeps the two most recent installs for each channel,
 format, GPU family, and toolchain choice, and never touches the install in use,
-the rollback target, or a folder ROCm CLI did not create. "Most recent" means
+the rollback target, an external, imported or adopted install, or an install
+whose uninstall `runtimes uninstall` would refuse: one whose folder ROCm CLI
+cannot show it created, a protected folder, or a folder whose
+`.rocm-cli-runtime.json` cannot be read. An install left alone for one of those
+reasons keeps its folder and its registration and is listed with the reason;
+for a folder ROCm CLI cannot show it created, the line names the
+`.rocm-cli-root` file that would let a later run remove it. "Most recent" means
 most recently installed instead of highest version, so after a deliberate
 downgrade the older version counts as the newer install.
 
@@ -1424,14 +1493,22 @@ A copy is only called unused when Lemonade's install record points at another
 copy that is really there. If the record names a folder with no install, or
 cannot be read, the report says so and marks no copy reclaimable.
 
-A copy inside a runtime folder also counts toward that runtime's size.
-`rocm runtimes uninstall` removes it with the runtime and clears Lemonade's
-install record, so Lemonade is no longer recorded as installed. The uninstall
-says so when the record could not be cleared. When the record could not be
-read, it names `rocm engines install lemonade`, which rewrites the record and
-keeps a current install. For an external or imported runtime, uninstall only
-unregisters it, so its Lemonade copy stays and the report does not say
-otherwise.
+A copy inside a runtime folder also counts toward that runtime's size, and the
+report's note under it says what uninstalling that runtime does to it, worded
+from the decision the uninstall takes about the runtime's folder (see "Runtime
+management"). When `rocm runtimes uninstall` removes the folder, it removes the
+copy with it and clears Lemonade's install record, so Lemonade is no longer
+recorded as installed. The uninstall says so when the record could not be
+cleared. When the record could not be read, it names
+`rocm engines install lemonade`, which rewrites the record and keeps a current
+install. When the uninstall leaves the folder (an external or imported runtime,
+or a folder whose `.rocm-cli-runtime.json` does not match the registry), it
+only unregisters the runtime, the copy stays, and the note says so. When the
+uninstall would be refused, the copy stays too and the note says why: for a
+folder ROCm CLI cannot show it created, it names the `.rocm-cli-root` file to
+create first, if ROCm CLI did create that folder, to have the folder and the
+copy removed with the runtime; for a protected folder, or a
+`.rocm-cli-runtime.json` that cannot be read, it gives the reason.
 
 The report also lists `local server records`: one JSON record plus the engine's
 log for each `rocm serve --managed` launch, kept after the server stops.
@@ -2799,8 +2876,10 @@ Anywhere else outside your home folder — `/opt/rocm-cli`, `/srv/rocm`,
 `.rocm-cli-root` file. ROCm CLI writes that file only into a folder it creates
 itself: the config, data and cache folders when its setup, its first log line
 or its first config save creates them, the cache folder its download metadata
-or a vLLM install first writes to, and an SDK `--prefix` it creates. A folder
-that already existed, one made by hand, one made by a release before this one,
+or a vLLM install first writes to, an SDK `--prefix` it creates, and an SDK
+install folder that was empty when the install started, once that install
+succeeds. Any other folder that already existed, one made by hand, one made by a
+release before this one,
 or one some other command happened to create first is not marked, and is
 refused rather than removed until you create the file or keep the folder. The check looks at where a folder really is as well as how it is
 written, so `ROCM_CLI_DATA_DIR=.` run from your home folder, a home reached
@@ -2823,8 +2902,13 @@ the SDK installed there behind. The same flags work in the dashboard's
 `/uninstall` and in the assistant's preview, and their refusals name the same
 setting. Between the review and the removal, each folder is resolved again;
 if it now points somewhere else, the uninstall stops instead.
-`rocm runtimes uninstall` and `rocm storage remove-old-installs` keep their own
-rule for runtime folders.
+`rocm runtimes uninstall` and `rocm storage remove-old-installs` apply their own
+rule to runtime folders: they delete one only when it is a runtime folder in ROCm
+CLI's data folder or holds a `.rocm-cli-root` file, and never `/`, your home
+folder, a folder containing it, or, unless it is inside your home folder, `/bin`,
+`/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/opt`, `/proc`, `/root`, `/sbin`,
+`/sys`, `/usr`, `/var` or anything inside them (on Windows, the system-drive
+folders listed above) (see "Runtime management" above).
 
 ### Shell completions
 

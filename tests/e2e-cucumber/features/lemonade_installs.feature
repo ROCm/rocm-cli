@@ -107,3 +107,32 @@ Feature: Lemonade installs on disk
     And the pinned Lemonade is already installed in the data folder
     When the user installs the Lemonade engine
     Then the Lemonade install is refused for the host's libraries and the installed copy is left as it is
+
+  # A ROCm install whose folder ROCm CLI cannot show it created (outside its
+  # data folder, with no `.rocm-cli-root` file, as an SDK `--prefix` from an
+  # older release leaves it) cannot be uninstalled: the uninstall is refused,
+  # so its folder, and the Lemonade copy inside it, stay. The report says so,
+  # and names the file that would let the uninstall go ahead, instead of
+  # calling the install external. The planted install is otherwise one ROCm
+  # CLI owns, with its record copied into its folder as an install leaves it,
+  # so where the folder is and the missing file are what keep it.
+  @id:lemonade-installs-unmarked-runtime-keeps-its-copy
+  Scenario: lemonade-installs-10 - A ROCm install ROCm CLI cannot show it created keeps its Lemonade copy, since uninstalling it is refused, and the report says why
+    Given a ROCm install outside ROCm CLI's data folder, in a folder not marked as ROCm CLI's, holds a Lemonade copy
+    When the user asks what ROCm CLI is keeping on disk
+    Then the report says uninstalling that ROCm install is refused, so its Lemonade copy stays, and names the file that would let it be removed
+    When the user tries to uninstall the ROCm install holding Lemonade
+    Then the uninstall of that ROCm install is refused
+    And that Lemonade copy is still on disk
+
+  # The other half of lemonade-installs-10: the advice in that report is true.
+  # Creating the file it names before uninstalling lets the uninstall go ahead
+  # and remove the folder, and the Lemonade copy inside it, as it does for a
+  # folder ROCm CLI installed in its own data folder.
+  @id:lemonade-installs-marked-runtime-loses-its-copy
+  Scenario: lemonade-installs-11 - Following the report's advice lets uninstalling that ROCm install remove its Lemonade copy too
+    Given a ROCm install outside ROCm CLI's data folder, in a folder not marked as ROCm CLI's, holds a Lemonade copy
+    When the user asks what ROCm CLI is keeping on disk
+    And the user creates the file the report names for that ROCm install
+    And the user uninstalls the ROCm install holding Lemonade
+    Then the CLI says Lemonade's install was removed with that ROCm install

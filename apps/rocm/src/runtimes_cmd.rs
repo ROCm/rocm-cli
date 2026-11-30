@@ -222,6 +222,9 @@ pub(crate) fn runtimes(command: Option<RuntimesCommand>) -> Result<()> {
         } => {
             let plan = plan_runtime_uninstall(&paths, &config, &runtime)?;
             print_runtime_uninstall_plan(&plan);
+            // A refused uninstall exits non-zero in a dry run too, so the
+            // preview fails exactly where the uninstall would.
+            plan.ensure_not_refused()?;
 
             if dry_run {
                 println!("dry run: no changes made");
@@ -261,15 +264,11 @@ pub(crate) fn runtimes(command: Option<RuntimesCommand>) -> Result<()> {
                         "existing external runtime folder was left untouched",
                     );
                 }
-                None if result.manifest_mismatch => {
-                    report = report.detail("folder_removed", "no").detail(
-                        "note",
-                        "local runtime manifest did not match the registry; the folder was \
-                         left in place to avoid deleting the wrong install",
-                    );
-                }
                 None => {
                     report = report.detail("folder_removed", "no");
+                    if let Some(note) = result.install_root_decision.kept_folder_note() {
+                        report = report.detail("note", note);
+                    }
                 }
             }
             if let Some(line) = lemonade_record_report_line(&result.lemonade_record) {
@@ -688,6 +687,11 @@ struct RuntimeListingEntry {
     /// `provenance:` line under `install_root:`; the JSON form as an object
     /// with the same names, `null` where the text prints `unrecorded`.
     provenance: RuntimeListingProvenance,
+    /// Why `rocm runtimes uninstall` would refuse this runtime
+    /// ([`crate::runtime_uninstall::uninstall_refused_note`]); absent when it
+    /// would not. The text form prints it as the `uninstall:` line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uninstall_refused: Option<String>,
 }
 
 /// An owned copy of a runtime's [`RuntimeProvenance`], so the listing can
@@ -776,7 +780,9 @@ impl RuntimeToolchain {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum RuntimeMode {
-    /// ROCm CLI installed it and may remove its folder.
+    /// Recorded as ROCm CLI's own install, not external or imported. Whether
+    /// `rocm runtimes uninstall` may remove its folder is a separate decision,
+    /// listed as `uninstall_refused` when it would refuse.
     Managed,
     /// Imported or adopted; ROCm CLI never changes its folder.
     ReadOnly,
@@ -850,6 +856,12 @@ pub(crate) fn runtimes_listing(
         manifests,
         runtime_registry_dir(paths),
         active_runtime_marker_path(paths),
+        &|manifest| {
+            crate::runtime_uninstall::uninstall_refused_note(
+                &should_remove_runtime_install_root(paths, manifest),
+                &manifest.install_root,
+            )
+        },
     ))
 }
 
@@ -860,12 +872,16 @@ pub(crate) fn runtimes_listing(
 ///
 /// `active` and `rollback_target` are not decided by rules of the listing's
 /// own: they are the runtimes the commands themselves resolve, by the same
-/// functions, so the listing marks what those commands act on.
+/// functions, so the listing marks what those commands act on. The same holds
+/// for each runtime's `uninstall:` note: `runtimes_listing` passes an
+/// `uninstall_refused` that words it from `should_remove_runtime_install_root`,
+/// the decision `rocm runtimes uninstall` acts on.
 fn listing_from_manifests(
     config: &RocmCliConfig,
     manifests: Vec<therock::InstalledRuntimeManifest>,
     registry: PathBuf,
     marker: PathBuf,
+    uninstall_refused: &dyn Fn(&therock::InstalledRuntimeManifest) -> Option<String>,
 ) -> RuntimesListing {
     // Compared by position, not by key: keys can differ only in letter case,
     // and the resolver's choice between such twins is part of what is listed.
@@ -907,6 +923,7 @@ fn listing_from_manifests(
             // `rocm examine` reports the same thing for the active runtime.
             let toolchain = RuntimeToolchain::from_includes_devel(manifest.includes_devel());
             let provenance = RuntimeListingProvenance::recorded(&manifest.provenance());
+            let uninstall_refused = uninstall_refused(&manifest);
             RuntimeListingEntry {
                 runtime_key: manifest.runtime_key,
                 runtime_id: manifest.runtime_id,
@@ -920,6 +937,7 @@ fn listing_from_manifests(
                 rollback_target: rollback_index == Some(index),
                 install_root: manifest.install_root,
                 provenance,
+                uninstall_refused,
             }
         })
         .collect();
@@ -1082,6 +1100,9 @@ impl cli_report::JsonOrText for RuntimesListing {
                 "      provenance: {}",
                 provenance_text(&runtime.provenance.as_provenance())
             );
+            if let Some(refused) = &runtime.uninstall_refused {
+                let _ = writeln!(output, "      uninstall: {refused}");
+            }
         }
         output
     }
@@ -2543,6 +2564,7 @@ pub(crate) mod tests {
             state.manifests.clone(),
             PathBuf::from("registry"),
             PathBuf::from("active.json"),
+            &|_| None,
         );
         let json = serde_json::to_value(&listing)?;
         let text = listing.render_text();
@@ -3018,6 +3040,7 @@ pub(crate) mod tests {
             vec![runtime],
             data_dir.join("registry"),
             data_dir.join("active.json"),
+            &|_| None,
         );
         let json = serde_json::to_value(&listing)?;
         assert_eq!(json["registry"], "/data-\u{fffd}/registry", "{json:#}");
@@ -5195,7 +5218,7 @@ pub(crate) mod tests {
 
     /// Which of the two files a registered runtime can have exist: its registry
     /// entry, and the `.rocm-cli-runtime.json` ROCm CLI keeps in the install
-    /// root as proof that it owns the folder.
+    /// root to record which runtime the folder holds.
     fn registered_files(paths: &AppPaths, install_root: &Path, runtime_key: &str) -> (bool, bool) {
         (
             runtime_manifest_path(paths, runtime_key).is_file(),
@@ -5487,8 +5510,8 @@ pub(crate) mod tests {
                 .install_root
                 .join(".rocm-cli-runtime.json")
                 .is_file();
-            let may_remove =
-                should_remove_runtime_install_root(&manifest)? == InstallRootDecision::Remove;
+            let may_remove = should_remove_runtime_install_root(&paths, &manifest)?
+                == InstallRootDecision::Remove;
             assert_eq!(has_manifest, may_remove, "{label}");
             assert_eq!(has_manifest, manifest.owns_install_root(), "{label}");
         }

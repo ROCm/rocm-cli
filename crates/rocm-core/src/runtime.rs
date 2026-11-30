@@ -579,7 +579,7 @@ fn split_runtime_path_anchor(value: &str, platform: RuntimePlatform) -> (&str, &
 /// not close that hole, and closing it needs a decision about canonicalizing
 /// the part of the path that does exist. `rocm uninstall`'s own roots close it
 /// by judging where each folder really is as well (`uninstall_root_verdict`
-/// on the resolved path); the runtime-folder rule here still does not.
+/// on the resolved path), and so does `rocm`'s runtime-folder rule.
 fn lexically_resolved_runtime_path_text(value: &str, platform: RuntimePlatform) -> String {
     let (anchor, rest) = split_runtime_path_anchor(value, platform);
     let anchored = !anchor.is_empty();
@@ -634,7 +634,7 @@ pub fn runtime_paths_equivalent(left: &Path, right: &Path) -> bool {
     runtime_paths_equivalent_on(left, right, RuntimePlatform::current())
 }
 
-fn runtime_paths_equivalent_on(left: &Path, right: &Path, platform: RuntimePlatform) -> bool {
+pub fn runtime_paths_equivalent_on(left: &Path, right: &Path, platform: RuntimePlatform) -> bool {
     let left = comparable_runtime_path_text(left, platform);
     let right = comparable_runtime_path_text(right, platform);
     if platform.is_windows() {
@@ -782,7 +782,7 @@ fn create_marked_root_with(
 /// Best effort: a marker that cannot be written is reported and otherwise
 /// ignored. Failing the command would gain nothing — the folder would exist on
 /// the next run and so never be marked — and an unmarked folder only means
-/// `rocm uninstall` asks for the marker before removing it.
+/// `rocm uninstall` or `rocm runtimes uninstall` asks for the marker first.
 pub fn mark_root(dir: &Path) {
     if let Err(error) = write_root_marker(dir) {
         warn_root_unmarked(dir, &error);
@@ -792,14 +792,14 @@ pub fn mark_root(dir: &Path) {
 fn write_root_marker(dir: &Path) -> std::io::Result<()> {
     std::fs::write(
         dir.join(ROCM_CLI_ROOT_MARKER),
-        "This folder was created by ROCm CLI; `rocm uninstall` may remove it.\n",
+        "This folder was created by ROCm CLI, so its uninstall commands may remove it.\n",
     )
 }
 
 fn warn_root_unmarked(dir: &Path, error: &std::io::Error) {
     eprintln!(
-        "warning: could not write {} ({error}); `rocm uninstall` will ask for it before \
-         removing {}",
+        "warning: could not write {} ({error}); `rocm uninstall` and `rocm runtimes \
+         uninstall` will ask for it before removing {}",
         dir.join(ROCM_CLI_ROOT_MARKER).display(),
         dir.display()
     );
@@ -884,7 +884,7 @@ fn own_home_decides_on(
     None
 }
 
-fn protected_location_on(
+pub fn protected_location_on(
     path: &Path,
     home: Option<&Path>,
     platform: RuntimePlatform,

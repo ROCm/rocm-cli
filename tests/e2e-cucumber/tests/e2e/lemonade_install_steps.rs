@@ -49,7 +49,25 @@ fn data_folder_tree(world: &E2eWorld) -> PathBuf {
     data_dir(world).join("engines").join("lemonade")
 }
 
+/// The folder outside the data folder that lemonade-installs-10 and
+/// lemonade-installs-11 put their ROCm install in, as an SDK `--prefix` does.
+fn outside_data_folder(world: &E2eWorld) -> PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("prefix-outside-data")
+}
+
+/// The planted runtime's folder: the one a Given step recorded in
+/// `planted_runtime_folder` before planting (lemonade-installs-10 and -11 put
+/// it in [`outside_data_folder`]), and otherwise where ROCm CLI installs a
+/// tarball runtime in its own data folder.
 fn runtime_install_root(world: &E2eWorld) -> PathBuf {
+    if let Some(folder) = &world.planted_runtime_folder {
+        return folder.clone();
+    }
     data_dir(world)
         .join("runtimes")
         .join("tarball")
@@ -358,10 +376,11 @@ async fn assert_lemonade_install_notice(world: &mut E2eWorld) {
     }
 }
 
-/// Register the planted runtime: a removable install ROCm CLI made itself
-/// (registry entry plus the in-tree copy `runtimes uninstall` checks before
-/// deleting the folder), or, with `read_only`, an external one that uninstall
-/// only unregisters.
+/// Register the planted runtime: an install ROCm CLI made itself (registry
+/// entry plus the matching in-tree copy `runtimes uninstall` checks before
+/// deleting the folder; whether the uninstall removes it or is refused depends
+/// on where the folder is, [`runtime_install_root`]), or, with `read_only`, an
+/// external one that uninstall only unregisters.
 fn plant_runtime(world: &E2eWorld, read_only: bool) {
     let install_root = runtime_install_root(world);
     std::fs::create_dir_all(&install_root).expect("failed to create runtime root");
@@ -430,6 +449,106 @@ async fn plant_surviving_data_folder_copy(world: &mut E2eWorld) {
     // runtime was uninstalled by a build that left the record behind.
     plant_lemonade_tree(&data_folder_tree(world), DATA_FOLDER_TREE_BYTES);
     record_install_at(world, &runtime_tree(world).join("runtime"));
+}
+
+#[given(
+    "a ROCm install outside ROCm CLI's data folder, in a folder not marked as ROCm CLI's, holds a Lemonade copy"
+)]
+async fn plant_lemonade_in_unmarked_runtime_elsewhere(world: &mut E2eWorld) {
+    world.planted_runtime_folder = Some(outside_data_folder(world).join(RUNTIME_KEY));
+    plant_runtime(world, false);
+    assert!(
+        !runtime_install_root(world).join(".rocm-cli-root").exists(),
+        "the planted folder must not be marked"
+    );
+    plant_lemonade_tree(&runtime_tree(world), RUNTIME_TREE_BYTES);
+    record_install_at(world, &runtime_tree(world).join("runtime"));
+}
+
+/// The `.rocm-cli-root` file the report names in the note under the ROCm
+/// install's Lemonade copy (`row`), read from that note, if it names one.
+fn marker_named_in_report(row: &[&str]) -> Option<String> {
+    row.iter().find_map(|line| {
+        let (_, rest) = line.split_once("; if ROCm CLI created that folder, create ")?;
+        rest.strip_suffix(" first to have them removed with it")
+            .map(str::to_owned)
+    })
+}
+
+#[then(
+    "the report says uninstalling that ROCm install is refused, so its Lemonade copy stays, and names the file that would let it be removed"
+)]
+async fn assert_unmarked_copy_kept_with_marker_advice(world: &mut E2eWorld) {
+    let report = stdout(world).to_owned();
+    let row = lemonade_row(&report, &runtime_tree(world));
+    let marker = runtime_install_root(world).join(".rocm-cli-root");
+    // Restated here, not imported, so a change to the note's wording has to be
+    // made in the scenario too.
+    let expected = format!(
+        "note: also counted in that ROCm install's size above; uninstalling that install is \
+         refused, so its folder, and this copy, stay (ROCm CLI cannot confirm it created this \
+         folder: it removes only the runtime folders it installs in its own data folder and \
+         folders holding a .rocm-cli-root file); if ROCm CLI created that folder, create {} \
+         first to have them removed with it",
+        marker.display()
+    );
+    assert!(
+        row.iter().any(|line| line.trim() == expected),
+        "the row must say uninstalling is refused and name {}:\n{report}",
+        marker.display()
+    );
+    assert!(
+        row.iter()
+            .all(|line| !line.contains("removed with it,") && !line.contains("external")),
+        "the install is neither removed with its copy nor external:\n{report}"
+    );
+}
+
+/// Follows the report's advice as a user would: the file to create is read
+/// from the note under the ROCm install's Lemonade copy, not rebuilt here, so
+/// the scenario fails if the note names a file that does not clear the
+/// condition.
+#[when("the user creates the file the report names for that ROCm install")]
+async fn create_file_the_report_names(world: &mut E2eWorld) {
+    let report = stdout(world).to_owned();
+    let row = lemonade_row(&report, &runtime_tree(world));
+    let named = marker_named_in_report(&row)
+        .unwrap_or_else(|| panic!("the row names no file to create:\n{report}"));
+    std::fs::write(&named, b"").unwrap_or_else(|e| panic!("failed to create {named}: {e}"));
+}
+
+#[when("the user tries to uninstall the ROCm install holding Lemonade")]
+async fn user_tries_to_uninstall_runtime_holding_lemonade(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &["runtimes", "uninstall", RUNTIME_KEY, "--yes"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the uninstall of that ROCm install is refused")]
+async fn assert_uninstall_of_unmarked_runtime_refused(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no exit code recorded");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    let install_root = runtime_install_root(world);
+    let expected = format!(
+        "Error: refusing to uninstall runtime {RUNTIME_KEY}: its folder {} was left untouched",
+        install_root.display()
+    );
+    assert!(
+        rc != 0 && stderr.lines().any(|line| line.starts_with(&expected)),
+        "expected the uninstall to be refused with a line starting\n{expected}\n\
+         got rc={rc}:\n{stderr}"
+    );
+    assert!(
+        install_root.join(".rocm-cli-runtime.json").is_file()
+            && data_dir(world)
+                .join("runtimes")
+                .join("registry")
+                .join(format!("{RUNTIME_KEY}.json"))
+                .is_file(),
+        "a refused uninstall must keep the runtime's folder and registration:\n{stderr}"
+    );
 }
 
 #[given("a read-only ROCm install holds a Lemonade copy")]
@@ -542,7 +661,7 @@ async fn assert_read_only_copy_not_removed_with_runtime(world: &mut E2eWorld) {
 async fn assert_lemonade_copy_still_on_disk(world: &mut E2eWorld) {
     assert!(
         runtime_tree(world).join("runtime").exists(),
-        "uninstalling an external ROCm install must leave its Lemonade copy"
+        "a ROCm install whose uninstall ROCm CLI refuses must keep its Lemonade copy"
     );
 }
 

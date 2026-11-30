@@ -36,7 +36,10 @@
 //! for `PlanAudience`/`UninstallOptions`/`UninstallPlan`/`UninstallPlanEntry`/
 //! `PlannedAs`/`build_uninstall_plan`/`confirm_uninstall`/`entry_path`/
 //! `is_rocm_install_entry_name`/`remove_path`/`render_uninstall_plan`; `storage.rs` calls into it for
-//! `UninstallPlan`/`UninstallPlanEntry`/`confirm_uninstall`; `runtimes_cmd.rs`
+//! `UninstallPlan`/`UninstallPlanEntry`/`confirm_uninstall`/`remove_path`;
+//! `runtime_uninstall.rs` calls into it for `Canonicalize` and `is_root_marker`
+//! (the runtime-folder rule reads `.rocm-cli-root` exactly as `rocm uninstall`
+//! does, a regular file and not a link); `runtimes_cmd.rs`
 //! calls into it for `confirm_uninstall` (the same `[y/N]` prompt, reused for
 //! `rocm runtimes uninstall`); `chat/mcp_bridge.rs` calls into it for
 //! `render_uninstall_dry_run` (the deterministic uninstall-preview tool
@@ -420,7 +423,7 @@ fn real_location_of_non_dir(path: &Path, canonicalize: Canonicalize<'_>) -> Opti
 /// Whether `dir` carries the marker as a regular file of its own. A link named
 /// like the marker is not one: anything that can plant a link there could
 /// point it at any file, and ROCm CLI only ever writes a plain file.
-fn is_root_marker(dir: &Path) -> bool {
+pub(crate) fn is_root_marker(dir: &Path) -> bool {
     fs::symlink_metadata(dir.join(rocm_core::ROCM_CLI_ROOT_MARKER))
         .is_ok_and(|meta| meta.file_type().is_file())
 }

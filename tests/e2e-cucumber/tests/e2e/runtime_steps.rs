@@ -2098,3 +2098,170 @@ async fn assert_unsupported_family_points_at_examine(world: &mut E2eWorld) {
          which backend serving would use here:\n{output}"
     );
 }
+
+/// Where runtime-34 asks `rocm install sdk --prefix` to install: a folder in
+/// the scenario's temp root, outside ROCm CLI's data folder.
+fn existing_sdk_prefix(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path()
+        .join("sdk-prefix")
+}
+
+/// Every file under `dir`, with its contents, so a step can show a folder was
+/// left exactly as it was.
+fn files_with_contents(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", next.display()))
+        {
+            let path = entry.expect("bad directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let contents = std::fs::read(&path)
+                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+                found.push((path, contents));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A folder ROCm CLI did not make (outside its data folder, no `.rocm-cli-root`
+/// file), holding a Python environment whose interpreter reports Python 3.12
+/// beside a file of the user's own, as a `--prefix` reused from an older
+/// install can. The ROCm 10 layout the install resolves needs Python 3.14
+/// (`cp314`), so the install would have to delete the folder to rebuild the
+/// environment.
+///
+/// The install's own Python is a stand-in named through `ROCM_CLI_PYTHON` that
+/// reports 3.14 and can create an environment. `uv` is the one "a uv is already
+/// installed" put in the scenario's data folder, which resolves the package
+/// versions against the loopback fixture; the refusal comes before it would
+/// create an environment. Both interpreters are POSIX shell scripts, so the
+/// scenario is Linux-only.
+#[given("a folder ROCm CLI did not create, holding a Python environment made for another Python")]
+async fn setup_existing_prefix_with_stale_venv(world: &mut E2eWorld) {
+    let prefix = existing_sdk_prefix(world);
+    let bin = prefix.join("bin");
+    std::fs::create_dir_all(&bin).expect("failed to create the stale environment");
+    rocm_core::fake_executable::write_fake_executable(
+        &bin.join("python"),
+        "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then echo cp312; exit 0; fi\necho Python 3.12.10\n",
+    )
+    .expect("failed to write the stale environment's interpreter");
+    std::fs::write(prefix.join("pyvenv.cfg"), "version = 3.12.10\n")
+        .expect("failed to write pyvenv.cfg");
+    std::fs::write(prefix.join("notes.txt"), "the user's own file")
+        .expect("failed to write the user's file");
+    assert!(
+        !prefix.join(".rocm-cli-root").exists(),
+        "the planted folder must not be marked"
+    );
+
+    let tools = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path()
+        .join("install-tools");
+    std::fs::create_dir_all(&tools).expect("failed to create the tools folder");
+    let python = tools.join("python3.14");
+    rocm_core::fake_executable::write_fake_executable(
+        &python,
+        "#!/bin/sh\ncase \"$1\" in\n  -c) echo cp314 ;;\n  -m) exit 0 ;;\n  *) echo Python 3.14.5 ;;\nesac\n",
+    )
+    .expect("failed to write the install's interpreter");
+    world
+        .command_env
+        .push(("ROCM_CLI_PYTHON", python.into_os_string()));
+    world.folder_snapshot = Some(files_with_contents(&prefix));
+}
+
+/// A real install, not a preview, for the exact arch the ROCm 10 fixture
+/// publishes and pinned to its build, so nothing depends on this host's GPU.
+#[when("the user installs a wheel SDK into that folder")]
+async fn install_sdk_into_existing_prefix(world: &mut E2eWorld) {
+    let prefix = existing_sdk_prefix(world);
+    let prefix = prefix.to_str().expect("prefix is UTF-8").to_owned();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            "release",
+            "--format",
+            "wheel",
+            "--family",
+            crate::e2e::therock_steps::RAW_ARCH,
+            "--version",
+            crate::e2e::therock_steps::NEXT_ROCM_VERSION,
+            "--prefix",
+            &prefix,
+        ],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then(
+    "the install stops, saying the folder was left untouched and naming another folder or the file that would let it be rebuilt"
+)]
+async fn assert_install_refused_to_rebuild_prefix(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no exit code recorded");
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    // The install builds in the folder with links resolved, and names it so.
+    let prefix = existing_sdk_prefix(world);
+    let prefix = prefix.canonicalize().unwrap_or(prefix);
+    // Restated here, not imported, so a change to the wording has to be made in
+    // the scenario too.
+    let expected = format!(
+        "Error: the existing Python environment at {folder} does not match the required \
+         interpreter and would have to be deleted and recreated, but ROCm CLI cannot confirm it \
+         created this folder (it deletes only the runtime folders it installs in its own data \
+         folder and folders holding a .rocm-cli-root file), so the folder was left untouched. \
+         Choose another --prefix, a new folder that, once links are resolved, is not in a system \
+         location and is neither your home folder nor a folder containing it, and re-run the \
+         install. Re-running with the same --prefix is refused the same way, unless ROCm CLI \
+         created this folder and you create {marker} first",
+        folder = prefix.display(),
+        marker = prefix.join(".rocm-cli-root").display()
+    );
+    assert!(
+        rc != 0 && stderr.lines().any(|line| line == expected),
+        "expected the install to stop with\n{expected}\ngot rc={rc}\nstdout:\n{stdout}\n\
+         stderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("recreating it") && !stderr.contains("recreating it"),
+        "the install said it was recreating the environment it refused:\n{stderr}"
+    );
+}
+
+#[then("every file in that folder is as it was")]
+async fn assert_prefix_untouched(world: &mut E2eWorld) {
+    let before = world
+        .folder_snapshot
+        .clone()
+        .expect("no snapshot of the folder was taken");
+    let after = files_with_contents(&existing_sdk_prefix(world));
+    assert!(
+        after == before,
+        "the refused install changed the folder:\n{}",
+        world.cli_stderr.as_deref().unwrap_or_default()
+    );
+    let (listing, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    assert!(
+        listing.contains("installed: none") || listing.contains("managed_runtimes: 0"),
+        "the refused install registered a runtime:\n{listing}"
+    );
+}

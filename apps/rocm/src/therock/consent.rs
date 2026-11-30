@@ -412,8 +412,10 @@ pub(super) fn refuse_non_interactive_message(relation: &str) -> String {
 /// `--prefix` is the exception and the prompt does not claim otherwise:
 /// `resolved_install_root` uses the given folder verbatim for every version, so
 /// a second install into one prefix does replace the first in place (and
-/// `ensure_uv_venv` will `remove_dir_all` it outright if the existing venv's
-/// python no longer answers `--version`). The gate is unchanged either way —
+/// `ensure_uv_venv` will `remove_dir_all` it outright if the existing venv does
+/// not match the required interpreter and the folder is shown to be ROCm CLI's,
+/// by `runtime_uninstall::runtime_folder_is_established_ours`; otherwise it
+/// stops and leaves the folder). The gate is unchanged either way —
 /// what is being consented to is the change of active default, not a deletion.
 pub(super) fn confirm_overwrite_existing_sdk(
     channel: TheRockChannel,

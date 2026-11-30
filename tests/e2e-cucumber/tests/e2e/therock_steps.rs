@@ -38,12 +38,12 @@ use crate::e2e::tui_driver::TuiSession;
 /// The exact GFX arch the next layout needs. Not a group label: the aggregate
 /// source publishes one `rocm-sdk-device-<arch>` payload per arch, and
 /// `device-gfx120X-all` is not an extra it declares at all.
-const RAW_ARCH: &str = "gfx1200";
+pub(crate) const RAW_ARCH: &str = "gfx1200";
 /// The family label `RAW_ARCH` normalizes to, used for the tarball file names
 /// and the canonical (non-next) resolution.
 const GROUP_FAMILY: &str = "gfx120X-all";
 
-const NEXT_ROCM_VERSION: &str = "10.0.0";
+pub(crate) const NEXT_ROCM_VERSION: &str = "10.0.0";
 const NEXT_TORCH_VERSION: &str = "2.12.0+rocm10.0.0";
 const NEXT_TORCHVISION_VERSION: &str = "0.27.0+rocm10.0.0";
 const NEXT_TORCHAUDIO_VERSION: &str = "2.9.1+rocm10.0.0";

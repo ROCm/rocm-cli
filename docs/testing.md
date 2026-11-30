@@ -2398,7 +2398,9 @@ rocm runtimes adopt \
 
 Neither writes into the folder it registers: the registry entry is the only
 file created. The `.rocm-cli-runtime.json` that `rocm install sdk` leaves in an
-install root is ROCm CLI's proof that it owns the folder, so an imported or
+install root records which runtime the folder holds, and uninstall and prune
+require it before deleting the folder (which must also be one ROCm CLI can show
+it created), so an imported or
 adopted runtime does not get one, and uninstall and prune never delete such a
 folder. A second import or adopt of the same runtime key is refused until
 `--replace` is given. `@id:runtime-lifecycle-import-rejects-duplicate-unless-replacing`
@@ -2535,10 +2537,16 @@ Lemonade copies ROCm CLI keeps (ROCMAI-825), all on the mock lane:
   and checks `rocm storage report` lists both and flags the unused one.
 - `lemonade-installs-04` uninstalls that runtime and checks the install record
   is cleared.
-- `lemonade-installs-05` and `-06` cover the two cases the report must not
+- `lemonade-installs-05` and `-06` cover cases the report must not
   overstate: a record naming a folder with no install (the surviving copy is
   not offered for deletion) and a read-only runtime (its copy is not said to be
-  removed with it, and uninstall then leaves it). A copy inside a registered
+  removed with it, and uninstall then leaves it). `lemonade-installs-10` does
+  the same for a runtime whose folder ROCm CLI cannot show it created (outside
+  the data folder, no `.rocm-cli-root` file): the note says uninstalling it is
+  refused and names that file, and the uninstall is then refused and leaves the
+  copy. `lemonade-installs-11` follows that note:
+  it creates the file the report names, and the uninstall then removes the
+  folder and the copy with it. A copy inside a registered
   runtime is never marked reclaimable, because it is reused when that runtime
   becomes active; two registered runtimes are covered by a unit test.
 
@@ -2590,6 +2598,117 @@ marker anywhere else outside home:
 cargo test -p rocm-core --lib runtime::tests::delete_guard_properties
 cargo test -p rocm --bin rocm uninstall_
 cargo test -p rocm --bin rocm shared_cache
+```
+
+Whether `rocm runtimes uninstall`, `rocm storage remove-old-installs` and an SDK
+install's venv rebuild may delete a runtime folder at all is decided by one
+rule, `runtime_folder_is_established_ours` in
+[runtime_uninstall.rs](../apps/rocm/src/runtime_uninstall.rs): the folder must
+really be `<data_dir>/runtimes/{wheel|tarball}/<name>` (with `runtimes` and the
+format folder resolved, so a `runtimes` folder linked to another disk still
+counts) or hold a `.rocm-cli-root` regular file, and a protected location, as
+spelled or as resolved, is refused whatever it holds. A runtime whose folder
+the rule does not establish is not uninstalled at all: the uninstall, its dry
+run included, is refused and keeps the registration, the settings and every
+file. Its unit tests judge Linux and Windows paths on any host through an
+injected probe: a folder nested deeper than the managed layout, a format folder
+that resolves to the home folder, a Windows managed folder spelled with
+backslashes, a folder that contains the home folder as spelled while home is a
+link elsewhere (`a_folder_containing_a_linked_home_is_refused_as_containing_it`),
+a folder that is home or contains it only once home is resolved
+(`a_folder_resolving_to_a_linked_home_is_refused_as_home`), and a path that
+names no folder (`a_path_naming_no_folder_is_refused_as_not_a_folder_path`).
+Tests on real folders cover a marker that is a folder and, on Linux only, a
+marker that is a link, a managed spelling that is itself a link to a folder
+elsewhere, and an unmarked runtime under a linked `runtimes` folder.
+
+The lines that report a refused uninstall are each checked together with the
+behaviour they describe:
+`runtime_uninstall_refuses_an_unestablished_folder_and_keeps_its_registration`
+checks the plan line and the refusal against the registry entry and every file
+still being there, `runtime_uninstall_removes_an_unestablished_folder_once_it_is_marked`
+that the marker they name makes the folder removable,
+`runtimes_list_names_the_uninstall_it_would_refuse` that `rocm runtimes list`
+writes its `uninstall:` line under exactly the runtime the uninstall then
+refuses, and that a marked `--prefix` that is also the data folder is still
+removed with its runtime
+(`a_marked_prefix_that_became_the_data_folder_is_removed_with_its_runtime`).
+The report's note under a runtime's Lemonade copy is checked for four decisions
+(a folder uninstall removes, one it cannot show is ROCm CLI's, one whose
+`.rocm-cli-runtime.json` does not match, and one whose `.rocm-cli-runtime.json`
+cannot be parsed) against what the uninstall then does to the copy and the
+registry entry; the external case is
+`a_read_only_runtimes_lemonade_copy_is_not_said_to_be_removed_with_it`.
+`remove-old-installs` is checked to list an install whose
+`.rocm-cli-runtime.json` cannot be parsed as unsafe rather than plan it.
+
+An SDK install's venv rebuild is checked, on any host, to refuse a folder in a
+protected location with the ways out worded from the refusal
+(`a_venv_in_a_protected_location_is_refused_with_ways_out`), and to send the
+user to another `--prefix` or another data folder by who chose the folder,
+including where home is reached through a link
+(`a_refused_venv_is_sent_where_the_install_chose_its_folder`). On Linux only,
+since they run stand-in interpreters, it is checked through `ensure_uv_venv` to
+leave a refused or unmarked folder's stale environment and every other file
+untouched and to rebuild one in a marked folder or in the data folder's layout.
+`an_empty_existing_install_root_is_marked_only_after_the_install_succeeds`
+checks that an install folder that existed and was empty is marked once the
+install succeeds, and that a failed install, or a folder that held anything,
+is not:
+
+```bash
+cargo test -p rocm --bin rocm runtime_uninstall::tests
+cargo test -p rocm --bin rocm build_prune_plan_skips_an_unestablished_install_until_it_is_marked
+cargo test -p rocm --bin rocm build_prune_plan_skips_an_install_whose_runtime_manifest_cannot_be_parsed
+cargo test -p rocm --bin rocm the_lemonade_copy_note_says_what_uninstalling_its_runtime_does
+cargo test -p rocm --bin rocm an_incompatible_venv_is_recreated_only_in_a_folder_shown_to_be_ours
+cargo test -p rocm --bin rocm a_venv_in_a_protected_location_is_refused_with_ways_out
+cargo test -p rocm --bin rocm a_refused_venv_is_sent_where_the_install_chose_its_folder
+cargo test -p rocm --bin rocm a_refused_folder_keeps_its_stale_venv_and_every_file
+cargo test -p rocm --bin rocm an_empty_existing_install_root_is_marked_only_after_the_install_succeeds
+```
+
+Through the built binary, on the mock lane:
+
+- `runtime-lifecycle-33`
+  (`@id:runtime-lifecycle-uninstall-refuses-unmarked-folder-elsewhere`)
+  uninstalls, with `--yes`, a runtime whose folder is outside the data folder
+  and unmarked and is the default runtime, and checks the refusal line beside
+  the runtime still being registered and the default, and every file still
+  there.
+- `runtime-lifecycle-34`
+  (`@id:runtime-lifecycle-uninstall-removes-folder-once-marked`) checks that the
+  dry run fails with the same refusal, reads the file its plan names, creates
+  exactly that path, and checks that the uninstall then removes the folder.
+- `runtime-lifecycle-35`
+  (`@id:runtime-lifecycle-uninstall-removes-unmarked-folder-under-linked-runtimes`)
+  links the data folder's `runtimes` to another folder, plants an unmarked
+  runtime at the link's target, as an install records it, and checks that the
+  uninstall removes its folder.
+- `runtime-lifecycle-36` (`@id:runtime-lifecycle-list-names-refused-uninstall`)
+  checks that `rocm runtimes list` writes the `uninstall: refused` line, with
+  the file to create, under the unmarked runtime and not under one in the data
+  folder, then that the uninstall is refused and, once that file exists,
+  removes the folder.
+- `storage-02` (below) does what `runtime-lifecycle-33` and `-34` do for
+  `remove-old-installs`, and `storage-03` checks it never removes an old
+  install whose recorded folder is a link to the home folder, though that folder
+  holds a `.rocm-cli-root` file.
+- `lemonade-installs-10` and `-11` do it for the `rocm storage report` note on a
+  Lemonade copy in such a runtime's folder.
+- `runtime-34`
+  (`@id:runtime-install-refuses-to-rebuild-a-venv-in-an-unmarked-prefix`) runs a
+  real `rocm install sdk --prefix` against a loopback pip fixture, with a
+  stand-in Python, into a folder holding another Python's environment and a
+  file of the user's, and checks the refusal beside every file being unchanged.
+
+`storage-02`, `storage-03` and `runtime-34` run on Linux only. The planted
+folders are under the scenario's temp root, which follows `$TMPDIR`, so these
+scenarios, like every scenario that uninstalls a planted runtime, need a
+`$TMPDIR` outside the system locations the rule refuses (such as `/var`):
+
+```bash
+cargo xtask e2e -- -n 'runtime-lifecycle-3[3-6] |storage-0[23] |lemonade-installs-1[01] |runtime-34 '
 ```
 
 The `uninstall-NN` E2E scenarios (`features/uninstall.feature`) check the same
@@ -2709,6 +2828,18 @@ measured counts, so re-measure them after any change to the generators.
 real registry files, install folders and the real removal call, and checks that
 the install in use and every other install the plan left out survive, and that
 every install the plan named is gone.
+`build_prune_plan_skips_an_unestablished_install_until_it_is_marked` checks
+that an install whose folder is outside the data folder and holds no
+`.rocm-cli-root` file is left alone with its registry entry, with a line naming
+that file, while a managed sibling is removed, and that creating the file makes
+the next plan select it. `storage-02`
+(`@id:storage-remove-old-installs-keeps-unmarked-folder-elsewhere`, Linux) runs
+the same case through the built binary with `--yes`, reading the file to create
+from the printed line. `storage-03`
+(`@id:storage-remove-old-installs-never-removes-a-linked-home`, Linux) records
+the oldest install at a link to the scenario's own home folder, which holds a
+`.rocm-cli-root` file and a file of the user's, and checks that it is listed as
+unsafe to remove and that the home folder keeps every file.
 The `version_proptests` command runs that whole module; among its
 version-ordering properties are the retention ones for order independence and
 recency over version.

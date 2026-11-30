@@ -2968,3 +2968,61 @@ ROCM_CLI_CACHE_DIR=$SANDBOX/rocm-cache/ \
 
 Expected result: exit 0, `removed cache <sandbox>/rocm-cache`, the link is
 gone, and `real-cache/keep` is still there.
+
+A runtime folder is deleted with its runtime only when it is one of the runtime
+folders ROCm CLI installs in its data folder, or holds a `.rocm-cli-root` file;
+uninstalling a runtime whose folder is neither is refused. To check one
+installed elsewhere without that file, as an SDK `--prefix` from an older
+release leaves it, start a fresh sandbox as above and plant one (no download
+needed). `mktemp -d` must give a folder outside `/var`, `/opt` and `/root`
+(check `echo "$SANDBOX"`; with `TMPDIR` under one of them, set `TMPDIR=/tmp`
+first): a runtime folder there is a protected location, and the refusal would
+name that instead of the file to create. Plant the runtime:
+
+```bash
+mkdir -p "$SANDBOX/prefix/lib" "$ROCM_CLI_DATA_DIR/runtimes/registry"
+echo keep > "$SANDBOX/prefix/lib/payload"
+cat > "$ROCM_CLI_DATA_DIR/runtimes/registry/release-tarball-gfx1100.json" <<JSON
+{"runtime_key": "release-tarball-gfx1100", "runtime_id": "therock-release:gfx1100",
+ "channel": "release", "format": "tarball", "family": "gfx1100",
+ "family_source": "manual", "version": "7.11.0", "install_root": "$SANDBOX/prefix",
+ "selected_artifact_url": "https://example.invalid/r.tar.gz", "read_only": false,
+ "installed_at_unix_ms": 1700000000000}
+JSON
+cp "$ROCM_CLI_DATA_DIR/runtimes/registry/release-tarball-gfx1100.json" "$SANDBOX/prefix/.rocm-cli-runtime.json"
+```
+
+Then preview the uninstall and list the runtimes:
+
+```bash
+rocm runtimes uninstall release-tarball-gfx1100 --dry-run; echo "exit $?"
+rocm runtimes list
+```
+
+Expected result: the plan's `install_folder:` line says `uninstall would be
+refused`, says ROCm CLI cannot confirm it created the folder, and names
+`<sandbox>/prefix/.rocm-cli-root` to create if ROCm CLI did create it; there is
+no `dry run: no changes made` line; stderr has `Error: refusing to uninstall
+runtime release-tarball-gfx1100: ...`; and the exit code is 1. The listing shows
+`uninstall: refused (...); if ROCm CLI created that folder, create
+<sandbox>/prefix/.rocm-cli-root first` under the runtime. Then:
+
+```bash
+rocm runtimes uninstall release-tarball-gfx1100 --yes; echo "exit $?"
+rocm storage remove-old-installs --keep 0 --dry-run; echo "exit $?"
+```
+
+Expected result: the uninstall exits 1 with the same refusal, `rocm runtimes
+list` still lists the runtime, and `$SANDBOX/prefix/lib/payload` and
+`$SANDBOX/prefix/.rocm-cli-runtime.json` are still there. `remove-old-installs`
+exits 0 and lists `release-tarball-gfx1100` under `Left alone:` with `uninstalling
+it is refused, so it stays registered`, the same reason and the file to create.
+Then create that file and uninstall again:
+
+```bash
+touch "$SANDBOX/prefix/.rocm-cli-root"
+rocm runtimes uninstall release-tarball-gfx1100 --yes; echo "exit $?"
+```
+
+Expected result: exit 0, `folder_removed:` names `<sandbox>/prefix`, the folder
+is gone, and `rocm runtimes list` no longer lists the runtime.

@@ -130,7 +130,10 @@ impl SdkInstallConsents {
 /// Only vLLM has a Python of its own: for ROCm 10 it is published for
 /// [`therock::NEXT_MANAGED_PYTHON_VERSION`] alone, so installing it onto a runtime
 /// the user moved off that Python would fail. The line names the flag that clears
-/// the condition: repeating the install with that Python moves the runtime back.
+/// the condition: repeating the install with that Python moves the runtime back,
+/// by rebuilding its Python environment in the same folder. That rebuild is
+/// refused in a `--prefix` not shown to be ROCm CLI's (`ensure_uv_venv` in
+/// `therock/python.rs`; scenario runtime-34), so the line says so.
 fn engine_skipped_for_sdk_python(engine: &str, sdk_python_version: Option<&str>) -> Option<String> {
     let version = sdk_python_version?;
     if engine != "vllm" || version == therock::NEXT_MANAGED_PYTHON_VERSION {
@@ -138,7 +141,8 @@ fn engine_skipped_for_sdk_python(engine: &str, sdk_python_version: Option<&str>)
     }
     Some(format!(
         "note: vLLM for ROCm 10 needs Python {}, and this runtime uses Python {version}; \
-         re-run this `rocm install sdk` with --python-version {} to move it there and install vLLM",
+         re-run this `rocm install sdk` with --python-version {} to move it there and install vLLM \
+         (in a --prefix with no .rocm-cli-root file, that re-run stops instead; use a new --prefix)",
         therock::NEXT_MANAGED_PYTHON_VERSION,
         therock::NEXT_MANAGED_PYTHON_VERSION
     ))

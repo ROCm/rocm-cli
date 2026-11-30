@@ -4,10 +4,13 @@
 
 //! Steps for the runtime state machine: `runtimes activate/rollback/uninstall/
 //! import`. Black-box against the isolated runtimes registry. A real SDK runtime
-//! needs a multi-GiB download and a GPU family, so instead these plant READ-ONLY
-//! `tarball` runtime manifests: the CLI validates a read-only tarball runtime by
-//! only requiring its `install_root` to be a directory holding a non-dot payload
-//! file — no python, no GPU, no download. That makes the whole state machine
+//! needs a multi-GiB download and a GPU family, so instead these plant `tarball`
+//! runtime manifests. Most are READ-ONLY: the CLI validates a read-only tarball
+//! runtime by only requiring its `install_root` to be a directory holding a
+//! non-dot payload file — no python, no GPU, no download. The uninstall and
+//! listing scenarios about which folders ROCm CLI may delete plant runtimes it
+//! owns instead (`plant_owned_runtime_at`), each with its record copied into its
+//! own folder as an install leaves it. That makes the whole state machine
 //! exercisable on the mock lane. Contracts verified against the running Linux
 //! binary (EAI-8072). Related EAI-7404.
 
@@ -95,6 +98,95 @@ fn planted_install_root(world: &E2eWorld, family: &str) -> PathBuf {
         .expect("no isolated root")
         .path()
         .join(format!("runtime-{family}"))
+}
+
+/// Where [`plant_owned_runtime_outside_data_folder`] installs its runtime: a
+/// folder in the scenario's isolated root beside the data folder, so it is not
+/// inside ROCm CLI's data folder. That root follows `$TMPDIR`, which is why
+/// these scenarios need one outside the system locations ROCm CLI never
+/// deletes from, as every scenario that uninstalls a planted runtime does.
+fn chosen_prefix(world: &E2eWorld) -> PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("chosen-prefix")
+}
+
+/// A runtime ROCm CLI installed and owns (not read-only, not imported) in a
+/// folder outside its data folder, as an SDK `--prefix` install leaves it: a
+/// registry entry, the same record in the folder's own `.rocm-cli-runtime.json`
+/// (so uninstall's check that the folder holds this runtime passes), and
+/// payload files, one of them nested. No `.rocm-cli-root` file, which releases
+/// before ROCm CLI wrote one into its `--prefix` folders never left there.
+/// The folder is recorded in `planted_runtime_folder` for the Then steps.
+fn plant_owned_runtime_outside_data_folder(world: &mut E2eWorld) -> PathBuf {
+    let install_root = chosen_prefix(world);
+    plant_owned_runtime_at(world, FIRST_KEY, FIRST_FAMILY, install_root)
+}
+
+/// [`plant_owned_runtime_outside_data_folder`]'s runtime, as `key` of `family`,
+/// planted at `install_root` instead.
+fn plant_owned_runtime_at(
+    world: &mut E2eWorld,
+    key: &str,
+    family: &str,
+    install_root: PathBuf,
+) -> PathBuf {
+    std::fs::create_dir_all(install_root.join("lib")).expect("failed to create install root");
+    std::fs::write(install_root.join("payload.txt"), "payload")
+        .expect("failed to write runtime payload");
+    std::fs::write(install_root.join("lib").join("libpayload.so"), "payload")
+        .expect("failed to write nested runtime payload");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&runtime_manifest_json(key, family, &install_root))
+            .expect("planted manifest is JSON");
+    manifest["read_only"] = serde_json::Value::Bool(false);
+    let manifest = serde_json::to_string_pretty(&manifest).expect("manifest serializes");
+    let registry = registry_dir(world);
+    std::fs::create_dir_all(&registry).expect("failed to create registry dir");
+    std::fs::write(registry.join(format!("{key}.json")), &manifest)
+        .expect("failed to write runtime manifest");
+    std::fs::write(install_root.join(".rocm-cli-runtime.json"), &manifest)
+        .expect("failed to write in-tree runtime manifest");
+    world.planted_runtime_folder = Some(install_root.clone());
+    install_root
+}
+
+/// Where ROCm CLI installs a tarball runtime `key` in its own data folder.
+fn managed_install_root(world: &E2eWorld, key: &str) -> PathBuf {
+    world
+        .app_paths()
+        .data_dir
+        .join("runtimes")
+        .join("tarball")
+        .join(key)
+}
+
+/// The text the uninstall refusal and plan give for why a folder outside ROCm
+/// CLI's data folder without the marker is refused. Restated here, not
+/// imported, so a change to the rule's wording has to be made in the scenario
+/// too.
+const NOT_SHOWN_OURS_WHY: &str = "ROCm CLI cannot confirm it created this folder: it removes \
+     only the runtime folders it installs in its own data folder and folders holding a \
+     .rocm-cli-root file";
+
+/// The planted runtime's folder, recorded by the Given step.
+fn stashed_install_root(world: &E2eWorld) -> PathBuf {
+    world
+        .planted_runtime_folder
+        .clone()
+        .expect("no planted runtime folder recorded")
+}
+
+/// The file the dry-run plan names as the one that would let the uninstall go
+/// ahead, read back from the plan, stashed by the Then step that checked it.
+fn named_marker(world: &E2eWorld) -> PathBuf {
+    world
+        .named_root_marker
+        .clone()
+        .expect("no marker path read from the plan")
 }
 
 /// The runtime registry under the scenario's isolated data dir — where the CLI
@@ -646,8 +738,62 @@ async fn services_cannot_be_read(world: &mut E2eWorld) {
 #[given("a registered read-only runtime")]
 async fn one_readonly_runtime(world: &mut E2eWorld) {
     let install_root = plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    // Stash the install_root path so the uninstall scenario can assert it survives.
-    world.model_name = Some(install_root.to_string_lossy().into_owned());
+    // Recorded so the uninstall scenario can assert it survives.
+    world.planted_runtime_folder = Some(install_root);
+}
+
+#[given(
+    "a runtime ROCm CLI installed outside its data folder, in a folder not marked as ROCm CLI's"
+)]
+async fn owned_runtime_outside_data_folder(world: &mut E2eWorld) {
+    plant_owned_runtime_outside_data_folder(world);
+}
+
+/// The same unmarked runtime, in ROCm CLI's own layout
+/// (`<data>/runtimes/tarball/<key>`) but with `<data>/runtimes` a link to another
+/// folder, recorded at the link's target as an install records it
+/// (`runtime-06`).
+#[given(
+    "a runtime ROCm CLI installed in its data folder's runtimes folder, which is a link to another folder, in a folder not marked as ROCm CLI's"
+)]
+async fn owned_runtime_under_linked_runtimes_folder(world: &mut E2eWorld) {
+    let real = world
+        .link_runtimes_within_scenario()
+        .expect("failed to link the scenario's runtimes folder");
+    let install_root = real.join("tarball").join(FIRST_KEY);
+    std::fs::create_dir_all(&install_root).expect("failed to create install root");
+    let install_root = crate::e2e::runtime_steps::canonical_without_verbatim(&install_root);
+    plant_owned_runtime_at(world, FIRST_KEY, FIRST_FAMILY, install_root);
+}
+
+/// The unmarked runtime outside the data folder of
+/// [`owned_runtime_outside_data_folder`] (as `FIRST_KEY`), beside one ROCm CLI
+/// installed in its own data folder's runtimes folder (as `SECOND_KEY`), the
+/// layout `rocm runtimes uninstall` removes without a marker. Both are owned and
+/// carry their in-tree record, so where each folder is decides the listing.
+#[given(
+    "a runtime ROCm CLI installed in its data folder, and another installed outside it in a folder not marked as ROCm CLI's"
+)]
+async fn owned_runtimes_inside_and_outside_data_folder(world: &mut E2eWorld) {
+    let managed = managed_install_root(world, SECOND_KEY);
+    plant_owned_runtime_at(world, SECOND_KEY, SECOND_FAMILY, managed);
+    plant_owned_runtime_outside_data_folder(world);
+}
+
+/// Makes the planted runtime's id the configured default, which an uninstall
+/// that went ahead would clear (it is the only install with that id), so the
+/// config is part of what a refused uninstall is seen to keep.
+#[given("that runtime is the default runtime")]
+async fn planted_runtime_is_default(world: &mut E2eWorld) {
+    let runtime_id = format!("therock-release:{FIRST_FAMILY}");
+    crate::run_rocm_ok(world, &["config", "set-default-runtime", &runtime_id]);
+    assert_eq!(
+        read_config(world)
+            .get("default_runtime_id")
+            .and_then(serde_json::Value::as_str),
+        Some(runtime_id.as_str()),
+        "the default runtime was not recorded"
+    );
 }
 
 #[given("a registered nightly runtime installed for one exact GPU")]
@@ -889,6 +1035,13 @@ async fn uninstall_dry_run(world: &mut E2eWorld) {
     record(world, stdout, stderr, rc);
 }
 
+#[when("the user creates the file the plan names")]
+async fn create_named_marker(world: &mut E2eWorld) {
+    let marker = named_marker(world);
+    std::fs::write(&marker, b"")
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", marker.display()));
+}
+
 #[when("the user imports the runtime")]
 async fn import(world: &mut E2eWorld) {
     let path = world.model_name.clone().expect("no import manifest path");
@@ -1047,13 +1200,207 @@ async fn folder_left(world: &mut E2eWorld) {
             && out.contains("existing external runtime folder was left untouched"),
         "expected the external folder to be left, got:\n{out}"
     );
-    let install_root = world
-        .model_name
-        .as_deref()
-        .expect("no install root recorded");
+    let install_root = stashed_install_root(world);
     assert!(
-        Path::new(install_root).is_dir(),
-        "external runtime folder was removed: {install_root}"
+        install_root.is_dir(),
+        "external runtime folder was removed: {}",
+        install_root.display()
+    );
+}
+
+/// The refusal `rocm runtimes uninstall` gives for the planted runtime whose
+/// folder is not shown to be ROCm CLI's, as the CLI words it. Restated here,
+/// not imported, so a change to its wording has to be made in the scenario too.
+fn expected_refusal(install_root: &Path) -> String {
+    format!(
+        "refusing to uninstall runtime {FIRST_KEY}: its folder {} was left untouched and the \
+         runtime stays registered ({NOT_SHOWN_OURS_WHY}); if ROCm CLI created that folder, \
+         create {} and re-run `rocm runtimes uninstall {FIRST_KEY}`",
+        install_root.display(),
+        install_root.join(".rocm-cli-root").display()
+    )
+}
+
+#[then("the uninstall is refused and the user is told which file would let it go ahead")]
+async fn uninstall_refused_naming_marker(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no command rc recorded");
+    let install_root = stashed_install_root(world);
+    let expected = format!("Error: {}", expected_refusal(&install_root));
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert!(
+        rc != 0 && stderr.lines().any(|line| line == expected),
+        "expected the uninstall to fail with\n{expected}\ngot rc={rc}:\n{}",
+        combined(world)
+    );
+    assert!(
+        !combined(world).contains("runtime removed"),
+        "a refused uninstall must not report a removal:\n{}",
+        combined(world)
+    );
+}
+
+#[then("the runtime is still registered, still the default, and its folder keeps all its files")]
+async fn refused_runtime_kept_whole(world: &mut E2eWorld) {
+    let install_root = stashed_install_root(world);
+    assert!(
+        registry_dir(world)
+            .join(format!("{FIRST_KEY}.json"))
+            .is_file(),
+        "a refused uninstall removed the registry entry:\n{}",
+        combined(world)
+    );
+    assert_eq!(
+        read_config(world)
+            .get("default_runtime_id")
+            .and_then(serde_json::Value::as_str),
+        Some(format!("therock-release:{FIRST_FAMILY}").as_str()),
+        "a refused uninstall changed the default runtime:\n{}",
+        combined(world)
+    );
+    for file in ["payload.txt", "lib/libpayload.so", ".rocm-cli-runtime.json"] {
+        assert!(
+            install_root.join(file).is_file(),
+            "a refused uninstall removed {}:\n{}",
+            install_root.join(file).display(),
+            combined(world)
+        );
+    }
+    // Nor does it mark the folder as ROCm CLI's on the user's behalf.
+    assert!(
+        !install_root.join(".rocm-cli-root").exists(),
+        "uninstall must not mark a folder it could not show was its own:\n{}",
+        combined(world)
+    );
+}
+
+#[then(
+    "the plan says the uninstall would be refused and names the file that would let it go ahead"
+)]
+async fn plan_names_marker(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().unwrap_or_default();
+    let rc = world.cli_rc.expect("no command rc recorded");
+    let install_root = stashed_install_root(world);
+    let prefix = format!(
+        "  install_folder: {} (uninstall would be refused: {NOT_SHOWN_OURS_WHY}; if ROCm CLI \
+         created that folder, create ",
+        install_root.display()
+    );
+    let line = out
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("expected a plan line starting\n{prefix}\ngot:\n{out}"));
+    let marker = line
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix(" and re-run)"))
+        .unwrap_or_else(|| panic!("the plan line must end naming the file to create:\n{line}"));
+    // The file it names sits in the runtime's folder; the next steps create
+    // exactly this path, so the advice is tested as printed.
+    assert_eq!(
+        Path::new(marker).parent(),
+        Some(install_root.as_path()),
+        "the file the plan names must be in the runtime's folder:\n{line}"
+    );
+    // The preview fails where the uninstall would, with the same refusal.
+    let expected = format!("Error: {}", expected_refusal(&install_root));
+    assert!(
+        rc != 0
+            && world
+                .cli_stderr
+                .as_deref()
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line == expected),
+        "expected the dry run to fail with\n{expected}\ngot rc={rc}:\n{}",
+        combined(world)
+    );
+    assert!(
+        registry_dir(world)
+            .join(format!("{FIRST_KEY}.json"))
+            .is_file()
+            && install_root.join("payload.txt").is_file(),
+        "a dry run must change nothing:\n{}",
+        combined(world)
+    );
+    world.named_root_marker = Some(PathBuf::from(marker));
+}
+
+/// The `uninstall:` line `rocm runtimes list` writes under `key`'s row, if any.
+fn listed_uninstall_line(listing: &str, key: &str) -> Option<String> {
+    let row = format!("{key} runtime_id=");
+    let mut lines = listing
+        .lines()
+        .skip_while(|line| !line.trim_start_matches([' ', '*', '-']).starts_with(&row));
+    lines.next()?;
+    lines
+        .take_while(|line| line.starts_with("      "))
+        .find_map(|line| line.strip_prefix("      uninstall: "))
+        .map(str::to_owned)
+}
+
+#[then(
+    "the runtime outside the data folder is listed as one an uninstall would refuse, with the file that would let it go ahead"
+)]
+async fn listing_names_refused_uninstall(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    let install_root = stashed_install_root(world);
+    let expected = format!(
+        "refused ({NOT_SHOWN_OURS_WHY}); if ROCm CLI created that folder, create {} first",
+        install_root.join(".rocm-cli-root").display()
+    );
+    assert_eq!(
+        listed_uninstall_line(&out, FIRST_KEY).as_deref(),
+        Some(expected.as_str()),
+        "expected {FIRST_KEY}'s row to say its uninstall would be refused:\n{out}"
+    );
+    // What the line describes: the uninstall really is refused, and creating
+    // the file it names really lets it go ahead.
+    let (_, refused_stderr, refused_rc) =
+        crate::run_rocm(world, &["runtimes", "uninstall", FIRST_KEY, "--yes"]);
+    assert!(
+        refused_rc != 0 && refused_stderr.contains("refusing to uninstall runtime"),
+        "the listing said the uninstall would be refused, but it was not (rc={refused_rc}):\n\
+         {refused_stderr}"
+    );
+    std::fs::write(install_root.join(".rocm-cli-root"), b"").expect("failed to create marker");
+    let (removed, removed_stderr, removed_rc) =
+        crate::run_rocm(world, &["runtimes", "uninstall", FIRST_KEY, "--yes"]);
+    assert!(
+        removed_rc == 0 && !install_root.exists(),
+        "creating the file the listing names did not let the uninstall remove the folder \
+         (rc={removed_rc}):\n{removed}\n{removed_stderr}"
+    );
+}
+
+#[then("the runtime in the data folder is not")]
+async fn listing_names_no_refusal_for_managed(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().unwrap_or_default();
+    assert!(
+        out.lines().any(|line| line
+            .trim_start()
+            .starts_with(&format!("{SECOND_KEY} runtime_id="))),
+        "{SECOND_KEY} is not listed:\n{out}"
+    );
+    assert_eq!(
+        listed_uninstall_line(&out, SECOND_KEY),
+        None,
+        "{SECOND_KEY}, in ROCm CLI's data folder, must not be listed as refused:\n{out}"
+    );
+}
+
+#[then("the runtime's folder is removed")]
+async fn marked_folder_removed(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    let install_root = stashed_install_root(world);
+    assert!(
+        out.lines()
+            .any(|line| line == format!("  folder_removed: {}", install_root.display())),
+        "expected the report to name the removed folder {}:\n{out}",
+        install_root.display()
+    );
+    assert!(
+        !install_root.exists(),
+        "the folder the user marked as ROCm CLI's was not removed: {}\n{out}",
+        install_root.display()
     );
 }
 

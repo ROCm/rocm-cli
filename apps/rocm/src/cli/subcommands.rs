@@ -86,6 +86,20 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         #[arg(long, default_value = "wheel")]
         format: InstallFormat,
         /// Full folder path where the ROCm Python environment should be created.
+        ///
+        /// A folder this creates, or one that was empty when the install
+        /// started, is marked with a `.rocm-cli-root` file once the install
+        /// succeeds, which lets `rocm runtimes uninstall` delete it later; a
+        /// folder that already held anything is not marked, so uninstalling
+        /// that runtime is refused until you create the file. An existing
+        /// environment there that no longer runs, or was made for a different
+        /// Python, is deleted and rebuilt only when the folder holds that file
+        /// or is a runtime folder in ROCm CLI's data folder; in any other
+        /// folder the install stops and leaves it untouched. Nor is one deleted,
+        /// file or not, that is, once links are resolved, the top of the
+        /// filesystem, your home folder itself, a folder containing it, or,
+        /// outside your home folder, a system location such as `/opt` or
+        /// `/usr` or a folder inside one.
         #[arg(long)]
         prefix: Option<std::path::PathBuf>,
         /// Exact TheRock package version to install; with none, the channel's
@@ -276,6 +290,20 @@ left, so it cannot undo more than one activation."
         yes: bool,
     },
     /// Remove a ROCm runtime from ROCm CLI.
+    ///
+    /// Its folder is deleted only when it is one of the runtime folders ROCm
+    /// CLI installs in its own data folder, or holds a `.rocm-cli-root` file
+    /// (written into an SDK `--prefix` folder ROCm CLI creates, or one an
+    /// install found empty). For any other folder the uninstall is refused,
+    /// `--yes` and `--dry-run` included: the runtime stays registered and no
+    /// file is touched, and the plan names the file to create first, if ROCm
+    /// CLI did create that folder. A folder that is, once links are resolved,
+    /// the top of the filesystem, your home folder itself, a folder containing
+    /// it, or, outside your home folder, a system location such as `/usr` or a
+    /// folder inside one is never deleted, file or not, and neither is one whose `.rocm-cli-runtime.json`
+    /// cannot be read: the uninstall is refused. An external or imported
+    /// runtime, or one whose folder's `.rocm-cli-runtime.json` is missing or
+    /// names another runtime, is only unregistered.
     #[command(alias = "remove")]
     Uninstall {
         /// Runtime key or friendly runtime selector.
@@ -329,6 +357,10 @@ pub(crate) enum StorageCommand {
         json: bool,
     },
     /// Remove older ROCm installs, keeping the most recent ones.
+    ///
+    /// An install whose uninstall `rocm runtimes uninstall` would refuse (one
+    /// whose folder ROCm CLI cannot show it created, among others) is left
+    /// alone, registration included, and listed with the reason.
     #[command(name = "remove-old-installs", alias = "remove-old-runtimes")]
     RemoveOldInstalls {
         /// How many recent installs to keep for each channel, format, GPU

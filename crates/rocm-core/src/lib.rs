@@ -243,6 +243,14 @@ pub use report_trend::{
 pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_sdk, detect_legacy_rocm_summary};
 use rocm_install::{RocmInstall, discover_rocm_installs, rocm_install_version};
 use runtime::env_path_override;
+/// Why `path` is a protected location on `platform`, judged against `home`, if
+/// it is: [`runtime_protected_location_for_home`] for a platform other than the
+/// current one, so a caller can judge a Windows path on any host.
+pub use runtime::protected_location_on as runtime_protected_location_on;
+/// Whether two runtime paths name the same folder, judged as `platform` would
+/// judge them (a Windows path folds case and either separator) on any host:
+/// [`runtime_paths_equivalent`] for a platform other than the current one.
+pub use runtime::runtime_paths_equivalent_on;
 pub use runtime::{
     ProtectedLocation, ROCM_CLI_ROOT_MARKER, RUNTIME_LIBRARY_PATH_ENV, RuntimeHost,
     RuntimePlatform, UninstallRootVerdict, canonicalize_for_compare, create_marked_root,

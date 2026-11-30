@@ -257,6 +257,20 @@ pub struct E2eWorld {
     /// The Lemonade runtime tree runtime-33's install reported, so a failed
     /// check can attach what the tree holds (see `lemonade_runtime_evidence`).
     pub lemonade_runtime_dir: Option<PathBuf>,
+    /// The folder of the runtime a Given step planted where the scenario chose
+    /// (`runtime_lifecycle_steps`, `storage_steps`, `lemonade_install_steps`),
+    /// so later steps find it, and can check what became of it, without
+    /// deriving it from what is on disk at the time.
+    pub planted_runtime_folder: Option<PathBuf>,
+    /// Every file under a folder a Given step planted, with its contents, taken
+    /// before the command under test, so a Then step can show the command left
+    /// the folder exactly as it was (runtime-34).
+    pub folder_snapshot: Option<Vec<(PathBuf, Vec<u8>)>>,
+    /// The `.rocm-cli-root` file a `rocm runtimes uninstall` plan or a
+    /// `rocm storage remove-old-installs` line named as the one that would let
+    /// a refused uninstall go ahead, read back from that output so the next step
+    /// creates exactly the path the CLI printed.
+    pub named_root_marker: Option<PathBuf>,
     /// The pasted error a diagnose-59 or diagnose-60 scenario hands to
     /// `rocm diagnose --symptom-file`. Its own field for the reason
     /// `skill_symptom` is.
@@ -483,6 +497,9 @@ impl Default for E2eWorld {
             skill_apply: None,
             lemonade_pin_after_failed_alignment: None,
             lemonade_runtime_dir: None,
+            planted_runtime_folder: None,
+            folder_snapshot: None,
+            named_root_marker: None,
             symptom_paste: None,
             symptom_file_runs: Vec::new(),
             helper_identity: None,

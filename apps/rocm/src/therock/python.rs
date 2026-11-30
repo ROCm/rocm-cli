@@ -20,6 +20,7 @@ use super::process::{
 };
 use super::source::SourceLayout;
 use super::venv_python_path;
+use crate::runtime_uninstall::RuntimeFolderRefusal;
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, ManagedToolConfig, RocmCliConfig, ensure_uv_binary, managed_tools_dir,
@@ -118,7 +119,9 @@ fn current_platform_wheel_tags() -> Result<Vec<String>> {
 /// [`ensure_uv_venv`], marking `install_root` as ROCm CLI's own when this
 /// call is what created it. An SDK `--prefix` becomes the data folder
 /// `rocm uninstall` later judges; a folder that already existed is not
-/// marked, since ROCm CLI did not make it.
+/// marked here, since ROCm CLI did not make it (one that was empty is marked
+/// once the whole install succeeds, by `marking_an_empty_install_root` in
+/// `therock.rs`).
 ///
 /// The folder is created here, by [`rocm_core::create_marked_root`], before
 /// `uv venv` runs: its `create_dir` fails when anything is already there, so
@@ -130,6 +133,7 @@ pub(super) fn ensure_marked_uv_venv(
     uv: &Path,
     python_launcher: &Path,
     install_root: &Path,
+    chosen_by: InstallRootChoice,
 ) -> Result<()> {
     let marker = install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER);
     // Decided BEFORE `ensure_uv_venv`, which may remove and recreate the
@@ -140,7 +144,7 @@ pub(super) fn ensure_marked_uv_venv(
         rocm_core::create_marked_root(install_root)?;
     }
     let ours = was_marked || marker.is_file();
-    ensure_uv_venv(paths, uv, python_launcher, install_root)?;
+    ensure_uv_venv(paths, uv, python_launcher, install_root, chosen_by)?;
     if ours && !marker.is_file() {
         rocm_core::mark_root(install_root);
     }
@@ -161,11 +165,76 @@ fn holds_only_the_marker(install_root: &Path) -> bool {
     names.len() == 1 && names[0] == rocm_core::ROCM_CLI_ROOT_MARKER
 }
 
+/// Who chose the folder a runtime's Python environment is built in, which
+/// decides where [`refuse_unless_venv_folder_is_ours`] sends the user instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InstallRootChoice {
+    /// The user, with `rocm install sdk --prefix`: another `--prefix` is
+    /// another folder, whatever the data folder is.
+    Prefix,
+    /// ROCm CLI, with no `--prefix`: the runtime folder in its data folder
+    /// (`resolved_install_root` in `therock.rs`), so another data folder is
+    /// another folder.
+    DataFolder,
+}
+
+impl InstallRootChoice {
+    /// Who chose the folder of an install given `prefix`: the user whenever
+    /// they passed one, wherever it is, even inside the data folder's
+    /// `runtimes` folder, since another data folder would leave that
+    /// `--prefix` as it is.
+    pub(super) const fn of(prefix: Option<&PathBuf>) -> Self {
+        match prefix {
+            Some(_) => Self::Prefix,
+            None => Self::DataFolder,
+        }
+    }
+}
+
+/// Where [`refuse_unless_venv_folder_is_ours`] sends a user whose `--prefix`
+/// it refused, then the sentence that follows it.
+const ANOTHER_PREFIX: &str = "Choose another --prefix, a new folder that, once links are \
+     resolved, is not in a system location and is neither your home folder nor a folder \
+     containing it, and re-run the install. Re-running with the same --prefix";
+
+/// Where [`refuse_unless_venv_folder_is_ours`] sends a user whose runtime
+/// folder in the data folder it refused, then the sentence that follows it.
+const ANOTHER_DATA_FOLDER: &str = "Set ROCM_CLI_DATA_DIR to a folder that, once links are \
+     resolved, is not in a system location and is neither your home folder nor a folder \
+     containing it, and re-run the install. Re-running with the same data folder";
+
 pub(super) fn ensure_uv_venv(
     paths: &AppPaths,
     uv: &Path,
     python_launcher: &Path,
     install_root: &Path,
+    chosen_by: InstallRootChoice,
+) -> Result<()> {
+    ensure_uv_venv_with(
+        paths,
+        uv,
+        python_launcher,
+        install_root,
+        chosen_by,
+        &crate::runtime_uninstall::runtime_folder_is_established_ours,
+    )
+}
+
+/// The verdict on whether a folder may be deleted, given the folder and the
+/// data folder: [`crate::runtime_uninstall::runtime_folder_is_established_ours`]
+/// outside tests.
+type OwnershipJudge<'a> =
+    &'a dyn Fn(&Path, &Path) -> std::result::Result<bool, RuntimeFolderRefusal>;
+
+/// [`ensure_uv_venv`] with the ownership verdict injected, so a test can plant
+/// a refusal for a real folder.
+fn ensure_uv_venv_with(
+    paths: &AppPaths,
+    uv: &Path,
+    python_launcher: &Path,
+    install_root: &Path,
+    chosen_by: InstallRootChoice,
+    judge: OwnershipJudge<'_>,
 ) -> Result<()> {
     let env_python = venv_python_path(install_root);
     if env_python.is_file() {
@@ -185,7 +254,15 @@ pub(super) fn ensure_uv_venv(
         // Same `install_root` can be reused across reinstalls (it's keyed on
         // resolved version/build date, not on the interpreter), so an existing
         // venv left over from a lower-tag requirement must not be mistaken for
-        // a compatible one just because it still runs.
+        // a compatible one just because it still runs. Recreating it deletes
+        // the folder, which may be a `--prefix` the user chose, so only one
+        // shown to be ROCm CLI's is deleted, by the same rule
+        // `rocm runtimes uninstall` applies to a runtime folder.
+        refuse_unless_venv_folder_is_ours(
+            install_root,
+            chosen_by,
+            judge(install_root, &paths.data_dir),
+        )?;
         progress_line(
             "Existing Python environment does not match the required interpreter; recreating it.",
         );
@@ -216,6 +293,56 @@ pub(super) fn ensure_uv_venv(
         );
     }
     Ok(())
+}
+
+/// Lets [`ensure_uv_venv`] delete `install_root` to recreate an incompatible
+/// Python environment only when `judged`, the verdict of
+/// [`crate::runtime_uninstall::runtime_folder_is_established_ours`] on it, is
+/// `Ok(true)`. A folder not shown to be ROCm CLI's, and one that verdict
+/// refuses outright, become a refusal saying the folder was left untouched
+/// and where to install instead, by who chose the folder (`chosen_by`):
+/// another `--prefix` for one the user chose, even inside the data folder,
+/// where another data folder would not change the `--prefix`; another data
+/// folder for the one an install without `--prefix` makes there, whatever
+/// path it resolves to. The folder named must not, once links are resolved,
+/// be one the rule refuses: the rule judges the resolved folder
+/// ([`crate::runtime_uninstall::runtime_folder_is_established_ours_on`]), and
+/// the install builds in the resolved folder (`resolved_install_root` in
+/// `therock.rs`).
+fn refuse_unless_venv_folder_is_ours(
+    install_root: &Path,
+    chosen_by: InstallRootChoice,
+    judged: std::result::Result<bool, RuntimeFolderRefusal>,
+) -> Result<()> {
+    let elsewhere = match chosen_by {
+        InstallRootChoice::DataFolder => ANOTHER_DATA_FOLDER,
+        InstallRootChoice::Prefix => ANOTHER_PREFIX,
+    };
+    let start = format!(
+        "the existing Python environment at {} does not match the required interpreter and \
+         would have to be deleted and recreated, but ROCm CLI",
+        install_root.display()
+    );
+    match judged {
+        Ok(true) => Ok(()),
+        // Each way out clears the refusal: a new folder holds no environment to
+        // recreate, and the marker makes the verdict `true`
+        // (`an_incompatible_venv_is_recreated_only_in_a_folder_shown_to_be_ours`).
+        Ok(false) => bail!(
+            "{start} cannot confirm it created this folder (it deletes only the runtime folders \
+             it installs in its own data folder and folders holding a .rocm-cli-root file), so \
+             the folder was left untouched. {elsewhere} is refused the same way, unless ROCm CLI \
+             created this folder and you create {} first",
+            install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER).display()
+        ),
+        // No marker is offered: none clears this refusal.
+        Err(refusal) => bail!(
+            "{start} never deletes this folder because {}, whether or not it holds a \
+             .rocm-cli-root file, so the folder was left untouched. {elsewhere} is refused the \
+             same way",
+            refusal.because()
+        ),
+    }
 }
 
 fn python_venv_args(install_root: &Path) -> Vec<String> {
@@ -1241,8 +1368,9 @@ echo Python 3.12.10
         let script = format!(
             r#"#!/bin/sh
 if [ "$1" = "venv" ] && [ "$2" = "--python" ]; then
-  # Like `uv venv`: an existing folder is refused unless --allow-existing.
-  if [ -e "$4" ] && [ "$5" != "--allow-existing" ]; then
+  # Like `uv venv`: an existing folder that holds anything is refused unless
+  # --allow-existing; an empty one is filled.
+  if [ -e "$4" ] && [ -n "$(/bin/ls -A "$4")" ] && [ "$5" != "--allow-existing" ]; then
     echo "A directory already exists at: $4" >&2
     exit 2
   fi
@@ -2757,12 +2885,21 @@ exit 1
         let stale_bin = install_root.join("bin");
         fs::create_dir_all(&stale_bin).unwrap();
         write_fake_python_reporting(&stale_bin, "python", "cp312", "Python 3.12.10").unwrap();
+        // ROCm CLI's own folder, or the stale venv is refused, not recreated.
+        fs::write(install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"").unwrap();
 
         let python_launcher =
             write_fake_python_reporting(&root, "python3.14", "cp314", "Python 3.14.5").unwrap();
         let uv = write_fake_uv_creating_venv(&root, "uv", "cp314", "Python 3.14.5").unwrap();
 
-        ensure_uv_venv(&paths, &uv, &python_launcher, &install_root).unwrap();
+        ensure_uv_venv(
+            &paths,
+            &uv,
+            &python_launcher,
+            &install_root,
+            InstallRootChoice::Prefix,
+        )
+        .unwrap();
 
         let env_python = venv_python_path(&install_root);
         let compat = wheel_compatibility_for_python(&env_python).unwrap();
@@ -2992,9 +3129,13 @@ exit 1
     /// The SDK folder an install creates is marked as ROCm CLI's own, and the
     /// marker is already in place when `uv venv` runs, so there is no moment
     /// in which a folder someone else made could be taken for ROCm CLI's. A
-    /// folder that was already there is not marked: a stale venv being
-    /// rebuilt, or an empty folder made just before, which `uv venv` refuses
-    /// as it always has.
+    /// folder that was already there is not marked here, though each one
+    /// below reaches the marking step: an empty folder made just before, which
+    /// `uv venv` fills as the real one does (the install marks it only once it
+    /// succeeds, `marking_an_empty_install_root` in `therock.rs`), a `--prefix`
+    /// already holding a compatible venv, which is reused, and an unmarked
+    /// stale venv in the data folder's managed layout, which is rebuilt. A
+    /// stale venv ROCm CLI had marked keeps its marker when rebuilt.
     #[test]
     #[cfg(unix)]
     fn a_created_install_root_is_marked_and_an_existing_one_is_not() {
@@ -3014,66 +3155,475 @@ exit 1
         let python_launcher =
             write_fake_python_reporting(&root, "python3.14", "cp314", "Python 3.14.5").unwrap();
         let uv = write_fake_uv_creating_venv(&root, "uv", "cp314", "Python 3.14.5").unwrap();
+        let ensure = |folder: &Path, chosen_by| {
+            ensure_marked_uv_venv(&paths, &uv, &python_launcher, folder, chosen_by)
+        };
+        let venv = |dir: &Path, tag: &str, version: &str| {
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            write_fake_python_reporting(&dir.join("bin"), "python", tag, version).unwrap();
+        };
+        let tag = |dir: &Path| {
+            wheel_compatibility_for_python(&venv_python_path(dir))
+                .map(|compat| compat.python_tag)
+                .ok()
+        };
+        let marked = |dir: &Path| dir.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
 
         let fresh = root.join("prefix");
-        ensure_marked_uv_venv(&paths, &uv, &python_launcher, &fresh).unwrap();
+        ensure(&fresh, InstallRootChoice::Prefix).unwrap();
         let fresh_marked_before_uv = fresh.join(".marked-before-uv").is_file();
-        let someone_elses = root.join("someone-elses");
-        fs::create_dir_all(&someone_elses).unwrap();
-        let someone_elses_result =
-            ensure_marked_uv_venv(&paths, &uv, &python_launcher, &someone_elses);
-        let someone_elses_marked = someone_elses.join(rocm_core::ROCM_CLI_ROOT_MARKER).exists();
-        let someone_elses_filled = venv_python_path(&someone_elses).exists();
+
+        let empty = root.join("someone-elses");
+        fs::create_dir_all(&empty).unwrap();
+        let empty_result = ensure(&empty, InstallRootChoice::Prefix);
+
+        // A `--prefix` that already holds a venv for the required Python.
+        let compatible = root.join("compatible");
+        venv(&compatible, "cp314", "Python 3.14.5");
+        let compatible_result = ensure(&compatible, InstallRootChoice::Prefix);
+
+        // An unmarked stale venv where an install without `--prefix` puts it:
+        // the managed layout establishes it, so it is rebuilt, but it was not
+        // made by this call, so it stays unmarked.
+        let managed = paths.data_dir.join("runtimes").join("wheel").join("key");
+        venv(&managed, "cp312", "Python 3.12.10");
+        let managed_result = ensure(&managed, InstallRootChoice::DataFolder);
+
+        // Not ROCm CLI's (no marker, outside the data folder), so the stale
+        // venv is refused rather than rebuilt; see
+        // `an_incompatible_venv_is_recreated_only_in_a_folder_shown_to_be_ours`.
         let existing = root.join("existing");
-        fs::create_dir_all(existing.join("bin")).unwrap();
-        write_fake_python_reporting(&existing.join("bin"), "python", "cp312", "Python 3.12.10")
-            .unwrap();
-        ensure_marked_uv_venv(&paths, &uv, &python_launcher, &existing).unwrap();
+        venv(&existing, "cp312", "Python 3.12.10");
+        let existing_result = ensure(&existing, InstallRootChoice::Prefix);
 
         // A stale venv ROCm CLI had already marked is rebuilt (removed and
         // recreated) and must keep its marker.
         let rebuilt = root.join("rebuilt");
-        fs::create_dir_all(rebuilt.join("bin")).unwrap();
-        write_fake_python_reporting(&rebuilt.join("bin"), "python", "cp312", "Python 3.12.10")
-            .unwrap();
+        venv(&rebuilt, "cp312", "Python 3.12.10");
         fs::write(rebuilt.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"").unwrap();
-        ensure_marked_uv_venv(&paths, &uv, &python_launcher, &rebuilt).unwrap();
-        let rebuilt_python = wheel_compatibility_for_python(&venv_python_path(&rebuilt))
-            .map(|compat| compat.python_tag);
+        ensure(&rebuilt, InstallRootChoice::Prefix).unwrap();
 
-        let fresh_marked = fresh.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
-        let existing_marked = existing.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
-        let rebuilt_marked = rebuilt.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
+        let observed = [
+            (marked(&fresh), tag(&fresh)),
+            (marked(&empty), tag(&empty)),
+            (marked(&compatible), tag(&compatible)),
+            (marked(&managed), tag(&managed)),
+            (marked(&existing), tag(&existing)),
+            (marked(&rebuilt), tag(&rebuilt)),
+        ];
         fs::remove_dir_all(root).ok();
-        assert!(
-            fresh_marked,
-            "the install folder this install created is not marked"
-        );
         assert!(
             fresh_marked_before_uv,
             "the marker was not in place when `uv venv` ran"
         );
-        assert!(!existing_marked, "a folder that already existed was marked");
+        empty_result.expect("`uv venv` did not fill an empty existing folder");
+        compatible_result.expect("a compatible venv was not reused");
+        managed_result.expect("a stale venv in the managed layout was not rebuilt");
         assert!(
-            someone_elses_result.is_err(),
-            "`uv venv` was let into a folder ROCm CLI did not make"
+            existing_result.is_err(),
+            "a stale venv in a folder ROCm CLI cannot show is its own was rebuilt"
         );
-        assert!(
-            !someone_elses_marked,
-            "a folder made by someone else was marked"
+        let cp314 = Some("cp314".to_owned());
+        assert_eq!(
+            observed,
+            [
+                (true, cp314.clone()),
+                (false, cp314.clone()),
+                (false, cp314.clone()),
+                (false, cp314.clone()),
+                (false, Some("cp312".to_owned())),
+                (true, cp314),
+            ],
+            "(marked, venv tag) for: created, empty existing, compatible existing, \
+             managed stale, unmarked stale, marked stale"
         );
-        assert!(
-            !someone_elses_filled,
-            "a venv was written into someone else's folder"
+    }
+
+    /// Recreating an incompatible venv deletes its folder, so it happens only
+    /// where the folder is shown to be ROCm CLI's: one holding the marker, or
+    /// a runtime folder in ROCm CLI's data folder. Anywhere else (a `--prefix`
+    /// that already held a venv) the install stops, says what would clear it,
+    /// and leaves every file; the marker it names is enough to let a re-run
+    /// recreate it.
+    #[test]
+    #[cfg(unix)]
+    fn an_incompatible_venv_is_recreated_only_in_a_folder_shown_to_be_ours() {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-venv-ownership-{}-{}",
+            std::process::id(),
+            unix_time_millis()
+        ));
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::create_dir_all(root.join("cache")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let python_launcher =
+            write_fake_python_reporting(&root, "python3.14", "cp314", "Python 3.14.5").unwrap();
+        let uv = write_fake_uv_creating_venv(&root, "uv", "cp314", "Python 3.14.5").unwrap();
+        let stale_venv = |dir: &Path| {
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            write_fake_python_reporting(&dir.join("bin"), "python", "cp312", "Python 3.12.10")
+                .unwrap();
+            fs::write(dir.join("user-file.txt"), b"keep me").unwrap();
+        };
+        let tag = |dir: &Path| {
+            wheel_compatibility_for_python(&venv_python_path(dir)).map(|compat| compat.python_tag)
+        };
+
+        let unmarked = root.join("unmarked-prefix");
+        stale_venv(&unmarked);
+        let refused = ensure_uv_venv(
+            &paths,
+            &uv,
+            &python_launcher,
+            &unmarked,
+            InstallRootChoice::Prefix,
+        );
+        let unmarked_tag = tag(&unmarked).ok();
+        let unmarked_file_kept = unmarked.join("user-file.txt").is_file();
+        let marker = unmarked.join(rocm_core::ROCM_CLI_ROOT_MARKER);
+        fs::write(&marker, b"").unwrap();
+        let after_marking = ensure_uv_venv(
+            &paths,
+            &uv,
+            &python_launcher,
+            &unmarked,
+            InstallRootChoice::Prefix,
+        );
+        let marked_tag = tag(&unmarked).ok();
+        let managed = paths.data_dir.join("runtimes").join("wheel").join("key");
+        stale_venv(&managed);
+        let managed_result = ensure_uv_venv(
+            &paths,
+            &uv,
+            &python_launcher,
+            &managed,
+            InstallRootChoice::DataFolder,
+        );
+        let managed_tag = tag(&managed).ok();
+        fs::remove_dir_all(&root).ok();
+
+        let err = refused.expect_err("a stale venv in an unmarked prefix was recreated");
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "the existing Python environment at {} does not match the required interpreter \
+                 and would have to be deleted and recreated, but ROCm CLI cannot confirm it \
+                 created this folder (it deletes only the runtime folders it installs in its own \
+                 data folder and folders holding a .rocm-cli-root file), so the folder was left \
+                 untouched. Choose another --prefix, a new folder that, once links are resolved, \
+                 is not in a system location and is neither your home folder nor a folder \
+                 containing it, and re-run the install. Re-running with the same --prefix is \
+                 refused the same way, unless ROCm CLI created this folder and you create {} \
+                 first",
+                unmarked.display(),
+                marker.display()
+            )
         );
         assert_eq!(
-            rebuilt_python.ok().as_deref(),
-            Some("cp314"),
-            "the stale venv was not rebuilt, so this case proves nothing"
+            unmarked_tag.as_deref(),
+            Some("cp312"),
+            "the stale venv was touched"
         );
         assert!(
-            rebuilt_marked,
-            "rebuilding a marked venv dropped its marker"
+            unmarked_file_kept,
+            "a file in the refused folder was removed"
+        );
+        after_marking.expect("the marker the refusal names did not clear it");
+        assert_eq!(
+            marked_tag.as_deref(),
+            Some("cp314"),
+            "the marked venv was not recreated"
+        );
+        managed_result.expect("a stale venv in the managed layout was refused");
+        assert_eq!(
+            managed_tag.as_deref(),
+            Some("cp314"),
+            "the managed venv was not recreated"
+        );
+    }
+
+    /// A marked folder in a location ROCm CLI never deletes from (judged on
+    /// any host through an injected probe) is not rebuilt. The refusal says the
+    /// folder was left untouched and why, never offers the marker (it is
+    /// already there) or deleting the folder, and names where to install
+    /// instead: another `--prefix`, or another data folder for a runtime folder
+    /// under the data folder. The top of the filesystem is named as such, and a
+    /// path that names no folder as that.
+    #[test]
+    fn a_venv_in_a_protected_location_is_refused_with_ways_out() {
+        use crate::runtime_uninstall::{OwnershipProbe, runtime_folder_is_established_ours_on};
+        let linux = rocm_core::RuntimePlatform::Linux;
+        let home = Path::new("/home/alice");
+        let marked = |_: &Path| true;
+        let refusal = |folder: &str, data: &str, chosen_by: InstallRootChoice| {
+            let folder = Path::new(folder);
+            let judged = runtime_folder_is_established_ours_on(
+                folder,
+                Path::new(data),
+                &OwnershipProbe {
+                    platform: linux,
+                    home: Some(home),
+                    canonicalize: &|path: &Path| Ok(path.to_path_buf()),
+                    has_root_marker: &marked,
+                },
+            );
+            refuse_unless_venv_folder_is_ours(folder, chosen_by, judged)
+                .expect_err("a venv in a protected location was let through to be deleted")
+                .to_string()
+        };
+        let expected = |folder: &str, because: &str, elsewhere: &str| {
+            format!(
+                "the existing Python environment at {folder} does not match the required \
+                 interpreter and would have to be deleted and recreated, but ROCm CLI never \
+                 deletes this folder because {because}, whether or not it holds a \
+                 .rocm-cli-root file, so the folder was left untouched. {elsewhere} is refused \
+                 the same way"
+            )
+        };
+        let another_prefix = ANOTHER_PREFIX;
+        let another_data = ANOTHER_DATA_FOLDER;
+        let data = "/home/alice/.local/share/rocm-cli";
+
+        for (folder, because) in [
+            ("/opt/rocm-sdk", "it is a protected system location"),
+            ("/usr/lib/rocm-sdk", "it is a protected system location"),
+            ("/opt", "it is a protected system location"),
+            ("/etc", "it is a protected system location"),
+            ("/home/alice", "it is your home folder"),
+            ("/home", "it is a folder that contains your home folder"),
+            ("/", "it is the top of the filesystem"),
+            ("rocm-sdk/..", "it is not a folder path"),
+        ] {
+            assert_eq!(
+                refusal(folder, data, InstallRootChoice::Prefix),
+                expected(folder, because, another_prefix),
+                "{folder}"
+            );
+        }
+        // A runtime folder in a data folder under `/opt`, installed without
+        // `--prefix`: another data folder, not another `--prefix`, clears it.
+        assert_eq!(
+            refusal(
+                "/opt/rocm-cli/runtimes/wheel/key",
+                "/opt/rocm-cli",
+                InstallRootChoice::DataFolder
+            ),
+            expected(
+                "/opt/rocm-cli/runtimes/wheel/key",
+                "it is a protected system location",
+                another_data
+            )
+        );
+        assert!(
+            refuse_unless_venv_folder_is_ours(
+                Path::new("/opt/rocm-sdk"),
+                InstallRootChoice::Prefix,
+                Ok(true)
+            )
+            .is_ok()
+        );
+    }
+
+    /// Where home is reached through a link (`/home/alice` resolving to
+    /// `/var/home/alice`), an install without `--prefix` builds in the resolved
+    /// runtime folder (`resolved_install_root` in `therock.rs`), which the rule
+    /// refuses as a system location, so a venv there that needs rebuilding is
+    /// refused. The advice is the data folder's, though the folder is not
+    /// spelled inside the data folder, and following it clears the refusal: a
+    /// data folder outside any system location once resolved establishes its
+    /// runtime folders. A `--prefix` the user put inside the data folder's
+    /// `runtimes` folder is sent to another `--prefix`, since another data
+    /// folder would not move it.
+    #[test]
+    fn a_refused_venv_is_sent_where_the_install_chose_its_folder() {
+        use crate::runtime_uninstall::{OwnershipProbe, runtime_folder_is_established_ours_on};
+        let judge = |folder: &str, data: &str| {
+            runtime_folder_is_established_ours_on(
+                Path::new(folder),
+                Path::new(data),
+                &OwnershipProbe {
+                    platform: rocm_core::RuntimePlatform::Linux,
+                    home: Some(Path::new("/home/alice")),
+                    canonicalize: &|path: &Path| {
+                        Ok(match path.strip_prefix("/home/alice") {
+                            Ok(rest) => Path::new("/var/home/alice").join(rest),
+                            Err(_) => path.to_path_buf(),
+                        })
+                    },
+                    has_root_marker: &|_: &Path| false,
+                },
+            )
+        };
+        let data = "/home/alice/.local/share/rocm-cli";
+        let linked = "/var/home/alice/.local/share/rocm-cli/runtimes/wheel/key";
+        let in_runtimes = PathBuf::from("/home/alice/.local/share/rocm-cli/runtimes/custom");
+
+        let linked_refusal = refuse_unless_venv_folder_is_ours(
+            Path::new(linked),
+            InstallRootChoice::of(None),
+            judge(linked, data),
+        )
+        .map_err(|err| err.to_string());
+        let elsewhere = refuse_unless_venv_folder_is_ours(
+            Path::new("/mnt/disk/rocm-cli/runtimes/wheel/key"),
+            InstallRootChoice::of(None),
+            judge(
+                "/mnt/disk/rocm-cli/runtimes/wheel/key",
+                "/mnt/disk/rocm-cli",
+            ),
+        );
+        let prefix_refusal = refuse_unless_venv_folder_is_ours(
+            &in_runtimes,
+            InstallRootChoice::of(Some(&in_runtimes)),
+            judge(&in_runtimes.display().to_string(), data),
+        )
+        .map_err(|err| err.to_string());
+
+        assert_eq!(
+            linked_refusal,
+            Err(format!(
+                "the existing Python environment at {linked} does not match the required \
+                 interpreter and would have to be deleted and recreated, but ROCm CLI never \
+                 deletes this folder because it is a protected system location, whether or not \
+                 it holds a .rocm-cli-root file, so the folder was left untouched. Set \
+                 ROCM_CLI_DATA_DIR to a folder that, once links are resolved, is not in a system \
+                 location and is neither your home folder nor a folder containing it, and re-run \
+                 the install. Re-running with the same data folder is refused the same way"
+            ))
+        );
+        elsewhere.expect("a runtime folder in a data folder outside system locations was refused");
+        assert_eq!(
+            prefix_refusal,
+            Err(format!(
+                "the existing Python environment at {} does not match the required interpreter \
+                 and would have to be deleted and recreated, but ROCm CLI cannot confirm it \
+                 created this folder (it deletes only the runtime folders it installs in its own \
+                 data folder and folders holding a .rocm-cli-root file), so the folder was left \
+                 untouched. Choose another --prefix, a new folder that, once links are resolved, \
+                 is not in a system location and is neither your home folder nor a folder \
+                 containing it, and re-run the install. Re-running with the same --prefix is \
+                 refused the same way, unless ROCm CLI created this folder and you create {} \
+                 first",
+                in_runtimes.display(),
+                in_runtimes.join(rocm_core::ROCM_CLI_ROOT_MARKER).display()
+            ))
+        );
+    }
+
+    /// The refusal reaches the install, not only its wording: with the verdict
+    /// injected as a refusal, `ensure_uv_venv_with` stops with that refusal's
+    /// message before deleting anything, and a real stale environment (one
+    /// made for another interpreter, beside a file of the user's) is left
+    /// exactly as it was. In a `--prefix` the way out is another `--prefix`;
+    /// in a runtime folder under the data folder, another data folder.
+    #[test]
+    #[cfg(unix)]
+    fn a_refused_folder_keeps_its_stale_venv_and_every_file() {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-venv-refused-{}-{}",
+            std::process::id(),
+            unix_time_millis()
+        ));
+        fs::create_dir_all(root.join("data")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let python_launcher =
+            write_fake_python_reporting(&root, "python3.14", "cp314", "Python 3.14.5").unwrap();
+        let uv = write_fake_uv_creating_venv(&root, "uv", "cp314", "Python 3.14.5").unwrap();
+        let plant = |dir: &Path| {
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            write_fake_python_reporting(&dir.join("bin"), "python", "cp312", "Python 3.12.10")
+                .unwrap();
+            fs::write(dir.join("user-file.txt"), b"keep me").unwrap();
+            fs::write(dir.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"").unwrap();
+        };
+        let planted = |dir: &Path| {
+            let mut files: Vec<(PathBuf, Vec<u8>)> = ["bin/python", "user-file.txt"]
+                .iter()
+                .chain(std::iter::once(&rocm_core::ROCM_CLI_ROOT_MARKER))
+                .map(|name| (dir.join(name), fs::read(dir.join(name)).unwrap_or_default()))
+                .filter(|(path, _)| path.is_file())
+                .collect();
+            files.sort();
+            files
+        };
+        let tag = |dir: &Path| {
+            wheel_compatibility_for_python(&venv_python_path(dir))
+                .map(|compat| compat.python_tag)
+                .ok()
+        };
+        let refused_as_system = |folder: &Path, _: &Path| {
+            Err(RuntimeFolderRefusal {
+                folder: folder.to_path_buf(),
+                resolved: None,
+                what: crate::runtime_uninstall::RefusedFolder::Protected(
+                    rocm_core::ProtectedLocation::System,
+                ),
+            })
+        };
+        // A `--prefix`, and a runtime folder an install without one makes in
+        // the data folder.
+        let prefix = root.join("prefix");
+        let managed = paths.data_dir.join("runtimes").join("wheel").join("key");
+        plant(&prefix);
+        plant(&managed);
+        let before = [planted(&prefix), planted(&managed)];
+
+        let results = [&prefix, &managed].map(|folder| {
+            let chosen_by = if folder == &managed {
+                InstallRootChoice::DataFolder
+            } else {
+                InstallRootChoice::Prefix
+            };
+            ensure_uv_venv_with(
+                &paths,
+                &uv,
+                &python_launcher,
+                folder,
+                chosen_by,
+                &refused_as_system,
+            )
+            .map_err(|err| format!("{err:#}"))
+        });
+        let after = [planted(&prefix), planted(&managed)];
+        let tags = [tag(&prefix), tag(&managed)];
+        fs::remove_dir_all(&root).ok();
+
+        assert!(
+            before.iter().all(|files| files.len() == 3),
+            "the planted files were not all written"
+        );
+        let expected = |folder: &Path, elsewhere: &str| {
+            format!(
+                "the existing Python environment at {} does not match the required interpreter \
+                 and would have to be deleted and recreated, but ROCm CLI never deletes this \
+                 folder because it is a protected system location, whether or not it holds a \
+                 .rocm-cli-root file, so the folder was left untouched. {elsewhere} is refused \
+                 the same way",
+                folder.display()
+            )
+        };
+        assert_eq!(
+            results,
+            [
+                Err(expected(&prefix, ANOTHER_PREFIX)),
+                Err(expected(&managed, ANOTHER_DATA_FOLDER)),
+            ]
+        );
+        assert_eq!(after, before, "a planted file was changed or removed");
+        assert_eq!(
+            tags,
+            [Some("cp312".to_owned()), Some("cp312".to_owned())],
+            "a stale venv was touched"
         );
     }
 }

@@ -468,3 +468,60 @@ Feature: Runtime lifecycle state machine
     Then the activation fails naming that runtime without its escape sequences
     And the error report carries no terminal control character
     And no runtime is active
+
+  # A runtime folder is deleted with its runtime only when it is one of the
+  # runtime folders ROCm CLI installs in its own data folder, or holds the
+  # `.rocm-cli-root` file ROCm CLI writes into a folder it creates. A runtime
+  # installed elsewhere by a release that wrote no such file (an SDK
+  # `--prefix`) matches neither: nothing shows ROCm CLI created that folder, and
+  # it may hold the user's own files. Uninstalling such a runtime is refused
+  # outright, so the runtime stays registered and nothing on disk or in the
+  # settings changes, and the refusal names the file that would let it go
+  # ahead. The planted runtime is one ROCm CLI owns, with its record copied
+  # into its own folder as an install leaves it, so the folder's location and
+  # the marker are the only things runtime-lifecycle-33 to 36 vary. Mock lane:
+  # no SDK or GPU. The planted folders sit under the scenario's temp root, which
+  # follows $TMPDIR and so must not be in a location ROCm CLI never deletes from
+  # (such as /var), as for every scenario here that uninstalls a runtime.
+  @id:runtime-lifecycle-uninstall-refuses-unmarked-folder-elsewhere
+  Scenario: runtime-lifecycle-33 - Uninstalling a runtime whose folder ROCm CLI cannot show it created is refused, and nothing changes
+    Given a runtime ROCm CLI installed outside its data folder, in a folder not marked as ROCm CLI's
+    And that runtime is the default runtime
+    When the user uninstalls that runtime
+    Then the uninstall is refused and the user is told which file would let it go ahead
+    And the runtime is still registered, still the default, and its folder keeps all its files
+
+  # The uninstall plan names the file that would let the uninstall go ahead,
+  # and a dry run fails where the uninstall would; this follows that advice and
+  # checks it is true.
+  @id:runtime-lifecycle-uninstall-removes-folder-once-marked
+  Scenario: runtime-lifecycle-34 - Marking a runtime folder elsewhere as ROCm CLI's, as the uninstall plan advises, lets the uninstall remove it
+    Given a runtime ROCm CLI installed outside its data folder, in a folder not marked as ROCm CLI's
+    When the user dry-runs an uninstall of that runtime
+    Then the plan says the uninstall would be refused and names the file that would let it go ahead
+    When the user creates the file the plan names
+    And the user uninstalls that runtime
+    Then its registry entry is removed
+    And the runtime's folder is removed
+
+  # ROCm CLI's own layout counts wherever `<data>/runtimes` really is: with it
+  # linked to another folder (runtime-06), installs record the link's target,
+  # and an unmarked runtime recorded there is still removed. Mock lane.
+  @id:runtime-lifecycle-uninstall-removes-unmarked-folder-under-linked-runtimes
+  Scenario: runtime-lifecycle-35 - Uninstalling a runtime in ROCm CLI's runtimes folder removes its folder when that runtimes folder is a link
+    Given a runtime ROCm CLI installed in its data folder's runtimes folder, which is a link to another folder, in a folder not marked as ROCm CLI's
+    When the user uninstalls that runtime
+    Then its registry entry is removed
+    And the runtime's folder is removed
+
+  # `rocm runtimes list` says, under each runtime, when `rocm runtimes
+  # uninstall` would refuse it, and which file would let it go ahead, so a user
+  # learns that before trying. Worded from the decision the uninstall acts on;
+  # the Then step runs the uninstall to show the line is true both ways.
+  # Mock lane.
+  @id:runtime-lifecycle-list-names-refused-uninstall
+  Scenario: runtime-lifecycle-36 - Listing runtimes says which one an uninstall would refuse, and names the file that would let it go ahead
+    Given a runtime ROCm CLI installed in its data folder, and another installed outside it in a folder not marked as ROCm CLI's
+    When the user lists the registered runtimes
+    Then the runtime outside the data folder is listed as one an uninstall would refuse, with the file that would let it go ahead
+    And the runtime in the data folder is not

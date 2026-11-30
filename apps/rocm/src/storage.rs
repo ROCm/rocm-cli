@@ -442,11 +442,18 @@ pub(crate) struct EngineInstallUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record_note: Option<String>,
     /// Whether `rocm runtimes uninstall` deletes this tree along with its
-    /// runtime. Decided by the same rule uninstall applies
-    /// (`should_remove_runtime_install_root`): an external or imported runtime
-    /// is only unregistered, so its Lemonade copy stays. `false` for the data
-    /// folder's tree, which belongs to no runtime.
+    /// runtime: `true` only when the rule uninstall applies
+    /// (`should_remove_runtime_install_root`) decides `Remove`. `ReadOnly` and
+    /// `ManifestMismatch` keep the folder, and so the copy; `NotEstablished`
+    /// and an `Err` refuse the uninstall. `false` for the data folder's tree,
+    /// which belongs to no runtime.
     pub removed_with_runtime: bool,
+    /// The report's note on what uninstalling the runtime does to this copy,
+    /// worded from that same decision
+    /// ([`crate::runtime_uninstall::lemonade_copy_note`]); `None` for the data
+    /// folder's tree.
+    #[serde(skip)]
+    pub runtime_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -527,20 +534,28 @@ fn lemonade_install_usages(
         None,
         rocm_engine_lemonade::install_tree_root(paths, None),
         false,
+        None,
     ))
     .chain(manifests.iter().map(|manifest| {
+        let verdict = should_remove_runtime_install_root(paths, manifest);
         (
             Some(manifest.runtime_key.clone()),
             rocm_engine_lemonade::install_tree_root(
                 paths,
                 Some(&manifest.install_root.join("engines")),
             ),
-            should_remove_runtime_install_root(manifest)
+            verdict
+                .as_ref()
+                .copied()
                 .is_ok_and(InstallRootDecision::should_remove),
+            Some(crate::runtime_uninstall::lemonade_copy_note(
+                &verdict,
+                &manifest.install_root,
+            )),
         )
     }));
     candidates
-        .filter_map(|(runtime_key, path, removed_with_runtime)| {
+        .filter_map(|(runtime_key, path, removed_with_runtime, runtime_note)| {
             let parts = rocm_engine_lemonade::install_tree_dirs(&path);
             let present = parts
                 .iter()
@@ -571,6 +586,7 @@ fn lemonade_install_usages(
                 reclaimable,
                 record_note: record_note.clone(),
                 removed_with_runtime,
+                runtime_note,
             })
         })
         .collect()
@@ -790,12 +806,7 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         if let Some(note) = usage.record_note.as_deref() {
             let _ = writeln!(output, "      note: {note}; not marked reclaimable");
         }
-        if usage.runtime_key.is_some() {
-            let note = if usage.removed_with_runtime {
-                "also counted in that ROCm install's size above, and removed with it"
-            } else {
-                "also counted in that ROCm install's size above; ROCm CLI does not delete that install's folder (external or imported), so uninstalling it leaves this copy"
-            };
+        if let Some(note) = usage.runtime_note.as_deref() {
             let _ = writeln!(output, "      note: {note}");
         }
     }
@@ -903,26 +914,28 @@ pub(crate) fn build_prune_plan(
         }
 
         // The runtime-folder rule for "may ROCm CLI delete this folder?".
-        // It refuses read-only and imported records and requires a matching
-        // in-tree manifest, and it runs `ensure_runtime_install_root_is_safe_to_remove`.
-        match should_remove_runtime_install_root(manifest) {
-            Ok(decision) if decision.should_remove() => {}
-            Ok(InstallRootDecision::ManifestMismatch) => {
-                plan.skipped.push(format!(
-                    "{runtime_key}: local runtime manifest did not match the registry, \
-                     so it is left in place"
-                ));
-                continue;
-            }
-            Ok(_) => {
-                plan.skipped.push(format!(
-                    "{runtime_key}: ROCm CLI did not create this folder, so it is left in place"
-                ));
-                continue;
+        // It refuses read-only and imported records, requires a matching
+        // in-tree manifest, and requires the folder to be established as
+        // ROCm CLI's (`runtime_folder_is_established_ours`). A folder that is
+        // a protected location as spelled took the skip above, so the `Err`
+        // arm is the rest of what `should_remove_runtime_install_root`
+        // refuses: a folder that resolves to a protected location or is not a
+        // folder path, and a `.rocm-cli-runtime.json` that cannot be read or
+        // parsed. Each also stops `runtimes uninstall`, so it is never
+        // planned.
+        match should_remove_runtime_install_root(paths, manifest) {
+            Ok(decision) => {
+                if let Some(reason) =
+                    decision.prune_skip_reason(&runtime_key, &manifest.install_root)
+                {
+                    plan.skipped.push(reason);
+                    continue;
+                }
             }
             Err(error) => {
-                plan.skipped
-                    .push(format!("{runtime_key}: cannot be removed safely ({error})"));
+                plan.skipped.push(format!(
+                    "{runtime_key}: cannot be removed safely ({error:#})"
+                ));
                 continue;
             }
         }
@@ -1170,7 +1183,10 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                 let result =
                     crate::runtimes_cmd::uninstall_runtime(&paths, &mut config, &entry.runtime_key)
                         .with_context(|| format!("failed to remove {}", entry.runtime_key))?;
-                // `uninstall_runtime` re-evaluates ownership itself and can
+                // `uninstall_runtime` re-evaluates ownership itself. A folder
+                // that is no longer established as ROCm CLI's makes it refuse
+                // (the `?` above stops the prune there, leaving that runtime
+                // registered); a local manifest that no longer matches makes it
                 // decline to delete the folder while still clearing the
                 // registry entry. Reporting the space as reclaimed then would
                 // be a lie the user cannot check: the tree stays, and with its
@@ -1717,6 +1733,90 @@ mod tests {
         Ok(())
     }
 
+    /// An install whose folder is outside ROCm CLI's runtimes folder and holds
+    /// no `.rocm-cli-root` file is not established as ROCm CLI's, even with a
+    /// matching in-tree manifest: prune skips it with a line saying so and how
+    /// to have it removed, applying the plan leaves its folder and its registry
+    /// entry while removing a managed sibling, and once the named marker exists
+    /// the next plan selects it — so the advice in the line is true.
+    #[test]
+    fn build_prune_plan_skips_an_unestablished_install_until_it_is_marked() -> Result<()> {
+        let (root, paths) = test_paths("prune-unestablished");
+        let mut elsewhere = install_fixture(
+            &paths,
+            manifest("elsewhere", "gfx110X-all", "7.9.0", 5),
+            512,
+        )?;
+        let managed =
+            install_fixture(&paths, manifest("managed", "gfx110X-all", "7.10.0", 10), 64)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 64)?;
+        let outside = root.join("user-chosen-prefix");
+        std::fs::create_dir_all(&root)?;
+        std::fs::rename(&elsewhere.install_root, &outside)?;
+        elsewhere.install_root = outside.clone();
+        let encoded = serde_json::to_vec_pretty(&elsewhere)?;
+        let registry = paths
+            .data_dir
+            .join("runtimes")
+            .join("registry")
+            .join("elsewhere.json");
+        std::fs::write(&registry, &encoded)?;
+        std::fs::write(outside.join(".rocm-cli-runtime.json"), &encoded)?;
+        let mut config = RocmCliConfig::default();
+
+        let plan = build_prune_plan(&paths, &config, 1)?;
+        let planned: Vec<&str> = plan
+            .remove
+            .iter()
+            .map(|entry| entry.runtime_key.as_str())
+            .collect();
+        for entry in &plan.remove {
+            crate::runtimes_cmd::uninstall_runtime(&paths, &mut config, &entry.runtime_key)?;
+        }
+        let outside_kept = outside.join("lib").join("payload.bin").is_file();
+        let registry_kept = registry.is_file();
+        let managed_gone = !managed.install_root.exists();
+        let marker = outside.join(rocm_core::ROCM_CLI_ROOT_MARKER);
+        std::fs::write(&marker, b"")?;
+        let replanned = build_prune_plan(&paths, &config, 1)?;
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(planned, vec!["managed"]);
+        let expected = format!(
+            "elsewhere: uninstalling it is refused, so it stays registered and its folder {} is \
+             left in place (ROCm CLI cannot confirm it created this folder: it removes only the \
+             runtime folders it installs in its own data folder and folders holding a \
+             .rocm-cli-root file); if ROCm CLI created that folder, create {} and re-run",
+            outside.display(),
+            marker.display()
+        );
+        assert!(
+            plan.skipped.contains(&expected),
+            "expected `{expected}` in {:?}",
+            plan.skipped
+        );
+        assert!(
+            outside_kept,
+            "the unestablished install's folder was removed"
+        );
+        assert!(
+            registry_kept,
+            "prune de-registered an install it left alone"
+        );
+        assert!(managed_gone, "the managed sibling was not removed");
+        let replanned: Vec<&str> = replanned
+            .remove
+            .iter()
+            .map(|entry| entry.runtime_key.as_str())
+            .collect();
+        assert_eq!(
+            replanned,
+            vec!["elsewhere"],
+            "creating the marker the line names must make the install removable"
+        );
+        Ok(())
+    }
+
     #[test]
     fn report_lists_install_sizes_and_labels_shared_caches() -> Result<()> {
         let (root, paths) = test_paths("report");
@@ -2036,6 +2136,205 @@ mod tests {
         assert!(tree.join("runtime").exists(), "uninstall deleted the copy");
 
         let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// The report's note under a runtime's Lemonade copy, for four decisions
+    /// uninstall can take about the runtime's folder: removable (the managed
+    /// layout), not shown to be ROCm CLI's (moved outside the data folder, no
+    /// marker), a local manifest that does not match, and an unparseable one;
+    /// the second and the last stop the uninstall. Each note is then checked against what
+    /// `rocm runtimes uninstall` really does to that copy and to the registry
+    /// entry. The external/imported case is
+    /// `a_read_only_runtimes_lemonade_copy_is_not_said_to_be_removed_with_it`;
+    /// a folder in a protected location, another way to stop the uninstall,
+    /// gets the same note with its refusal as the reason and is not planted.
+    #[test]
+    fn the_lemonade_copy_note_says_what_uninstalling_its_runtime_does() -> Result<()> {
+        let (root, paths) = test_paths("report-lemonade-each-decision");
+        let removable =
+            install_fixture(&paths, manifest("removable", "gfx1151", "7.14.1", 40), 64)?;
+        let mut elsewhere =
+            install_fixture(&paths, manifest("elsewhere", "gfx1151", "7.13.0", 30), 64)?;
+        let mismatched =
+            install_fixture(&paths, manifest("mismatched", "gfx1151", "7.12.0", 20), 64)?;
+        let unreadable =
+            install_fixture(&paths, manifest("unreadable", "gfx1151", "7.11.0", 10), 64)?;
+        let outside = root.join("user-chosen-prefix");
+        std::fs::rename(&elsewhere.install_root, &outside)?;
+        elsewhere.install_root = outside.clone();
+        let encoded = serde_json::to_vec_pretty(&elsewhere)?;
+        std::fs::write(
+            paths
+                .data_dir
+                .join("runtimes")
+                .join("registry")
+                .join("elsewhere.json"),
+            &encoded,
+        )?;
+        std::fs::write(outside.join(".rocm-cli-runtime.json"), &encoded)?;
+        let mut other = mismatched.clone();
+        other.runtime_id = "therock-release:someone-else".to_owned();
+        std::fs::write(
+            mismatched.install_root.join(".rocm-cli-runtime.json"),
+            serde_json::to_vec_pretty(&other)?,
+        )?;
+        std::fs::write(
+            unreadable.install_root.join(".rocm-cli-runtime.json"),
+            b"not json",
+        )?;
+        let tree = |install_root: &Path| {
+            rocm_engine_lemonade::install_tree_root(&paths, Some(&install_root.join("engines")))
+        };
+        for install_root in [
+            &removable.install_root,
+            &outside,
+            &mismatched.install_root,
+            &unreadable.install_root,
+        ] {
+            crate::test_support::plant_lemonade_tree(&tree(install_root), 5000)?;
+        }
+
+        let report = build_report(&paths, &RocmCliConfig::default())?;
+        let rendered = render_report(&report);
+        let removed_with_runtime = |key: &str| {
+            report
+                .engines
+                .iter()
+                .find(|usage| usage.runtime_key.as_deref() == Some(key))
+                .map(|usage| usage.removed_with_runtime)
+        };
+        let removed_with_runtime =
+            ["removable", "elsewhere", "mismatched", "unreadable"].map(removed_with_runtime);
+        let mut config = RocmCliConfig::default();
+        let uninstalled: Vec<bool> = ["removable", "elsewhere", "mismatched", "unreadable"]
+            .iter()
+            .map(|key| crate::runtimes_cmd::uninstall_runtime(&paths, &mut config, key).is_ok())
+            .collect();
+        let copy_kept = |install_root: &Path| tree(install_root).join("runtime").exists();
+        let kept = [
+            copy_kept(&removable.install_root),
+            copy_kept(&outside),
+            copy_kept(&mismatched.install_root),
+            copy_kept(&unreadable.install_root),
+        ];
+        let still_registered = ["removable", "elsewhere", "mismatched", "unreadable"].map(|key| {
+            paths
+                .data_dir
+                .join("runtimes")
+                .join("registry")
+                .join(format!("{key}.json"))
+                .is_file()
+        });
+        let _ = std::fs::remove_dir_all(&root);
+
+        let note_under = |install_root: &Path| {
+            let heading = format!("({})", tree(install_root).display());
+            let lines: Vec<&str> = rendered.lines().collect();
+            let at = lines
+                .iter()
+                .position(|line| line.ends_with(&heading))
+                .unwrap_or_else(|| panic!("no row for {heading}:\n{rendered}"));
+            lines[at + 1..]
+                .iter()
+                .take_while(|line| line.starts_with("      "))
+                .filter_map(|line| line.trim().strip_prefix("note: also counted"))
+                .map(|note| format!("also counted{note}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            note_under(&removable.install_root),
+            ["also counted in that ROCm install's size above, and removed with it"]
+        );
+        assert_eq!(
+            note_under(&outside),
+            [format!(
+                "also counted in that ROCm install's size above; uninstalling that install is \
+                 refused, so its folder, and this copy, stay (ROCm CLI cannot confirm it created \
+                 this folder: it removes only the runtime folders it installs in its own data \
+                 folder and folders holding a .rocm-cli-root file); if ROCm CLI created that \
+                 folder, create {} first to have them removed with it",
+                outside.join(rocm_core::ROCM_CLI_ROOT_MARKER).display()
+            )]
+        );
+        assert_eq!(
+            note_under(&mismatched.install_root),
+            [
+                "also counted in that ROCm install's size above; that install's local runtime \
+              manifest does not match the registry, so uninstalling it leaves its folder, and \
+              this copy, in place"
+            ]
+        );
+        // The whole chain: the file it was reading, then serde's cause, whose
+        // wording is not pinned.
+        let refused_note = note_under(&unreadable.install_root);
+        let refused_prefix = format!(
+            "also counted in that ROCm install's size above; uninstalling it is refused before \
+             anything is removed (failed to parse {}: ",
+            unreadable
+                .install_root
+                .join(".rocm-cli-runtime.json")
+                .display()
+        );
+        assert!(
+            matches!(refused_note.as_slice(), [note] if note
+                .strip_prefix(&refused_prefix)
+                .and_then(|rest| rest.strip_suffix("), so this copy stays"))
+                .is_some_and(|cause| !cause.trim().is_empty())),
+            "expected `{refused_prefix}<cause>), so this copy stays`, got {refused_note:?}"
+        );
+        // `--json` carries the same decision: only the removable folder's copy
+        // goes with its runtime.
+        assert_eq!(
+            removed_with_runtime,
+            [Some(true), Some(false), Some(false), Some(false)]
+        );
+        assert!(!rendered.contains("external or imported"), "{rendered}");
+        // What uninstall then does: removes the first copy, keeps the other
+        // three, and refuses the unestablished and the unreadable ones
+        // outright, leaving them registered.
+        assert_eq!(uninstalled, [true, false, true, false]);
+        assert_eq!(kept, [false, true, true, true]);
+        assert_eq!(still_registered, [false, true, false, true]);
+        Ok(())
+    }
+
+    /// An install whose own `.rocm-cli-runtime.json` cannot be parsed, which
+    /// `rocm runtimes uninstall` refuses (`should_remove_runtime_install_root`'s
+    /// `Err`), is not planned for removal by `remove-old-installs`: the plan
+    /// lists it as unsafe with that refusal, cause included, as the reason.
+    #[test]
+    fn build_prune_plan_skips_an_install_whose_runtime_manifest_cannot_be_parsed() -> Result<()> {
+        let (root, paths) = test_paths("prune-refused");
+        let refused = install_fixture(&paths, manifest("refused", "gfx110X-all", "7.9.0", 5), 64)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 64)?;
+        let local_manifest = refused.install_root.join(".rocm-cli-runtime.json");
+        std::fs::write(&local_manifest, b"not json")?;
+
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let plan = plan?;
+
+        assert!(
+            plan.remove
+                .iter()
+                .all(|entry| entry.runtime_key != "refused"),
+            "an install uninstall refuses was planned for removal: {:?}",
+            plan.remove
+        );
+        // The file it failed on, then serde's cause, whose wording is not pinned.
+        let prefix = format!(
+            "refused: cannot be removed safely (failed to parse {}: ",
+            local_manifest.display()
+        );
+        assert!(
+            plan.skipped.iter().any(|line| line
+                .strip_prefix(&prefix)
+                .and_then(|cause| cause.strip_suffix(')'))
+                .is_some_and(|cause| !cause.trim().is_empty())),
+            "expected `{prefix}<cause>)` in {:?}",
+            plan.skipped
+        );
         Ok(())
     }
 
@@ -2435,7 +2734,7 @@ mod tests {
         // Belt as well as braces: even if the policy ever did select the
         // adopted twin, the ownership guard would still refuse its folder.
         assert_eq!(
-            should_remove_runtime_install_root(&adopted)?,
+            should_remove_runtime_install_root(&paths, &adopted)?,
             InstallRootDecision::ReadOnly,
             "an adopted install's folder stays off-limits to deletion"
         );

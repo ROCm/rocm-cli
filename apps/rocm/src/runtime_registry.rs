@@ -140,8 +140,10 @@ impl InstalledRuntimeManifest {
     /// Whether ROCm CLI owns the folder this runtime lives in: it installed it,
     /// rather than importing or adopting somebody else's. Ownership is what
     /// decides whether the install root carries a `.rocm-cli-runtime.json` (see
-    /// [`write_runtime_manifest`]) and whether uninstall and prune may delete
-    /// the folder, so those cannot disagree about which runtimes are whose.
+    /// [`write_runtime_manifest`]) and is the first thing uninstall and prune
+    /// require before deleting the folder, so those cannot disagree about which
+    /// runtimes are whose. (They also require the folder to be established as
+    /// ROCm CLI's: `runtime_uninstall::runtime_folder_is_established_ours`.)
     pub(crate) const fn owns_install_root(&self) -> bool {
         !self.read_only && self.imported_from.is_none()
     }
@@ -481,10 +483,11 @@ impl ManifestOverwrite {
 /// the runtime `rocm setup` created. `overwrite` is the only thing a caller
 /// chooses.
 ///
-/// The file in the install root is ROCm CLI's proof that it owns the folder:
+/// The file in the install root says which runtime the folder holds:
 /// uninstall and prune delete a folder only when it carries one that matches
-/// the registry, and activation requires one of a runtime that is not
-/// read-only. An imported or adopted runtime is somebody else's folder, which
+/// the registry (and the folder is also shown to be ROCm CLI's, by
+/// `runtime_uninstall::runtime_folder_is_established_ours`), and activation
+/// requires one of a runtime that is not read-only. An imported or adopted runtime is somebody else's folder, which
 /// uninstall and prune never delete and activation accepts without one, so it
 /// gets none: a root the user may not be able to write to must not make
 /// registering it fail, and an import's source manifest may be that very file

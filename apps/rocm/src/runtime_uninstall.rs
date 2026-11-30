@@ -6,7 +6,9 @@
 //! re-validating that plan after the confirmation prompt, and applying it
 //! (unregistering the runtime, clearing the active, rollback and default state
 //! that named it in both the config and the active-runtime marker, and removing
-//! its install root when ROCm CLI owns it). When that root
+//! its install root when that folder is shown to be ROCm CLI's, refusing the
+//! whole uninstall when it is not: `runtime_folder_is_established_ours`, which
+//! the venv rebuild in `therock/python.rs` applies too). When that root
 //! holds the Lemonade install its record points at (a self-managed engine
 //! installs inside the active runtime's folder), the plan says so and applying
 //! it clears the record, so Lemonade does not keep naming deleted files.
@@ -35,6 +37,7 @@ use crate::runtime_registry::{
     select_runtime_manifest,
 };
 use crate::therock;
+use crate::uninstall_plan::{Canonicalize, is_root_marker};
 
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeUninstallResult {
@@ -46,25 +49,185 @@ pub(crate) struct RuntimeUninstallResult {
     /// cleared, left dangling because deleting it failed, or not checkable.
     pub(crate) lemonade_record: RecordCleanup,
     pub(crate) read_only: bool,
-    pub(crate) manifest_mismatch: bool,
+    /// What the plan decided about the install folder; a folder it kept is
+    /// reported with [`InstallRootDecision::kept_folder_note`]. Never
+    /// `NotEstablished`, which [`apply_runtime_uninstall`] refuses.
+    pub(crate) install_root_decision: InstallRootDecision,
     pub(crate) was_active: bool,
     pub(crate) default_runtime_cleared: bool,
 }
 
 /// A runtime's install folder is only ever removed when ROCm CLI is confident
-/// it owns that folder; `ReadOnly` and `ManifestMismatch` are distinct reasons
-/// for leaving it alone, surfaced separately so a real problem (a stale or
-/// corrupt local manifest) doesn't look identical to an intentional no-op.
+/// it owns that folder; `ReadOnly`, `ManifestMismatch` and `NotEstablished` are
+/// distinct reasons for leaving it alone, surfaced separately so a real problem
+/// (a stale or corrupt local manifest) doesn't look identical to an intentional
+/// no-op, and so the folder's owner is told what would make it removable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallRootDecision {
     Remove,
     ReadOnly,
     ManifestMismatch,
+    /// The registry and the folder's own manifest agree, but nothing shows the
+    /// folder is ROCm CLI's: it is not a runtime folder in ROCm CLI's data
+    /// folder and holds no [`rocm_core::ROCM_CLI_ROOT_MARKER`]
+    /// ([`runtime_folder_is_established_ours`]). Unlike the other two, the
+    /// uninstall is refused, registration included
+    /// ([`InstallRootDecision::uninstall_refusal`]).
+    NotEstablished,
+}
+
+/// Why a [`InstallRootDecision::NotEstablished`] folder is refused, shared by
+/// every line that reports one so they cannot describe different rules.
+const NOT_ESTABLISHED_WHY: &str = "ROCm CLI cannot confirm it created this folder: it removes \
+     only the runtime folders it installs in its own data folder and folders holding a \
+     .rocm-cli-root file";
+
+/// The way out of a [`InstallRootDecision::NotEstablished`] refusal, shared by
+/// every line that reports one: the marker file that makes
+/// [`runtime_folder_is_established_ours`] return `true` for `folder`
+/// (`runtime_uninstall_removes_an_unestablished_folder_once_it_is_marked`).
+fn create_marker_advice(folder: &Path) -> String {
+    format!(
+        "if ROCm CLI created that folder, create {}",
+        folder.join(rocm_core::ROCM_CLI_ROOT_MARKER).display()
+    )
 }
 
 impl InstallRootDecision {
     pub(crate) const fn should_remove(self) -> bool {
         matches!(self, Self::Remove)
+    }
+
+    /// Why `rocm runtimes uninstall` refuses `runtime_key` outright, keeping its
+    /// registration and every file, or `None` when it goes ahead. Only
+    /// `NotEstablished` is refused this way; `ReadOnly` and `ManifestMismatch`
+    /// unregister the runtime and keep the folder. Checked by
+    /// [`RuntimeUninstallPlan::ensure_not_refused`], which both the command and
+    /// [`apply_runtime_uninstall`] call before anything is removed.
+    fn uninstall_refusal(self, runtime_key: &str, folder: &Path) -> Option<String> {
+        match self {
+            Self::Remove | Self::ReadOnly | Self::ManifestMismatch => None,
+            Self::NotEstablished => Some(format!(
+                "refusing to uninstall runtime {runtime_key}: its folder {} was left untouched \
+                 and the runtime stays registered ({NOT_ESTABLISHED_WHY}); {} and re-run \
+                 `rocm runtimes uninstall {runtime_key}`",
+                folder.display(),
+                create_marker_advice(folder)
+            )),
+        }
+    }
+
+    /// The `install_folder` line of the uninstall plan for a folder this
+    /// decision does not remove. For `NotEstablished` it says the uninstall
+    /// would be refused and names the marker that makes the folder removable:
+    /// once it exists, [`runtime_folder_is_established_ours`] returns `true`
+    /// and the plan becomes `Remove`
+    /// (`runtime_uninstall_removes_an_unestablished_folder_once_it_is_marked`).
+    fn kept_folder_plan_text(self, folder: &Path) -> String {
+        match self {
+            Self::Remove => "not present, nothing to remove".to_owned(),
+            Self::ReadOnly => "left untouched (external/read-only runtime)".to_owned(),
+            Self::ManifestMismatch => {
+                "left untouched (local runtime manifest did not match the registry)".to_owned()
+            }
+            Self::NotEstablished => format!(
+                "{} (uninstall would be refused: {NOT_ESTABLISHED_WHY}; {} and re-run)",
+                folder.display(),
+                create_marker_advice(folder)
+            ),
+        }
+    }
+
+    /// The `note` line `rocm runtimes uninstall` reports once the registry entry
+    /// is gone and the folder was kept, or `None` when there is nothing to say.
+    /// `NotEstablished` never gets here: the uninstall refuses it before
+    /// anything is removed ([`Self::uninstall_refusal`]).
+    pub(crate) fn kept_folder_note(self) -> Option<String> {
+        match self {
+            Self::Remove | Self::ReadOnly | Self::NotEstablished => None,
+            Self::ManifestMismatch => Some(
+                "local runtime manifest did not match the registry; the folder was left in \
+                 place to avoid deleting the wrong install"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Why `rocm storage remove-old-installs` leaves `runtime_key` alone, or
+    /// `None` when it removes it. Prune skips the runtime without touching its
+    /// registry entry, so re-running after creating the marker removes it
+    /// (`build_prune_plan_skips_an_unestablished_install_until_it_is_marked`).
+    pub(crate) fn prune_skip_reason(self, runtime_key: &str, folder: &Path) -> Option<String> {
+        match self {
+            Self::Remove => None,
+            Self::ReadOnly => Some(format!(
+                "{runtime_key}: ROCm CLI did not create this folder, so it is left in place"
+            )),
+            Self::ManifestMismatch => Some(format!(
+                "{runtime_key}: local runtime manifest did not match the registry, so it is left \
+                 in place"
+            )),
+            Self::NotEstablished => Some(format!(
+                "{runtime_key}: uninstalling it is refused, so it stays registered and its \
+                 folder {} is left in place ({NOT_ESTABLISHED_WHY}); {} and re-run",
+                folder.display(),
+                create_marker_advice(folder)
+            )),
+        }
+    }
+}
+
+/// The `uninstall:` line `rocm runtimes list` writes under a runtime that
+/// `rocm runtimes uninstall` would refuse, or `None` when it would not. Worded
+/// from `verdict`, the result of [`should_remove_runtime_install_root`] that
+/// the uninstall itself acts on: an `Err` stops the uninstall, and
+/// `NotEstablished` is refused ([`InstallRootDecision::uninstall_refusal`]).
+pub(crate) fn uninstall_refused_note(
+    verdict: &Result<InstallRootDecision>,
+    runtime_folder: &Path,
+) -> Option<String> {
+    match verdict {
+        Ok(InstallRootDecision::NotEstablished) => Some(format!(
+            "refused ({NOT_ESTABLISHED_WHY}); {} first",
+            create_marker_advice(runtime_folder)
+        )),
+        Ok(_) => None,
+        Err(error) => Some(format!("refused ({error:#})")),
+    }
+}
+
+/// The note `rocm storage report` writes under a Lemonade copy inside a
+/// runtime's folder, saying what `rocm runtimes uninstall` would do to that
+/// copy. Worded from `verdict`, the result of
+/// [`should_remove_runtime_install_root`] that the uninstall itself acts on, so
+/// the report cannot promise anything the uninstall then does differently: an
+/// `Err` stops the uninstall before anything is removed, and so does
+/// `NotEstablished`, for which it names the marker that makes the folder
+/// removable, as the uninstall's refusal does.
+pub(crate) fn lemonade_copy_note(
+    verdict: &Result<InstallRootDecision>,
+    runtime_folder: &Path,
+) -> String {
+    const COUNTED: &str = "also counted in that ROCm install's size above";
+    match verdict {
+        Ok(InstallRootDecision::Remove) => format!("{COUNTED}, and removed with it"),
+        Ok(InstallRootDecision::ReadOnly) => format!(
+            "{COUNTED}; ROCm CLI does not delete that install's folder (external or imported), \
+             so uninstalling it leaves this copy"
+        ),
+        Ok(InstallRootDecision::ManifestMismatch) => format!(
+            "{COUNTED}; that install's local runtime manifest does not match the registry, so \
+             uninstalling it leaves its folder, and this copy, in place"
+        ),
+        Ok(InstallRootDecision::NotEstablished) => format!(
+            "{COUNTED}; uninstalling that install is refused, so its folder, and this copy, \
+             stay ({NOT_ESTABLISHED_WHY}); {} first to have them removed with it",
+            create_marker_advice(runtime_folder)
+        ),
+        Err(error) => format!(
+            "{COUNTED}; uninstalling it is refused before anything is removed ({error:#}), so \
+             this copy stays"
+        ),
     }
 }
 
@@ -94,6 +257,20 @@ pub(crate) struct RuntimeUninstallPlan {
 impl RuntimeUninstallPlan {
     fn will_remove_install_root(&self) -> bool {
         self.install_root_decision.should_remove() && self.manifest.install_root.exists()
+    }
+
+    /// Fails with the refusal when this plan's decision refuses the uninstall
+    /// ([`InstallRootDecision::uninstall_refusal`]): `rocm runtimes uninstall`
+    /// calls it once the plan is printed, in a dry run too, and
+    /// [`apply_runtime_uninstall`] before it removes anything.
+    pub(crate) fn ensure_not_refused(&self) -> Result<()> {
+        match self
+            .install_root_decision
+            .uninstall_refusal(&self.manifest.runtime_key, &self.manifest.install_root)
+        {
+            Some(refusal) => bail!(refusal),
+            None => Ok(()),
+        }
     }
 }
 
@@ -138,15 +315,8 @@ pub(crate) fn print_runtime_uninstall_plan(plan: &RuntimeUninstallPlan) {
             plan.manifest.install_root.display()
         )
     } else {
-        match plan.install_root_decision {
-            InstallRootDecision::Remove => "not present, nothing to remove".to_owned(),
-            InstallRootDecision::ReadOnly => {
-                "left untouched (external/read-only runtime)".to_owned()
-            }
-            InstallRootDecision::ManifestMismatch => {
-                "left untouched (local runtime manifest did not match the registry)".to_owned()
-            }
-        }
+        plan.install_root_decision
+            .kept_folder_plan_text(&plan.manifest.install_root)
     };
 
     let mut report = cli_report::ActionReport::new("runtime uninstall plan")
@@ -181,7 +351,7 @@ pub(crate) fn plan_runtime_uninstall(
     let registry_path = runtime_manifest_path(paths, &manifest.runtime_key);
     let (was_active, clears_default_runtime) =
         active_and_default_state(config, &manifests, &manifest);
-    let install_root_decision = should_remove_runtime_install_root(&manifest)?;
+    let install_root_decision = should_remove_runtime_install_root(paths, &manifest)?;
     let holds_lemonade_tree =
         rocm_engine_lemonade::install_tree_dirs(&rocm_engine_lemonade::install_tree_root(
             paths,
@@ -300,6 +470,7 @@ pub(crate) fn apply_runtime_uninstall(
     config: &mut RocmCliConfig,
     plan: RuntimeUninstallPlan,
 ) -> Result<RuntimeUninstallResult> {
+    plan.ensure_not_refused()?;
     let RuntimeUninstallPlan {
         manifest,
         registry_path,
@@ -357,7 +528,7 @@ pub(crate) fn apply_runtime_uninstall(
         removed_install_root,
         lemonade_record,
         read_only: manifest.read_only,
-        manifest_mismatch: matches!(install_root_decision, InstallRootDecision::ManifestMismatch),
+        install_root_decision,
         was_active,
         default_runtime_cleared,
     })
@@ -441,7 +612,15 @@ fn forget_removed_runtime(
     Ok((was_active, clears_default_runtime))
 }
 
+/// Whether `rocm runtimes uninstall` (and `rocm storage remove-old-installs`,
+/// which delegates to it) deletes `manifest`'s install folder. An `Err` stops
+/// the uninstall before anything is removed, registry entry included. It is
+/// either a [`RuntimeFolderRefusal`] from [`runtime_folder_is_established_ours`]
+/// (a folder that is not a folder path, or is or resolves to a protected
+/// location), or a failure to read or parse the folder's own
+/// `.rocm-cli-runtime.json` ([`local_runtime_manifest_matches`]).
 pub(crate) fn should_remove_runtime_install_root(
+    paths: &AppPaths,
     manifest: &therock::InstalledRuntimeManifest,
 ) -> Result<InstallRootDecision> {
     if manifest.read_only || manifest.imported_from.is_some() {
@@ -450,8 +629,177 @@ pub(crate) fn should_remove_runtime_install_root(
     if !local_runtime_manifest_matches(manifest)? {
         return Ok(InstallRootDecision::ManifestMismatch);
     }
-    ensure_runtime_install_root_is_safe_to_remove(&manifest.install_root)?;
+    if !runtime_folder_is_established_ours(&manifest.install_root, &paths.data_dir)? {
+        return Ok(InstallRootDecision::NotEstablished);
+    }
     Ok(InstallRootDecision::Remove)
+}
+
+/// What a [`RuntimeFolderRefusal`] found the folder to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusedFolder {
+    /// Not a folder path at all: empty, or with no parent or no name.
+    NotAFolderPath,
+    /// A protected location ([`rocm_core::runtime_protected_location_on`]).
+    Protected(rocm_core::ProtectedLocation),
+}
+
+/// Why ROCm CLI never deletes a runtime folder, whatever marks it: the error
+/// [`runtime_folder_is_established_ours_on`] returns, typed so a caller that
+/// words its own refusal (`ensure_uv_venv` in `therock/python.rs`) matches it
+/// directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeFolderRefusal {
+    pub(crate) folder: PathBuf,
+    /// Where the folder resolves to, when that, not the folder as spelled, is
+    /// what is refused.
+    pub(crate) resolved: Option<PathBuf>,
+    pub(crate) what: RefusedFolder,
+}
+
+impl RuntimeFolderRefusal {
+    /// What the refused folder is, phrased to follow "because": "it is a
+    /// protected system location", "it resolves to /etc/x, which is ...".
+    pub(crate) fn because(&self) -> String {
+        let what = match self.what {
+            RefusedFolder::NotAFolderPath => "not a folder path",
+            RefusedFolder::Protected(why) => why.describe(),
+        };
+        match &self.resolved {
+            Some(real) => format!("it resolves to {}, which is {what}", real.display()),
+            None => format!("it is {what}"),
+        }
+    }
+}
+
+impl std::fmt::Display for RuntimeFolderRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.what == RefusedFolder::NotAFolderPath {
+            return write!(
+                f,
+                "refusing to remove unsafe runtime folder {}",
+                self.folder.display()
+            );
+        }
+        write!(
+            f,
+            "refusing to remove runtime folder {} because {}",
+            self.folder.display(),
+            self.because()
+        )
+    }
+}
+
+impl std::error::Error for RuntimeFolderRefusal {}
+
+/// How [`runtime_folder_is_established_ours_on`] reaches the host, injected so
+/// a test can judge Windows paths on any host and plant a fake filesystem.
+pub(crate) struct OwnershipProbe<'a> {
+    pub(crate) platform: rocm_core::RuntimePlatform,
+    pub(crate) home: Option<&'a Path>,
+    pub(crate) canonicalize: Canonicalize<'a>,
+    /// Whether a resolved folder holds ROCm CLI's marker as a regular file.
+    pub(crate) has_root_marker: &'a dyn Fn(&Path) -> bool,
+}
+
+/// [`runtime_folder_is_established_ours_on`] on this host.
+pub(crate) fn runtime_folder_is_established_ours(
+    folder: &Path,
+    data_dir: &Path,
+) -> std::result::Result<bool, RuntimeFolderRefusal> {
+    let home = rocm_core::runtime_home_dir();
+    runtime_folder_is_established_ours_on(
+        folder,
+        data_dir,
+        &OwnershipProbe {
+            platform: rocm_core::RuntimePlatform::current(),
+            home: home.as_deref(),
+            canonicalize: &rocm_core::canonicalize_for_compare,
+            has_root_marker: &is_root_marker,
+        },
+    )
+}
+
+/// Whether ROCm CLI may recursively delete `folder` as one of its own runtime
+/// folders: `Ok(true)` only when the folder really is (after resolving links,
+/// in the folder and in `<data_dir>/runtimes/{wheel|tarball}` alike)
+/// `<data_dir>/runtimes/{wheel|tarball}/<name>`, where ROCm CLI installs
+/// runtimes, or holds [`rocm_core::ROCM_CLI_ROOT_MARKER`] as a regular file,
+/// which ROCm CLI writes into an install folder it creates
+/// ([`rocm_core::create_marked_root`]). A folder that cannot be resolved is not
+/// established. The folder's own `.rocm-cli-runtime.json` is checked
+/// separately, by [`should_remove_runtime_install_root`].
+///
+/// `Err` when no marker or layout can make the folder removable: it is not a
+/// folder path, or it is (as spelled or as resolved) a protected location
+/// ([`rocm_core::runtime_protected_location_on`]).
+pub(crate) fn runtime_folder_is_established_ours_on(
+    folder: &Path,
+    data_dir: &Path,
+    probe: &OwnershipProbe<'_>,
+) -> std::result::Result<bool, RuntimeFolderRefusal> {
+    ensure_runtime_install_root_is_safe_to_remove_on(folder, probe.home, probe.platform)?;
+    let Ok(real) = (probe.canonicalize)(folder) else {
+        return Ok(false);
+    };
+    // The resolved folder is judged against the resolved home: where home is
+    // reached through a link (`/home` -> `/var/home`), the folder resolves under
+    // the link's target, which the spelled home does not contain.
+    let real_home = probe
+        .home
+        .map(|home| (probe.canonicalize)(home).unwrap_or_else(|_| home.to_path_buf()));
+    if let Some(why) =
+        rocm_core::runtime_protected_location_on(&real, real_home.as_deref(), probe.platform)
+    {
+        return Err(RuntimeFolderRefusal {
+            folder: folder.to_path_buf(),
+            resolved: Some(real),
+            what: RefusedFolder::Protected(why),
+        });
+    }
+    Ok(
+        is_managed_runtime_folder(&real, data_dir, real_home.as_deref(), probe)
+            || (probe.has_root_marker)(&real),
+    )
+}
+
+/// Whether the resolved `real` is one folder directly inside
+/// `<data_dir>/runtimes/wheel` or `<data_dir>/runtimes/tarball`, each format
+/// folder resolved too: where `runtimes` (or a format folder) is a link to
+/// another disk, installs record the link's target, and that target is still
+/// where ROCm CLI installs. A format folder that cannot be resolved holds no
+/// managed folder (a folder that exists cannot be inside one that does not),
+/// and neither does one that resolves to a protected location, such as the
+/// home folder itself, which would otherwise make every folder directly in it
+/// count as managed. `real` comes from the probe's `canonicalize`
+/// (`rocm_core::canonicalize_for_compare`, which is `Path::canonicalize`,
+/// outside tests), so its last component is a folder name, never `.` or `..`.
+fn is_managed_runtime_folder(
+    real: &Path,
+    data_dir: &Path,
+    real_home: Option<&Path>,
+    probe: &OwnershipProbe<'_>,
+) -> bool {
+    // Split by text rather than `Path::parent`, so a Windows path splits on
+    // either separator whatever host the rule is judged on.
+    let text = real.display().to_string();
+    let is_separator = |c: char| c == '/' || (probe.platform.is_windows() && c == '\\');
+    let trimmed = text.trim_end_matches(is_separator);
+    let Some(at) = trimmed.rfind(is_separator) else {
+        return false;
+    };
+    let parent = &trimmed[..at];
+    ["wheel", "tarball"].iter().any(|format| {
+        let Ok(real_format) = (probe.canonicalize)(&data_dir.join("runtimes").join(format)) else {
+            return false;
+        };
+        rocm_core::runtime_protected_location_on(&real_format, real_home, probe.platform).is_none()
+            && rocm_core::runtime_paths_equivalent_on(
+                Path::new(parent),
+                &real_format,
+                probe.platform,
+            )
+    })
 }
 
 fn local_runtime_manifest_matches(manifest: &therock::InstalledRuntimeManifest) -> Result<bool> {
@@ -468,7 +816,10 @@ fn local_runtime_manifest_matches(manifest: &therock::InstalledRuntimeManifest) 
         && paths_equivalent(&local.install_root, &manifest.install_root))
 }
 
-fn ensure_runtime_install_root_is_safe_to_remove(path: &Path) -> Result<()> {
+#[cfg(test)]
+fn ensure_runtime_install_root_is_safe_to_remove(
+    path: &Path,
+) -> std::result::Result<(), RuntimeFolderRefusal> {
     ensure_runtime_install_root_is_safe_to_remove_for_home(
         path,
         rocm_core::runtime_home_dir().as_deref(),
@@ -476,16 +827,26 @@ fn ensure_runtime_install_root_is_safe_to_remove(path: &Path) -> Result<()> {
 }
 
 /// [`ensure_runtime_install_root_is_safe_to_remove`] judged against `home`.
+#[cfg(test)]
 fn ensure_runtime_install_root_is_safe_to_remove_for_home(
     path: &Path,
     home: Option<&Path>,
-) -> Result<()> {
-    if path.as_os_str().is_empty() || path.parent().is_none() || path.file_name().is_none() {
-        bail!(
-            "refusing to remove unsafe runtime folder {}",
-            path.display()
-        );
-    }
+) -> std::result::Result<(), RuntimeFolderRefusal> {
+    ensure_runtime_install_root_is_safe_to_remove_on(
+        path,
+        home,
+        rocm_core::RuntimePlatform::current(),
+    )
+}
+
+/// Refuses `path`, as spelled, when it is unsafe to delete on `platform`. The
+/// protected locations are checked first, so `/` is refused as the top of the
+/// filesystem rather than as no folder path.
+fn ensure_runtime_install_root_is_safe_to_remove_on(
+    path: &Path,
+    home: Option<&Path>,
+    platform: rocm_core::RuntimePlatform,
+) -> std::result::Result<(), RuntimeFolderRefusal> {
     // Belt and braces: a hand-edited or corrupted registry entry could point
     // `install_root` at a protected system location while still carrying a
     // matching in-tree `.rocm-cli-runtime.json`, slipping past
@@ -493,12 +854,19 @@ fn ensure_runtime_install_root_is_safe_to_remove_for_home(
     // ever calling this function (see storage.rs); check it here too so the
     // runtime-folder rule (`rocm uninstall`'s own roots have their own) refuses
     // it for every caller, including a direct `runtimes uninstall <key>`.
-    if let Some(why) = rocm_core::runtime_protected_location_for_home(path, home) {
-        bail!(
-            "refusing to remove runtime folder {} because it is {}",
-            path.display(),
-            why.describe()
-        );
+    if let Some(why) = rocm_core::runtime_protected_location_on(path, home, platform) {
+        return Err(RuntimeFolderRefusal {
+            folder: path.to_path_buf(),
+            resolved: None,
+            what: RefusedFolder::Protected(why),
+        });
+    }
+    if path.as_os_str().is_empty() || path.parent().is_none() || path.file_name().is_none() {
+        return Err(RuntimeFolderRefusal {
+            folder: path.to_path_buf(),
+            resolved: None,
+            what: RefusedFolder::NotAFolderPath,
+        });
     }
     Ok(())
 }
@@ -859,16 +1227,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn runtime_uninstall_removes_rocm_cli_managed_custom_prefix_root() -> Result<()> {
-        let (root, paths) = test_paths("runtime-uninstall-prefix");
-        let mut manifest = write_test_pip_runtime(
-            &paths,
-            "release-pip-gfx120x-all-7-13-0",
-            "therock-release:gfx120X-all",
-            "7.13.0",
-            20,
-        )?;
+    /// A runtime ROCm CLI installed with `--prefix`: moved out of the data
+    /// folder to `<root>/user-chosen-prefix`, with its registry entry and
+    /// in-tree manifest rewritten to match, and no `.rocm-cli-root` marker.
+    fn relocate_runtime_to_prefix(
+        root: &Path,
+        paths: &AppPaths,
+        mut manifest: therock::InstalledRuntimeManifest,
+    ) -> Result<therock::InstalledRuntimeManifest> {
         let prefix_root = root.join("user-chosen-prefix");
         fs::rename(&manifest.install_root, &prefix_root)?;
         manifest.install_root = prefix_root.clone();
@@ -881,13 +1247,32 @@ mod tests {
             });
         manifest.python_executable = Some(python.display().to_string());
         fs::write(
-            runtime_manifest_path(&paths, &manifest.runtime_key),
+            runtime_manifest_path(paths, &manifest.runtime_key),
             serde_json::to_vec_pretty(&manifest)?,
         )?;
         fs::write(
             prefix_root.join(".rocm-cli-runtime.json"),
             serde_json::to_vec_pretty(&manifest)?,
         )?;
+        Ok(manifest)
+    }
+
+    /// A `--prefix` install carries the marker ROCm CLI writes into an install
+    /// folder it creates (`ensure_marked_uv_venv`, `prepare_tarball_install_root`),
+    /// and that marker is what lets uninstall remove it outside the data folder.
+    #[test]
+    fn runtime_uninstall_removes_rocm_cli_managed_custom_prefix_root() -> Result<()> {
+        let (root, paths) = test_paths("runtime-uninstall-prefix");
+        let manifest = write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx120x-all-7-13-0",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            20,
+        )?;
+        let manifest = relocate_runtime_to_prefix(&root, &paths, manifest)?;
+        let prefix_root = manifest.install_root.clone();
+        fs::write(prefix_root.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"")?;
         let mut config = RocmCliConfig::default();
 
         let removed = uninstall_runtime(&paths, &mut config, &manifest.runtime_key)?;
@@ -901,6 +1286,752 @@ mod tests {
 
         let _ = fs::remove_dir_all(root);
         Ok(())
+    }
+
+    /// After an SDK install with `--prefix`, that prefix is
+    /// `setup.therock_venv`, and `AppPaths::with_managed_root` makes it the
+    /// data folder (`finalize_successful_sdk_install`), which then holds the
+    /// registry too. The uninstall rule still establishes such a prefix when it
+    /// is marked, so the plan says it is removed and the uninstall removes it,
+    /// as before the rule required the marker. This pins only the uninstall;
+    /// it says nothing about rebuilding a venv in such a prefix.
+    #[test]
+    fn a_marked_prefix_that_became_the_data_folder_is_removed_with_its_runtime() -> Result<()> {
+        let (root, paths) = test_paths("runtime-uninstall-prefix-as-data");
+        let manifest = write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx120x-all-7-13-0",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            20,
+        )?;
+        let manifest = relocate_runtime_to_prefix(&root, &paths, manifest)?;
+        let prefix_root = manifest.install_root.clone();
+        fs::write(prefix_root.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"")?;
+        let paths = paths.with_managed_root(prefix_root.clone(), false);
+        assert_eq!(
+            paths.data_dir, prefix_root,
+            "the prefix is not the data folder"
+        );
+        let registry = runtime_manifest_path(&paths, &manifest.runtime_key);
+        fs::create_dir_all(registry.parent().expect("registry folder"))?;
+        fs::write(&registry, serde_json::to_vec_pretty(&manifest)?)?;
+        let mut config = RocmCliConfig::default();
+
+        let plan = plan_runtime_uninstall(&paths, &config, &manifest.runtime_key);
+        let removed = uninstall_runtime(&paths, &mut config, &manifest.runtime_key);
+        let prefix_kept = prefix_root.exists();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            plan?.install_root_decision,
+            InstallRootDecision::Remove,
+            "the plan does not remove the marked prefix"
+        );
+        assert_eq!(
+            removed?.removed_install_root.as_deref(),
+            Some(prefix_root.as_path())
+        );
+        assert!(!prefix_kept, "the prefix is still there");
+        Ok(())
+    }
+
+    /// The same `--prefix` runtime without the marker: its in-tree manifest
+    /// matches, but nothing shows the folder is ROCm CLI's. The plan (the dry
+    /// run's too) says the uninstall would be refused and names the marker that
+    /// would change that; uninstalling fails with a refusal naming the folder
+    /// and that marker, and keeps the registry entry and every file.
+    #[test]
+    fn runtime_uninstall_refuses_an_unestablished_folder_and_keeps_its_registration() -> Result<()>
+    {
+        let (root, paths) = test_paths("runtime-uninstall-unestablished");
+        let manifest = write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx120x-all-7-13-0",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            20,
+        )?;
+        let manifest = relocate_runtime_to_prefix(&root, &paths, manifest)?;
+        let folder = manifest.install_root.clone();
+        let marker = folder.join(rocm_core::ROCM_CLI_ROOT_MARKER);
+        // Settings that name the runtime, which a forgotten runtime would clear.
+        let mut config = RocmCliConfig {
+            active_runtime_key: Some(manifest.runtime_key.clone()),
+            default_runtime_id: Some(manifest.runtime_id.clone()),
+            ..RocmCliConfig::default()
+        };
+        config.save(&paths)?;
+        let config_before = fs::read(paths.config_path())?;
+
+        let plan = plan_runtime_uninstall(&paths, &config, &manifest.runtime_key)?;
+        let plan_text = plan
+            .install_root_decision
+            .kept_folder_plan_text(&plan.manifest.install_root);
+        let will_remove = plan.will_remove_install_root();
+        let plan_refusal = plan.ensure_not_refused().map_err(|err| format!("{err:#}"));
+        let removed = uninstall_runtime(&paths, &mut config, &manifest.runtime_key)
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"));
+        let files_kept = folder.join(".rocm-cli-runtime.json").is_file()
+            && manifest
+                .python_executable
+                .as_deref()
+                .is_some_and(|python| Path::new(python).is_file());
+        let registry_kept = runtime_manifest_path(&paths, &manifest.runtime_key).is_file();
+        let config_after = fs::read(paths.config_path())?;
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            plan.install_root_decision,
+            InstallRootDecision::NotEstablished
+        );
+        assert!(!will_remove);
+        assert_eq!(
+            plan_text,
+            format!(
+                "{} (uninstall would be refused: ROCm CLI cannot confirm it created this folder: \
+                 it removes only the runtime folders it installs in its own data folder and \
+                 folders holding a .rocm-cli-root file; if ROCm CLI created that folder, create \
+                 {} and re-run)",
+                folder.display(),
+                marker.display()
+            )
+        );
+        let refusal = format!(
+            "refusing to uninstall runtime {key}: its folder {} was left untouched and the \
+             runtime stays registered (ROCm CLI cannot confirm it created this folder: it \
+             removes only the runtime folders it installs in its own data folder and folders \
+             holding a .rocm-cli-root file); if ROCm CLI created that folder, create {} and \
+             re-run `rocm runtimes uninstall {key}`",
+            folder.display(),
+            marker.display(),
+            key = manifest.runtime_key
+        );
+        assert_eq!(plan_refusal, Err(refusal.clone()));
+        assert_eq!(removed, Err(refusal));
+        assert!(files_kept, "the unestablished folder's files were removed");
+        assert!(registry_kept, "the registry entry was removed");
+        assert_eq!(
+            config_after, config_before,
+            "the refused uninstall changed the settings"
+        );
+        Ok(())
+    }
+
+    /// The plan's advice for an unestablished folder is true: creating the
+    /// marker file it names, before uninstalling, makes uninstall remove the
+    /// folder.
+    #[test]
+    fn runtime_uninstall_removes_an_unestablished_folder_once_it_is_marked() -> Result<()> {
+        let (root, paths) = test_paths("runtime-uninstall-unestablished-marked");
+        let manifest = write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx120x-all-7-13-0",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            20,
+        )?;
+        let manifest = relocate_runtime_to_prefix(&root, &paths, manifest)?;
+        let folder = manifest.install_root.clone();
+        let mut config = RocmCliConfig::default();
+        let before = plan_runtime_uninstall(&paths, &config, &manifest.runtime_key)?;
+        let marker = folder.join(rocm_core::ROCM_CLI_ROOT_MARKER);
+        let advice_names_marker = before
+            .install_root_decision
+            .kept_folder_plan_text(&folder)
+            .contains(&format!("create {} and re-run", marker.display()));
+        let refused = uninstall_runtime(&paths, &mut config, &manifest.runtime_key)
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"));
+        fs::write(&marker, b"")?;
+
+        let removed = uninstall_runtime(&paths, &mut config, &manifest.runtime_key)?;
+        let folder_gone = !folder.exists();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            before.install_root_decision,
+            InstallRootDecision::NotEstablished
+        );
+        assert!(advice_names_marker);
+        assert!(
+            refused.as_ref().is_err_and(|err| err.contains(&format!(
+                "create {} and re-run `rocm runtimes uninstall {}`",
+                marker.display(),
+                manifest.runtime_key
+            ))),
+            "the refusal does not name the marker: {refused:?}"
+        );
+        assert_eq!(removed.install_root_decision, InstallRootDecision::Remove);
+        assert_eq!(
+            removed.removed_install_root.as_deref(),
+            Some(folder.as_path())
+        );
+        assert!(folder_gone, "the marked folder was not removed");
+        Ok(())
+    }
+
+    /// `rocm runtimes list` says which runtime `rocm runtimes uninstall` would
+    /// refuse, from the same decision: the `uninstall:` line appears under the
+    /// unestablished runtime (with the marker that clears it) and under no
+    /// other, the uninstall then refuses exactly that runtime, and once the
+    /// marker exists the line is gone.
+    #[test]
+    fn runtimes_list_names_the_uninstall_it_would_refuse() -> Result<()> {
+        let (root, paths) = test_paths("runtime-list-uninstall-refused");
+        let managed = write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx120x-all-7-14-0",
+            "therock-release:gfx120X-all",
+            "7.14.0",
+            30,
+        )?;
+        let elsewhere = write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx120x-all-7-13-0",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            20,
+        )?;
+        let elsewhere = relocate_runtime_to_prefix(&root, &paths, elsewhere)?;
+        let marker = elsewhere.install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER);
+        let config = RocmCliConfig::default();
+        let uninstall_lines = |text: &str| -> Vec<(String, String)> {
+            let mut key = String::new();
+            let mut lines = Vec::new();
+            for line in text.lines() {
+                if let Some(row) = line.split_whitespace().next()
+                    && line.contains(" runtime_id=")
+                {
+                    key = row.to_owned();
+                }
+                if let Some(note) = line.strip_prefix("      uninstall: ") {
+                    lines.push((key.clone(), note.to_owned()));
+                }
+            }
+            lines
+        };
+
+        let before = crate::runtimes_cmd::render_runtimes_text(&paths, &config)?;
+        let mut scratch = config.clone();
+        let refused = [&managed, &elsewhere].map(|manifest| {
+            let plan = plan_runtime_uninstall(&paths, &scratch, &manifest.runtime_key);
+            plan.is_ok_and(|plan| plan.ensure_not_refused().is_err())
+        });
+        fs::write(&marker, b"")?;
+        let after = crate::runtimes_cmd::render_runtimes_text(&paths, &config)?;
+        let removed = uninstall_runtime(&paths, &mut scratch, &elsewhere.runtime_key)
+            .map(|result| result.removed_install_root.is_some());
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            uninstall_lines(&before),
+            [(
+                elsewhere.runtime_key.clone(),
+                format!(
+                    "refused (ROCm CLI cannot confirm it created this folder: it removes only the \
+                     runtime folders it installs in its own data folder and folders holding a \
+                     .rocm-cli-root file); if ROCm CLI created that folder, create {} first",
+                    marker.display()
+                )
+            )],
+            "{before}"
+        );
+        assert_eq!(refused, [false, true]);
+        assert_eq!(uninstall_lines(&after), [], "{after}");
+        assert!(removed?, "the marked folder was not removed");
+        Ok(())
+    }
+
+    /// The marker counts only as a regular file. A directory by that name, or a
+    /// link (which whoever planted it could point at any file), establishes
+    /// nothing.
+    #[test]
+    fn a_marker_that_is_not_a_regular_file_establishes_nothing() -> Result<()> {
+        let (root, paths) = test_paths("runtime-ownership-marker-kinds");
+        let as_dir = root.join("marker-is-a-dir");
+        fs::create_dir_all(as_dir.join(rocm_core::ROCM_CLI_ROOT_MARKER))?;
+        fs::create_dir_all(&paths.data_dir)?;
+        let dir_marker = runtime_folder_is_established_ours(&as_dir, &paths.data_dir)?;
+        #[cfg(unix)]
+        let link_marker = {
+            let as_link = root.join("marker-is-a-link");
+            fs::create_dir_all(&as_link)?;
+            let target = root.join("some-file");
+            fs::write(&target, b"")?;
+            std::os::unix::fs::symlink(&target, as_link.join(rocm_core::ROCM_CLI_ROOT_MARKER))?;
+            runtime_folder_is_established_ours(&as_link, &paths.data_dir)?
+        };
+        let as_file = root.join("marker-is-a-file");
+        fs::create_dir_all(&as_file)?;
+        fs::write(as_file.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"")?;
+        let file_marker = runtime_folder_is_established_ours(&as_file, &paths.data_dir)?;
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            !dir_marker,
+            "a directory named like the marker was accepted"
+        );
+        #[cfg(unix)]
+        assert!(!link_marker, "a link named like the marker was accepted");
+        assert!(file_marker, "a regular marker file was not accepted");
+        Ok(())
+    }
+
+    /// Only a folder directly inside `runtimes/wheel` or `runtimes/tarball` is
+    /// the managed layout; its neighbours, its parents and a path that climbs
+    /// out of it are not.
+    #[test]
+    fn only_one_folder_inside_a_managed_format_folder_is_the_managed_layout() -> Result<()> {
+        let (root, paths) = test_paths("runtime-ownership-layout");
+        let runtimes = paths.data_dir.join("runtimes");
+        let elsewhere = root.join("elsewhere");
+        let cases = [
+            (runtimes.join("wheel").join("key"), true),
+            (runtimes.join("tarball").join("key"), true),
+            (runtimes.join("wheel"), false),
+            (runtimes.join("registry").join("x"), false),
+            (runtimes.join("wheel").join("a").join("b"), false),
+            (
+                runtimes
+                    .join("wheel")
+                    .join("..")
+                    .join("..")
+                    .join("..")
+                    .join("elsewhere"),
+                false,
+            ),
+        ];
+        fs::create_dir_all(&elsewhere)?;
+        let mut judged = Vec::new();
+        for (folder, _) in &cases {
+            fs::create_dir_all(folder)?;
+            judged.push(runtime_folder_is_established_ours(folder, &paths.data_dir)?);
+        }
+        let _ = fs::remove_dir_all(&root);
+
+        for ((folder, expected), got) in cases.iter().zip(judged) {
+            assert_eq!(got, *expected, "{}", folder.display());
+        }
+        Ok(())
+    }
+
+    /// A folder spelled inside the managed layout that is itself a link to a
+    /// folder elsewhere is judged by where it really is, so it is not the
+    /// managed layout.
+    #[test]
+    #[cfg(unix)]
+    fn a_managed_spelling_that_links_elsewhere_is_judged_by_its_real_location() -> Result<()> {
+        let (root, paths) = test_paths("runtime-ownership-linked-leaf");
+        let outside = root.join("outside").join("key");
+        fs::create_dir_all(&outside)?;
+        fs::create_dir_all(paths.data_dir.join("runtimes").join("wheel"))?;
+        let spelled = paths.data_dir.join("runtimes").join("wheel").join("key");
+        std::os::unix::fs::symlink(&outside, &spelled)?;
+        let judged = runtime_folder_is_established_ours(&spelled, &paths.data_dir)?;
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            !judged,
+            "a folder outside the data folder passed as managed"
+        );
+        Ok(())
+    }
+
+    /// Where the data folder's `runtimes` is a link to another disk (scenario
+    /// runtime-06), installs record the link's target. An unmarked runtime
+    /// recorded there is still in ROCm CLI's managed layout, so uninstalling it
+    /// removes its folder.
+    #[test]
+    #[cfg(unix)]
+    fn uninstall_removes_an_unmarked_runtime_under_a_linked_runtimes_folder() -> Result<()> {
+        let (root, paths) = test_paths("runtime-uninstall-linked-runtimes");
+        let manifest = write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx120x-all-7-13-0",
+            "therock-release:gfx120X-all",
+            "7.13.0",
+            20,
+        )?;
+        let other_disk = root.join("other-disk");
+        fs::create_dir_all(&other_disk)?;
+        let real_runtimes = other_disk.join("runtimes");
+        fs::rename(paths.data_dir.join("runtimes"), &real_runtimes)?;
+        std::os::unix::fs::symlink(&real_runtimes, paths.data_dir.join("runtimes"))?;
+        let folder = real_runtimes
+            .join("wheel")
+            .join(&manifest.runtime_key)
+            .canonicalize()?;
+        let manifest = therock::InstalledRuntimeManifest {
+            install_root: folder.clone(),
+            python_executable: Some(folder.join("bin").join("python").display().to_string()),
+            ..manifest
+        };
+        fs::write(
+            runtime_manifest_path(&paths, &manifest.runtime_key),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        fs::write(
+            folder.join(".rocm-cli-runtime.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        let unmarked = !folder.join(rocm_core::ROCM_CLI_ROOT_MARKER).exists();
+        let mut config = RocmCliConfig::default();
+
+        let removed = uninstall_runtime(&paths, &mut config, &manifest.runtime_key)?;
+        let folder_gone = !folder.exists();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(unmarked, "the runtime under test carries the marker");
+        assert_eq!(removed.install_root_decision, InstallRootDecision::Remove);
+        assert_eq!(
+            removed.removed_install_root.as_deref(),
+            Some(folder.as_path())
+        );
+        assert!(folder_gone, "the runtime folder was not removed");
+        Ok(())
+    }
+
+    /// The format folders are resolved before the comparison: a folder one
+    /// level inside the resolved `runtimes/wheel` is managed, one deeper is
+    /// not, and a format folder that cannot be resolved, or that resolves to
+    /// the home folder itself, makes no folder managed.
+    #[test]
+    fn the_managed_layout_is_judged_against_the_resolved_format_folder() {
+        let linux = rocm_core::RuntimePlatform::Linux;
+        let home = Path::new("/home/alice");
+        let data = Path::new("/home/alice/.local/share/rocm-cli");
+        let unmarked = |_: &Path| false;
+        let judge = |folder: &str, wheel_resolves_to: Option<&'static str>| {
+            let canonicalize = move |path: &Path| {
+                if path == data.join("runtimes").join("wheel") {
+                    wheel_resolves_to
+                        .map(PathBuf::from)
+                        .ok_or_else(|| std::io::Error::other("unresolvable"))
+                } else {
+                    Ok(path.to_path_buf())
+                }
+            };
+            runtime_folder_is_established_ours_on(
+                Path::new(folder),
+                data,
+                &OwnershipProbe {
+                    platform: linux,
+                    home: Some(home),
+                    canonicalize: &canonicalize,
+                    has_root_marker: &unmarked,
+                },
+            )
+            .unwrap()
+        };
+
+        assert!(judge(
+            "/mnt/disk/runtimes/wheel/key",
+            Some("/mnt/disk/runtimes/wheel")
+        ));
+        assert!(!judge(
+            "/mnt/disk/runtimes/wheel/key/sub",
+            Some("/mnt/disk/runtimes/wheel")
+        ));
+        assert!(!judge("/mnt/disk/runtimes/wheel/key", None));
+        assert!(!judge("/home/alice/Documents", Some("/home/alice")));
+        // On Linux a backslash is part of a folder name, not a separator, so
+        // this is one folder named `wheel\key` beside `wheel`, not inside it.
+        assert!(!judge(
+            r"/mnt/disk/runtimes/wheel\key",
+            Some("/mnt/disk/runtimes/wheel")
+        ));
+    }
+
+    /// The probe [`runtime_folder_is_established_ours_on`] is judged with in
+    /// the host-independent cases below: every path already resolved, and the
+    /// marker present or not as told.
+    fn probe<'a>(
+        platform: rocm_core::RuntimePlatform,
+        home: &'a Path,
+        marked: &'a dyn Fn(&Path) -> bool,
+    ) -> OwnershipProbe<'a> {
+        OwnershipProbe {
+            platform,
+            home: Some(home),
+            canonicalize: &|path: &Path| Ok(path.to_path_buf()),
+            has_root_marker: marked,
+        }
+    }
+
+    /// Where home is reached through a link (`/home/alice` resolving to
+    /// `/data/alice`, `C:\Users\Alice` to `D:\Alice`), the folder that contains
+    /// home as spelled is still refused as containing it, marker or not: the
+    /// spelled folder is judged against the spelled home. The canonicalizer
+    /// matches literal path text, so the case runs the same on every host.
+    #[test]
+    fn a_folder_containing_a_linked_home_is_refused_as_containing_it() {
+        let marked = |_: &Path| true;
+        let refusal = |platform, folder: &str, home: &str, link: &str, target: &str| {
+            runtime_folder_is_established_ours_on(
+                Path::new(folder),
+                Path::new(home),
+                &OwnershipProbe {
+                    platform,
+                    home: Some(Path::new(home)),
+                    canonicalize: &|path: &Path| {
+                        Ok(if path == Path::new(link) {
+                            PathBuf::from(target)
+                        } else {
+                            path.to_path_buf()
+                        })
+                    },
+                    has_root_marker: &marked,
+                },
+            )
+            .expect_err("a folder containing the linked home was not refused")
+            .to_string()
+        };
+
+        assert_eq!(
+            refusal(
+                rocm_core::RuntimePlatform::Linux,
+                "/home",
+                "/home/alice",
+                "/home/alice",
+                "/data/alice"
+            ),
+            "refusing to remove runtime folder /home because it is a folder that contains your \
+             home folder"
+        );
+        assert_eq!(
+            refusal(
+                rocm_core::RuntimePlatform::Windows,
+                r"C:\Users",
+                r"C:\Users\Alice",
+                r"C:\Users\Alice",
+                r"D:\Alice"
+            ),
+            r"refusing to remove runtime folder C:\Users because it is a folder that contains your home folder"
+        );
+    }
+
+    /// A folder that is home, or contains it, only once home is resolved: home
+    /// is reached through a link (`/home/alice` resolving to `/data/alice`,
+    /// `C:\Users\Alice` to `D:\Alice`) and the folder, spelled somewhere else
+    /// entirely, resolves to home's real location or above it. Judged against
+    /// the spelled home it would be neither, and marked, it would be removable;
+    /// judged against the resolved home it is refused. The canonicalizer
+    /// matches literal path text, so the case runs the same on every host.
+    #[test]
+    fn a_folder_resolving_to_a_linked_home_is_refused_as_home() {
+        let marked = |_: &Path| true;
+        let refusal = |platform, folder: &str, home: &str, links: [(&str, &str); 2]| {
+            runtime_folder_is_established_ours_on(
+                Path::new(folder),
+                Path::new("/elsewhere/rocm-cli"),
+                &OwnershipProbe {
+                    platform,
+                    home: Some(Path::new(home)),
+                    canonicalize: &|path: &Path| {
+                        Ok(links
+                            .iter()
+                            .find(|(link, _)| path == Path::new(link))
+                            .map_or_else(
+                                || path.to_path_buf(),
+                                |(_, target)| PathBuf::from(*target),
+                            ))
+                    },
+                    has_root_marker: &marked,
+                },
+            )
+            .map_err(|refusal| refusal.to_string())
+        };
+        let linux = rocm_core::RuntimePlatform::Linux;
+        let windows = rocm_core::RuntimePlatform::Windows;
+        let linux_home = ("/home/alice", "/data/alice");
+        let windows_home = (r"C:\Users\Alice", r"D:\Alice");
+
+        assert_eq!(
+            refusal(
+                linux,
+                "/mnt/link",
+                "/home/alice",
+                [linux_home, ("/mnt/link", "/data/alice")]
+            ),
+            Err(
+                "refusing to remove runtime folder /mnt/link because it resolves to /data/alice, \
+                 which is your home folder"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            refusal(
+                linux,
+                "/mnt/up",
+                "/home/alice",
+                [linux_home, ("/mnt/up", "/data")]
+            ),
+            Err(
+                "refusing to remove runtime folder /mnt/up because it resolves to /data, which \
+                 is a folder that contains your home folder"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            refusal(
+                windows,
+                r"E:\link",
+                r"C:\Users\Alice",
+                [windows_home, (r"E:\link", r"D:\Alice")]
+            ),
+            Err(r"refusing to remove runtime folder E:\link because it resolves to D:\Alice, which is your home folder".to_owned())
+        );
+    }
+
+    /// A path that names no folder is refused as such, by the rule and in its
+    /// own words: `ensure_uv_venv` words its refusal from `because`, and
+    /// `rocm runtimes uninstall` prints the `Display` form.
+    #[test]
+    fn a_path_naming_no_folder_is_refused_as_not_a_folder_path() {
+        let refusal = runtime_folder_is_established_ours_on(
+            Path::new("rocm-sdk/.."),
+            Path::new("/home/alice/.local/share/rocm-cli"),
+            &OwnershipProbe {
+                platform: rocm_core::RuntimePlatform::Linux,
+                home: Some(Path::new("/home/alice")),
+                canonicalize: &|path: &Path| Ok(path.to_path_buf()),
+                has_root_marker: &|_: &Path| true,
+            },
+        )
+        .expect_err("a path naming no folder was not refused");
+
+        assert_eq!(refusal.what, RefusedFolder::NotAFolderPath);
+        assert_eq!(refusal.because(), "it is not a folder path");
+        assert_eq!(
+            refusal.to_string(),
+            "refusing to remove unsafe runtime folder rocm-sdk/.."
+        );
+    }
+
+    /// Windows paths, judged on any host: an unmarked folder on another drive is
+    /// not established (a list of forbidden places allowed it), the same folder
+    /// marked is, the managed layout matches whatever letter case and
+    /// separator (`/` or `\`) the folders are spelled in, and a marked folder
+    /// in a system location is refused outright.
+    #[test]
+    fn windows_folders_are_established_only_by_layout_or_marker() {
+        let windows = rocm_core::RuntimePlatform::Windows;
+        let home = Path::new(r"C:\Users\alice");
+        let data = Path::new(r"C:\Users\Alice\AppData\Local\rocm-cli\data");
+        let unmarked = |_: &Path| false;
+        let marked = |_: &Path| true;
+
+        let other_drive = runtime_folder_is_established_ours_on(
+            Path::new(r"D:\x"),
+            data,
+            &probe(windows, home, &unmarked),
+        );
+        let other_drive_marked = runtime_folder_is_established_ours_on(
+            Path::new(r"D:\x"),
+            data,
+            &probe(windows, home, &marked),
+        );
+        let case_folded = runtime_folder_is_established_ours_on(
+            Path::new("c:/users/alice/appdata/local/rocm-cli/data/runtimes/wheel/key"),
+            data,
+            &probe(windows, home, &unmarked),
+        );
+        let backslashed = runtime_folder_is_established_ours_on(
+            Path::new(r"C:\Users\Alice\AppData\Local\rocm-cli\data\runtimes\wheel\key"),
+            data,
+            &probe(windows, home, &unmarked),
+        );
+        let case_folded_too_deep = runtime_folder_is_established_ours_on(
+            Path::new("c:/users/alice/appdata/local/rocm-cli/data/runtimes/wheel/key/sub"),
+            data,
+            &probe(windows, home, &unmarked),
+        );
+        let system = runtime_folder_is_established_ours_on(
+            Path::new(r"C:\Windows\rocm-cli-runtime"),
+            data,
+            &probe(windows, home, &marked),
+        );
+
+        assert!(!other_drive.unwrap(), "an unmarked D:\\x was established");
+        assert!(
+            other_drive_marked.unwrap(),
+            "a marked D:\\x was not established"
+        );
+        assert!(
+            case_folded.unwrap(),
+            "the case-folded managed layout was not matched"
+        );
+        assert!(
+            backslashed.unwrap(),
+            "the managed layout spelled with backslashes was not matched"
+        );
+        assert!(!case_folded_too_deep.unwrap());
+        let err = system.expect_err("a marked folder in C:\\Windows must be refused");
+        assert!(
+            err.to_string().contains("protected system location"),
+            "{err}"
+        );
+    }
+
+    /// The protected locations stay a floor under the marker: a marked folder
+    /// inside one, as spelled or as resolved, is refused, and a folder that
+    /// cannot be resolved is not established whatever its marker says.
+    #[test]
+    fn a_marker_never_opens_a_protected_or_unresolvable_folder() {
+        let linux = rocm_core::RuntimePlatform::Linux;
+        let home = Path::new("/home/alice");
+        let data = Path::new("/home/alice/.local/share/rocm-cli");
+        let marked = |_: &Path| true;
+
+        let spelled = runtime_folder_is_established_ours_on(
+            Path::new("/usr/rocm-cli-runtime"),
+            data,
+            &probe(linux, home, &marked),
+        );
+        let resolved = runtime_folder_is_established_ours_on(
+            Path::new("/home/alice/link"),
+            data,
+            &OwnershipProbe {
+                platform: linux,
+                home: Some(home),
+                canonicalize: &|path: &Path| {
+                    Ok(if path == Path::new("/home/alice/link") {
+                        PathBuf::from("/etc/rocm-cli-runtime")
+                    } else {
+                        path.to_path_buf()
+                    })
+                },
+                has_root_marker: &marked,
+            },
+        );
+        let unresolvable = runtime_folder_is_established_ours_on(
+            Path::new("/home/alice/gone"),
+            data,
+            &OwnershipProbe {
+                platform: linux,
+                home: Some(home),
+                canonicalize: &|_: &Path| Err(std::io::Error::other("unresolvable")),
+                has_root_marker: &marked,
+            },
+        );
+
+        let err = spelled.expect_err("a marked folder in /usr must be refused");
+        assert!(
+            err.to_string().contains("protected system location"),
+            "{err}"
+        );
+        let err = resolved.expect_err("a marked folder resolving into /etc must be refused");
+        assert_eq!(
+            err.to_string(),
+            "refusing to remove runtime folder /home/alice/link because it resolves to \
+             /etc/rocm-cli-runtime, which is a protected system location"
+        );
+        assert!(
+            !unresolvable.unwrap(),
+            "an unresolvable folder was established"
+        );
     }
 
     #[test]
@@ -918,7 +2049,10 @@ mod tests {
 
         let removed = uninstall_runtime(&paths, &mut config, &manifest.runtime_key)?;
 
-        assert!(removed.manifest_mismatch);
+        assert_eq!(
+            removed.install_root_decision,
+            InstallRootDecision::ManifestMismatch
+        );
         assert!(!removed.read_only);
         assert_eq!(removed.removed_install_root, None);
         assert!(manifest.install_root.exists());

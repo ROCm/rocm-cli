@@ -43,8 +43,8 @@ pub(crate) use self::probe::{
 use self::process::{extract_tarball_and_discard_archive, progress_line, run_uv_progress_command};
 pub(crate) use self::python::NEXT_MANAGED_PYTHON_VERSION;
 use self::python::{
-    ensure_marked_uv_venv, managed_python_version, python_for_install, python_requirement,
-    python_requirement_for_version,
+    InstallRootChoice, ensure_marked_uv_venv, managed_python_version, python_for_install,
+    python_requirement, python_requirement_for_version,
 };
 use self::resolve::{
     AggregateDeviceTarget, PipRuntimePlan, canonical_auto_select_needs_next_python,
@@ -481,6 +481,7 @@ fn install_wheel_runtime(
         resolution.latest_version, resolution.family
     ));
     let runtime_key = wheel_runtime_key(channel, &resolution.latest_version, &wheel_composition);
+    let chosen_by = InstallRootChoice::of(prefix.as_ref());
     let install_root = resolved_install_root(paths, "wheel", &runtime_key, prefix);
     let manifest_path = runtime_manifest_path(paths, &runtime_key);
 
@@ -629,128 +630,139 @@ fn install_wheel_runtime(
         }
     }
 
-    let uv = ensure_uv_binary(paths)?;
-    fs::create_dir_all(
-        install_root
-            .parent()
-            .context("runtime install root has no parent directory")?,
-    )?;
-    progress_line(format!(
-        "Creating Python environment at {}.",
-        install_root.display()
-    ));
-    ensure_marked_uv_venv(paths, &uv, &python_launcher.executable, &install_root)?;
-    let env_python = venv_python_path(&install_root);
-    // `ensure_uv_venv` recreates an environment built for another interpreter, and
-    // the recreated one holds no torch. Asked again, so that case installs the
-    // full stack instead of leaving the runtime without torch.
-    let kept = planned_kept.clone().filter(|_| {
-        kept_torch::kept_torch_stack(true, || kept_torch::installed_torch_stack(&env_python))
-            .is_some()
-    });
-    if let Some(kept) = &kept {
+    // Marked only once the install has succeeded, and only when the folder
+    // already existed with nothing in it (`marking_an_empty_install_root`).
+    marking_an_empty_install_root(&install_root, || {
+        let uv = ensure_uv_binary(paths)?;
+        fs::create_dir_all(
+            install_root
+                .parent()
+                .context("runtime install root has no parent directory")?,
+        )?;
         progress_line(format!(
-            "ROCM_CLI_DISABLE_TORCH_ALIGNMENT is set: keeping the torch this runtime already holds ({}).",
-            kept.describe()
+            "Creating Python environment at {}.",
+            install_root.display()
         ));
-    }
-    if let Some(line) = kept_torch::install_line(planned_kept.as_ref(), kept.as_ref()) {
-        let _ = writeln!(output, "{line}");
-    }
-    let install_specs = kept_torch::install_specs(&wheel_composition.package_specs, kept.as_ref());
+        ensure_marked_uv_venv(
+            paths,
+            &uv,
+            &python_launcher.executable,
+            &install_root,
+            chosen_by,
+        )?;
+        let env_python = venv_python_path(&install_root);
+        // `ensure_uv_venv` recreates an environment built for another interpreter, and
+        // the recreated one holds no torch. Asked again, so that case installs the
+        // full stack instead of leaving the runtime without torch.
+        let kept = planned_kept.clone().filter(|_| {
+            kept_torch::kept_torch_stack(true, || kept_torch::installed_torch_stack(&env_python))
+                .is_some()
+        });
+        if let Some(kept) = &kept {
+            progress_line(format!(
+                "ROCM_CLI_DISABLE_TORCH_ALIGNMENT is set: keeping the torch this runtime already holds ({}).",
+                kept.describe()
+            ));
+        }
+        if let Some(line) = kept_torch::install_line(planned_kept.as_ref(), kept.as_ref()) {
+            let _ = writeln!(output, "{line}");
+        }
+        let install_specs =
+            kept_torch::install_specs(&wheel_composition.package_specs, kept.as_ref());
 
-    progress_line(format!(
-        "Installing {} from {}",
-        install_specs.join(" "),
-        resolution.index_url
-    ));
-    let mut install_args = uv_pip_install_base(&env_python);
-    install_args.extend(["--index-url".to_owned(), resolution.index_url.clone()]);
-    if matches!(channel, TheRockChannel::Nightly) {
-        install_args.extend(["--prerelease".to_owned(), "allow".to_owned()]);
-    }
-    install_args.extend(install_specs.iter().cloned());
-    run_uv_progress_command(
-        paths,
-        &uv,
-        install_args
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice(),
-        // Read back out of the specs `uv` is being handed on this very call
-        // rather than off `include_devel` a second time, so the line a user
-        // watches cannot name a toolchain the install is not requesting.
-        if wheel_composition_includes_devel(Some(&wheel_composition)).unwrap_or(include_devel) {
-            "install TheRock SDK with the compiler toolchain, torch stack, and resolved dependencies"
-        } else {
-            "install TheRock SDK, torch stack, and resolved dependencies"
-        },
-    )?;
+        progress_line(format!(
+            "Installing {} from {}",
+            install_specs.join(" "),
+            resolution.index_url
+        ));
+        let mut install_args = uv_pip_install_base(&env_python);
+        install_args.extend(["--index-url".to_owned(), resolution.index_url.clone()]);
+        if matches!(channel, TheRockChannel::Nightly) {
+            install_args.extend(["--prerelease".to_owned(), "allow".to_owned()]);
+        }
+        install_args.extend(install_specs.iter().cloned());
+        run_uv_progress_command(
+            paths,
+            &uv,
+            install_args
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            // Read back out of the specs `uv` is being handed on this very call
+            // rather than off `include_devel` a second time, so the line a user
+            // watches cannot name a toolchain the install is not requesting.
+            if wheel_composition_includes_devel(Some(&wheel_composition)).unwrap_or(include_devel) {
+                "install TheRock SDK with the compiler toolchain, torch stack, and resolved dependencies"
+            } else {
+                "install TheRock SDK, torch stack, and resolved dependencies"
+            },
+        )?;
 
-    progress_line("Checking the installed ROCm SDK...");
-    let rocm_sdk_probe =
-        probe_rocm_sdk_runtime_for_target(&env_python, Some(device_target.as_str()))
-            .context("TheRock packages did not expose a usable rocm_sdk runtime")?;
-    validate_rocm_sdk_runtime_probe(&rocm_sdk_probe)?;
-    report_runtime_librocdxg_link(&mut output, &rocm_sdk_probe);
-    let installed_version = rocm_sdk_probe
-        .rocm_sdk_version
-        .clone()
-        .unwrap_or_else(|| resolution.latest_version.clone());
-    let manifest = InstalledRuntimeManifest {
-        runtime_key: runtime_key.clone(),
-        runtime_id: format!("therock-{}:{}", channel.as_str(), resolution.family),
-        channel: channel.as_str().to_owned(),
-        format: "wheel".to_owned(),
-        family: resolution.family.clone(),
-        family_source: resolution.family_source.clone(),
-        version: installed_version.clone(),
-        install_root: install_root.clone(),
-        selected_artifact_url: resolution.index_url.clone(),
-        source_layout_generation: Some(resolution.layout.generation().to_owned()),
-        index_url: Some(resolution.index_url.clone()),
-        tarball_file_name: None,
-        python_launcher: Some(python_launcher.executable.display().to_string()),
-        python_executable: Some(env_python.display().to_string()),
-        pip_cache_dir: None,
-        rocm_sdk: Some(rocm_sdk_probe.clone()),
-        sdk_torch: Some(resolution.package_versions.torch.clone()),
-        wheel_composition: Some(wheel_composition),
-        read_only: false,
-        imported_from: None,
-        devel: include_devel,
-        installed_at_unix_ms: unix_time_millis(),
-    };
-    write_runtime_manifest(paths, &manifest, ManifestOverwrite::Replace)?;
+        progress_line("Checking the installed ROCm SDK...");
+        let rocm_sdk_probe =
+            probe_rocm_sdk_runtime_for_target(&env_python, Some(device_target.as_str()))
+                .context("TheRock packages did not expose a usable rocm_sdk runtime")?;
+        validate_rocm_sdk_runtime_probe(&rocm_sdk_probe)?;
+        report_runtime_librocdxg_link(&mut output, &rocm_sdk_probe);
+        let installed_version = rocm_sdk_probe
+            .rocm_sdk_version
+            .clone()
+            .unwrap_or_else(|| resolution.latest_version.clone());
+        let manifest = InstalledRuntimeManifest {
+            runtime_key: runtime_key.clone(),
+            runtime_id: format!("therock-{}:{}", channel.as_str(), resolution.family),
+            channel: channel.as_str().to_owned(),
+            format: "wheel".to_owned(),
+            family: resolution.family.clone(),
+            family_source: resolution.family_source.clone(),
+            version: installed_version.clone(),
+            install_root: install_root.clone(),
+            selected_artifact_url: resolution.index_url.clone(),
+            source_layout_generation: Some(resolution.layout.generation().to_owned()),
+            index_url: Some(resolution.index_url.clone()),
+            tarball_file_name: None,
+            python_launcher: Some(python_launcher.executable.display().to_string()),
+            python_executable: Some(env_python.display().to_string()),
+            pip_cache_dir: None,
+            rocm_sdk: Some(rocm_sdk_probe.clone()),
+            sdk_torch: Some(resolution.package_versions.torch.clone()),
+            wheel_composition: Some(wheel_composition),
+            read_only: false,
+            imported_from: None,
+            devel: include_devel,
+            installed_at_unix_ms: unix_time_millis(),
+        };
+        write_runtime_manifest(paths, &manifest, ManifestOverwrite::Replace)?;
 
-    let _ = writeln!(
-        output,
-        "  installed_version: {}",
-        runtime_version_display(&installed_version)
-    );
-    let _ = writeln!(output, "  python_executable: {}", env_python.display());
-    if let Some(site_packages) = rocm_sdk_probe.site_packages.as_ref() {
-        let _ = writeln!(output, "  site_packages: {}", site_packages.display());
-    }
-    if let Some(root_path) = rocm_sdk_probe.root_path.as_ref() {
-        let _ = writeln!(output, "  rocm_sdk_root: {}", root_path.display());
-    }
-    if let Some(bin_path) = rocm_sdk_probe.bin_path.as_ref() {
-        let _ = writeln!(output, "  rocm_sdk_bin: {}", bin_path.display());
-    }
-    if let Some(version) = rocm_sdk_probe.rocm_sdk_version.as_deref() {
         let _ = writeln!(
             output,
-            "  rocm_sdk_version: {}",
-            runtime_version_display(version)
+            "  installed_version: {}",
+            runtime_version_display(&installed_version)
         );
-    }
-    if let Some(target_family) = rocm_sdk_probe.resolved_target_family.as_deref() {
-        let _ = writeln!(output, "  rocm_sdk_target_family: {target_family}");
-    }
-    let _ = writeln!(output, "  manifest: {}", manifest_path.display());
-    Ok(SdkInstallResult::installed(output))
+        let _ = writeln!(output, "  python_executable: {}", env_python.display());
+        if let Some(site_packages) = rocm_sdk_probe.site_packages.as_ref() {
+            let _ = writeln!(output, "  site_packages: {}", site_packages.display());
+        }
+        if let Some(root_path) = rocm_sdk_probe.root_path.as_ref() {
+            let _ = writeln!(output, "  rocm_sdk_root: {}", root_path.display());
+        }
+        if let Some(bin_path) = rocm_sdk_probe.bin_path.as_ref() {
+            let _ = writeln!(output, "  rocm_sdk_bin: {}", bin_path.display());
+        }
+        if let Some(version) = rocm_sdk_probe.rocm_sdk_version.as_deref() {
+            let _ = writeln!(
+                output,
+                "  rocm_sdk_version: {}",
+                runtime_version_display(version)
+            );
+        }
+        if let Some(target_family) = rocm_sdk_probe.resolved_target_family.as_deref() {
+            let _ = writeln!(output, "  rocm_sdk_target_family: {target_family}");
+        }
+        let _ = writeln!(output, "  manifest: {}", manifest_path.display());
+        Ok(SdkInstallResult::installed(output))
+    })
 }
 
 /// On WSL the runtime's HSA runtime opens `librocdxg.so`, which the wheel does
@@ -998,58 +1010,64 @@ fn install_tarball_runtime(
         }
     }
 
-    prepare_tarball_install_root(paths, &install_root)?;
+    // Marked only once the install has succeeded, and only when the folder
+    // already existed with nothing in it (`marking_an_empty_install_root`).
+    marking_an_empty_install_root(&install_root, || {
+        prepare_tarball_install_root(paths, &install_root)?;
 
-    if let Some(warning) = preflight_tarball_space(&artifact.url, &cache_path, &install_root)? {
-        let _ = writeln!(output, "  {warning}");
-    }
+        if let Some(warning) = preflight_tarball_space(&artifact.url, &cache_path, &install_root)? {
+            let _ = writeln!(output, "  {warning}");
+        }
 
-    let download_label = format!("Downloading {}…", artifact.file_name);
-    let spinner = crate::cli_progress::AnimatedSpinner::start(download_label.clone());
-    let download_result = download_file(&artifact.url, &cache_path, &mut |bytes, total| {
-        spinner.set_progress(&download_label, bytes, total);
-    });
-    drop(spinner);
-    download_result?;
+        let download_label = format!("Downloading {}…", artifact.file_name);
+        let spinner = crate::cli_progress::AnimatedSpinner::start(download_label.clone());
+        let download_result = download_file(&artifact.url, &cache_path, &mut |bytes, total| {
+            spinner.set_progress(&download_label, bytes, total);
+        });
+        drop(spinner);
+        download_result?;
 
-    let extract_spinner =
-        crate::cli_progress::AnimatedSpinner::start(format!("Extracting {}…", artifact.file_name));
-    let extract_result = extract_tarball_and_discard_archive(&cache_path, &install_root);
-    drop(extract_spinner);
-    if let Some(cleanup_warning) = extract_result? {
-        progress_line(cleanup_warning);
-    }
+        let extract_spinner = crate::cli_progress::AnimatedSpinner::start(format!(
+            "Extracting {}…",
+            artifact.file_name
+        ));
+        let extract_result = extract_tarball_and_discard_archive(&cache_path, &install_root);
+        drop(extract_spinner);
+        if let Some(cleanup_warning) = extract_result? {
+            progress_line(cleanup_warning);
+        }
 
-    let manifest = InstalledRuntimeManifest {
-        runtime_key: runtime_key.clone(),
-        runtime_id: format!("therock-{}:{}", channel.as_str(), artifact.family),
-        channel: channel.as_str().to_owned(),
-        format: "tarball".to_owned(),
-        family: artifact.family.clone(),
-        family_source: artifact.family_source.clone(),
-        version: artifact.version.clone(),
-        install_root: install_root.clone(),
-        selected_artifact_url: artifact.url.clone(),
-        source_layout_generation: Some(artifact.layout.generation().to_owned()),
-        index_url: None,
-        tarball_file_name: Some(artifact.file_name.clone()),
-        python_launcher: None,
-        python_executable: None,
-        pip_cache_dir: None,
-        rocm_sdk: None,
-        sdk_torch: None,
-        wheel_composition: None,
-        read_only: false,
-        imported_from: None,
-        // Tarball artifacts ship the whole SDK; the extra is a wheel concept.
-        devel: true,
-        installed_at_unix_ms: unix_time_millis(),
-    };
-    write_runtime_manifest(paths, &manifest, ManifestOverwrite::Replace)?;
+        let manifest = InstalledRuntimeManifest {
+            runtime_key: runtime_key.clone(),
+            runtime_id: format!("therock-{}:{}", channel.as_str(), artifact.family),
+            channel: channel.as_str().to_owned(),
+            format: "tarball".to_owned(),
+            family: artifact.family.clone(),
+            family_source: artifact.family_source.clone(),
+            version: artifact.version.clone(),
+            install_root: install_root.clone(),
+            selected_artifact_url: artifact.url.clone(),
+            source_layout_generation: Some(artifact.layout.generation().to_owned()),
+            index_url: None,
+            tarball_file_name: Some(artifact.file_name.clone()),
+            python_launcher: None,
+            python_executable: None,
+            pip_cache_dir: None,
+            rocm_sdk: None,
+            sdk_torch: None,
+            wheel_composition: None,
+            read_only: false,
+            imported_from: None,
+            // Tarball artifacts ship the whole SDK; the extra is a wheel concept.
+            devel: true,
+            installed_at_unix_ms: unix_time_millis(),
+        };
+        write_runtime_manifest(paths, &manifest, ManifestOverwrite::Replace)?;
 
-    let _ = writeln!(output, "  extracted: {}", install_root.display());
-    let _ = writeln!(output, "  manifest: {}", manifest_path.display());
-    Ok(SdkInstallResult::installed(output))
+        let _ = writeln!(output, "  extracted: {}", install_root.display());
+        let _ = writeln!(output, "  manifest: {}", manifest_path.display());
+        Ok(SdkInstallResult::installed(output))
+    })
 }
 
 /// Identify a wheel runtime by channel, version, AND the exact composition it
@@ -1145,6 +1163,26 @@ fn resolved_install_root(
 ) -> PathBuf {
     let requested = prefix.unwrap_or_else(|| managed_runtime_root(paths, format, runtime_key));
     rocm_core::resolve_path_through_symlinks(&requested)
+}
+
+/// Runs an SDK install into `install_root` and, once it has succeeded, marks
+/// the folder as ROCm CLI's own when it already existed and held nothing at
+/// all, dot-entries included, before the install started: an SDK `--prefix`
+/// the user made empty for it. Observed before `install` writes anything, so
+/// what the install puts there cannot make the folder look empty or not; a
+/// folder the install creates is marked as it is created instead
+/// ([`rocm_core::create_marked_root`]), and one that held anything, or a
+/// failed install, is never marked here.
+fn marking_an_empty_install_root<T>(
+    install_root: &Path,
+    install: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let was_empty = fs::read_dir(install_root).is_ok_and(|mut entries| entries.next().is_none());
+    let installed = install()?;
+    if was_empty && !install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file() {
+        rocm_core::mark_root(install_root);
+    }
+    Ok(installed)
 }
 
 /// The folders a tarball install writes to before it downloads: the TheRock
@@ -1878,9 +1916,11 @@ mod tests {
         );
     }
 
-    /// A tarball install marks the install folder as ROCm CLI's own when it
-    /// creates it, so `rocm uninstall` may remove it later, and leaves an
-    /// existing empty folder unmarked.
+    /// Preparing a tarball install marks the install folder as ROCm CLI's own
+    /// when it creates it, so `rocm uninstall` may remove it later, and leaves
+    /// an existing empty folder unmarked: that one is marked only once the
+    /// install succeeds
+    /// (`an_empty_existing_install_root_is_marked_only_after_the_install_succeeds`).
     #[test]
     fn a_tarball_install_marks_the_install_folder_it_creates_and_not_an_existing_one() {
         let base = tempfile::tempdir().expect("scratch dir");
@@ -1904,6 +1944,51 @@ mod tests {
             !existing.join(rocm_core::ROCM_CLI_ROOT_MARKER).exists(),
             "an existing install folder was marked"
         );
+    }
+
+    /// An install folder that already existed with nothing in it is marked
+    /// once the install succeeds, even though the install then filled it;
+    /// after a failed install it stays unmarked, and so does a folder that
+    /// held anything before, a dot-entry included, or one that did not exist
+    /// (the install marks that one itself as it creates it).
+    #[test]
+    fn an_empty_existing_install_root_is_marked_only_after_the_install_succeeds() {
+        let base = tempfile::tempdir().expect("scratch dir");
+        let marked = |dir: &Path| dir.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
+        let fill = |dir: &Path| -> Result<()> {
+            fs::create_dir_all(dir.join("bin"))?;
+            fs::write(dir.join("bin").join("python"), b"")?;
+            Ok(())
+        };
+
+        let empty = base.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let installed = marking_an_empty_install_root(&empty, || fill(&empty));
+
+        let failed = base.path().join("failed");
+        fs::create_dir(&failed).unwrap();
+        let failure = marking_an_empty_install_root(&failed, || -> Result<()> {
+            fill(&failed)?;
+            bail!("the install failed")
+        });
+
+        let dotted = base.path().join("dotted");
+        fs::create_dir(&dotted).unwrap();
+        fs::write(dotted.join(".keep"), b"").unwrap();
+        marking_an_empty_install_root(&dotted, || fill(&dotted)).unwrap();
+
+        let absent = base.path().join("absent");
+        marking_an_empty_install_root(&absent, || fill(&absent)).unwrap();
+
+        installed.expect("the install's own result was not returned");
+        assert!(marked(&empty), "the empty existing folder was not marked");
+        assert_eq!(
+            failure.map_err(|err| err.to_string()),
+            Err("the install failed".to_owned())
+        );
+        assert!(!marked(&failed), "a failed install marked the folder");
+        assert!(!marked(&dotted), "a folder holding a dot-entry was marked");
+        assert!(!marked(&absent), "a folder that did not exist was marked");
     }
 
     /// The extraction guard refuses a root that holds a payload and says so, and

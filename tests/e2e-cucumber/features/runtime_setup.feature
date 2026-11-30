@@ -760,3 +760,26 @@ Feature: Runtime configuration
     When the user installs the Lemonade engine
     Then the install reuses Lemonade's pinned backend without trying the alignment again
     And the user is told the alignment failed and how to try it again
+
+  # An SDK install into a `--prefix` that already holds a Python environment
+  # made for another Python has to delete that folder to rebuild it. It does so
+  # only when the folder is shown to be ROCm CLI's (one of its runtime folders
+  # in its data folder, or one holding a `.rocm-cli-root` file); any other
+  # folder may hold the user's own files, so the install stops before deleting
+  # anything, says so, and names the two ways on: another --prefix, or the file
+  # to create if ROCm CLI did make that folder. The install is real, not a
+  # preview, pinned to the ROCm 10 build of therock-next-02's loopback pip
+  # fixture for its exact arch, with a stand-in Python, so it needs no GPU; like
+  # therock-next-02 it starts from an installed `uv`, which resolves the
+  # package versions, and the refusal comes before `uv` would create an
+  # environment. Linux-only: the stand-in interpreters are shell scripts. That
+  # the named file then lets the rebuild go ahead is unit-tested
+  # (`an_incompatible_venv_is_recreated_only_in_a_folder_shown_to_be_ours`).
+  @id:runtime-install-refuses-to-rebuild-a-venv-in-an-unmarked-prefix @requires-os:linux
+  Scenario: runtime-34 - Installing the SDK into a folder ROCm CLI did not create, whose Python environment was made for another Python, stops and leaves the folder as it was
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a uv is already installed
+    And a folder ROCm CLI did not create, holding a Python environment made for another Python
+    When the user installs a wheel SDK into that folder
+    Then the install stops, saying the folder was left untouched and naming another folder or the file that would let it be rebuilt
+    And every file in that folder is as it was
