@@ -158,6 +158,40 @@ impl AppState {
         self.console_hscroll = h.pos;
     }
 
+    /// Put the shared console view back to "following an empty buffer".
+    ///
+    /// The one writer of all four console-view fields, so no caller can reset
+    /// three of them and leave the fourth carrying the previous job's state.
+    pub(crate) const fn reset_console_view(&mut self) {
+        self.console_scroll = 0;
+        self.console_hscroll = 0;
+        self.console_max_scroll = 0;
+        self.console_follow = true;
+    }
+
+    /// Point the shared console view at `job_id`, resetting it when that is a
+    /// different job than the view was last showing.
+    ///
+    /// `close_overlays` resets the view when an overlay *opens*, which is not
+    /// the only time the console changes jobs: every manager re-runs its job
+    /// in place (Examine's `r`, the install and update retries) by reassigning
+    /// its own `active_job` without going near `close_overlays`. Keying the
+    /// reset on the job id instead catches those, and catches the next manager
+    /// that does the same thing without knowing it had to say so.
+    ///
+    /// Without it a console paused at the very top of a previous job stays
+    /// paused for the new one: the new buffer is empty, so the stored offset
+    /// of 0 is not past the new bound of 0 and `TailViewport`'s re-arm clause
+    /// never fires — which is the original bug, in a console the user has
+    /// already scrolled once.
+    pub(crate) fn sync_console_to_job(&mut self, job_id: &str) {
+        if self.console_job.as_deref() == Some(job_id) {
+            return;
+        }
+        self.console_job = Some(job_id.to_owned());
+        self.reset_console_view();
+    }
+
     /// Apply an absolute console offset against the latest measured viewport and
     /// derive follow-tail state from whether it lands on the bottom.
     ///
@@ -466,6 +500,48 @@ mod tests {
         s.apply_scroll_grab(ScrollTarget::Console, 9_999, 0);
         assert_eq!(s.console_scroll, 20, "clamped to the measured bound");
         assert!(s.console_follow, "and still recognised as the tail");
+    }
+
+    #[test]
+    fn a_console_pointed_at_a_new_job_stops_carrying_the_old_ones_position() {
+        // Every manager re-runs its job in place by reassigning `active_job`,
+        // never through `close_overlays`, so this is the only thing standing
+        // between a re-run and the previous run's scroll position.
+        //
+        // The top of the buffer is the case that matters: at any other offset
+        // `TailViewport`'s re-arm clause would rescue it, because the stored
+        // offset is past the new job's bound of 0. At 0 it is not past it, so
+        // a paused console stays paused over a job that has printed nothing —
+        // the original bug, re-entered through a re-run.
+        let mut s = st();
+        s.sync_console_to_job("examine");
+        s.console_max_scroll = 50;
+        s.set_console_scroll(0);
+        assert!(
+            !s.console_follow,
+            "fixture check: the reader paused at the top"
+        );
+
+        s.sync_console_to_job("examine-rerun");
+
+        assert!(s.console_follow, "a different job starts following again");
+        assert_eq!(s.console_max_scroll, 0, "and with no bound carried over");
+    }
+
+    #[test]
+    fn a_console_redrawn_for_the_same_job_keeps_the_readers_position() {
+        // The other half: this runs on every frame, so resetting whenever it
+        // is called would wipe the reader's position sixty times a second and
+        // make scrolling back impossible.
+        let mut s = st();
+        s.sync_console_to_job("install");
+        s.console_max_scroll = 50;
+        s.set_console_scroll(20);
+
+        s.sync_console_to_job("install");
+
+        assert_eq!(s.console_scroll, 20, "the same job keeps its position");
+        assert!(!s.console_follow, "and stays paused");
     }
 
     #[test]

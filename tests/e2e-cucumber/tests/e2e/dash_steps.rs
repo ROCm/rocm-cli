@@ -4640,6 +4640,12 @@ const LOGS_SEARCH_FOOTER: &str = "type to search · Enter view · Esc close";
 /// this block is unconditionally first.
 const LOGS_OUTPUT_HEAD: &str = "File locations:";
 
+/// Pages of scrolling sent by the two scroll steps. A page is ten lines
+/// (`console_scroll_delta`), so this clears any `rocm logs` output the dialog
+/// can hold in either direction, and paging past either end is a no-op — so
+/// overshooting is safe and the steps need no assertion of their own.
+const SCROLL_PAGES: usize = 15;
+
 /// Enough planted lines that `rocm logs` prints far more than the dialog can
 /// show at the geometry this scenario shrinks to (a dozen rows of body). The
 /// command pages its matching lines, so this is about overflowing the dialog,
@@ -4666,6 +4672,12 @@ async fn plant_logs_longer_than_a_dialog(world: &mut E2eWorld) {
 
 #[when("the user shrinks the terminal so the dialog cannot show everything")]
 async fn shrink_for_the_dialog(world: &mut E2eWorld) {
+    // Deliberately after the dialog is already streaming, not before: a
+    // resize is followed by a redraw the harness cannot gate on, so a bare
+    // keystroke sent immediately after one can be swallowed. Resizing here
+    // leaves only a polling `Then` behind it, and it exercises the more
+    // interesting path anyway — the console has to re-measure its viewport
+    // and re-pin to the tail at the new geometry.
     session(world)
         .use_overflow_size()
         .unwrap_or_else(|e| panic!("failed to shrink the terminal: {e}"));
@@ -4710,12 +4722,17 @@ async fn dialog_shows_the_end_of_the_output(world: &mut E2eWorld) {
 
 #[when("the user scrolls the dialog back to the beginning")]
 async fn scroll_the_dialog_back(world: &mut E2eWorld) {
-    // PgUp, resent until the start of the output is on screen. Idempotent at
-    // the top of the buffer, which is what `send_until` requires.
-    session(world)
-        .send_until("\x1b[5~", LOGS_OUTPUT_HEAD, default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("failed to scroll the dialog back: {e}"));
+    // A fixed burst of PgUp, with no assertion in it. `send_until` is the
+    // obvious tool and is wrong here: it returns only once its marker is on
+    // screen, so driving on the marker the following `Then` reads makes that
+    // assertion true by construction — `tui_driver`'s own docs call a step
+    // that re-waits on an already-awaited marker "a silent no-op, not a
+    // barrier". Leaving the waiting to the `Then` is what lets it fail.
+    let tui = session(world);
+    for _ in 0..SCROLL_PAGES {
+        tui.send("\x1b[5~")
+            .unwrap_or_else(|e| panic!("failed to scroll the dialog back: {e}"));
+    }
 }
 
 #[then("the dialog is showing the beginning of the output")]
@@ -4729,21 +4746,11 @@ async fn dialog_shows_the_beginning_of_the_output(world: &mut E2eWorld) {
 
 #[when("the user scrolls the dialog to the end")]
 async fn scroll_the_dialog_to_the_end(world: &mut E2eWorld) {
-    // PgDn, resent until the start of the output is off screen again.
-    // Idempotent at the bottom of the buffer.
+    // A fixed burst of PgDn, with no assertion in the loop condition, for the
+    // same reason as the scroll-back step above.
     let tui = session(world);
-    let deadline = Instant::now() + default_timeout();
-    loop {
+    for _ in 0..SCROLL_PAGES {
         tui.send("\x1b[6~")
             .unwrap_or_else(|e| panic!("failed to scroll the dialog down: {e}"));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if !tui.screen_text().contains(LOGS_OUTPUT_HEAD) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "paging down never reached the end of the output:\n{}",
-            tui.screen_text()
-        );
     }
 }

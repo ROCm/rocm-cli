@@ -1251,8 +1251,8 @@ Feature: Interactive dashboard
     Given recorded command logs with more output than a dialog window can show
     When the user opens the dashboard
     And the user opens the Observe view
-    And the user shrinks the terminal so the dialog cannot show everything
     And the user opens the logs dialog
+    And the user shrinks the terminal so the dialog cannot show everything
     Then the dialog is showing the end of the output rather than its beginning
     When the user scrolls the dialog back to the beginning
     Then the dialog is showing the beginning of the output

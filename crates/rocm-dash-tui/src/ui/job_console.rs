@@ -127,6 +127,44 @@ fn status_label(job: &JobState, theme: &Theme) -> (String, ratatui::style::Color
     (job.status.label(), theme.job_status_color(&job.status))
 }
 
+/// Rows the output body keeps once the scrollbars have taken theirs.
+///
+/// This is what the tail must be measured against. `area.height` is one row
+/// too many whenever a horizontal bar is drawn — routine, because install and
+/// serve logs print lines wider than the console — and a tail measured against
+/// it parks the newest line in the row the bar occupies. In the band where the
+/// output is exactly one line taller than the body, measuring against
+/// `area.height` is worse than hiding a line: no vertical bar is drawn either
+/// (the content "fits"), so the bound is zero and that line cannot be reached
+/// at all.
+///
+/// Each bar's presence depends on the room the other left — a vertical bar
+/// narrows the body, which can push a wide line out of reach and bring the
+/// horizontal one in — so the two are resolved together rather than in draw
+/// order. Two passes settle it: a bar only ever shrinks the body, so the
+/// second pass can add a bar the first missed but can never remove one.
+fn body_rows(area: Rect, lines: usize, content_w: usize) -> u16 {
+    let mut rows = area.height;
+    for _ in 0..2 {
+        let vbody = Rect {
+            width: area.width
+                - u16::from(crate::ui::panel::vertical_bar_drawn(
+                    area,
+                    lines,
+                    rows as usize,
+                )),
+            ..area
+        };
+        rows = area.height
+            - u16::from(crate::ui::panel::horizontal_bar_drawn(
+                vbody,
+                content_w,
+                vbody.width as usize,
+            ));
+    }
+    rows
+}
+
 /// Where a console is scrolled to, and whether it is still chasing the tail.
 ///
 /// The three travel together because they are one answer: a following console
@@ -157,6 +195,13 @@ pub struct ConsoleFrame {
     /// Scrollbars drawn this frame, for the caller to record so a mouse
     /// click/drag can hit-test them.
     pub handles: Vec<ScrollbarHandle>,
+    /// Whether a body was laid out at all, and so whether the three values
+    /// below mean anything. False when the popup had no room, where the
+    /// caller must leave its stored view alone: any bound invented here
+    /// becomes the one the next keypress clamps against, and a bound that
+    /// happens to equal the stored offset reads as "at the tail" and resumes
+    /// a reader's deliberately paused console.
+    pub measured: bool,
     /// The vertical offset actually rendered at — the incoming one, or the tail
     /// if the console was following.
     pub scroll: u16,
@@ -186,11 +231,9 @@ pub fn draw_job_console(
     let title = format!("{} {}", job.cmd, display_args(&job.args));
     let inner = draw_popup_frame(f, popup, title.trim(), theme);
     if inner.height == 0 {
-        // Nothing was laid out, so nothing was measured. Hand the caller its own
-        // state back rather than a bound of zero, which would yank a scrolled
-        // console to the top the moment the window became readable again.
         return ConsoleFrame {
             handles: Vec::new(),
+            measured: false,
             scroll: scroll.vertical,
             max_scroll: scroll.vertical,
             follow: scroll.follow,
@@ -282,15 +325,16 @@ pub fn draw_job_console(
         .map(|l| l.chars().count())
         .max()
         .unwrap_or(0);
-    // Resolve the vertical offset against the body we just laid out, before
-    // anything is drawn with it: a following console renders at the tail, and
-    // every consumer below — the scrollbar thumb, the paragraph, the handle the
-    // mouse hit-tests — has to agree on the same offset or the bar and the text
-    // disagree about where the view is. Lines are not wrapped here (the console
-    // pans horizontally instead), so one output line is one row.
+    // Resolve the vertical offset against the body we are about to render
+    // into, before anything is drawn with it: a following console renders at
+    // the tail, and every consumer below — the scrollbar thumb, the paragraph,
+    // the handle the mouse hit-tests — has to agree on the same offset, or the
+    // bar and the text disagree about where the view is. Lines are not wrapped
+    // here (the console pans horizontally instead), so one output line is one
+    // row.
     let view = TailViewport::measure(
         job.output.len(),
-        rows[1].height as usize,
+        body_rows(rows[1], job.output.len(), content_w) as usize,
         scroll.vertical,
         scroll.follow,
     );
@@ -352,8 +396,10 @@ pub fn draw_job_console(
     // Say which it is, and name the key that gets back to the live end. Only
     // while running: on a finished job nothing more is coming, so "paused" would
     // describe a wait that is not happening.
+    // The scroll hints stay in both wordings: a paused reader is the one most
+    // likely to still be moving around, so dropping them is backwards.
     let hints = if running && !view.follow {
-        format!("paused · PgDn to follow · {keys}")
+        format!("paused · End to follow · {keys} · wheel / PgUp·PgDn scroll")
     } else {
         format!("{keys} · wheel / PgUp·PgDn scroll")
     };
@@ -367,6 +413,7 @@ pub fn draw_job_console(
 
     ConsoleFrame {
         handles: handles.into_iter().flatten().collect(),
+        measured: true,
         scroll: view.scroll,
         max_scroll: view.max_scroll,
         follow: view.follow,
@@ -805,6 +852,112 @@ mod tests {
         (out, frame.expect("draw ran"))
     }
 
+    /// A job whose lines are too wide for the console, forcing a horizontal
+    /// scrollbar — which takes a row off the body.
+    fn wide_streaming_job(lines: usize) -> State {
+        let mut s = State::default();
+        s.apply(StateEvent::StartJob {
+            id: "j".into(),
+            cmd: "rocm".into(),
+            args: vec!["install".into()],
+        });
+        for i in 0..lines {
+            s.apply(StateEvent::JobLine {
+                id: "j".into(),
+                line: format!("line {i} {}", "x".repeat(200)),
+            });
+        }
+        s
+    }
+
+    #[test]
+    fn a_horizontal_scrollbar_does_not_hide_the_line_the_console_is_following() {
+        // The horizontal bar takes a row off the body, so a tail measured
+        // against the undivided area parks the newest line underneath it.
+        // Wide lines are the norm for install and serve logs, which is to say
+        // this is the common case rather than an edge one.
+        let s = wide_streaming_job(200);
+        let job = s.job("j").unwrap();
+
+        let (out, frame) = render_console(job, 0, true);
+
+        assert!(frame.follow, "fixture check: this frame is following");
+        assert!(
+            out.contains("line 199 "),
+            "the newest line must survive the horizontal bar taking a row: {out:?}"
+        );
+    }
+
+    #[test]
+    fn output_one_line_past_the_body_stays_reachable() {
+        // The nastier half of the same defect. With the output just one line
+        // taller than the body, measuring against the undivided area makes
+        // the content look like it fits: no vertical bar is drawn, the bound
+        // is 0, and the last line is both off screen and unreachable — worse
+        // than the pre-follow behaviour, which at least let it be scrolled to.
+        // The body is 26 rows at 80x30, less one for the horizontal bar.
+        let s = wide_streaming_job(26);
+        let job = s.job("j").unwrap();
+
+        let (out, frame) = render_console(job, 0, true);
+
+        assert!(
+            frame.max_scroll > 0,
+            "content taller than the body must leave somewhere to scroll"
+        );
+        assert!(
+            out.contains("line 25 "),
+            "the last line must be on screen when following: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_console_with_no_room_to_draw_keeps_the_readers_place() {
+        // The zero-height early return hands its three values straight to
+        // `AppState`. Returning a bound of 0 there would equal a scrolled
+        // offset only by coincidence, and returning `max_scroll: 0` with a
+        // non-zero offset would let the next `set_console_scroll` decide the
+        // reader is at the tail — a deliberately paused console silently
+        // resuming because the window got too small to draw.
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let s = streaming_job(100);
+        let job = s.job("j").unwrap();
+        let t = theme();
+        let mut term = Terminal::new(TestBackend::new(4, 2)).unwrap();
+        let mut frame = None;
+        term.draw(|f| {
+            frame = Some(draw_job_console(
+                f,
+                f.area(),
+                job,
+                ConsoleScroll {
+                    vertical: 7,
+                    horizontal: 0,
+                    follow: false,
+                },
+                0,
+                ConsoleExit::Immediate,
+                &t,
+            ));
+        })
+        .unwrap();
+        let frame = frame.expect("draw ran");
+
+        assert!(frame.handles.is_empty(), "nothing was laid out to hit-test");
+        assert!(
+            !frame.measured,
+            "a frame that laid nothing out must not claim a measurement — \
+             the caller writes the bound back on the strength of this flag"
+        );
+        assert_eq!(frame.scroll, 7, "the reader's place is handed back intact");
+        assert!(
+            !frame.follow,
+            "a window too small to draw must not resume following"
+        );
+    }
+
     #[test]
     fn a_streaming_console_shows_its_newest_line_without_being_scrolled() {
         // ROCMAI-1476 scenario 1. The console opens at offset 0 and nothing but
@@ -865,7 +1018,7 @@ mod tests {
 
         let (paused, _) = render_console(job, 20, false);
         assert!(
-            paused.contains("paused · PgDn to follow"),
+            paused.contains("paused · End to follow"),
             "a paused console must say so and name the key: {paused:?}"
         );
 
@@ -883,7 +1036,7 @@ mod tests {
 
     #[test]
     fn a_finished_console_never_claims_to_be_paused() {
-        // Nothing more is coming, so "paused · PgDn to follow" would describe a
+        // Nothing more is coming, so "paused · End to follow" would describe a
         // wait that is not happening. The dismiss hint is what belongs here.
         let mut s = streaming_job(100);
         s.apply(StateEvent::JobDone {

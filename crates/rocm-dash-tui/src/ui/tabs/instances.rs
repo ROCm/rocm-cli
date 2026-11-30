@@ -487,6 +487,7 @@ pub(in crate::ui) mod tests {
             console_hscroll: 0,
             console_max_scroll: 0,
             console_follow: true,
+            console_job: None,
             tick_count: 0,
             dock_logs_scroll: 0,
             last_dock_area: None,

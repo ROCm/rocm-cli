@@ -769,8 +769,16 @@ pub(crate) fn handle_key(
 /// Map a navigation key to a job-console pan delta `(lines, cols)` while a
 /// console is showing. `None` for non-scroll keys so they fall through to the
 /// console's own action handler (Ctrl+C / q / Esc / Enter). A page is 10 lines.
+///
+/// `End`/`Home` jump to the end/start, the meaning they already carry in the
+/// modal scroller and the row lists. On the console `End` is also how a reader
+/// who scrolled back resumes following in one key, which is what the paused
+/// footer hint names: pointing that hint at `PgDn` would promise a single key
+/// for something that moves ten lines per press.
 pub(crate) const fn console_scroll_delta(code: KeyCode) -> Option<(i16, i16)> {
     match code {
+        KeyCode::End => Some((i16::MAX, 0)),
+        KeyCode::Home => Some((i16::MIN, 0)),
         KeyCode::PageDown => Some((10, 0)),
         KeyCode::PageUp => Some((-10, 0)),
         KeyCode::Down => Some((1, 0)),

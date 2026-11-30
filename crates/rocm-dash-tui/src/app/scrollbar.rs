@@ -891,6 +891,10 @@ mod tests {
             let mut s = st();
             s.console_scroll = 5;
             s.dock_logs_scroll = 5;
+            // The console's offset is clamped to its measured bound, so
+            // without one the grab below collapses to 0 and this compares
+            // 0 == 0 — green with the drag logic deleted. Matches the handle.
+            s.console_max_scroll = 10;
             s.scrollbars.borrow_mut().push(ScrollbarHandle {
                 track: Rect::new(60, 0, 1, 10),
                 horizontal: false,
@@ -902,6 +906,11 @@ mod tests {
             let action = resolve_mouse(down, &s);
             apply_action(&mut s, action);
             let before = canonical_field(&s, target);
+            assert_ne!(
+                before, 0,
+                "{target:?} fixture collapsed to 0 — the comparison below \
+                 would hold however the drag behaved"
+            );
             let drag = wheel(MouseEventKind::Drag(MouseButton::Left), 60, 4);
             let action = resolve_mouse(drag, &s);
             apply_action(&mut s, action);

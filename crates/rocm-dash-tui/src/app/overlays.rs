@@ -36,13 +36,16 @@ impl AppState {
         // A fresh overlay starts its console following the tail. Its job has
         // produced nothing yet, so the tail and the top are the same row, and
         // staying on it is what keeps the newest line on screen as output
-        // arrives. The bound is cleared with them: the next frame measures it,
-        // and a stale one from the previous overlay's job would clamp this
+        // arrives. The bound is cleared with it: the next frame measures one,
+        // and a stale bound from the previous overlay's job would clamp this
         // one's first keypress against a buffer that no longer exists.
-        self.console_scroll = 0;
-        self.console_hscroll = 0;
-        self.console_max_scroll = 0;
-        self.console_follow = true;
+        //
+        // `sync_console_to_job` repeats this whenever the console changes job
+        // without an overlay closing; both are needed, because an overlay can
+        // open without ever starting a job (a form screen) and a job can
+        // change without the overlay closing.
+        self.console_job = None;
+        self.reset_console_view();
     }
 
     /// The job id of the manager that is currently showing its console (if any).
