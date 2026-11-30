@@ -7332,9 +7332,10 @@ fi
         );
         let publish = job_block(&nightly, "publish-e2e-wiki");
         assert_eq!(
-            job_scalar(publish, "needs"),
-            "e2e-report-nightly",
-            "the wiki job must publish the consolidated report, so it must wait for it"
+            job_list(publish, "needs"),
+            ["e2e-report-nightly", "release-readiness-nightly"],
+            "the wiki job must publish the consolidated report and the GPU-lane re-run \
+             measurement, so it must wait for both"
         );
         let condition = job_scalar(publish, "if");
         for required in [
@@ -7965,6 +7966,786 @@ fi
              renaming it to collide with E2E-Support-Matrix.md would silently overwrite the E2E \
              support matrix page instead: {publish_readiness}"
         );
+    }
+
+    /// The items of a job's top-level block list (`key:` followed by `- item`
+    /// lines), in order.
+    fn job_list(block: &str, key: &str) -> Vec<String> {
+        let marker = format!("{key}:");
+        let mut lines = block
+            .lines()
+            .skip_while(|line| !(indent_of(line) == 4 && line.trim() == marker));
+        assert!(lines.next().is_some(), "job defines the block list `{key}`");
+        lines
+            .take_while(|line| indent_of(line) > 4 || line.trim().is_empty())
+            .filter_map(|line| line.trim().strip_prefix("- "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The GPU-lane re-run rate is measured in the job that has already built
+    /// xtask, cannot fail that job, and reaches the wiki job through an
+    /// artifact whose absence the wiki job tolerates.
+    #[test]
+    fn nightly_measures_the_gpu_rerun_rate_where_xtask_is_already_built() {
+        let nightly = read_workflow("nightly.yml");
+        let readiness = job_block(&nightly, "release-readiness-nightly");
+        assert_eq!(
+            job_mapping(readiness, "permissions")
+                .get("actions")
+                .map(String::as_str),
+            Some("read"),
+            "listing workflow runs and jobs needs actions: read"
+        );
+        let steps = job_steps(readiness).expect("release-readiness-nightly has steps");
+        let built = steps
+            .iter()
+            .position(|(_, step)| step.contains("cargo xtask release-readiness"))
+            .expect("the readiness step builds and runs xtask");
+        let (measure_at, (_, measure)) = steps
+            .iter()
+            .enumerate()
+            .find(|(_, (_, step))| step.contains("cargo xtask gpu-rerun-rate"))
+            .expect("the readiness job measures the re-run rate");
+        assert!(
+            measure_at > built,
+            "the measurement must come after the step that builds xtask, or it pays for its own build"
+        );
+        let measure = normalized_whitespace(measure);
+        for required in [
+            "if: ${{ !cancelled() }}",
+            "continue-on-error: true",
+            "cargo xtask gpu-rerun-rate --days 30 --json > rerun-rate/summary.json.partial",
+            "mv rerun-rate/summary.json.partial rerun-rate/summary.json",
+        ] {
+            assert!(
+                measure.contains(required),
+                "the measurement step must contain `{required}`: a failed run must leave no \
+                 summary.json and must not fail the readiness job:\n{measure}"
+            );
+        }
+        let upload = steps
+            .iter()
+            .map(|(_, step)| normalized_whitespace(step))
+            .find(|step| step.contains("name: gpu-rerun-rate-nightly"))
+            .expect("the measurement is uploaded");
+        assert!(
+            upload.contains("if-no-files-found: ignore")
+                && upload.contains("if: ${{ !cancelled() }}"),
+            "a missing measurement must not fail the upload:\n{upload}"
+        );
+
+        let publish = job_block(&nightly, "publish-e2e-wiki");
+        let download = job_steps(publish)
+            .expect("publish-e2e-wiki has steps")
+            .into_iter()
+            .map(|(_, step)| normalized_whitespace(&step))
+            .find(|step| step.contains("name: gpu-rerun-rate-nightly"))
+            .expect("publish-e2e-wiki downloads the measurement");
+        assert!(
+            download.contains("continue-on-error: true"),
+            "a missing measurement must not stop the matrix from publishing:\n{download}"
+        );
+        assert!(
+            !job_scalar(publish, "if").contains("release-readiness-nightly"),
+            "the matrix publishes whatever the readiness job did"
+        );
+        assert!(
+            publish.contains("history=E2E-Rerun-History.md")
+                && !job_block(&nightly, "publish-release-readiness-wiki")
+                    .contains("E2E-Rerun-History"),
+            "the history page has one writer"
+        );
+    }
+
+    /// Run `.github/scripts/gpu-rerun-wiki.sh` with `args`; its exit code and stdout.
+    #[cfg(unix)]
+    fn run_rerun_wiki(args: &[&std::ffi::OsStr]) -> (i32, String) {
+        let out = std::process::Command::new("bash")
+            .arg(repo_root().join(".github/scripts/gpu-rerun-wiki.sh"))
+            .args(args)
+            .output()
+            .expect("run gpu-rerun-wiki.sh");
+        (
+            out.status.code().expect("exit code"),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    /// The `--json` summary the command prints for `entries` entries of which
+    /// `reruns` re-ran a lane and `failed` failed a lane on its first attempt.
+    #[cfg(unix)]
+    fn rerun_summary_json(entries: u64, reruns: u64, failed: u64) -> String {
+        use crate::gpu_rerun_rate::{Job, Run, summarize};
+        let run = |id: u64| Run {
+            id,
+            head_sha: format!("sha{id}"),
+            head_branch: None,
+            status: Some("completed".to_owned()),
+        };
+        let entry_runs: Vec<Run> = (1..=entries).map(run).collect();
+        let gpu_runs: Vec<Run> = (1..=entries).map(run).collect();
+        let job = |run_id: u64, attempt: u32, conclusion: &str| Job {
+            run_id,
+            run_attempt: attempt,
+            name: "E2E tests (Strix Halo, WSL2, current)".to_owned(),
+            conclusion: Some(conclusion.to_owned()),
+            started_at: Some(format!("t{attempt}")),
+            completed_at: Some(format!("c{attempt}")),
+        };
+        let mut jobs: Vec<Job> = (1..=reruns).map(|id| job(id, 2, "success")).collect();
+        jobs.extend((1..=failed).map(|id| job(id, 1, "failure")));
+        serde_json::to_string(&summarize("2026-10-31", &entry_runs, &gpu_runs, &jobs)).unwrap()
+    }
+
+    /// The renderer's line agrees with the command's own figure and verdict,
+    /// and a missing or unreadable measurement is a "not measured" line, never
+    /// a failure.
+    #[cfg(unix)]
+    #[test]
+    fn the_rerun_wiki_line_agrees_with_the_command_and_survives_a_bad_measurement() {
+        let dir = tempfile::tempdir().unwrap();
+        for (entries, reruns, failed) in [(383, 19, 60), (383, 20, 0), (378, 0, 60)] {
+            let json = rerun_summary_json(entries, reruns, failed);
+            let summary: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let path = dir.path().join("summary.json");
+            std::fs::write(&path, &json).unwrap();
+            let (code, line) = run_rerun_wiki(&["line".as_ref(), path.as_os_str()]);
+            assert_eq!(code, 0, "{line}");
+            let percent = format!("{:.1}", summary["rerun_percent"].as_f64().unwrap());
+            let verdict = if summary["under_target"] == serde_json::json!(true) {
+                "met"
+            } else {
+                "missed"
+            };
+            let expected = format!(
+                "since 2026-10-31: {reruns}/{entries} entries = {percent}% (target under 5%: {verdict}); \
+                 a GPU lane failed its first attempt in {failed}/{entries}"
+            );
+            assert!(
+                line.contains(&expected),
+                "expected `{expected}` in `{line}`"
+            );
+        }
+        let empty = dir.path().join("empty.json");
+        std::fs::write(&empty, rerun_summary_json(0, 0, 0)).unwrap();
+        assert!(
+            run_rerun_wiki(&["line".as_ref(), empty.as_os_str()])
+                .1
+                .contains("no merge-queue entries, so no rate")
+        );
+        let garbage = dir.path().join("garbage.json");
+        std::fs::write(&garbage, "{\"entries\": \"lots\"}").unwrap();
+        let missing = dir.path().join("missing.json");
+        for bad in [&garbage, &missing] {
+            let (code, line) = run_rerun_wiki(&["line".as_ref(), bad.as_os_str()]);
+            assert_eq!(code, 0, "a bad measurement must not fail the page: {line}");
+            assert!(line.contains("not measured in this run"), "{line}");
+        }
+    }
+
+    /// The history gains one row per measured night, newest first, keeps at
+    /// most 400, and is left alone by a night with no readable measurement.
+    #[cfg(unix)]
+    #[test]
+    fn the_rerun_history_is_bounded_newest_first_and_untouched_without_a_measurement() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary = dir.path().join("summary.json");
+        std::fs::write(&summary, rerun_summary_json(378, 1, 60)).unwrap();
+        let history = dir.path().join("E2E-Rerun-History.md");
+        let add = |summary: &std::path::Path, date: &str| {
+            run_rerun_wiki(&[
+                "history".as_ref(),
+                summary.as_os_str(),
+                history.as_os_str(),
+                date.as_ref(),
+                "[1](run)".as_ref(),
+                "[`abc`](commit)".as_ref(),
+            ])
+        };
+        let rows = |text: &str| -> Vec<String> {
+            markdown_table_rows(
+                text,
+                "| Date (UTC) | Run | Commit | Window from | Entries | Re-run | Rate | Target | First-attempt GPU failures |",
+            )
+            .into_iter()
+            .map(|cells| cells[0].clone())
+            .collect()
+        };
+        assert_eq!(add(&summary, "2026-11-29").0, 0);
+        assert_eq!(add(&summary, "2026-11-30").0, 0);
+        let text = std::fs::read_to_string(&history).unwrap();
+        assert_eq!(rows(&text), ["2026-11-30", "2026-11-29"]);
+        assert!(
+            text.contains("| 2026-11-30 | [1](run) | [`abc`](commit) | 2026-10-31 | 378 | 1 | 0.2% | under 5%: met | 60 (15.8%) |"),
+            "{text}"
+        );
+
+        let missing = dir.path().join("missing.json");
+        assert_eq!(add(&missing, "2026-12-01").0, 0);
+        assert_eq!(
+            std::fs::read_to_string(&history).unwrap(),
+            text,
+            "a night with no measurement adds no row and changes nothing"
+        );
+
+        // A full history drops its oldest row.
+        let mut full = String::new();
+        for day in 0..400 {
+            std::fmt::Write::write_fmt(
+                &mut full,
+                format_args!(
+                    "| old-{day:03} | r | c | w | 1 | 0 | 0.0% | under 5%: met | 0 (0.0%) |\n"
+                ),
+            )
+            .unwrap();
+        }
+        let header = text.split("| 2026-11-30").next().unwrap();
+        std::fs::write(&history, format!("{header}{full}")).unwrap();
+        assert_eq!(add(&summary, "2026-12-02").0, 0);
+        let capped = rows(&std::fs::read_to_string(&history).unwrap());
+        assert_eq!(capped.len(), 400);
+        assert_eq!(capped[0], "2026-12-02");
+        assert_eq!(capped[1], "old-000");
+        assert_eq!(capped[399], "old-398");
+    }
+
+    /// Every state the renderer can be handed, one row each: what the line
+    /// says, and what the history does with it.
+    #[cfg(unix)]
+    #[test]
+    fn the_rerun_wiki_renderer_handles_every_state_of_the_measurement() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, json: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, json).unwrap();
+            path
+        };
+        let valid: serde_json::Value =
+            serde_json::from_str(&rerun_summary_json(378, 1, 60)).unwrap();
+        let with = |key: &str, value: serde_json::Value| {
+            let mut v = valid.clone();
+            if value.is_null() && key != "under_target" {
+                v.as_object_mut().unwrap().remove(key);
+            } else {
+                v[key] = value;
+            }
+            v.to_string()
+        };
+        // Unreadable: each a single field wrong, the rest as the command writes it.
+        for (name, json) in [
+            ("string-entries", with("entries", serde_json::json!("378"))),
+            ("no-since", with("since", serde_json::Value::Null)),
+            (
+                "no-reruns",
+                with("entries_with_gpu_rerun", serde_json::Value::Null),
+            ),
+            (
+                "no-failures",
+                with(
+                    "entries_with_first_attempt_gpu_failure",
+                    serde_json::Value::Null,
+                ),
+            ),
+            (
+                "no-in-progress",
+                with("entries_in_progress", serde_json::Value::Null),
+            ),
+            (
+                "string-target",
+                with("target_percent", serde_json::json!("5")),
+            ),
+            (
+                "word-verdict",
+                with("under_target", serde_json::json!("yes")),
+            ),
+        ] {
+            let path = write(name, &json);
+            let (code, line) = run_rerun_wiki(&["line".as_ref(), path.as_os_str()]);
+            assert_eq!(code, 0, "{name}");
+            assert!(line.contains("not measured in this run"), "{name}: {line}");
+        }
+        // In progress: said on the line.
+        let path = write(
+            "progress",
+            &with("entries_in_progress", serde_json::json!(2)),
+        );
+        assert!(
+            run_rerun_wiki(&["line".as_ref(), path.as_os_str()])
+                .1
+                .ends_with("= 15.8%; 2 still in progress.\n")
+        );
+        let history = dir.path().join("history.md");
+        let add = |summary: &std::path::Path| {
+            run_rerun_wiki(&[
+                "history".as_ref(),
+                summary.as_os_str(),
+                history.as_os_str(),
+                "d".as_ref(),
+                "r".as_ref(),
+                "c".as_ref(),
+            ])
+        };
+        // No entries: a row with no rate. A missed target: said in the row.
+        let empty = write("empty", &rerun_summary_json(0, 0, 0));
+        assert_eq!(add(&empty).0, 0);
+        let missed = write("missed", &rerun_summary_json(20, 1, 0));
+        assert_eq!(add(&missed).0, 0);
+        let text = std::fs::read_to_string(&history).unwrap();
+        assert!(
+            text.contains("| d | r | c | 2026-10-31 | 0 | 0 | - | - | - |"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "| d | r | c | 2026-10-31 | 20 | 1 | 5.0% | under 5%: missed | 0 (0.0%) |"
+            ),
+            "{text}"
+        );
+
+        // Windows line endings and a stray line after the table: rows kept.
+        std::fs::write(
+            &history,
+            text.replace('\n', "\r\n") + "a note someone added\r\n",
+        )
+        .unwrap();
+        assert_eq!(add(&missed).0, 0);
+        let rows: Vec<String> = std::fs::read_to_string(&history)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("| d |"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(
+            !std::fs::read_to_string(&history)
+                .unwrap()
+                .contains("a note someone added")
+        );
+
+        // A table this script did not write: left exactly as it was, exit 1.
+        for foreign in [
+            "| Date (UTC) | Run |\n|---|---|\n| x | y |\n",
+            &text.replace("| Rate |", "| Rate (30d) |"),
+            "no table at all\n",
+        ] {
+            std::fs::write(&history, foreign).unwrap();
+            let (code, _) = add(&missed);
+            assert_eq!(code, 1, "a foreign table must be refused: {foreign}");
+            assert_eq!(std::fs::read_to_string(&history).unwrap(), foreign);
+        }
+    }
+
+    /// The wiki job's real page-building script, run up to the page it writes:
+    /// with no measurement, and even with no renderer, the page still carries
+    /// the whole matrix and says the re-run rate was not measured.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_measurement_still_publishes_the_matrix_page() {
+        let nightly = read_workflow("nightly.yml");
+        let publish = job_block(&nightly, "publish-e2e-wiki");
+        let step = named_step(publish, "- name: Push page to the wiki");
+        let body = run_block(&step).expect("the publish step runs a script");
+        let script = dedent(&body).unwrap();
+        let page_part = script
+            .split("\nwiki=")
+            .next()
+            .expect("the script builds the page before it clones the wiki");
+        let matrix =
+            "## E2E consolidated report\n\n| Platform | OS |\n|---|---|\n| MI300X | Linux |\n";
+        let render = |with_renderer: bool, summary: Option<String>| -> String {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir_all(root.join("consolidated")).unwrap();
+            std::fs::write(root.join("consolidated/support-matrix.md"), matrix).unwrap();
+            if with_renderer {
+                std::fs::create_dir_all(root.join(".github/scripts")).unwrap();
+                std::fs::copy(
+                    repo_root().join(".github/scripts/gpu-rerun-wiki.sh"),
+                    root.join(".github/scripts/gpu-rerun-wiki.sh"),
+                )
+                .unwrap();
+            }
+            if let Some(json) = summary {
+                std::fs::create_dir_all(root.join("rerun-rate")).unwrap();
+                std::fs::write(root.join("rerun-rate/summary.json"), json).unwrap();
+            }
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(page_part)
+                .current_dir(root)
+                .env("RUNNER_TEMP", root)
+                .env("GITHUB_RUN_NUMBER", "7")
+                .env("GITHUB_SHA", "0123456789abcdef")
+                .env("RUN_URL", "https://example.invalid/run")
+                .env("COMMIT_URL", "https://example.invalid/commit")
+                .output()
+                .expect("run the page script");
+            assert!(out.status.success(), "page script failed: {out:?}");
+            std::fs::read_to_string(root.join("E2E-Support-Matrix.md")).expect("page written")
+        };
+        for (with_renderer, summary) in [
+            (true, None),
+            (false, None),
+            (true, Some("not json".to_owned())),
+        ] {
+            let page = render(with_renderer, summary);
+            assert!(
+                page.contains(matrix),
+                "the matrix must be published whole:\n{page}"
+            );
+            assert!(
+                page.contains("GPU-lane re-runs in the merge queue: not measured in this run"),
+                "{page}"
+            );
+        }
+        let page = render(true, Some(rerun_summary_json(378, 0, 60)));
+        assert!(page.contains(matrix), "{page}");
+        assert!(
+            page.contains("- GPU-lane re-runs in the merge queue since 2026-10-31: 0/378 entries = 0.0% (target under 5%: met)"),
+            "{page}"
+        );
+    }
+
+    /// Both wiki publishers push to one wiki repository. Each must replay its
+    /// commit onto a push that landed after its clone instead of failing, with
+    /// the same loop; this runs that loop against a real concurrent push.
+    #[cfg(unix)]
+    #[test]
+    fn both_wiki_publishers_replay_onto_a_concurrent_push() {
+        let nightly = read_workflow("nightly.yml");
+        let push_loop = |job: &str| -> String {
+            let step = named_step(job_block(&nightly, job), "- name: Push page to the wiki");
+            let script = dedent(&run_block(&step).unwrap()).unwrap();
+            let start = script
+                .find("for attempt in 1 2 3; do")
+                .unwrap_or_else(|| panic!("{job} retries its wiki push"));
+            let end = start + script[start..].find("\ndone").expect("loop closes") + "\ndone".len();
+            script[start..end].to_owned()
+        };
+        let e2e = push_loop("publish-e2e-wiki");
+        assert_eq!(
+            e2e,
+            push_loop("publish-release-readiness-wiki"),
+            "one loop, not two"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let origin = root.join("wiki.git");
+        git(
+            root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "master",
+                origin.to_str().unwrap(),
+            ],
+        );
+        let url = format!("file://{}", origin.display());
+        git(root, &["clone", "-q", &url, "seed"]);
+        std::fs::write(root.join("seed/Home.md"), "home\n").unwrap();
+        git(&root.join("seed"), &["add", "Home.md"]);
+        git(&root.join("seed"), &["commit", "-q", "-m", "home"]);
+        git(&root.join("seed"), &["push", "-q", "origin", "HEAD"]);
+        for clone in ["mine", "theirs"] {
+            git(root, &["clone", "-q", "--depth", "1", &url, clone]);
+        }
+        std::fs::write(root.join("theirs/Release-Readiness.md"), "theirs\n").unwrap();
+        git(&root.join("theirs"), &["add", "Release-Readiness.md"]);
+        git(&root.join("theirs"), &["commit", "-q", "-m", "theirs"]);
+        git(&root.join("theirs"), &["push", "-q", "origin", "HEAD"]);
+        std::fs::write(root.join("mine/E2E-Support-Matrix.md"), "mine\n").unwrap();
+        git(&root.join("mine"), &["add", "E2E-Support-Matrix.md"]);
+        git(&root.join("mine"), &["commit", "-q", "-m", "mine"]);
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("set -euo pipefail\n{e2e}\n"))
+            .current_dir(root.join("mine"))
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run the push loop");
+        assert!(out.status.success(), "the push loop failed: {out:?}");
+        let log = std::process::Command::new("git")
+            .args(["log", "--format=%s", "master"])
+            .current_dir(&origin)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&log.stdout),
+            "mine\ntheirs\nhome\n",
+            "both pages must be on the wiki"
+        );
+    }
+
+    /// Run `git` in `cwd` with a fixed identity and no user or system config.
+    #[cfg(unix)]
+    fn test_git(cwd: &std::path::Path, args: &[&str]) {
+        let out = isolated_git_env(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd),
+        )
+        .output()
+        .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[cfg(unix)]
+    fn isolated_git_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
+        cmd.env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+    }
+
+    /// A bare wiki repository under `root` holding one page, and its URL.
+    #[cfg(unix)]
+    fn seeded_bare_wiki(root: &std::path::Path) -> (std::path::PathBuf, String) {
+        let origin = root.join("wiki.git");
+        test_git(
+            root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "master",
+                origin.to_str().unwrap(),
+            ],
+        );
+        let url = format!("file://{}", origin.display());
+        test_git(root, &["clone", "-q", &url, "seed"]);
+        std::fs::write(root.join("seed/Home.md"), "home\n").unwrap();
+        test_git(&root.join("seed"), &["add", "Home.md"]);
+        test_git(&root.join("seed"), &["commit", "-q", "-m", "home"]);
+        test_git(&root.join("seed"), &["push", "-q", "origin", "HEAD"]);
+        (origin, url)
+    }
+
+    /// `path` as committed on the bare repository's master, if it is there.
+    #[cfg(unix)]
+    fn file_on_master(origin: &std::path::Path, path: &str) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(["show", &format!("master:{path}")])
+            .current_dir(origin)
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The renderer is checked out into the wiki job, by the path its script
+    /// calls, without credentials; and the job's whole publish script, run
+    /// against a local wiki, pushes the page and the history row, keeps the
+    /// rows of earlier runs, adds none without a measurement, and leaves a
+    /// history it did not write alone while still publishing the page.
+    #[cfg(unix)]
+    #[test]
+    fn the_wiki_job_publishes_the_page_and_the_history_row() {
+        const RENDERER: &str = ".github/scripts/gpu-rerun-wiki.sh";
+        let nightly = read_workflow("nightly.yml");
+        let publish = job_block(&nightly, "publish-e2e-wiki");
+        let checkout =
+            normalized_whitespace(&named_step(publish, "- name: Check out the wiki renderer"));
+        for required in [
+            "persist-credentials: false",
+            &format!("sparse-checkout: {RENDERER}"),
+            "sparse-checkout-cone-mode: false",
+        ] {
+            assert!(
+                checkout.contains(required),
+                "checkout must set `{required}`:\n{checkout}"
+            );
+        }
+        let step = named_step(publish, "- name: Push page to the wiki");
+        let script = dedent(&run_block(&step).unwrap()).unwrap();
+        assert_eq!(
+            script.matches(&format!("bash {RENDERER} ")).count(),
+            2,
+            "the script renders the line and the history with the checked-out renderer"
+        );
+        let wiki_line =
+            "wiki=\"https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git\"";
+        assert!(
+            script.contains(wiki_line),
+            "the wiki URL line changed; update this test"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (origin, url) = seeded_bare_wiki(root);
+        let script = script.replace(wiki_line, &format!("wiki=\"{url}\""));
+        let matrix =
+            "## E2E consolidated report\n\n| Platform | OS |\n|---|---|\n| MI300X | Linux |\n";
+        let publish_night = |night: u32, summary: Option<String>| {
+            let work = root.join(format!("night-{night}"));
+            std::fs::create_dir_all(work.join("consolidated")).unwrap();
+            std::fs::write(work.join("consolidated/support-matrix.md"), matrix).unwrap();
+            std::fs::create_dir_all(work.join(".github/scripts")).unwrap();
+            std::fs::copy(repo_root().join(RENDERER), work.join(RENDERER)).unwrap();
+            if let Some(json) = summary {
+                std::fs::create_dir_all(work.join("rerun-rate")).unwrap();
+                std::fs::write(work.join("rerun-rate/summary.json"), json).unwrap();
+            }
+            let out = isolated_git_env(
+                std::process::Command::new("bash")
+                    .arg("-c")
+                    .arg(format!("set -euo pipefail\n{script}"))
+                    .current_dir(&work),
+            )
+            .env("RUNNER_TEMP", &work)
+            .env("GH_TOKEN", "unused")
+            .env("GITHUB_REPOSITORY", "o/r")
+            .env("GITHUB_RUN_NUMBER", night.to_string())
+            .env("GITHUB_SHA", "0123456789abcdef")
+            .env("RUN_URL", "https://example.invalid/run")
+            .env("COMMIT_URL", "https://example.invalid/commit")
+            .output()
+            .expect("run the publish script");
+            assert!(
+                out.status.success(),
+                "night {night}: publish failed: {out:?}"
+            );
+        };
+        let history_rows = |text: &str| -> usize {
+            text.lines()
+                .filter(|l| l.starts_with("| ") && !l.starts_with("| Date"))
+                .count()
+        };
+
+        publish_night(1, Some(rerun_summary_json(378, 1, 60)));
+        let page = file_on_master(&origin, "E2E-Support-Matrix.md").expect("page pushed");
+        assert!(page.contains(matrix), "{page}");
+        assert!(
+            page.contains("1/378 entries = 0.2% (target under 5%: met)"),
+            "{page}"
+        );
+        assert!(page.contains("([history](E2E-Rerun-History))"), "{page}");
+        let history = file_on_master(&origin, "E2E-Rerun-History.md").expect("history pushed");
+        assert_eq!(history_rows(&history), 1, "{history}");
+        assert!(
+            history.contains("| [1](https://example.invalid/run) |"),
+            "{history}"
+        );
+
+        publish_night(2, Some(rerun_summary_json(380, 0, 61)));
+        let history = file_on_master(&origin, "E2E-Rerun-History.md").unwrap();
+        assert_eq!(history_rows(&history), 2, "{history}");
+        let first_row = history
+            .lines()
+            .find(|l| l.starts_with("| ") && !l.starts_with("| Date"))
+            .unwrap();
+        assert!(
+            first_row.contains("[2](https://example.invalid/run)"),
+            "newest first: {history}"
+        );
+
+        publish_night(3, None);
+        let page = file_on_master(&origin, "E2E-Support-Matrix.md").unwrap();
+        assert!(page.contains("not measured in this run"), "{page}");
+        assert!(
+            page.contains("- Run: [3]"),
+            "night 3 published its page: {page}"
+        );
+        assert_eq!(
+            file_on_master(&origin, "E2E-Rerun-History.md").unwrap(),
+            history,
+            "no measurement, no row"
+        );
+
+        // A history someone else rewrote is left alone; the page still goes out.
+        test_git(root, &["clone", "-q", &url, "editor"]);
+        let foreign = "# Notes\n\n| Day | Rate |\n|---|---|\n| x | 1% |\n";
+        std::fs::write(root.join("editor/E2E-Rerun-History.md"), foreign).unwrap();
+        test_git(&root.join("editor"), &["commit", "-q", "-am", "hand edit"]);
+        test_git(&root.join("editor"), &["push", "-q", "origin", "HEAD"]);
+        publish_night(4, Some(rerun_summary_json(380, 0, 61)));
+        assert!(
+            file_on_master(&origin, "E2E-Support-Matrix.md")
+                .unwrap()
+                .contains("- Run: [4]")
+        );
+        assert_eq!(
+            file_on_master(&origin, "E2E-Rerun-History.md").unwrap(),
+            foreign
+        );
+    }
+
+    /// A wiki that keeps rejecting the push fails the job after three pushes,
+    /// rather than ending the loop as if it had pushed.
+    #[cfg(unix)]
+    #[test]
+    fn a_wiki_push_rejected_three_times_fails_the_job() {
+        let nightly = read_workflow("nightly.yml");
+        for job in ["publish-e2e-wiki", "publish-release-readiness-wiki"] {
+            let step = named_step(job_block(&nightly, job), "- name: Push page to the wiki");
+            let script = dedent(&run_block(&step).unwrap()).unwrap();
+            let start = script.find("for attempt in 1 2 3; do").unwrap();
+            let end = start + script[start..].find("\ndone").unwrap() + "\ndone".len();
+            let push_loop = &script[start..end];
+
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (origin, url) = seeded_bare_wiki(root);
+            let hook = origin.join("hooks/pre-receive");
+            std::fs::write(&hook, "#!/bin/sh\necho rejected >&2\nexit 1\n").unwrap();
+            let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+            std::fs::set_permissions(&hook, perms).unwrap();
+            test_git(root, &["clone", "-q", "--depth", "1", &url, "mine"]);
+            std::fs::write(root.join("mine/Page.md"), "page\n").unwrap();
+            test_git(&root.join("mine"), &["add", "Page.md"]);
+            test_git(&root.join("mine"), &["commit", "-q", "-m", "page"]);
+            let out = isolated_git_env(
+                std::process::Command::new("bash")
+                    .arg("-c")
+                    .arg(format!("set -euo pipefail\n{push_loop}\necho LOOP_ENDED\n"))
+                    .current_dir(root.join("mine")),
+            )
+            .output()
+            .unwrap();
+            assert!(
+                !out.status.success(),
+                "{job}: a rejected push must fail: {out:?}"
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("rejected three times") && !stdout.contains("LOOP_ENDED"),
+                "{job}: {stdout}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr)
+                    .matches("pre-receive hook declined")
+                    .count(),
+                3,
+                "{job}: three pushes: {out:?}"
+            );
+        }
     }
 
     #[test]
