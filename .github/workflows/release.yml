@@ -53,11 +53,58 @@ env:
   ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH: ${{ vars.ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH }}
 
 jobs:
+  # THIRD_PARTY_NOTICES.txt ships in every release archive (`SHARED_TOP_LEVEL_FILES`
+  # in xtask/src/package.rs). ci.yml's `third-party-notices` job regenerates and
+  # compares it on pull requests (any base branch, but only when the
+  # classify-changes action's `tpn` path filter matches) and on every push to
+  # `main` and merge-queue run; it is a required check on `main` only. A commit
+  # pushed or cherry-picked straight onto a release branch never runs it
+  # (ci.yml's `push` trigger is `main`-only), and a release-branch pull request
+  # that skips it, or several that merge without a queue, leave the branch head
+  # unchecked. This repeats the check on the commit this run checked out, which
+  # is the commit it builds (under workflow_dispatch, the dispatch ref, not the
+  # `tag` input). Every other job waits for it, through `release`'s `needs:`:
+  # nothing is built, signed, uploaded or published from a commit whose notices
+  # are stale, so no signed draft is left behind for someone to publish by
+  # hand. That serialises the cargo-about install and the check in front of the
+  # build. The name differs from ci.yml's required check so this run can never
+  # stand in for it.
+  third-party-notices:
+    name: Third-party notices current (release)
+    runs-on: ubuntu-24.04 # one LTS: generated-file check, nothing here depends on the image
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # No cache, like the build jobs: nothing a release run checks is
+          # restored from a cache another run could have written.
+          cache: false
+
+      # The version `cargo xtask tpn` requires (`ABOUT_VERSION` in
+      # xtask/src/tpn.rs), built from source as ci.yml does. Nothing is cached
+      # here, so `--force` is not needed to overwrite a restored binary; it is
+      # here because `every_ci_cargo_about_install_overwrites_a_restored_binary`
+      # in xtask/src/workflow_contract.rs requires it on every install line.
+      - name: Install cargo-about
+        run: cargo install cargo-about@0.9.1 --locked --features cli --force
+
+      # --locked: compare against Cargo.lock as committed, not a copy cargo
+      # rewrote first (the `xtask` alias does not pass it).
+      - name: THIRD_PARTY_NOTICES.txt is current
+        run: cargo --locked xtask tpn --check
+
   release:
     # Creates, uploads and deletes releases; the workflow default is read-only.
     permissions:
       contents: write
     name: Build Linux release assets
+    # See third-party-notices above: every later job depends on this one, so
+    # this `needs:` holds back the whole release.
+    needs: third-party-notices
     runs-on: ubuntu-24.04 # one LTS: the assets are built in the manylinux container, not on the image
     outputs:
       version: ${{ steps.version.outputs.value }}

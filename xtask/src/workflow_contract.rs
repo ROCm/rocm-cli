@@ -9997,11 +9997,11 @@ fi
     /// here — see the comment at its definition. cargo-about's canonical
     /// version is the `ABOUT_VERSION` constant in `tpn.rs`, which is what
     /// `cargo xtask tpn` itself builds against. A cargo-about bump needs
-    /// seven edits across five files: `ABOUT_VERSION` itself, plus six
-    /// mirror pins — the four `cargo-about@` install lines (CONTRIBUTING.md,
-    /// MANIFEST.md, ci.yml, dependabot-manifests.yml) and the two
+    /// eight edits across six files: `ABOUT_VERSION` itself, plus seven
+    /// mirror pins — the five `cargo-about@` install lines (CONTRIBUTING.md,
+    /// MANIFEST.md, ci.yml, dependabot-manifests.yml, release.yml) and the two
     /// `${{ runner.os }}-cargo-about-<version>` cache keys in ci.yml and
-    /// dependabot-manifests.yml — and this test guards all six mirrors
+    /// dependabot-manifests.yml — and this test guards all seven mirrors
     /// against the `ABOUT_VERSION` canonical: the cache keys use a `-`
     /// instead of `@`, so they need their own marker row rather than the
     /// `cargo-about@` one. A forgotten cache-key bump would otherwise
@@ -10037,12 +10037,14 @@ fi
         let contributing = read("CONTRIBUTING.md");
         let manifest = read("MANIFEST.md");
         let dependabot = read(".github/workflows/dependabot-manifests.yml");
+        let release = read(".github/workflows/release.yml");
         let file_text = |rel: &str| -> &str {
             match rel {
                 "CONTRIBUTING.md" => &contributing,
                 "MANIFEST.md" => &manifest,
                 ".github/workflows/ci.yml" => &ci,
                 ".github/workflows/dependabot-manifests.yml" => &dependabot,
+                ".github/workflows/release.yml" => &release,
                 other => panic!(
                     "pinned_tool_versions_match_across_docs_and_workflows: unexpected file `{other}`"
                 ),
@@ -10059,6 +10061,7 @@ fi
                     "MANIFEST.md",
                     ".github/workflows/ci.yml",
                     ".github/workflows/dependabot-manifests.yml",
+                    ".github/workflows/release.yml",
                 ],
             ),
             (
@@ -10076,6 +10079,271 @@ fi
                 assert_pins_match(marker, &expected, &root.join(file), file_text(file));
             }
         }
+    }
+
+    /// Every way `release.yml` can build, sign, upload or publish a release
+    /// whose archives carry a THIRD_PARTY_NOTICES.txt nobody checked against
+    /// the released Cargo.lock, as one message each.
+    ///
+    /// ci.yml's `third-party-notices` job runs on pull requests only when the
+    /// classify-changes `tpn` filter matches, on pushes to `main` only (its
+    /// `push` trigger), and is a required check on `main` only, so a commit
+    /// pushed straight onto a release branch, where tags are also cut, is
+    /// never checked; the release workflow repeats the check itself. The check
+    /// is only a gate while every job that writes (`contents: write` or
+    /// `id-token: write`) depends on the job that runs it, directly or through
+    /// other jobs (so nothing is built, signed or uploaded first), while no
+    /// job downstream of it has an `if:` with a status function (`always()`,
+    /// `failure()`, `cancelled()`) that runs it after a failure, while neither
+    /// that job nor its check step carries `continue-on-error` (which turns a
+    /// failure into a pass), and while the job's name stays distinct from
+    /// ci.yml's required check, which it must never satisfy. Exactly one job
+    /// may run the check, and a commented-out command does not count.
+    fn release_notices_gate_violations(release: &str, ci: &str) -> Vec<String> {
+        const CHECK: &str = "cargo xtask tpn --check";
+        // The command anywhere on a line, so `run: …`, a block-scalar line and
+        // `cd x && …` all count. Comments are dropped before this is asked, so
+        // a commented-out check never counts.
+        let runs_check = |line: &str| {
+            line.split_whitespace()
+                .filter(|word| *word != "--locked")
+                .collect::<Vec<_>>()
+                .windows(4)
+                .any(|words| words == ["cargo", "xtask", "tpn", "--check"])
+        };
+        let checking_jobs: Vec<String> = job_ids(release)
+            .into_iter()
+            .filter(|job| {
+                without_comments(job_block(release, job))
+                    .lines()
+                    .any(runs_check)
+            })
+            .collect();
+        let [job] = checking_jobs.as_slice() else {
+            return vec![format!(
+                "release.yml: expected one job that runs `{CHECK}`, found {checking_jobs:?}"
+            )];
+        };
+        let mut violations = Vec::new();
+        // Every job that can write (create, upload or publish a release, or
+        // mint a publishing token) must depend on the checking job, directly
+        // or through other jobs, and no job downstream of it may carry a
+        // status function that runs it after the check failed.
+        let jobs = job_ids(release);
+        let depends_on_check = |start: &str| {
+            let mut seen: Vec<String> = Vec::new();
+            let mut queue = vec![start.to_owned()];
+            while let Some(current) = queue.pop() {
+                for need in job_needs(job_block(release, &current)) {
+                    if !seen.contains(&need) {
+                        seen.push(need.clone());
+                        queue.push(need);
+                    }
+                }
+            }
+            seen.contains(job)
+        };
+        let mut writers = 0;
+        for other in jobs.iter().filter(|other| *other != job) {
+            let block = job_block(release, other);
+            let code = without_comments(block);
+            let writes = code
+                .lines()
+                .any(|line| matches!(line.trim(), "contents: write" | "id-token: write"));
+            let downstream = depends_on_check(other);
+            if writes {
+                writers += 1;
+                if !downstream {
+                    violations.push(format!(
+                        "release.yml: job `{other}` can write without waiting for `{job}`, so \
+                         a release with stale third-party notices can be built, signed, \
+                         uploaded or published"
+                    ));
+                }
+            }
+            if downstream
+                && let Some(guard) = block.lines().find(|line| {
+                    let code = strip_comment(line).trim();
+                    indent_of(line) == 4
+                        && code.starts_with("if:")
+                        && ["always()", "failure()", "cancelled()"]
+                            .iter()
+                            .any(|status| code.contains(status))
+                })
+            {
+                violations.push(format!(
+                    "release.yml: job `{other}` has `{}`, which runs it after `{job}` failed",
+                    guard.trim()
+                ));
+            }
+        }
+        if writers == 0 {
+            violations.push("release.yml: found no job that writes; update this check".to_owned());
+        }
+        let checking = job_block(release, job);
+        if checking.lines().any(|line| {
+            indent_of(line) == 4 && strip_comment(line).trim().starts_with("continue-on-error:")
+        }) {
+            violations.push(format!(
+                "release.yml: job `{job}` sets continue-on-error, so a stale notice reads as a pass"
+            ));
+        }
+        let lines: Vec<&str> = checking.lines().collect();
+        let check_steps: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let item = line.trim_start();
+                item.starts_with("- name:") || item.starts_with("- run:")
+            })
+            .map(|(i, _)| step_block(&lines, i))
+            .filter(|step| without_comments(step).lines().any(runs_check))
+            .collect();
+        for step in &check_steps {
+            if without_comments(step)
+                .lines()
+                .any(|line| line.trim().starts_with("continue-on-error:"))
+            {
+                violations.push(format!(
+                    "release.yml: the `{CHECK}` step sets continue-on-error, so a stale notice \
+                     reads as a pass"
+                ));
+            }
+        }
+        let name = job_scalar(checking, "name");
+        let required = job_scalar(job_block(ci, "third-party-notices"), "name");
+        if name == required {
+            violations.push(format!(
+                "release.yml: job `{job}` is named `{name}`, the name of ci.yml's required \
+                 check; a release run must not be able to report that check"
+            ));
+        }
+        violations
+    }
+
+    #[test]
+    fn release_notices_gate_holds_publication() {
+        let violations = release_notices_gate_violations(
+            &read_workflow("release.yml"),
+            &read_workflow("ci.yml"),
+        );
+        assert!(violations.is_empty(), "{}", violations.join("\n\n"));
+    }
+
+    /// Each rule of [`release_notices_gate_violations`] fails when the
+    /// workflow text breaks it.
+    #[test]
+    fn release_notices_gate_check_fails_on_each_broken_input() {
+        let release = read_workflow("release.yml");
+        let ci = read_workflow("ci.yml");
+        let expect = |release: &str, needle: &str| {
+            let violations = release_notices_gate_violations(release, &ci);
+            assert!(
+                violations.iter().any(|v| v.contains(needle)),
+                "expected a violation containing {needle:?}, got {violations:#?}"
+            );
+        };
+        let once = |from: &str, to: &str| {
+            assert!(
+                release.contains(from),
+                "fixture text {from:?} is not in release.yml"
+            );
+            release.replacen(from, to, 1)
+        };
+        // The serial gate: `release` waits for the check, and every other
+        // writing job waits for `release`.
+        let unguarded = once("    needs: third-party-notices\n", "");
+        expect(&unguarded, "job `release` can write without waiting");
+        expect(
+            &unguarded,
+            "job `windows-release` can write without waiting",
+        );
+        expect(
+            &unguarded,
+            "job `publish-release` can write without waiting",
+        );
+        // Gating only publication, as an earlier draft did, still leaves the
+        // build and its signed upload unguarded.
+        let publish_only = once("    needs: third-party-notices\n", "").replacen(
+            "    needs:\n      - release\n      - windows-release\n    steps:",
+            "    needs:\n      - release\n      - windows-release\n      - third-party-notices\n    steps:",
+            1,
+        );
+        assert_ne!(
+            publish_only, unguarded,
+            "the publish-release fixture did not apply"
+        );
+        expect(&publish_only, "job `release` can write without waiting");
+        expect(
+            &once(
+                "        run: cargo --locked xtask tpn --check\n",
+                "        run: cargo --locked xtask tpn\n",
+            ),
+            "expected one job that runs",
+        );
+        expect(
+            &once(
+                "    name: Third-party notices current (release)\n",
+                "    name: Third-party notices current\n",
+            ),
+            "the name of ci.yml's required check",
+        );
+        // A gate that does nothing: each of the spellings release.yml already
+        // uses elsewhere (continue-on-error on the wheel steps, `if: always()`
+        // on two steps), copied onto the gate.
+        expect(
+            &once(
+                "    name: Third-party notices current (release)\n",
+                "    name: Third-party notices current (release)\n    continue-on-error: true\n",
+            ),
+            "job `third-party-notices` sets continue-on-error",
+        );
+        expect(
+            &once(
+                "    name: Publish release\n",
+                "    name: Publish release\n    if: always()\n",
+            ),
+            "job `publish-release` has `if: always()`",
+        );
+        expect(
+            &once(
+                "    name: Build Linux release assets\n",
+                "    name: Build Linux release assets\n    if: ${{ !cancelled() }}\n",
+            ),
+            "job `release` has `if: ${{ !cancelled() }}`",
+        );
+        expect(
+            &once(
+                "      - name: THIRD_PARTY_NOTICES.txt is current\n        run: cargo --locked xtask tpn --check\n",
+                "      - name: THIRD_PARTY_NOTICES.txt is current\n        continue-on-error: true\n        run: cargo --locked xtask tpn --check\n",
+            ),
+            "step sets continue-on-error",
+        );
+        // A second job running the check is ambiguous, so it is refused.
+        let job_start = release
+            .find("  third-party-notices:\n")
+            .expect("release.yml has the job");
+        let job_end = job_start
+            + release[job_start..]
+                .find("  publish-release:\n")
+                .expect("job ends");
+        let copy = release[job_start..job_end].replacen(
+            "  third-party-notices:\n",
+            "  third-party-notices-copy:\n",
+            1,
+        );
+        let mut doubled = release.clone();
+        doubled.insert_str(job_end, &copy);
+        expect(&doubled, "expected one job that runs");
+        // A commented-out check is not a check: comments are dropped before
+        // the job is looked for.
+        expect(
+            &once(
+                "        run: cargo --locked xtask tpn --check\n",
+                "        run: cargo --locked xtask tpn\n        # run: cargo --locked xtask tpn --check\n",
+            ),
+            "expected one job that runs",
+        );
     }
 
     /// The CI installs of cargo-about (`ci.yml`'s `third-party-notices` job,
