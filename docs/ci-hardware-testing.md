@@ -870,7 +870,7 @@ Two failures of the pre-warm's installs are not the lane's failure:
 - **vLLM refusing an unpinned nightly SDK** (`has no static build pin`). The pre-warm
   records the reason in `e2e-engine-not-applicable.txt` in the runtimes directory,
   and the suite reports the `@requires-gpu` scenarios that serve with vLLM (serve, bench and chat scenarios, and any that pin the engine) as not applicable
-  instead of running each into the refusal; the chat scenarios without `@requires-gpu` (chat-06, chat-07) run against the mock server and their vLLM-keyed expected-failure rows are ignored. A pinned nightly, the release channel
+  instead of running each into the refusal; the chat scenarios without `@requires-gpu` (chat-06, chat-07) run against the mock server, and an expected-failure row keyed on the engine (chat-06's) is ignored for them. A pinned nightly, the release channel
   and every other engine's failure stay fatal. This is temporary: remove it, the
   marker and its readers in the harness (`resolve` and
   `backs_background_model_with_mock`) once vLLM wheels for the 10.3 SDK exist and

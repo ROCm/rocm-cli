@@ -691,13 +691,18 @@ pub fn resolve(
     // (2) xfail override.
     if let Some(id) = &decl.id {
         for entry in matrix.entries_for(id) {
-            // A scenario without `requires-gpu` on a lane whose engine is not
-            // applicable runs against the in-process mock (see
-            // `HostCapability::backs_background_model_with_mock`), so a bug keyed
-            // on the real engine cannot manifest: the row would only turn into a
-            // stale XPASS.
+            // Where `HostCapability::backs_background_model_with_mock` holds, a
+            // scenario that starts a model server without `requires-gpu` is
+            // served by a mock instead of the real engine (see
+            // `setup_background_model` in tests/e2e/serving_steps.rs), so a bug
+            // keyed on the real engine cannot manifest: the row would only turn
+            // into a stale XPASS. Only rows keyed on the engine are
+            // ignored; a row on the host (`os`, `therock_family`, ...) still
+            // applies, and so does every row of a `requires-gpu` scenario or of
+            // one that starts no server.
             if !decl.requires_gpu
-                && cap.engine_not_applicable.is_some()
+                && decl.starts_a_model_server()
+                && cap.backs_background_model_with_mock()
                 && entry.when.effective_engine.is_some()
             {
                 continue;
@@ -2859,9 +2864,10 @@ flaky = true
         }
     }
 
-    /// chat-06 has a vLLM-keyed expected-failure row. On a lane whose engine is
-    /// not applicable it runs against the mock, so the row must not apply (it
-    /// would be a stale XPASS); with a real engine the row still applies.
+    /// chat-06 has a vLLM-keyed expected-failure row. Where the mock backs the
+    /// scenario the real engine never runs, so the row must not apply (it would
+    /// be a stale XPASS); with a real engine the row still applies. Each clause
+    /// of the guard in `resolve` has a case that fails if it is dropped.
     #[test]
     fn engine_keyed_xfail_row_is_ignored_where_the_mock_backs_the_scenario() {
         let m = Expectations::parse(
@@ -2870,6 +2876,21 @@ flaky = true
 when = { effective_engine = "vllm" }
 bug = "EAI-7223"
 reason = "tool definitions rejected"
+
+[["chat-host-keyed"]]
+when = { os = "linux" }
+bug = "EAI-1"
+reason = "a bug on this host, whatever the engine"
+
+[["examine-engine-keyed"]]
+when = { effective_engine = "vllm" }
+bug = "EAI-2"
+reason = "a row on a scenario that starts no server"
+
+[["serve-real-lemonade"]]
+when = { effective_engine = "lemonade" }
+bug = "EAI-3"
+reason = "a real serve with the engine the lane still has"
 "#,
         )
         .unwrap();
@@ -2879,21 +2900,53 @@ reason = "tool definitions rejected"
             docker: false,
             merge_queue: false,
         };
-        let chat06 = decl(&["id:chat-tool-definitions-accepted"]);
-        let chat07 = decl(&["id:chat-end-to-end-local-model"]);
+        let engine_keyed = decl(&["id:chat-tool-definitions-accepted"]);
+        let host_keyed = decl(&["id:chat-host-keyed"]);
+        let no_server = decl(&["id:examine-engine-keyed"]);
+        assert!(!no_server.starts_a_model_server());
+        let real_serve = decl(&[
+            "id:serve-real-lemonade",
+            "requires-gpu",
+            "requires-engine:lemonade",
+        ]);
+        let is_xfail = |d: &ScenarioDecl, c: &HostCapability| {
+            matches!(resolve(d, c, &m, included), Expectation::ExpectXfail { .. })
+        };
+
+        // A real engine: every row applies.
         let mut mi300x = cap("mi300x");
-        assert!(matches!(
-            resolve(&chat06, &mi300x, &m, included),
-            Expectation::ExpectXfail { .. }
-        ));
+        assert!(is_xfail(&engine_keyed, &mi300x));
+        assert!(is_xfail(&host_keyed, &mi300x));
+        assert!(is_xfail(&no_server, &mi300x));
+        assert!(is_xfail(&real_serve, &mi300x));
+
+        // The pre-warm recorded vLLM as not applicable: the mock backs the
+        // scenario, and only the row keyed on the engine goes.
         mi300x.engine_not_applicable = Some("vllm has no build for this SDK".to_owned());
+        assert!(mi300x.backs_background_model_with_mock());
         assert_eq!(
-            resolve(&chat06, &mi300x, &m, included),
+            resolve(&engine_keyed, &mi300x, &m, included),
             Expectation::ExpectPass
         );
+        // Not engine-keyed: `entry.when.effective_engine.is_some()`.
+        assert!(is_xfail(&host_keyed, &mi300x));
+        // Starts no server: `decl.starts_a_model_server()`.
+        assert!(is_xfail(&no_server, &mi300x));
+        // `requires-gpu` serves with the real engine: `!decl.requires_gpu`.
+        assert!(is_xfail(&real_serve, &mi300x));
+
+        // No usable GPU, though the gfx target says vLLM (an empty visibility
+        // mask, a WSL driver that is not ready): the mock backs it too, with
+        // `engine_not_applicable` unset, which is why the guard asks
+        // `backs_background_model_with_mock` and not the field.
+        let mut no_gpu = cap("mi300x");
+        no_gpu.has_amd_gpu = false;
+        assert!(no_gpu.engine_not_applicable.is_none());
+        assert!(no_gpu.backs_background_model_with_mock());
         assert_eq!(
-            resolve(&chat07, &mi300x, &m, included),
+            resolve(&engine_keyed, &no_gpu, &m, included),
             Expectation::ExpectPass
         );
+        assert!(is_xfail(&host_keyed, &no_gpu));
     }
 }
