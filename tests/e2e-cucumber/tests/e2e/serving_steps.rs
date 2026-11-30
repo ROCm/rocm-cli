@@ -1624,8 +1624,10 @@ async fn setup_background_model(world: &mut E2eWorld) {
     // The same holds on a GPU lane whose pre-warm recorded the serving engine as
     // not applicable: a real serve can only fail on the missing engine, so the
     // mock backs it there too (`HostCapability::backs_background_model_with_mock`,
-    // which says when). `expectation::resolve` then ignores engine-keyed xfail
-    // rows for these scenarios, since the real engine never runs.
+    // which says when). `Expectations::applicable_entries` (the one place
+    // `resolve`, `is_xfail` and `serve_timeout_for` read the xfail rows through)
+    // then ignores engine-keyed rows for these scenarios, since the real engine
+    // never runs.
     if e2e_cucumber::capability::host_capability().backs_background_model_with_mock() {
         let mock = MockServer::start("TestModel/E2E-1B").await;
         world.endpoint = Some(mock.base_url());

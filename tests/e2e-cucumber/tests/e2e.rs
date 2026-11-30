@@ -1751,14 +1751,13 @@ async fn run_suite() {
             // cold-start window (keeps the collapsed one-job-per-platform run
             // inside its time budget).
             let decl = ScenarioDecl::from_tags(&scenario.tags);
-            if let Some(id) = &decl.id {
-                let engine = decl.effective_engine(cap);
+            if decl.id.is_some() {
                 // A matching xfail matrix override (fail-fast for a known-bug
                 // serve) takes precedence; otherwise a `@serve-timeout:<secs>` tag
                 // (a genuinely slow serve, e.g. a large model) applies. Absent
                 // both → the step default.
                 world.serve_timeout_override = matrix.serve_timeout_override(&decl, cap);
-                world.expect_xfail = matrix.is_xfail(id, cap, engine);
+                world.expect_xfail = matrix.is_xfail(&decl, cap);
             }
             Box::pin(async {})
         })
