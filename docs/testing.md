@@ -4447,8 +4447,8 @@ User environment even if the read guard regressed: fix-6 writes through
 PowerShell, which cannot start; fix-2 would read both scopes as unset and find
 nothing to clear, so it never reaches its `setx`; and `diagnose-70` is a dry
 run, which never runs `setx`. The fix-9 path that does write is held by the unit
-tests. These three run only on the self-hosted Strix Halo Windows lanes, neither
-of which is a required check: `E2E tests (Strix Halo, Windows, <sdk>)`
+tests. These three run only on the self-hosted Strix Halo Windows lanes,
+neither of which is a required check: `E2E tests (Strix Halo, Windows, <sdk>)`
 (`e2e-gpu-strix-windows` in
 [e2e-selfhosted.yml](../.github/workflows/e2e-selfhosted.yml), on a pull request
 that touches its `serve` paths, on pushes and in the merge queue) and `E2E tests
