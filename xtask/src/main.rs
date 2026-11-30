@@ -210,7 +210,7 @@ pub(crate) enum Command {
         /// Verify the notices file is up to date without writing; exit non-zero if it would change.
         #[arg(long)]
         check: bool,
-        /// Skip silently when cargo-about is missing or not the pinned version, instead of
+        /// Warn and pass when cargo-about is missing or not the pinned version, instead of
         /// failing. For the local git hook; conflicts with --check so CI's gate always runs.
         #[arg(long, conflicts_with = "check")]
         if_available: bool,
