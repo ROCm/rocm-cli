@@ -62,7 +62,7 @@ pub(crate) fn advisory_for_runtime_key(paths: &AppPaths, runtime_key: &str) -> O
 }
 
 /// [`advisory_for_runtime_key`] for a host that is (`is_wsl`) or is not WSL2.
-fn advisory_for_runtime_key_on(
+pub(crate) fn advisory_for_runtime_key_on(
     is_wsl: bool,
     paths: &AppPaths,
     runtime_key: &str,

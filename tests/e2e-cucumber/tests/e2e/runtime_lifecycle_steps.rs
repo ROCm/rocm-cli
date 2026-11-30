@@ -819,6 +819,48 @@ async fn good_sdk_is_active(world: &mut E2eWorld) {
     assert_eq!(active_runtime_key(world), GOOD_SDK_KEY);
 }
 
+/// The state `runtimes rollback` returns from: 10.1.0 active, 10.2.0 recorded as the
+/// previous runtime. Run without the simulated host root: only the rollback that
+/// follows is about the host.
+#[given("the ROCm SDK 10.1.0 runtime is active after the ROCm SDK 10.2.0 runtime")]
+async fn good_sdk_active_after_slow_sdk(world: &mut E2eWorld) {
+    crate::run_rocm_ok(world, &["runtimes", "activate", SLOW_SDK_KEY]);
+    crate::run_rocm_ok(world, &["runtimes", "activate", GOOD_SDK_KEY]);
+}
+
+#[when("the user rolls back on that host")]
+async fn rollback_on_simulated_host(world: &mut E2eWorld) {
+    push_simulated_host_root(world);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["runtimes", "rollback"]);
+    record(world, stdout, stderr, rc);
+}
+
+#[then(
+    "the rollback succeeds and warns that model loading can be slow on WSL2 and names ROCm SDK 10.1.0"
+)]
+async fn rollback_warns_about_slow_sdk(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    assert!(
+        out.contains("runtime rolled back")
+            && out.contains(&format!("runtime_key: {SLOW_SDK_KEY}")),
+        "expected a rollback to {SLOW_SDK_KEY}, got:\n{out}"
+    );
+    let warning = out
+        .lines()
+        .find(|line| line.starts_with(SLOW_SDK_ADVISORY))
+        .unwrap_or_else(|| panic!("no slow-SDK warning in:\n{out}"));
+    assert!(
+        warning.contains("rocm install sdk --version 10.1.0")
+            && warning.contains("rocm runtimes activate <runtime_key>"),
+        "the warning names the way out: {warning}"
+    );
+}
+
+#[then("the ROCm SDK 10.2.0 runtime is the active runtime")]
+async fn slow_sdk_is_active(world: &mut E2eWorld) {
+    assert_eq!(active_runtime_key(world), SLOW_SDK_KEY);
+}
+
 #[then("the activation succeeds without that warning")]
 async fn activation_has_no_slow_sdk_warning(world: &mut E2eWorld) {
     let out = ok_output(world);

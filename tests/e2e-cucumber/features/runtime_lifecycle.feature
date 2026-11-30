@@ -475,13 +475,14 @@ Feature: Runtime lifecycle state machine
   # activated, and the way out it names has to work: activating a registered
   # 10.1.0 runtime ends the warning. The host is simulated (`/dev/dxg` under a
   # test host root), so the scenario holds on a machine that is not WSL2 and on
-  # one that is. The same warning is printed by `rocm runtimes rollback`,
-  # `rocm update --apply --activate`, `rocm install sdk` and a Lemonade
-  # `rocm serve`. The last two cannot run on the mock lane without a download or a
-  # GPU, so their wiring is covered by unit tests (the planted-manifest lookup in
-  # apps/rocm/src/runtime_advisory.rs and the finalized install report in
-  # apps/rocm/src/runtime_install_finalize.rs); the `rocm serve` call site itself is
-  # one line with no scenario or unit test of its own.
+  # one that is. The same warning is printed by `rocm runtimes rollback`
+  # (runtime-lifecycle-35 below), `rocm update --apply --activate`,
+  # `rocm install sdk` and a Lemonade `rocm serve`. The last three cannot run on the
+  # mock lane without a download or a GPU, so their wiring is covered by unit tests
+  # (the planted-manifest lookup in apps/rocm/src/runtime_advisory.rs, the
+  # activation step of the update in apps/rocm/src/update_cmd.rs and the finalized
+  # install report in apps/rocm/src/runtime_install_finalize.rs); the
+  # `rocm serve` call site itself is one line with no scenario or unit test of its own.
   @id:runtime-lifecycle-activate-warns-about-slow-sdk-on-wsl @requires-os:linux
   Scenario: runtime-lifecycle-33 - Activating ROCm SDK 10.2.0 on WSL2 warns that loading a model can be slow, and activating 10.1.0 ends the warning
     Given a WSL2 host
@@ -500,3 +501,15 @@ Feature: Runtime lifecycle state machine
     And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
     When the user activates the ROCm SDK 10.2.0 runtime
     Then the activation succeeds without that warning
+
+  # `rocm runtimes rollback` is the other command that makes a runtime active again,
+  # so rolling back onto the slow runtime owes the same warning, and the rollback
+  # must really have switched to it.
+  @id:runtime-lifecycle-rollback-warns-about-slow-sdk-on-wsl @requires-os:linux
+  Scenario: runtime-lifecycle-35 - Rolling back to ROCm SDK 10.2.0 on WSL2 warns that loading a model can be slow
+    Given a WSL2 host
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    And the ROCm SDK 10.1.0 runtime is active after the ROCm SDK 10.2.0 runtime
+    When the user rolls back on that host
+    Then the rollback succeeds and warns that model loading can be slow on WSL2 and names ROCm SDK 10.1.0
+    And the ROCm SDK 10.2.0 runtime is the active runtime

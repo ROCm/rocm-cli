@@ -2313,17 +2313,26 @@ follows the command the warning names (`rocm runtimes activate` for a registered
 one; the other command it names, `rocm install sdk --version 10.1.0`, is only
 checked to parse, because installing needs a download;
 `@id:runtime-lifecycle-slow-sdk-warning-is-wsl-only` (`runtime-lifecycle-34`) is the
-same activation on a host that is not WSL2 and expects none. `rocm install sdk`
-and `rocm serve` cannot run on the mock lane, so the advisory's text and the
-versions, hosts and serve engines it applies to are pinned by
+same activation on a host that is not WSL2 and expects none;
+`@id:runtime-lifecycle-rollback-warns-about-slow-sdk-on-wsl` (`runtime-lifecycle-35`)
+activates the 10.2.0 runtime and then the 10.1.0 one, runs `rocm runtimes rollback`
+on the simulated WSL2 host, expects the warning, and expects the 10.2.0 runtime to
+be the active one again. `rocm update --apply --activate`, `rocm install sdk` and
+`rocm serve` cannot run on the mock lane (the first two install from a download,
+which no scenario here can stand in for, and every update scenario is a
+`--dry-run`), so the advisory's text and the versions, hosts and serve engines it
+applies to are pinned by
 [runtime_advisory.rs](../apps/rocm/src/runtime_advisory.rs)'s unit tests (including
-the lookup from a planted manifest), and the install report by
+the lookup from a planted manifest), the update's activation step by
+`an_update_activation_carries_the_slow_sdk_advisory_on_wsl_only` in
+[update_cmd.rs](../apps/rocm/src/update_cmd.rs) (the advisory is asserted together
+with the runtime that became active), and the install report by
 `a_finalized_slow_sdk_install_report_carries_the_warning_on_wsl` in
 [runtime_install_finalize.rs](../apps/rocm/src/runtime_install_finalize.rs). The
 single `rocm serve` call site is not covered by a test:
 
 ```bash
-cargo xtask e2e -- -n 'runtime-lifecycle-3[34] '
+cargo xtask e2e -- -n 'runtime-lifecycle-3[345] '
 cargo test -p rocm --bin rocm -- runtime_advisory slow_sdk
 ```
 

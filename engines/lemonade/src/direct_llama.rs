@@ -3148,10 +3148,10 @@ mod tests {
             "{quoted:?}"
         );
         assert!(quoted.contains("evil"), "{quoted:?}");
-        assert!(
-            quoted
-                .lines()
-                .all(|l| l.chars().count() <= READY_FAILURE_LOG_LINE_CHARS + 200),
+        // The overlong line is cut to exactly the cap and no line is longer.
+        assert_eq!(
+            quoted.lines().map(|l| l.chars().count()).max(),
+            Some(READY_FAILURE_LOG_LINE_CHARS),
             "{quoted:?}"
         );
         assert!(!quoted.contains(&long), "{quoted:?}");

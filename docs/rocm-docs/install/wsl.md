@@ -34,7 +34,7 @@ the other platforms, see [Installing ROCm CLI](installation.md).
 
 ```{include} ../../wsl.md
 :start-after: "## Known Issue: ROCm SDK 10.2.0 Loads Models Slowly"
-:end-before: "## Diagnosing A WSL Host"
+:end-before: "### Where the silence limit is enforced (maintainer note)"
 ```
 
 ## Diagnosing a WSL host

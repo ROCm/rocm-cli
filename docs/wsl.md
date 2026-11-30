@@ -220,13 +220,21 @@ log.
 
 `llama-server` writes nothing to its log while it copies the model to the GPU, so
 a load that is slow enough to take more than five minutes (several GiB at 20 MiB/s)
-is still stopped by that silence limit (`SERVE_SILENT_LOAD_LIMIT` in
-`crates/rocm-core/src/endpoint_readiness.rs`), both by the engine
-(`DIRECT_SERVER_READY_POLICY` in `engines/lemonade/src/direct_llama.rs`) and by the
-interactive wait that `rocm serve` runs (`SILENT_LOAD` in
-`apps/rocm/src/serve_progress.rs`). The limit is not raised,
+is still stopped by that silence limit, both by the engine and by the interactive
+wait that `rocm serve` runs. The limit is not raised,
 because the measurement above ended in a fault after the load. Moving to 10.1.0 is
 the way past it.
+
+### Where the silence limit is enforced (maintainer note)
+
+The limit is `SERVE_SILENT_LOAD_LIMIT` in
+[endpoint_readiness.rs](../crates/rocm-core/src/endpoint_readiness.rs). The engine
+applies it through `DIRECT_SERVER_READY_POLICY` in
+[direct_llama.rs](../engines/lemonade/src/direct_llama.rs), and the interactive wait
+that `rocm serve` runs through `SILENT_LOAD` in
+[serve_progress.rs](../apps/rocm/src/serve_progress.rs). This subsection is not
+published on the docs site (its include ends before it), because its relative links
+point at source files outside that site.
 
 ## Diagnosing A WSL Host
 
