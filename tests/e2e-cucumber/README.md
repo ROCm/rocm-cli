@@ -22,7 +22,7 @@ use an in-process axum server; GPU-tier tests run real model serving.
 
 - Rust toolchain (cargo)
 - A Linux host, native or WSL2, or a native Windows host; the tags decide which scenarios apply on each ([CI lanes](#tags-and-per-scenario-expectations)). Every Windows CI lane sets `ROCM_CLI_BINARY`, so `cargo xtask e2e`'s own build step is not run on Windows in CI.
-- For GPU-tier tests: an AMD GPU with ROCm drivers and `rocm` binary on PATH
+- For GPU-tier tests: an AMD GPU with ROCm drivers ([Running tests](#running-tests) says which `rocm` binary is tested)
 
 ## Directory layout
 
@@ -99,7 +99,7 @@ A green run does not show that every scenario ran: a scenario that resolves to s
 
 | Variable | Default | Description |
 |---|---|---|
-| `ROCM_CLI_BINARY` | `rocm` (on PATH) | Path to the rocm binary under test |
+| `ROCM_CLI_BINARY` | set by `cargo xtask e2e` after its release build; otherwise `rocm` on PATH | Path to the rocm binary under test |
 | `ROCM_CLI_ROCMD_BINARY` | set by `cargo xtask e2e` after its release build | Path to the rocmd binary required by rocmd-backed scenarios; explicit in prebuilt mode |
 | `ROCM_CLI_CONFIG_DIR` | (temp dir) | Isolated config directory per scenario |
 | `ROCM_CLI_DATA_DIR` | (temp dir) | Isolated data directory per scenario |
@@ -158,10 +158,9 @@ select scenarios with the gating kept.
 
 ## Tags and per-scenario expectations
 
-Each CI job runs the suite as a whole (`cargo xtask e2e`, no `-t` filter); the
-harness resolves every scenario to **pass / xfail / skip** at runtime from its
-capability tags plus the known-bug matrix, then reconciles the actual result
-against that expectation.
+Without a `-n`/`--tags` filter, the harness resolves every scenario to **pass /
+xfail / skip** at runtime from its capability tags plus the known-bug matrix,
+then reconciles the actual result against that expectation.
 
 Four tags tier the suite at runtime rather than by a `-t` filter, so a scenario
 carrying one runs only where its opt-in is set: `@nightly` (`E2E_INCLUDE_NIGHTLY`),
@@ -211,7 +210,7 @@ Scenarios carry stable-id and capability tags:
 | `@requires-oom-fault-injection` | Needs the `rocm` binary under test to carry the test-only `e2e-oom-fault-injection` hook, which fabricates a managed launch so `rocm serve`'s summary can be verified without a GPU: one that runs out of GPU memory (the OOM guidance), or, in its `ready` mode, one that becomes ready and then fails its smoke test, or one that dies on a vLLM compiled extension that failed to load - and whatever modes are added next (`e2e_simulate_oom_launch` in [readiness.rs](../../apps/rocm/src/service_launch/readiness.rs) is the list). On Linux the same feature also carries a stand-in engine (`ROCM_E2E_SIMULATE_STARTUP_EXIT=1`) that logs a line and exits during startup, so the interactive startup wait's failure path runs for real. Unlike every other capability this one **cannot be probed** — no product command exposes it — so `xtask e2e` reports it via `ROCM_E2E_OOM_FAULT_INJECTION=1`, set only when xtask compiled the binary itself with the feature. A prebuilt `ROCM_CLI_BINARY` (the self-hosted lanes' shipping release build) has the hook compiled out, so these scenarios resolve to **skip** there and run on the mock lane. |
 | `@serve-timeout:<secs>` | Lengthen the serve-readiness wait for a genuinely slow serve (e.g. a large model). A matching xfail row's `serve_timeout_secs` overrides it, even with a shorter value, which also lowers the CLI's own readiness caps. |
 | `@nightly` | Expensive scenario skipped by default; included when `E2E_INCLUDE_NIGHTLY=1`. |
-| `@lifecycle` | Expensive, OS-mutating release-lifecycle scenario (packaging + real installer + install/uninstall). Skipped by default; included when `E2E_INCLUDE_LIFECYCLE=1`. `E2E_ONLY_LIFECYCLE=1` selects only this set without bypassing expectation resolution. A caller can additionally fold specific non-`@lifecycle` scenarios into that restricted set via `E2E_ALSO_RUN_IDS` (comma-separated `@id`s), without tagging them `@lifecycle` — which would also pull them out of the full-suite lanes that don't set `E2E_INCLUDE_LIFECYCLE`. `ci.yml`'s Windows lane uses this to fold in the hermetic comfyui-01/02/03 scenarios, the native-Windows vLLM refusal scenarios serve-33/34/35, and the side-by-side runtime scenarios runtime-lifecycle-19/20/21. |
+| `@lifecycle` | Expensive, OS-mutating release-lifecycle scenario (packaging + real installer + install/uninstall). Skipped by default; included when `E2E_INCLUDE_LIFECYCLE=1`. `E2E_ONLY_LIFECYCLE=1` selects only this set without bypassing expectation resolution. A caller can additionally fold specific non-`@lifecycle` scenarios into that restricted set via `E2E_ALSO_RUN_IDS` (comma-separated `@id`s), without tagging them `@lifecycle` — which would also pull them out of the full-suite lanes that don't set `E2E_INCLUDE_LIFECYCLE`. `ci.yml`'s `windows-release` job uses this to fold in the hermetic comfyui-01/02/03 scenarios, the native-Windows vLLM refusal scenarios serve-33/34/35, and the side-by-side runtime scenarios runtime-lifecycle-19/20/21. |
 | `@requires-docker` | Premise is a second machine stood up as a container (the successful `rocm remote` paths). Resolves to **skip** unless `E2E_INCLUDE_DOCKER=1` is set, which the GitHub-hosted `E2E tests` lane does, and a container runtime answers. |
 | `@merge-queue` | Heavy real-GPU serve, redundant with a cheaper per-engine canary on the PR path. Resolves to **skip** unless `E2E_MERGE_QUEUE` is set; [`e2e-selfhosted.yml`](../../.github/workflows/e2e-selfhosted.yml) sets it for `merge_group` events only. |
 
@@ -239,8 +238,14 @@ serve does not compete with the first for device memory, and the failure quotes
 the service log tail plus the device's free-VRAM state, which is where the
 engine's own reason for the stall is recorded.
 
-CI runs one job per platform, each executing the full suite. The mock job lives
-in the `CI` workflow (`ci.yml`); the self-hosted GPU jobs live in a separate
+The jobs in the table below run `cargo xtask e2e` over the whole suite. A
+self-hosted dispatch can narrow that with `name_filter`; "Triggers" in
+[ci-hardware-testing.md](../../docs/ci-hardware-testing.md#triggers) covers that
+input and when each self-hosted job runs. Two `ci.yml` jobs outside the table
+run a narrower selection: `build-and-test` only the `@lifecycle` scenarios, and
+`windows-release` those plus the ones its `E2E_ALSO_RUN_IDS` names (the
+`@lifecycle` row above lists them). The blocking mock job (`e2e`) lives in the
+`CI` workflow (`ci.yml`); the self-hosted GPU jobs live in a separate
 `E2E self-hosted` workflow (`e2e-selfhosted.yml`) so a job queued on an offline
 self-hosted runner can never stall `ci.yml`'s merge-required checks:
 
@@ -251,11 +256,6 @@ self-hosted runner can never stall `ci.yml`'s merge-required checks:
 | `e2e-gpu-strix-ubuntu` | `e2e-selfhosted.yml` | Strix Halo / Ubuntu (self-hosted) | no |
 | `e2e-gpu-strix-windows` | `e2e-selfhosted.yml` | Strix Halo / Windows (self-hosted) | no |
 | `e2e-wsl` | `e2e-selfhosted.yml` | Strix Halo / Ubuntu under WSL2 (self-hosted) | no |
-
-`e2e-gpu-strix-ubuntu` skips `pull_request` (one Linux GPU
-node and one Windows GPU pool per PR); it also skips `merge_group` and still runs on `push`
-and dispatch. The merge queue therefore has no native Linux GPU lane
-(MI300X skips it too); it runs only Windows Strix and WSL2.
 
 The blocking mock job passes when every applicable scenario is pass-or-xfail with
 no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow

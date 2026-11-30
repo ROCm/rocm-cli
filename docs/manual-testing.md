@@ -1065,7 +1065,7 @@ and the serve reports the server as it found it.
 
 #### Windows host check
 
-The Windows build-and-test job runs the workspace unit tests, which include two
+The `windows-debug` job runs the workspace unit tests, which include two
 `#[cfg(windows)]` tests in `proc_lifecycle.rs` that stop a real `ping` process
 through the PID hold, the creation-time read and the System32 `taskkill`. It does
 not run any scenario, and nothing there stages the unrun parts: the end-to-end
