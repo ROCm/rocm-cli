@@ -437,12 +437,8 @@ pub(crate) enum ComfyuiCommand {
     },
 }
 
-// The doc comments below are `--help` output, one of the four user-facing
-// surfaces that describe these commands. When a command's flags, defaults,
-// arguments, or observable behaviour change here, change the other three in the
-// same commit too (AGENTS.md section 5): README.md, docs/testing.md, and
-// docs/manual-testing.md. `--help` is the one most often left behind, because
-// it is the only one of the four that is not a Markdown file.
+// The doc comments below are `--help` output; AGENTS.md section 5 says what
+// changes in the same commit when a command's behaviour changes here.
 #[derive(Subcommand, Debug)]
 pub(crate) enum ServicesCommand {
     /// Show currently running local model servers, and count the records that
