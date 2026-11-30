@@ -4026,11 +4026,14 @@ async fn assert_summary_names_the_default_reservation(world: &mut E2eWorld) {
     // Whitespace-free, so a soft-wrapped row cannot split the phrase. The note is
     // only this line, so a summary that merely contains the flag name elsewhere
     // would not satisfy it.
+    let screen_text = screen_without_whitespace(&screen);
     assert!(
-        screen_without_whitespace(&screen).contains("thisGPUsharessystemmemory")
-            && screen_without_whitespace(&screen)
-                .contains("reserving0.3instead(--gpu-memory-utilization0.3)"),
-        "the summary must say the GPU shares system memory and which reservation was used:\n{screen}"
+        screen_text.contains("thisGPUsharessystemmemory"),
+        "the summary must say the GPU shares system memory:\n{screen}"
+    );
+    assert!(
+        screen_text.contains("reserving0.3instead(--gpu-memory-utilization0.3)"),
+        "the summary must say which reservation was used:\n{screen}"
     );
 }
 

@@ -5687,8 +5687,9 @@ a **prebuilt** `ROCM_CLI_BINARY`: the hook is compiled out there, the
 `@requires-oom-fault-injection` skip no longer applies, and the scenario fails
 for the wrong reason instead of being reported as skipped. Do not select it by
 name on that route, nor any other `@requires-oom-fault-injection` scenario
-(`@id:serve-smoke-failure-summary` and `@id:serve-vllm-extension-load-hint` carry
-the same tag). Note also that `-n` matches the scenario *name*
+(`grep -n requires-oom-fault-injection tests/e2e-cucumber/features/*.feature`
+finds each scenario carrying the tag, along with comments that mention it).
+Note also that `-n` matches the scenario *name*
 (`serve-41 - A launch that runs out of GPU memory ...`), not the `@id:` tag, so
 passing an id to it selects nothing and the run fails with
 `0 scenarios executed` (see [E2E runs that test nothing fail](#e2e-runs-that-test-nothing-fail)).
