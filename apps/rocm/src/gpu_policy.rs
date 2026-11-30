@@ -669,11 +669,18 @@ fn select_auto_gpu_index(
 /// separately by `rocm_core`'s `KFD_OPEN_TIMEOUT` (2s on Linux, no probe at all
 /// elsewhere). So one probe costs up to 12s on Linux, not 10s.
 ///
-/// `serve` runs the two probes sequentially — `gpu_vram_usage` before the launch
+/// `serve` runs its probes sequentially, and how many it runs depends on the
+/// launch. The ordinary launch runs two — `gpu_vram_usage` before the launch
 /// lock, `detect_gpu_count` either in the `--gpu <index>` validation or inside
 /// the lock for `--gpu auto` — so a Linux host where the KFD open hangs *and*
 /// `amd-smi` then stalls adds up to ~24s to an interactive launch (2 × (2s +
-/// 10s)); the single-probe `--model` readiness path adds up to ~12s.
+/// 10s)). `rocm serve` of vLLM with no memory value set on an APU target runs a
+/// third, a `detect_gpu_count` made through [`host_gpu_shares_system_memory`]
+/// from `serve_cmd::serve` before either of those, which brings that ceiling to
+/// ~36s (3 × (2s + 10s)); under `--cpu-only` it is the only probe, so ~12s. It
+/// is made before the live-service check in the same closure, so a launch that
+/// then reuses a running server has paid it too. The single-probe `--model`
+/// readiness path adds up to ~12s.
 ///
 /// The pre-flight's 2s is only spent on a host whose device open is actually
 /// hanging, which is also the host on which the probe then declines and the
@@ -682,7 +689,7 @@ fn select_auto_gpu_index(
 /// assumes the good case is not a ceiling.
 ///
 /// Before this bound existed both probes called `.output()` with no timeout at
-/// all, so a stalling host hung indefinitely; ~24s is the ceiling replacing
+/// all, so a stalling host hung indefinitely; the ceilings above replace
 /// "forever", not a new cost.
 ///
 /// It is a ceiling on *this* hazard, not on every one. It holds when the

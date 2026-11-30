@@ -53,10 +53,10 @@ const UNRELATED_LIVE_MODEL: &str = "e2e/unrelated-live-model";
 /// [`REUSE_REFUSAL_MODEL`] picked it, so this aliases that constant rather than
 /// repeating the literal.
 const LEMONADE_SERVE_TARGET: &str = REUSE_REFUSAL_MODEL;
-/// Model id for the fabricated-launch scenarios (`@id:serve-oom-launch-memory-guidance`
-/// and `@id:serve-smoke-failure-summary`), kept
-/// distinct from every other e2e serve model so their service records can never
-/// collide with another scenario's.
+/// Model id for the fabricated-launch scenarios: those that serve through a
+/// stand-in engine (one that exits, writes an OOM log, or answers from a mock
+/// server) rather than a real model. Kept distinct from every other e2e serve
+/// model so their service records can never collide with another scenario's.
 const OOM_LAUNCH_MODEL: &str = "e2e/oom-launch-model";
 /// How long to wait for a freshly served model's endpoint to become ready.
 ///

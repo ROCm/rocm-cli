@@ -5575,7 +5575,8 @@ hardware:
 On an APU whose GPU shares system memory, `rocm serve` starts vLLM with
 `--gpu-memory-utilization 0.3` when nothing else chose a value, and prints a
 note saying so (see [vllm.md](vllm.md#apus-whose-gpu-shares-system-memory)).
-Scenarios in `features/model_serving.feature`; serve-72 to serve-74 read the
+Scenarios in
+[model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature); serve-72 to serve-74 read the
 engine recipe the launch recorded, not only the screen, and serve-75 asserts
 that the running server was reused. The test-only `ready` hook of the
 managed-launch fixture records that recipe, and the planted host root stands in

@@ -17,7 +17,10 @@
 //! (`existing_live_managed_service_in`, and the records-in-hand match rule
 //! `find_live_managed_service` serve's reuse check uses), the serve reuse pre-gate that decides whether
 //! asking the engine about reuse is worth a round-trip
-//! (`live_managed_services_for_model`), the "is this record live" classifier
+//! (`live_managed_services_for_model`), the check that a live service already
+//! runs exactly the recipe a request would pass, so serve's shared-memory
+//! default does not make a reusable server look different
+//! (`live_service_started_with`), the "is this record live" classifier
 //! (`managed_service_is_live`), and the dashboard sidebar's ready/starting/past-
 //! attempts counts and one-line status text
 //! (`ManagedServiceSidebarCounts`/`managed_service_sidebar_counts`/
