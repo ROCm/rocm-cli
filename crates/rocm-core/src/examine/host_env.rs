@@ -376,6 +376,44 @@ pub(crate) const SVM_MAPPING_FAILED: &str = "svm mapping failed";
 /// case -- and the common tail below matches both.
 pub(crate) const SVM_ALREADY_ALLOCATED: &str = "already allocated by svm";
 
+/// Which of the two amdkfd SVM lines a kernel-log line is, if either.
+///
+/// The two are kept apart rather than collapsed into one "SVM failure",
+/// because they are different faults with different fixes -- see the variants
+/// and the constants they name. `check_24_apu_unified_memory` scores and words
+/// them separately, mirroring the split the paste table
+/// `KEYWORDS_APU_UNIFIED_MEMORY` in `diagnose/scoring.rs` already makes for
+/// the same two strings typed by a user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SvmLogKind {
+    /// [`SVM_MAPPING_FAILED`]: a host-memory reservation refused against the
+    /// kernel's own ceiling. The fault this entry is about.
+    MappingFailed,
+    /// [`SVM_ALREADY_ALLOCATED`]: an address collision between a buffer the
+    /// application registered and an existing SVM range. Not a shortage of
+    /// host memory, so the aperture parameters do not necessarily explain it.
+    AlreadyAllocated,
+}
+
+/// Which amdkfd SVM line `line` is, matched case-insensitively, or `None`.
+///
+/// Classifies one line. Which kind wins when a *log* holds both is the
+/// reader's decision, not this function's: `svm_evidence` in `diagnose/linux.rs`
+/// scans for [`SvmLogKind::MappingFailed`] across the whole window before
+/// settling for a collision, because the collision line can be a downstream
+/// symptom of a pool that is already full but never the other way round, and
+/// whichever the kernel printed first says nothing about that.
+pub(crate) fn svm_log_kind(line: &str) -> Option<SvmLogKind> {
+    let lower = line.to_lowercase();
+    if lower.contains(SVM_MAPPING_FAILED) {
+        Some(SvmLogKind::MappingFailed)
+    } else if lower.contains(SVM_ALREADY_ALLOCATED) {
+        Some(SvmLogKind::AlreadyAllocated)
+    } else {
+        None
+    }
+}
+
 /// Whether `line` is one of the amdkfd SVM lines the unified-memory check
 /// reads, matched case-insensitively.
 ///
@@ -385,9 +423,15 @@ pub(crate) const SVM_ALREADY_ALLOCATED: &str = "already allocated by svm";
 /// `dmesg_amdgpu_tail`. Were the two to drift apart, the probe would be
 /// reserving space for lines the check does not recognise while dropping the
 /// ones it does, and the reserved bucket would protect nothing.
+///
+/// Both kinds keep their reserved share of the window. The collision line is
+/// not dropped from the bucket merely because it scores less: it is still
+/// evidence the check prints, and a line that is evicted cannot be read back
+/// at all, which would be a worse answer than a correctly weighted one.
+/// Defined in terms of [`svm_log_kind`] so the bucket and the reader can only
+/// ever recognise the same set of lines.
 pub(crate) fn is_svm_log_line(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    lower.contains(SVM_MAPPING_FAILED) || lower.contains(SVM_ALREADY_ALLOCATED)
+    svm_log_kind(line).is_some()
 }
 
 /// The phrases that make an amdgpu kernel-log line worth keeping, matched

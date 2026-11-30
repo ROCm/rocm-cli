@@ -35,9 +35,14 @@ mod wsl;
 use framework::probe_framework;
 // The two SVM phrase constants are deliberately not re-exported: the only
 // reader outside `host_env` matched on them by hand, and now shares
-// `is_svm_log_line` with the probe instead, so that the lines given a reserved
-// place in the kept window are exactly the lines the check recognises.
-pub(crate) use host_env::{DMESG_HITS_KEPT, DMESG_LINES_SCANNED, is_svm_log_line};
+// `svm_log_kind` with the probe instead, so that the lines given a reserved
+// place in the kept window are exactly the lines the check recognises -- and
+// that the check tells the two apart by the same rule the probe used to
+// recognise them, rather than by a second copy of the phrases.
+// `is_svm_log_line` stays private to `host_env`: it is the bucket predicate,
+// and a reader outside wanting to know *which* line it has must ask
+// `svm_log_kind`, which is the question that has two different answers.
+pub(crate) use host_env::{DMESG_HITS_KEPT, DMESG_LINES_SCANNED, SvmLogKind, svm_log_kind};
 use host_env::{
     probe_container, probe_cpu_linux, probe_cpu_windows, probe_dmesg_amdgpu, probe_env, probe_os,
     probe_shared_memory,

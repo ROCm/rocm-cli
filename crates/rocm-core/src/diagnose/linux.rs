@@ -785,6 +785,32 @@ const RECOMMENDED_GTT_SHARE_OF_RAM: f64 = 0.75;
 /// both bands.
 const MIN_RAM_GIB_FOR_RECOMMENDATION: f64 = 8.0;
 
+/// The usable RAM, in GiB, at which three quarters exactly meets the kernel's
+/// own `RAM - RAM/64 - 1.5 GiB` ceiling.
+///
+/// Derived rather than written down, so it cannot drift from
+/// [`RECOMMENDED_GTT_SHARE_OF_RAM`]: solving
+/// `share * R = R - R/64 - KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB` for `R` gives
+/// `1.5 / (1 - 1/64 - 0.75)`, which is 6.4 at the current share.
+///
+/// This is the line the two reasons for recommending nothing fall either side
+/// of, and the summary says which one applies. Below it the refusal is forced
+/// arithmetic; between it and [`MIN_RAM_GIB_FOR_RECOMMENDATION`] a figure
+/// would fit but only by a fraction of a GiB, so declining is a margin
+/// judgement. Stating the forced reason across the whole band would be false
+/// of the upper part of it.
+const RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING: f64 = KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB
+    / (1.0 - KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED - RECOMMENDED_GTT_SHARE_OF_RAM);
+
+/// The fixed part of the kernel's host-memory ceiling, in GiB.
+///
+/// `amdgpu_amdkfd_gpuvm_init_mem_limits` sets `max_system_mem_limit` to
+/// `RAM - RAM/64 - 1.5 GiB`; this is the 1.5.
+const KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB: f64 = 1.5;
+
+/// The RAM-proportional part of that same ceiling: the `RAM/64` term.
+const KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED: f64 = 1.0 / 64.0;
+
 /// The pair to recommend on a host with `ram_gib` of usable memory, as
 /// `(gttsize_mib, pages_limit)`.
 ///
@@ -811,7 +837,89 @@ fn recommended_limits(ram_gib: f64) -> Option<(u64, u64)> {
     (mib > 0).then_some((mib, pages))
 }
 
-/// The recent kernel log's verdict on SVM mapping, as an evidence line.
+/// Why no aperture is recommended for a host with `ram_gib` of usable RAM,
+/// as a sentence without its full stop.
+///
+/// Two reasons, not one, because
+/// [`MIN_RAM_GIB_FOR_RECOMMENDATION`] sits above
+/// [`RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING`] and the gap between them is
+/// deliberate -- the constants' own doc comments say so. Below the break-even
+/// the refusal is forced: three quarters of this host's RAM really is more
+/// than the kernel will hand out, and naming a figure would be naming one the
+/// kernel refuses. Between the break-even and the floor it would fit, by a
+/// fraction of a GiB, against a ceiling the kernel recomputes from whatever is
+/// left after the carve-out and everything else running -- so declining is a
+/// margin judgement and is stated as one. A 7 GiB host told the forced-
+/// arithmetic reason is simply being told something untrue about itself: its
+/// ceiling is 5.39 GiB and the share would be 5.
+///
+/// Only called with a finite, positive reading below
+/// [`MIN_RAM_GIB_FOR_RECOMMENDATION`]; the caller has already decided there is
+/// nothing to recommend.
+fn no_recommendation_reason(ram_gib: f64) -> String {
+    // `RAM - RAM/64 - 1.5`, written as a fused multiply-add because clippy's
+    // `suboptimal_flops` asks for one; the subtraction of the fixed reserve
+    // stays outside it.
+    let kernel_ceiling_gib = ram_gib.mul_add(-KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED, ram_gib)
+        - KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB;
+    let share_gib = ram_gib * RECOMMENDED_GTT_SHARE_OF_RAM;
+    if ram_gib < RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING {
+        format!(
+            "The kernel caps the host memory it will hand out at about RAM - RAM/64 - 1.5 GiB, \
+             which on this host is about {kernel_ceiling_gib:.1} GiB, while the three-quarter \
+             share this entry would otherwise name comes to {share_gib:.1} GiB. There is no \
+             arithmetic here that works: any aperture worth setting would sit above that cap and \
+             be refused anyway -- that refusal being the SVM failure this entry reports"
+        )
+    } else {
+        format!(
+            "The kernel caps the host memory it will hand out at about RAM - RAM/64 - 1.5 GiB, \
+             which on this host is about {kernel_ceiling_gib:.1} GiB. The share this entry would \
+             name, {share_gib:.1} GiB, does fit under that -- but only by \
+             {:.1} GiB, and the kernel recomputes the cap from whatever the BIOS carve-out and \
+             everything else running leave. That is why no figure is offered below \
+             {MIN_RAM_GIB_FOR_RECOMMENDATION:.0} GiB even where the arithmetic permits one: a \
+             margin that thin is advice to reboot into the same failure",
+            kernel_ceiling_gib - share_gib,
+        )
+    }
+}
+
+/// What an `SVM mapping failed` line in the kernel log is worth.
+///
+/// Alone enough to clear [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH),
+/// for the reason the paste table `KEYWORDS_APU_UNIFIED_MEMORY` gives the same
+/// phrase the same 50: nothing else in the kernel prints it, and the one path
+/// that does is a host-memory reservation refused against the ceiling this
+/// entry is about.
+const SVM_MAPPING_FAILED_LOG_SCORE: i32 = 50;
+
+/// What an `already allocated by SVM` line in the kernel log is worth.
+///
+/// Deliberately below [`SVM_MAPPING_FAILED_LOG_SCORE`], and below
+/// [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH), matching the 30 the
+/// paste table gives the identical phrase when a user types it. The line is a
+/// `pr_err` from `kfd_ioctl_alloc_memory_of_gpu` reporting an address
+/// collision between a registered buffer and an existing SVM range -- a
+/// different fault from running out of host memory, and not one the aperture
+/// parameters necessarily explain. It is corroboration, so on its own it must
+/// not carry the entry to a verdict; something else about this host has to
+/// agree first.
+///
+/// The alternative was to stop keying on the line here at all. That was
+/// rejected because the line is real evidence on an APU and the probe already
+/// reserves it a place in the kept window: dropping it would mean reading a
+/// log that holds a genuine amdkfd complaint and reporting nothing. Scoring it
+/// correctly keeps the evidence and removes the false verdict.
+const SVM_ALREADY_ALLOCATED_LOG_SCORE: i32 = 30;
+
+/// The recent kernel log's verdict on SVM, as a score and an evidence line.
+///
+/// The two amdkfd SVM lines are told apart rather than summed into one "SVM
+/// failure": they come from different files at different levels and mean
+/// different things, so they get different weights and different wording. The
+/// causal sentence -- "a reservation was refused against this host's memory
+/// ceiling" -- is true only of `SVM mapping failed` and is said only there.
 ///
 /// Both answers are stated, and neither is "this machine has never failed".
 /// The probe reads the last [`DMESG_LINES_SCANNED`](crate::examine::DMESG_LINES_SCANNED)
@@ -820,16 +928,37 @@ fn recommended_limits(ram_gib: f64) -> Option<(u64, u64)> {
 /// them, so a failure from an earlier run is simply not in the evidence this
 /// check can see. Saying so is the difference between "it did not happen" and
 /// "it is not in the window that was read".
-fn svm_evidence(e: &Examination) -> (bool, String) {
-    // The same predicate the probe reserves a bucket of the window for, so a
-    // line kept because it is an SVM line is a line this reader recognises.
-    let hit = e
+fn svm_evidence(e: &Examination) -> (i32, String) {
+    // The same classifier the probe reserves a bucket of the window for, so a
+    // line kept because it is an SVM line is a line this reader recognises --
+    // and is sorted into the same two kinds the probe knows about, rather than
+    // re-matched here against a second copy of the phrases.
+    //
+    // Chosen by kind and not by position: a log holding both must report the
+    // refusal, which is the stronger finding and the one this entry is about.
+    // A collision can be a downstream symptom of a pool that is already full,
+    // never the other way round, so taking whichever the kernel happened to
+    // print first would sometimes drop a real cause to corroboration.
+    let kinds = e
         .dmesg_amdgpu_tail
         .iter()
-        .find(|line| crate::examine::is_svm_log_line(line));
-    match hit {
-        Some(line) => (
-            true,
+        .filter_map(|line| crate::examine::svm_log_kind(line).map(|kind| (kind, line)));
+    let mut collision = None;
+    let mut hit = None;
+    for (kind, line) in kinds {
+        match kind {
+            crate::examine::SvmLogKind::MappingFailed => {
+                hit = Some((kind, line));
+                break;
+            }
+            crate::examine::SvmLogKind::AlreadyAllocated => {
+                collision.get_or_insert((kind, line));
+            }
+        }
+    }
+    match hit.or(collision) {
+        Some((crate::examine::SvmLogKind::MappingFailed, line)) => (
+            SVM_MAPPING_FAILED_LOG_SCORE,
             format!(
                 "the kernel log reports an SVM mapping failure, so a reservation was refused \
                  against this host's memory ceiling: {line}. That ceiling is worked out from the \
@@ -839,8 +968,20 @@ fn svm_evidence(e: &Examination) -> (bool, String) {
                  refused the same way"
             ),
         ),
+        Some((crate::examine::SvmLogKind::AlreadyAllocated, line)) => (
+            SVM_ALREADY_ALLOCATED_LOG_SCORE,
+            format!(
+                "the kernel log reports an address collision with an existing SVM range, not a \
+                 refused reservation: {line}. This is a different fault from running out of host \
+                 memory -- the driver found the address the application asked to register already \
+                 covered by an SVM range -- so it does not show that the aperture is too small, \
+                 and it is weighted here as corroboration rather than as a cause. A full pool can \
+                 produce it indirectly, which is why it is reported at all; look for an \
+                 `SVM mapping failed` line as well before treating the aperture as the problem"
+            ),
+        ),
         None => (
-            false,
+            0,
             format!(
                 "no SVM mapping failure in the recent kernel log (the last {} lines, of which at \
                  most {} amdgpu matches are kept), so an older one would not be seen here",
@@ -876,10 +1017,8 @@ pub(super) fn check_24_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
     let mut score = 0;
     let mut evidence = Vec::new();
 
-    let (svm_failed, svm_line) = svm_evidence(e);
-    if svm_failed {
-        score += 50;
-    }
+    let (svm_score, svm_line) = svm_evidence(e);
+    score += svm_score;
     evidence.push(svm_line);
 
     match (gttsize, pages_limit) {
@@ -979,17 +1118,28 @@ pub(super) fn check_24_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
     // then walks the user through setting one, asking for sudo and a reboot on
     // the way, would contradict its own summary.
     let (summary, commands, edits_grub) = match (recommended, e.system_ram_gib) {
-        (None, Some(ram_gib)) => (
+        // Guarded on `is_finite`: a reading that is not a measurement is not
+        // "a host too small to tune", and printing `NaN GiB of usable RAM`
+        // would be worse than the unknown-RAM plan below, which is what such a
+        // reading honestly deserves.
+        (None, Some(ram_gib)) if ram_gib.is_finite() => (
             format!(
-                "This host reports only {ram_gib:.0} GiB of usable RAM, and no amdgpu.gttsize is \
-                 recommended for it. The kernel caps the host memory it will hand out at about \
-                 RAM - RAM/64 - 1.5 GiB, so below roughly {MIN_RAM_GIB_FOR_RECOMMENDATION:.0} \
-                 GiB a worthwhile aperture would sit above that cap and be refused anyway -- \
-                 that refusal being the SVM failure this entry reports. Raising the aperture is \
+                // One decimal, not none. `{:.0}` rounds, so a board with 8 GiB
+                // fitted that reports 7.6 GiB usable after the firmware
+                // carve-out was told it "reports only 8 GiB" -- a figure that
+                // is both wrong and, read against the 8 GiB floor named in the
+                // same breath, self-contradictory.
+                "This host reports only {ram_gib:.1} GiB of usable RAM, and no amdgpu.gttsize is \
+                 recommended for it. {}. Raising the aperture is \
                  therefore not the fix here: run a smaller or more heavily quantised model, or \
                  use a machine with more memory. The figure above is what the kernel reports as \
                  usable, which is already net of the BIOS carve-out, so lowering the carve-out \
-                 in firmware gives some of it back."
+                 in firmware gives some of it back.",
+                // Which of the two reasons applies is a property of the host,
+                // not of the floor: the forced-arithmetic reason is only true
+                // below the break-even, and claiming it across the whole band
+                // under the floor misstates why a 7 GiB host is declined.
+                no_recommendation_reason(ram_gib),
             ),
             vec![
                 "# Inspect the current cmdline:".to_owned(),
@@ -2526,6 +2676,158 @@ mod tests {
         }
     }
 
+    /// The no-recommendation summary has to state the RAM it actually read,
+    /// and the reason that actually applies to this host.
+    ///
+    /// Two defects this pins. `{:.0}` rounded, so a board with 8 GiB fitted
+    /// reporting 7.6 GiB usable was told it "reports only 8 GiB" -- wrong, and
+    /// in flat contradiction with the 8 GiB floor named two sentences later.
+    /// And the forced-arithmetic reason was stated for the whole band below
+    /// the floor, while [`MIN_RAM_GIB_FOR_RECOMMENDATION`]'s own doc comment
+    /// says it holds only below
+    /// [`RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING`]; at 7 GiB the ceiling is
+    /// 5.39 GiB and the share 5.25, so the share does fit and the refusal is a
+    /// margin judgement, not arithmetic.
+    #[test]
+    fn the_no_recommendation_summary_prints_the_ram_read_and_the_reason_that_applies() {
+        // The phrase each band owns, which the other band must not use.
+        const FORCED: &str = "There is no arithmetic here that works";
+        const MARGIN: &str = "does fit under that";
+
+        fn summary_for(ram_gib: f64) -> String {
+            let mut e = apu_host();
+            e.system_ram_gib = Some(ram_gib);
+            e.dmesg_amdgpu_tail = vec![
+                "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                    .to_owned(),
+            ];
+            let finding = check_24_apu_unified_memory(&e, "");
+            assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
+            finding
+                .fix
+                .expect("a matched finding carries a fix")
+                .summary
+        }
+
+        // Below the break-even: forced, and the figures it quotes are this
+        // host's own.
+        for ram_gib in [2.0, 4.0, 6.0] {
+            let summary = summary_for(ram_gib);
+            assert!(
+                summary.contains(&format!("only {ram_gib:.1} GiB of usable RAM")),
+                "{ram_gib}: the summary must state the figure that was read: {summary}"
+            );
+            assert!(
+                summary.contains(FORCED) && !summary.contains(MARGIN),
+                "{ram_gib} GiB is below the break-even, so the refusal is forced arithmetic and \
+                 must be stated as such: {summary}"
+            );
+        }
+
+        // Between the break-even and the floor: a judgement, and it must not
+        // claim the arithmetic forbids what the arithmetic allows.
+        for ram_gib in [6.5, 7.0, 7.6, 7.9] {
+            let summary = summary_for(ram_gib);
+            assert!(
+                summary.contains(&format!("only {ram_gib:.1} GiB of usable RAM")),
+                "{ram_gib}: the summary must state the figure that was read: {summary}"
+            );
+            assert!(
+                summary.contains(MARGIN) && !summary.contains(FORCED),
+                "{ram_gib} GiB clears the break-even, so declining it is a margin judgement and \
+                 saying the arithmetic forbids it would be false: {summary}"
+            );
+        }
+
+        // The rounding defect, stated as itself: 7.6 is not 8, and the floor
+        // named in the same summary is 8.
+        let summary = summary_for(7.6);
+        assert!(
+            !summary.contains("only 8 GiB of usable RAM"),
+            "a 7.6 GiB reading must not be rounded up into the floor it sits below: {summary}"
+        );
+
+        // And the band split is driven off the derived break-even rather than
+        // a literal, so the two constants cannot silently diverge.
+        assert!(
+            (RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING - 6.4).abs() < 1e-9,
+            "0.75 R = R - R/64 - 1.5 solves to 6.4: {RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING}"
+        );
+        const {
+            assert!(
+                RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING < MIN_RAM_GIB_FOR_RECOMMENDATION,
+                "the margin band only exists because the floor sits above the break-even"
+            );
+        }
+    }
+
+    /// The two amdkfd SVM lines are different faults, and the log detector
+    /// has to tell them apart the way the paste table already does.
+    ///
+    /// `already allocated by SVM` is `pr_err` in `kfd_ioctl_alloc_memory_of_gpu`
+    /// reporting an address collision; `SVM mapping failed` is `pr_info` in
+    /// `svm_range_new` reporting a refused reservation. Scored as one, an APU
+    /// whose log held only the collision line reached a verdict on its own and
+    /// was told a reservation had been refused against its memory ceiling --
+    /// a cause it had no evidence for.
+    #[test]
+    fn a_collision_line_in_the_log_corroborates_but_does_not_convict() {
+        const COLLISION: &str =
+            "[ 1234.567890] amdgpu: Address: 0x7f0000000000 already allocated by SVM";
+        const REFUSAL: &str =
+            "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit";
+
+        // The collision line alone, on a host with nothing else wrong beyond
+        // having set neither parameter (15). 30 + 15 is under the threshold.
+        let mut e = apu_host();
+        e.dmesg_amdgpu_tail = vec![COLLISION.to_owned()];
+        let collision_only = check_24_apu_unified_memory(&e, "");
+        assert!(
+            collision_only.score < MIN_SCORE_FOR_MATCH,
+            "an address collision is corroboration, not a verdict: {collision_only:?}"
+        );
+        let evidence = collision_only.evidence.join("\n");
+        assert!(
+            evidence.contains(COLLISION) && evidence.contains("address collision"),
+            "the line is still evidence and must still be quoted and named: {evidence}"
+        );
+        assert!(
+            !evidence.contains("a reservation was refused"),
+            "nothing here shows a reservation was refused against the memory ceiling: {evidence}"
+        );
+
+        // The refusal line on the identical host does convict, and says why.
+        e.dmesg_amdgpu_tail = vec![REFUSAL.to_owned()];
+        let refusal = check_24_apu_unified_memory(&e, "");
+        assert!(
+            refusal.score >= MIN_SCORE_FOR_MATCH,
+            "the driver's own refusal is a cause: {refusal:?}"
+        );
+        assert!(
+            refusal.score > collision_only.score,
+            "the refusal must outweigh the collision, not merely match it: {} vs {}",
+            refusal.score,
+            collision_only.score
+        );
+        assert!(
+            refusal
+                .evidence
+                .join("\n")
+                .contains("a reservation was refused"),
+            "the causal sentence belongs to this line only: {:?}",
+            refusal.evidence
+        );
+
+        // A log holding both reports the stronger one rather than whichever
+        // the probe happened to keep first.
+        e.dmesg_amdgpu_tail = vec![COLLISION.to_owned(), REFUSAL.to_owned()];
+        let both = check_24_apu_unified_memory(&e, "");
+        assert_eq!(
+            both.score, refusal.score,
+            "with both lines present the refusal governs: {both:?}"
+        );
+    }
+
     /// Below [`MIN_RAM_GIB_FOR_RECOMMENDATION`] there is no pair to recommend,
     /// and the plan says so instead of inventing one.
     ///
@@ -2614,7 +2916,7 @@ mod tests {
             fix.commands
         );
         assert!(
-            fix.summary.contains("4 GiB of usable RAM")
+            fix.summary.contains("4.0 GiB of usable RAM")
                 && fix.summary.contains("no amdgpu.gttsize is recommended"),
             "the plan has to say why it recommends nothing: {}",
             fix.summary
