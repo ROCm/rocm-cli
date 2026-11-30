@@ -382,7 +382,14 @@ date). It skips cancelled runs and runs that consolidated no platforms. It also
 runs when `e2e-report-nightly` failed, which includes any lane's `release` or
 `nightly` leg dying before it uploads its report: that is a broken nightly, and
 the grid is then most worth reading. The page guard still leaves the previous
-page in place when the consolidation has no platform table. One-time
+page in place when the consolidation has no platform table. The page header
+also carries the merge queue's GPU-lane re-run rate over the last 30 days,
+measured by `release-readiness-nightly`, and each run that publishes adds a row to the
+`E2E-Rerun-History` wiki page (at most 400 rows); a failed measurement leaves
+the grid in place and says the rate was not measured. See
+the header of [gpu-rerun-wiki.sh](../.github/scripts/gpu-rerun-wiki.sh).
+Both wiki publishers replay their commit and try again, up to three pushes in
+all, when the other one pushed first. One-time
 setup: enable the wiki and save its first page in the GitHub web UI, because
 GitHub does not create the wiki's git repository until then and the job fails
 with that explanation until it exists.

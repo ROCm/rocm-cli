@@ -8,10 +8,25 @@
 //! The figure is the share of merge-queue entries for which at least one GPU
 //! lane was re-run, held against [`GPU_RERUN_TARGET_PERCENT`]. It reads the
 //! GitHub Actions API through `gh` and prints; it gates nothing, re-runs
-//! nothing and publishes nothing. The only process it starts is a plain
+//! nothing and publishes nothing itself. The only process it starts is a plain
 //! `gh api` GET ([`gh_api_args`], `gh_is_only_ever_asked_to_read`), it
 //! returns success whatever the rate (`the_command_succeeds_whatever_the_rate`),
-//! and no workflow runs it (`no_workflow_runs_the_command`).
+//! and the only workflow step that runs it is a nightly one that cannot fail
+//! its job (`only_the_nightly_runs_the_command_and_never_as_a_gate`).
+//!
+//! `nightly.yml` publishes its `--json` output to the wiki:
+//! `release-readiness-nightly` measures, and `publish-e2e-wiki` renders the
+//! result through `.github/scripts/gpu-rerun-wiki.sh`, whose header says what
+//! the `E2E-Support-Matrix` line and the `E2E-Rerun-History` page hold and what
+//! a failed measurement does to them. These tests in `workflow_contract.rs`
+//! hold the publishing: `nightly_measures_the_gpu_rerun_rate_where_xtask_is_already_built`,
+//! `the_rerun_wiki_line_agrees_with_the_command_and_survives_a_bad_measurement`,
+//! `the_rerun_wiki_renderer_handles_every_state_of_the_measurement`,
+//! `the_rerun_history_is_bounded_newest_first_and_untouched_without_a_measurement`,
+//! `a_failed_measurement_still_publishes_the_matrix_page`,
+//! `the_wiki_job_publishes_the_page_and_the_history_row`,
+//! `both_wiki_publishers_replay_onto_a_concurrent_push` and
+//! `a_wiki_push_rejected_three_times_fails_the_job`.
 //!
 //! The GPU lanes are not required checks (see "Blocking vs. non-blocking" in
 //! `docs/ci-hardware-testing.md`), so a red one never holds the merge queue
@@ -1159,22 +1174,78 @@ mod tests {
         );
     }
 
-    /// Not a CI gate: no workflow runs it.
+    /// Not a CI gate: the one workflow step that runs it is in `nightly.yml`,
+    /// which no pull request, merge-queue entry or push triggers, and that
+    /// step cannot fail its job. No other workflow, the gating ones included,
+    /// names the command at all.
     #[test]
-    fn no_workflow_runs_the_command() {
+    fn only_the_nightly_runs_the_command_and_never_as_a_gate() {
+        const NAME: &str = "gpu-rerun-rate";
+        // The name as a command, however it is invoked (`cargo xtask ...`,
+        // `cargo run -p xtask -- ...`): not followed by `-` or `/`, which
+        // only the artifact name and its directory are.
+        let command = regex::Regex::new(r"gpu-rerun-rate($|[^-/\w])").unwrap();
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../.github/workflows");
         let mut read = 0;
+        let mut nightly = None;
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let text = std::fs::read_to_string(&path).unwrap();
             read += 1;
-            assert!(
-                !text.contains("gpu-rerun-rate"),
-                "{} runs the command",
-                path.display()
-            );
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "nightly.yml" {
+                nightly = Some(text);
+            } else {
+                assert!(!text.contains(NAME), "{name} names the command");
+            }
         }
         assert!(read > 5, "read only {read} workflow files from {dir}");
+
+        let nightly = nightly.expect("nightly.yml exists");
+        let lines: Vec<&str> = nightly.lines().collect();
+        let runs: Vec<usize> = (0..lines.len())
+            .filter(|&i| command.is_match(lines[i]))
+            .collect();
+        assert_eq!(runs.len(), 1, "nightly.yml runs the command once: {runs:?}");
+
+        // Every key of `on:`, up to the next top-level key, whatever comments
+        // sit in between.
+        let top_level = |line: &str| {
+            line.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && line.contains(':')
+        };
+        let triggers: Vec<&str> = lines
+            .iter()
+            .skip_while(|line| **line != "on:")
+            .skip(1)
+            .take_while(|line| !top_level(line))
+            .filter(|line| {
+                line.len() > 2 && line.starts_with("  ") && !line[2..].starts_with([' ', '#'])
+            })
+            .map(|line| line.trim())
+            .collect();
+        assert_eq!(
+            triggers,
+            ["schedule:", "workflow_dispatch:"],
+            "nightly.yml must stay off pull_request, merge_group and push"
+        );
+        let at = runs[0];
+        let step_start = (0..at)
+            .rev()
+            .find(|&i| lines[i].starts_with("      - "))
+            .expect("the command is inside a step");
+        let step_end = (at..lines.len())
+            .find(|&i| {
+                lines[i].starts_with("      - ")
+                    || (!lines[i].is_empty() && !lines[i].starts_with("      "))
+            })
+            .unwrap_or(lines.len());
+        assert!(
+            lines[step_start..step_end]
+                .iter()
+                .any(|l| l.trim() == "continue-on-error: true"),
+            "the measuring step must not be able to fail its job:\n{}",
+            lines[step_start..step_end].join("\n")
+        );
     }
 
     #[test]
