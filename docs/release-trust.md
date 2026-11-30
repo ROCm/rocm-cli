@@ -106,6 +106,32 @@ The draft is published only after both platform jobs pass their readiness
 checks, so a failed Windows package does not publish a Linux-only stable
 release by accident.
 
+Every archive ships `THIRD_PARTY_NOTICES.txt`. The `third-party-notices` job
+in [ci.yml](../.github/workflows/ci.yml) regenerates and compares it on pull
+requests against any branch, but only when the classify-changes action's
+`tpn` path filter matches, and on every push to `main` and merge-queue run; it
+is a required check on `main` only. A commit pushed or cherry-picked straight
+onto a release branch never runs it, because ci.yml's `push` trigger is
+`main`-only, and a release-branch pull request that the filter skips, or
+several that merge without a queue, leave the branch head unchecked.
+[release.yml](../.github/workflows/release.yml) therefore runs the same
+`cargo xtask tpn --check` in its own `third-party-notices` job, on the commit
+the run checked out. That is the commit it builds: on a tag push, the tagged
+commit; under `workflow_dispatch`, the ref the run was dispatched from, not
+the commit the `tag` input names, since no job checks out the input.
+
+The check is serial: the `release` job needs it, and every later job needs
+`release`, so a notice that does not match the commit's `Cargo.lock` stops the
+run before anything is built, signed or uploaded, and no signed draft is left
+behind to be published by hand. That adds the job's run time to every release:
+installing cargo-about from source and running the check, which took 338 s
+and 87 s on a 32-core workstation and has not yet been timed on a hosted
+runner. The test `release_notices_gate_holds_publication` in
+[workflow_contract.rs](../xtask/src/workflow_contract.rs) fails if a job that
+writes stops depending on the check, if a downstream job gains an `if:` that
+runs it after a failure, if the check's job or step gains `continue-on-error`,
+or if the job takes the name of ci.yml's required check.
+
 Nightly builds use the same readiness checks for both the timestamped nightly
 archives and the generic installer-facing nightly aliases. Linux creates a
 temporary staging release, Windows uploads to that staging release, and the

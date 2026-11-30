@@ -4831,6 +4831,20 @@ bash scripts/setup-wsl-portable-build-deps.sh --self-test
 bash scripts/reclaim-gpu.sh --self-test
 ```
 
+The release workflow runs `cargo xtask tpn --check` on the commit it builds,
+before the build ([release-trust.md](release-trust.md#signing-inputs) says
+why). These tests fail if exactly one job no longer runs that command
+(commented-out lines do not count), if a job with `contents: write` or
+`id-token: write` stops depending on that job directly or through other jobs,
+if a job downstream of it gets an `if:` with `always()`, `failure()` or
+`cancelled()`, if the job or its check step gets `continue-on-error`, or if the
+job is named like ci.yml's required `Third-party notices current` check; the
+second test breaks each of those in `release.yml` and expects a failure:
+
+```bash
+cargo test -p xtask release_notices_gate
+```
+
 The nightly stream canary has its own self-test, which checks each rule
 against a fixture plan without the network:
 
