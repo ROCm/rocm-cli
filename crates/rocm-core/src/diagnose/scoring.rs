@@ -427,7 +427,8 @@ pub(super) const KEYWORDS_VLLM_EXTENSION_LOAD: KeywordTable = &[
 ///
 /// Apart from `create_kv_cache_views`, none of these tokens names vLLM, so
 /// `check_24_vllm_gpu_memory_fault` scores nothing unless the paste identifies
-/// vLLM (`VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN`, which includes that function).
+/// vLLM (`VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN`, which includes that function)
+/// or the user named vLLM with `rocm diagnose --engine`.
 pub(super) const KEYWORDS_VLLM_GPU_MEMORY_FAULT: KeywordTable = &[
     (
         "memory_aperture_violation",

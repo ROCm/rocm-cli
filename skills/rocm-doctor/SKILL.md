@@ -457,9 +457,12 @@ the error line no vLLM entry can match; step 2 judges what comes back.
   `possible device memory fault` or `illegal memory access` right after vLLM
   reports its KV-cache size. Those lines are what any ROCm program prints when it
   faults, so the entry matches only when the text also identifies vLLM (the word
-  `vllm`, the `(EngineCore pid=...)` prefix, or `create_kv_cache_views`); pass the
-  surrounding log lines with the fault. If a bare fault line gets no match, ask
-  for them rather than concluding there is nothing to find. Relay the plan and
+  `vllm`, the `(EngineCore pid=...)` prefix, or `create_kv_cache_views`), or when
+  the diagnosis names the engine with `rocm diagnose --engine vllm`, which stands
+  in for that text on this entry, as it does on `fix-16-vllm-oom`; pass the
+  surrounding log lines with the fault. If a bare fault line gets no match and the
+  engine was not named, ask for the log lines or the engine rather than concluding
+  there is nothing to find. Relay the plan and
   say what it is: a smaller `--gpu-memory-utilization` is a workaround that
   avoided the fault in the report this entry came from, not a repair, and a
   failure that persists at a small value belongs to the GPU runtime or driver
