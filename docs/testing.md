@@ -1402,12 +1402,6 @@ cargo test -p rocm --bin rocm engine_runtime_selection_rejects_ambiguous_default
 cargo test -p rocm --bin rocm permissions_
 ```
 
-Self-hosted GPU CI smoke is intentionally non-mutating. The MI300X job builds
-the workspace, runs `rocm examine`, then runs `detect` and `capabilities` for
-all first-party engine adapters: Lemonade and vLLM.
-Live serving acceptance remains separate because it needs engine-specific
-runtime installs, model artifacts, and supported upstream GPU targets.
-
 WSL live examine sanity after building with a Linux target directory:
 
 ```bash
@@ -3464,20 +3458,21 @@ That a real vLLM server loads the middleware and refuses keyless calls is
 covered by the `@nightly` GPU scenario `serve-vllm-key-guards-every-route`
 ([model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)),
 which runs in the scheduled nightly runs on Instinct GPUs, where vLLM is the
-serving engine: the MI300X job in [nightly.yml](../.github/workflows/nightly.yml)
-and the shared GPU queue's Instinct lanes, MI350P among them
+serving engine: the shared GPU queue's Instinct lanes, MI300X and MI350P among them
 ([nightly-on-the-queue.md](nightly-on-the-queue.md)). Those run after merge, not
 per PR. It is not tagged `@merge-queue`:
-the merge queue runs no lane where vLLM is the engine (the MI300X lane does not
-run on `merge_group`), so under that tag it would run nowhere. To run it on a
-branch before merge, dispatch `e2e-selfhosted.yml` on the MI300X lane with a
-`name_filter`, which bypasses the harness's tag gates (`@nightly` included), so
-the scenario runs without `include_nightly`:
+the merge queue runs no lane where vLLM is the engine (the gfx942 queue lane
+does not run on `merge_group`), so under that tag it would run nowhere. To run it
+on a branch before merge, dispatch the queue's nightly on that branch, which runs
+the whole nightly suite on the queue's lanes, this scenario included
+([nightly-on-the-queue.md](nightly-on-the-queue.md)):
 
 ```bash
-gh workflow run e2e-selfhosted.yml --ref <branch> \
-  -f platform=app-dev-gpu -f name_filter='^serve-61 '
+gh workflow run queue-run.yml --ref main -f branch=<branch>
 ```
+
+That run holds the queue's one nightly slot until every lane ends, and a
+dispatch still waiting for it is replaced by the next scheduled run.
 
 Lemonade backend selection and alignment focused tests (reading the
 `llamacpp` rows out of `lemonade backends` when other recipes have indented
@@ -4558,7 +4553,7 @@ bad config from failing a `serve` after its launch. The user-visible side is `au
 exit) and `serve-40` in
 [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)
 (GPU lanes: serving with no watcher enabled starts no helper. It pins lemonade, so
-the Strix Halo Windows and Ubuntu lanes and the MI300X lane, whose default
+the Strix Halo Windows and Ubuntu lanes and the gfx942 queue lane, whose default
 engine is vLLM, all serve it with lemonade, and it has no row in
 [expectations.toml](../tests/e2e-cucumber/expectations.toml): the Linux row it
 carried while lemonade serving there was broken (ROCMAI-898) was deleted once the
@@ -4618,10 +4613,11 @@ It carries `@requires-gpu` and deliberately no `@requires-engine`, because the
 engine is the CLI's to pick here — so the lane that exercises the Lemonade half
 is whichever GPU lane defaults to Lemonade (the Strix Halo lanes, and W7900 on
 the queue nightly only) and the vLLM half falls to the Instinct lane. Of all
-these lanes only gfx942 (two checks: `e2e-gpu-queue`, an MI325X on the shared GPU queue,
-and `e2e-gpu`, a self-hosted MI300X) and the Strix Halo
+these lanes only gfx942 (`e2e-gpu-queue`, an MI325X on the shared GPU queue)
+and the Strix Halo
 Windows and WSL2 lanes run on pull requests ([e2e-selfhosted.yml](../.github/workflows/e2e-selfhosted.yml), when
-the `serve` path filter matches; W7900 has no per-PR lane any more and runs only
+the `serve` path filter matches, and for the queue lane only on a pull request
+from this repository not triggered by Dependabot; W7900 has no per-PR lane any more and runs only
 on the queue nightly), and none of their check names is a required status
 check, so the two unit tests above are the blocking per-PR coverage. The scenario
 carries no [expectations.toml](../tests/e2e-cucumber/expectations.toml) row,
@@ -4891,10 +4887,10 @@ that the private download directory is removed. A failed install also exits
 non-zero and removes that directory, and a good download installs once and
 exits zero. It is Unix-only.
 
-The eight native Linux GPU preflights are one script,
+The native Linux GPU preflights are one script,
 [`gpu-preflight.sh`](../.github/scripts/gpu-preflight.sh), which each lane runs
-with its own `GPU_PREFLIGHT_MIN_FREE_GIB` (16 on the discrete lanes, 8 on
-Strix). It applies two gates, because neither sees what the other does: a
+with its own `GPU_PREFLIGHT_MIN_FREE_GIB` (8 on Strix; the queue's lanes, all
+discrete cards, take the script's default of 16). It applies two gates, because neither sees what the other does: a
 bounded wait on free memory, and then `reclaim-gpu.sh --assert-clear`. The
 memory floor is a fixed number of GiB against whatever pool `rocm-smi` reports,
 so its sensitivity is set by the pool's size rather than by what a serve holds —
@@ -7086,8 +7082,9 @@ exact), and that a host that measured its GPU gets a comparison while one that
 could not is told why. Which branch runs depends on the lane: the GPU-less
 hosted runners take the "could not compare" one (the text report must then read
 UNDETERMINED), and a lane that measures its GPU takes the compared one, where
-the text report must read ESTIMATED: the MI300X self-hosted lane
-(`E2E tests (MI300X, ...)` in `e2e-selfhosted.yml`) against dedicated VRAM, and
+the text report must read ESTIMATED: the gfx942 queue lane (the job
+`E2E tests (MI325X, queue)` in [e2e-selfhosted.yml](../.github/workflows/e2e-selfhosted.yml)
+dispatches the suite to [queue-pr-run.yml](../.github/workflows/queue-pr-run.yml)) against dedicated VRAM, and
 the Linux Strix Halo lanes against the shared pool. The "does not fit" half
 depends on the host's VRAM, so it is covered by the unit tests, not by a
 scenario. Nothing in either runs against a real GPU

@@ -24,7 +24,7 @@
 #
 #   lane                        pool      floor    trips only past
 #   Strix Halo (GTT aperture)   ~62 GiB    8 GiB   ~54 GiB held
-#   MI300X                      192 GiB   16 GiB   ~176 GiB held
+#   MI300X (queue)              192 GiB   16 GiB   ~176 GiB held
 #
 # A leftover llama-server holding 10-20 GiB clears every one of them. Gate 2
 # catches that process by name, through the same rules the reclaim step acts on.

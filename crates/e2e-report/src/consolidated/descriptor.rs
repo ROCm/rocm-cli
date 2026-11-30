@@ -60,11 +60,11 @@ pub(super) fn parse_descriptor(name: &str) -> Descriptor {
     };
 
     // The self-hosted sdk_version matrix (ROCMAI-430) runs non-`current` legs
-    // under a distinct artifact name (`e2e-gpu-n-1-report`) so the two legs'
+    // under a distinct artifact name (`e2e-gpu-strix-windows-n-1-report`) so the two legs'
     // uploads don't collide; strip that suffix BEFORE matching the platform
     // table below, then fold it back into the platform label so the two legs
     // still render as distinct rows/columns instead of two identical-looking
-    // "MI300X Linux" entries.
+    // "Strix Halo Windows" entries.
     let (core, release_label) = match core.strip_suffix("-n-1") {
         Some(rest) => (rest, Some("n-1")),
         None => match core.strip_suffix("-n-2") {
@@ -195,23 +195,14 @@ const KNOWN_PLATFORMS: &[KnownPlatform] = &[
         os: "Linux",
         slugs: &["mock"],
     },
+    // A pull request's gfx942 lane: `e2e-gpu-queue` runs it on an MI325X of the
+    // shared GPU queue and uploads its report under this name. The slug is
+    // `mi300x` because an MI325X probes as one (the same gfx942 target).
     KnownPlatform {
         artifact: "e2e-gpu-report",
-        platform: "MI300X",
+        platform: "MI325X (queue)",
         os: "Linux",
         slugs: &["mi300x"],
-    },
-    // The same gfx942 target (the queue's pull request lane is an MI325X), run on a
-    // self-hosted MI300X runner instead of on the shared GPU
-    // queue: a pull request's `e2e-gpu-report` is the queue's, so the self-hosted
-    // MI300X lane uploads under this name and renders beside it. No slug names it:
-    // the sidecar's `mi300x` is the queue's row, and a report with only a
-    // sidecar left cannot say which it came from.
-    KnownPlatform {
-        artifact: "e2e-gpu-selfhosted-report",
-        platform: "MI300X (self-hosted)",
-        os: "Linux",
-        slugs: &[],
     },
     // The gfx target IS the slug for this lane: `platform_hardware_slug` has no
     // product-name mapping for it.
@@ -354,8 +345,7 @@ mod tests {
     fn parse_descriptor_maps_known_artifacts() {
         for (name, platform, os) in [
             ("e2e-report", "Mock", "Linux"),
-            ("e2e-gpu-report", "MI300X", "Linux"),
-            ("e2e-gpu-selfhosted-report", "MI300X (self-hosted)", "Linux"),
+            ("e2e-gpu-report", "MI325X (queue)", "Linux"),
             ("e2e-gpu-rad3-report", "R9700", "Linux"),
             ("e2e-gpu-mi350p-report", "MI350P", "Linux"),
             ("e2e-gpu-w7900-report", "W7900", "Linux"),
@@ -382,8 +372,6 @@ mod tests {
         // against: nightly-channel artifacts falling through to
         // `fallback_descriptor` and being mislabeled "Linux".
         for (name, platform, os) in [
-            ("e2e-gpu-release-report", "MI300X", "Linux"),
-            ("e2e-gpu-nightly-report", "MI300X", "Linux"),
             ("e2e-gpu-rad3-release-report", "R9700", "Linux"),
             ("e2e-gpu-rad3-nightly-report", "R9700", "Linux"),
             ("e2e-gpu-mi350p-nightly-report", "MI350P", "Linux"),
@@ -428,7 +416,8 @@ mod tests {
         let new_lane = parse_descriptor(&queue_artifact_name("mi400x", true, None));
         assert_eq!(new_lane.platform, "MI400X (queue, advisory)");
         assert_eq!(new_lane.channel_from_name, None);
-        // A queue MI300X lane is not the self-hosted MI300X lane.
+        // A queue MI300X lane is not the pull request's MI325X lane, though both
+        // probe as `mi300x`.
         assert_ne!(
             parse_descriptor("e2e-queue-mi300x-report").platform,
             parse_descriptor("e2e-gpu-report").platform
@@ -441,10 +430,18 @@ mod tests {
         // distinct artifact name so they don't collide with each other or with
         // the `current` leg's unchanged name. Platform/OS must still resolve
         // correctly, with the leg folded into the platform label so the rows
-        // don't render as two identical "MI300X Linux" entries.
+        // don't render as two identical "Strix Halo Windows" entries.
         for (name, platform, os) in [
-            ("e2e-gpu-n-1-report", "MI300X (n-1)", "Linux"),
-            ("e2e-gpu-n-2-report", "MI300X (n-2)", "Linux"),
+            (
+                "e2e-gpu-strix-windows-n-1-report",
+                "Strix Halo (n-1)",
+                "Windows",
+            ),
+            (
+                "e2e-gpu-strix-windows-n-2-report",
+                "Strix Halo (n-2)",
+                "Windows",
+            ),
             ("e2e-gpu-strix-wsl-n-1-report", "Strix Halo (n-1)", "WSL2"),
         ] {
             let d = parse_descriptor(name);

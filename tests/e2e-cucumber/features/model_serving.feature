@@ -51,10 +51,11 @@ Feature: Model serving
   # vLLM serve + inference (safetensors model). Engine coverage: vLLM. This is the
   # deliberate vLLM half of a per-engine pair with `serve-lemonade-inference`
   # below, so it stays pinned to vLLM (the slug names the engine). It is also the
-  # vLLM per-PR canary: one real vLLM serve runs on every PR so a broken serve is
-  # caught before merge, while the heavier `@merge-queue` serves
+  # vLLM per-PR canary: one real vLLM serve runs on the queue lane (`e2e-gpu-queue`
+  # in e2e-selfhosted.yml) of a serve pull request from this repository, not
+  # triggered by Dependabot, so a broken serve is caught before merge, while the heavier `@merge-queue` serves
   # (`serve-default-engine-working-endpoint`, `serve-default-engine-inference`,
-  # and `serve-readiness-contract`) run only in the merge queue (not on MI300X).
+  # and `serve-readiness-contract`) run only in the merge queue (not on the gfx942 queue lane).
   @id:serve-vllm-inference @requires-gpu @requires-engine:vllm
   Scenario: serve-05 - A served model responds to inference requests on vLLM
     Given a managed runtime is active
@@ -89,7 +90,7 @@ Feature: Model serving
   # so no step of it is a live assertion on that lane. Moving the Then earlier
   # would not change that: the service is gone before a healthcheck could report
   # a device. The vLLM canary (serve-05) is what actually exercises device
-  # reporting on every PR today.
+  # reporting before merge, on the pull requests the queue lane runs.
   @id:serve-lemonade-inference @requires-gpu @requires-engine:lemonade
   Scenario: serve-07 - A model served on lemonade responds to inference requests
     Given a managed runtime is active
@@ -144,7 +145,7 @@ Feature: Model serving
   # Readiness contract: when the CLI reports a service ready, inference must work.
   # Engine-agnostic — the served model+engine follow the host (see
   # `a model is being served on GPU`), so this holds the contract on every GPU
-  # platform that runs it (the merge queue skips MI300X). Readiness is gated on a real inference probe, which is what makes
+  # platform that runs it (the merge queue skips the gfx942 queue lane). Readiness is gated on a real inference probe, which is what makes
   # this contract hold rather than race the model load.
   @id:serve-readiness-contract @requires-gpu @merge-queue
   Scenario: serve-12 - A service reported ready can immediately serve inference
@@ -1030,10 +1031,11 @@ Feature: Model serving
   # where both engines take it from); this proves it is actually wired into a
   # real vLLM server. A full extra vLLM
   # serve, so `@nightly` rather than per-PR: it runs after merge in the nightly
-  # runs on Instinct GPUs, which serve with vLLM: the MI300X job in
-  # `nightly.yml` and the shared GPU queue's Instinct lanes (MI350P among them).
+  # runs on Instinct GPUs, which serve with vLLM: the shared GPU queue's
+  # Instinct lanes (MI300X and MI350P among them).
   # Not `@merge-queue`: the merge queue runs no lane where vLLM is the engine
-  # (the MI300X lane does not run on `merge_group`), so under that tag it
+  # (the gfx942 queue lane, `e2e-gpu-queue` in e2e-selfhosted.yml, does not run
+  # on `merge_group`), so under that tag it
   # skipped everywhere.
   @id:serve-vllm-key-guards-every-route @requires-gpu @requires-engine:vllm @nightly
   Scenario: serve-61 - A key-protected vLLM endpoint refuses keyless requests outside the OpenAI API

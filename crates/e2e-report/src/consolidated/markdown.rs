@@ -363,7 +363,7 @@ mod tests {
         ];
         let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
         assert!(md.contains("| Mock | Linux | 2 | 2 | 0 | 0 | n/a | PASS |"));
-        assert!(md.contains("| MI300X | Linux | 1 | 0 | 1 | 0 | 1 | PASS |"));
+        assert!(md.contains("| MI325X (queue) | Linux | 1 | 0 | 1 | 0 | 1 | PASS |"));
     }
 
     #[test]
@@ -520,14 +520,14 @@ mod tests {
         // except for the known-bugs artifact suffix, pin known_bugs ordering
         // (false < true) once os and channel are held equal. A fifth and
         // sixth row on two more distinct platforms with opposite channels —
-        // MI300X/release and R9700/nightly — pin channel's precedence below
+        // MI325X/release and R9700/nightly — pin channel's precedence below
         // platform: "nightly" sorts before "release", so if channel outranked
-        // platform in the key, R9700 would sort first; "MI300X" sorts before
-        // "R9700" by platform, so the correct key keeps MI300X first
-        // regardless. A seventh row, same platform/os as the MI300X row but
+        // platform in the key, R9700 would sort first; "MI325X (queue)" sorts before
+        // "R9700" by platform, so the correct key keeps MI325X first
+        // regardless. A seventh row, same platform/os as the MI325X row but
         // known_bugs=true and channel=nightly, pins that known_bugs outranks
         // channel too: "nightly" sorts before "release", so if channel
-        // outranked known_bugs, this row would sort before the MI300X/release
+        // outranked known_bugs, this row would sort before the MI325X/release
         // row despite known_bugs=false < true. Channel's own effect on
         // ordering — as a tie-breaker once platform/os/known_bugs are equal —
         // is pinned by generate_consolidated_writes_html and
@@ -619,14 +619,14 @@ mod tests {
             .find("| Unknown | Unknown | 4 |")
             .expect("Unknown-platform row");
         let mi300x_pos = md
-            .find("| MI300X (release) | Linux | 5 |")
-            .expect("MI300X release row");
+            .find("| MI325X (queue) (release) | Linux | 5 |")
+            .expect("MI325X release row");
         let r9700_pos = md
             .find("| R9700 (nightly) | Linux | 6 |")
             .expect("R9700 nightly row");
         let mi300x_known_bugs_nightly_pos = md
-            .find("| MI300X (nightly) | Linux | 7 |")
-            .expect("MI300X known-bugs nightly row");
+            .find("| MI325X (queue) (nightly) | Linux | 7 |")
+            .expect("MI325X known-bugs nightly row");
         assert!(
             ubuntu_plain_pos < ubuntu_known_bugs_pos,
             "same platform/os: known_bugs=false must sort before known_bugs=true:\n{md}"
@@ -641,7 +641,7 @@ mod tests {
         );
         assert!(
             mi300x_pos < r9700_pos,
-            "\"MI300X\" must sort before \"R9700\" by platform, even though its channel \
+            "\"MI325X\" must sort before \"R9700\" by platform, even though its channel \
              (\"release\") sorts after R9700's (\"nightly\"):\n{md}"
         );
         assert!(

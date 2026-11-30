@@ -177,8 +177,8 @@ pub struct ScenarioDecl {
     /// on-demand runs and only runs in the merge queue, which opts in via
     /// `E2E_MERGE_QUEUE`. Keeps the PR feedback loop short while still exercising
     /// the heavy serves before a change lands. Only the Windows Strix and WSL2
-    /// lanes run in the merge queue; the native Linux GPU lanes (MI300X,
-    /// Strix Ubuntu) do not.
+    /// lanes run in the merge queue; the Linux GPU lanes (the gfx942 queue
+    /// lane, Strix Ubuntu) do not.
     pub merge_queue: bool,
 }
 

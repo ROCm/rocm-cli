@@ -7,7 +7,7 @@
 # scenarios included, on the one GPU the lane was given, once for each ROCm
 # channel.
 #
-# It mirrors the self-hosted nightly jobs (`e2e-gpu-nightly` in nightly.yml, a
+# It mirrors the self-hosted nightly jobs (`e2e-gpu-nightly-strix` in nightly.yml, a
 # matrix over the release and nightly channels) from a cold start: the lane is a
 # fresh container holding a checkout of the commit under test, with no
 # toolchain, build or runtime cached from an earlier run. The build is shared;
@@ -111,7 +111,7 @@ lane_end() {
 trap lane_end EXIT
 
 # One tree on one filesystem: uv only hardlinks out of its cache into a runtime
-# on the same mount, and copies every file otherwise (see e2e-selfhosted.yml).
+# on the same mount; otherwise it copies every file and still exits 0.
 mkdir -p "${work}"
 export CARGO_TARGET_DIR="${work}/target"
 export E2E_SHARED_CACHE_DIR="${work}/shared"
@@ -217,7 +217,7 @@ fi
 retry 4 30 cargo fetch --locked --target "${host}"
 
 # The e2e-test-hooks feature must match what `cargo xtask e2e` builds for
-# itself; see the e2e-gpu job in e2e-selfhosted.yml.
+# itself; see the e2e-gpu-strix-ubuntu job in e2e-selfhosted.yml.
 cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
 export ROCM_CLI_BINARY="${CARGO_TARGET_DIR}/release/rocm"
 export ROCM_CLI_ROCMD_BINARY="${CARGO_TARGET_DIR}/release/rocmd"

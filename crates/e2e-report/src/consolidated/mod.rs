@@ -1069,7 +1069,7 @@ mod tests {
         let md = markdown::consolidated_summary_markdown(&bundle);
         assert!(
             md.contains(
-                "\n### Needs attention: platforms\n\n- **Lane check failed** in _MI300X \
+                "\n### Needs attention: platforms\n\n- **Lane check failed** in _MI325X (queue) \
                  Linux_: 0 scenarios executed see <stderr> & \"tail\"\n"
             ),
             "{md}"
@@ -1105,7 +1105,7 @@ mod tests {
         // The platform-level attention list.
         assert!(
             html.contains(&format!(
-                r"<h3>Needs attention: platforms</h3><ul><li><b>Lane check failed</b> in <code>MI300X Linux</code>: {html_reason}</li></ul>"
+                r"<h3>Needs attention: platforms</h3><ul><li><b>Lane check failed</b> in <code>MI325X (queue) Linux</code>: {html_reason}</li></ul>"
             )),
             "attention list:\n{html}"
         );
@@ -1149,7 +1149,7 @@ mod tests {
         let bundle = load_platform_reports(&[("e2e-gpu-report".to_owned(), report)]);
         let md = markdown::consolidated_summary_markdown(&bundle);
         assert!(
-            md.contains("| MI300X | Linux | 1 | 1 | 0 | 0 | n/a | FAIL |"),
+            md.contains("| MI325X (queue) | Linux | 1 | 1 | 0 | 0 | n/a | FAIL |"),
             "{md}"
         );
         assert!(md.contains("| **Total** | | 1 | 1 | 0 | 0 | 0 | |"), "{md}");
@@ -1309,7 +1309,7 @@ mod tests {
             .iter()
             .map(|r| r.desc.platform.as_str())
             .collect();
-        assert_eq!(report_order, ["MI300X", "Mock"]);
+        assert_eq!(report_order, ["MI325X (queue)", "Mock"]);
         let column_order: Vec<_> = bundle
             .grid
             .columns
@@ -1321,7 +1321,7 @@ mod tests {
 
     #[test]
     fn load_platform_reports_sorts_regardless_of_input_order() {
-        // "Mock" (e2e-report) sorts after "MI300X" (e2e-gpu-report) — ASCII
+        // "Mock" (e2e-report) sorts after "MI325X (queue)" (e2e-gpu-report) — ASCII
         // 'I' < 'o' — but feed them in the opposite order and confirm
         // load_platform_reports still returns report_sort_key order.
         let mock = write_report(&feature_json(&[(&[], &["passed"])]));
@@ -1336,7 +1336,7 @@ mod tests {
         let mut sorted_keys = keys.clone();
         sorted_keys.sort();
         assert_eq!(keys, sorted_keys);
-        assert_eq!(bundle.reports[0].desc.platform, "MI300X");
+        assert_eq!(bundle.reports[0].desc.platform, "MI325X (queue)");
         assert_eq!(bundle.reports[1].desc.platform, "Mock");
     }
 
@@ -2039,8 +2039,8 @@ mod tests {
         let (_d, path) = write_platform(&report_json, &manifest(None));
         let reports = load_reports(&[("e2e-gpu-nightly-report".to_string(), path)]);
         let grid = Grid::build(&reports);
-        assert_eq!(reports[0].label, "MI300X Linux (nightly)");
-        assert_eq!(grid.columns[0].label(), "MI300X Linux");
+        assert_eq!(reports[0].label, "MI325X (queue) Linux (nightly)");
+        assert_eq!(grid.columns[0].label(), "MI325X (queue) Linux");
     }
 
     #[test]
@@ -2400,7 +2400,7 @@ mod tests {
         assert_eq!(grid.columns[0].label(), "Mock Linux");
         assert_eq!(
             grid.excluded,
-            std::collections::BTreeSet::from(["MI300X Linux".to_string()]),
+            std::collections::BTreeSet::from(["MI325X (queue) Linux".to_string()]),
             "the platform.json-less platform must be named as excluded, with OS \
              (the excluded caption and GridColumn::label both use the full \
              platform+OS form from full_platform_label, so an excluded lane can't collide with a same-named \
@@ -2415,7 +2415,7 @@ mod tests {
         assert!(
             md.contains(
                 "platform(s) have no usable platform.json and are not shown in this grid: \
-                 MI300X Linux"
+                 MI325X (queue) Linux"
             ),
             "markdown must caption the excluded platform by name:\n{md}"
         );
@@ -2424,7 +2424,7 @@ mod tests {
         assert!(
             html.contains(
                 "platform(s) have no usable platform.json and are not shown in this grid: \
-                 MI300X Linux"
+                 MI325X (queue) Linux"
             ),
             "HTML must caption the excluded platform by name:\n{html}"
         );
@@ -2473,7 +2473,7 @@ mod tests {
         assert!(
             note.contains(
                 "have no usable platform.json and are not shown in this grid: \
-                            MI300X Linux"
+                            MI325X (queue) Linux"
             ),
             "must still name the manifest-less platform:\n{note}"
         );

@@ -1502,11 +1502,7 @@ jobs:
             values.iter().any(|v| v.contains("self-hosted")),
             "e2e-selfhosted.yml must schedule at least one `self-hosted` runner (EAI-7548)"
         );
-        for job in [
-            "e2e-gpu:",
-            "e2e-gpu-strix-ubuntu:",
-            "e2e-gpu-strix-windows:",
-        ] {
+        for job in ["e2e-gpu-strix-ubuntu:", "e2e-gpu-strix-windows:"] {
             assert!(
                 sh.contains(job),
                 "e2e-selfhosted.yml must define the self-hosted job `{job}` (EAI-7548)"
@@ -1864,395 +1860,6 @@ jobs:
         );
     }
 
-    #[test]
-    fn only_e2e_gpu_may_carry_the_stale_gate_on_its_preflight() {
-        let workflow = |job: &str| {
-            format!(
-                "jobs:\n  {job}:\n    steps:\n      - name: GPU preflight (x)\n        {STALE_RUN_GATE}\n        run: |\n          bash p.sh\n"
-            )
-        };
-        let stripped = gpu_preflight_steps(&workflow("e2e-gpu"));
-        assert_eq!(stripped.len(), 1);
-        assert!(
-            !stripped[0].contains(STALE_RUN_GATE),
-            "e2e-gpu's gate is removed so the shape checks see a bare delegation"
-        );
-        for job in ["e2e-gpu-nightly", "e2e-wsl", "e2e-gpu-strix-ubuntu"] {
-            let kept = gpu_preflight_steps(&workflow(job));
-            assert!(
-                kept[0].contains(STALE_RUN_GATE),
-                "`{job}`'s preflight keeps an `if:`, so the shape checks still reject it"
-            );
-        }
-    }
-
-    #[test]
-    fn mi300x_lane_skips_itself_when_its_run_is_stale() {
-        // A queued MI300X job for a superseded head or a closed PR otherwise
-        // costs ~45 min of runner time once it starts, and `gh run cancel` from
-        // outside does not always take it off the queue. The job-level `if`
-        // cannot see staleness (evaluated before queueing), so the first step
-        // records it and every later step is gated on that output; the cancel
-        // itself is `cancel-stale-run`'s (pinned in the test below).
-        let text = read_workflow("e2e-selfhosted.yml");
-        let block = job_block(&text, "e2e-gpu");
-
-        assert_eq!(
-            permission_mapping(block, "    permissions:"),
-            BTreeMap::from([
-                ("contents".to_owned(), "read".to_owned()),
-                ("pull-requests".to_owned(), "read".to_owned()),
-            ]),
-            "e2e-gpu runs PR code on a persistent runner: it holds read scopes only, \
-             and the write-scoped cancel lives in `cancel-stale-run`"
-        );
-        assert_eq!(
-            nested_block(block, "    outputs:")
-                .lines()
-                .skip(1)
-                .map(str::trim)
-                .filter(|l| !l.starts_with('#') && !l.is_empty())
-                .collect::<Vec<_>>(),
-            ["stale: ${{ steps.stale.outputs.stale }}"],
-            "e2e-gpu must publish exactly the guard's `stale` output for `cancel-stale-run`"
-        );
-
-        let steps = job_steps(block).expect("e2e-gpu has steps");
-        let names: Vec<&str> = steps.iter().map(|(n, _)| n.as_str()).collect();
-        for required in [
-            "Reclaim GPU from stray E2E processes",
-            "Run E2E tests on GPU hardware",
-            "Upload E2E report (current)",
-            "Upload E2E report (n-1)",
-            "Upload E2E report (n-2)",
-        ] {
-            assert!(
-                names.contains(&required),
-                "e2e-gpu lost its `{required}` step: {names:?}"
-            );
-        }
-        let (_, guard) = &steps[0];
-        assert_eq!(
-            step_key(guard, "id"),
-            "stale",
-            "the first e2e-gpu step is the stale-run guard"
-        );
-        assert_eq!(
-            step_key(guard, "if"),
-            "github.event_name == 'pull_request'",
-            "the guard runs on pull_request only"
-        );
-        assert_eq!(
-            step_env(guard),
-            BTreeMap::from([
-                ("GH_TOKEN".to_owned(), "${{ github.token }}".to_owned()),
-                ("GH_REPO".to_owned(), "${{ github.repository }}".to_owned()),
-                (
-                    "PR_NUMBER".to_owned(),
-                    "${{ github.event.pull_request.number }}".to_owned()
-                ),
-                // The event's head, not the merge ref (`github.sha`), which would
-                // read as stale on every run.
-                (
-                    "EVENT_HEAD_SHA".to_owned(),
-                    "${{ github.event.pull_request.head.sha }}".to_owned()
-                ),
-            ]),
-            "the guard's environment is pinned exactly"
-        );
-
-        // Every later step carries exactly the gate, uploads ANDed with their
-        // existing condition. Exact comparison, not `contains`: `... && false`
-        // or `always() || ...` would still contain the gate.
-        for (name, step) in &steps[1..] {
-            let cond = step_key(step, "if");
-            let ok = if name.starts_with("Upload E2E report (") {
-                let leg = name
-                    .strip_prefix("Upload E2E report (")
-                    .and_then(|n| n.strip_suffix(')'))
-                    .unwrap();
-                cond == format!(
-                    "always() && steps.stale.outputs.stale != 'true' && matrix.sdk_version == '{leg}'"
-                )
-            } else if name == "Record that this run skipped itself as stale"
-                || name == "Upload the stale-run marker"
-            {
-                // The marker steps run only for a stale run, the opposite gate:
-                // they tell `e2e-report`, which cannot read this job's output.
-                cond == "always() && steps.stale.outputs.stale == 'true'"
-            } else {
-                cond == STALE_RUN_GATE.strip_prefix("if: ").unwrap()
-            };
-            assert!(
-                ok,
-                "e2e-gpu step `{name}` must carry exactly the stale gate in its `if:` \
-                 (found `{cond}`)"
-            );
-        }
-    }
-
-    #[test]
-    fn stale_runs_are_cancelled_by_a_hosted_job_that_runs_no_pr_code() {
-        // `actions: write` can dispatch workflows. It must never share a job
-        // with PR code on the persistent MI300X runner (where a write scope
-        // would sit next to untrusted dependency code), so the cancel
-        // is its own job: hosted, no checkout, same-repo PRs only.
-        let text = read_workflow("e2e-selfhosted.yml");
-        let block = job_block(&text, "cancel-stale-run");
-        assert_eq!(
-            permission_mapping(block, "    permissions:"),
-            BTreeMap::from([("actions".to_owned(), "write".to_owned())]),
-            "the cancel job holds exactly `actions: write`"
-        );
-        assert_eq!(
-            job_scalar(block, "runs-on"),
-            "ubuntu-24.04",
-            "hosted, never self-hosted"
-        );
-        assert_eq!(job_scalar(block, "needs"), "[e2e-gpu]");
-        assert_eq!(job_scalar(block, "timeout-minutes"), "5");
-        let cond = normalized_whitespace(
-            &block
-                .lines()
-                .skip_while(|l| l.trim() != "if: >-")
-                .skip(1)
-                .take_while(|l| indent_of(l) > indent_of("    if: >-"))
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
-        assert_eq!(
-            cond,
-            "always() && github.event_name == 'pull_request' && \
-             github.event.pull_request.head.repo.full_name == github.repository && \
-             needs.e2e-gpu.outputs.stale == 'true'",
-            "only a same-repo pull_request whose e2e-gpu found it stale is cancelled"
-        );
-        let steps = job_steps(block).expect("the cancel job has steps");
-        assert_eq!(
-            steps.len(),
-            1,
-            "one step: the cancel, no checkout or action"
-        );
-        assert!(
-            !steps[0].1.contains("uses:"),
-            "the write-scoped job runs no third-party action"
-        );
-        assert_eq!(
-            step_env(&steps[0].1),
-            BTreeMap::from([
-                ("GH_TOKEN".to_owned(), "${{ github.token }}".to_owned()),
-                ("GH_REPO".to_owned(), "${{ github.repository }}".to_owned()),
-            ]),
-            "the cancel step's environment is pinned exactly"
-        );
-        // The step is exactly one command, so nothing else (a clone, a script
-        // from the PR) can ride along in the job that holds `actions: write`.
-        let script = run_script(&steps[0].1).expect("run block");
-        let script: Vec<&str> = script
-            .iter()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .collect();
-        assert_eq!(
-            script,
-            [
-                "gh run cancel \"$GITHUB_RUN_ID\" || echo \"::warning::could not cancel run ${GITHUB_RUN_ID}; its other lanes keep running\""
-            ],
-            "the cancel step is one command and tolerates a failed cancel"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn the_cancel_step_cancels_this_run_and_survives_a_refusal() {
-        let text = read_workflow("e2e-selfhosted.yml");
-        let steps = job_steps(job_block(&text, "cancel-stale-run")).expect("steps");
-        let step = &steps[0].1;
-        for (refuses, expect_warning) in [(false, false), (true, true)] {
-            let dir = tempfile::tempdir().expect("temp dir");
-            let script = dir.path().join("cancel.sh");
-            let calls = dir.path().join("calls");
-            std::fs::write(
-                &script,
-                dedent(&run_block(step).expect("run block")).expect("non-empty"),
-            )
-            .expect("write script");
-            let stub = "#!/bin/sh\n\
-[ -n \"$GH_TOKEN\" ] && [ \"$GH_REPO\" = owner/repo ] || exit 1\n\
-echo \"$*\" >> \"$STUB_CALLS\"\n\
-[ -z \"$STUB_REFUSES\" ]\n";
-            rocm_core::fake_executable::write_fake_executable(&dir.path().join("gh"), stub)
-                .expect("plant gh stub");
-            let path = format!(
-                "{}:{}",
-                dir.path().display(),
-                std::env::var("PATH").unwrap_or_default()
-            );
-            let mut cmd = std::process::Command::new("/bin/bash");
-            cmd.arg("-e")
-                .arg(&script)
-                .env("PATH", path)
-                .env("GITHUB_RUN_ID", "42")
-                .env("STUB_CALLS", &calls);
-            for key in step_env(step).keys() {
-                cmd.env(
-                    key,
-                    if key == "GH_REPO" {
-                        "owner/repo"
-                    } else {
-                        "token"
-                    },
-                );
-            }
-            if refuses {
-                cmd.env("STUB_REFUSES", "1");
-            }
-            let out = cmd.output().expect("running the cancel step");
-            let log = String::from_utf8_lossy(&out.stdout).into_owned();
-            assert!(
-                out.status.success(),
-                "a refused cancel must not fail the job: {log}"
-            );
-            assert_eq!(
-                std::fs::read_to_string(&calls).unwrap_or_default().trim(),
-                "run cancel 42"
-            );
-            assert_eq!(
-                log.contains("::warning::could not cancel run 42"),
-                expect_warning
-            );
-        }
-    }
-
-    /// How the stub `gh` answers the guard's PR lookup.
-    #[cfg(unix)]
-    #[derive(Clone, Copy)]
-    enum PrRead {
-        /// The PR with this state and head sha.
-        Pr(&'static str, &'static str),
-        /// `gh api` exits non-zero.
-        Fails,
-        /// `gh api` exits 0 and prints nothing.
-        Empty,
-        /// `gh api` exits 0 on a PR whose state and head are both null.
-        Nulls,
-        /// The PR has a state but a null head sha.
-        NoHead,
-        /// The PR has a null state but a head sha.
-        NoState,
-        /// There is no `gh` on the PATH at all.
-        NoGh,
-    }
-
-    /// Run the stale-run guard's script under `bash -e` with a stub `gh`, as a
-    /// `run:` step does; returns (exit code, `$GITHUB_OUTPUT`, log, summary).
-    ///
-    /// The child's environment is built from the step's own `env:` keys, so a
-    /// key deleted from the workflow is missing here too. The stub rejects any
-    /// endpoint but `repos/owner/repo/pulls/7`, any call without a token, and
-    /// any `gh` subcommand but `api`: the guard has no business cancelling.
-    #[cfg(unix)]
-    fn run_stale_guard(read: PrRead) -> (i32, String, String, String) {
-        let text = read_workflow("e2e-selfhosted.yml");
-        let steps = job_steps(job_block(&text, "e2e-gpu")).expect("e2e-gpu has steps");
-        let guard = &steps[0].1;
-        let dir = tempfile::tempdir().expect("temp dir");
-        let script = dir.path().join("guard.sh");
-        let output = dir.path().join("output");
-        let summary = dir.path().join("summary.md");
-        std::fs::write(
-            &script,
-            dedent(&run_block(guard).expect("the guard has a `run: |` block"))
-                .expect("the guard script is not empty"),
-        )
-        .expect("write script");
-        std::fs::write(&output, "").expect("write output");
-        std::fs::write(&summary, "").expect("write summary");
-        // The stub answers `gh api ... --jq EXPR` by running the real `jq` over a
-        // canned PR object, so a wrong field in the guard's query is caught too.
-        let stub = "#!/bin/sh\n\
-[ \"$1\" = api ] || { echo \"unexpected gh $*\" >&2; exit 99; }\n\
-[ -n \"$GH_TOKEN\" ] || exit 1\n\
-[ \"$2\" = repos/owner/repo/pulls/7 ] || exit 1\n\
-case \"$STUB_MODE\" in\n\
-  fails) exit 1 ;;\n\
-  empty) exit 0 ;;\n\
-esac\n\
-while [ $# -gt 0 ]; do [ \"$1\" = --jq ] && q=$2; shift; done\n\
-case \"$STUB_MODE\" in\n\
-  nulls) pr='{\"state\":null,\"head\":{\"sha\":null}}' ;;\n\
-  nohead) pr='{\"state\":\"open\",\"head\":{\"sha\":null}}' ;;\n\
-  nostate) pr='{\"state\":null,\"head\":{\"sha\":\"aaa\"}}' ;;\n\
-  *) pr=$(printf '{\"state\":\"%s\",\"head\":{\"sha\":\"%s\"},\"base\":{\"sha\":\"main-tip\"}}' \"$STUB_STATE\" \"$STUB_HEAD\") ;;\n\
-esac\n\
-printf '%s' \"$pr\" | jq -r \"$q\"\n";
-        let bin = dir.path().join("bin");
-        std::fs::create_dir(&bin).expect("bin dir");
-        if !matches!(read, PrRead::NoGh) {
-            rocm_core::fake_executable::write_fake_executable(&bin.join("gh"), stub)
-                .expect("plant gh stub");
-        }
-        // The stub and `jq` come from the real PATH; the no-`gh` case gets a PATH
-        // holding neither, and `bash` is named by path so the spawn still works.
-        let path = if matches!(read, PrRead::NoGh) {
-            bin.display().to_string()
-        } else {
-            format!(
-                "{}:{}",
-                bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            )
-        };
-        let mut cmd = std::process::Command::new("/bin/bash");
-        cmd.arg("-e")
-            .arg(&script)
-            .env("PATH", path)
-            .env("GITHUB_RUN_ID", "42")
-            .env("GITHUB_OUTPUT", &output)
-            .env("GITHUB_STEP_SUMMARY", &summary);
-        for key in step_env(guard).keys() {
-            let value = match key.as_str() {
-                "GH_TOKEN" => "token",
-                "GH_REPO" => "owner/repo",
-                "PR_NUMBER" => "7",
-                "EVENT_HEAD_SHA" => "aaa",
-                other => panic!("unexpected guard env key `{other}`"),
-            };
-            cmd.env(key, value);
-        }
-        match read {
-            PrRead::Pr(state, head) => {
-                cmd.env("STUB_STATE", state).env("STUB_HEAD", head);
-            }
-            PrRead::Fails => {
-                cmd.env("STUB_MODE", "fails");
-            }
-            PrRead::Empty => {
-                cmd.env("STUB_MODE", "empty");
-            }
-            PrRead::Nulls => {
-                cmd.env("STUB_MODE", "nulls");
-            }
-            PrRead::NoHead => {
-                cmd.env("STUB_MODE", "nohead");
-            }
-            PrRead::NoState => {
-                cmd.env("STUB_MODE", "nostate");
-            }
-            PrRead::NoGh => {}
-        }
-        let out = cmd.output().expect("running the guard");
-        let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
-        log.push_str(&String::from_utf8_lossy(&out.stderr));
-        (
-            out.status.code().expect("guard exited with a status code"),
-            std::fs::read_to_string(&output).expect("read output"),
-            log,
-            std::fs::read_to_string(&summary).expect("read summary"),
-        )
-    }
-
     /// `false` (after a loud note) when `jq` is missing off CI; panics on CI,
     /// where a skip would read as a pass.
     #[cfg(unix)]
@@ -2269,49 +1876,6 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
             eprintln!("skipping {test}: no `jq` on PATH");
         }
         has_jq
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn stale_guard_flags_a_closed_or_superseded_pr_and_never_fails() {
-        if !jq_available_or_skip("stale_guard_flags_a_closed_or_superseded_pr_and_never_fails") {
-            return;
-        }
-        // Open and current: nothing is flagged.
-        let (code, out, _, summary) = run_stale_guard(PrRead::Pr("open", "aaa"));
-        assert_eq!((code, out.as_str(), summary.as_str()), (0, "", ""));
-        // Closed or merged: flagged, and noted in the step summary.
-        let (code, out, _, summary) = run_stale_guard(PrRead::Pr("closed", "aaa"));
-        assert_eq!((code, out.trim()), (0, "stale=true"));
-        assert!(summary.contains("is closed"), "summary: {summary}");
-        // Head moved on: flagged, naming both heads.
-        let (code, out, log, summary) = run_stale_guard(PrRead::Pr("open", "bbb"));
-        assert_eq!((code, out.trim()), (0, "stale=true"));
-        assert!(
-            log.contains("aaa") && log.contains("bbb") && summary.contains("bbb"),
-            "log: {log}, summary: {summary}"
-        );
-        // No `gh`: said so, and the job runs.
-        let (code, out, log, _) = run_stale_guard(PrRead::NoGh);
-        assert_eq!((code, out.as_str()), (0, ""), "{log}");
-        assert!(log.contains("gh is not installed"), "log: {log}");
-        // The PR cannot be read, or is read with a field missing: fail open, run
-        // the job. The stub rejects every call but `gh api`, so the guard
-        // cancelling anything would fail these.
-        for read in [
-            PrRead::Fails,
-            PrRead::Empty,
-            PrRead::Nulls,
-            PrRead::NoHead,
-            PrRead::NoState,
-        ] {
-            let (code, out, log, _) = run_stale_guard(read);
-            assert_eq!(
-                (code, out.as_str()),
-                (0, ""),
-                "an unreadable PR, or no `gh`, must not flag the run stale: {log}"
-            );
-        }
     }
 
     /// A job's `steps:` items as `(name, whole step)` pairs, in file order;
@@ -2369,8 +1933,8 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
 
     const REPORT_CHECK_STEP: &str = "- name: Check every lane that ran uploaded its report";
 
-    /// The per-PR workflow's gfx942 lanes: the queue lane and the self-hosted one.
-    const MI300X_LANES: &[&str] = &["e2e-gpu", "e2e-gpu-queue"];
+    /// The per-PR workflow's gfx942 lane: the queue lane.
+    const GFX942_LANES: &[&str] = &["e2e-gpu-queue"];
 
     /// A step block, found by its exact `- name:` line, including that line.
     fn named_step(block: &str, name_line: &str) -> String {
@@ -2497,13 +2061,12 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
                     .filter(|job| job_block(text, job).contains("gh workflow run queue-pr-run.yml"))
                     .map(|job| (job, String::from("the queue"))),
             );
-            // The per-PR workflow's MI300X lanes are decided together by
-            // `.github/scripts/mi300x-gate.sh` (the queue lane OR the self-hosted
-            // one), so a missing report from one is not an error while the other
-            // passed: they are not in LANE_REPORTS (see
-            // `mi300x_requirement_is_met_by_the_queue_or_the_self_hosted_lane`).
+            // The per-PR workflow's gfx942 lane is decided by
+            // `.github/scripts/gfx942-gate.sh`, which fails a lane that skipped
+            // itself where the queue takes the pull request, so it is not in
+            // LANE_REPORTS (see `gfx942_requirement_rests_on_the_queue_lane`).
             let gated: &[&str] = if workflow == "e2e-selfhosted.yml" {
-                MI300X_LANES
+                GFX942_LANES
             } else {
                 &[]
             };
@@ -2528,11 +2091,6 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
             let reads_lanes_through_needs = workflow != "nightly.yml";
             if reads_lanes_through_needs {
                 for (job, _) in &lanes {
-                    // `e2e-gpu` is read through `e2e-gpu-settled` instead, so a
-                    // lane queued on a pool with no runner cannot hold the report.
-                    if job == "e2e-gpu" && workflow == "e2e-selfhosted.yml" {
-                        continue;
-                    }
                     assert!(
                         block.lines().any(|line| line.trim() == format!("- {job}")),
                         "{workflow} `{report_job}` must list `{job}` under needs, or the \
@@ -3099,17 +2657,6 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         results: &[(&str, &str)],
         uploaded: Option<&[&str]>,
     ) -> (i32, String, String) {
-        run_report_check_with_stale(step, results, &[], uploaded)
-    }
-
-    /// As `run_report_check`, with `stale` naming the jobs whose `stale` output is `true`.
-    #[cfg(unix)]
-    fn run_report_check_with_stale(
-        step: &str,
-        results: &[(&str, &str)],
-        stale: &[&str],
-        uploaded: Option<&[&str]>,
-    ) -> (i32, String, String) {
         let dir = tempfile::tempdir().expect("temp dir");
         let script = dir.path().join("check.sh");
         let listing = dir.path().join("artifacts.txt");
@@ -3131,16 +2678,13 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
             .iter()
             .map(|(job, result)| {
                 // "success+skipped": a lane that skipped itself on purpose says
-                // so in its job outputs; a stale lane says `stale` in its own.
+                // so in its job outputs.
                 let (result, skipped) = result
                     .split_once('+')
                     .map_or((*result, ""), |(r, o)| (r, o));
                 let mut outputs = serde_json::Map::new();
                 if !skipped.is_empty() {
                     outputs.insert("skipped".to_owned(), "true".into());
-                }
-                if stale.contains(job) {
-                    outputs.insert("stale".to_owned(), "true".into());
                 }
                 (
                     (*job).to_owned(),
@@ -3177,36 +2721,6 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
             log,
             std::fs::read_to_string(&summary).expect("read summary"),
         )
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn missing_report_check_ignores_a_lane_that_skipped_itself_as_stale() {
-        if !jq_available_or_skip("missing_report_check_ignores_a_lane_that_skipped_itself_as_stale")
-        {
-            return;
-        }
-        let (.., step) = report_check_steps()
-            .into_iter()
-            .find(|(workflow, ..)| *workflow == "e2e-selfhosted.yml")
-            .expect("the per-PR workflow has a report check");
-        let results = [
-            ("e2e-gpu-strix-ubuntu", "skipped"),
-            ("e2e-gpu-strix-windows", "success"),
-            ("e2e-wsl", "skipped"),
-        ];
-        let (code, ..) = run_report_check_with_stale(&step, &results, &[], Some(&[]));
-        assert_eq!(code, 1, "a lane that ran without a report is still flagged");
-        let (code, log, summary) =
-            run_report_check_with_stale(&step, &results, &["e2e-gpu-strix-windows"], Some(&[]));
-        assert_eq!(
-            code, 0,
-            "a stale-skipped lane is not a missing report: {log}"
-        );
-        assert!(
-            summary.contains("`e2e-gpu-strix-windows` skipped itself as stale"),
-            "the lane's absence from the grid is said in the summary: {summary}"
-        );
     }
 
     #[test]
@@ -3492,128 +3006,72 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
             .to_owned()
     }
 
-    const MI300X_GATE_STEP: &str = "- name: Check the gfx942 requirement (queue or self-hosted)";
+    const GFX942_GATE_STEP: &str = "- name: Check the gfx942 requirement (queue)";
 
     #[test]
-    fn mi300x_requirement_is_met_by_the_queue_or_the_self_hosted_lane() {
-        // A pull request's gfx942 requirement is either lane. The self-hosted
-        // lane can sit queued for a day on a pool at zero replicas, so the report
-        // reads it through `e2e-gpu-settled` (a job that gives up on it) instead
-        // of through `needs`, and the decision is `mi300x-gate.sh`, fed both lanes.
+    fn gfx942_requirement_rests_on_the_queue_lane() {
+        // A pull request's gfx942 requirement is the queue lane alone: the
+        // self-hosted MI300X lane, its settle job and its cancellers are gone,
+        // and no workflow may still target the `mi300x` runner label.
         let sh = read_workflow("e2e-selfhosted.yml");
+        let jobs = job_ids(&sh);
+        for gone in [
+            "e2e-gpu",
+            "e2e-gpu-settled",
+            "cancel-stale-run",
+            "cancel-abandoned-mi300x-lane",
+        ] {
+            assert!(
+                !jobs.iter().any(|job| job == gone),
+                "e2e-selfhosted.yml must not carry `{gone}`: the self-hosted MI300X lane is retired"
+            );
+        }
+        for (workflow, text) in all_workflows() {
+            for runs_on in runs_on_values(&text) {
+                assert!(
+                    !flattened_list_items(&runs_on).iter().any(|l| l == "mi300x"),
+                    "{workflow} must not target the `mi300x` runner label: `{runs_on}`"
+                );
+            }
+        }
         let report = job_block(&sh, "e2e-report");
-        let needs = job_needs(report);
         assert!(
-            !needs.contains(&"e2e-gpu".to_owned()),
-            "`e2e-report` must not wait on `e2e-gpu` directly: queued on a pool with no runner \
-             it would hold the report for 24 hours"
-        );
-        for lane in ["e2e-gpu-settled", "e2e-gpu-queue"] {
-            assert!(
-                needs.contains(&lane.to_owned()),
-                "`e2e-report` must need `{lane}`"
-            );
-        }
-
-        // The settle job knows every leg of the MI300X lane, by display name.
-        let lane = job_block(&sh, "e2e-gpu");
-        let name = job_scalar(lane, "name");
-        assert_eq!(name, "E2E tests (MI300X, ${{ matrix.sdk_version }})");
-        let settle = job_block(&sh, "e2e-gpu-settled");
-        let expected: Vec<String> = [
-            ("e2e-gpu", "current"),
-            ("e2e-gpu-n-1", "n-1"),
-            ("e2e-gpu-n-2", "n-2"),
-        ]
-        .iter()
-        .map(|(id, leg)| format!("{id}={}", name.replace("${{ matrix.sdk_version }}", leg)))
-        .collect();
-        assert_eq!(
-            block_scalar_lines(settle, "LANES"),
-            expected,
-            "`e2e-gpu-settled` LANES must list every sdk_version leg of `e2e-gpu` by the display \
-             name the API reports; a misspelt name reads as `absent`"
-        );
-        // The deadlines are ordered and the job's cap lets the script stop itself.
-        // `${{ <MI300X_REQUIRED's condition> && '<pr>' || '<other>' }}`: a short
-        // queue deadline where the queue lane is the primary check, a long one
-        // where this lane is the only gfx942 signal (a fork or dependabot pull
-        // request included). Both pairs must be ordered.
-        let required_cond = env_value(&named_step(report, MI300X_GATE_STEP), "MI300X_REQUIRED")
-            .trim_start_matches("${{ ")
-            .trim_end_matches(" }}")
-            .to_string();
-        let both = |key: &str| -> [u32; 2] {
-            let expr = env_value(settle, key);
-            assert!(
-                expr.starts_with(&format!("${{{{ {required_cond} && '")),
-                "{key} must differ by the queue lane's condition: {expr}"
-            );
-            let quoted: Vec<&str> = expr.split('\'').skip(1).step_by(2).collect();
-            let n = quoted.len();
-            [
-                quoted[n - 2].parse().unwrap(),
-                quoted[n - 1].parse().unwrap(),
-            ]
-        };
-        let (queues, hards) = (
-            both("QUEUE_DEADLINE_MINUTES"),
-            both("HARD_DEADLINE_MINUTES"),
-        );
-        assert!(
-            queues[0] < queues[1],
-            "a pull request gives up sooner: {queues:?}"
-        );
-        let lane_run: u32 = env_value(settle, "LANE_RUN_MINUTES").parse().unwrap();
-        let cap: u32 = job_scalar(settle, "timeout-minutes").parse().unwrap();
-        let lane_timeout: u32 = job_scalar(lane, "timeout-minutes").parse().unwrap();
-        assert!(
-            lane_run >= lane_timeout,
-            "LANE_RUN_MINUTES ({lane_run}) must cover `e2e-gpu`'s timeout-minutes ({lane_timeout})"
-        );
-        for (queue, hard) in queues.into_iter().zip(hards) {
-            assert!(
-                queue + lane_run <= hard,
-                "a leg that starts just before the queue deadline ({queue}m) must finish \
-                 ({lane_run}m) before the hard deadline ({hard}m)"
-            );
-            assert!(
-                hard < cap,
-                "the hard deadline ({hard}m) must come before the job's timeout ({cap}m)"
-            );
-        }
-        assert_eq!(
-            job_scalar(settle, "runs-on"),
-            "ubuntu-24.04 # one LTS: only polls the GitHub API",
-            "the settle job polls on a GitHub-hosted runner, which is always there"
+            job_needs(report).contains(&"e2e-gpu-queue".to_owned()),
+            "`e2e-report` must need `e2e-gpu-queue`"
         );
 
-        // The gate step reads both lanes and runs even when a lane failed.
-        let step = named_step(report, MI300X_GATE_STEP);
+        // The gate step reads the queue lane and runs even when the lane failed.
+        let step = named_step(report, GFX942_GATE_STEP);
         let lines: Vec<&str> = step.lines().map(str::trim).collect();
         for required in [
             "if: ${{ !cancelled() }}",
             "QUEUE_RESULT: ${{ needs.e2e-gpu-queue.result }}",
             "QUEUE_SKIPPED: ${{ needs.e2e-gpu-queue.outputs.skipped }}",
-            "SELFHOSTED_RESULT: ${{ fromJSON(needs.e2e-gpu-settled.outputs.lane_results || '{}').e2e-gpu.result }}",
-            "bash .github/scripts/mi300x-gate.sh",
+            "bash .github/scripts/gfx942-gate.sh",
         ] {
             assert!(
                 lines.contains(&required),
-                "the MI300X gate step must carry `{required}`:\n{step}"
+                "the gfx942 gate step must carry `{required}`:\n{step}"
             );
         }
-        // The artifact names are the lanes' own upload steps'.
+        for gone in [
+            "SELFHOSTED_",
+            "STALE_ARTIFACT",
+            "SETTLE_RESULT",
+            "MI300X_REQUIRED",
+        ] {
+            assert!(
+                !step.contains(gone),
+                "the gfx942 gate step must not read the retired self-hosted lane (`{gone}`):\n{step}"
+            );
+        }
+        // The artifact name is the lane's own upload step's.
         assert_eq!(
             env_value(&step, "QUEUE_ARTIFACT"),
             uploaded_report_artifact("e2e-selfhosted.yml", &sh, "e2e-gpu-queue")
         );
-        assert_eq!(
-            env_value(&step, "SELFHOSTED_ARTIFACT"),
-            uploaded_report_artifact("e2e-selfhosted.yml", &sh, "e2e-gpu")
-        );
         // Required only where the queue lane takes the pull request: its own `if`.
-        let required = env_value(&step, "MI300X_REQUIRED");
+        let required = env_value(&step, "GFX942_REQUIRED");
         for part in [
             "github.event_name == 'pull_request'",
             "needs.changes.outputs.serve == 'true'",
@@ -3622,50 +3080,17 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         ] {
             assert!(
                 required.contains(part) && job_block(&sh, "e2e-gpu-queue").contains(part),
-                "MI300X_REQUIRED must mirror the queue lane's `if`; missing `{part}`"
+                "GFX942_REQUIRED must carry the queue lane's conditions; missing `{part}`"
             );
         }
-
-        // The canceller ends the run after everything but the lane it cancels.
-        let cancel = job_block(&sh, "cancel-abandoned-mi300x-lane");
-        let cancel_needs = job_needs(cancel);
-        assert!(
-            !cancel_needs.contains(&"e2e-gpu".to_owned())
-                && !cancel_needs.contains(&"cancel-stale-run".to_owned()),
-            "the canceller must not wait on the lane it cancels (or on a job that does)"
-        );
-        for job in ["e2e-gpu-settled", "e2e-report", "e2e-gpu-queue"] {
-            assert!(
-                cancel_needs.contains(&job.to_owned()),
-                "the canceller must wait for `{job}`, or it cancels a job still producing a report"
-            );
-        }
-        assert!(cancel.lines().any(|line| line.trim() == "actions: write"));
-        let condition = job_scalar(cancel, "if");
-        assert!(
-            condition.starts_with("${{ always()")
-                && condition.contains("abandoned_count")
-                && condition.contains("needs.e2e-gpu-settled.result == 'failure'")
-                && condition.contains("needs.e2e-gpu-settled.result == 'cancelled'"),
-            "{condition}"
-        );
 
         // The pieces whose loss no behaviour test would see, pinned exactly.
         assert_eq!(
-            env_value(&step, "MI300X_REQUIRED"),
+            required,
             "${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' \
              && github.event.pull_request.head.repo.full_name == github.repository \
-             && github.actor != 'dependabot[bot]' }}",
-            "MI300X_REQUIRED must hold the queue lane's whole `if`, joined by `&&`"
-        );
-        assert_eq!(
-            env_value(&step, "STALE_ARTIFACT"),
-            "mi300x-stale-run-${{ github.run_attempt }}",
-            "the marker is per attempt: the artifact list holds every attempt's"
-        );
-        assert!(
-            lines.contains(&"SETTLE_RESULT: ${{ needs.e2e-gpu-settled.result }}"),
-            "the gate must see the settle job's own result:\n{step}"
+             && github.actor != 'dependabot[bot]' && vars.QUEUE_PR_GATE == 'true' }}",
+            "GFX942_REQUIRED must hold the queue lane's conditions and its switch, joined by `&&`"
         );
         for required in [
             "export ARTIFACTS",
@@ -3675,111 +3100,33 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         ] {
             assert!(
                 step.contains(required),
-                "the MI300X gate step must carry `{required}`:\n{step}"
+                "the gfx942 gate step must carry `{required}`:\n{step}"
             );
         }
-        // The stale lane leaves its marker, which the gate reads as an absent lane.
-        let stale_upload = named_step(lane, "- name: Upload the stale-run marker");
-        assert!(
-            stale_upload.contains("name: mi300x-stale-run-${{ github.run_attempt }}")
-                && stale_upload.contains("path: ${{ runner.temp }}/mi300x-stale-run")
-                && stale_upload.contains("steps.stale.outputs.stale == 'true'")
-                && stale_upload.contains("if-no-files-found: error"),
-            "{stale_upload}"
-        );
-        let stale_record = named_step(lane, "- name: Record that this run skipped itself as stale");
-        assert!(
-            stale_record.contains("echo stale > \"${RUNNER_TEMP}/mi300x-stale-run\""),
-            "the marker the upload reads must be the file the record step writes:\n{stale_record}"
-        );
-
-        // The settle job hands over what the report reads, runs the script and can
-        // list the run's jobs.
-        for required in [
-            "lane_results: ${{ steps.settle.outputs.lane_results }}",
-            "abandoned_count: ${{ steps.settle.outputs.abandoned_count }}",
-            "run: bash .github/scripts/settle-e2e-lanes.sh",
-            "id: settle",
-            "- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
-            "GH_TOKEN: ${{ github.token }}",
-            "actions: read",
-            "needs: [changes]",
-        ] {
-            assert!(
-                settle.lines().any(|line| line.trim() == required),
-                "`e2e-gpu-settled` must carry `{required}`"
-            );
-        }
-
-        // The canceller runs the cancel, with a token, after every job it must not
-        // cut off.
-        assert!(
-            cancel.contains(
-                "-X POST \"repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel\""
-            ) && !cancel.contains("gh run cancel")
-                && cancel.contains("GH_TOKEN: ${{ github.token }}")
-                && cancel.contains("::warning::"),
-            "the canceller must cancel this run with a token, tolerating a refusal:\n{cancel}"
-        );
-        let mut cancel_needs = cancel_needs;
-        cancel_needs.sort();
-        assert_eq!(
-            cancel_needs,
-            [
-                "e2e-gpu-queue",
-                "e2e-gpu-settled",
-                "e2e-gpu-strix-ubuntu",
-                "e2e-gpu-strix-windows",
-                "e2e-report",
-                "e2e-wsl"
-            ],
-            "the canceller must wait for every job but the lane it cancels"
-        );
     }
 
-    /// Run `mi300x-gate.sh` and return its exit code, log and step summary.
-    /// `queue` and `selfhosted` are `result`, or `success+skipped` for a lane that
+    /// Run `gfx942-gate.sh` and return its exit code, log and step summary.
+    /// `queue` is the lane's `result`, or `success+skipped` for a lane that
     /// skipped itself on purpose; `uploaded` names the artifacts the run holds.
     #[cfg(unix)]
-    fn run_mi300x_gate(
-        required: bool,
-        queue: &str,
-        selfhosted: &str,
-        uploaded: &[&str],
-    ) -> (i32, String, String) {
-        run_mi300x_gate_settled(required, queue, selfhosted, uploaded, "success")
-    }
-
-    /// As `run_mi300x_gate`, with the settle job's own result chosen.
-    #[cfg(unix)]
-    fn run_mi300x_gate_settled(
-        required: bool,
-        queue: &str,
-        selfhosted: &str,
-        uploaded: &[&str],
-        settle: &str,
-    ) -> (i32, String, String) {
+    fn run_gfx942_gate(required: bool, queue: &str, uploaded: &[&str]) -> (i32, String, String) {
         let dir = tempfile::tempdir().expect("temp dir");
         let summary = dir.path().join("summary.md");
         std::fs::write(&summary, "").expect("write summary");
         let (queue, queue_skipped) = queue.split_once('+').unwrap_or((queue, ""));
         let out = std::process::Command::new("bash")
-            .arg(repo_root().join(".github/scripts/mi300x-gate.sh"))
-            .env("MI300X_REQUIRED", required.to_string())
+            .arg(repo_root().join(".github/scripts/gfx942-gate.sh"))
+            .env("GFX942_REQUIRED", required.to_string())
             .env("QUEUE_RESULT", queue)
             .env(
                 "QUEUE_SKIPPED",
                 if queue_skipped.is_empty() { "" } else { "true" },
             )
             .env("QUEUE_ARTIFACT", "e2e-gpu-report")
-            .env("SELFHOSTED_RESULT", selfhosted)
-            .env("SELFHOSTED_ARTIFACT", "e2e-gpu-selfhosted-report")
-            .env("STALE_ARTIFACT", "mi300x-stale-run")
-            .env("SETTLE_RESULT", settle)
             .env("ARTIFACTS", uploaded.join("\n") + "\n")
             .env("GITHUB_STEP_SUMMARY", &summary)
             .output()
-            .expect("running the MI300X gate");
+            .expect("running the gfx942 gate");
         let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
         log.push_str(&String::from_utf8_lossy(&out.stderr));
         (
@@ -3793,158 +3140,68 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
 
     #[test]
     #[cfg(unix)]
-    fn mi300x_gate_passes_on_either_lane_with_a_report_and_never_on_absence() {
+    fn gfx942_gate_passes_only_on_a_queue_lane_with_a_report() {
         const Q: &str = "e2e-gpu-report";
-        const S: &str = "e2e-gpu-selfhosted-report";
-        // (queue, self-hosted, artifacts, expected exit, why)
-        let cases: &[(&str, &str, &[&str], i32, &str)] = &[
-            // The reported problem: the queue lane passed, the self-hosted lane
-            // never got a runner or was cancelled.
+        // (queue, artifacts, class the summary names, why). Only `passed` exits
+        // 0. The class is asserted too: with one lane, every other class fails
+        // the same way, so the exit code alone cannot tell them apart.
+        let cases: &[(&str, &[&str], &str, &str)] = &[
             (
                 "success",
-                "abandoned",
                 &[Q],
-                0,
-                "queue passed, self-hosted never got a runner",
+                "passed",
+                "the queue lane passed with a report",
             ),
+            // A lane with no exported report, or one that did not finish, is
+            // never a pass: there is no other gfx942 lane to stand in for it.
             (
                 "success",
-                "cancelled",
-                &[Q],
-                0,
-                "queue passed, self-hosted cancelled",
-            ),
-            (
-                "success",
-                "skipped",
-                &[Q],
-                0,
-                "queue passed, self-hosted skipped",
-            ),
-            (
-                "success",
-                "absent",
-                &[Q],
-                0,
-                "queue passed, self-hosted not in the run",
-            ),
-            // The bonus lane is enough on its own.
-            (
-                "skipped",
-                "success",
-                &[S],
-                0,
-                "self-hosted passed, queue skipped",
-            ),
-            (
-                "success+skipped",
-                "success",
-                &[S],
-                0,
-                "self-hosted passed, queue skipped itself",
-            ),
-            (
-                "cancelled",
-                "success",
-                &[S],
-                0,
-                "self-hosted passed, queue cancelled",
-            ),
-            ("success", "success", &[Q, S], 0, "both passed"),
-            // A skipped lane, or one with no exported report, is never a pass.
-            ("skipped", "skipped", &[], 1, "both skipped"),
-            (
-                "success+skipped",
-                "abandoned",
                 &[],
-                1,
-                "queue skipped itself, self-hosted never ran",
+                "no-report",
+                "the queue lane succeeded but exported no report",
             ),
             (
                 "success",
-                "abandoned",
-                &[],
-                1,
-                "queue succeeded but exported no report",
-            ),
-            ("success", "success", &[], 1, "neither exported a report"),
-            (
-                "success",
-                "cancelled",
-                &[S],
-                1,
-                "queue exported no report; the cancelled lane's stray artifact is no pass",
-            ),
-            ("cancelled", "cancelled", &[], 1, "both cancelled"),
-            // A lane that ran and failed still fails, whatever the other did.
-            (
-                "success",
-                "failure",
-                &[Q, S],
-                1,
-                "self-hosted ran and failed, queue passed",
-            ),
-            (
-                "failure",
-                "success",
-                &[Q, S],
-                1,
-                "queue ran and failed, self-hosted passed",
-            ),
-            (
-                "failure",
-                "abandoned",
-                &[],
-                1,
-                "queue failed, self-hosted absent",
-            ),
-            (
-                "success",
-                "timed_out",
-                &[Q],
-                1,
-                "self-hosted timed out while running",
-            ),
-            (
-                "success",
-                "something-new",
-                &[Q],
-                1,
-                "an unknown result is not read as absent",
-            ),
-            (
-                "success+skipped",
-                "abandoned",
-                &[Q],
-                1,
-                "queue skipped itself, stray report is no pass",
-            ),
-            (
-                "success",
-                "abandoned",
                 &["x-e2e-gpu-report"],
-                1,
+                "no-report",
                 "a substring is not the artifact",
             ),
             (
-                "success",
-                "success",
-                &[Q, "mi300x-stale-run"],
-                0,
-                "stale self-hosted lane, queue passed",
+                "success+skipped",
+                &[],
+                "absent",
+                "the queue lane skipped itself",
             ),
             (
-                "skipped",
-                "success",
-                &["mi300x-stale-run"],
-                1,
-                "a stale self-hosted lane is no pass",
+                "success+skipped",
+                &[Q],
+                "absent",
+                "the queue lane skipped itself; a stray report is no pass",
+            ),
+            ("skipped", &[], "absent", "the queue lane was skipped"),
+            ("", &[], "absent", "the queue lane is not in the run"),
+            ("cancelled", &[], "absent", "the queue lane was cancelled"),
+            (
+                "cancelled",
+                &[Q],
+                "absent",
+                "the queue lane was cancelled; a stray report is no pass",
+            ),
+            // A lane that ran and failed fails, whatever it uploaded.
+            ("failure", &[Q], "failed", "the queue lane ran and failed"),
+            ("timed_out", &[Q], "failed", "the queue lane timed out"),
+            (
+                "something-new",
+                &[Q],
+                "failed",
+                "an unknown result is not read as a pass or as absent",
             ),
         ];
-        for (queue, selfhosted, uploaded, want, why) in cases {
-            let (code, log, summary) = run_mi300x_gate(true, queue, selfhosted, uploaded);
-            assert_eq!(code, *want, "{why} (required):\n{log}");
-            let mark = if *want == 0 {
+        for (queue, uploaded, class, why) in cases {
+            let (code, log, summary) = run_gfx942_gate(true, queue, uploaded);
+            let want = i32::from(*class != "passed");
+            assert_eq!(code, want, "{why} (required):\n{log}");
+            let mark = if want == 0 {
                 ":white_check_mark:"
             } else {
                 ":x:"
@@ -3953,206 +3210,56 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
                 summary.contains(&format!("gfx942: {mark}")),
                 "{why}: the verdict mark is said in the summary: {summary}"
             );
+            let result = queue.split_once('+').map_or(*queue, |(r, _)| r);
+            let result = if result.is_empty() { "absent" } else { result };
+            assert!(
+                summary.contains(&format!("(`e2e-gpu-queue`): {class} (result: {result})")),
+                "{why}: the summary must name the class `{class}`: {summary}"
+            );
+            assert_eq!(
+                summary.contains("re-run it"),
+                *class == "absent",
+                "{why}: a re-run hint only for a lane that did not finish: {summary}"
+            );
+            assert_eq!(
+                log.contains("::error::gfx942 requirement not met"),
+                want != 0,
+                "{why}: `::error::` exactly when the requirement is not met:\n{log}"
+            );
         }
-        // The cancelled lane is named absent, not failed, in the summary.
-        let (_, _, summary) = run_mi300x_gate(true, "success", "abandoned", &[Q]);
+        // A cancelled lane is told apart from one that never ran.
+        let (_, _, summary) = run_gfx942_gate(true, "cancelled", &[]);
         assert!(
-            summary.contains("counts as absent, not failed"),
+            summary.contains("was cancelled") && !summary.contains("did not run for this push"),
+            "{summary}"
+        );
+        let (_, _, summary) = run_gfx942_gate(true, "success+skipped", &[]);
+        assert!(
+            summary.contains("did not run for this push") && !summary.contains("was cancelled"),
+            "{summary}"
+        );
+        // Nothing in the summary names a second gfx942 lane.
+        let (_, _, summary) = run_gfx942_gate(true, "success", &[Q]);
+        assert!(
+            !summary.contains("self-hosted") && !summary.contains("MI300X"),
             "{summary}"
         );
     }
 
     #[test]
     #[cfg(unix)]
-    fn mi300x_gate_does_not_read_an_unknown_self_hosted_result_as_an_absent_lane() {
-        const Q: &str = "e2e-gpu-report";
-        const S: &str = "e2e-gpu-selfhosted-report";
-        // The settle job failed, was cancelled or never ran: `lane_results` is empty.
-        for settle in ["failure", "cancelled"] {
-            // Where either lane suffices, the queue lane's pass still counts.
-            let (code, log, _) = run_mi300x_gate_settled(true, "success", "", &[Q], settle);
-            assert_eq!(code, 0, "queue passed, settle {settle}:\n{log}");
-            let (code, log, summary) = run_mi300x_gate_settled(true, "skipped", "", &[], settle);
-            assert_eq!(code, 1, "nothing passed, settle {settle}:\n{log}");
+    fn gfx942_gate_off_a_queue_run_has_no_requirement() {
+        // A push, a dispatch, a fork's pull request, or the queue switched off:
+        // there is no requirement, and the gate passes with a note whatever it
+        // is handed.
+        for queue in ["skipped", "", "success", "failure"] {
+            let (code, log, summary) = run_gfx942_gate(false, queue, &[]);
+            assert_eq!(code, 0, "`{queue}` (not required):\n{log}");
             assert!(
-                summary.contains(&format!(
-                    "the settle job (`e2e-gpu-settled`) ended {settle}"
-                )),
-                "the summary names the settle job as the reason: {summary}"
+                summary.contains("gfx942: :information_source: no gfx942 requirement"),
+                "`{queue}`: {summary}"
             );
-            assert!(
-                !summary.contains("never got a runner counts as absent"),
-                "an unknown result is not explained as a lane that never ran: {summary}"
-            );
-            // Where only the self-hosted lane is judged, it fails closed.
-            let (code, log, summary) = run_mi300x_gate_settled(false, "skipped", "", &[S], settle);
-            assert_eq!(code, 1, "off a queue run, settle {settle}:\n{log}");
-            assert!(summary.contains("unknown"), "{summary}");
-        }
-        // The lane's own stale marker outranks a broken settle job, on every kind of run.
-        for settle in ["failure", "cancelled"] {
-            for required in [true, false] {
-                let (code, log, summary) =
-                    run_mi300x_gate_settled(required, "skipped", "", &["mi300x-stale-run"], settle);
-                // Required: nothing passed, so it fails for that reason, not for "unknown".
-                assert_eq!(
-                    code,
-                    i32::from(required),
-                    "stale lane, required {required}, settle {settle}:\n{log}"
-                );
-                assert!(!summary.contains("unknown"), "{summary}");
-            }
-        }
-        // A cut-off lane with no report is named as that, not as an absent one.
-        let (code, log, summary) =
-            run_mi300x_gate_settled(false, "skipped", "cancelled", &[], "success");
-        assert_eq!(code, 1, "{log}");
-        assert!(
-            summary.contains("(`e2e-gpu`): cut off, no report (result: cancelled)"),
-            "{summary}"
-        );
-        // The same label for the queue lane, and only off a queue run: where either lane
-        // suffices a cancelled lane is plainly absent.
-        let (code, log, summary) = run_mi300x_gate_settled(false, "cancelled", "", &[], "success");
-        assert_eq!(code, 1, "{log}");
-        assert!(
-            summary.contains("(`e2e-gpu-queue`): cut off, no report (result: cancelled)"),
-            "{summary}"
-        );
-        assert!(
-            log.contains("queue: cut off, no report"),
-            "the annotation says it too: {log}"
-        );
-        let (_, _, summary) =
-            run_mi300x_gate_settled(true, "cancelled", "cancelled", &[], "success");
-        assert!(
-            summary.contains("(`e2e-gpu-queue`): absent (result: cancelled)")
-                && !summary.contains("cut off"),
-            "{summary}"
-        );
-        // An empty result with a healthy settle job is a lane absent from the run.
-        let (code, log, _) = run_mi300x_gate_settled(false, "skipped", "", &[], "success");
-        assert_eq!(code, 0, "{log}");
-        // A stale marker from another attempt is a different artifact name.
-        let (code, log, _) =
-            run_mi300x_gate(true, "failure", "success", &[Q, S, "mi300x-stale-run-1"]);
-        assert_eq!(code, 1, "a failed queue lane still fails:\n{log}");
-        let (code, log, _) =
-            run_mi300x_gate(true, "skipped", "success", &[S, "x-mi300x-stale-run"]);
-        assert_eq!(
-            code, 0,
-            "a near-miss marker name does not mark the lane stale:\n{log}"
-        );
-        // `::error::` is emitted when the requirement is not met.
-        let (code, log, _) = run_mi300x_gate(true, "skipped", "skipped", &[]);
-        assert_eq!(code, 1);
-        assert!(log.contains("::error::gfx942 requirement not met"), "{log}");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn mi300x_gate_off_a_queue_run_judges_each_lane_as_the_missing_report_check_does() {
-        // A push, a dispatch or a fork's pull request has no queue lane: there is
-        // no either-or. A lane that ran fails if it exported no report, whatever
-        // its result (a lane cut off by its timeout reports `cancelled`), and an
-        // absent lane is not an error.
-        const Q: &str = "e2e-gpu-report";
-        const S: &str = "e2e-gpu-selfhosted-report";
-        const STALE: &str = "mi300x-stale-run";
-        // (queue, self-hosted, artifacts, expected exit, why)
-        let cases: &[(&str, &str, &[&str], i32, &str)] = &[
-            ("skipped", "skipped", &[], 0, "nothing ran"),
-            (
-                "skipped",
-                "abandoned",
-                &[],
-                1,
-                "self-hosted never got a runner and no queue lane covers it",
-            ),
-            ("skipped", "absent", &[], 0, "self-hosted not in the run"),
-            ("skipped", "success", &[S], 0, "self-hosted passed"),
-            (
-                "skipped",
-                "failure",
-                &[S],
-                0,
-                "a failing suite is the report's to show",
-            ),
-            (
-                "skipped",
-                "success",
-                &[],
-                1,
-                "self-hosted ran and exported nothing",
-            ),
-            (
-                "skipped",
-                "failure",
-                &[],
-                1,
-                "self-hosted failed and exported nothing",
-            ),
-            (
-                "skipped",
-                "cancelled",
-                &[],
-                1,
-                "self-hosted cut off by its timeout, no report",
-            ),
-            (
-                "skipped",
-                "cancelled",
-                &[S],
-                0,
-                "self-hosted cut off but still uploaded",
-            ),
-            (
-                "skipped",
-                "success",
-                &[STALE],
-                0,
-                "self-hosted skipped itself as stale",
-            ),
-            (
-                "skipped",
-                "success",
-                &[S, STALE],
-                0,
-                "stale marker beats a leftover report",
-            ),
-            (
-                "success",
-                "skipped",
-                &[],
-                1,
-                "queue ran and exported nothing",
-            ),
-            (
-                "failure",
-                "skipped",
-                &[],
-                1,
-                "queue failed and exported nothing",
-            ),
-            ("success", "skipped", &[Q], 0, "queue passed"),
-            (
-                "success+skipped",
-                "skipped",
-                &[],
-                0,
-                "queue skipped itself on purpose",
-            ),
-            (
-                "success",
-                "skipped",
-                &["x-e2e-gpu-report"],
-                1,
-                "a substring is not the artifact",
-            ),
-        ];
-        for (queue, selfhosted, uploaded, want, why) in cases {
-            let (code, log, _) = run_mi300x_gate(false, queue, selfhosted, uploaded);
-            assert_eq!(code, *want, "{why} (not required):\n{log}");
+            assert!(!log.contains("::error::"), "`{queue}`:\n{log}");
         }
     }
 
@@ -4974,40 +4081,14 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
     /// wrapped into a block scalar (`name: >-`) is found exactly like a one-line
     /// one, and a `- name: GPU preflight` line in a comment or some step's
     /// script is not a step. A job with no `steps:` list contributes nothing.
-    /// Exception: `e2e-gpu`'s preflight comes back without its stale-run gate.
     fn gpu_preflight_steps(text: &str) -> Vec<String> {
         job_ids(text)
             .into_iter()
-            .flat_map(|job| {
-                job_steps(job_block(text, &job))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(move |(name, step)| (job.clone(), name, step))
-            })
-            .filter(|(_, name, _)| name.starts_with("GPU preflight"))
-            .map(|(job, _, step)| {
-                // Only `e2e-gpu` carries the stale-run guard, which gates every
-                // later step of that job on one `if:`, the preflight included.
-                // That line is dropped from that one job's preflight so the
-                // shape checks keep pinning it as a bare delegation, while
-                // `mi300x_lane_skips_itself_when_its_run_is_stale` requires the gate
-                // itself on every step of the lane. Any other lane that grows
-                // an `if:` on its preflight still fails those checks.
-                if job != "e2e-gpu" {
-                    return step;
-                }
-                let mut kept = String::new();
-                for line in step.lines().filter(|l| l.trim() != STALE_RUN_GATE) {
-                    kept.push_str(line);
-                    kept.push('\n');
-                }
-                kept
-            })
+            .flat_map(|job| job_steps(job_block(text, &job)).unwrap_or_default())
+            .filter(|(name, _)| name.starts_with("GPU preflight"))
+            .map(|(_, step)| step)
             .collect()
     }
-
-    /// The `if:` line the MI300X lane's stale-run guard puts on its later steps.
-    const STALE_RUN_GATE: &str = "if: steps.stale.outputs.stale != 'true'";
 
     /// The whole step whose `- name:` line is `lines[at]`: that line and every
     /// line below it until a non-blank one is indented no deeper than it.
@@ -5455,8 +4536,8 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         // green. A raised limit would send a small discrete card to GTT; a lowered
         // floor with the limit left behind would judge a real carveout by VRAM.
         //
-        // The APU floor is the smallest one any lane sets (the discrete lanes set
-        // a larger one), so this follows the lanes rather than a copy of 8.
+        // The APU floor is the smallest one any lane sets (every workflow lane is
+        // a Strix Halo APU), so this follows the lanes rather than a copy of 8.
         let mut floors_gib = Vec::new();
         for (_, text) in self_hosted_workflows() {
             for step in gpu_preflight_steps(&text) {
@@ -5568,18 +4649,18 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
                 // the state its message says cannot happen.
                 let floor = preflight_floor(&step);
                 assert!(
-                    matches!(floor.as_deref(), Some("8" | "16")),
+                    matches!(floor.as_deref(), Some("8")),
                     "{workflow} delegates to {SHARED_PREFLIGHT} without naming its own \
-                     floor in `env:` (found {floor:?}, expected the APU's 8 or a \
-                     discrete card's 16); the lane would then silently inherit the \
-                     script's default rather than the value its hardware was sized for"
+                     floor in `env:` (found {floor:?}, expected the Strix Halo APU's 8); \
+                     the lane would then silently inherit the script's discrete-card \
+                     default rather than the value its hardware was sized for"
                 );
                 delegating += 1;
             }
         }
         assert_eq!(
-            delegating, 4,
-            "expected the four native Linux preflight lanes to delegate to \
+            delegating, 2,
+            "expected the two native Linux preflight lanes to delegate to \
              {SHARED_PREFLIGHT} — if a lane was added or removed, update this count"
         );
     }
@@ -5632,8 +4713,7 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
                     "{name} is no longer just a named, floor-carrying delegation: a \
                      preflight that also sets `if:` or `continue-on-error:` is a gate \
                      the job can skip or survive, which is the one failure mode a \
-                     required gate has (the one exception, `e2e-gpu`'s stale-run \
-                     gate, is removed by `gpu_preflight_steps`)"
+                     required gate has"
                 );
                 assert_eq!(
                     step_env(step).keys().collect::<Vec<_>>(),
@@ -5648,8 +4728,8 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         }
         assert_eq!(
             bodies.len(),
-            4,
-            "expected four native Linux preflight bodies to compare, found {} — \
+            2,
+            "expected two native Linux preflight bodies to compare, found {} — \
              if a lane was added or removed, update this count",
             bodies.len()
         );
@@ -6319,16 +5399,16 @@ fi
                 advisory: (0, &["GPU ready: 182 GiB VRAM free"]),
                 windows: None,
             },
-            // The discrete lanes' 16 GiB floor, driven across its own boundary
-            // rather than only asserted as a string in the workflow YAML.
+            // A discrete card's 16 GiB floor (the script's default, which the
+            // queue's lanes in scripts/run-e2e-lane.sh inherit), driven across its
+            // own boundary.
             //
             // Every other discrete fixture here clears or misses the floor by
-            // well over a hundred GiB, so the NUMBER never decides anything:
-            // change the lanes' `GPU_PREFLIGHT_MIN_FREE_GIB: 16` to 8, or to 64,
-            // and all of them keep their verdicts. This pair is the only place
-            // the value is load-bearing — at 15 GiB free the lane must fail and
-            // at 8 it would pass, so a floor that quietly shrank is caught here
-            // and nowhere else.
+            // well over a hundred GiB, so the NUMBER never decides anything.
+            // This pair is the only place a 16 GiB floor is load-bearing — at
+            // 15 GiB free the gate must fail and at 8 it would pass. It passes
+            // 16 itself, so it pins the gate at that floor, not the script's
+            // default value.
             //
             // Run at the DISCRETE floor, which `run_preflight` does not default
             // to: it supplies the APU's 8 so the three lanes are driven alike,
@@ -7008,8 +6088,8 @@ fi
             }
         }
         assert_eq!(
-            delegating, 4,
-            "expected the 4 native Linux preflight lanes to delegate to \
+            delegating, 2,
+            "expected the 2 native Linux preflight lanes to delegate to \
              {SHARED_PREFLIGHT} — if a lane was added or removed, update this count"
         );
         assert_eq!(
@@ -7019,7 +6099,7 @@ fi
              left inline across both workflows — if a lane was added or removed, update \
              this count"
         );
-        // The shared script once, standing in for all seven delegating lanes: they
+        // The shared script once, standing in for every delegating lane: they
         // run the same bytes, and its loop is the one that has to poll.
         lanes.push((
             format!("shared {SHARED_PREFLIGHT}"),
@@ -7080,8 +6160,8 @@ fi
                     labels.iter().any(|l| !GENERIC_LABELS.contains(&l.as_str())),
                     "{workflow} job `{job}` selects its runner with generic labels only \
                      (`{runs_on}`), so it can land on any AMD GPU host. Pin a label that \
-                     identifies the hardware the lane is named for (e.g. `mi300x`, \
-                     `r9700`, `strix-halo`)"
+                     identifies the hardware the lane is named for (e.g. `strix-halo`, \
+                     `r9700`)"
                 );
             }
         }
@@ -7781,7 +6861,6 @@ fi
             );
         }
         for lane in [
-            "e2e-gpu-nightly",
             "e2e-gpu-nightly-strix",
             "e2e-gpu-nightly-strix-windows",
             "e2e-wsl-nightly",
@@ -9436,74 +8515,6 @@ fi
             "the two workflows must have different `name:` values so their \
              github.workflow-keyed concurrency groups are distinct (EAI-7548)"
         );
-    }
-
-    #[test]
-    fn every_shared_uv_cache_sits_inside_the_gc_bounded_directory() {
-        // Two independent properties ride on this one path, and both fail
-        // silently.
-        //
-        // Hardlinking: uv can only link out of its cache into a managed
-        // environment when the two are reachable without crossing a mount point.
-        // Otherwise it copies, exits 0, and two of the three install paths
-        // discard its warning — invisible unless you compare inodes.
-        //
-        // Eviction: the runner pod's `uv-cache-gc` initContainer bounds exactly
-        // one directory — the `uv-cache` subPath of the work PVC, which surfaces
-        // in the job as <runner-root>/uv-cache. It sweeps abandoned `.tmp*`
-        // extractions, then deletes `archive-v0` if FREE space on the volume is
-        // under 60GiB. A free-space floor, not a size cap. A cache placed
-        // elsewhere on the same volume still hardlinks, so every signal stays
-        // green while nothing enforces the floor — and the volume also holds
-        // `.runner`, whose credentials need a repo-Administration token to
-        // re-register. The 49G/49G strand that motivated this was the separate
-        // 50Gi cache PVC, since deleted, which had no floor at all.
-        //
-        // $RUNNER_WORKSPACE is <runner-root>/_work/<repo>, so a lane that derives
-        // the cache from it directly lands one level too deep and escapes the GC.
-        // Asserting the derivation rather than a literal keeps this honest if the
-        // runner root ever moves.
-        const DERIVATION: &str = "runner_root=\"$(dirname \"$(dirname \"$RUNNER_WORKSPACE\")\")\"";
-        const EXPORT: &str = "export E2E_SHARED_UV_CACHE_DIR=\"$runner_root/uv-cache\"";
-
-        for (workflow, text) in self_hosted_workflows() {
-            let mut setters = 0;
-            for block in multiline_run_blocks(&text) {
-                let Some(line) = block
-                    .lines()
-                    .find(|line| line.starts_with("export E2E_SHARED_UV_CACHE_DIR="))
-                else {
-                    continue;
-                };
-                setters += 1;
-                // Full-line equality, not `contains`: a substring match accepts
-                // `$runner_root/uv-cache-old`, which is outside the bounded
-                // directory and would fail exactly the way this test exists to
-                // prevent.
-                assert_eq!(
-                    line, EXPORT,
-                    "{workflow} sets the shared uv cache to `{line}`. It must be \
-                     exactly `{EXPORT}` — <runner-root>/uv-cache is the only directory \
-                     the runner's uv-cache-gc initContainer bounds. $RUNNER_WORKSPACE \
-                     itself is one level too deep, which keeps the hardlinks but \
-                     silently drops the 60GiB free-space floor"
-                );
-                assert!(
-                    block.contains(DERIVATION),
-                    "{workflow} exports E2E_SHARED_UV_CACHE_DIR from `$runner_root` \
-                     without defining it in the same run block; add `{DERIVATION}`"
-                );
-            }
-            // Without this, deleting every export is a silent pass — the loop
-            // above simply finds nothing to assert on. Same guard the sibling
-            // `assert_prebuilt_e2e_lanes_export_rocmd` uses.
-            assert!(
-                setters > 0,
-                "{workflow} sets E2E_SHARED_UV_CACHE_DIR nowhere. Its GPU lanes share a \
-                 pre-warmed runtime, so an unset cache sends uv to a per-job default \
-                 outside the GC-bounded directory"
-            );
-        }
     }
 
     #[test]
@@ -11929,28 +10940,27 @@ jobs:
         // did, while a prefix check still passed. A new job has no entry here
         // and fails until it is added, which is the point: someone must decide
         // how it behaves on `closed`.
-        // `extra` gates the whole lane; `inner` sits in the non-dispatch branch,
-        // where a lane that skips `pull_request` keeps the exclusion (see
-        // `mi300x_lane_is_skipped_in_the_merge_queue`).
-        let lane_if = |extra: &str, inner: &str, platform: &str| {
+        // `inner` sits in the non-dispatch branch, where a lane that skips
+        // `pull_request` keeps the exclusion (see
+        // `self_hosted_lanes_are_pinned_in_or_out_of_the_merge_queue`).
+        let lane_if = |inner: &str, platform: &str| {
             format!(
-                "always() && needs.changes.result == 'success' && {extra}\
+                "always() && needs.changes.result == 'success' && \
                  ( (github.event_name != 'workflow_dispatch' && {inner}\
                  needs.changes.outputs.serve == 'true') \
                  || (github.event_name == 'workflow_dispatch' \
                  && (inputs.platform == 'all' || inputs.platform == '{platform}')) )"
             )
         };
-        let lane = |job, extra: &str, platform: &str| PinnedIf {
+        let lane = |job, platform: &str| PinnedIf {
             job,
-            condition: lane_if(extra, "", platform),
+            condition: lane_if("", platform),
             matrix_lane: true,
         };
         // Strix Ubuntu is off `pull_request` and `merge_group`.
         let off_pr_lane = |job, platform: &str| PinnedIf {
             job,
             condition: lane_if(
-                "",
                 "github.event_name != 'pull_request' \
                  && github.event_name != 'merge_group' && ",
                 platform,
@@ -11958,11 +10968,6 @@ jobs:
             matrix_lane: true,
         };
         let expected = vec![
-            lane(
-                "e2e-gpu",
-                "github.event_name != 'merge_group' && ",
-                "app-dev-gpu",
-            ),
             // A pull request's queue lane: only on a `pull_request` from this
             // repository, and never on `closed`, which skips `changes` and so it.
             PinnedIf {
@@ -11978,39 +10983,8 @@ jobs:
                 matrix_lane: false,
             },
             off_pr_lane("e2e-gpu-strix-ubuntu", "strix-ubuntu"),
-            lane("e2e-gpu-strix-windows", "", "strix-windows"),
-            lane("e2e-wsl", "", "strix-wsl"),
-            // Skips on `closed` because the `stale` output of a skipped `e2e-gpu`
-            // is empty. (Its full condition is also pinned by
-            // `stale_runs_are_cancelled_by_a_hosted_job_that_runs_no_pr_code`.)
-            PinnedIf {
-                job: "cancel-stale-run",
-                condition: "always() && github.event_name == 'pull_request' \
-                            && github.event.pull_request.head.repo.full_name == github.repository \
-                            && needs.e2e-gpu.outputs.stale == 'true'"
-                    .to_owned(),
-                matrix_lane: false,
-            },
-            // The report's own condition: skips because the `serve` output of a
-            // skipped `changes` is empty.
-            PinnedIf {
-                job: "e2e-gpu-settled",
-                condition: "always() && (needs.changes.outputs.serve == 'true' \
-                            || github.event_name == 'workflow_dispatch')"
-                    .to_owned(),
-                matrix_lane: false,
-            },
-            // Skips on `closed`: every job it needs is skipped, so the count of
-            // abandoned legs is empty and its condition is false.
-            PinnedIf {
-                job: "cancel-abandoned-mi300x-lane",
-                condition: "${{ always() && (needs.e2e-gpu-settled.result == 'failure' \
-                            || needs.e2e-gpu-settled.result == 'cancelled' \
-                            || (needs.e2e-gpu-settled.outputs.abandoned_count != '' \
-                            && needs.e2e-gpu-settled.outputs.abandoned_count != '0')) }}"
-                    .to_owned(),
-                matrix_lane: false,
-            },
+            lane("e2e-gpu-strix-windows", "strix-windows"),
+            lane("e2e-wsl", "strix-wsl"),
             // Skips because the `serve` output of a skipped `changes` is empty.
             PinnedIf {
                 job: "e2e-report",
@@ -12069,10 +11043,9 @@ jobs:
     }
 
     #[test]
-    fn mi300x_lane_is_skipped_in_the_merge_queue() {
-        // The MI300X check is not required for merging, so a merge_group run's
-        // job is never waited for and, behind a single runner, outlives the PR it
-        // was queued for. The other lanes are unaffected.
+    fn self_hosted_lanes_are_pinned_in_or_out_of_the_merge_queue() {
+        // The Strix Windows and WSL lanes run in the merge queue; Strix Ubuntu
+        // does not, and the queue lane runs on pull_request only.
         let sh = read_workflow("e2e-selfhosted.yml");
         // The sibling lanes' "keep running in the queue" check below is vacuous
         // if the workflow stops triggering on merge_group at all.
@@ -12100,17 +11073,6 @@ jobs:
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        assert!(
-            normalized_whitespace(&gate("e2e-gpu")).starts_with(
-                "always() && needs.changes.result == 'success' \
-                 && github.event_name != 'merge_group' && ("
-            ),
-            "e2e-gpu (MI300X) must not run on merge_group events"
-        );
-        assert!(
-            !job_block(&sh, "e2e-gpu").contains("E2E_MERGE_QUEUE"),
-            "e2e-gpu never runs in the merge queue, so it must not opt into @merge-queue scenarios"
-        );
         for job in ["e2e-gpu-strix-windows", "e2e-wsl"] {
             // Only the dispatch split may look at the event: any other event
             // condition could silently keep the lane out of the merge queue.
@@ -12130,8 +11092,8 @@ jobs:
                 "`{job}` must set E2E_MERGE_QUEUE for merge_group events only"
             );
         }
-        // A pull request runs one Linux node (MI300X) and one Windows pool (the
-        // Strix Halo pool). Strix Ubuntu is off pull_request AND merge_group (35%
+        // A pull request runs one Linux GPU target (gfx942, on the queue) and one
+        // Windows pool (the Strix Halo pool). Strix Ubuntu is off pull_request AND merge_group (35%
         // of its merge-queue jobs hit the 45 min cap; the check is not required
         // and the queue does not wait for it) but still runs on push and dispatch.
         // Pin the WHOLE gate, not a substring: the event exclusions must sit in the
@@ -13783,11 +12745,6 @@ permissions:
             uploaded_report_artifact("e2e-selfhosted.yml", &text, "e2e-gpu-queue"),
             "e2e-gpu-report"
         );
-        assert_eq!(
-            uploaded_report_artifact("e2e-selfhosted.yml", &text, "e2e-gpu"),
-            "e2e-gpu-selfhosted-report",
-            "the self-hosted lane must not take the queue's report name"
-        );
         // And no other job dispatches or names the queue's workflow.
         for job in job_ids(&text) {
             if job != "e2e-gpu-queue" {
@@ -13807,11 +12764,6 @@ permissions:
     /// mock runs and the doc check below so none can drift alone.
     const QUEUE_NIGHTLY_REFUSAL: &str = "nightly:";
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
-    /// The lane the queue side ran pull requests on before it moved to mi325x: the
-    /// gate still reads it, so either order of the two deployments works. Only the
-    /// mock runs, which are Unix-only, use it.
-    #[cfg(unix)]
-    const QUEUE_REPORT_PATH_BEFORE_MI325X: &str = "mi300x/release/results/report.json";
 
     /// One run of the gate's script against a mock `gh`: what to answer and what
     /// the queue run published.
@@ -14107,32 +13059,32 @@ esac
         );
     }
 
-    /// The queue side and this workflow are deployed apart: while the queue still
-    /// runs pull requests on mi300x, the gate takes that lane's report, and it
-    /// prefers mi325x's when both are there.
+    /// The gate reads the MI325X lane alone: a run that published only an
+    /// `mi300x` lane's release report is a run without the report the gate
+    /// publishes, and fails.
     #[test]
     #[cfg(unix)]
-    fn queue_gate_script_reads_the_mi300x_lane_until_the_queue_side_moves() {
+    fn queue_gate_script_reads_only_the_mi325x_lane() {
         if !jq_available() {
             return;
         }
-        let before = run_gate_script(&Gate {
+        let mi300x_only = run_gate_script(&Gate {
             results: Some(vec![
-                (QUEUE_REPORT_PATH_BEFORE_MI325X, "{}"),
+                ("mi300x/release/results/report.json", "{}"),
                 ("mi300x/release/results/platform.json", "{}"),
             ]),
             ..Gate::default()
         });
-        assert_eq!(before.code, 0, "{}", before.log);
-        assert_eq!(
-            before.report,
-            ["platform.json", "report.json"],
+        assert_eq!(mi300x_only.code, 1, "{}", mi300x_only.log);
+        assert!(mi300x_only.report.is_empty(), "{}", mi300x_only.log);
+        assert!(
+            mi300x_only.log.contains("left no MI325X release report"),
             "{}",
-            before.log
+            mi300x_only.log
         );
         let both = run_gate_script(&Gate {
             results: Some(vec![
-                (QUEUE_REPORT_PATH_BEFORE_MI325X, "{}"),
+                ("mi300x/release/results/report.json", "{}"),
                 (QUEUE_REPORT_PATH, "{}"),
                 ("mi325x/release/results/platform.json", "{}"),
             ]),
@@ -14168,8 +13120,7 @@ esac
         assert_eq!(none.code, 1, "{}", none.log);
         assert!(none.report.is_empty());
         assert!(
-            none.log
-                .contains("left no MI325X (or, until the queue side moves, MI300X) release report"),
+            none.log.contains("left no MI325X release report"),
             "{}",
             none.log
         );

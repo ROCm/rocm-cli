@@ -116,8 +116,9 @@ reason = "A serve of a short name does not show the full model name the engine w
 # a merge-queue scenario: `resolve` in tests/e2e-cucumber/src/expectation.rs
 # skips them unless E2E_MERGE_QUEUE is set, the merge queue sets it only on the
 # Windows Strix Halo and WSL2 lanes, and the WSL2 lane reports no usable GPU
-# (`mi300x_lane_is_skipped_in_the_merge_queue` in xtask/src/workflow_contract.rs
-# keeps the Linux GPU lanes out of the queue). So no run has shown them passing
+# (`self_hosted_lanes_are_pinned_in_or_out_of_the_merge_queue` and
+# `closing_a_pr_supersedes_its_self_hosted_runs` in xtask/src/workflow_contract.rs
+# keep the Linux GPU lanes out of the queue). So no run has shown them passing
 # since the fix, and their rows stay. They serve the same model as scenarios
 # that now pass on the Strix Halo Ubuntu and W7900 lanes: serve-12 starts from
 # the same `a model is being served on GPU` step as serve-50 to serve-54, and

@@ -425,118 +425,7 @@ jobs:
           NEEDS_NIGHTLY_OUTPUTS_STAGING_TAG: ${{ needs.nightly.outputs.staging_tag }}
         run: gh release delete "${NEEDS_NIGHTLY_OUTPUTS_STAGING_TAG}" --yes --cleanup-tag 2>/dev/null || true
 
-  # Full E2E on app-dev MI300X INCLUDING the expensive `@nightly` scenarios (the
-  # large-model serve), which the per-PR e2e-selfhosted.yml `e2e-gpu` job skips
-  # to stay fast.
-  # Runs unconditionally on the schedule/dispatch (independent of the nightly
-  # BUILD skip above — a regression run is worth doing even with no new commits).
-  # Non-blocking, mirrors e2e-selfhosted.yml's e2e-gpu job (minus its PR-only
-  # stale-run guard) but sets E2E_INCLUDE_NIGHTLY.
-  e2e-gpu-nightly:
-    name: E2E tests (MI300X, incl. nightly-only)
-    timeout-minutes: 90
-    # `mi300x`, not `amd-gpu` — see the same pin on e2e-selfhosted.yml's e2e-gpu.
-    runs-on: [self-hosted, linux, mi300x]
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        channel: [release, nightly]
-    env:
-      # GPU lane: the E2E harness fails if its probe finds no usable AMD GPU
-      # or no GPU scenario runs (see tests/e2e-cucumber/README.md).
-      E2E_EXPECT_GPU: "1"
-      # Include @nightly scenarios (the large-model serve). See src/expectation.rs.
-      E2E_INCLUDE_NIGHTLY: "1"
-      # Serve-readiness floor; a `@serve-timeout` tag lengthens it for the large
-      # model (its cold ~54 GiB load exceeds this default).
-      E2E_SERVE_TIMEOUT_SECS: "300"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Reclaim the GPU before running: a serve leaked by a killed or
-      # timed-out prior run (its Drop teardown never executed) keeps an engine
-      # process on the card and starves this job's serves. Scoped to E2E-owned
-      # trees: a manual /workload serve is matched only if its command line
-      # also names an E2E root — see the exposure documented in
-      # scripts/reclaim-gpu.sh.
-      - name: Reclaim GPU from stray E2E processes
-        run: bash scripts/reclaim-gpu.sh
-
-      # GPU preflight: fail fast (~90s) instead of hanging to the job cap when the
-      # GPU is missing, the driver is wedged, or the card is still held by a
-      # leftover serve. Two gates — a bounded poll on free memory, then an
-      # assertion that no leaked E2E engine process survives — because neither
-      # sees what the other does. A serve here needs most of the card, so the
-      # floor is generous; but against a 192 GiB MI300X a 16 GiB floor only trips
-      # past ~176 GiB held, which is why the process gate exists (#446). The
-      # floor stays for the case the process gate cannot see: a non-E2E tenant
-      # exhausting a shared host. See .github/scripts/gpu-preflight.sh.
-      - name: GPU preflight (bounded wait for an available GPU)
-        env:
-          GPU_PREFLIGHT_MIN_FREE_GIB: 16
-        run: |
-          bash .github/scripts/gpu-preflight.sh
-
-      # cache: false — this self-hosted runner persists the build cache itself via
-      # CARGO_TARGET_DIR (below), so the action's rust-cache is pure overhead.
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          cache: false
-
-      - name: Run full E2E on GPU hardware (incl. nightly-only)
-        run: |
-          export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/e2e-target"
-          export E2E_SHARED_CACHE_DIR="$RUNNER_WORKSPACE/e2e-shared"
-          # Share uv's wheel cache on the same mount as the runtimes it populates,
-          # so uv hardlinks into them instead of copying (see e2e-selfhosted.yml
-          # e2e-gpu): warm `rocm install sdk` ~34s vs cold ~160s. It must also be
-          # the directory the runner's uv-cache-gc initContainer bounds, or the
-          # cache grows without a floor on the volume holding `.runner`.
-          runner_root="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          export E2E_SHARED_UV_CACHE_DIR="$runner_root/uv-cache"
-          # Share ONE installed managed runtime across serve/chat scenarios so
-          # install sdk runs once per runner, not per scenario (see e2e-selfhosted.yml e2e-gpu).
-          # The shared dir IS the pre-warm's own data/runtimes; NEVER move it — a
-          # post-install mv invalidates the absolute paths install sdk bakes into
-          # the runtime manifest and every serve fails instantly (run 29320025393).
-          prewarm="$RUNNER_WORKSPACE/e2e-prewarm-multi-arch-v2"
-          export E2E_SHARED_RUNTIMES_DIR="$prewarm/data/runtimes"
-
-          # Build both binaries once; reuse them for pre-warm + suite.
-          # See the e2e-gpu lane in e2e-selfhosted.yml for why the
-          # e2e-test-hooks feature is the floor a pre-built binary must carry
-          # (xtask builds a superset: it also enables e2e-oom-fault-injection).
-          cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
-          export ROCM_CLI_BINARY="$CARGO_TARGET_DIR/release/rocm"
-          export ROCM_CLI_ROCMD_BINARY="$CARGO_TARGET_DIR/release/rocmd"
-
-          # Pre-warm the shared runtime once/serially before the suite, refreshing
-          # it when the channel index has a newer version. Install in place (no mv)
-          # so the manifest's absolute paths stay valid. See the e2e-selfhosted.yml
-          # e2e-gpu lane and `xtask e2e-prewarm` for the full rationale (EAI-8057).
-          HF_HOME="$E2E_SHARED_CACHE_DIR/huggingface" \
-          UV_CACHE_DIR="$E2E_SHARED_UV_CACHE_DIR" \
-            cargo xtask e2e-prewarm --channel ${{ matrix.channel }} --prewarm-dir "$prewarm"
-
-          cargo xtask e2e
-
-      # Channel-suffixed so the release and nightly matrix legs don't collide
-      # within this run (actions/upload-artifact rejects duplicate names).
-      # The manifest's channel field (platform.json's versions.channel) is
-      # authoritative for column identity; this suffix is only the fallback
-      # the report reads when no manifest channel exists, so it must stay in
-      # sync with the values the descriptor parser strips.
-      - name: Upload E2E report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-${{ matrix.channel }}-report
-          path: tests/e2e-cucumber/results/
-
-  # Strix Halo counterpart to e2e-gpu-nightly. The same @nightly large-model
+  # Full E2E on Strix Halo INCLUDING the `@nightly` scenarios. The @nightly large-model
   # scenario serves the platform-specific Lemonade GGUF on this host. Keep the
   # runner's storage and runtime setup aligned with e2e-selfhosted.yml's proven
   # Strix Ubuntu job.
@@ -578,7 +467,7 @@ jobs:
 
       # Bounded wait for a free GPU, then an assertion that no leaked E2E engine
       # process survives. gfx1151 shares system memory, so the floor is smaller
-      # than the Instinct lanes' and is applied to GTT whenever the reported
+      # than an Instinct card's and is applied to GTT whenever the reported
       # VRAM pool is only a BIOS carveout too small to satisfy it. Against a
       # whole ~62 GiB aperture an 8 GiB floor trips only past ~54 GiB held, so
       # the process gate is what notices a serve holding a few GiB (#446); the
@@ -615,7 +504,7 @@ jobs:
           prewarm="$RUNNER_WORKSPACE/e2e-prewarm-multi-arch-v2"
           export E2E_SHARED_RUNTIMES_DIR="$prewarm/data/runtimes"
 
-          # See the e2e-gpu lane in e2e-selfhosted.yml for why the
+          # See the e2e-gpu-strix-ubuntu lane in e2e-selfhosted.yml for why the
           # e2e-test-hooks feature is the floor a pre-built binary must carry
           # (xtask builds a superset: it also enables e2e-oom-fault-injection).
           cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
@@ -878,7 +767,7 @@ jobs:
           # cache lookup didn't fall back to USERPROFILE either.
           $env:E2E_SHARED_CACHE_DIR = "$env:RUNNER_WORKSPACE\e2e-shared"
 
-          # See the e2e-gpu lane in e2e-selfhosted.yml for why the
+          # See the e2e-gpu-strix-ubuntu lane in e2e-selfhosted.yml for why the
           # e2e-test-hooks feature is the floor a pre-built binary must carry
           # (xtask builds a superset: it also enables e2e-oom-fault-injection).
           cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
@@ -1317,7 +1206,7 @@ jobs:
           prewarm="/root/work/e2e-prewarm-multi-arch-v2"
           export E2E_SHARED_RUNTIMES_DIR="$prewarm/data/runtimes"
 
-          # See the e2e-gpu lane in e2e-selfhosted.yml for why the
+          # See the e2e-gpu-strix-ubuntu lane in e2e-selfhosted.yml for why the
           # e2e-test-hooks feature is the floor a pre-built binary must carry
           # (xtask builds a superset: it also enables e2e-oom-fault-injection).
           cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
@@ -1424,7 +1313,6 @@ jobs:
           # dispatch input cannot abandon a lane that is still running.
           LANE_RUN_MINUTES: "140"
           LANES: |
-            e2e-gpu-nightly=E2E tests (MI300X, incl. nightly-only)
             e2e-gpu-nightly-strix=E2E tests (Strix Halo, incl. nightly-only)
             e2e-gpu-nightly-strix-windows=E2E tests (Strix Halo, Windows, incl. nightly-only)
             e2e-wsl-nightly=E2E tests (Strix Halo, WSL2, incl. nightly-only)
@@ -1668,7 +1556,7 @@ jobs:
       # render the reports that arrived, so a lane that uploads nothing would
       # drop out of the grid with no row and no FAIL. On a `continue-on-error`
       # lane nothing else is red either. So check it here: every lane that ran
-      # (any `needs` result but `skipped`, and not self-skipped as `stale`)
+      # (any `needs` result but `skipped`)
       # must have uploaded its report artifact. This reads the run's
       # artifact list rather than e2e-artifacts/, because download-artifact
       # flattens a single match into the root and loses its name. The list also
@@ -1692,7 +1580,6 @@ jobs:
           # `abandoned` for a lane that never got a runner.
           NEEDS: ${{ needs.e2e-lanes-settled.outputs.lane_results }}
           LANE_REPORTS: |
-            e2e-gpu-nightly=e2e-gpu-release-report,e2e-gpu-nightly-report
             e2e-gpu-nightly-strix=e2e-gpu-strix-ubuntu-release-report,e2e-gpu-strix-ubuntu-nightly-report
             e2e-gpu-nightly-strix-windows=e2e-gpu-strix-windows-release-report,e2e-gpu-strix-windows-nightly-report
             e2e-wsl-nightly=e2e-gpu-strix-wsl-release-report,e2e-gpu-strix-wsl-nightly-report
@@ -1708,15 +1595,6 @@ jobs:
             [ -n "$job" ] || continue
             result=$(jq -r --arg job "$job" '.[$job].result // "absent"' <<<"$NEEDS")
             [ "$result" = skipped ] && continue
-            # A lane that publishes `stale=true` skipped its uploads by design
-            # and is not a missing report. Only e2e-selfhosted.yml's `e2e-gpu`
-            # stale-run guard publishes it; the line is inert in nightly.yml and
-            # is there because a contract test keeps the two copies of this script
-            # identical. Say so in the summary rather than dropping the lane silently.
-            if [ "$(jq -r --arg job "$job" '.[$job].outputs.stale // ""' <<<"$NEEDS")" = true ]; then
-              echo "- :no_entry_sign: \`$job\` skipped itself as stale; it has no column in the grid above" >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
             # A lane that said it skipped itself on purpose (the queue's nightly
             # window) uploads nothing and is not missing.
             [ "$(jq -r --arg job "$job" '.[$job].outputs.skipped // ""' <<<"$NEEDS")" = true ] && continue

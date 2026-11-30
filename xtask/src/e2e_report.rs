@@ -193,7 +193,7 @@ mod tests {
     /// claiming an identity it has no business asserting.
     ///
     /// The `-n-1`/`-n-2` entries are the non-`current` legs of the self-hosted
-    /// `sdk_version` matrix (ROCMAI-430): each per-PR GPU job in
+    /// `sdk_version` matrix (ROCMAI-430): each self-hosted GPU job in
     /// `e2e-selfhosted.yml` uploads those legs under a distinct name so they
     /// don't collide with the `current` leg, whose name is left exactly as it
     /// was before the matrix existed. `rad3`/`mi350p` are nightly-only lanes
@@ -202,9 +202,6 @@ mod tests {
     const CANONICAL_REPORT_ARTIFACTS: &[&str] = &[
         "e2e-report",
         "e2e-gpu-report",
-        "e2e-gpu-selfhosted-report",
-        "e2e-gpu-n-1-report",
-        "e2e-gpu-n-2-report",
         "e2e-gpu-rad3-report",
         "e2e-gpu-mi350p-report",
         "e2e-gpu-w7900-report",
@@ -300,10 +297,7 @@ mod tests {
             // its own breadth-over-versions tradeoff -- so strip the `-n-1`/
             // `-n-2` legs before comparing; the `current` leg's name is
             // unaffected by the matrix and must still match nightly's.
-            // `-selfhosted` is the self-hosted MI300X lane, beside the queue's
-            // `e2e-gpu-report` (an MI325X) on a pull request; nightly
-            // runs the one MI300X lane under that base name.
-            for suffix in ["-n-1-report", "-n-2-report", "-selfhosted-report"] {
+            for suffix in ["-n-1-report", "-n-2-report"] {
                 for name in &mut names {
                     if let Some(rest) = name.strip_suffix(suffix) {
                         *name = format!("{rest}-report");
@@ -321,7 +315,14 @@ mod tests {
             names
         };
         let nightly = lanes("nightly.yml");
-        let per_pr = lanes("e2e-selfhosted.yml");
+        // `e2e-gpu-report` is the pull request's queue lane (an MI325X). Its
+        // nightly counterpart is the shared GPU queue's own nightly, whose
+        // gfx942 lanes `xtask e2e-queue-import` adds to the nightly report at
+        // report time, not an artifact any nightly.yml job uploads.
+        let per_pr: Vec<String> = lanes("e2e-selfhosted.yml")
+            .into_iter()
+            .filter(|n| n != "e2e-gpu-report")
+            .collect();
         assert!(
             !per_pr.is_empty(),
             "per-PR lane scan found nothing to check"
