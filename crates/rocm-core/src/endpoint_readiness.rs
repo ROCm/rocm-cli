@@ -289,6 +289,7 @@ pub fn engine_state_inference_verified(
     }
     let now = unix_time_millis() as u64;
     if let Some(attempted_at) = state_u64(INFERENCE_PROBE_ATTEMPTED_STATE_KEY)
+        && attempted_at <= now
         && now.saturating_sub(attempted_at) < INFERENCE_PROBE_RETRY_INTERVAL.as_millis() as u64
     {
         return false;
@@ -476,6 +477,7 @@ pub fn managed_service_endpoint_readiness(
     }
     let now = unix_time_millis() as u64;
     if let Some(attempted_at) = record.inference_probe_attempted_at_unix_ms
+        && attempted_at <= now
         && now.saturating_sub(attempted_at) < INFERENCE_PROBE_RETRY_INTERVAL.as_millis() as u64
     {
         return outcome(EndpointReadiness::Listing, false);
@@ -1087,6 +1089,91 @@ mod tests {
             ],
             "the second readiness check must not re-probe inference"
         );
+        Ok(())
+    }
+    #[test]
+    fn a_probe_attempt_recorded_in_the_future_does_not_hold_back_the_engine_probe() -> Result<()> {
+        // The attempt was written while the clock was a day ahead and the clock
+        // has since been corrected. A recorded time later than now is evidence
+        // the clock moved, not that a probe just ran, so the throttle must not hold.
+        let (port, server) =
+            spawn_canned_http_server(vec![Some(("HTTP/1.1 200 OK", CHAT_OK_BODY))])?;
+        let endpoint = format!("http://127.0.0.1:{port}/v1");
+        let dir = json_state_dir("future-probe-attempt");
+        let state_path = dir.join("engine-state.json");
+        let a_day_ahead = unix_time_millis() as u64 + 24 * 60 * 60 * 1000;
+        let state = serde_json::json!({ INFERENCE_PROBE_ATTEMPTED_STATE_KEY: a_day_ahead });
+        fs::write(&state_path, state.to_string()).expect("write the state file");
+
+        let verified = engine_state_inference_verified(
+            &state_path,
+            Some(&state),
+            &endpoint,
+            "Qwen/Qwen3-0.6B",
+            None,
+        );
+        assert!(
+            verified,
+            "an attempt recorded a day in the future must not suppress the probe"
+        );
+
+        let requests = server.join().expect("server thread should not panic")?;
+        assert!(
+            requests
+                .first()
+                .is_some_and(|request| request.starts_with("POST /v1/chat/completions")),
+            "the probe must actually have been sent: {requests:?}"
+        );
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).expect("read the state file"))
+                .expect("the state file stays valid JSON");
+        assert!(
+            recorded[INFERENCE_PROBE_ATTEMPTED_STATE_KEY]
+                .as_u64()
+                .is_some_and(|at| at <= unix_time_millis() as u64),
+            "the probe replaces the future stamp with its own time, so the next call throttles normally"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_attempt_recorded_in_the_future_does_not_throttle_a_listed_service() -> Result<()> {
+        // Same latch as the engine-state throttle, on the service record: an
+        // attempt stamped a day ahead (a clock since corrected) must not keep a
+        // listed model from being re-probed until real time catches up.
+        let (port, server) = spawn_canned_http_server(vec![
+            Some(("HTTP/1.1 200 OK", MODELS_OK_BODY)),
+            Some(("HTTP/1.1 200 OK", CHAT_OK_BODY)),
+        ])?;
+        let mut record = probe_test_record(port);
+        record.inference_probe_attempted_at_unix_ms =
+            Some(unix_time_millis() as u64 + 24 * 60 * 60 * 1000);
+
+        let outcome = managed_service_endpoint_readiness(
+            &mut record,
+            None,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        assert_eq!(
+            outcome.readiness,
+            EndpointReadiness::Serving,
+            "a future attempt time is a moved clock, not a recent probe"
+        );
+        assert!(
+            outcome.record_changed && record.inference_verified_at_unix_ms.is_some(),
+            "the probe ran and its verdict was recorded"
+        );
+        assert!(
+            record
+                .inference_probe_attempted_at_unix_ms
+                .is_some_and(|at| at <= unix_time_millis() as u64),
+            "the probe replaces the future stamp with its own time"
+        );
+
+        let requests = server.join().expect("server thread should not panic")?;
+        assert_eq!(requests.len(), 2, "listing, then the probe: {requests:?}");
         Ok(())
     }
     #[test]
