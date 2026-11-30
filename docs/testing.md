@@ -2544,6 +2544,11 @@ Lemonade copies ROCm CLI keeps (ROCMAI-825), all on the mock lane:
   and needs a real backend download, so it is a manual check
   ([manual-testing.md](manual-testing.md)) and unit-tested as a mirror of
   its probe in [sdk_root.rs](../engines/lemonade/src/sdk_root.rs).
+- `lemonade-installs-12` (Windows) plants a managed SDK with the Windows wheel
+  layout (`bin\amdhip64_7.dll` and a version file) and reports the drive nearly
+  full, as `-10` does. It checks that the install says the active ROCm SDK is
+  offered to Lemonade and that no root is staged, because Lemonade accepts that
+  SDK root as it is. It runs only on the Windows lane; the Linux mock lane skips it.
 - `lemonade-installs-03` plants a data-folder copy and a copy inside a runtime
   and checks `rocm storage report` lists both and flags the unused one.
 - `lemonade-installs-04` uninstalls that runtime and checks the install record

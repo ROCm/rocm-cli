@@ -407,6 +407,12 @@ async fn assert_lemonade_install_notice(world: &mut E2eWorld) {
 /// deleting the folder), or, with `read_only`, an external one that uninstall
 /// only unregisters.
 fn plant_runtime(world: &E2eWorld, read_only: bool) {
+    plant_runtime_as(world, read_only, "tarball");
+}
+
+/// [`plant_runtime`] with the registry entry's `format` given: a wheel install
+/// is recorded as `wheel`, not `tarball`.
+fn plant_runtime_as(world: &E2eWorld, read_only: bool, format: &str) {
     let install_root = runtime_install_root(world);
     std::fs::create_dir_all(&install_root).expect("failed to create runtime root");
     std::fs::write(install_root.join("payload.txt"), "payload")
@@ -415,12 +421,16 @@ fn plant_runtime(world: &E2eWorld, read_only: bool) {
         "runtime_key": RUNTIME_KEY,
         "runtime_id": "therock-release:gfx1151",
         "channel": "release",
-        "format": "tarball",
+        "format": format,
         "family": "gfx1151",
         "family_source": "manual",
         "version": "1.0.0",
         "install_root": install_root,
-        "selected_artifact_url": format!("https://example.invalid/{RUNTIME_KEY}.tar.gz"),
+        "selected_artifact_url": if format == "tarball" {
+            format!("https://example.invalid/{RUNTIME_KEY}.tar.gz")
+        } else {
+            "https://example.invalid/rocm".to_owned()
+        },
         "read_only": read_only,
         "installed_at_unix_ms": 1_700_000_000_000u64,
     }))
@@ -461,15 +471,16 @@ fn record_install_at(world: &E2eWorld, runtime_dir: &std::path::Path) {
 /// The version the planted SDK records, as an SDK's own version file does.
 const SDK_VERSION: &str = "10.1.0";
 
-/// Plant a managed ROCm SDK in the layout a Linux wheel install has: the HIP
-/// runtime under its versioned name only, so Lemonade's probe (which looks for
-/// `libamdhip64.so`) does not accept it as it is.
-fn plant_linux_wheel_sdk(world: &E2eWorld, version_file: bool) {
-    plant_runtime(world, false);
+/// Plant a managed ROCm SDK whose HIP runtime is `hip_library` (a path under the
+/// SDK root), with the registry entry of a wheel install.
+fn plant_wheel_sdk(world: &E2eWorld, hip_library: &std::path::Path, version_file: bool) {
+    // Recorded as `wheel`, as the install of a wheel-layout SDK is.
+    plant_runtime_as(world, false, "wheel");
     let root = runtime_install_root(world);
-    std::fs::create_dir_all(root.join("lib")).expect("failed to create the SDK's lib");
-    std::fs::write(root.join("lib").join("libamdhip64.so.7"), b"hip")
-        .expect("failed to write the HIP library");
+    let hip_library = root.join(hip_library);
+    std::fs::create_dir_all(hip_library.parent().expect("the library has a folder"))
+        .expect("failed to create the SDK's library folder");
+    std::fs::write(&hip_library, b"hip").expect("failed to write the HIP library");
     if version_file {
         std::fs::create_dir_all(root.join(".info")).expect("failed to create .info");
         std::fs::write(
@@ -478,8 +489,21 @@ fn plant_linux_wheel_sdk(world: &E2eWorld, version_file: bool) {
         )
         .expect("failed to write the SDK's version");
     }
-    // The registry entry of an SDK that imports: the engine only takes a runtime
-    // whose probe recorded that it did, and reads the SDK's root from it.
+    // The registry entry of a wheel install that imports. A wheel runtime is
+    // taken as active only when its interpreter exists and its probe recorded
+    // that the SDK imports and resolved the HIP and hipBLAS libraries
+    // (`validate_wheel_runtime_manifest` and `validate_rocm_sdk_runtime_probe`
+    // in `apps/rocm/src/runtime_registry.rs`); the engine reads the SDK's root
+    // from the same probe. The interpreter is never run, so a stub file will do.
+    let python = root.join("python-stub");
+    std::fs::write(&python, b"").expect("failed to write the interpreter stub");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).expect("failed to create the SDK's bin");
+    let hipblas = hip_library
+        .parent()
+        .expect("the library has a folder")
+        .join("hipblas-stub");
+    std::fs::write(&hipblas, b"hipblas").expect("failed to write the hipBLAS stub");
     let registry_entry = data_dir(world)
         .join("runtimes")
         .join("registry")
@@ -488,17 +512,34 @@ fn plant_linux_wheel_sdk(world: &E2eWorld, version_file: bool) {
         &std::fs::read(&registry_entry).expect("failed to read the registry entry"),
     )
     .expect("failed to parse the registry entry");
+    entry["python_executable"] = serde_json::json!(python);
     entry["rocm_sdk"] = serde_json::json!({
         "import_ok": true,
         "rocm_sdk_version": SDK_VERSION,
         "root_path": root,
-        "library_paths": [root.join("lib")],
+        "bin_path": bin,
+        "resolved_libraries": [
+            { "shortname": "amdhip64", "paths": [hip_library] },
+            { "shortname": "hipblas", "paths": [hipblas] },
+        ],
+        "library_paths": [hip_library.parent().expect("the library has a folder")],
     });
     std::fs::write(
         &registry_entry,
         serde_json::to_string_pretty(&entry).expect("failed to serialize the registry entry"),
     )
     .expect("failed to write the registry entry");
+}
+
+/// A managed ROCm SDK in the layout a Linux wheel install has: the HIP runtime
+/// under its versioned name only, so Lemonade's probe (which looks for
+/// `libamdhip64.so`) does not accept it as it is.
+fn plant_linux_wheel_sdk(world: &E2eWorld, version_file: bool) {
+    plant_wheel_sdk(
+        world,
+        &std::path::Path::new("lib").join("libamdhip64.so.7"),
+        version_file,
+    );
 }
 
 #[given("a ROCm SDK is active that has the Linux wheel layout and a version file")]
@@ -509,6 +550,17 @@ async fn plant_active_sdk_with_version(world: &mut E2eWorld) {
 #[given("a ROCm SDK is active that has the Linux wheel layout and no version file")]
 async fn plant_active_sdk_without_version(world: &mut E2eWorld) {
     plant_linux_wheel_sdk(world, false);
+}
+
+/// A managed ROCm SDK in the layout a Windows wheel install has: `bin\amdhip64_7.dll`,
+/// a name Lemonade's Windows probe accepts as it is.
+#[given("a ROCm SDK is active that has the Windows wheel layout and a version file")]
+async fn plant_active_windows_sdk_with_version(world: &mut E2eWorld) {
+    plant_wheel_sdk(
+        world,
+        &std::path::Path::new("bin").join("amdhip64_7.dll"),
+        true,
+    );
 }
 
 /// The roots staged for Lemonade: the folders under `<data>/engines/lemonade/sdk-root`.
@@ -552,6 +604,15 @@ async fn assert_staged_root(world: &mut E2eWorld) {
         std::fs::read_to_string(root.join(".info").join("version"))
             .expect("the staged root has no version file"),
         format!("{SDK_VERSION}\n")
+    );
+}
+
+#[then("no root is staged for that SDK")]
+async fn assert_no_root_staged(world: &mut E2eWorld) {
+    assert!(
+        staged_roots(world).is_empty(),
+        "a root was staged for an SDK Lemonade accepts as it is: {:?}",
+        staged_roots(world)
     );
 }
 

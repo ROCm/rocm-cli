@@ -791,9 +791,11 @@ mod tests {
     }
 
     /// An SDK that could not be offered is said not to be reused, with the reason,
-    /// and not said to be offered. The state it reports is covered where the
-    /// failure is produced: `a_root_that_cannot_be_staged_leaves_rocm_path_at_the_sdk`
-    /// in `process.rs`, which also checks the text the install prints.
+    /// and not said to be offered. This test checks the text the install prints.
+    /// That the state it reports is recorded when staging fails is checked where
+    /// the failure is produced, by
+    /// `a_root_that_cannot_be_staged_leaves_rocm_path_at_the_sdk` in `process.rs`,
+    /// which asserts the state and prints nothing.
     #[test]
     fn the_notice_says_when_the_active_sdk_could_not_be_offered() {
         let mut preflight = preflight_with(Some(100 * GIB), 0);

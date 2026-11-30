@@ -615,6 +615,78 @@ mod tests {
         assert!(!stage_parent.exists(), "nothing is staged for Windows");
     }
 
+    /// `stage_root` itself refuses a runtime that does not resolve to a file,
+    /// which `offer_sdk` cannot reach through `find_hip_runtime` except when the
+    /// runtime goes away between the search and the staging. The error is
+    /// returned, and the root it leaves behind is not one Lemonade accepts.
+    #[cfg(unix)]
+    #[test]
+    fn staging_a_link_that_does_not_resolve_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let gone = dir.path().join("libamdhip64.so.7");
+
+        let error = stage_root(&staged, &gone, "10.1.0").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the staged ROCm root's {} does not resolve to a file",
+                staged.join("lib").join("libamdhip64.so").display()
+            )
+        );
+        assert!(!lemonade_accepts_rocm_root(&staged, false));
+    }
+
+    /// A root Lemonade already accepts on Linux is offered as it is, with the
+    /// SDK's version, and nothing is staged.
+    #[test]
+    fn a_linux_root_lemonade_accepts_is_offered_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdk = dir.path().join("sdk");
+        fs::create_dir_all(sdk.join("lib")).unwrap();
+        fs::write(sdk.join("lib").join("libamdhip64.so"), b"hip").unwrap();
+        fs::create_dir_all(sdk.join(".info")).unwrap();
+        fs::write(sdk.join(".info").join("version"), "10.1.0\n").unwrap();
+        let stage_parent = dir.path().join("lemonade");
+
+        let offer = offer_sdk(&stage_parent, &sdk, &[], false).unwrap();
+        assert_eq!(
+            offer,
+            SdkOffer {
+                rocm_root: sdk,
+                offered: Some(OfferedSdk {
+                    version: Some("10.1.0".to_owned())
+                }),
+            }
+        );
+        assert!(
+            !stage_parent.exists(),
+            "nothing is staged for an accepted root"
+        );
+    }
+
+    /// A root Lemonade accepts with no version file is offered without a
+    /// version, not refused as an unversioned wheel root is: Lemonade takes it
+    /// whatever its version.
+    #[test]
+    fn an_accepted_root_with_no_version_is_offered_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdk = dir.path().join("sdk");
+        fs::create_dir_all(sdk.join("lib64")).unwrap();
+        fs::write(sdk.join("lib64").join("libamdhip64.so"), b"hip").unwrap();
+        let stage_parent = dir.path().join("lemonade");
+
+        let offer = offer_sdk(&stage_parent, &sdk, &[], false).unwrap();
+        assert_eq!(
+            offer,
+            SdkOffer {
+                rocm_root: sdk,
+                offered: Some(OfferedSdk { version: None }),
+            }
+        );
+        assert!(!stage_parent.exists());
+    }
+
     /// With no HIP runtime to link to there is nothing to stage, and the SDK
     /// root is passed on unchanged: Lemonade downloads its own runtime, as it
     /// did before.
@@ -671,7 +743,12 @@ mod tests {
     }
 
     /// A dangling link is not a runtime: the probe and the loader both fail on
-    /// it, so it is not staged.
+    /// it, so `find_hip_runtime` does not select it (its `is_file` check follows
+    /// the link) and `offer_sdk` returns before staging, with nothing offered.
+    /// Without that check the link would be selected, `stage_root` would reject
+    /// it and `offer_sdk` would return an error instead. `stage_root`'s own
+    /// rejection of a link that does not resolve is pinned directly by
+    /// `staging_a_link_that_does_not_resolve_fails`.
     #[cfg(unix)]
     #[test]
     fn a_dangling_hip_runtime_link_is_not_staged() {

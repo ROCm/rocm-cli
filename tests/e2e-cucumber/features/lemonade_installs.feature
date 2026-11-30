@@ -17,9 +17,9 @@ Feature: Lemonade installs on disk
   # lemonade-installs-01 and -02 need the `rocm/e2e-test-hooks` build
   # `cargo xtask e2e` makes, to report a nearly full drive without filling a
   # real one; lemonade-installs-07, -08 and -09 need it to report old host
-  # libraries on a host whose libraries are new; lemonade-installs-10 and -11
-  # need it for the nearly full drive again, which stops them before anything
-  # is downloaded.
+  # libraries on a host whose libraries are new; lemonade-installs-10, -11 and
+  # -12 need it for the nearly full drive again, which stops them before
+  # anything is downloaded.
 
   @id:lemonade-installs-refused-without-space
   Scenario: lemonade-installs-01 - A Lemonade install the drive cannot hold is refused before downloading
@@ -123,8 +123,8 @@ Feature: Lemonade installs on disk
   # decision, so it cannot be seen without a real backend download: it is
   # checked by hand (docs/manual-testing.md, section 3's Lemonade install
   # checks) and by the unit tests in engines/lemonade/src/sdk_root.rs, which
-  # mirror Lemonade's probe. Linux only: Windows offers the SDK's own root, and
-  # nothing is staged there.
+  # mirror Lemonade's probe. Linux only: the staged root exists only there;
+  # lemonade-installs-12 covers the Windows side, where nothing is staged.
   @id:lemonade-installs-offers-the-active-sdk @requires-os:linux
   Scenario: lemonade-installs-10 - A Lemonade install says the active ROCm SDK is offered to it and stages the root Lemonade accepts
     Given a ROCm SDK is active that has the Linux wheel layout and a version file
@@ -144,4 +144,19 @@ Feature: Lemonade installs on disk
     And the drive for a new Lemonade install cannot hold even Lemonade itself
     When the user installs the Lemonade engine
     Then the user is not told an ROCm SDK is offered to Lemonade and no root is staged
+    And the Lemonade install is refused before anything is downloaded
+
+  # On Windows the SDK's own root is one Lemonade accepts (`bin\amdhip64_7.dll`),
+  # so the install says the SDK is offered and stages nothing. The hook that
+  # stops the install before a download is the one lemonade-installs-01 already
+  # runs on Windows, so this scenario carries no more of the Windows lane than
+  # that one does. That Lemonade then takes the root is its own decision, as in
+  # lemonade-installs-10.
+  @id:lemonade-installs-offers-the-windows-sdk-as-it-is @requires-os:windows
+  Scenario: lemonade-installs-12 - A Lemonade install on Windows says the active ROCm SDK is offered to it and stages nothing
+    Given a ROCm SDK is active that has the Windows wheel layout and a version file
+    And the drive for a new Lemonade install cannot hold even Lemonade itself
+    When the user installs the Lemonade engine
+    Then the user is told the active ROCm SDK is offered to Lemonade as its ROCm runtime
+    And no root is staged for that SDK
     And the Lemonade install is refused before anything is downloaded
