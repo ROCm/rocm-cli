@@ -3,8 +3,14 @@
 // SPDX-License-Identifier: MIT
 
 //! Chat-input and chat-consent state: accepting or declining the endpoint
-//! prompt, the local-endpoint detection offer, submitting a turn, and applying
-//! the agent's reply or error.
+//! prompt, the local-endpoint detection offer, whether the backing endpoint is
+//! still serving, submitting a turn, and applying the agent's reply or error.
+//!
+//! The liveness half folds two sources into one rule
+//! ([`AppState::chat_endpoint_health`]): what the managed-instance registry
+//! reports, and the answer to asking the endpoint itself, which is the only
+//! evidence available for an endpoint the registry never registered. The
+//! asking happens in `event_loop`; everything here stays I/O-free.
 //!
 //! A further `impl AppState` block, split out of `app/mod.rs` to keep the core
 //! reducer focused. Distinct from `app/chat.rs`, which holds the chat-config
@@ -17,9 +23,21 @@ use super::{
 };
 
 /// Shown instead of dispatching a message the backing endpoint cannot answer.
-/// Names both recovery paths, since neither is discoverable from the tab.
-pub(crate) const ENDPOINT_DOWN_MSG: &str = "the model backing this chat is no longer being served — start it again, or use \
-     `/detect` to pick up another local engine (`/provider` switches to a cloud backend)";
+///
+/// Names both recovery paths, since neither is discoverable from the tab. Says
+/// the tab picks a restart up by itself because it does — the endpoint is asked
+/// again while this holds (`recheck_stopped_chat_endpoint`), so advice to start
+/// the model again is advice that works without a further gesture.
+pub(crate) const ENDPOINT_DOWN_MSG: &str = "the model backing this chat is no longer being served — start it again and this \
+     tab will pick it up, or use `/detect` to switch to another local engine \
+     (`/provider` switches to a cloud backend)";
+
+/// How long to wait between asking a silent endpoint whether it is back.
+///
+/// Only ever runs while the Chat tab is open *and* the endpoint is already
+/// known silent, so the steady state costs nothing: a healthy chat is asked
+/// once on arrival and never again.
+pub(super) const ENDPOINT_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl AppState {
     /// The loopback port of the chat endpoint, when it is one a managed
@@ -93,8 +111,7 @@ impl AppState {
         registered
     }
 
-    /// Ask the chat endpoint whether it still serves a model, on arrival at the
-    /// Chat tab.
+    /// Ask the chat endpoint whether it still serves a model.
     ///
     /// Raises the one-shot `chat_probe_dispatch` edge so `event_loop` makes the
     /// request off the reducer. I/O-free.
@@ -104,7 +121,7 @@ impl AppState {
     /// replaced, so without the provider check a stopped local service would
     /// report a cloud chat dead. Before consent there is nothing to check
     /// either — the gate runs its own detection, and no message has been sent.
-    pub fn on_chat_tab_entered(&mut self) {
+    fn ask_whether_endpoint_serves(&mut self) {
         if self.chat_probing
             || self.active_provider != ChatProvider::Local
             || self.chat_consent != ChatConsent::Accepted
@@ -116,23 +133,61 @@ impl AppState {
         self.chat_probe_dispatch = true;
     }
 
+    /// Ask on arrival at the Chat tab.
+    pub fn on_chat_tab_entered(&mut self) {
+        self.ask_whether_endpoint_serves();
+    }
+
+    /// Ask again while the endpoint is known silent.
+    ///
+    /// Without this the verdict latches: it is written only when asked, and
+    /// arriving at the tab is the only thing that asks, so an endpoint that
+    /// came back stayed reported stopped until the user happened to leave the
+    /// tab and return — a gesture nothing tells them about, while
+    /// [`ENDPOINT_DOWN_MSG`] tells them to start the model again. The commonest
+    /// case is not a restart at all: open Chat while a model is still loading,
+    /// and it cannot answer yet.
+    ///
+    /// Only while already `Down`, so a healthy chat is never asked twice.
+    /// `event_loop` paces the calls; this only decides whether there is
+    /// anything to ask about.
+    pub fn recheck_stopped_chat_endpoint(&mut self) {
+        if self.chat_probe == ChatProbe::Down {
+            self.ask_whether_endpoint_serves();
+        }
+    }
+
     /// Record whether the chat endpoint answered.
+    ///
+    /// `base_url` is the endpoint the answer is *about*. A reply that arrives
+    /// after the chat moved on is dropped: the request is made off the reducer
+    /// against a cloned config, so a swap inside its timeout would otherwise
+    /// land the old endpoint's verdict on the new one — which is exactly what
+    /// [`forget_chat_probe`](Self::forget_chat_probe) exists to prevent.
     ///
     /// An endpoint found silent *for the first time* also starts a local-engine
     /// detect, so the tab offers a way back rather than only reporting the dead
-    /// end.
+    /// end. Three things suppress that search, and none of them suppresses the
+    /// verdict itself:
     ///
-    /// Only on the way into `Down`: the question is asked on every arrival at
-    /// the tab, and searching again on each one would append the same offer to
-    /// the transcript over and over. Any later recovery still comes through —
-    /// an endpoint that answers again goes back to `Alive`, so the next failure
-    /// is a fresh transition.
-    ///
-    /// Skipped entirely when the endpoint carries a credential: detection only
-    /// ever finds unauthenticated local engines, so offering one in place of a
-    /// gateway the user configured deliberately is a downgrade they did not ask
-    /// for. It is still reported stopped.
-    pub fn set_chat_probe_result(&mut self, alive: bool) {
+    /// - It was already `Down`. The endpoint is asked repeatedly while silent,
+    ///   and searching on each answer would append the same offer to the
+    ///   transcript over and over. A recovery still comes through, so the next
+    ///   failure is a fresh transition and does search.
+    /// - The registry has its own account of the silence — `Starting` or
+    ///   `Failed`. A model that is merely still loading does not answer yet, by
+    ///   design, and announcing a hunt for a replacement is wrong.
+    /// - The endpoint carries a credential. Detection only ever finds
+    ///   unauthenticated local engines, so offering one in place of a gateway
+    ///   the user configured deliberately is a downgrade they did not ask for.
+    pub fn set_chat_probe_result(&mut self, base_url: &str, alive: bool) {
+        if self
+            .chat_llm
+            .as_ref()
+            .is_none_or(|c| c.base_url != base_url)
+        {
+            return;
+        }
         self.chat_probing = false;
         let was_down = self.chat_probe == ChatProbe::Down;
         self.chat_probe = if alive {
@@ -140,7 +195,7 @@ impl AppState {
         } else {
             ChatProbe::Down
         };
-        if alive || was_down {
+        if alive || was_down || self.registered_endpoint_health() != ChatEndpointHealth::Serving {
             return;
         }
         let credentialled = self
@@ -157,8 +212,14 @@ impl AppState {
     /// Called wherever `chat_llm` or the provider changes. A `Down` carried
     /// over would report a freshly accepted endpoint stopped before it has been
     /// asked anything.
+    ///
+    /// Clears the in-flight flag too. An answer still on its way is about the
+    /// endpoint being replaced; `set_chat_probe_result` drops it on arrival,
+    /// and leaving the flag set would block the new endpoint from being asked
+    /// until that dead reply landed.
     pub(crate) const fn forget_chat_probe(&mut self) {
         self.chat_probe = ChatProbe::Unknown;
+        self.chat_probing = false;
     }
 
     /// Record that the chat endpoint's port is served by a managed instance, so
@@ -167,12 +228,21 @@ impl AppState {
     /// Called wherever `instances` changes. Latches on rather than tracking the
     /// instance both ways: the absence this exists to interpret is exactly the
     /// state that would otherwise clear it.
+    ///
+    /// An instance *arriving* on that port is also the registry contradicting a
+    /// silent verdict, so the verdict is dropped and the endpoint asked again.
+    /// Without this a restarted service stays reported stopped: the registry
+    /// says serving, the stale answer says silent, and the stale answer wins.
     pub(crate) fn refresh_chat_endpoint_health(&mut self) {
         let Some(port) = self.chat_endpoint_port() else {
             return;
         };
         if self.instances.values().any(|i| i.port == Some(port)) {
             self.chat_endpoint_managed = true;
+            if self.chat_probe == ChatProbe::Down {
+                self.forget_chat_probe();
+                self.ask_whether_endpoint_serves();
+            }
         }
     }
 
@@ -582,6 +652,18 @@ mod tests {
         );
     }
 
+    /// Deliver a liveness answer about whichever endpoint the chat is using,
+    /// which is what the event loop does for an answer that is not stale.
+    fn answer_probe(s: &mut AppState, alive: bool) {
+        let url = s
+            .chat_llm
+            .as_ref()
+            .expect("an endpoint to answer about")
+            .base_url
+            .clone();
+        s.set_chat_probe_result(&url, alive);
+    }
+
     /// A chat accepted against an endpoint the dashboard never registered —
     /// restored from config, or an engine started outside the CLI. The registry
     /// has nothing to say about it, so only asking it can tell.
@@ -610,7 +692,7 @@ mod tests {
     fn an_unregistered_endpoint_that_stops_answering_is_reported_stopped() {
         let mut s = chatting_with_an_unregistered_endpoint();
 
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
 
         assert_eq!(s.chat_endpoint_health(), ChatEndpointHealth::Stopped);
         assert!(
@@ -624,7 +706,7 @@ mod tests {
     #[test]
     fn a_silent_endpoint_refuses_the_message_instead_of_dispatching() {
         let mut s = chatting_with_an_unregistered_endpoint();
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
 
         s.chat_input = "are you there?".into();
         s.submit_chat();
@@ -641,7 +723,7 @@ mod tests {
     fn an_endpoint_that_answers_stays_ready_to_send() {
         let mut s = chatting_with_an_unregistered_endpoint();
 
-        s.set_chat_probe_result(true);
+        answer_probe(&mut s, true);
 
         assert_eq!(s.chat_endpoint_health(), ChatEndpointHealth::Serving);
         s.chat_input = "hello".into();
@@ -671,12 +753,21 @@ mod tests {
             ..Default::default()
         }));
 
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
 
         assert_eq!(s.chat_endpoint_health(), ChatEndpointHealth::Starting);
         assert!(
             !s.chat_endpoint_health().blocks_send(),
             "a model still starting is worth waiting on, not an error"
+        );
+        assert!(
+            !s.chat_detect_dispatch,
+            "a model that is merely still loading must not set off a hunt for a \
+             replacement — not answering yet is what starting up looks like"
+        );
+        assert!(
+            s.chat.is_empty(),
+            "and nothing is announced in the transcript"
         );
     }
 
@@ -701,9 +792,14 @@ mod tests {
             ..Default::default()
         }));
 
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
 
         assert_eq!(s.chat_endpoint_health(), ChatEndpointHealth::Failed);
+        assert!(
+            !s.chat_detect_dispatch,
+            "the registry already explains the silence; the remedy is the \
+             service log, not a different engine"
+        );
     }
 
     /// A silent endpoint also looks for a live one, so the tab offers a way
@@ -712,7 +808,7 @@ mod tests {
     fn a_silent_endpoint_starts_looking_for_a_live_one() {
         let mut s = chatting_with_an_unregistered_endpoint();
 
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
 
         assert!(
             s.chat_detect_dispatch,
@@ -725,12 +821,12 @@ mod tests {
     #[test]
     fn an_endpoint_that_stays_silent_is_not_searched_over_and_over() {
         let mut s = chatting_with_an_unregistered_endpoint();
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
         let turns_after_first = s.chat.len();
         s.chat_detect_dispatch = false; // event_loop consumed the edge
         s.set_detect_result(None); // nothing found; clears chat_detecting
 
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
 
         assert!(
             !s.chat_detect_dispatch,
@@ -748,12 +844,12 @@ mod tests {
     #[test]
     fn an_endpoint_that_recovers_and_stops_again_is_searched_again() {
         let mut s = chatting_with_an_unregistered_endpoint();
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
         s.chat_detect_dispatch = false;
         s.set_detect_result(None);
-        s.set_chat_probe_result(true);
+        answer_probe(&mut s, true);
 
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
 
         assert!(s.chat_detect_dispatch);
     }
@@ -774,7 +870,7 @@ mod tests {
             true,
         );
 
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
 
         assert_eq!(s.chat_endpoint_health(), ChatEndpointHealth::Stopped);
         assert!(
@@ -791,7 +887,7 @@ mod tests {
     #[test]
     fn a_silent_local_endpoint_does_not_stop_a_cloud_backend() {
         let mut s = chatting_with_an_unregistered_endpoint();
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
         assert!(s.chat_endpoint_health().blocks_send(), "precondition");
 
         s.active_provider = ChatProvider::Anthropic;
@@ -800,6 +896,109 @@ mod tests {
         s.chat_input = "still fine".into();
         s.submit_chat();
         assert!(s.chat_dispatch, "the cloud backend still accepts messages");
+    }
+
+    /// The refusal tells the user to start the model again, so starting it
+    /// again has to work — without them leaving the tab, which is a gesture
+    /// nothing mentions. The verdict is only ever written when the endpoint is
+    /// asked, so recovery means asking again.
+    #[test]
+    fn a_restarted_endpoint_is_picked_up_without_leaving_the_tab() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        answer_probe(&mut s, false);
+        assert!(s.chat_endpoint_health().blocks_send(), "precondition");
+
+        s.recheck_stopped_chat_endpoint();
+        assert!(s.chat_probe_dispatch, "a silent endpoint is asked again");
+        s.chat_probe_dispatch = false;
+        answer_probe(&mut s, true);
+
+        assert_eq!(s.chat_endpoint_health(), ChatEndpointHealth::Serving);
+        s.chat_input = "back?".into();
+        s.submit_chat();
+        assert!(s.chat_dispatch, "chat accepts messages again");
+    }
+
+    /// An endpoint that is answering is never asked again, so the steady state
+    /// of a healthy chat costs nothing.
+    #[test]
+    fn a_healthy_endpoint_is_not_asked_again() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        answer_probe(&mut s, true);
+        s.chat_probe_dispatch = false;
+
+        s.recheck_stopped_chat_endpoint();
+
+        assert!(!s.chat_probe_dispatch);
+    }
+
+    /// The registry seeing the instance return contradicts a silent verdict,
+    /// and the registry is the better evidence. Without this a restarted
+    /// managed service stayed blocked: registry says serving, stale answer says
+    /// silent, stale answer wins.
+    #[test]
+    fn an_instance_returning_to_the_registry_clears_a_silent_verdict() {
+        let mut s = chatting_with_a_served_model();
+        stop_serving(&mut s);
+        answer_probe(&mut s, false);
+        assert!(s.chat_endpoint_health().blocks_send(), "precondition");
+
+        s.apply_event(Event::InstanceDiscovered(Instance {
+            container_id: "svc-restarted".into(),
+            ..served_instance()
+        }));
+
+        assert_eq!(s.chat_endpoint_health(), ChatEndpointHealth::Serving);
+        assert!(s.chat_probe_dispatch, "and the endpoint is asked afresh");
+    }
+
+    /// The request is made off the reducer against a cloned endpoint, so an
+    /// answer can arrive after the chat has been pointed somewhere else. It is
+    /// about the endpoint that was replaced and says nothing about the new one.
+    #[test]
+    fn an_answer_about_a_replaced_endpoint_is_discarded() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        let asked = s.chat_llm.as_ref().expect("endpoint").base_url.clone();
+        s.enter_tab(crate::app::ActiveTab::Chat);
+
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: format!("http://127.0.0.1:{}/v1", SERVED_PORT + 7),
+                model: "m".into(),
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        s.set_chat_probe_result(&asked, false);
+
+        assert_eq!(
+            s.chat_endpoint_health(),
+            ChatEndpointHealth::Serving,
+            "the new endpoint has not been asked anything"
+        );
+    }
+
+    /// And swapping the endpoint must not leave the question marked in flight,
+    /// or the new endpoint is never asked at all.
+    #[test]
+    fn swapping_the_endpoint_lets_the_new_one_be_asked() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        s.enter_tab(crate::app::ActiveTab::Chat);
+        s.chat_probe_dispatch = false;
+
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: format!("http://127.0.0.1:{}/v1", SERVED_PORT + 7),
+                model: "m".into(),
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        s.enter_tab(crate::app::ActiveTab::Chat);
+
+        assert!(s.chat_probe_dispatch);
     }
 
     /// Arriving at the Chat tab is what triggers the question.
@@ -881,7 +1080,7 @@ mod tests {
         let mut s = chatting_with_an_unregistered_endpoint();
         s.enter_tab(crate::app::ActiveTab::Chat);
         s.chat_probe_dispatch = false;
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
 
         s.enter_tab(crate::app::ActiveTab::Serving);
         s.enter_tab(crate::app::ActiveTab::Chat);
@@ -894,7 +1093,7 @@ mod tests {
     #[test]
     fn accepting_a_detected_endpoint_discards_the_old_verdict() {
         let mut s = chatting_with_an_unregistered_endpoint();
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
         assert!(s.chat_endpoint_health().blocks_send(), "precondition");
 
         s.set_detect_result(Some(crate::llm::LlmConfig {
@@ -912,7 +1111,7 @@ mod tests {
     #[test]
     fn reconfiguring_the_endpoint_discards_the_old_verdict() {
         let mut s = chatting_with_an_unregistered_endpoint();
-        s.set_chat_probe_result(false);
+        answer_probe(&mut s, false);
         assert!(s.chat_endpoint_health().blocks_send(), "precondition");
 
         s.set_chat_config(

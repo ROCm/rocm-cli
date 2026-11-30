@@ -12,7 +12,7 @@
 
 use std::io;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{EnableMouseCapture, Event as CtEvent, EventStream, KeyEvent};
 use crossterm::execute;
@@ -27,12 +27,12 @@ use tokio::time::interval;
 use crate::client::{self, ClientMsg};
 use crate::ui;
 
-use super::AppState;
 use super::actions::{
     apply_action, console_scroll_delta, handle_key, is_actionable_key, run_approved,
 };
 use super::chat::{detect_local_chat, endpoint_answers, persist_chat_endpoint};
 use super::chat_runtime::ChatRuntime;
+use super::chat_state::ENDPOINT_RECHECK;
 use super::focus::{apply_startup_focus, focused_close_key_blocked, should_skip_daemon};
 use super::scrollbar::resolve_mouse;
 use super::summary::{parse_plan_result, summarize_slash_tool};
@@ -42,6 +42,7 @@ use super::terminal::{
 };
 use super::types::{ChatKeyCtx, ConnState, Focus, PaneFocus, ReplayState, ResolvedArgs};
 use super::update_check::refresh_update_status;
+use super::{ActiveTab, AppState};
 
 type Tui = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -261,6 +262,9 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
 
     let mut events = EventStream::new();
     let mut tick = interval(Duration::from_millis(250));
+    // Paces the silent-endpoint recheck. Held here rather than in `AppState`
+    // so the reducer stays free of wall-clock reads.
+    let mut endpoint_recheck_due = Instant::now();
     let connect_label = match &args.replay {
         Some(p) => format!(
             "replay:{}",
@@ -353,7 +357,9 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                     Some(ClientMsg::SlashToolReply { text }) => state.on_slash_tool_reply(text),
                     Some(ClientMsg::ChatError { message }) => state.on_chat_error(message),
                     Some(ClientMsg::ChatDetectResult { offer }) => state.set_detect_result(offer),
-                    Some(ClientMsg::ChatEndpointProbe { alive }) => state.set_chat_probe_result(alive),
+                    Some(ClientMsg::ChatEndpointProbe { base_url, alive }) => {
+                        state.set_chat_probe_result(&base_url, alive);
+                    }
                     // A mutating tool (or slash command) surfaced an approval —
                     // open the modal; nothing executes until the operator approves.
                     Some(ClientMsg::ChatApprovalRequired { intent }) => state.open_approval(intent),
@@ -798,21 +804,33 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
         }
 
         // Ask the chat endpoint for its served models on the arrival edge, off
-        // the reducer. Raised once by `on_chat_tab_entered`; verdict returns
-        // via `ClientMsg::ChatEndpointProbe`.
+        // the reducer. Raised by `on_chat_tab_entered` and by the recheck
+        // below; verdict returns via `ClientMsg::ChatEndpointProbe`.
         if state.chat_probe_dispatch {
             state.chat_probe_dispatch = false;
             let reply_tx = chat_tx.clone();
-            if let Some(cfg) = state.chat_llm.clone() {
+            if let Some(base_url) = state.chat_llm.as_ref().map(|c| c.base_url.clone()) {
                 tokio::spawn(async move {
-                    let alive = endpoint_answers(&cfg).await;
-                    let _ = reply_tx.send(ClientMsg::ChatEndpointProbe { alive });
+                    let alive = endpoint_answers(&base_url).await;
+                    let _ = reply_tx.send(ClientMsg::ChatEndpointProbe { base_url, alive });
                 });
             } else {
                 // The endpoint went away between raising the edge and draining
                 // it. Clear the in-flight flag so the next arrival can ask.
                 state.chat_probing = false;
             }
+        }
+
+        // Keep asking while the endpoint is known silent, so a model the user
+        // restarts is picked up without them leaving the tab and coming back —
+        // the gesture the refusal message does not mention, because it tells
+        // them to restart the model instead. Only fires on the Chat tab and
+        // only once the endpoint is already down, so a healthy chat is asked
+        // once on arrival and never again.
+        if state.active_tab == ActiveTab::Chat && endpoint_recheck_due.elapsed() >= ENDPOINT_RECHECK
+        {
+            endpoint_recheck_due = Instant::now();
+            state.recheck_stopped_chat_endpoint();
         }
 
         // Persist the accepted endpoint on the save edge (a small synchronous

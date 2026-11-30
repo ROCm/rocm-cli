@@ -78,9 +78,13 @@ pub enum ClientMsg {
     ChatDetectResult {
         offer: Option<crate::llm::LlmConfig>,
     },
-    /// Whether the chat endpoint answered when asked for its served models,
-    /// in response to the user opening the Chat tab.
+    /// Whether the chat endpoint answered when asked for its served models.
+    ///
+    /// `base_url` names which endpoint was asked: the chat can be pointed
+    /// somewhere else while the request is in flight, and an answer about the
+    /// endpoint that was replaced must not be applied to the one replacing it.
     ChatEndpointProbe {
+        base_url: String,
         alive: bool,
     },
     /// A mutating tool surfaced an approval request (Phase 4). Posted by the

@@ -45,8 +45,8 @@ impl AppState {
 
         match cmd.as_str() {
             // --- Group A: nav / session (deterministic, no executor) ---
-            "home" => self.active_tab = ActiveTab::Home,
-            "gpu" => self.active_tab = ActiveTab::Observe,
+            "home" => self.enter_tab(ActiveTab::Home),
+            "gpu" => self.enter_tab(ActiveTab::Observe),
             "help" | "?" => self.modal = Modal::Help,
             "clear" => self.chat.clear(),
             // Shares `KeyAction::Quit`'s own gate (issue #145): a model still
@@ -491,6 +491,11 @@ impl AppState {
                         // a failed switch (missing key) can revert to it.
                         let previous = self.active_provider;
                         self.active_provider = p;
+                        // The liveness verdict was taken against the endpoint
+                        // this switch stops using, so it says nothing about the
+                        // one now in use — and a switch back to Local must ask
+                        // again rather than re-surface it.
+                        self.forget_chat_probe();
                         self.provider_switch = Some(ProviderSwitch {
                             previous,
                             target: p,
@@ -546,7 +551,7 @@ impl AppState {
                     .map(|(_, tail)| tail.trim())
                     .unwrap_or_default();
                 if prompt.is_empty() {
-                    self.active_tab = ActiveTab::Chat;
+                    self.enter_tab(ActiveTab::Chat);
                     self.chat_focused = true;
                 } else if !self.chat_sending {
                     // Mirror `submit_chat`'s dispatch tail (the slash already

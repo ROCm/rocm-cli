@@ -339,6 +339,7 @@ impl ChatRuntime {
                         // stay consistent (no stale-remote routing under a wrong
                         // label).
                         state.active_provider = previous;
+                        state.forget_chat_probe();
                         let hint = if target == ChatProvider::Anthropic {
                             "anthropic requires ANTHROPIC_API_KEY in env or secure store"
                         } else {
@@ -375,6 +376,7 @@ impl ChatRuntime {
             // error turn so the tab does not sit on `Local` with the old agent.
             let revert = |state: &mut AppState, msg: String| {
                 state.active_provider = previous;
+                state.forget_chat_probe();
                 state.chat.push(ChatTurn::error(msg));
             };
             match state.chat_llm.clone() {

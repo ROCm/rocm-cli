@@ -5,8 +5,10 @@
 //! Chat-backend construction, detection, and persistence.
 //!
 //! The provider→agent factory ([`build_chat_agent`]), the local-engine probe
-//! ([`detect_local_chat`] + [`fetch_first_model`]), and the config persistence
-//! for an accepted endpoint ([`persist_chat_endpoint`] + [`config_with_chat`]).
+//! ([`detect_local_chat`] + [`fetch_first_model`]), the liveness question asked
+//! of an endpoint already in use ([`endpoint_answers`]), and the config
+//! persistence for an accepted endpoint ([`persist_chat_endpoint`] +
+//! [`config_with_chat`]).
 //! Split out of `app/mod.rs` to keep the core reducer focused. The one
 //! reducer method here, [`AppState::set_chat_config`], lives with the rest of
 //! the chat-backend resolution group it configures.
@@ -239,12 +241,25 @@ pub(super) async fn detect_managed_chat(
         return None;
     };
     let picked = pick_managed_chat_endpoint(&value)?;
-    match fetch_first_model(&picked.base_url).await {
-        Some(model) => Some(crate::llm::detected_llm_config(&picked.base_url, &model)),
-        None => picked
-            .model
-            .map(|model| crate::llm::detected_llm_config(&picked.base_url, &model)),
-    }
+    managed_chat_config(&picked).await
+}
+
+/// The [`LlmConfig`] for a picked managed endpoint.
+///
+/// The model is the one the service was launched with whenever `/v1/models`
+/// lists it, not the first id listed: Lemonade lists every downloaded model, so
+/// the first id can be a different one, and requesting it makes Lemonade evict
+/// the served model and load that one with its own default context window
+/// (4096 tokens on an integrated GPU, smaller than the chat prompt). Only when
+/// the registry's model is not listed does the first listed id stand in, and
+/// when the fetch fails the registry's model is used as-is.
+async fn managed_chat_config(picked: &ManagedChatEndpoint) -> Option<crate::llm::LlmConfig> {
+    let served = fetch_models_json(&picked.base_url)
+        .await
+        .and_then(|models| crate::llm::pick_served_model(&models, picked.model.as_deref()));
+    served
+        .or_else(|| picked.model.clone())
+        .map(|model| crate::llm::detected_llm_config(&picked.base_url, &model))
 }
 
 /// Probe for a local chat engine, returning a ready [`LlmConfig`] or `None`.
@@ -275,6 +290,16 @@ async fn detect_local_chat_with_probe(
     let base = tokio::task::spawn_blocking(probe).await.ok().flatten()?;
 
     // Best-effort model query; fall back to the neutral default on any failure.
+    //
+    // This stays on `fetch_first_model` where `managed_chat_config` prefers the
+    // served model via `crate::llm::pick_served_model`, because that preference
+    // needs a model to prefer and there is none here: this branch is reached only
+    // when `detect_managed_chat` found no managed service, so nothing records what
+    // the server on this well-known port was launched with. Recovering it would
+    // mean asking the server what it has loaded rather than what it lists, which
+    // is per-engine; for Lemonade `rocm_dash_collectors::lemonade::LemonadeHealth`
+    // already parses that, but nothing here identifies which engine answered the
+    // probe, so wiring it in needs an engine-identification step this does not have.
     let model = fetch_first_model(base)
         .await
         .unwrap_or_else(|| crate::llm::DEFAULT_CHAT_MODEL.to_string());
@@ -378,63 +403,46 @@ pub(super) fn with_discovered_model(
 /// How long a `/v1/models` request waits before the endpoint counts as silent.
 const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// GET `{base}/models`, or `None` when the endpoint did not answer.
+/// GET `{base}/models`, or `None` when nothing answered.
 ///
-/// `auth` carries the credentials to present, when the caller has any. A
-/// loopback endpoint never does — [`crate::llm::resolve_llm_config`] strips
-/// `api_key` and `auth_header` there, since local servers use no gateway auth.
-async fn get_models(
-    base_url: &str,
-    auth: Option<&crate::llm::LlmConfig>,
-) -> Option<reqwest::Response> {
+/// `None` means the request never produced a response at all — a refused
+/// connection, an unresolvable host, a timeout. Any HTTP reply, whatever its
+/// status, is `Some`.
+async fn get_models(base_url: &str) -> Option<reqwest::Response> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(MODELS_TIMEOUT)
         .build()
         .ok()?;
-    let mut req = client.get(&url);
-    if let Some(cfg) = auth
-        && let Some(key) = cfg.api_key.as_deref()
-    {
-        req = match cfg.auth_header.as_deref() {
-            Some(name) => req.header(name, key),
-            None => req.bearer_auth(key),
-        };
-    }
-    req.send().await.ok()
+    client.get(&url).send().await.ok()
+}
+
+/// GET `{base}/models` and return the parsed body, or `None`.
+async fn fetch_models_json(base_url: &str) -> Option<serde_json::Value> {
+    get_models(base_url).await?.json().await.ok()
 }
 
 /// GET `{base}/models` and return the first served model id, or `None`.
 pub(super) async fn fetch_first_model(base_url: &str) -> Option<String> {
-    let resp = get_models(base_url, None).await?;
-    let json: serde_json::Value = resp.json().await.ok()?;
-    crate::llm::pick_first_model(&json)
+    crate::llm::pick_first_model(&fetch_models_json(base_url).await?)
 }
 
-/// Whether the endpoint still answers as a served model.
+/// Whether anything is still listening where the chat endpoint should be.
 ///
 /// Asks the same `/v1/models` question [`fetch_first_model`] does, but keeps
-/// only the verdict. A refused connection, a DNS failure and a timeout are all
-/// "no". The body is never read — whether the list is well-formed is
-/// [`fetch_first_model`]'s business, not liveness.
+/// only whether a reply came back. Deliberately stronger than a TCP connect:
+/// after a model stops, an unrelated process can take over the port and
+/// complete the handshake while speaking no HTTP at all.
 ///
-/// Deliberately stronger than a TCP connect: after a model stops, an unrelated
-/// process can take over the port and complete the handshake while serving
-/// nothing.
-///
-/// Carries the chat's own credentials, and counts a refusal to serve them
-/// (401/403) as alive regardless: a server answering with "not authorised" is a
-/// server that is running, and reporting the model stopped over a key the user
-/// can see is wrong and unactionable.
-pub(super) async fn endpoint_answers(cfg: &crate::llm::LlmConfig) -> bool {
-    let Some(resp) = get_models(&cfg.base_url, Some(cfg)).await else {
-        return false;
-    };
-    let status = resp.status();
-    status.is_success()
-        || status.is_redirection()
-        || status == reqwest::StatusCode::UNAUTHORIZED
-        || status == reqwest::StatusCode::FORBIDDEN
+/// Deliberately weaker than a *successful* reply. The status says what the
+/// server thinks of this request, not whether it is running: a gateway that
+/// 404s this path, one that 405s a GET, and one that 401s without a key are all
+/// running, and telling their user the model stopped would be both wrong and
+/// unactionable. Only silence is absence. Not reading the status is also what
+/// lets the request go out unauthenticated, since no credential could change
+/// the verdict.
+pub(super) async fn endpoint_answers(base_url: &str) -> bool {
+    get_models(base_url).await.is_some()
 }
 
 /// Startup served-model discovery for a *configured* chat endpoint (an explicit
@@ -445,11 +453,15 @@ pub(super) async fn endpoint_answers(cfg: &crate::llm::LlmConfig) -> bool {
 /// placeholder, which 404s on servers that register the model under its real id
 /// (`The model 'local-model' does not exist`). When the endpoint is reachable
 /// (`probe_ok`) and the user set no explicit model, query `/v1/models` and adopt
-/// the served id — mirroring the discovery [`detect_local_chat`] already does
-/// for the auto-detected path. Otherwise the config is returned untouched: an
-/// explicit model always wins, and an unreachable endpoint is never probed
-/// (no fetch timeout) nor silently replaced. The `/v1/models` fold is delegated
-/// to the pure [`with_discovered_model`].
+/// the first id listed — the same discovery [`detect_local_chat`] does on its
+/// well-known-port branch, and not the served-model preference
+/// [`managed_chat_config`] applies through [`crate::llm::pick_served_model`]:
+/// the endpoint here is one the user named, so nothing records what it was
+/// launched with and there is no model to prefer. A user who needs a specific one
+/// passes it explicitly, which wins below. Otherwise the config is returned
+/// untouched: an explicit model always wins, and an unreachable endpoint is never
+/// probed (no fetch timeout) nor silently replaced. The `/v1/models` fold is
+/// delegated to the pure [`with_discovered_model`].
 pub(super) async fn discover_configured_chat_model(
     cfg: crate::llm::LlmConfig,
     explicit_model: Option<&str>,
@@ -652,41 +664,37 @@ mod tests {
         format!("http://127.0.0.1:{port}/v1")
     }
 
-    fn cfg_for(base_url: &str) -> crate::llm::LlmConfig {
-        crate::llm::LlmConfig {
-            base_url: base_url.to_string(),
-            model: "m".into(),
-            api_key: None,
-            auth_header: None,
-        }
-    }
-
     #[tokio::test]
     async fn an_endpoint_serving_models_answers() {
         let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
-        assert!(endpoint_answers(&cfg_for(&base)).await);
+        assert!(endpoint_answers(&base).await);
     }
 
     /// The reported failure: the service is stopped, so the connection is
-    /// refused. This is what the Chat tab has to notice on arrival.
+    /// refused. Silence is the only thing that counts as absence.
     #[tokio::test]
     async fn a_stopped_endpoint_does_not_answer() {
-        assert!(!endpoint_answers(&cfg_for(&dead_endpoint())).await);
+        assert!(!endpoint_answers(&dead_endpoint()).await);
     }
 
-    /// A server that cannot list its models cannot answer a chat turn either.
+    /// A server that is up and unhappy is still up. Each of these would have
+    /// been reported as a stopped model by a rule that read the status: a
+    /// gateway serving its model list elsewhere, one refusing a GET, one
+    /// wanting a key, and one having a bad day.
     #[tokio::test]
-    async fn an_endpoint_erroring_on_its_model_list_does_not_answer() {
-        let base = spawn_models_server_with_status("500 Internal Server Error", "{}");
-        assert!(!endpoint_answers(&cfg_for(&base)).await);
-    }
-
-    /// A server refusing the credentials is still a server that is running.
-    /// Reporting the model stopped over a key would be wrong and unactionable.
-    #[tokio::test]
-    async fn an_endpoint_refusing_credentials_still_answers() {
-        let base = spawn_models_server_with_status("401 Unauthorized", "{}");
-        assert!(endpoint_answers(&cfg_for(&base)).await);
+    async fn an_endpoint_answering_with_an_error_status_still_answers() {
+        for status in [
+            "404 Not Found",
+            "405 Method Not Allowed",
+            "401 Unauthorized",
+            "500 Internal Server Error",
+        ] {
+            let base = spawn_models_server_with_status(status, "{}");
+            assert!(
+                endpoint_answers(&base).await,
+                "{status} is a running server"
+            );
+        }
     }
 
     /// Liveness asks only whether the endpoint is there. A served model list
@@ -695,7 +703,61 @@ mod tests {
     #[tokio::test]
     async fn an_endpoint_answering_with_an_unparseable_list_still_answers() {
         let base = spawn_models_server_with_status("200 OK", "not json");
-        assert!(endpoint_answers(&cfg_for(&base)).await);
+        assert!(endpoint_answers(&base).await);
+    }
+
+    /// A Lemonade server lists every downloaded model, the served one not first.
+    /// The chat must ask for the model the service was launched with: asking for
+    /// the first listed makes Lemonade evict the served model and reload another
+    /// with its default 4096-token window. Fails when the first listed id wins.
+    ///
+    /// The registry is given the id in a different case from the one the server
+    /// lists, so only the lookup can produce the expected value: the registry
+    /// fallback in [`managed_chat_config`] would answer with the lowercase form,
+    /// and the first-listed fallback with the other model. Spelling both the same
+    /// way would let a lookup that returned nothing at all still pass here.
+    #[tokio::test]
+    async fn managed_endpoint_chats_with_the_launched_model_not_the_first_listed() {
+        let base = spawn_models_server(
+            r#"{"data":[{"id":"Qwen3-0.6B-GGUF"},{"id":"Qwen3-4B-Instruct-2507-GGUF"}]}"#,
+        );
+        let picked = ManagedChatEndpoint {
+            base_url: base.clone(),
+            model: Some("qwen3-4b-instruct-2507-gguf".to_string()),
+        };
+        let cfg = managed_chat_config(&picked).await.expect("endpoint config");
+        assert_eq!(cfg.base_url, base);
+        assert_eq!(cfg.model, "Qwen3-4B-Instruct-2507-GGUF");
+    }
+
+    /// The registry's model is not listed (or the service records none): the
+    /// first listed id stands in, as before.
+    #[tokio::test]
+    async fn managed_endpoint_falls_back_to_the_first_listed_model() {
+        let base = spawn_models_server(r#"{"data":[{"id":"served-a"},{"id":"served-b"}]}"#);
+        let picked = ManagedChatEndpoint {
+            base_url: base,
+            model: Some("org/not-listed".to_string()),
+        };
+        let cfg = managed_chat_config(&picked).await.expect("endpoint config");
+        assert_eq!(cfg.model, "served-a");
+    }
+
+    /// The listing cannot be fetched: the registry's model is used as-is, and
+    /// with none there is no config to offer.
+    #[tokio::test]
+    async fn managed_endpoint_uses_the_registry_model_when_the_listing_fails() {
+        let picked = ManagedChatEndpoint {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            model: Some("from-registry".to_string()),
+        };
+        let cfg = managed_chat_config(&picked).await.expect("endpoint config");
+        assert_eq!(cfg.model, "from-registry");
+        let none = ManagedChatEndpoint {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            model: None,
+        };
+        assert_eq!(managed_chat_config(&none).await, None);
     }
 
     /// Matrix (configured URL + no model + reachable): the startup path queries
