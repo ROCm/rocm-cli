@@ -7,7 +7,7 @@
 //! gather what the verdict needs (the examination, system RAM, the model
 //! catalog, the saved config and the host GPU summary) and hand it to
 //! `assess_model_for_host`, which picks the engine through
-//! `serve_cmd::select_serve_engine` and asks `rocm_core`'s readiness check for
+//! `serve_engine_select::select_serve_engine` and asks `rocm_core`'s readiness check for
 //! the verdict. `host_accelerator_memory`, `classify_accelerator_memory` and
 //! `examination_reports_amd_gpu` turn the examination and per-GPU VRAM
 //! readings into the accelerator-memory fact, and `PlatformRuleOut`,
@@ -24,14 +24,16 @@
 //! `PlatformRuleOut` and `engine_ruled_out_by_platform`) and
 //! `model_catalog_text.rs` (which reads `PlatformRuleOut` and
 //! `engine_ruled_out_by_platform_with`) do not have to depend on a command
-//! module. Its own dependencies are `serve_cmd.rs` and `gpu_policy.rs`;
+//! module. Its own dependencies are `serve_engine_select.rs` and `gpu_policy.rs`;
 //! neither depends on this module. `assess_model_on_this_host`
 //! (called from `diagnose()` in `diagnose_cmd.rs`), `PlatformRuleOut` and
 //! `engine_ruled_out_by_platform` are `pub(crate)`; `main.rs` re-imports the
 //! last two so `examine_report_text.rs` keeps reaching them as
 //! `crate::<name>`; `model_catalog_text.rs` reaches `PlatformRuleOut` and
-//! `engine_ruled_out_by_platform_with` the same way. Every other item has no
-//! caller outside this module and stays private.
+//! `engine_ruled_out_by_platform_with` the same way. `dash.rs` reaches
+//! `engine_ruled_out_by_platform_on` and `unsupported_here_for` to decide which
+//! recipes and engines the serve wizard may offer on this host. Every other
+//! item has no caller outside this module and stays private.
 //!
 //! The cluster's regression tests live in this module's own `mod tests`.
 //! `engine_ruled_out_by_platform_gates_aim_on_docker_reachability` re-runs the

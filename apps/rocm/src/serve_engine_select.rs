@@ -46,6 +46,14 @@ pub(crate) fn select_serve_engine(
 /// it must answer "what would `rocm serve` choose here" for a host it is only
 /// describing, and its answer has to be assertable on both branches from Linux
 /// CI. Everything else keeps calling [`select_serve_engine`].
+///
+/// `windows` reaches the recipe branch only. The GPU-preference branch calls
+/// [`preferred_serve_engine_for_host_gpu_summary`], which reads `cfg!(windows)`
+/// itself and so still answers for the compile target. That branch cannot fire
+/// for the host this parameter exists to describe — it only prefers vLLM for
+/// the Instinct families, which native Windows does not have, and the dash
+/// passes no GPU summary at all — but a future caller passing one while
+/// setting `windows` would get the compile target's answer for it.
 pub(crate) fn select_serve_engine_on(
     explicit_engine: Option<&str>,
     configured_default: Option<&str>,

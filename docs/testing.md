@@ -6089,7 +6089,7 @@ and engines this host cannot serve, and hands the TUI plain `(engine, reason)`
 strings — `crates/rocm-dash-tui` may not depend on `rocm-core`.
 
 The decision is **not** read off a recipe's `preferred_engines`. It asks
-`select_serve_engine_on` ([serve_cmd.rs](../apps/rocm/src/serve_cmd.rs)) which
+`select_serve_engine_on` ([serve_engine_select.rs](../apps/rocm/src/serve_engine_select.rs)) which
 engine `rocm serve` would actually resolve, then puts that through
 `engine_ruled_out_by_platform_on` ([model_fit.rs](../apps/rocm/src/model_fit.rs)).
 The distinction is the whole bug: of 49 built-in recipes, 8 resolve to vLLM and

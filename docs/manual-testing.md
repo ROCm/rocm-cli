@@ -1750,7 +1750,7 @@ Expected result in the picker:
 - below them, the vLLM-only recipes — `Qwen/Qwen3.6-27B` and
   `google/gemma-4-31B-it` are the two featured ones — are dimmed and read
   `unavailable: vllm has no adapter on native Windows; serve it from WSL or
-  Linux`, with no engine named;
+  Linux` in place of the usual `engine:` column;
 - they are still listed and still findable: typing `gemma` narrows to them
   rather than hiding them;
 - pressing Enter on one does **not** fill the Model field or stage a launch; the

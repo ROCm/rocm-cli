@@ -23,7 +23,7 @@
 //! `rocm examine` report and the engine-inventory listing. The two halves do not
 //! call each other: this module reaches only the engine-availability helpers in
 //! `engine_ipc.rs`, `PlatformRuleOut` and the platform-gate functions that
-//! `main.rs` re-imports from `model_fit.rs`, and `serve_cmd.rs`'s
+//! `main.rs` re-imports from `model_fit.rs`, and `serve_engine_select.rs`'s
 //! `select_serve_engine`.
 //!
 //! The two renderers and `format_bytes` are `pub(crate)`; `main.rs` imports them

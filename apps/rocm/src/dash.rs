@@ -196,7 +196,7 @@ fn model_recipe_summaries(config: &RocmCliConfig) -> Vec<ModelRecipeSummary> {
 }
 
 /// [`model_recipe_summaries`] with the host's OS injected, so both branches are
-/// assertable from Linux CI (see [`crate::serve_cmd::select_serve_engine_on`]).
+/// assertable from Linux CI (see [`crate::serve_engine_select::select_serve_engine_on`]).
 ///
 /// A recipe is marked unavailable when the engine `rocm serve` *would actually
 /// pick for it here* is one the platform gate refuses. That question is put to

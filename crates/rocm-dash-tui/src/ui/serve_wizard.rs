@@ -549,11 +549,17 @@ pub fn on_key(
                 // and the wizard keeps emitting an automatic engine.
                 w.model = summary.id;
                 w.picker = None;
+                // Leaving an earlier refusal up would have the form complain
+                // about a recipe the user has already moved off.
+                w.message = None;
             }
             // Keep the picker open so the user can choose something else, and
             // say why rather than letting Enter look broken.
             PickerOutcome::Unavailable(reason) => w.message = Some(reason),
-            PickerOutcome::Cancelled => w.picker = None,
+            PickerOutcome::Cancelled => {
+                w.picker = None;
+                w.message = None;
+            }
             PickerOutcome::None => {}
         }
         return Vec::new();
@@ -1529,6 +1535,75 @@ mod tests {
         let msg = w.message.as_deref().unwrap_or_default();
         assert!(msg.contains("native Windows"), "{msg}");
         assert!(msg.contains("WSL or Linux"), "{msg}");
+    }
+
+    /// The refusal is about the recipe the user tried, so moving off it has to
+    /// take the complaint with it — otherwise the form keeps objecting to a
+    /// model that is no longer in the field.
+    #[test]
+    fn picking_a_servable_recipe_clears_an_earlier_refusal() {
+        let recipes = vec![
+            ModelRecipeSummary {
+                id: "good/lemonade".into(),
+                aliases: vec![],
+                task: "chat".into(),
+                preferred_engine: Some("lemonade".into()),
+                unavailable_reason: None,
+            },
+            ModelRecipeSummary {
+                id: "bad/vllm-only".into(),
+                aliases: vec![],
+                task: "chat".into(),
+                preferred_engine: Some("vllm".into()),
+                unavailable_reason: Some(
+                    "vllm has no adapter on native Windows; serve it from WSL or Linux".into(),
+                ),
+            },
+        ];
+        let mut wiz = Some(ServeWizardState {
+            picker: Some(ModelPicker {
+                query: "bad".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut jobs = State::default();
+        on_key(&mut wiz, &mut jobs, &recipes, key(KeyCode::Enter));
+        assert!(
+            wiz.as_ref().unwrap().message.is_some(),
+            "the refusal is raised"
+        );
+        // Widen back to the servable recipe and take it.
+        wiz.as_mut().unwrap().picker = Some(ModelPicker {
+            query: "good".into(),
+            ..Default::default()
+        });
+        on_key(&mut wiz, &mut jobs, &recipes, key(KeyCode::Enter));
+        let w = wiz.as_ref().unwrap();
+        assert_eq!(w.model, "good/lemonade");
+        assert_eq!(w.message, None, "the refusal did not survive the new pick");
+    }
+
+    #[test]
+    fn leaving_the_picker_clears_an_earlier_refusal() {
+        let recipes = vec![ModelRecipeSummary {
+            id: "bad/vllm-only".into(),
+            aliases: vec![],
+            task: "chat".into(),
+            preferred_engine: Some("vllm".into()),
+            unavailable_reason: Some("vllm has no adapter on native Windows".into()),
+        }];
+        let mut wiz = Some(ServeWizardState {
+            picker: Some(ModelPicker::default()),
+            ..Default::default()
+        });
+        let mut jobs = State::default();
+        on_key(&mut wiz, &mut jobs, &recipes, key(KeyCode::Enter));
+        assert!(wiz.as_ref().unwrap().message.is_some());
+        on_key(&mut wiz, &mut jobs, &recipes, key(KeyCode::Esc));
+        let w = wiz.as_ref().unwrap();
+        assert!(w.picker.is_none());
+        assert_eq!(w.message, None, "Esc left the refusal on the form");
     }
 
     #[test]
