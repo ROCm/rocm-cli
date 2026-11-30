@@ -6088,8 +6088,10 @@ the fault with vLLM's identity on neighbouring lines and asserts the entry clear
 the report's own threshold and that `rocm fix` prints its plan.
 `@id:diagnose-does-not-blame-vllm-for-another-programs-gpu-fault` (diagnose-96)
 pastes the same HSA error with no sign of vLLM and asserts it is not attributed
-to vLLM. Run them with
-`cargo xtask e2e -- -n 'diagnose-(95|96)'`. The by-hand check is
+to vLLM. `@id:diagnose-named-engine-claims-a-bare-gpu-memory-fault` (diagnose-97)
+pastes that same text and names vLLM with `--engine`, and asserts it is then
+recognised. Run them with
+`cargo xtask e2e -- -n 'diagnose-(95|96|97)'`. The by-hand check is
 [manual-testing.md](manual-testing.md#6c-bis-a-gpu-memory-fault-during-the-kv-cache-fill).
 
 ## Diagnose Engine Provenance
@@ -6101,7 +6103,9 @@ writing `vllm: ` into the user's text. The vLLM out-of-memory
 entry (`fix-16-vllm-oom`) only scores lines that name vLLM; with the engine
 named, every non-blank line of the symptom counts as vLLM's, as if `vllm` were
 written on each of them (a blank line is dropped, where a prefix would keep it;
-it scores nothing either way). No other entry reads the engine. The JSON
+it scores nothing either way). `fix-24-vllm-gpu-memory-fault` reads it too: naming
+vLLM stands in for the vLLM text that entry otherwise requires, so a bare GPU
+memory fault is recognised (diagnose-97). No other entry reads the engine. The JSON
 diagnosis records the engine and the symptom, verbatim once decoded, under
 `provenance`; without `--engine` the field is absent. The output is otherwise
 unchanged, except that non-ASCII text in `--json` is now written as `\uXXXX`

@@ -507,6 +507,11 @@ async fn user_hit_other_programs_gpu_fault(world: &mut E2eWorld) {
     world.model_name = Some(OTHER_PROGRAM_GPU_FAULT_SYMPTOM.to_string());
 }
 
+#[given("a user who pasted a GPU memory fault that does not name vLLM")]
+async fn user_pasted_unnamed_gpu_memory_fault(world: &mut E2eWorld) {
+    world.model_name = Some(OTHER_PROGRAM_GPU_FAULT_SYMPTOM.to_string());
+}
+
 #[given("a user who has chosen the fix for the engine-startup import failure")]
 async fn user_chose_engine_import_fix(world: &mut E2eWorld) {
     world.model_name = Some(ENGINE_IMPORT_FIX_ID.to_string());

@@ -1908,6 +1908,7 @@ in [GPU memory faults while the KV cache is filled](vllm.md#gpu-memory-faults-wh
 ```bash
 rocm diagnose --symptom 'vllm: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>'
 rocm diagnose --symptom 'HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>'
+rocm diagnose --symptom 'HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>' --engine vllm
 rocm fix fix-24-vllm-gpu-memory-fault
 ```
 
@@ -1916,7 +1917,9 @@ Expected result (Linux or WSL2):
 - The first command reports `fix-24-vllm-gpu-memory-fault` as a cause that
   cleared the match threshold.
 - The second, which never names vLLM, does not report it.
-- The third prints the plan, which is one `rocm serve ... --gpu-memory-utilization 0.3`
+- The third is the same text with `--engine vllm`, which says it is vLLM's, and
+  reports it as the first does.
+- The fourth prints the plan, which is one `rocm serve ... --gpu-memory-utilization 0.3`
   line, and exits 0 without changing anything or starting a server.
 
 ### 6d. The tensorizer upgrade on Python 3.14

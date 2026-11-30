@@ -612,10 +612,11 @@ in the runtime's memory mapping or the torch/HIP build, not in rocm-cli.
 on Linux and WSL. The text must also identify vLLM (the word `vllm`, the
 `EngineCore` process prefix, or `create_kv_cache_views`), because the HSA and
 torch lines on their own are what any ROCm program prints when it faults. Naming
-the engine with `--engine vllm` does not stand in for that text on this entry (nor
-on `fix-23-vllm-extension-load`). The word is looked for anywhere in the paste, not
-on the fault line itself, so a paste that mentions vLLM and also holds another
-program's fault gets the same verdict. The fix
+the engine with `--engine vllm` stands in for that text on this entry, as it does
+on `fix-16-vllm-oom`: you have said the paste is vLLM's, so the fault line alone is
+enough. It does not on `fix-23-vllm-extension-load`. Without `--engine`, the word
+is looked for anywhere in the paste, not on the fault line itself, so a paste that
+mentions vLLM and also holds another program's fault gets the same verdict. The fix
 is print-only: `rocm fix fix-24-vllm-gpu-memory-fault` prints
 `rocm serve <model> --engine vllm --gpu-memory-utilization 0.3` and changes
 nothing. That is a workaround that asks for less memory. If the engine still

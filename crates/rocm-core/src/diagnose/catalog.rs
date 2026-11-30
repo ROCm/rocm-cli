@@ -259,7 +259,7 @@ const CHECKERS: &[Checker] = &[
     // Linux and WSL2, like the other vLLM entries. The fault was reported on
     // WSL2, and a unified-memory APU on bare Linux sizes the same reservation.
     (
-        Check::Text(check_24_vllm_gpu_memory_fault),
+        Check::WithEngine(SymptomEngine::Vllm, check_24_vllm_gpu_memory_fault),
         &["linux", "wsl"],
         OTHER,
     ),
@@ -530,13 +530,14 @@ mod tests {
     /// from that declaration alone, so a declaration that disagreed with the
     /// checker would make the line lie. For every such entry, on every
     /// platform family it applies to, and for every engine variant: a paste
-    /// that only the declared engine can claim (a torch out-of-memory error
-    /// naming no engine) must change the entry's verdict when exactly the
-    /// declared engine is named, and must not change it for any other.
+    /// that only the declared engine can claim (a torch out-of-memory error and
+    /// a GPU memory fault, neither naming an engine) must change the entry's
+    /// verdict when exactly the declared engine is named, and must not change it
+    /// for any other. Each entry reads one of the two lines.
     #[test]
     fn every_engine_reading_entry_reads_the_engine_it_declares() {
-        const NEEDS_THE_ENGINE: &str =
-            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 2.00 GiB";
+        const NEEDS_THE_ENGINE: &str = "torch.OutOfMemoryError: HIP out of memory. Tried to \
+             allocate 2.00 GiB\n:0:rocdevice.cpp:3000: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION";
         let mut checked = 0;
         for (check, applicable, _) in CHECKERS {
             let Check::WithEngine(declared, _) = check else {
@@ -1212,6 +1213,7 @@ mod tests {
                 ..Examination::default()
             },
             "vllm: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION",
+            None,
         );
         let diagnoses = [
             vllm_oom,

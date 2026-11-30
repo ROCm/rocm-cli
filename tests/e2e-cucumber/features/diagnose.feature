@@ -1507,3 +1507,14 @@ Feature: Diagnosing failures and listing fixes
     Given a user who hit a GPU memory fault in a program that is not vLLM
     When the user asks the CLI to diagnose that symptom in machine-readable form
     Then no vLLM GPU memory fault is reported
+
+  # The fault line carries no sign of vLLM, which is why diagnose-96 does not
+  # blame it. A user who says the paste came from vLLM has supplied what the text
+  # lacks (as with the out-of-memory entry, diagnose-71), so it is recognised
+  # without anyone editing the paste. Same text as diagnose-96, so the two
+  # scenarios differ only in the engine being named.
+  @id:diagnose-named-engine-claims-a-bare-gpu-memory-fault @requires-os:linux
+  Scenario: diagnose-97 - A GPU memory fault is recognised as vLLM's when the user names the engine
+    Given a user who pasted a GPU memory fault that does not name vLLM
+    When the user asks the CLI to diagnose that symptom, naming vLLM as the engine it came from
+    Then the CLI reports the vLLM GPU memory fault as an established cause

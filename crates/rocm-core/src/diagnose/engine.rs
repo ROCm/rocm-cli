@@ -702,7 +702,8 @@ pub(super) fn check_23_vllm_extension_load(_e: &Examination, symptom: &str) -> D
 }
 
 /// A required anchor before [`KEYWORDS_VLLM_GPU_MEMORY_FAULT`] is scored at
-/// all.
+/// all, unless the user named vLLM with `rocm diagnose --engine` (see
+/// [`check_24_vllm_gpu_memory_fault`]).
 ///
 /// `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` and `illegal memory access`
 /// are what any ROCm program prints when it faults on the GPU, and the remedy
@@ -729,6 +730,12 @@ pub(super) fn check_23_vllm_extension_load(_e: &Examination, symptom: &str) -> D
 /// `a_gpu_fault_that_never_mentions_vllm_is_not_a_vllm_cause` pins the case with
 /// no vLLM text at all, and `a_fault_line_that_names_no_engine_is_reported_when_a_neighbour_does`
 /// pins the one this gate exists for.
+///
+/// Naming vLLM with `--engine` stands in for this gate, as it does for
+/// [`check_16_vllm_oom`]'s anchor: the user has said the whole paste is vLLM's,
+/// so no vLLM text is looked for, and the fault line alone is enough.
+/// `naming_vllm_stands_in_for_the_anchor_on_the_gpu_memory_fault` pins both
+/// halves.
 const VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN: &str = r"vllm|enginecore|create_kv_cache_views";
 
 /// A GPU memory fault while vLLM initialises its KV cache, reported for the
@@ -743,11 +750,21 @@ const VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN: &str = r"vllm|enginecore|create_kv_c
 /// (3 of 3 failed at the default, 2 of 2 passed at 0.3). The plan therefore
 /// offers lowering the reservation as a way to work around the fault, and says
 /// in terms that it does not fix it.
-pub(super) fn check_24_vllm_gpu_memory_fault(_e: &Examination, symptom: &str) -> Diagnosis {
+///
+/// `engine` is the engine the user named with `rocm diagnose --engine`. Naming
+/// vLLM stands in for the anchor, so a paste with no vLLM text in it is still
+/// scored; without it the anchor is required, as above.
+pub(super) fn check_24_vllm_gpu_memory_fault(
+    _e: &Examination,
+    symptom: &str,
+    engine: Option<SymptomEngine>,
+) -> Diagnosis {
     const ID: &str = "fix-24-vllm-gpu-memory-fault";
     const TITLE: &str = "vLLM hit a GPU memory fault while initialising its KV cache";
 
-    if !symptom_matches(symptom, VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN) {
+    if engine != Some(SymptomEngine::Vllm)
+        && !symptom_matches(symptom, VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN)
+    {
         return zero(ID, TITLE);
     }
     let (score, evidence) = keyword_score(symptom, KEYWORDS_VLLM_GPU_MEMORY_FAULT);
@@ -2524,6 +2541,35 @@ mod tests {
             report.matched
         );
         assert!(top.score >= MIN_SCORE_FOR_MATCH, "score was {}", top.score);
+    }
+
+    /// The fault line carries no sign of vLLM, which is the shape of the
+    /// aperture violation in the report behind the entry.
+    const BARE_FAULT: &str = ":0:rocdevice.cpp:3000: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION \
+         in at::native::FillFunctor<signed char>";
+
+    /// The user saying the paste is vLLM's stands in for the vLLM text the entry
+    /// otherwise requires, as it does for the out-of-memory entry; without it the
+    /// same paste is still nobody's. Both halves are pinned, so neither a gate
+    /// that ignores the named engine nor one that drops the anchor passes.
+    #[test]
+    fn naming_vllm_stands_in_for_the_anchor_on_the_gpu_memory_fault() {
+        for (family, host) in [("linux", linux_base()), ("wsl", wsl_base())] {
+            let named = diagnose_with_engine(&host, BARE_FAULT, Some(SymptomEngine::Vllm));
+            let hit = named
+                .matched
+                .iter()
+                .find(|d| d.id == "fix-24-vllm-gpu-memory-fault")
+                .unwrap_or_else(|| panic!("{family}: naming vLLM must claim it: {named:?}"));
+            assert!(hit.score >= MIN_SCORE_FOR_MATCH, "{family}: {}", hit.score);
+            assert!(
+                diagnose(&host, BARE_FAULT)
+                    .matched
+                    .iter()
+                    .all(|d| d.id != "fix-24-vllm-gpu-memory-fault"),
+                "{family}: without the engine the bare fault must still not be vLLM's"
+            );
+        }
     }
 
     #[test]
