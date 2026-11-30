@@ -87,8 +87,12 @@
 //!
 //! `comfyui-14` is the GPU-only EAI-8051 guard: it installs ComfyUI into a real,
 //! isolated managed runtime and asserts the runtime's torch stack is unchanged, no
-//! `nvidia-*` distributions appeared beyond the runtime's baseline, and the install really added packages. It
-//! reuses `comfyui-03`'s argument-less `comfyui install` When step.
+//! `nvidia-*` distributions appeared beyond the runtime's baseline, and the install
+//! really added packages. On a host whose baseline already holds the `nvidia-*` set
+//! a CUDA 13 torch wheel declares (gfx942/gfx950, issue #1154), the `nvidia-*` check
+//! cannot see that torch arrive; `assert_torch_unchanged`'s exact version comparison
+//! is what catches it there. It reuses `comfyui-03`'s argument-less `comfyui
+//! install` When step.
 //!
 //! `comfyui-20` and `comfyui-21` cover a saved record of the ComfyUI
 //! rocm-cli started that cannot be parsed: they plant a `running.json` cut
@@ -2445,14 +2449,24 @@ async fn assert_baseline_torch_present(world: &mut E2eWorld) {
     let distributions = installed_distributions(&python);
     // The runtime's own SDK/engine install may already carry `nvidia-*` wheels on some
     // hosts (gfx942/gfx950 lanes show 15 before ComfyUI runs, issue #1154), so the
-    // guard measures only what the ComfyUI install adds. Print the baseline so a
-    // lane's artifact shows which runtime held which wheels.
-    eprintln!(
-        "baseline runtime {} has {} distributions; nvidia-* before ComfyUI install: [{}]",
-        python.display(),
+    // guard measures only what the ComfyUI install adds. The baseline goes to two
+    // places because they reach different readers: stderr is the job's live console
+    // log (xtask's `e2e` runs the test binary with inherited stdio), while only the
+    // results directory is uploaded as the artifact, where
+    // `e2e_cucumber::runtime_baseline::record` writes it to `runtime-baseline.log`.
+    let baseline_line = e2e_cucumber::runtime_baseline::describe(
+        &python,
         distributions.len(),
-        nvidia_only(distributions.clone()).join(", ")
+        &nvidia_only(distributions.clone()),
     );
+    eprintln!("{baseline_line}");
+    if let Err(error) = e2e_cucumber::runtime_baseline::record(
+        &crate::results_path(),
+        world.current_scenario.as_deref().unwrap_or("scenario"),
+        &baseline_line,
+    ) {
+        eprintln!("runtime baseline not archived: {error}");
+    }
     // Record the exact baseline torch stack so the post-install step can require it to
     // be unchanged (see `assert_torch_unchanged`), and the baseline package set so
     // it can require the install to have actually added something (see
@@ -2531,6 +2545,14 @@ async fn assert_torch_unchanged(world: &mut E2eWorld) {
     );
 }
 
+// Compares `nvidia-*` NAMES against the baseline, so it only sees a name the runtime
+// did not already have. On a host whose baseline already holds the `nvidia-*` set a
+// CUDA 13 torch wheel declares (the 15 names on the gfx942/gfx950 lanes, issue
+// #1154), a CUDA torch pulling in those same names adds none, and this assertion
+// passes. `assert_torch_unchanged` compares the exact `torch`/`torchvision`/
+// `torchaudio` version strings, including the local `+rocm...` label, and is what
+// catches that regression there. On a baseline without `nvidia-*` wheels (the
+// gfx1100 lane) both checks catch it.
 #[then("no nvidia-* packages were added to the runtime")]
 async fn assert_no_nvidia_packages(world: &mut E2eWorld) {
     let python = sole_runtime_python(world);

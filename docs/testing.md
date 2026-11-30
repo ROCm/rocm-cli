@@ -1975,8 +1975,11 @@ cargo xtask e2e -- -n "comfyui-1[5-9]"
 ```
 
 `comfyui-14` is different: it installs ComfyUI into a real, isolated managed
-runtime and checks the ROCm torch stack survives with no `nvidia-*` packages
-added. It carries `@requires-gpu @nightly @requires-os:linux @requires-bare-metal`
+runtime and checks the ROCm torch stack survives and that no `nvidia-*` packages
+were added beyond the runtime's own baseline (it logs the baseline to the console
+and to `runtime-baseline.log` in the uploaded results directory). Where the baseline
+already holds a CUDA torch's `nvidia-*` set, the exact torch-stack version check is
+what catches a CUDA torch. It carries `@requires-gpu @nightly @requires-os:linux @requires-bare-metal`
 and does a real `install sdk --yes` first (system-package consent, and a sudo
 OpenMPI install on vLLM families). Those tags gate it only in a
 harness-selected run, which needs the nightly opt-in and a bare-metal Linux AMD

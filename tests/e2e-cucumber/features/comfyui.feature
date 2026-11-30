@@ -293,7 +293,12 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   #
   # The contract: after installing an optional app, the machine's ROCm runtime must
   # still be a ROCm runtime — its torch, torchvision and torchaudio versions are unchanged and
-  # no `nvidia-*` CUDA distributions appear in it. Since #298 the install exits 0,
+  # no `nvidia-*` CUDA distribution is ADDED to it. The runtime may already carry
+  # `nvidia-*` wheels before the install (the gfx942/gfx950 lanes hold 15, issue
+  # #1154), so the scenario records that baseline and compares against it instead of
+  # requiring none. The consequence is a gap on such a runtime: a CUDA torch whose
+  # `nvidia-*` dependencies are names the baseline already has adds none, so there the
+  # exact torch-stack version comparison is the check that catches it. Since #298 the install exits 0,
   # so the scenario also requires that. It is also the step that catches a revert
   # of #298 (the post-install GPU probe then bails and the install exits non-zero),
   # so do not relax it as a mere premise: a bail-out (no runtime, download failure)
