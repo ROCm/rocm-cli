@@ -573,15 +573,53 @@ pub(crate) fn append_oom_serve_note(
         "service log",
     )
     .join("\n");
-    // An out-of-memory failure also ends in the engine core giving up, and its
-    // note already says what happened, so the fatal-startup note is the
-    // alternative to it rather than a second sentence about the same death.
-    if let Some(note) = oom_memory_note(status, &log_tail, already_hinted)
-        .or_else(|| fatal_startup_note(status, &log_tail))
-    {
-        notes.push(note);
+    if let Some(cause) = ended_launch_cause(status, &log_tail, already_hinted) {
+        notes.push(cause.into_note());
     }
     notes
+}
+
+/// What a managed vLLM serve that never became ready died of, as far as its log
+/// tail says. The one decision both the note [`append_oom_serve_note`] prints
+/// and `died_during_wait`'s choice of message (in `service_launch/readiness.rs`)
+/// are made from, so the two cannot disagree about the same launch.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EndedLaunchCause {
+    /// The log carries an out-of-memory signature; the payload is
+    /// [`oom_memory_note`]'s note.
+    OutOfMemory(String),
+    /// The log carries another fatal engine error and no out-of-memory
+    /// signature; the payload is [`fatal_startup_note`]'s note.
+    FatalEngineError(String),
+}
+
+impl EndedLaunchCause {
+    /// The note the launch's summary prints for this cause.
+    pub(crate) fn into_note(self) -> String {
+        match self {
+            Self::OutOfMemory(note) | Self::FatalEngineError(note) => note,
+        }
+    }
+}
+
+/// Classify a vLLM launch that failed to become ready from its log tail.
+///
+/// An out-of-memory failure also ends in the engine core giving up (its log
+/// carries the `EngineCore failed to start` wrapper too), and the memory note
+/// already says what happened, so the fatal-startup note is the alternative to
+/// it rather than a second sentence about the same death: the out-of-memory
+/// signature wins. `None` when the tail shows neither, or when `status` is not
+/// a launch that failed to become ready. `hint_already_present` only shapes the
+/// out-of-memory note's text ([`oom_memory_note`]); it never changes which
+/// variant is returned.
+pub(crate) fn ended_launch_cause(
+    status: &str,
+    log_tail: &str,
+    hint_already_present: bool,
+) -> Option<EndedLaunchCause> {
+    oom_memory_note(status, log_tail, hint_already_present)
+        .map(EndedLaunchCause::OutOfMemory)
+        .or_else(|| fatal_startup_note(status, log_tail).map(EndedLaunchCause::FatalEngineError))
 }
 
 /// The note for a managed serve that never became ready because the engine
@@ -1249,6 +1287,41 @@ mod tests {
             panic!("one note expected, got {notes:?}");
         };
         assert!(note.contains("ran out of GPU memory"), "{note}");
+    }
+
+    #[test]
+    fn ended_launch_cause_lets_the_memory_signature_win_over_the_engine_core_wrapper() {
+        let wrapper = "(EngineCore pid=7) ERROR EngineCore failed to start.\n";
+        let oom = format!("torch.OutOfMemoryError: HIP out of memory.\n{wrapper}");
+        let gpu_fault =
+            format!("(EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: x\n{wrapper}");
+
+        let cause = ended_launch_cause("starting", &oom, false).expect("a cause");
+        assert!(
+            matches!(&cause, EndedLaunchCause::OutOfMemory(note) if note.contains("ran out of GPU memory")),
+            "{cause:?}"
+        );
+        let cause = ended_launch_cause("starting", &gpu_fault, false).expect("a cause");
+        assert!(
+            matches!(&cause, EndedLaunchCause::FatalEngineError(note) if note.contains("HSA_STATUS_ERROR_EXCEPTION")),
+            "{cause:?}"
+        );
+        // The wrapper alone is still a fatal engine error.
+        assert!(matches!(
+            ended_launch_cause("starting", wrapper, false),
+            Some(EndedLaunchCause::FatalEngineError(_))
+        ));
+        // Not a launch that failed to become ready, or a healthy log.
+        assert_eq!(ended_launch_cause("ready", &oom, false), None);
+        assert_eq!(
+            ended_launch_cause("starting", "INFO Application startup complete.\n", false),
+            None
+        );
+        // The pre-launch hint only reshapes the memory note's text, never the verdict.
+        assert!(matches!(
+            ended_launch_cause("starting", &oom, true),
+            Some(EndedLaunchCause::OutOfMemory(_))
+        ));
     }
 
     #[test]

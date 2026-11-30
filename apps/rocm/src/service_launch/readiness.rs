@@ -321,24 +321,33 @@ pub(super) fn died_during_wait(
 }
 
 /// Whether the service's own log shows the engine stopping on a fatal error
-/// (see [`crate::serve_summary::fatal_startup_note`]), the condition the
-/// `append_oom_serve_note` that [`report_ended_launch`] calls reports for the
-/// same launch. Only a vLLM launch is asked: its log is the one that note reads.
+/// that is not an out-of-memory one: the
+/// [`crate::serve_summary::EndedLaunchCause::FatalEngineError`] that
+/// [`crate::serve_summary::ended_launch_cause`] returns for it, the same
+/// decision the `append_oom_serve_note` that [`report_ended_launch`] calls
+/// prints its note from. A launch that ran out of memory is classified as that
+/// even when its log also carries the engine core's `failed to start` wrapper,
+/// so it keeps the readiness-timeout wording like any other death the wrapper
+/// does not name. Only a vLLM launch is asked: its log is the one that note
+/// reads.
 fn died_on_fatal_engine_error(paths: &AppPaths, service_id: &str) -> bool {
     let Ok(record) = ManagedServiceRecord::read_manifest(paths, service_id) else {
         return false;
     };
     record.engine.eq_ignore_ascii_case("vllm")
-        && crate::serve_summary::fatal_startup_note(
-            "starting",
-            &crate::services_text::read_optional_tail_lines(
-                &record.log_path,
-                rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES,
-                "service log",
-            )
-            .join("\n"),
+        && matches!(
+            crate::serve_summary::ended_launch_cause(
+                "starting",
+                &crate::services_text::read_optional_tail_lines(
+                    &record.log_path,
+                    rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES,
+                    "service log",
+                )
+                .join("\n"),
+                false,
+            ),
+            Some(crate::serve_summary::EndedLaunchCause::FatalEngineError(_))
         )
-        .is_some()
 }
 
 /// Settle a launch whose server ended before it became ready, record it in
@@ -2563,6 +2572,39 @@ mod tests {
             .expect("died")
             .to_string();
         assert!(!message.contains("--gpu-memory-utilization"), "{message}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn died_during_wait_keeps_the_timeout_wording_for_an_oom_death_that_logs_the_wrapper() {
+        let (root, paths) = test_paths("wait-died-oom-wrapper");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, std::process::id(), "starting");
+        record.engine = "vllm".to_owned();
+        record.write().expect("write");
+        // A real out-of-memory death: the allocator error, then the engine core
+        // giving up, which is also one of the fatal markers.
+        fs::write(
+            &record.log_path,
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+        )
+        .expect("log");
+        let id = record.service_id;
+        let message =
+            died_during_wait(&paths, &id, true, EndpointReadiness::Unreachable, |_| false)
+                .expect("died")
+                .to_string();
+
+        // The memory note is the one printed, and the message is the one an
+        // out-of-memory death gets without the wrapper line: not the
+        // fatal-engine-error wording, which names no timeout.
+        assert!(message.contains("ran out of GPU memory"), "{message}");
+        assert!(!message.contains("fatal error during startup"), "{message}");
+        assert!(
+            message.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS"),
+            "{message}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

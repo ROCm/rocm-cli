@@ -595,6 +595,40 @@ print-only: `rocm fix` prints a plan that imports each extension inside
 `rocm engines shell vllm` to name the one that fails and why, and does not
 change anything.
 
+## Fatal engine errors during startup
+
+vLLM's API-server process stays alive and silent after its engine core dies, so
+a readiness wait that only watched the process would find out at its timeout.
+The engine's readiness wait follows the startup log too and stops at the first
+line that contains one of these,
+compared without regard to case:
+
+- `EngineCore failed to start`, the wrapper vLLM logs when the engine core gives up
+- `HSA_STATUS_ERROR_`
+- `GPU stall detected`
+- `hipErrorIllegalAddress`
+- `illegal memory access`
+
+The first such line is the one named, because it is the root cause and the
+wrapper follows it. A line longer than 300 characters is cut. The `Detected a fatal engine error (` message
+the wait fails with, which the supervisor writes back into the same log, is not
+read as a second failure.
+
+The line is matched as a substring with no log-level check, so a line that
+carries one of those strings from a launch that would have recovered also ends
+the wait. The wrapper marker covers any engine core death, not only a GPU fault.
+
+When the launch failed to become ready, `rocm serve` adds a note quoting that
+line, saying the server cannot recover so a longer wait or readiness timeout will
+not help, and pointing at `rocm examine` for the GPU and driver state. A
+`--wait` that ends on the server's death then omits the readiness-timeout advice
+it gives for other deaths. The note shares the memory note's gates (vLLM, this
+invocation launched the process, the line within the log tail it reads) and is
+printed instead of it: a log with an allocator failure (see
+[GPU memory](#gpu-memory)) gets the memory note, and its `--wait` failure keeps
+the readiness-timeout advice, even though the engine core also logs the wrapper
+after it.
+
 ## Tool calling
 
 The chat tab in the terminal user interface (TUI) attaches tool definitions to
