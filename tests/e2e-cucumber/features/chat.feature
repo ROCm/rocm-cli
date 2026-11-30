@@ -307,3 +307,35 @@ Feature: Chat and endpoint detection
     And none of the provider's wire detail is shown
     When the user quits interactive chat
     Then interactive chat exits successfully
+
+  # The dashboard's own view of what is running comes from the managed-service
+  # registry, which is blind to an endpoint it never registered — one restored
+  # from config, or an engine started outside the CLI. For those the tab kept
+  # presenting a usable chat surface after the model stopped, and only the
+  # transport error from a sent message revealed it. The model here is stopped
+  # by stopping the server itself rather than by removing its record, so the
+  # registry cannot be what notices.
+  @id:chat-stopped-model-reported-on-return @requires-os:linux
+  Scenario: chat-25 - Returning to the Chat view reports a model that stopped while the user was away
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the served model stops
+    And the user leaves the Chat view and returns to it
+    Then the Chat view reports that the model is no longer served
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  @id:chat-stopped-model-refuses-the-message @requires-os:linux
+  Scenario: chat-26 - A message to a stopped model is refused rather than failing against it
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the served model stops
+    And the user leaves the Chat view and returns to it
+    And the user sends a message to the stopped model
+    Then the user is told the model is no longer served and how to reconnect
+    When the user quits interactive chat
+    Then interactive chat exits successfully

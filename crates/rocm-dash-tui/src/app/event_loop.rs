@@ -31,7 +31,7 @@ use super::AppState;
 use super::actions::{
     apply_action, console_scroll_delta, handle_key, is_actionable_key, run_approved,
 };
-use super::chat::{detect_local_chat, persist_chat_endpoint};
+use super::chat::{detect_local_chat, endpoint_answers, persist_chat_endpoint};
 use super::chat_runtime::ChatRuntime;
 use super::focus::{apply_startup_focus, focused_close_key_blocked, should_skip_daemon};
 use super::scrollbar::resolve_mouse;
@@ -308,6 +308,11 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
     }
 
     let mut chat = ChatRuntime::start(&mut state, args, &chat_tx).await;
+    // Arrival work for the tab the dashboard opened on. Deferred to here
+    // because `ChatRuntime::start` is what installs the chat endpoint: run at
+    // the point `initial_tab` is assigned, a Chat start would find no endpoint
+    // to ask about and silently skip the liveness check.
+    state.enter_tab(state.active_tab);
 
     loop {
         draw_frame_unless_shutting_down(terminal, &mut state, args.focus, &SHUTTING_DOWN)?;
@@ -348,6 +353,7 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                     Some(ClientMsg::SlashToolReply { text }) => state.on_slash_tool_reply(text),
                     Some(ClientMsg::ChatError { message }) => state.on_chat_error(message),
                     Some(ClientMsg::ChatDetectResult { offer }) => state.set_detect_result(offer),
+                    Some(ClientMsg::ChatEndpointProbe { alive }) => state.set_chat_probe_result(alive),
                     // A mutating tool (or slash command) surfaced an approval —
                     // open the modal; nothing executes until the operator approves.
                     Some(ClientMsg::ChatApprovalRequired { intent }) => state.open_approval(intent),
@@ -789,6 +795,24 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                 let offer = detect_local_chat(executor).await;
                 let _ = reply_tx.send(ClientMsg::ChatDetectResult { offer });
             });
+        }
+
+        // Ask the chat endpoint for its served models on the arrival edge, off
+        // the reducer. Raised once by `on_chat_tab_entered`; verdict returns
+        // via `ClientMsg::ChatEndpointProbe`.
+        if state.chat_probe_dispatch {
+            state.chat_probe_dispatch = false;
+            let reply_tx = chat_tx.clone();
+            if let Some(cfg) = state.chat_llm.clone() {
+                tokio::spawn(async move {
+                    let alive = endpoint_answers(&cfg).await;
+                    let _ = reply_tx.send(ClientMsg::ChatEndpointProbe { alive });
+                });
+            } else {
+                // The endpoint went away between raising the edge and draining
+                // it. Clear the in-flight flag so the next arrival can ask.
+                state.chat_probing = false;
+            }
         }
 
         // Persist the accepted endpoint on the save edge (a small synchronous

@@ -78,6 +78,11 @@ pub enum ClientMsg {
     ChatDetectResult {
         offer: Option<crate::llm::LlmConfig>,
     },
+    /// Whether the chat endpoint answered when asked for its served models,
+    /// in response to the user opening the Chat tab.
+    ChatEndpointProbe {
+        alive: bool,
+    },
     /// A mutating tool surfaced an approval request (Phase 4). Posted by the
     /// mutating rig tool (or the slash-tool path) when `execute()` returns
     /// `ApprovalRequired`; the app event loop opens the approval modal. The tool

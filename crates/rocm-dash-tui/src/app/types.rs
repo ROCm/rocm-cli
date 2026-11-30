@@ -307,12 +307,13 @@ pub enum ChatConsent {
     Declined,
 }
 
-/// Whether the managed instance backing the chat endpoint can answer a request.
+/// Whether the endpoint backing the chat can answer a request.
 ///
-/// Only meaningful for a loopback endpoint served by an instance this dashboard
-/// can see. Every other endpoint — a cloud gateway, a local engine nobody
-/// registered — reports [`Serving`](Self::Serving), so the liveness rule can
-/// never block a backend it has no visibility into.
+/// Decided from two sources. The managed-instance registry distinguishes all
+/// four states, but only sees a loopback endpoint served by an instance this
+/// dashboard registered. [`ChatProbe`] covers the rest — an endpoint restored
+/// from config, a local engine nobody registered — at the cost of telling only
+/// "answering" from "silent".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatEndpointHealth {
     /// Answering, or not an endpoint whose health we can observe.
@@ -323,6 +324,23 @@ pub enum ChatEndpointHealth {
     Stopped,
     /// Registered and reporting a failure.
     Failed,
+}
+
+/// What asking the chat endpoint for its served models last established.
+///
+/// The registry cannot see an endpoint it never registered, so without this a
+/// `chat_url` restored from config, or an engine started outside the CLI, reads
+/// as serving until a message is sent into it and comes back a transport error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatProbe {
+    /// Not asked yet, or the endpoint changed since the last answer. Carries no
+    /// opinion, so the registry alone decides.
+    #[default]
+    Unknown,
+    /// Answered when last asked.
+    Alive,
+    /// Did not answer when last asked.
+    Down,
 }
 
 impl ChatEndpointHealth {

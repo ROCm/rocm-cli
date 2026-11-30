@@ -35,6 +35,7 @@ impl AppState {
         // A new endpoint has its own liveness history; carrying the old latch
         // over would report the new one stopped before it is seen.
         self.chat_endpoint_managed = false;
+        self.forget_chat_probe();
     }
 }
 
@@ -374,16 +375,66 @@ pub(super) fn with_discovered_model(
     llm
 }
 
-/// GET `{base}/models` and return the first served model id, or `None`.
-pub(super) async fn fetch_first_model(base_url: &str) -> Option<String> {
+/// How long a `/v1/models` request waits before the endpoint counts as silent.
+const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// GET `{base}/models`, or `None` when the endpoint did not answer.
+///
+/// `auth` carries the credentials to present, when the caller has any. A
+/// loopback endpoint never does — [`crate::llm::resolve_llm_config`] strips
+/// `api_key` and `auth_header` there, since local servers use no gateway auth.
+async fn get_models(
+    base_url: &str,
+    auth: Option<&crate::llm::LlmConfig>,
+) -> Option<reqwest::Response> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
+        .timeout(MODELS_TIMEOUT)
         .build()
         .ok()?;
-    let resp = client.get(&url).send().await.ok()?;
+    let mut req = client.get(&url);
+    if let Some(cfg) = auth
+        && let Some(key) = cfg.api_key.as_deref()
+    {
+        req = match cfg.auth_header.as_deref() {
+            Some(name) => req.header(name, key),
+            None => req.bearer_auth(key),
+        };
+    }
+    req.send().await.ok()
+}
+
+/// GET `{base}/models` and return the first served model id, or `None`.
+pub(super) async fn fetch_first_model(base_url: &str) -> Option<String> {
+    let resp = get_models(base_url, None).await?;
     let json: serde_json::Value = resp.json().await.ok()?;
     crate::llm::pick_first_model(&json)
+}
+
+/// Whether the endpoint still answers as a served model.
+///
+/// Asks the same `/v1/models` question [`fetch_first_model`] does, but keeps
+/// only the verdict. A refused connection, a DNS failure and a timeout are all
+/// "no". The body is never read — whether the list is well-formed is
+/// [`fetch_first_model`]'s business, not liveness.
+///
+/// Deliberately stronger than a TCP connect: after a model stops, an unrelated
+/// process can take over the port and complete the handshake while serving
+/// nothing.
+///
+/// Carries the chat's own credentials, and counts a refusal to serve them
+/// (401/403) as alive regardless: a server answering with "not authorised" is a
+/// server that is running, and reporting the model stopped over a key the user
+/// can see is wrong and unactionable.
+pub(super) async fn endpoint_answers(cfg: &crate::llm::LlmConfig) -> bool {
+    let Some(resp) = get_models(&cfg.base_url, Some(cfg)).await else {
+        return false;
+    };
+    let status = resp.status();
+    status.is_success()
+        || status.is_redirection()
+        || status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
 }
 
 /// Startup served-model discovery for a *configured* chat endpoint (an explicit
@@ -566,6 +617,13 @@ mod tests {
     /// dev-dependency. The accept loop runs on a detached thread and closes
     /// after the single request.
     fn spawn_models_server(body: &'static str) -> String {
+        spawn_models_server_with_status("200 OK", body)
+    }
+
+    /// As [`spawn_models_server`], with the status line under the caller's
+    /// control so liveness can be checked against what a server answers, not
+    /// only against whether it answers at all.
+    fn spawn_models_server_with_status(status: &'static str, body: &'static str) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
@@ -574,7 +632,8 @@ mod tests {
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
                     body.len(),
                     body
                 );
@@ -583,6 +642,60 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}/v1")
+    }
+
+    /// A loopback URL with nothing listening: bind a port, learn it, drop it.
+    fn dead_endpoint() -> String {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    fn cfg_for(base_url: &str) -> crate::llm::LlmConfig {
+        crate::llm::LlmConfig {
+            base_url: base_url.to_string(),
+            model: "m".into(),
+            api_key: None,
+            auth_header: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_serving_models_answers() {
+        let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
+        assert!(endpoint_answers(&cfg_for(&base)).await);
+    }
+
+    /// The reported failure: the service is stopped, so the connection is
+    /// refused. This is what the Chat tab has to notice on arrival.
+    #[tokio::test]
+    async fn a_stopped_endpoint_does_not_answer() {
+        assert!(!endpoint_answers(&cfg_for(&dead_endpoint())).await);
+    }
+
+    /// A server that cannot list its models cannot answer a chat turn either.
+    #[tokio::test]
+    async fn an_endpoint_erroring_on_its_model_list_does_not_answer() {
+        let base = spawn_models_server_with_status("500 Internal Server Error", "{}");
+        assert!(!endpoint_answers(&cfg_for(&base)).await);
+    }
+
+    /// A server refusing the credentials is still a server that is running.
+    /// Reporting the model stopped over a key would be wrong and unactionable.
+    #[tokio::test]
+    async fn an_endpoint_refusing_credentials_still_answers() {
+        let base = spawn_models_server_with_status("401 Unauthorized", "{}");
+        assert!(endpoint_answers(&cfg_for(&base)).await);
+    }
+
+    /// Liveness asks only whether the endpoint is there. A served model list
+    /// this code cannot parse is [`fetch_first_model`]'s problem, not a reason
+    /// to tell the user their model stopped.
+    #[tokio::test]
+    async fn an_endpoint_answering_with_an_unparseable_list_still_answers() {
+        let base = spawn_models_server_with_status("200 OK", "not json");
+        assert!(endpoint_answers(&cfg_for(&base)).await);
     }
 
     /// Matrix (configured URL + no model + reachable): the startup path queries
