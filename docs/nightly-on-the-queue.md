@@ -68,10 +68,15 @@ it dispatches [`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml) on
 release-channel report of the MI325X lane as `e2e-gpu-report`, which the
 consolidated report labels "MI325X (queue)". The run's files are the artifact
 `queue-pr-run-results` from `queue-pr-run.yml`, as `queue-run-results` is
-`queue-run.yml`'s. It is a pull request's only gfx942 check. It runs on
-`pull_request` only: a push to `main` or to a `release/**` branch has no gfx942
-check in `e2e-selfhosted.yml`, and the `mi300x` lane of the queue's own nightly
-([queue-run.yml](../.github/workflows/queue-run.yml), above) is the scheduled gfx942 run of `main`.
+`queue-run.yml`'s. It is the only gfx942 check of `e2e-selfhosted.yml`. The
+same gate job runs on a push to `main` or a `release/**` branch and on a
+dispatch that selects it, with the same preset, and hands the queue the branch
+the run is on. The queue tests a branch as it is when its run starts, never a
+given commit, and only one run per branch waits at a time (below), so of several
+quick pushes to one branch the middle ones can end with no report. The `mi300x`
+lane of the queue's own nightly
+([queue-run.yml](../.github/workflows/queue-run.yml), above) also runs on `main`
+once a day.
 
 A pull request's run is a preset of the queue side: one GPU model (MI325X,
 gfx942), the
@@ -86,8 +91,9 @@ queue refused as a lane that ran and failed). The nightly window is the exceptio
 the gate ends green with a note in its summary to re-run once the window has
 passed (the queue side defines the window), and
 the consolidated report reads the lane as skipped, not missing; the gfx942 check
-fails, since a skipped lane is never a pass. A superseded push cancels the gate job, which cancels
-the run it started, freeing the runner; the queue side's lanes are left to their
+fails, since a skipped lane is never a pass. A newer push to a pull request cancels the gate job, which cancels
+the run it started, freeing the runner (a push to `main` or a `release/**` branch
+has a run of its own and is not superseded); the queue side's lanes are left to their
 own budgets. The queue run tests the branch as it is when the run starts, not
 the pull request's merge with its base, which the Strix Halo Windows and WSL2
 lanes check out.

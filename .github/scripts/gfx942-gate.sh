@@ -3,10 +3,9 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Decide whether a pull request's gfx942 requirement is met.
+# Decide whether a run's gfx942 requirement is met.
 #
-# A pull request has one gfx942 lane: `e2e-gpu-queue`, an MI325X of the shared
-# GPU queue. The lane is put in one class from its job result, its `skipped`
+# A run has one gfx942 lane: `e2e-gpu-queue`, an MI325X of the shared GPU queue. The lane is put in one class from its job result, its `skipped`
 # output and whether its report artifact was uploaded:
 #
 #   passed     the lane succeeded AND uploaded its report
@@ -16,13 +15,13 @@
 #   absent     skipped, cancelled, not in the run, or said it skipped itself on
 #              purpose: no evidence either way
 #
-# When GFX942_REQUIRED is `true` (a pull request that the queue lane takes), the
-# requirement is met only when the lane `passed`: a lane that failed, exported no
+# When GFX942_REQUIRED is `true` (a run the queue lane takes: a pull request from
+# this repository, a push, or a dispatch that selects it), the requirement is met only when the lane `passed`: a lane that failed, exported no
 # report or did not finish fails the check, since a skipped lane is never a pass.
 #
-# Otherwise (a push, a dispatch, a pull request the queue does not take, or the
-# queue switched off by QUEUE_PR_GATE) there is no requirement, and the script
-# only says so.
+# Otherwise (a fork's pull request, a Dependabot-triggered run, a dispatch of
+# other lanes, or the queue switched off by QUEUE_PR_GATE) there is no
+# requirement, and the script only says so.
 #
 # Inputs (environment):
 #   GFX942_REQUIRED       `true` for the requirement above.
@@ -42,7 +41,7 @@ artifact="${QUEUE_ARTIFACT:?QUEUE_ARTIFACT is required}"
 
 if [[ "${required}" != true ]]; then
   echo "### gfx942: :information_source: no gfx942 requirement for this run" >>"${summary_file}"
-  echo "- queue lane, MI325X (\`e2e-gpu-queue\`): required only on a pull request from this repository, not triggered by Dependabot, that touches serve paths, while QUEUE_PR_GATE is on (result: ${result:-absent})" >>"${summary_file}"
+  echo "- queue lane, MI325X (\`e2e-gpu-queue\`): required on a pull request from this repository that touches serve paths, a push, or a dispatch that selects it, unless Dependabot triggered the run, while QUEUE_PR_GATE is on (result: ${result:-absent})" >>"${summary_file}"
   echo "gfx942: no requirement for this run (queue lane result: ${result:-absent})"
   exit 0
 fi

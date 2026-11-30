@@ -12,10 +12,10 @@ name: E2E self-hosted
 # Per-PR scope: a pull request runs one Linux GPU target, gfx942, as one check
 # (`e2e-gpu-queue`, on an MI325X of the shared GPU queue; vLLM is the effective
 # engine there, and no other target here runs it) and one Windows GPU pool (the
-# Strix Halo pool: `e2e-gpu-strix-windows` and `e2e-wsl`). The queue lane runs on
-# pull_request only, so a push to main or to release/** has no gfx942 lane here;
-# the scheduled queue nightly's gfx942 lanes cover main once a day
-# (docs/nightly-on-the-queue.md). The Strix
+# Strix Halo pool: `e2e-gpu-strix-windows` and `e2e-wsl`). The queue lane also
+# runs on a push to main or release/** and on a dispatch, for the pushed branch;
+# it does not run for a fork's pull request, a Dependabot-triggered run, or the
+# merge queue. The Strix
 # Ubuntu lane keeps its push / dispatch triggers; it does not start on
 # pull_request or merge_group. There is no W7900 lane here: W7900 is covered only
 # by the scheduled queue nightly's `w7900-dual` lane (docs/nightly-on-the-queue.md),
@@ -32,9 +32,8 @@ name: E2E self-hosted
 on:
   push:
     # `release/**` (EAI-8761): a release-branch push runs the full self-hosted
-    # matrix automatically (no gfx942 lane: the queue lane runs on
-    # pull_request only), ahead of cutting the `v*` tag that release.yml
-    # builds/publishes from. Deliberately a branch, not a tag pattern like
+    # matrix and the gfx942 queue lane automatically, ahead of cutting the `v*`
+    # tag that release.yml builds/publishes from. Deliberately a branch, not a tag pattern like
     # `v*-rc*` — GitHub tag globs match by prefix, so any `v*`-prefixed RC tag
     # would ALSO fire release.yml's publish job and auto-publish a real
     # GitHub release. A branch push carries no such risk (release.yml has no
@@ -64,7 +63,7 @@ on:
         type: choice
         default: all
         # Each value also selectable on its own; `all` covers every lane below.
-        options: [all, strix-ubuntu, strix-windows, strix-wsl]
+        options: [all, gfx942-queue, strix-ubuntu, strix-windows, strix-wsl]
       name_filter:
         description: "Scenario-name regex (cucumber --name); empty = full suite"
         type: string
@@ -126,8 +125,8 @@ jobs:
     outputs:
       # The string 'true' or 'false'; consumers compare `== 'true'`. Narrow
       # GPU-serve gate; forced true off-PR so the merge queue runs the
-      # full matrix (every lane but the queue lane, which runs on pull_request
-      # only, and Strix Ubuntu, which skips merge_group) and its
+      # full matrix (every lane but the queue lane and Strix Ubuntu, which skip
+      # merge_group) and its
       # required checks are never starved.
       serve: ${{ steps.classify.outputs.serve == 'true' }}
       # ROCMAI-430: the three newest final releases on the release channel's
@@ -183,16 +182,21 @@ jobs:
     steps:
       - run: echo "PR closed; its earlier E2E runs are superseded by this run."
 
-  # The queue lane of a pull request: an MI325X (gfx942) on
+  # The gfx942 lane: an MI325X (gfx942) on
   # the shared GPU queue instead of a self-hosted runner that has to be free
   # (docs/nightly-on-the-queue.md). It dispatches queue-pr-run.yml on main with
-  # the PR's branch, waits for that run, and publishes its release-channel report
+  # the branch to test (a pull request's head branch, or the branch a push or
+  # dispatch ran on), waits for that run, and publishes its release-channel report
   # as `e2e-gpu-report`, which the consolidated grid labels "MI325X (queue)". It
-  # is a pull request's only gfx942 check. This job runs on a GitHub-hosted runner and holds no queue
-  # credential: dispatching needs `actions: write`, nothing more.
+  # is the only gfx942 check of this workflow. This job runs on a GitHub-hosted runner and holds no queue
+  # credential: dispatching needs `actions: write`, nothing more. The queue tests
+  # the branch as it is when its run starts, not the event's commit: queue-pr-run.yml
+  # takes a branch name and nothing else.
   #
-  # Only a pull request from this repository: a fork's token cannot dispatch, and
-  # the queue only checks out branches of this repository. A run the queue does
+  # A pull request only from this repository: a fork's token cannot dispatch, and
+  # the queue only checks out branches of this repository. Not for a run
+  # Dependabot triggered, whose token is read-only, and not in the merge queue,
+  # which does not wait for this check. A run the queue does
   # not take (too many going, or the nightly's window) fails this job, with the
   # queue's reason, rather than passing: a missing report is never green.
   e2e-gpu-queue:
@@ -214,14 +218,22 @@ jobs:
     if: >-
       needs.changes.result == 'success'
       && needs.changes.outputs.serve == 'true'
-      && github.event_name == 'pull_request'
-      && github.event.action != 'closed'
-      && github.event.pull_request.head.repo.full_name == github.repository
       && github.actor != 'dependabot[bot]'
+      && (
+        (github.event_name == 'pull_request'
+          && github.event.action != 'closed'
+          && github.event.pull_request.head.repo.full_name == github.repository)
+        || github.event_name == 'push'
+        || (github.event_name == 'workflow_dispatch'
+          && (inputs.platform == 'all' || inputs.platform == 'gfx942-queue'))
+      )
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      # The branch to test: a pull request's head branch, otherwise the branch the
+      # push or dispatch ran on (`ref_name`; the script refuses a ref that is not a
+      # branch).
+      HEAD_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref || github.ref_name }}
       QUEUE_PR_GATE: ${{ vars.QUEUE_PR_GATE }}
     steps:
       - name: Run on the queue
@@ -239,7 +251,12 @@ jobs:
             echo "The queue lane is switched off until the queue side is deployed: set the repository variable QUEUE_PR_GATE to true." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # The branch name is the PR author's: checked before it goes anywhere.
+          # The queue only checks out branches: a dispatch on a tag has none.
+          if [ "${GITHUB_EVENT_NAME}" != pull_request ] && [[ "${GITHUB_REF}" != refs/heads/* ]]; then
+            echo "::error::the queue tests branches only, and this run is on ${GITHUB_REF}: dispatch it on a branch"
+            exit 1
+          fi
+          # A pull request's branch name is its author's: checked before it goes anywhere.
           if ! [[ "$HEAD_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]]; then
             echo "::error::the branch name is not one the queue takes: it must start with a letter, a digit or an underscore, hold only letters, digits and . _ / -, and be at most 200 characters"
             exit 1
@@ -1697,20 +1714,21 @@ jobs:
           done <<<"$LANE_REPORTS"
           exit "$missing"
 
-      # The gfx942 lane is not in LANE_REPORTS above: on a pull request the queue
+      # The gfx942 lane is not in LANE_REPORTS above: on a run the queue lane
       # takes, gfx942 rests on the queue lane (`e2e-gpu-queue`), and a lane that
       # skipped itself fails that requirement, where LANE_REPORTS would excuse it. .github/scripts/gfx942-gate.sh holds the rule: gfx942
       # counts as passed only when the lane passed WITH an exported report; a lane
       # that ran and failed, exported no report, or did not finish fails the check.
-      # Required only where the queue lane takes the pull request (same
-      # repository, not dependabot, `serve` true: the conditions of
-      # `e2e-gpu-queue`'s own `if`) and its switch, QUEUE_PR_GATE, is on; anywhere
-      # else (a push, a dispatch, a fork, the switch off) there is no requirement.
+      # Required where the queue lane runs (the conditions of `e2e-gpu-queue`'s
+      # own `if`: a pull request from this repository, a push, or a dispatch that
+      # selects it; not Dependabot; `serve` true) and its switch, QUEUE_PR_GATE, is
+      # on. A fork's pull request, a Dependabot-triggered run, the merge queue, a
+      # dispatch of other lanes and the switch off have no requirement.
       - name: Check the gfx942 requirement (queue)
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
-          GFX942_REQUIRED: ${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && vars.QUEUE_PR_GATE == 'true' }}
+          GFX942_REQUIRED: ${{ needs.changes.outputs.serve == 'true' && github.actor != 'dependabot[bot]' && vars.QUEUE_PR_GATE == 'true' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'gfx942-queue'))) }}
           QUEUE_RESULT: ${{ needs.e2e-gpu-queue.result }}
           QUEUE_SKIPPED: ${{ needs.e2e-gpu-queue.outputs.skipped }}
           QUEUE_ARTIFACT: e2e-gpu-report

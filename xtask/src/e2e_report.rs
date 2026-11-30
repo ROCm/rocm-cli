@@ -315,7 +315,7 @@ mod tests {
             names
         };
         let nightly = lanes("nightly.yml");
-        // `e2e-gpu-report` is the pull request's queue lane (an MI325X). Its
+        // `e2e-gpu-report` is the queue lane (an MI325X). Its
         // nightly counterpart is the shared GPU queue's own nightly, whose
         // gfx942 lanes `xtask e2e-queue-import` adds to the nightly report at
         // report time, not an artifact any nightly.yml job uploads.

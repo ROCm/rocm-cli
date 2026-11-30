@@ -3077,6 +3077,8 @@ jobs:
             "needs.changes.outputs.serve == 'true'",
             "github.event.pull_request.head.repo.full_name == github.repository",
             "github.actor != 'dependabot[bot]'",
+            "|| github.event_name == 'push'",
+            "(inputs.platform == 'all' || inputs.platform == 'gfx942-queue')",
         ] {
             assert!(
                 required.contains(part) && job_block(&sh, "e2e-gpu-queue").contains(part),
@@ -3087,9 +3089,11 @@ jobs:
         // The pieces whose loss no behaviour test would see, pinned exactly.
         assert_eq!(
             required,
-            "${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' \
-             && github.event.pull_request.head.repo.full_name == github.repository \
-             && github.actor != 'dependabot[bot]' && vars.QUEUE_PR_GATE == 'true' }}",
+            "${{ needs.changes.outputs.serve == 'true' && github.actor != 'dependabot[bot]' \
+             && vars.QUEUE_PR_GATE == 'true' && ((github.event_name == 'pull_request' \
+             && github.event.pull_request.head.repo.full_name == github.repository) \
+             || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' \
+             && (inputs.platform == 'all' || inputs.platform == 'gfx942-queue'))) }}",
             "GFX942_REQUIRED must hold the queue lane's conditions and its switch, joined by `&&`"
         );
         for required in [
@@ -3249,9 +3253,9 @@ jobs:
     #[test]
     #[cfg(unix)]
     fn gfx942_gate_off_a_queue_run_has_no_requirement() {
-        // A push, a dispatch, a fork's pull request, or the queue switched off:
-        // there is no requirement, and the gate passes with a note whatever it
-        // is handed.
+        // A fork's pull request, a Dependabot-triggered run, a dispatch of other
+        // lanes, or the queue switched off: there is no requirement, and the gate
+        // passes with a note whatever it is handed.
         for queue in ["skipped", "", "success", "failure"] {
             let (code, log, summary) = run_gfx942_gate(false, queue, &[]);
             assert_eq!(code, 0, "`{queue}` (not required):\n{log}");
@@ -7180,11 +7184,7 @@ fi
         );
         let declared_options = flattened_list_items(&options.pop().expect("length just asserted"));
         assert_eq!(
-            backticked_list_between(
-                &docs,
-                "- `platform` (choice: ",
-                ") — which self-hosted job(s) to run",
-            ),
+            backticked_list_between(&docs, "- `platform` (choice: ", ") — which job(s) to run",),
             declared_options,
             "the documented dispatch choices must match workflow_dispatch.inputs.platform.options"
         );
@@ -10968,17 +10968,21 @@ jobs:
             matrix_lane: true,
         };
         let expected = vec![
-            // A pull request's queue lane: only on a `pull_request` from this
-            // repository, and never on `closed`, which skips `changes` and so it.
+            // The queue lane: a `pull_request` from this repository but never on
+            // `closed` (which skips `changes` and so it), a push, or a dispatch
+            // that selects it.
             PinnedIf {
                 job: "e2e-gpu-queue",
                 condition: "needs.changes.result == 'success' \
                             && needs.changes.outputs.serve == 'true' \
-                            && github.event_name == 'pull_request' \
+                            && github.actor != 'dependabot[bot]' \
+                            && ( (github.event_name == 'pull_request' \
                             && github.event.action != 'closed' \
                             && github.event.pull_request.head.repo.full_name \
-                            == github.repository \
-                            && github.actor != 'dependabot[bot]'"
+                            == github.repository) \
+                            || github.event_name == 'push' \
+                            || (github.event_name == 'workflow_dispatch' \
+                            && (inputs.platform == 'all' || inputs.platform == 'gfx942-queue')) )"
                     .to_owned(),
                 matrix_lane: false,
             },
@@ -12704,11 +12708,15 @@ permissions:
             gate.contains("outputs:\n      skipped: ${{ steps.queue.outputs.skipped }}"),
             "the gate must expose `skipped` for the missing-report check"
         );
-        // Only a pull request from this repository: a fork cannot dispatch.
+        // A pull request only from this repository (a fork cannot dispatch), a
+        // push, or a dispatch that selects the lane; never a Dependabot-triggered
+        // run, and never the merge queue.
         for needed in [
             "github.event_name == 'pull_request'",
             "github.event.action != 'closed'",
             "github.event.pull_request.head.repo.full_name == github.repository",
+            "|| github.event_name == 'push'",
+            "(inputs.platform == 'all' || inputs.platform == 'gfx942-queue')",
             // Dependabot's token is read-only whatever `permissions:` says.
             "github.actor != 'dependabot[bot]'",
         ] {
@@ -12720,8 +12728,15 @@ permissions:
         // The PR author's branch name reaches the script through the environment,
         // never as text of it, and is checked before it is used.
         assert!(
-            gate.contains("HEAD_REF: ${{ github.event.pull_request.head.ref }}"),
-            "the branch name must come through env"
+            gate.contains(
+                "HEAD_REF: ${{ github.event_name == 'pull_request' && \
+                 github.event.pull_request.head.ref || github.ref_name }}"
+            ),
+            "the branch name must come through env: the PR's head branch, else the run's own"
+        );
+        assert!(
+            !condition.contains("merge_group"),
+            "the gate's `if` must not name merge_group: it runs only on the events it lists"
         );
         // Only the first step's script: stop at the next step, whose `with:` block
         // may legitimately hold an expression.
@@ -12774,6 +12789,9 @@ permissions:
         /// The same file on the pull request's branch: "present" or "absent".
         head: &'a str,
         head_ref: &'a str,
+        /// `GITHUB_EVENT_NAME` and `GITHUB_REF`, as GitHub sets them.
+        event: &'a str,
+        git_ref: &'a str,
         /// Calls of `gh run list` that fail before one answers.
         list_fail: u32,
         /// Whether the dispatched run is in the list at all.
@@ -12803,6 +12821,8 @@ permissions:
                 main: "present",
                 head: "present",
                 head_ref: "ci/some-branch",
+                event: "pull_request",
+                git_ref: "refs/pull/1/merge",
                 list_fail: 0,
                 listed: true,
                 status_fail: 0,
@@ -12961,6 +12981,8 @@ esac
             .env("GH_REPO", "owner/repo")
             .env("HEAD_REF", gate.head_ref)
             .env("QUEUE_PR_GATE", gate.switch)
+            .env("GITHUB_EVENT_NAME", gate.event)
+            .env("GITHUB_REF", gate.git_ref)
             .env("GITHUB_RUN_ID", "7")
             .env("GITHUB_RUN_ATTEMPT", "1")
             .env("GITHUB_OUTPUT", dir.path().join("output"))
@@ -13011,6 +13033,57 @@ esac
             eprintln!("skipping: no `jq` on PATH");
         }
         has_jq
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_tests_the_pushed_branch_and_refuses_a_ref_that_is_not_one() {
+        if !jq_available() {
+            return;
+        }
+        // A push or a dispatch on a branch tests that branch, with the same
+        // preset and the same report as a pull request.
+        for (event, git_ref, branch) in [
+            ("push", "refs/heads/main", "main"),
+            ("push", "refs/heads/release/1.2", "release/1.2"),
+            (
+                "workflow_dispatch",
+                "refs/heads/ci/some-branch",
+                "ci/some-branch",
+            ),
+        ] {
+            let run = run_gate_script(&Gate {
+                event,
+                git_ref,
+                head_ref: branch,
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 0, "{event} on {git_ref}:\n{}", run.log);
+            assert!(
+                run.calls.contains(&format!(
+                    "workflow run queue-pr-run.yml --ref main -f branch={branch} -f caller=7-1"
+                )),
+                "{event} on {git_ref} must dispatch the queue run for `{branch}`: {:?}",
+                run.calls
+            );
+            assert_eq!(run.report, ["report.json"], "{}", run.log);
+        }
+        // A dispatch on a tag has no branch for the queue to check out: it is
+        // refused before anything is dispatched, and red rather than a skip.
+        let tag = run_gate_script(&Gate {
+            event: "workflow_dispatch",
+            git_ref: "refs/tags/v1.2.0",
+            head_ref: "v1.2.0",
+            ..Gate::default()
+        });
+        assert_eq!(tag.code, 1, "{}", tag.log);
+        assert_eq!(tag.calls_starting("workflow run"), 0, "{:?}", tag.calls);
+        assert!(
+            tag.log.contains("the queue tests branches only"),
+            "{}",
+            tag.log
+        );
+        assert!(!tag.output.contains("skipped"), "{}", tag.output);
     }
 
     #[test]

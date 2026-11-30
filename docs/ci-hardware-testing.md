@@ -36,9 +36,9 @@ differs is when each runs and what hardware it covers.
 
 | Rung | Workflow | Trigger | Lanes | Blocks a merge/tag? |
 |---|---|---|---|---|
-| Per-PR smoke gate | `e2e-selfhosted.yml` | `push`/`pull_request`/`merge_group` (see "Triggers") | The self-hosted jobs in the Platforms table below, except `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` (see below), plus the gfx942 queue lane `e2e-gpu-queue` on `pull_request` | No — absent from the required-status-check list |
+| Per-PR smoke gate | `e2e-selfhosted.yml` | `push`/`pull_request`/`merge_group` (see "Triggers") | The self-hosted jobs in the Platforms table below, except `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` (see below), plus the gfx942 queue lane `e2e-gpu-queue` on `pull_request` and `push` | No — absent from the required-status-check list |
 | Nightly coverage gate | `nightly.yml` | `schedule` (06:00 UTC daily) + `workflow_dispatch` | Strix Halo Ubuntu (`e2e-gpu-nightly-strix`), Windows (`e2e-gpu-nightly-strix-windows`) and WSL2 (`e2e-wsl-nightly`), each run against both the `release` and `nightly` package channel (`strategy.matrix.channel: [release, nightly]`, ROCMAI-429) | No — not part of any PR or push-to-main event |
-| Release-candidate regression gate | `e2e-selfhosted.yml` | `push` to a `release/**` branch (ROCMAI-120/EAI-8761), ahead of cutting the `v*` tag `release.yml` publishes from | The full self-hosted matrix: every platform in the table below, including `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` but runs on a `release/**` push. No gfx942 lane: the queue lane runs on `pull_request` only | No — same non-required status as the per-PR gate; a hardware signal for whoever cuts the tag, not an automated block |
+| Release-candidate regression gate | `e2e-selfhosted.yml` | `push` to a `release/**` branch (ROCMAI-120/EAI-8761), ahead of cutting the `v*` tag `release.yml` publishes from | The full self-hosted matrix: every platform in the table below, including `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` but runs on a `release/**` push, plus the gfx942 queue lane `e2e-gpu-queue` at the current SDK only | No — same non-required status as the per-PR gate; a hardware signal for whoever cuts the tag, not an automated block |
 
 R9700 and MI350P were dropped from the per-PR gate (ROCMAI-125) and moved to
 the nightly-only rung. Their self-hosted nightly jobs, and W7900's, have since
@@ -51,21 +51,26 @@ The Linux target is `e2e-gpu-queue`: it dispatches
 [queue-pr-run.yml](../.github/workflows/queue-pr-run.yml) on the
 shared GPU queue, where the run is on an MI325X (gfx942), and publishes the queue
 run's release report as the `e2e-gpu-report` cell, which the report labels
-"MI325X (queue)".
+"MI325X (queue)". The same lane runs on a push to `main` or a `release/**`
+branch and on a dispatch that selects it (`all` or `gfx942-queue`), for the
+branch the run is on. It hands the queue a branch name, so the queue tests that
+branch as it is when its run starts, not the commit the event names; a dispatch
+on a tag is refused, because the queue checks out branches only.
 
 The `E2E consolidated report (self-hosted)` job decides the gfx942 requirement of
-a pull request the queue takes
+a run the queue lane takes
 ([`gfx942-gate.sh`](../.github/scripts/gfx942-gate.sh)): gfx942 counts as passed
 only when the queue lane passed **with an exported report**. A lane that ran and
 failed, exported no report, or did not finish (refused for the nightly window,
 or cancelled) fails the check: a skipped lane is never a
-pass. On a push, a release push, a dispatch, or a fork or dependabot pull
-request, or while the repository variable `QUEUE_PR_GATE` switches the queue
-lane off, there is no gfx942 requirement.
+pass. On a fork's pull request, a run Dependabot triggered, a dispatch of other
+lanes, the merge queue, or while the repository variable `QUEUE_PR_GATE`
+switches the queue lane off, the queue lane does not run and there is no gfx942
+requirement.
 
-The queue lane runs on `pull_request` only, so a push to `main` or to a
-`release/**` branch has no gfx942 lane in this workflow, so a release push runs
-neither vLLM nor a gfx942 `n-1`/`n-2` leg. The shared GPU queue's own nightly
+The queue lane runs the release channel at the current SDK only, so a
+`release/**` push has no gfx942 `n-1`/`n-2` leg, and a dispatch's `name_filter`
+and `include_nightly` do not reach it. The shared GPU queue's own nightly also
 runs a gfx942 lane (`mi300x`) on `main` once a day
 ([nightly-on-the-queue.md](nightly-on-the-queue.md)), and the nightly
 consolidated report imports it.
@@ -542,12 +547,11 @@ otherwise `vllm` is only preferred for the `*-dcgpu` families and
 
 ## Triggers
 
-The GPU jobs (in `e2e-selfhosted.yml`) run automatically on `push` (all lanes
-but the queue lane `e2e-gpu-queue`, which runs on `pull_request` only),
+The GPU jobs (in `e2e-selfhosted.yml`) run automatically on `push` (every lane),
 `pull_request` (all lanes but `e2e-gpu-strix-ubuntu`), and
-`merge_group` (the Windows Strix Halo and WSL2 lanes only: Strix Ubuntu
-is not required for merging and so is skipped in the merge queue rather
-than hung at its cap after its PR has merged) when the workflow's own `changes` job's
+`merge_group` (the Windows Strix Halo and WSL2 lanes only: the queue lane and
+Strix Ubuntu are not required for merging and so are skipped in the merge queue
+rather than left running after its PR has merged) when the workflow's own `changes` job's
 `serve` path filter is `true`. That job classifies paths
 through the [classify-changes](../.github/actions/classify-changes/action.yml)
 action that `ci.yml`'s `changes` job uses too, so both workflows read one
@@ -561,7 +565,8 @@ before a change lands is the per-PR canary (`serve-05`), which runs when the
 `serve` filter matches. **The merge queue has no native Linux GPU lane**: the
 queue lane and Strix Ubuntu both skip `merge_group`, so it runs only Windows Strix and
 WSL2. `push` fires on `main` and on any `release/**` branch, so pushing to a
-release branch runs the full self-hosted matrix (every Strix Halo lane) ahead of
+release branch runs the full self-hosted matrix (every Strix Halo lane) and the
+queue lane ahead of
 cutting the `v*` tag that `release.yml` builds/publishes from — this is the
 release-candidate regression gate; `pull_request` fires against any base
 branch. Merging or closing a pull request also starts a run (`closed` is a
@@ -603,8 +608,8 @@ plus broad-dependency safety nets), **not** a blanket `**/*.rs`. So a Rust chang
 that cannot affect serving — e.g. a dashboard-only or unrelated-crate PR — skips
 the heavy GPU matrix, while compile coverage for every crate still runs on
 `ci.yml`'s always-on build/test lanes. Off `pull_request` (push/merge_group) the
-filter is forced `true`, so the full matrix (minus the queue lane, and minus
-Strix Ubuntu in the merge queue) always runs there. It is also forced `true` on a pull
+filter is forced `true`, so the full matrix (minus the queue lane and Strix
+Ubuntu in the merge queue) always runs there. It is also forced `true` on a pull
 request that changes a file that neither a category of the action nor its
 `inert` list (files no gated job reads, such as the issue templates) names, so
 a new kind of file runs the matrix until it is classified. Unlike the
@@ -623,18 +628,20 @@ compensating for the hosted gate).
 They can also be triggered manually via `e2e-selfhosted.yml`'s
 `workflow_dispatch`, independent of the `serve` gate, with these inputs:
 
-- `platform` (choice: `all`, `strix-ubuntu`, `strix-windows`,
-  `strix-wsl`) — which self-hosted job(s) to run. `strix-ubuntu`
-  maps to `e2e-gpu-strix-ubuntu`, `strix-windows` to
+- `platform` (choice: `all`, `gfx942-queue`, `strix-ubuntu`, `strix-windows`,
+  `strix-wsl`) — which job(s) to run. `gfx942-queue` maps to the queue lane
+  `e2e-gpu-queue`, `strix-ubuntu`
+  to `e2e-gpu-strix-ubuntu`, `strix-windows` to
   `e2e-gpu-strix-windows`, and `strix-wsl` to `e2e-wsl`. (The mock lane has its own `platform` input on `ci.yml`; it
   is not part of this workflow.)
 - `name_filter` (string) — a scenario-name regex forwarded to the cucumber
   harness (`cargo xtask e2e -- --name <regex>`) so a dispatch can run a
   single scenario instead of the full suite. Empty runs everything applicable
-  to the selected platform(s).
+  to the selected platform(s). The queue lane does not take it.
 - `include_nightly` (boolean, default `false`) — opts a dispatch into
   `@nightly`-tagged scenarios (e.g. large-model serves, cold installs) that
-  are otherwise skipped on a normal push/PR run to keep it fast.
+  are otherwise skipped on a normal push/PR run to keep it fast. The queue lane
+  does not take it either.
 
 Dispatch the GPU lanes with, e.g.:
 
