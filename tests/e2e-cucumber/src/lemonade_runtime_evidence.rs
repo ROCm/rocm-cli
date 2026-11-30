@@ -26,6 +26,11 @@
 //! directory. All of it is read after the install under test has run, so it
 //! shows the state that install left, not the one it found.
 //!
+//! Every listing and every group of files read here is bounded by a count (the
+//! constants below), the bound counts everything it examines, `Err` items
+//! included, and each one says in a row when it left something out. There is no
+//! wall-clock deadline: it runs once, over a local tree.
+//!
 //! Never panics: it only runs while a scenario failure is being reported, and a
 //! second panic would replace that report.
 
@@ -53,18 +58,38 @@ const MAX_TREE_DEPTH: usize = 4;
 /// Most directories named in the whole tree; the rest are counted.
 const MAX_TREE_DIRECTORIES: usize = 100;
 /// Most files, links and other entries named in the whole tree, the always-listed
-/// names aside; the rest are counted.
+/// names within their own caps aside; the rest are counted.
 const MAX_TREE_FILES: usize = 300;
 /// Most files, links and other entries of one directory named, the always-listed
-/// names aside; the rest are counted.
+/// names within their own caps aside; the rest are counted.
 const MAX_FILES_PER_DIRECTORY: usize = 40;
-/// Most entries read from one directory before the rest are left unread.
+/// Most entries examined in one directory, `Err` items included, before the rest
+/// are left unread. Every listing in this module (the tree's directories, the
+/// `rocm*` build directories under `bin/llamacpp` and the runtime directory the
+/// records are looked for in) is held to it by [`read_bounded`].
 const MAX_ENTRIES_READ_PER_DIRECTORY: usize = 2000;
-/// Names that start with one of these are listed whatever the file caps, and do
-/// not use them up: the server binary the engine looks for
+/// Most always-listed names (see [`is_always_listed`]) one directory of the tree
+/// lists outside the file caps. A real build directory holds one server binary and
+/// one build marker; the room above that is for a leftover or a `.exe` beside it.
+const MAX_ALWAYS_LISTED_PER_DIRECTORY: usize = 10;
+/// Most always-listed names the whole tree lists outside the file caps. Past
+/// either always-listed cap a name is an ordinary entry and counts against
+/// [`MAX_FILES_PER_DIRECTORY`] and [`MAX_TREE_FILES`] like any other.
+const MAX_ALWAYS_LISTED_IN_TREE: usize = 100;
+/// Most `rocm*` build directories under `bin/llamacpp` whose `version.txt` is
+/// read; the rest are counted.
+const MAX_VERSION_FILES: usize = 20;
+/// Most `.rocm-cli-*.json*` records read and attached; the rest are counted.
+const MAX_RECORDS: usize = 20;
+/// Names that start with one of these are listed whatever the file caps, up to
+/// the always-listed caps: the server binary the engine looks for
 /// (`find_llama_server_binary_for_backend` in `engines/lemonade`'s
 /// `llamacpp_backend.rs`, by its `llama-server` name, `.exe` suffix included) and
-/// the `version.txt` build marker this module already prints.
+/// the `version.txt` build marker this module already prints. The engine builds
+/// its name with `platform_binary_name` in `install.rs`, which is not public, and
+/// this crate does not depend on the engine crates, so the literal is repeated
+/// here (as `lemonade_backend.rs` and `lemonade_diagnostics.rs` each repeat it)
+/// and nothing ties it to the engine's.
 const ALWAYS_LISTED_PREFIXES: [&str; 2] = ["llama-server", "version.txt"];
 /// Where the evidence is archived, under the suite's results directory.
 const ARCHIVE_SUBDIR: &str = "lemonade-runtime-evidence";
@@ -143,9 +168,10 @@ async fn lemonade_backends(runtime_dir: &Path, timeout: Duration) -> String {
     report
 }
 
-/// `resources/backend_versions.json`, every `bin/llamacpp/rocm*/version.txt`,
-/// the tree under `bin/llamacpp`, the `.rocm-cli-*.json` records and
-/// `install-lemond.log`, each named by its path whether or not it exists.
+/// `resources/backend_versions.json`, every `bin/llamacpp/rocm*/version.txt`
+/// (up to [`MAX_VERSION_FILES`]), the tree under `bin/llamacpp`, the
+/// `.rocm-cli-*.json` records and `install-lemond.log`, each named by its path
+/// whether or not it exists.
 fn files(runtime_dir: &Path) -> String {
     let mut report = String::new();
     section(
@@ -162,10 +188,12 @@ fn files(runtime_dir: &Path) -> String {
             );
         }
         Ok(entries) => {
-            let mut dirs: Vec<_> = entries
-                .filter_map(Result::ok)
+            let read = read_bounded(entries, MAX_ENTRIES_READ_PER_DIRECTORY);
+            let mut dirs: Vec<_> = read
+                .items
+                .iter()
                 .filter(|entry| entry.file_name().to_string_lossy().starts_with("rocm"))
-                .map(|entry| entry.path())
+                .map(std::fs::DirEntry::path)
                 .collect();
             dirs.sort();
             if dirs.is_empty() {
@@ -175,15 +203,86 @@ fn files(runtime_dir: &Path) -> String {
                     llamacpp.display()
                 );
             }
-            for dir in dirs {
+            let left_out = dirs.len().saturating_sub(MAX_VERSION_FILES);
+            for dir in dirs.iter().take(MAX_VERSION_FILES) {
                 section(&mut report, &dir.join("version.txt"));
             }
+            if left_out > 0 {
+                let _ = writeln!(
+                    report,
+                    "== {}/rocm* ==\n<{left_out} more directories not read>\n",
+                    llamacpp.display()
+                );
+            }
+            report.push_str(&read.notes(&llamacpp));
         }
     }
     report.push_str(&llamacpp_tree(runtime_dir));
     report.push_str(&records(runtime_dir));
     section(&mut report, &runtime_dir.join("install-lemond.log"));
     report
+}
+
+/// What [`read_bounded`] took from a directory listing.
+struct Bounded<T> {
+    items: Vec<T>,
+    /// Items that were `Err`: counted toward the bound, and not in `items`.
+    unreadable: usize,
+    /// The listing had more items than the bound, and the rest were not looked at.
+    cut_off: bool,
+}
+
+impl<T> Bounded<T> {
+    /// Rows saying what the bound left out of `dir`'s listing, if anything. They
+    /// are one row each so that no silent drop of an `Err` item or of the tail of
+    /// a long listing is possible.
+    fn notes(&self, dir: &Path) -> String {
+        let mut notes = String::new();
+        if self.unreadable > 0 {
+            let _ = writeln!(
+                notes,
+                "== {} ==\n<{} entries could not be read>\n",
+                dir.display(),
+                self.unreadable
+            );
+        }
+        if self.cut_off {
+            let _ = writeln!(
+                notes,
+                "== {} ==\n<only the first {MAX_ENTRIES_READ_PER_DIRECTORY} entries were read>\n",
+                dir.display()
+            );
+        }
+        notes
+    }
+}
+
+/// At most `limit` items of `listing`, every one of them counted whether it is
+/// `Ok` or `Err`. An error that does not advance the count would let a listing
+/// that keeps failing run the loop to the end of the directory, which is the stall
+/// a bound exists to prevent (`Search::visit` in `lemonade_diagnostics.rs` counts
+/// the same way). Whether an item beyond `limit` exists is learned by asking the
+/// iterator for it, so exactly `limit` items is not a cut-off.
+fn read_bounded<T>(
+    listing: impl IntoIterator<Item = std::io::Result<T>>,
+    limit: usize,
+) -> Bounded<T> {
+    let mut read = Bounded {
+        items: Vec::new(),
+        unreadable: 0,
+        cut_off: false,
+    };
+    for (examined, item) in listing.into_iter().enumerate() {
+        if examined >= limit {
+            read.cut_off = true;
+            break;
+        }
+        match item {
+            Ok(item) => read.items.push(item),
+            Err(_) => read.unreadable += 1,
+        }
+    }
+    read
 }
 
 /// What is on disk under `bin/llamacpp`, one row per entry: its path from there,
@@ -195,12 +294,33 @@ fn files(runtime_dir: &Path) -> String {
 /// [`MAX_TREE_DIRECTORIES`] directories and [`MAX_TREE_FILES`] other entries in
 /// all, and [`MAX_FILES_PER_DIRECTORY`] other entries per directory, each with
 /// how many; [`MAX_TREE_DEPTH`] levels and [`MAX_ENTRIES_READ_PER_DIRECTORY`]
-/// reads per directory, each with that it did, not how many. The names in
-/// [`ALWAYS_LISTED_PREFIXES`] are exempt from the file caps.
+/// items examined per directory, each with that it did, not how many. The names
+/// in [`ALWAYS_LISTED_PREFIXES`] are listed outside the file caps, up to
+/// [`MAX_ALWAYS_LISTED_PER_DIRECTORY`] per directory and
+/// [`MAX_ALWAYS_LISTED_IN_TREE`] in all, and past those count as ordinary files.
+/// An entry whose kind or metadata cannot be read is a file for the caps and
+/// says so in its row.
 fn llamacpp_tree(runtime_dir: &Path) -> String {
+    tree_with(
+        runtime_dir,
+        std::fs::DirEntry::file_type,
+        std::fs::DirEntry::metadata,
+    )
+}
+
+/// The stat calls a [`Tree`] makes on an entry, taken as arguments so that a test
+/// can make one fail: the standard library gives no way to make a real entry
+/// fail either.
+type FileTypeOf = fn(&std::fs::DirEntry) -> std::io::Result<std::fs::FileType>;
+type MetadataOf = fn(&std::fs::DirEntry) -> std::io::Result<std::fs::Metadata>;
+
+fn tree_with(runtime_dir: &Path, file_type_of: FileTypeOf, metadata_of: MetadataOf) -> String {
     let root = runtime_dir.join("bin").join("llamacpp");
     let mut tree = Tree {
+        file_type_of,
+        metadata_of,
         files_listed: 0,
+        always_listed: 0,
         directories_listed: 0,
         report: format!(
             "== {} (tree, up to depth {MAX_TREE_DEPTH}) ==\n",
@@ -214,10 +334,22 @@ fn llamacpp_tree(runtime_dir: &Path) -> String {
     tree.report
 }
 
+/// Whether `name` is one of the entries kept visible past the file caps.
+fn is_always_listed(name: &str) -> bool {
+    ALWAYS_LISTED_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// The state [`llamacpp_tree`] carries down the walk.
 struct Tree {
-    /// Files, links and other entries named so far, the always-listed ones not counted.
+    file_type_of: FileTypeOf,
+    metadata_of: MetadataOf,
+    /// Files, links and other entries named so far, the always-listed ones within
+    /// their caps not counted.
     files_listed: usize,
+    /// Always-listed entries named so far outside the file caps.
+    always_listed: usize,
     /// Directories named so far.
     directories_listed: usize,
     report: String,
@@ -227,35 +359,19 @@ impl Tree {
     /// One level. `Err` is only for the directory it was asked to list; an entry
     /// that cannot be read is counted or written as such and the walk goes on.
     fn walk(&mut self, dir: &Path, shown_as: &Path, depth: usize) -> std::io::Result<()> {
-        let mut names = Vec::new();
-        let mut unreadable = 0_usize;
-        let mut unread_rest = false;
-        for entry in std::fs::read_dir(dir)? {
-            if names.len() >= MAX_ENTRIES_READ_PER_DIRECTORY {
-                unread_rest = true;
-                break;
-            }
-            match entry {
-                Ok(entry) => names.push(entry.file_name()),
-                Err(_) => unreadable += 1,
-            }
-        }
-        names.sort();
+        let read = read_bounded(std::fs::read_dir(dir)?, MAX_ENTRIES_READ_PER_DIRECTORY);
+        let mut entries = read.items;
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         let mut files_here = 0_usize;
+        let mut always_here = 0_usize;
         let mut files_skipped = 0_usize;
         let mut directories_skipped = 0_usize;
-        for name in names {
-            let path = dir.join(&name);
+        for entry in entries {
+            let name = entry.file_name();
+            let path = entry.path();
             let shown = shown_as.join(&name);
-            let metadata = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    let _ = writeln!(self.report, "{}  <cannot stat: {error}>", shown.display());
-                    continue;
-                }
-            };
-            let file_type = metadata.file_type();
-            if file_type.is_dir() {
+            let file_type = (self.file_type_of)(&entry);
+            if file_type.as_ref().is_ok_and(std::fs::FileType::is_dir) {
                 if self.directories_listed >= MAX_TREE_DIRECTORIES {
                     directories_skipped += 1;
                     continue;
@@ -272,34 +388,20 @@ impl Tree {
                 }
                 continue;
             }
-            let always = ALWAYS_LISTED_PREFIXES
-                .iter()
-                .any(|prefix| name.to_string_lossy().starts_with(prefix));
-            if !always {
-                if files_here >= MAX_FILES_PER_DIRECTORY || self.files_listed >= MAX_TREE_FILES {
-                    files_skipped += 1;
-                    continue;
-                }
+            if is_always_listed(&name.to_string_lossy())
+                && always_here < MAX_ALWAYS_LISTED_PER_DIRECTORY
+                && self.always_listed < MAX_ALWAYS_LISTED_IN_TREE
+            {
+                always_here += 1;
+                self.always_listed += 1;
+            } else if files_here >= MAX_FILES_PER_DIRECTORY || self.files_listed >= MAX_TREE_FILES {
+                files_skipped += 1;
+                continue;
+            } else {
                 files_here += 1;
                 self.files_listed += 1;
             }
-            if file_type.is_file() {
-                let _ = writeln!(
-                    self.report,
-                    "{}  file  {} bytes{}",
-                    shown.display(),
-                    metadata.len(),
-                    mode_suffix(&metadata)
-                );
-            } else if file_type.is_symlink() {
-                let target = std::fs::read_link(&path).map_or_else(
-                    |error| format!("<unreadable: {error}>"),
-                    |target| target.display().to_string(),
-                );
-                let _ = writeln!(self.report, "{}  link -> {target}", shown.display());
-            } else {
-                let _ = writeln!(self.report, "{}  other", shown.display());
-            }
+            self.list_file(&entry, &file_type, &shown);
         }
         let label = if shown_as.as_os_str().is_empty() {
             ".".to_owned()
@@ -309,19 +411,61 @@ impl Tree {
         for (count, what) in [
             (files_skipped, "more files not listed"),
             (directories_skipped, "more directories not listed"),
-            (unreadable, "entries could not be read"),
+            (read.unreadable, "entries could not be read"),
         ] {
             if count > 0 {
                 let _ = writeln!(self.report, "{label}  <{count} {what}>");
             }
         }
-        if unread_rest {
+        if read.cut_off {
             let _ = writeln!(
                 self.report,
                 "{label}  <only the first {MAX_ENTRIES_READ_PER_DIRECTORY} entries were read>"
             );
         }
         Ok(())
+    }
+
+    /// The row of one file, link or other entry that the caps let through. Its
+    /// metadata is read here, only for a file that gets a row, and not for every
+    /// name of the directory; the kind of each name comes from the directory entry
+    /// (`DirEntry::file_type`), which costs no extra system call on Windows and
+    /// most Unix platforms.
+    fn list_file(
+        &mut self,
+        entry: &std::fs::DirEntry,
+        file_type: &std::io::Result<std::fs::FileType>,
+        shown: &Path,
+    ) {
+        let shown = shown.display();
+        match file_type {
+            Err(error) => {
+                let _ = writeln!(self.report, "{shown}  <cannot stat: {error}>");
+            }
+            Ok(file_type) if file_type.is_file() => match (self.metadata_of)(entry) {
+                Ok(metadata) => {
+                    let _ = writeln!(
+                        self.report,
+                        "{shown}  file  {} bytes{}",
+                        metadata.len(),
+                        mode_suffix(&metadata)
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(self.report, "{shown}  <cannot stat: {error}>");
+                }
+            },
+            Ok(file_type) if file_type.is_symlink() => {
+                let target = std::fs::read_link(entry.path()).map_or_else(
+                    |error| format!("<unreadable: {error}>"),
+                    |target| target.display().to_string(),
+                );
+                let _ = writeln!(self.report, "{shown}  link -> {target}");
+            }
+            Ok(_) => {
+                let _ = writeln!(self.report, "{shown}  other");
+            }
+        }
     }
 }
 
@@ -336,11 +480,13 @@ const fn mode_suffix(_metadata: &std::fs::Metadata) -> String {
     String::new()
 }
 
-/// Every file directly under `runtime_dir` whose name starts `.rocm-cli-` and
-/// holds `.json`: the records the engine keeps there between installs (a failed
-/// alignment writes `.rocm-cli-alignment-failed.json`, which the steps in
+/// Up to [`MAX_RECORDS`] of the files directly under `runtime_dir` whose name
+/// starts `.rocm-cli-` and holds `.json`, in name order: the records the engine
+/// keeps there between installs (a failed alignment writes
+/// `.rocm-cli-alignment-failed.json`, which the steps in
 /// `tests/e2e-cucumber/tests/e2e/lemonade_install_steps.rs` hard-code as
-/// `ALIGNMENT_FAILURE_RECORD`).
+/// `ALIGNMENT_FAILURE_RECORD`). The rest are counted in a row, and the listing of
+/// `runtime_dir` is bounded like every other ([`read_bounded`]).
 /// The pattern is wider than that one name on purpose: a record renamed or added
 /// by the engine is still attached, and so is a temporary file a crashed atomic
 /// write left beside one (`rocm-core`'s `write_file_atomically`, in
@@ -348,29 +494,25 @@ const fn mode_suffix(_metadata: &std::fs::Metadata) -> String {
 /// anything else that is not a regular file is named and not opened (see
 /// [`read_clamped`]).
 fn records(runtime_dir: &Path) -> String {
-    let mut found = Vec::new();
-    let mut unreadable = 0_usize;
-    match std::fs::read_dir(runtime_dir) {
-        Ok(entries) => {
-            for entry in entries {
-                match entry {
-                    Ok(entry) => {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if name.starts_with(".rocm-cli-") && name.contains(".json") {
-                            found.push(entry.path());
-                        }
-                    }
-                    Err(_) => unreadable += 1,
-                }
-            }
-        }
+    let entries = match std::fs::read_dir(runtime_dir) {
+        Ok(entries) => entries,
         Err(error) => {
             return format!(
                 "== {} (records) ==\n<cannot list: {error}>\n\n",
                 runtime_dir.display()
             );
         }
-    }
+    };
+    let read = read_bounded(entries, MAX_ENTRIES_READ_PER_DIRECTORY);
+    let mut found: Vec<_> = read
+        .items
+        .iter()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(".rocm-cli-") && name.contains(".json")
+        })
+        .map(std::fs::DirEntry::path)
+        .collect();
     found.sort();
     let mut report = String::new();
     if found.is_empty() {
@@ -380,16 +522,18 @@ fn records(runtime_dir: &Path) -> String {
             runtime_dir.join(".rocm-cli-*.json*").display()
         );
     }
-    for path in found {
-        section(&mut report, &path);
+    let left_out = found.len().saturating_sub(MAX_RECORDS);
+    for path in found.iter().take(MAX_RECORDS) {
+        section(&mut report, path);
     }
-    if unreadable > 0 {
+    if left_out > 0 {
         let _ = writeln!(
             report,
-            "== {} ==\n<{unreadable} entries could not be read>\n",
-            runtime_dir.display()
+            "== {} ==\n<{left_out} more records not read>\n",
+            runtime_dir.join(".rocm-cli-*.json*").display()
         );
     }
+    report.push_str(&read.notes(runtime_dir));
     report
 }
 
@@ -825,6 +969,301 @@ mod tests {
             report.contains("not a regular file: not opened (other)"),
             "{report}"
         );
+    }
+
+    /// An `Err` item is an item read: a listing that keeps failing stops at the
+    /// bound like one that keeps succeeding, instead of running to its end. The
+    /// iterator is made of errors alone, which the standard library cannot make a
+    /// real `read_dir` yield.
+    #[test]
+    fn errors_count_toward_the_entries_read_bound() {
+        let errors = (0..MAX_ENTRIES_READ_PER_DIRECTORY + 500)
+            .map(|_| Err::<u8, _>(std::io::Error::other("injected")));
+        let read = read_bounded(errors, MAX_ENTRIES_READ_PER_DIRECTORY);
+        assert_eq!(read.unreadable, MAX_ENTRIES_READ_PER_DIRECTORY);
+        assert!(read.items.is_empty());
+        assert!(read.cut_off);
+    }
+
+    /// Successes and errors share the one bound, and the notes say both.
+    #[test]
+    fn successes_and_errors_share_the_entries_read_bound() {
+        let limit = 10;
+        let mixed = (0..limit + 5).map(|index| {
+            if index % 2 == 0 {
+                Ok(index)
+            } else {
+                Err(std::io::Error::other("injected"))
+            }
+        });
+        let read = read_bounded(mixed, limit);
+        assert_eq!(read.items, vec![0, 2, 4, 6, 8]);
+        assert_eq!(read.unreadable, 5);
+        assert!(read.cut_off);
+        let notes = read.notes(Path::new("somewhere"));
+        assert!(notes.contains("<5 entries could not be read>"), "{notes}");
+        assert!(
+            notes.contains(&format!(
+                "<only the first {MAX_ENTRIES_READ_PER_DIRECTORY} entries were read>"
+            )),
+            "{notes}"
+        );
+    }
+
+    /// Exactly the bound's worth of errors is not a cut-off.
+    #[test]
+    fn exactly_the_bound_of_errors_is_not_a_cut_off() {
+        let errors = (0..MAX_ENTRIES_READ_PER_DIRECTORY)
+            .map(|_| Err::<u8, _>(std::io::Error::other("injected")));
+        let read = read_bounded(errors, MAX_ENTRIES_READ_PER_DIRECTORY);
+        assert_eq!(read.unreadable, MAX_ENTRIES_READ_PER_DIRECTORY);
+        assert!(!read.cut_off);
+        assert!(
+            read.notes(Path::new("somewhere"))
+                .contains("could not be read")
+        );
+        assert!(
+            !read
+                .notes(Path::new("somewhere"))
+                .contains("entries were read")
+        );
+    }
+
+    fn failing_file_type(entry: &std::fs::DirEntry) -> std::io::Result<std::fs::FileType> {
+        if entry.file_name().to_string_lossy().starts_with("bad") {
+            Err(std::io::Error::other("injected kind failure"))
+        } else {
+            entry.file_type()
+        }
+    }
+
+    fn failing_metadata(entry: &std::fs::DirEntry) -> std::io::Result<std::fs::Metadata> {
+        if entry.file_name().to_string_lossy().starts_with("bad") {
+            Err(std::io::Error::other("injected stat failure"))
+        } else {
+            entry.metadata()
+        }
+    }
+
+    /// An entry whose kind cannot be read is a file for the caps: past the
+    /// per-directory cap its rows are counted and not written, so a directory of
+    /// failing entries cannot write a row per entry. The server binary still
+    /// shows, failing or not.
+    #[test]
+    fn entries_whose_kind_cannot_be_read_count_toward_the_file_cap() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..(MAX_FILES_PER_DIRECTORY + 7) {
+            write(
+                root.path(),
+                &format!("bin/llamacpp/rocm-stable/bad{index:04}"),
+                "x",
+            );
+        }
+        write(root.path(), "bin/llamacpp/rocm-stable/llama-server", "bin");
+        let tree = tree_with(root.path(), failing_file_type, std::fs::DirEntry::metadata);
+        assert_eq!(
+            tree.matches("  <cannot stat: injected kind failure>")
+                .count(),
+            MAX_FILES_PER_DIRECTORY,
+            "{tree}"
+        );
+        assert!(
+            tree.contains("rocm-stable  <7 more files not listed>"),
+            "{tree}"
+        );
+        assert!(tree.contains("llama-server  file  3 bytes"), "{tree}");
+        let server_failing = tree_with(
+            root.path(),
+            |entry| {
+                if entry.file_name() == "llama-server" {
+                    Err(std::io::Error::other("injected kind failure"))
+                } else {
+                    entry.file_type()
+                }
+            },
+            std::fs::DirEntry::metadata,
+        );
+        assert!(
+            server_failing.contains("llama-server  <cannot stat: injected kind failure>"),
+            "{server_failing}"
+        );
+    }
+
+    /// The same for a file whose metadata cannot be read once it is to be listed.
+    #[test]
+    fn files_whose_metadata_cannot_be_read_count_toward_the_file_cap() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..(MAX_FILES_PER_DIRECTORY + 7) {
+            write(
+                root.path(),
+                &format!("bin/llamacpp/rocm-stable/bad{index:04}"),
+                "x",
+            );
+        }
+        let tree = tree_with(root.path(), std::fs::DirEntry::file_type, failing_metadata);
+        assert_eq!(
+            tree.matches("  <cannot stat: injected stat failure>")
+                .count(),
+            MAX_FILES_PER_DIRECTORY,
+            "{tree}"
+        );
+        assert!(
+            tree.contains("rocm-stable  <7 more files not listed>"),
+            "{tree}"
+        );
+    }
+
+    /// Many entries named like the server binary are not unbounded: a directory
+    /// lists [`MAX_ALWAYS_LISTED_PER_DIRECTORY`] of them outside the file cap, and
+    /// the rest are ordinary files that the cap counts.
+    #[test]
+    fn always_listed_names_are_capped_per_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let total = MAX_ALWAYS_LISTED_PER_DIRECTORY + MAX_FILES_PER_DIRECTORY + 10;
+        for index in 0..total {
+            write(
+                root.path(),
+                &format!("bin/llamacpp/rocm-stable/llama-server.{index:04}"),
+                "x",
+            );
+        }
+        let tree = llamacpp_tree(root.path());
+        assert_eq!(
+            tree.matches("llama-server.").count(),
+            MAX_ALWAYS_LISTED_PER_DIRECTORY + MAX_FILES_PER_DIRECTORY,
+            "{tree}"
+        );
+        assert!(
+            tree.contains("rocm-stable  <10 more files not listed>"),
+            "{tree}"
+        );
+    }
+
+    /// The always-listed names of the whole tree are capped too: once the file cap
+    /// of the tree is spent, the names past [`MAX_ALWAYS_LISTED_IN_TREE`] are
+    /// counted and not written.
+    #[test]
+    fn always_listed_names_are_capped_across_the_tree() {
+        let root = tempfile::tempdir().unwrap();
+        // Eight directories of 40 libraries spend the tree's 300-file cap.
+        for dir in 0..8 {
+            for lib in 0..MAX_FILES_PER_DIRECTORY {
+                write(
+                    root.path(),
+                    &format!("bin/llamacpp/a{dir}/lib{lib:04}.so"),
+                    "x",
+                );
+            }
+        }
+        // Eleven directories of ten server-named files: the first ten directories
+        // use the tree's 100, the eleventh finds them spent.
+        let full_directories = MAX_ALWAYS_LISTED_IN_TREE / MAX_ALWAYS_LISTED_PER_DIRECTORY;
+        for dir in 0..=full_directories {
+            for index in 0..MAX_ALWAYS_LISTED_PER_DIRECTORY {
+                write(
+                    root.path(),
+                    &format!("bin/llamacpp/z{dir:02}/llama-server.{index}"),
+                    "x",
+                );
+            }
+        }
+        let tree = llamacpp_tree(root.path());
+        assert_eq!(
+            tree.matches("llama-server.").count(),
+            MAX_ALWAYS_LISTED_IN_TREE,
+            "{tree}"
+        );
+        assert_eq!(
+            tree.matches(&format!(
+                "z{full_directories:02}  <{MAX_ALWAYS_LISTED_PER_DIRECTORY} more files not listed>"
+            ))
+            .count(),
+            1,
+            "{tree}"
+        );
+    }
+
+    /// Records past the cap are counted, not read, and the cut is in a row.
+    #[test]
+    fn records_past_the_cap_are_counted_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..(MAX_RECORDS + 10) {
+            write(
+                root.path(),
+                &format!(".rocm-cli-r{index:02}.json"),
+                &format!("body-{index:02}"),
+            );
+        }
+        let report = records(root.path());
+        assert_eq!(report.matches("body-").count(), MAX_RECORDS, "{report}");
+        let last_read = format!("body-{:02}", MAX_RECORDS - 1);
+        let first_unread = format!("body-{MAX_RECORDS:02}");
+        assert!(report.contains(&last_read), "{report}");
+        assert!(!report.contains(&first_unread), "{report}");
+        assert!(report.contains("<10 more records not read>"), "{report}");
+    }
+
+    /// Exactly the cap of records is not a cut-off.
+    #[test]
+    fn exactly_the_cap_of_records_says_nothing_about_a_cut_off() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..MAX_RECORDS {
+            write(root.path(), &format!(".rocm-cli-r{index:02}.json"), "x");
+        }
+        assert!(!records(root.path()).contains("not read"));
+    }
+
+    /// The runtime directory is listed under the same entries-read bound as the
+    /// tree, and a cut says so.
+    #[test]
+    fn a_runtime_directory_with_more_entries_than_are_read_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..=MAX_ENTRIES_READ_PER_DIRECTORY {
+            write(root.path(), &format!("f{index:05}"), "");
+        }
+        let report = records(root.path());
+        assert!(
+            report.contains(&format!(
+                "<only the first {MAX_ENTRIES_READ_PER_DIRECTORY} entries were read>"
+            )),
+            "{report}"
+        );
+    }
+
+    /// The `rocm*` build directories are counted too: past the cap their version
+    /// files are not read, and the row says how many were left out.
+    #[test]
+    fn version_files_past_the_cap_are_counted_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..(MAX_VERSION_FILES + 5) {
+            write(
+                root.path(),
+                &format!("bin/llamacpp/rocm{index:02}/version.txt"),
+                &format!("build-{index:02}"),
+            );
+        }
+        let report = files(root.path());
+        assert_eq!(
+            report.matches("build-").count(),
+            MAX_VERSION_FILES,
+            "{report}"
+        );
+        let first_unread = format!("build-{MAX_VERSION_FILES:02}");
+        assert!(!report.contains(&first_unread), "{report}");
+        assert!(report.contains("<5 more directories not read>"), "{report}");
+    }
+
+    /// `bin/llamacpp` is listed twice, for the `rocm*` build directories and for
+    /// the tree, and a cut of its entries is announced by both.
+    #[test]
+    fn a_llamacpp_directory_with_more_entries_than_are_read_says_so_twice() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..=MAX_ENTRIES_READ_PER_DIRECTORY {
+            write(root.path(), &format!("bin/llamacpp/f{index:05}"), "");
+        }
+        let report = files(root.path());
+        let cut = format!("<only the first {MAX_ENTRIES_READ_PER_DIRECTORY} entries were read>");
+        assert_eq!(report.matches(&cut).count(), 2, "{report}");
     }
 
     #[test]
