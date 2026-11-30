@@ -412,7 +412,7 @@ pub fn draw_job_console(
     let hints = if running && !view.follow {
         format!("paused · Ctrl+C cancel · End to follow · {exit_hint} · wheel / PgUp·PgDn scroll")
     } else if running {
-        format!("{exit_hint} · Ctrl+C cancel · wheel / PgUp·PgDn scroll")
+        format!("Ctrl+C cancel · {exit_hint} · wheel / PgUp·PgDn scroll")
     } else {
         format!("{exit_hint} · wheel / PgUp·PgDn scroll")
     };
@@ -1126,7 +1126,10 @@ mod tests {
             out
         };
 
-        for cols in [70, 80, 100] {
+        // Down past where the exit prose stops fitting, which is the point of
+        // the ordering: a sweep that only covers widths where everything fits
+        // asserts nothing about truncation at all.
+        for cols in [30, 40, 50, 70, 80, 100] {
             for follow in [true, false] {
                 let out = render(follow, cols);
                 assert!(
@@ -1135,6 +1138,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_footer_describes_the_frame_that_was_drawn_not_the_offset_it_was_handed() {
+        // The two disagree exactly when the viewport grew while the reader was
+        // paused: `TailViewport` re-arms following and renders the tail, so a
+        // footer reading the incoming flag would say "paused" over a frame
+        // that is demonstrably tracking the newest line.
+        let s = streaming_job(100);
+        let job = s.job("j").unwrap();
+
+        let (out, frame) = render_console(job, u16::MAX, false);
+
+        assert!(frame.follow, "an offset past the bound re-arms following");
+        assert!(
+            !out.contains("paused"),
+            "the footer must describe the frame it drew: {out:?}"
+        );
     }
 
     #[test]

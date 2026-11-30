@@ -683,6 +683,56 @@ mod tests {
     }
 
     #[test]
+    fn re_running_a_job_in_place_resets_the_console_view_through_the_draw_path() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use rocm_dash_core::state::StateEvent;
+
+        // `sync_console_to_job` has its own tests, and they prove the function
+        // rather than that anything calls it — delete the one call in
+        // `draw_active_manager` and those stay green. This is the wiring: a
+        // manager re-running its job in place never touches `close_overlays`,
+        // so the draw path is the only thing that can notice.
+        let mut s = st();
+        s.logs_view = Some(crate::ui::logs_view::LogsViewState {
+            active_job: Some("examine".into()),
+            ..Default::default()
+        });
+        let start = || StateEvent::StartJob {
+            id: "examine".into(),
+            cmd: "rocm".into(),
+            args: vec!["examine".into()],
+        };
+        s.jobs.apply(start());
+        for i in 0..200 {
+            s.jobs.apply(StateEvent::JobLine {
+                id: "examine".into(),
+                line: format!("line {i}"),
+            });
+        }
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+        // Read the first run to the top and stay there — the offset the
+        // re-arm clause cannot rescue, because 0 is not past a bound of 0.
+        s.console_scroll = 0;
+        s.console_follow = false;
+
+        // The re-run: same id, same manager, no overlay close.
+        s.jobs.apply(StateEvent::JobDone {
+            id: "examine".into(),
+            code: 0,
+        });
+        s.jobs.apply(start());
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+
+        assert!(
+            s.console_follow,
+            "a re-run must follow its own output, not inherit the last run's pause"
+        );
+    }
+
+    #[test]
     fn a_window_too_small_to_draw_the_console_leaves_the_stored_view_alone() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
