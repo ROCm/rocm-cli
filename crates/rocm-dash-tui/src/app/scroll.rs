@@ -52,7 +52,10 @@ pub(crate) struct ScrollState {
 /// the scrollbar hit-testing to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TailViewport {
-    /// Content rows after wrapping. Also the scrollbar's content length.
+    /// Rows the content occupies in the renderer's own measure. That is after
+    /// wrapping for the chat transcript, and one row per output line for the
+    /// job console, which pans horizontally instead of wrapping. Also the
+    /// scrollbar's content length.
     pub(crate) rendered_rows: usize,
     /// Rows the viewport shows at once. Also the scrollbar's viewport length.
     pub(crate) viewport_rows: usize,
@@ -169,26 +172,35 @@ impl AppState {
         self.console_follow = true;
     }
 
-    /// Point the shared console view at `job_id`, resetting it when that is a
-    /// different job than the view was last showing.
+    /// Point the shared console view at a job run, resetting it when that is a
+    /// different run than the view was last showing.
     ///
     /// `close_overlays` resets the view when an overlay *opens*, which is not
-    /// the only time the console changes jobs: every manager re-runs its job
-    /// in place (Examine's `r`, the install and update retries) by reassigning
-    /// its own `active_job` without going near `close_overlays`. Keying the
-    /// reset on the job id instead catches those, and catches the next manager
-    /// that does the same thing without knowing it had to say so.
+    /// the only time the console changes what it is showing: every manager
+    /// re-runs its job in place (Examine's `r`, the install and update
+    /// retries) by reassigning its own `active_job` without going near
+    /// `close_overlays`.
     ///
-    /// Without it a console paused at the very top of a previous job stays
-    /// paused for the new one: the new buffer is empty, so the stored offset
+    /// Keyed on [`JobState::run`] rather than the id, because those re-runs
+    /// reuse a *stable* id — `EXAMINE_JOB` is the literal `"examine"` both
+    /// times — so an id comparison is equal across exactly the boundary where
+    /// the output ring was thrown away and replaced. `run` is the reducer's
+    /// per-start counter and is the only thing that differs.
+    ///
+    /// Without this, a console paused at the very top of a previous run stays
+    /// paused over the new one: the new buffer is empty, so the stored offset
     /// of 0 is not past the new bound of 0 and `TailViewport`'s re-arm clause
-    /// never fires — which is the original bug, in a console the user has
-    /// already scrolled once.
-    pub(crate) fn sync_console_to_job(&mut self, job_id: &str) {
-        if self.console_job.as_deref() == Some(job_id) {
+    /// never fires. That is the original bug, re-entered through a re-run —
+    /// and the top is one `Home` press away.
+    pub(crate) fn sync_console_to_job(&mut self, job_id: &str, run: u64) {
+        if self
+            .console_job
+            .as_ref()
+            .is_some_and(|(id, r)| id == job_id && *r == run)
+        {
             return;
         }
-        self.console_job = Some(job_id.to_owned());
+        self.console_job = Some((job_id.to_owned(), run));
         self.reset_console_view();
     }
 
@@ -503,18 +515,19 @@ mod tests {
     }
 
     #[test]
-    fn a_console_pointed_at_a_new_job_stops_carrying_the_old_ones_position() {
-        // Every manager re-runs its job in place by reassigning `active_job`,
-        // never through `close_overlays`, so this is the only thing standing
-        // between a re-run and the previous run's scroll position.
+    fn re_running_a_job_under_the_same_id_stops_carrying_the_old_runs_position() {
+        // The case the job-id key cannot see, and the one that actually
+        // happens: Examine's `r`, and the install and update retries, all
+        // re-run under a stable literal id, so the id is equal across exactly
+        // the boundary where the output ring was replaced.
         //
-        // The top of the buffer is the case that matters: at any other offset
-        // `TailViewport`'s re-arm clause would rescue it, because the stored
-        // offset is past the new job's bound of 0. At 0 it is not past it, so
-        // a paused console stays paused over a job that has printed nothing —
-        // the original bug, re-entered through a re-run.
+        // The top of the buffer is what makes it bite. At any other offset
+        // `TailViewport`'s re-arm clause rescues it, because the stored offset
+        // is past the new run's bound of 0; at 0 it is not past it, so a
+        // paused console stays paused over a run that has printed nothing.
+        // `Home` — which this change binds — puts a reader there in one press.
         let mut s = st();
-        s.sync_console_to_job("examine");
+        s.sync_console_to_job("examine", 1);
         s.console_max_scroll = 50;
         s.set_console_scroll(0);
         assert!(
@@ -522,26 +535,55 @@ mod tests {
             "fixture check: the reader paused at the top"
         );
 
-        s.sync_console_to_job("examine-rerun");
+        s.sync_console_to_job("examine", 2);
 
-        assert!(s.console_follow, "a different job starts following again");
+        assert!(s.console_follow, "a re-run starts following again");
         assert_eq!(s.console_max_scroll, 0, "and with no bound carried over");
     }
 
     #[test]
-    fn a_console_redrawn_for_the_same_job_keeps_the_readers_position() {
+    fn a_console_redrawn_for_the_same_run_keeps_the_readers_position() {
         // The other half: this runs on every frame, so resetting whenever it
-        // is called would wipe the reader's position sixty times a second and
-        // make scrolling back impossible.
+        // is called would wipe the reader's position on every repaint and make
+        // scrolling back impossible.
         let mut s = st();
-        s.sync_console_to_job("install");
+        s.sync_console_to_job("install-sdk", 7);
         s.console_max_scroll = 50;
         s.set_console_scroll(20);
 
-        s.sync_console_to_job("install");
+        s.sync_console_to_job("install-sdk", 7);
 
-        assert_eq!(s.console_scroll, 20, "the same job keeps its position");
+        assert_eq!(s.console_scroll, 20, "the same run keeps its position");
         assert!(!s.console_follow, "and stays paused");
+    }
+
+    #[test]
+    fn the_reducer_gives_every_run_of_a_stable_id_its_own_number() {
+        // What the test above stands on: `sync_console_to_job` can only tell
+        // two runs apart if the reducer numbers them apart, and both runs here
+        // carry the one id the managers reuse.
+        use rocm_dash_core::state::{State, StateEvent};
+        let mut jobs = State::default();
+        let start = || StateEvent::StartJob {
+            id: "examine".into(),
+            cmd: "rocm".into(),
+            args: vec!["examine".into()],
+        };
+        jobs.apply(start());
+        let first = jobs.job("examine").unwrap().run;
+        // A re-run only happens once the previous one finished: `StartJob` is
+        // deliberately a no-op against a job that is still running.
+        jobs.apply(StateEvent::JobDone {
+            id: "examine".into(),
+            code: 0,
+        });
+        jobs.apply(start());
+        let second = jobs.job("examine").unwrap().run;
+
+        assert_ne!(
+            first, second,
+            "two runs of one id must not share a run number"
+        );
     }
 
     #[test]

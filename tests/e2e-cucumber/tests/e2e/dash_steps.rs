@@ -4737,11 +4737,17 @@ async fn scroll_the_dialog_back(world: &mut E2eWorld) {
 
 #[then("the dialog is showing the beginning of the output")]
 async fn dialog_shows_the_beginning_of_the_output(world: &mut E2eWorld) {
-    let screen = session(world).screen_text();
-    assert!(
-        screen.contains(LOGS_OUTPUT_HEAD),
-        "the dialog should have stayed where the reader scrolled it:\n{screen}"
-    );
+    // Polls rather than reading once, symmetric with its sibling below: the
+    // keystrokes before it are raw writes that confirm nothing, so a single
+    // synchronous read races the redraw they provoke. The failure that would
+    // cause is a false alarm rather than a false pass, but a scenario that
+    // goes red on a loaded runner is one people learn to re-run.
+    session(world)
+        .wait_for_screen(LOGS_OUTPUT_HEAD, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the dialog should have stayed where the reader scrolled it: {e}")
+        });
 }
 
 #[when("the user scrolls the dialog to the end")]

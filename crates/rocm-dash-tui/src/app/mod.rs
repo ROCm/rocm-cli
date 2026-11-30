@@ -167,11 +167,12 @@ pub struct AppState {
     /// is where it opens — and false from the moment the user scrolls back,
     /// until they return to the bottom.
     pub console_follow: bool,
-    /// The job id the console view above currently describes, so a manager
-    /// that swaps its own `active_job` without reopening the overlay (a
-    /// re-run, a retry) gets a reset view rather than the previous job's
-    /// scroll position. Maintained by `sync_console_to_job`.
-    pub console_job: Option<String>,
+    /// The job id *and run* the console view above currently describes, so a
+    /// manager that swaps or restarts its own `active_job` without reopening
+    /// the overlay gets a reset view rather than the previous run's scroll
+    /// position. The run is what makes a re-run under a stable id (Examine's
+    /// `r`) count as a change. Maintained by `sync_console_to_job`.
+    pub console_job: Option<(String, u64)>,
     /// Monotonic UI repaint counter, incremented once per tick (~250ms). Drives
     /// frame-based animation (e.g. the job-console braille progress spinner)
     /// without threading a clock through the render path.

@@ -141,28 +141,30 @@ fn status_label(job: &JobState, theme: &Theme) -> (String, ratatui::style::Color
 /// Each bar's presence depends on the room the other left — a vertical bar
 /// narrows the body, which can push a wide line out of reach and bring the
 /// horizontal one in — so the two are resolved together rather than in draw
-/// order. Two passes settle it: a bar only ever shrinks the body, so the
-/// second pass can add a bar the first missed but can never remove one.
+/// order.
+///
+/// One pass reaches the fixed point, and that is a property worth stating
+/// rather than a loop worth writing. Starting from the full height, either the
+/// horizontal bar is absent — in which case the height never changed, so a
+/// second pass sees identical inputs — or it is present, in which case a
+/// second pass can only narrow the body further, and a narrower body cannot
+/// un-draw a horizontal bar. Either way the answer is already settled.
 fn body_rows(area: Rect, lines: usize, content_w: usize) -> u16 {
-    let mut rows = area.height;
-    for _ in 0..2 {
-        let vbody = Rect {
-            width: area.width
-                - u16::from(crate::ui::panel::vertical_bar_drawn(
-                    area,
-                    lines,
-                    rows as usize,
-                )),
-            ..area
-        };
-        rows = area.height
-            - u16::from(crate::ui::panel::horizontal_bar_drawn(
-                vbody,
-                content_w,
-                vbody.width as usize,
-            ));
-    }
-    rows
+    let vbody = Rect {
+        width: area.width
+            - u16::from(crate::ui::panel::vertical_bar_drawn(
+                area,
+                lines,
+                area.height as usize,
+            )),
+        ..area
+    };
+    area.height
+        - u16::from(crate::ui::panel::horizontal_bar_drawn(
+            vbody,
+            content_w,
+            vbody.width as usize,
+        ))
 }
 
 /// Where a console is scrolled to, and whether it is still chasing the tail.
@@ -572,6 +574,7 @@ mod tests {
         ];
         for (status, expected_label, expected_color) in cases {
             let job = JobState {
+                run: 1,
                 cmd: "x".into(),
                 args: Vec::new(),
                 status,

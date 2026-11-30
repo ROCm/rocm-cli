@@ -323,11 +323,12 @@ fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &
     // job console here, panned by the single `console_scroll`/`console_hscroll`
     // source. Centralized so the 13 managers don't each duplicate the branch.
     if let Some(job_id) = state.active_job_id().map(ToOwned::to_owned) {
-        // A manager can point its console at a different job without the
-        // overlay ever closing (a re-run, a retry), so the view is re-pointed
-        // here rather than only in `close_overlays`. Before the job is
-        // borrowed below, because this needs the state mutably.
-        state.sync_console_to_job(&job_id);
+        // A manager can point its console at a different job, or restart the
+        // same one, without the overlay ever closing — so the view is
+        // re-pointed here rather than only in `close_overlays`. Before the
+        // job is borrowed below, because this needs the state mutably.
+        let run = state.jobs.job(&job_id).map_or(0, |j| j.run);
+        state.sync_console_to_job(&job_id, run);
         let exit = state.console_exit();
         let scroll = job_console::ConsoleScroll {
             vertical: state.console_scroll,
@@ -710,7 +711,7 @@ mod tests {
         }
         // Claim the job first, so the resize is the only thing under test and
         // not the job-change reset.
-        s.sync_console_to_job("logs");
+        s.sync_console_to_job("logs", 1);
         s.console_max_scroll = 120;
         s.console_scroll = 40;
         s.console_follow = false;
