@@ -629,6 +629,13 @@ printed instead of it: a log with an allocator failure (see
 the readiness-timeout advice, even though the engine core also logs the wrapper
 after it.
 
+The deployment summary that `rocm serve` prints for a launch that is not ready
+carries the note in place of its generic "may still be loading" explanation,
+which tells the user the server may recover: a launch whose log says what it died
+of is not still loading. This holds for the memory note too. A `--wait` on a
+server an earlier `rocm serve` launched names no cause when it dies, because the
+note is attributed only to the invocation that launched the process.
+
 ## Tool calling
 
 The chat tab in the terminal user interface (TUI) attaches tool definitions to

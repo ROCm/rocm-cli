@@ -936,6 +936,9 @@ Expected result:
   during startup (`EngineCore failed to start`, `HSA_STATUS_ERROR_`, `GPU stall detected`,
   `hipErrorIllegalAddress`, `illegal memory access`) ends the wait within seconds,
   not at the timeout, and the failure names that log line instead of advising a longer timeout.
+  A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies.
+  When the not-ready deployment summary is printed for such a launch, it carries the same
+  note and does not also say the server "may still be loading".
 - The logs command shows the exact service failure or startup output.
 - The log views tell an empty log from one they could not show, and each view
   reads its own files, so check each separately. In a Linux or WSL shell,

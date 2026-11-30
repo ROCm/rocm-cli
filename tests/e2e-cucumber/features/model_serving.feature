@@ -1263,3 +1263,21 @@ Feature: Model serving
     When the user opens the interactive serve summary for that launch
     Then the deployment summary names the engine's fatal startup error
     And the deployment summary does not blame GPU memory
+    And the deployment summary does not say the server may still be loading
+
+  # The `--wait` half of serve-72. A `--wait` ends in the failure `died_during_wait`
+  # builds (`apps/rocm/src/service_launch/readiness.rs`), not in the summary, and
+  # the wording it drops for a fatal death (the readiness-timeout advice) is the
+  # content a user reads. Unlike serve-72 this runs the production launch with a
+  # real child: the build with `e2e-oom-fault-injection` swaps the managed engine
+  # for a stand-in that logs a GPU fault and the engine core giving up, then
+  # exits (`ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault`, the mode of the stand-in
+  # serve-65 arms with `1`). Only the log is planted; the wait, the settling and
+  # the sentence are the shipped code. The hook is absent from shipped binaries,
+  # so @requires-oom-fault-injection keeps this off the self-hosted lanes.
+  @id:serve-wait-fatal-startup-error-named @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-73 - A --wait whose engine died of a GPU fault during startup names the fault and does not advise a longer timeout
+    Given a managed vLLM engine will die of a GPU fault while it starts
+    When the user serves a model with --wait on that engine
+    Then the --wait failure names the engine's fatal startup error
+    And the --wait failure does not advise a longer readiness timeout

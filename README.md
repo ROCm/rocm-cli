@@ -1978,8 +1978,9 @@ of the two happened: a crash or a kill fails with an error pointing at the
 server's logs and leaves the record `failed`, while a deliberate `rocm services
 stop` reports that the server was stopped before it became ready and leaves it
 `stopped`. A vLLM engine that logs a fatal error while starting (the engine core
-failing to start, or a GPU fault: `HSA_STATUS_ERROR_*`, `GPU stall detected`,
-`hipErrorIllegalAddress` or an illegal memory access) ends the wait within seconds rather than at
+failing to start, or a GPU fault: a log line containing `EngineCore failed to start`,
+`HSA_STATUS_ERROR_`, `GPU stall detected`, `hipErrorIllegalAddress` or
+`illegal memory access`) ends the wait within seconds rather than at
 the timeout, and the failure names that line. Ctrl-C ends the wait and leaves the server starting
 in the background; a generated API key (public bind) is printed when the wait
 begins, so interrupting the wait does not lose it. It cannot be combined with `--foreground` or `--verbose`, and
@@ -2214,7 +2215,10 @@ instead of the memory note, never next to it: a log that carries an allocator
 failure gets the memory note, even though the engine core also logs `EngineCore
 failed to start` after it. Apart from the allocator failure, the conditions
 above apply to it too, and a `--wait` that ends on the server's death appends it
-to its failure like the memory note. The
+to its failure like the memory note, except when it was waiting on a server an
+earlier `rocm serve` launched: that death names no cause. A summary that carries
+this note, or the memory note, does not also say the server "may still be
+loading": a launch whose log says what it died of is not still loading. The
 [vLLM adapter page](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md)
 lists the lines.
 

@@ -2911,7 +2911,7 @@ stops after 45 seconds and a terminal at a stall or after 30 minutes), until the
 server answers or its engine gives up
 (vLLM and AIM stop after 5 minutes by default, see `ROCM_CLI_VLLM_READY_TIMEOUT_SECS`
 and `ROCM_CLI_AIM_READY_TIMEOUT_SECS`; a vLLM engine that logs a fatal error stops the wait at once,
-see `serve-72` for what the failure says and the unit test
+see `serve-72` (the summary) and `serve-73` (the `--wait` failure) for what the failure says and the unit test
 `a_fatal_engine_error_ends_the_readiness_wait_at_once` for the timing); either way an exit fails the command. `--wait` with `--verbose` is refused (`serve-43`); `--foreground` is refused
 by the argument parser, covered by a unit test. Run the log follow above from a
 second terminal to watch the download.
@@ -5605,17 +5605,30 @@ cargo test -p rocm --bin rocm an_apostrophe_in_the_failing_line_cannot_break_out
 cargo test -p rocm --bin rocm control_bytes_from_the_log_never_reach_the_printed_command
 ```
 
-The gate that decides whether the note is appended at all:
+The gate that decides whether a cause (the memory note or the fatal-error note)
+is read from the log at all:
 
 ```bash
-cargo test -p rocm --bin rocm append_oom_serve_note_
+cargo test -p rocm --bin rocm launch_ended_cause_
 ```
 
-`append_oom_serve_note_ignores_an_already_running_services_log` is the only
+`launch_ended_cause_ignores_an_already_running_services_log` is the only
 check that discriminates the `already_running` clause of that gate: it passes a
 log path that *does* contain an OOM signature together with
 `already_running: true`. No E2E scenario can, because the real reuse path
 reports no log path at all and the note is withheld on that ground alone.
+
+The cause is read once and everything printed for the launch comes from that one
+value. The renderer prints its note in place of the generic "may still be
+loading" explanation (`a_launch_that_died_of_a_fatal_error_is_not_called_still_loading`,
+`a_launch_that_ran_out_of_memory_is_not_called_still_loading`, and the control
+`a_launch_whose_log_names_no_cause_keeps_the_still_loading_explanation`). A `--wait`
+failure appends the cause it is given and reads no log of its own
+(`report_ended_launch_appends_the_cause_it_is_given_and_reads_no_log_of_its_own`),
+and a wait on a server an earlier invocation launched names none
+(`a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log`).
+`serve-73` (`@id:serve-wait-fatal-startup-error-named`) is the end-to-end check of
+the `--wait` message, with a real child that logs a GPU fault and exits.
 
 The fault-injection feature must never reach a shipped binary:
 
@@ -5658,7 +5671,7 @@ a **prebuilt** `ROCM_CLI_BINARY`: the hook is compiled out there, the
 for the wrong reason instead of being reported as skipped. Do not select it by
 name on that route, nor any other `@requires-oom-fault-injection` scenario
 (`@id:serve-smoke-failure-summary`, `@id:serve-vllm-extension-load-hint` and
-`@id:serve-vllm-fatal-startup-error-named` carry the same tag). Note also that `-n` matches the scenario *name*
+`@id:serve-vllm-fatal-startup-error-named` and `@id:serve-wait-fatal-startup-error-named` carry the same tag). Note also that `-n` matches the scenario *name*
 (`serve-41 - A launch that runs out of GPU memory ...`), not the `@id:` tag, so
 passing an id to it selects nothing and the run fails with
 `0 scenarios executed` (see [E2E runs that test nothing fail](#e2e-runs-that-test-nothing-fail)).
@@ -5687,16 +5700,24 @@ command the scenario asserts are computed by `extension_load_failure_hint` in
 [`engines/vllm/src/startup_diagnostics.rs`](../engines/vllm/src/startup_diagnostics.rs).
 That is the half `@id:diagnose-recognises-a-vllm-extension-load-failure`
 (diagnose-80) cannot reach: it drives `rocm diagnose --symptom` directly and
-never `rocm serve`. `@id:serve-vllm-fatal-startup-error-named` (serve-72) arms it with
-`ROCM_E2E_SIMULATE_OOM_LAUNCH=gpu-fault`, which plants a startup log whose engine core died
-on a GPU fault; the scenario asserts the summary names that line and does not blame memory.
-The other half, that the readiness wait stops on the line within seconds instead of at the
-timeout, is `a_fatal_engine_error_ends_the_readiness_wait_at_once` in
-[`engines/vllm/src/process.rs`](../engines/vllm/src/process.rs). No process is spawned, and
+never `rocm serve`. No process is spawned in any of these modes, and
 the seam compiles out entirely without the feature, so a build that does not
 enable it behaves exactly as the shipped binary does.
 
-Only `cargo xtask e2e` enables it, by building the binary under test with
+`@id:serve-vllm-fatal-startup-error-named` (serve-72) arms the hook with
+`ROCM_E2E_SIMULATE_OOM_LAUNCH=gpu-fault`, which plants a startup log whose engine core died
+on a GPU fault; the scenario asserts the summary names that line, does not blame memory and
+does not also say the server "may still be loading". The other half, that the readiness wait
+stops on the line within seconds instead of at the timeout, is
+`a_fatal_engine_error_ends_the_readiness_wait_at_once` in
+[`engines/vllm/src/process.rs`](../engines/vllm/src/process.rs).
+`@id:serve-wait-fatal-startup-error-named` (serve-73) covers what a `--wait` then
+prints. It does not use this fabrication: the stand-in engine of
+`ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` (see serve-65 above for the plain one) is a real child whose
+log ends in a GPU fault and the engine core giving up, so the death, the settling and the
+failure sentence are the production path.
+
+Only `cargo xtask e2e` enables the hook, by building the binary under test with
 `--features "rocm/e2e-test-hooks rocm/e2e-oom-fault-injection"`, and it is the
 only producer of the `ROCM_E2E_OOM_FAULT_INJECTION=1` signal the harness reads.
 This is the one capability the harness **cannot probe for** — no product command

@@ -10,7 +10,7 @@ use std::path::Path;
 ///
 /// Derived from [`DEFAULT_LOG_TAIL_LINES`] rather than spelled as its own
 /// literal so this surface and the CLI's serve summary — which reads the same
-/// protocol constant in `append_oom_serve_note` — cannot drift on what counts as
+/// protocol constant in `launch_ended_cause` — cannot drift on what counts as
 /// "the tail" of a failed launch. A change to the protocol budget moves both.
 const STARTUP_FAILURE_LOG_TAIL_LINES: usize = DEFAULT_LOG_TAIL_LINES;
 
@@ -1060,7 +1060,7 @@ mod tests {
         assert!(
             rocm_core::vllm_oom_diagnose_symptom(&tail).is_none(),
             "this test pins the known window gap; if the CLI now finds the OOM the gap is \
-             closed — update the test, `append_oom_serve_note`'s comment and the README's \
+             closed — update the test, `launch_ended_cause`'s comment and the README's \
              \"absence is not evidence\" list together: {tail:?}"
         );
         Ok(())
@@ -1508,12 +1508,22 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         // does not grow with the log.
         let (_dir, path) = watched_log();
         let mut watch = FatalLogWatch::new(Some(&path));
-        append(&path, "INFO one\nINFO two\n");
+        // The write ends mid-line, so consuming the whole chunk (rather than
+        // stopping at the last newline) would put the offset past the finished
+        // lines.
+        append(&path, "INFO one\nINFO two\nINFO thr");
         assert_eq!(watch.poll(), None);
         assert_eq!(
             watch.offset,
             "INFO one\nINFO two\n".len() as u64,
-            "complete lines are consumed"
+            "complete lines are consumed, the unfinished one is not"
+        );
+        append(&path, "ee\n");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.offset,
+            "INFO one\nINFO two\nINFO three\n".len() as u64,
+            "the finished line is consumed once, by the poll that completes it"
         );
     }
 

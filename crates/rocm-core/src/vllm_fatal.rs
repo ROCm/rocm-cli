@@ -136,6 +136,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_multibyte_line_is_cut_by_characters_not_bytes() {
+        // Two bytes a character, and the lead-in is odd-length, so a cut at byte
+        // `MAX_FATAL_LINE_CHARS` would land inside a character (and a byte-length
+        // cut would keep fewer than the limit even where it did not panic).
+        let lead = "EngineCore failed to start ";
+        let log = format!("{lead}{}\n", "é".repeat(5_000));
+        let line = vllm_fatal_startup_line(&log).expect("the marker is present");
+        let kept: String = log.chars().take(MAX_FATAL_LINE_CHARS).collect();
+        assert_eq!(line, format!("{kept}..."));
+        assert_eq!(line.chars().count(), MAX_FATAL_LINE_CHARS + 3);
+    }
+
+    #[test]
     fn the_engines_own_bail_is_not_read_back_as_a_second_failure() {
         let bail = format!(
             "{VLLM_FATAL_STARTUP_DETECTED_PREFIX}HSA_STATUS_ERROR_EXCEPTION: hardware exception)."

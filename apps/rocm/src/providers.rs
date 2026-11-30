@@ -2113,6 +2113,7 @@ mod tests {
                 smoke_failure,
                 api_key: None,
                 notes: Vec::new(),
+                ended_launch: None,
             });
         assert!(rendered.starts_with("Deployment summary (smoke test failed)\n"));
         assert!(rendered.contains("started, smoke test failed"));
