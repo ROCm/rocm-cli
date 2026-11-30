@@ -887,8 +887,14 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
 
     #[test]
     fn shipped_release_builds_pin_the_vendored_aws_lc_opt_out() {
-        // The Linux and the Windows bundle build of each workflow.
-        for (workflow, expected_steps) in [("release.yml", 2), ("nightly.yml", 2), ("ci.yml", 2)] {
+        // The Linux and the Windows bundle build of each publishing workflow,
+        // and the one Linux build reproducible-build.yml repeats.
+        for (workflow, expected_steps) in [
+            ("release.yml", 2),
+            ("nightly.yml", 2),
+            ("ci.yml", 2),
+            ("reproducible-build.yml", 1),
+        ] {
             let violations =
                 aws_lc_opt_out_violations(workflow, &read_workflow(workflow), expected_steps);
             assert!(violations.is_empty(), "{}", violations.join("\n\n"));
@@ -1030,6 +1036,738 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
             check(&comment_key, 1).is_empty(),
             "a comment ending in a colon is not a job"
         );
+    }
+
+    /// What a manylinux release build is made of, read from the `docker run`
+    /// that runs the release `cargo build` in a step.
+    #[derive(Debug)]
+    struct ContainerBuild {
+        /// Every variable passed with `-e`, mapped to its inline value for
+        /// `-e NAME=value` and to `None` for the bare `-e NAME`, which takes
+        /// the value the step's shell has.
+        env: BTreeMap<String, Option<String>>,
+        /// The target of the `-v "$PWD":<target>` mount of the checkout.
+        source_mount: Option<String>,
+        /// The `-w` working directory.
+        workdir: Option<String>,
+        /// The first token naming `manylinux`.
+        image: String,
+        /// The single-quoted script handed to `/bin/bash -lc`, one trimmed
+        /// line per entry, blank lines dropped.
+        script: Vec<String>,
+        /// The step's shell lines before that `docker run`, comments dropped.
+        prelude: Vec<String>,
+    }
+
+    fn container_build(step: &str) -> Option<ContainerBuild> {
+        let code = without_comments(step);
+        let parts: Vec<&str> = code.split("docker run").collect();
+        let at = parts
+            .iter()
+            .skip(1)
+            .position(|part| part.lines().any(is_release_cargo_build))?
+            + 1;
+        let invocation = parts[at];
+        let prelude = parts[..at]
+            .join("docker run")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let tokens: Vec<&str> = invocation.split_whitespace().collect();
+        let image_at = tokens
+            .iter()
+            .position(|token| token.contains("manylinux"))?;
+        let flags = &tokens[..image_at];
+        let env = flags
+            .windows(2)
+            .filter(|pair| matches!(pair[0], "-e" | "--env"))
+            .map(|pair| match pair[1].split_once('=') {
+                Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+                None => (pair[1].to_owned(), None),
+            })
+            .collect();
+        let flag_value = |flag: &str| {
+            flags
+                .windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1])
+                .collect::<Vec<_>>()
+        };
+        let source_mount = flag_value("-v")
+            .into_iter()
+            .find_map(|mount| mount.strip_prefix("\"$PWD\":"))
+            .map(str::to_owned);
+        let workdir = flag_value("-w").first().map(|dir| (*dir).to_owned());
+        let script_start = invocation.find("-lc '")? + "-lc '".len();
+        let rest = &invocation[script_start..];
+        let script = rest[..rest.find('\'')?]
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Some(ContainerBuild {
+            env,
+            source_mount,
+            workdir,
+            image: tokens[image_at].to_owned(),
+            script,
+            prelude,
+        })
+    }
+
+    /// The value of a workflow-level `env:` entry (indent 2), comments and
+    /// quotes stripped.
+    fn workflow_env_value(text: &str, key: &str) -> Option<String> {
+        let prefix = format!("{key}:");
+        top_level_block(text, "env").lines().find_map(|line| {
+            (indent_of(line) == 2)
+                .then(|| line.trim().strip_prefix(&prefix))
+                .flatten()
+                .map(|value| strip_quotes(strip_comment(value).trim()))
+        })
+    }
+
+    /// What a step's shell starts with for `name`: its step, then job, then
+    /// workflow `env:` entry, the order GitHub resolves them in.
+    fn layered_env_value(text: &str, job: &str, step: &str, name: &str) -> Option<String> {
+        let prefix = format!("{name}:");
+        step_env(step)
+            .get(name)
+            .cloned()
+            .or_else(|| {
+                // Entries of a job-level `env:` sit at indent 6; a step's own
+                // keys are deeper.
+                job_block(text, job).lines().find_map(|line| {
+                    (indent_of(line) == 6)
+                        .then(|| line.trim().strip_prefix(&prefix))
+                        .flatten()
+                        .map(|value| strip_quotes(strip_comment(value).trim()))
+                })
+            })
+            .or_else(|| workflow_env_value(text, name))
+    }
+
+    /// The variables the build-twice check sets differently from the release
+    /// on purpose: the two homes it relocates, and a fixed release ref in
+    /// place of the tag being released. Every other variable passed into the
+    /// container must reach it with the release's value.
+    const REPRODUCIBLE_BUILD_VARIED_ENV: [&str; 3] =
+        ["CARGO_HOME", "RUSTUP_HOME", "ROCM_CLI_RELEASE_REF"];
+
+    /// Every way the reproducible-build workflow's container build can fail to
+    /// be the one `release.yml` ships, or the release build can lose one of the
+    /// inputs that make it reproducible, as one message each.
+    ///
+    /// The build-twice check proves something about the release only while it
+    /// runs the release's own build: the same digest-pinned image, the same
+    /// variables with the same values, the same source mount and working
+    /// directory, and the same script inside the container. The host mounts
+    /// of the two homes and the values in [`REPRODUCIBLE_BUILD_VARIED_ENV`]
+    /// are what it varies on purpose, so they are not compared.
+    ///
+    /// A non-varied variable must be passed bare (`-e NAME`), so its value is
+    /// whatever the step's shell holds: the step, job and workflow `env:`
+    /// layers, then any assignment the step makes before `docker run`. Both
+    /// are compared, which is what makes a changed RUSTFLAGS or
+    /// SOURCE_DATE_EPOCH value fail here rather than only a dropped name.
+    fn reproducible_build_violations(release: &str, repro: &str) -> Vec<String> {
+        let mut violations = Vec::new();
+        let one_build =
+            |workflow: &str, text: &str, job: &str| -> Result<(String, ContainerBuild), String> {
+                let steps = shipped_release_build_steps(job_block(text, job));
+                let [step] = steps.as_slice() else {
+                    return Err(format!(
+                        "{workflow}: expected one release build step in job `{job}`, found {}",
+                        steps.len()
+                    ));
+                };
+                let build = container_build(step).ok_or_else(|| {
+                format!(
+                    "{workflow}: the release build in job `{job}` is not a manylinux `docker run`"
+                )
+            })?;
+                Ok((step.clone(), build))
+            };
+        let (release_step, release_build) = match one_build("release.yml", release, "release") {
+            Ok(found) => found,
+            Err(message) => return vec![message],
+        };
+        let (repro_step, repro_build) = match one_build("reproducible-build.yml", repro, "build") {
+            Ok(found) => found,
+            Err(message) => return vec![message],
+        };
+
+        let image = &release_build.image;
+        let digest = image
+            .strip_prefix("quay.io/pypa/manylinux2014_x86_64@sha256:")
+            .unwrap_or_default();
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            violations.push(format!(
+                "release.yml: the release build image `{image}` is not pinned by digest \
+                 (`quay.io/pypa/manylinux2014_x86_64@sha256:<64 hex>`)"
+            ));
+        }
+        for token in without_comments(&release_step).split_whitespace() {
+            if token.contains("manylinux2014") && token != image {
+                violations.push(format!(
+                    "release.yml: the build step runs `{token}` as well as `{image}`; every \
+                     container in it must be the one pinned image"
+                ));
+            }
+        }
+        if repro_build.image != *image {
+            violations.push(format!(
+                "reproducible-build.yml builds in `{}`, release.yml in `{image}`",
+                repro_build.image
+            ));
+        }
+
+        let names = |build: &ContainerBuild| build.env.keys().cloned().collect::<Vec<_>>();
+        if names(&repro_build) != names(&release_build) {
+            violations.push(format!(
+                "the container `-e` variables differ: release.yml {:?}, reproducible-build.yml {:?}",
+                names(&release_build),
+                names(&repro_build)
+            ));
+        }
+        for (workflow, build) in [
+            ("release.yml", &release_build),
+            ("reproducible-build.yml", &repro_build),
+        ] {
+            for (name, inline) in &build.env {
+                if REPRODUCIBLE_BUILD_VARIED_ENV.contains(&name.as_str()) {
+                    continue;
+                }
+                if let Some(value) = inline {
+                    violations.push(format!(
+                        "{workflow}: passes `-e {name}={value}`; every variable but \
+                         {REPRODUCIBLE_BUILD_VARIED_ENV:?} must be passed bare (`-e {name}`) so \
+                         the two workflows can be compared"
+                    ));
+                }
+            }
+        }
+        for name in release_build.env.keys() {
+            if REPRODUCIBLE_BUILD_VARIED_ENV.contains(&name.as_str())
+                || !repro_build.env.contains_key(name)
+            {
+                continue;
+            }
+            let release_value = layered_env_value(release, "release", &release_step, name);
+            let repro_value = layered_env_value(repro, "build", &repro_step, name);
+            if release_value != repro_value {
+                violations.push(format!(
+                    "`{name}` reaches the two containers with different values from the env \
+                     layers: release.yml {release_value:?}, reproducible-build.yml {repro_value:?}"
+                ));
+            }
+            let assignments = |build: &ContainerBuild| {
+                build
+                    .prelude
+                    .iter()
+                    .filter(|line| {
+                        let line = line.strip_prefix("export ").unwrap_or(line);
+                        line.starts_with(&format!("{name}="))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            if assignments(&release_build) != assignments(&repro_build) {
+                violations.push(format!(
+                    "the build steps assign `{name}` differently before `docker run`: \
+                     release.yml {:?}, reproducible-build.yml {:?}",
+                    assignments(&release_build),
+                    assignments(&repro_build)
+                ));
+            }
+        }
+
+        if release_build.source_mount.is_none() || release_build.workdir.is_none() {
+            violations.push(
+                "release.yml: the release container build has no `-v \"$PWD\":<dir>` source \
+                 mount or no `-w <dir>`"
+                    .to_owned(),
+            );
+        } else if release_build.source_mount != release_build.workdir {
+            violations.push(format!(
+                "release.yml: the source is mounted at {:?} but the build runs in {:?}",
+                release_build.source_mount, release_build.workdir
+            ));
+        }
+        if (&repro_build.source_mount, &repro_build.workdir)
+            != (&release_build.source_mount, &release_build.workdir)
+        {
+            violations.push(format!(
+                "the source mount and working directory differ: release.yml {:?} / {:?}, \
+                 reproducible-build.yml {:?} / {:?}; the compiler sees the source path, so \
+                 the check must build at the release's",
+                release_build.source_mount,
+                release_build.workdir,
+                repro_build.source_mount,
+                repro_build.workdir
+            ));
+        }
+        if repro_build.script != release_build.script {
+            violations.push(format!(
+                "the script run inside the container differs:\nrelease.yml:\n{}\n\
+                 reproducible-build.yml:\n{}",
+                release_build.script.join("\n"),
+                repro_build.script.join("\n")
+            ));
+        }
+
+        for name in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTFLAGS",
+            "SOURCE_DATE_EPOCH",
+            "AWS_LC_SYS_USE_SYSTEM",
+        ] {
+            if !release_build.env.contains_key(name) {
+                violations.push(format!(
+                    "release.yml: the release container build does not get `-e {name}`"
+                ));
+            }
+        }
+        if !release_build.script.iter().any(|line| {
+            is_release_cargo_build(line) && line.split_whitespace().any(|t| t == "--locked")
+        }) {
+            violations
+                .push("release.yml: the release `cargo build` does not pass `--locked`".to_owned());
+        }
+        let remap = release_build
+            .script
+            .iter()
+            .find(|line| line.starts_with("export RUSTFLAGS="));
+        let cargo_at = remap.and_then(|line| line.find("--remap-path-prefix=${CARGO_HOME}="));
+        let rustup_at = remap.and_then(|line| line.find("--remap-path-prefix=${RUSTUP_HOME}="));
+        match (remap, cargo_at, rustup_at) {
+            (Some(line), Some(cargo), Some(rustup)) => {
+                if !line.contains("${RUSTFLAGS} ") {
+                    violations.push(format!(
+                        "release.yml: `{line}` replaces the forwarded RUSTFLAGS instead of \
+                         appending to them"
+                    ));
+                }
+                if rustup < cargo {
+                    violations.push(format!(
+                        "release.yml: `{line}` remaps RUSTUP_HOME before CARGO_HOME; rustc \
+                         applies the last matching prefix and RUSTUP_HOME sits inside \
+                         CARGO_HOME, so RUSTUP_HOME must come last"
+                    ));
+                }
+            }
+            _ => violations.push(
+                "release.yml: the container script does not append \
+                 `--remap-path-prefix=${CARGO_HOME}=…` and `--remap-path-prefix=${RUSTUP_HOME}=…` \
+                 to RUSTFLAGS"
+                    .to_owned(),
+            ),
+        }
+        if !release_build
+            .prelude
+            .iter()
+            .any(|line| line == "SOURCE_DATE_EPOCH=\"$(git log -1 --format=%ct)\"")
+            || !release_build
+                .prelude
+                .iter()
+                .any(|line| line == "export SOURCE_DATE_EPOCH")
+        {
+            violations.push(
+                "release.yml: the build step does not export SOURCE_DATE_EPOCH as the commit time"
+                    .to_owned(),
+            );
+        }
+        let release_flags = workflow_env_value(release, "RUSTFLAGS");
+        if release_flags.as_deref() != Some("-D warnings") {
+            violations.push(format!(
+                "release.yml: workflow-level RUSTFLAGS is {release_flags:?}, not \"-D warnings\""
+            ));
+        }
+        violations
+    }
+
+    #[test]
+    fn reproducible_build_matches_the_release_build() {
+        let violations = reproducible_build_violations(
+            &read_workflow("release.yml"),
+            &read_workflow("reproducible-build.yml"),
+        );
+        assert!(violations.is_empty(), "{}", violations.join("\n\n"));
+    }
+
+    /// Each rule of [`reproducible_build_violations`] fails when the workflow
+    /// text breaks it, so the check above cannot pass by checking nothing.
+    #[test]
+    fn reproducible_build_check_fails_on_each_broken_input() {
+        let release = read_workflow("release.yml");
+        let repro = read_workflow("reproducible-build.yml");
+        let digest_ref = {
+            let build =
+                container_build(&shipped_release_build_steps(job_block(&release, "release"))[0])
+                    .expect("release.yml has a container build");
+            build.image
+        };
+        let expect = |release: &str, repro: &str, needle: &str| {
+            let violations = reproducible_build_violations(release, repro);
+            assert!(
+                violations.iter().any(|v| v.contains(needle)),
+                "expected a violation containing {needle:?}, got {violations:#?}"
+            );
+        };
+        let once = |text: &str, from: &str, to: &str| {
+            assert!(
+                text.contains(from),
+                "fixture text {from:?} is not in the workflow"
+            );
+            text.replacen(from, to, 1)
+        };
+        let both = |from: &str, to: &str| (once(&release, from, to), once(&repro, from, to));
+
+        // The image unpinned in both, so the two still agree.
+        let floating = "quay.io/pypa/manylinux2014_x86_64";
+        let (r, p) = (
+            release.replace(&digest_ref, floating),
+            repro.replace(&digest_ref, floating),
+        );
+        expect(&r, &p, "is not pinned by digest");
+        // Only the yum container (the first one) moved off the pin.
+        expect(
+            &once(&release, &digest_ref, floating),
+            &repro,
+            "every container in it must be",
+        );
+        expect(
+            &release,
+            &repro.replace(&digest_ref, floating),
+            "reproducible-build.yml builds in",
+        );
+
+        let (r, p) = both("cargo build --locked --release", "cargo build --release");
+        expect(&r, &p, "does not pass `--locked`");
+        expect(&r, &repro, "the script run inside the container differs");
+
+        let (r, p) = both("            -e RUSTFLAGS \\\n", "");
+        expect(&r, &p, "does not get `-e RUSTFLAGS`");
+        expect(&r, &repro, "the container `-e` variables differ");
+        let (r, p) = both("            -e SOURCE_DATE_EPOCH \\\n", "");
+        expect(&r, &p, "does not get `-e SOURCE_DATE_EPOCH`");
+
+        // A changed RUSTFLAGS value, by each route a value can take.
+        let inline = "            -e RUSTFLAGS=\"-C debuginfo=2\" \\\n";
+        expect(
+            &once(&release, "            -e RUSTFLAGS \\\n", inline),
+            &repro,
+            "passes `-e RUSTFLAGS=",
+        );
+        let step_env =
+            "          STEPS_VERSION_OUTPUTS_VALUE: ${{ steps.version.outputs.value }}\n";
+        expect(
+            &once(
+                &release,
+                step_env,
+                &format!("{step_env}          RUSTFLAGS: -C debuginfo=2\n"),
+            ),
+            &repro,
+            "`RUSTFLAGS` reaches the two containers with different values",
+        );
+        let epoch = "          SOURCE_DATE_EPOCH=\"$(git log -1 --format=%ct)\"\n";
+        expect(
+            &once(
+                &release,
+                epoch,
+                &format!("          RUSTFLAGS=\"-C debuginfo=2\"\n{epoch}"),
+            ),
+            &repro,
+            "assign `RUSTFLAGS` differently",
+        );
+        expect(
+            &release,
+            &once(&repro, "RUSTFLAGS: -D warnings", "RUSTFLAGS: \"\""),
+            "`RUSTFLAGS` reaches the two containers with different values",
+        );
+        let (r, p) = both("RUSTFLAGS: -D warnings", "RUSTFLAGS: \"\"");
+        expect(&r, &p, "not \"-D warnings\"");
+
+        // A changed SOURCE_DATE_EPOCH value.
+        expect(
+            &once(
+                &release,
+                "            -e SOURCE_DATE_EPOCH \\\n",
+                "            -e SOURCE_DATE_EPOCH=0 \\\n",
+            ),
+            &repro,
+            "passes `-e SOURCE_DATE_EPOCH=0`",
+        );
+        let author_time = "          SOURCE_DATE_EPOCH=\"$(git log -1 --format=%at)\"\n";
+        expect(
+            &once(&release, epoch, author_time),
+            &repro,
+            "assign `SOURCE_DATE_EPOCH` differently",
+        );
+        expect(
+            &once(&release, epoch, author_time),
+            &repro,
+            "does not export SOURCE_DATE_EPOCH",
+        );
+        expect(
+            &release,
+            &once(&repro, epoch, author_time),
+            "assign `SOURCE_DATE_EPOCH` differently",
+        );
+        expect(
+            &once(&release, "          export SOURCE_DATE_EPOCH\n", ""),
+            &repro,
+            "does not export SOURCE_DATE_EPOCH",
+        );
+
+        // The source mounted where it sits on the host. Anchored on the home
+        // mount, which only the build invocation has: the yum container
+        // before it mounts the source too.
+        let release_mount = "            -v \"$HOME/.cargo\":/host-cargo \\\n            -v \"$PWD\":/work \\\n            -w /work \\\n";
+        let repro_mount = "            -v \"$PWD\":/work \\\n            -w /work \\\n";
+        let pwd_mount = once(
+            &release,
+            release_mount,
+            "            -v \"$HOME/.cargo\":/host-cargo \\\n            -v \"$PWD\":\"$PWD\" \\\n            -w \"$PWD\" \\\n",
+        );
+        expect(
+            &pwd_mount,
+            &repro,
+            "the source mount and working directory differ",
+        );
+        let elsewhere = (
+            once(
+                &release,
+                release_mount,
+                "            -v \"$HOME/.cargo\":/host-cargo \\\n            -v \"$PWD\":/work \\\n            -w /elsewhere \\\n",
+            ),
+            once(
+                &repro,
+                repro_mount,
+                "            -v \"$PWD\":/work \\\n            -w /elsewhere \\\n",
+            ),
+        );
+        expect(&elsewhere.0, &elsewhere.1, "but the build runs in");
+
+        let (r, p) = both(" --remap-path-prefix=${RUSTUP_HOME}=/rustup-home", "");
+        expect(&r, &p, "does not append");
+        let swapped = "export RUSTFLAGS=\"${RUSTFLAGS} --remap-path-prefix=${RUSTUP_HOME}=/rustup-home --remap-path-prefix=${CARGO_HOME}=/cargo-home\"";
+        let (r, p) = both(
+            "export RUSTFLAGS=\"${RUSTFLAGS} --remap-path-prefix=${CARGO_HOME}=/cargo-home --remap-path-prefix=${RUSTUP_HOME}=/rustup-home\"",
+            swapped,
+        );
+        expect(&r, &p, "remaps RUSTUP_HOME before CARGO_HOME");
+        let (r, p) = both("export RUSTFLAGS=\"${RUSTFLAGS} ", "export RUSTFLAGS=\"");
+        expect(&r, &p, "replaces the forwarded RUSTFLAGS");
+    }
+
+    /// The `matrix.include` rows of reproducible-build.yml's `build` job, as
+    /// one `key -> value` map per row, comments dropped.
+    fn reproducible_build_rows(repro: &str) -> Vec<BTreeMap<String, String>> {
+        let block = job_block(repro, "build");
+        let mut rows: Vec<BTreeMap<String, String>> = Vec::new();
+        let mut in_include = false;
+        for line in block.lines() {
+            let code = strip_comment(line).trim_end();
+            if code.trim() == "include:" {
+                in_include = true;
+                continue;
+            }
+            if !in_include || code.trim().is_empty() {
+                continue;
+            }
+            if indent_of(line) <= 6 {
+                break;
+            }
+            let item = code.trim();
+            let (entry, starts_row) = match item.strip_prefix("- ") {
+                Some(rest) => (rest, true),
+                None => (item, false),
+            };
+            if starts_row {
+                rows.push(BTreeMap::new());
+            }
+            if let (Some(row), Some((key, value))) = (rows.last_mut(), entry.split_once(':')) {
+                row.insert(key.trim().to_owned(), strip_quotes(value.trim()));
+            }
+        }
+        rows
+    }
+
+    /// Every way the two build layouts can stop testing what the check claims:
+    /// two rows, differing in checkout, CARGO_HOME and RUSTUP_HOME, one with
+    /// RUSTUP_HOME outside CARGO_HOME (so the remap order is exercised), and
+    /// the `release` row matching release.yml's homes.
+    fn reproducible_build_layout_violations(release: &str, repro: &str) -> Vec<String> {
+        let rows = reproducible_build_rows(repro);
+        let [first, second] = rows.as_slice() else {
+            return vec![format!(
+                "reproducible-build.yml: expected two matrix rows, found {rows:?}"
+            )];
+        };
+        let mut violations = Vec::new();
+        for key in ["checkout", "cargo_home", "rustup_home"] {
+            let (a, b) = (first.get(key), second.get(key));
+            if a.is_none() || a == b {
+                violations.push(format!(
+                    "reproducible-build.yml: the two matrix rows do not differ in `{key}` \
+                     ({a:?}, {b:?})"
+                ));
+            }
+        }
+        let outside =
+            rows.iter().any(
+                |row| match (row.get("cargo_home"), row.get("rustup_home")) {
+                    (Some(cargo), Some(rustup)) => !rustup.starts_with(&format!("{cargo}/")),
+                    _ => false,
+                },
+            );
+        if !outside {
+            violations.push(
+                "reproducible-build.yml: no matrix row puts rustup_home outside cargo_home"
+                    .to_owned(),
+            );
+        }
+        let release_env =
+            container_build(&shipped_release_build_steps(job_block(release, "release"))[0])
+                .map(|build| build.env)
+                .unwrap_or_default();
+        let release_row = rows
+            .iter()
+            .find(|row| row.get("layout").map(String::as_str) == Some("release"));
+        for (key, name) in [("cargo_home", "CARGO_HOME"), ("rustup_home", "RUSTUP_HOME")] {
+            let expected = release_env.get(name).cloned().flatten();
+            let actual = release_row.and_then(|row| row.get(key)).cloned();
+            if expected.is_none() || actual != expected {
+                violations.push(format!(
+                    "reproducible-build.yml: the `release` row's {key} is {actual:?}, release.yml \
+                     passes `-e {name}={}`",
+                    expected.unwrap_or_default()
+                ));
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn reproducible_build_layouts_differ() {
+        let violations = reproducible_build_layout_violations(
+            &read_workflow("release.yml"),
+            &read_workflow("reproducible-build.yml"),
+        );
+        assert!(violations.is_empty(), "{}", violations.join("\n\n"));
+    }
+
+    #[test]
+    fn reproducible_build_layout_check_fails_on_each_broken_input() {
+        let release = read_workflow("release.yml");
+        let repro = read_workflow("reproducible-build.yml");
+        let expect = |repro: &str, needle: &str| {
+            let violations = reproducible_build_layout_violations(&release, repro);
+            assert!(
+                violations.iter().any(|v| v.contains(needle)),
+                "expected a violation containing {needle:?}, got {violations:#?}"
+            );
+        };
+        let once = |from: &str, to: &str| {
+            assert!(
+                repro.contains(from),
+                "fixture text {from:?} is not in the workflow"
+            );
+            repro.replacen(from, to, 1)
+        };
+        let identical = once(
+            "            checkout: elsewhere/src\n            cargo_home: /relocated/cargo\n            rustup_home: /relocated/toolchains\n",
+            "            checkout: rocm-cli\n            cargo_home: /host-cargo\n            rustup_home: /host-cargo/rustup\n",
+        );
+        expect(&identical, "do not differ in `checkout`");
+        expect(&identical, "do not differ in `cargo_home`");
+        expect(&identical, "do not differ in `rustup_home`");
+        expect(
+            &identical,
+            "no matrix row puts rustup_home outside cargo_home",
+        );
+        expect(
+            &once(
+                "rustup_home: /relocated/toolchains",
+                "rustup_home: /relocated/cargo/toolchains",
+            ),
+            "no matrix row puts rustup_home outside cargo_home",
+        );
+        expect(
+            &once("cargo_home: /host-cargo\n", "cargo_home: /other-cargo\n"),
+            "the `release` row's cargo_home",
+        );
+    }
+
+    /// Every cargo command `release.yml` runs passes `--locked`, as one
+    /// message per line that does not. The `xtask` alias in
+    /// `.cargo/config.toml` does not pass it, and a host-side cargo that
+    /// rewrote an out-of-date Cargo.lock before the container build would let
+    /// that build's `cargo build --locked` build the rewritten file.
+    fn release_unlocked_cargo_lines(release: &str) -> Vec<String> {
+        release
+            .lines()
+            .map(strip_comment)
+            .filter(|line| {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                tokens.contains(&"cargo") && !tokens.contains(&"--locked")
+            })
+            .map(|line| {
+                format!(
+                    "release.yml: a cargo command without --locked: {}",
+                    line.trim()
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn release_cargo_commands_are_locked() {
+        let release = read_workflow("release.yml");
+        let commands = release
+            .lines()
+            .map(strip_comment)
+            .filter(|line| line.split_whitespace().any(|token| token == "cargo"))
+            .count();
+        assert!(
+            commands >= 5,
+            "found only {commands} cargo commands in release.yml"
+        );
+        let violations = release_unlocked_cargo_lines(&release);
+        assert!(violations.is_empty(), "{}", violations.join("\n"));
+        for (from, to) in [
+            (
+                "run: cargo --locked xtask verify-pinned-keys",
+                "run: cargo xtask verify-pinned-keys",
+            ),
+            (
+                "cargo --locked xtask package $dist",
+                "cargo xtask package $dist",
+            ),
+            (
+                "run: cargo build --locked --release -p rocm -p rocmd -p xtask",
+                "run: cargo build --release -p rocm -p rocmd -p xtask",
+            ),
+        ] {
+            assert!(
+                release.contains(from),
+                "fixture text {from:?} is not in release.yml"
+            );
+            assert_eq!(
+                release_unlocked_cargo_lines(&release.replacen(from, to, 1)).len(),
+                1,
+                "dropping --locked from `{from}` must be reported"
+            );
+        }
     }
 
     #[test]

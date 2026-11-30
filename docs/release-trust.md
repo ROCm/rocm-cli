@@ -117,6 +117,93 @@ The opt-in `@lifecycle` install-lifecycle E2E scenarios cover both path and PEM
 signing inputs with generated local keys. Those keys are test material only;
 they are not trust roots.
 
+## Linux Build Inputs And The Build-Twice Check
+
+The Linux release binaries are built in the "Build release binaries" step of
+[release.yml](../.github/workflows/release.yml), inside the
+`quay.io/pypa/manylinux2014_x86_64` container, with these inputs fixed:
+
+- the container image is pinned by digest, not by tag;
+- `cargo build --locked` builds `Cargo.lock` exactly as committed, with the
+  toolchain [rust-toolchain.toml](../rust-toolchain.toml) names. Every other
+  cargo command in the workflow passes `--locked` too: the `xtask` alias in
+  [.cargo/config.toml](../.cargo/config.toml) does not, and a host-side
+  `cargo xtask` run before the build would otherwise rewrite an out-of-date
+  `Cargo.lock` that the container then builds. The test
+  `release_cargo_commands_are_locked` in
+  [workflow_contract.rs](../xtask/src/workflow_contract.rs) fails on one
+  without it;
+- `RUSTFLAGS` (the workflow's `-D warnings`) reaches the container and carries
+  `--remap-path-prefix` for `CARGO_HOME` and `RUSTUP_HOME`, so the dependency
+  and toolchain source paths compiled into the binaries (panic locations,
+  debug info) read `/cargo-home` and `/rustup-home` wherever those directories
+  really are;
+- `SOURCE_DATE_EPOCH` is set to the commit time;
+- the checkout is mounted at `/work` and built there, so the source path the
+  compiler sees does not depend on where the runner checked it out.
+
+[reproducible-build.yml](../.github/workflows/reproducible-build.yml) checks
+that these inputs are enough. It runs the same container build twice, on two
+runners, with `CARGO_HOME` and `RUSTUP_HOME` at different paths inside the
+container (in one build `RUSTUP_HOME` is outside `CARGO_HOME`), and fails
+unless `rocm` and `rocmd` have the same SHA-256 digest in both builds
+([reproducible_build_check.py](../scripts/reproducible_build_check.py) compares
+them). The source path is not varied: both builds, like the release, mount the
+checkout at `/work`, so the different checkout directories on the two runners
+are invisible to the compiler. It runs daily, on a manual dispatch, and on a
+pull request that changes `release.yml`, the check itself or
+`rust-toolchain.toml`. It is not a required check, so a dependency change that
+breaks it shows up in the next daily run rather than on the pull request.
+
+Two tests in [workflow_contract.rs](../xtask/src/workflow_contract.rs) keep
+the check pointed at the release's build.
+`reproducible_build_matches_the_release_build` fails if the two container
+builds differ in the image, the variables passed in or their values (every
+variable but `CARGO_HOME`, `RUSTUP_HOME` and `ROCM_CLI_RELEASE_REF` must be
+passed bare, and its value from the step, job and workflow `env:` and from
+any assignment before `docker run` must match), the source mount and working
+directory, or the script run inside the container; and if the release build
+loses `--locked`, the remaps or their order, or `SOURCE_DATE_EPOCH`.
+`reproducible_build_layouts_differ` fails if the two matrix rows stop
+differing in checkout directory, `CARGO_HOME` and `RUSTUP_HOME`, or if the
+`release` row stops using release.yml's paths. Run them, and
+`release_cargo_commands_are_locked`, with `cargo test -p xtask reproducible_build`
+and `cargo test -p xtask release_cargo_commands_are_locked`. The comparator's
+network-free self-test, which ci.yml runs, is
+`python scripts/reproducible_build_check.py --self-test`. To repeat the check
+by hand on a host with Docker, run the two builds the workflow's `build` job
+runs, write a manifest from each with
+`python scripts/reproducible_build_check.py manifest --bin-dir target/release --name rocm --name rocmd --out <layout>.sha256`,
+and compare them with
+`python scripts/reproducible_build_check.py compare --name rocm --name rocmd release.sha256 relocated.sha256`.
+
+Where the check's builds differ from the release's on purpose or by
+construction:
+
+- each build starts from empty Cargo and rustup homes and installs rustup and
+  the toolchain itself. The release mounts the runner's `~/.cargo` as
+  `CARGO_HOME`, so it can reuse a rustup (and any toolchain under
+  `~/.cargo/rustup`) the runner already has. The toolchain version is the one
+  `rust-toolchain.toml` names either way;
+- the release step first runs `yum install -y pkgconfig libcap-devel` in a
+  separate `docker run --rm` container. That container is removed before the
+  build container starts from the same image, so the packages never reach the
+  build and the step has no effect on it; the check leaves it out. It is left
+  in release.yml here rather than removed in a reproducibility change.
+
+What the check does not cover:
+
+- the Windows binaries, which are built natively on a hosted runner;
+- the archive `cargo xtask package` writes around the binaries, and so its
+  `.sha256` and `.sig`;
+- a build outside that container image or with a different toolchain;
+- a build with the source somewhere other than `/work`;
+- a checkout other than the depth-1 one `actions/checkout` makes:
+  [build.rs](../apps/rocm/build.rs) embeds `git rev-parse --short HEAD`, whose
+  length grows with the number of objects in the clone, so a full clone
+  embeds a longer hash than the release did;
+- `xtask`, which the step builds but the release does not ship.
+
 ## Installer Verification
 
 Installers always verify checksums, and while a release key is pinned they
