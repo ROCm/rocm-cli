@@ -466,11 +466,37 @@ impl ProviderAdapter for RemoteProvider {
     }
 }
 
+/// No ready local service matches a chat request. It carries the names of the
+/// services that are ready, taken from the scan that found no match, so
+/// `chat::turn::render_chat_prompt_result_unsanitized` can list them without
+/// scanning again. A scan that fails is a different error and never this one:
+/// it propagates as itself.
+///
+/// The consumer finds this error by downcasting, so every layer between
+/// `select_local_chat_service` and that function must keep the error chain:
+/// no `advise`, and no re-wrapping as text.
+#[derive(Debug)]
+pub(crate) struct NoReadyLocalService {
+    message: String,
+    /// The name `--model` accepts for each ready local service, newest first
+    /// and without repeats. Empty when no local service is ready at all.
+    pub(crate) ready_model_names: Vec<String>,
+}
+
+impl std::fmt::Display for NoReadyLocalService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NoReadyLocalService {}
+
 fn select_local_chat_service(
     paths: &AppPaths,
     model: Option<&str>,
 ) -> Result<ManagedServiceRecord> {
     let mut services = ready_local_services(paths)?;
+    let ready_model_names = local_service_model_names(&services);
     if let Some(model) = model {
         services.retain(|service| {
             service.canonical_model_id.eq_ignore_ascii_case(model)
@@ -480,28 +506,35 @@ fn select_local_chat_service(
                     .as_deref()
                     .is_some_and(|served| served.eq_ignore_ascii_case(model))
         });
-        return services
-            .into_iter()
-            .next()
-            .context("local provider has no ready managed service for this request");
+        return services.into_iter().next().ok_or_else(|| {
+            NoReadyLocalService {
+                message: "local provider has no ready managed service for this request".to_owned(),
+                ready_model_names,
+            }
+            .into()
+        });
     }
     services.retain(local_service_is_builtin_assistant);
     services.sort_by_key(local_service_priority);
-    services.into_iter().next()
-        .with_context(|| {
-            format!(
+    services.into_iter().next().ok_or_else(|| {
+        NoReadyLocalService {
+            message: format!(
                 "local provider has no ready managed service for the built-in assistant model {BUILTIN_ASSISTANT_MODEL_ID}; start `{BUILTIN_ASSISTANT_MODEL_ALIAS}` or pass --model for a custom/manual local service"
-            )
-        })
+            ),
+            ready_model_names,
+        }
+        .into()
+    })
 }
 
-/// The name `--model` accepts for each ready local service, newest first and
-/// without repeats. `select_local_chat_service` matches the name a service
-/// serves (`served_model_name`) among others, so each name listed here selects
-/// that service.
-pub(crate) fn ready_local_service_model_names(paths: &AppPaths) -> Vec<String> {
+/// The name `--model` accepts for each service, in the order given (newest
+/// first, from `ready_local_services`) and without repeats.
+/// `select_local_chat_service` matches the name a service serves
+/// (`served_model_name`) among others, so a listed name selects the newest
+/// ready service that matches it.
+fn local_service_model_names(services: &[ManagedServiceRecord]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for service in ready_local_services(paths).unwrap_or_default() {
+    for service in services {
         let name = service.served_model_name();
         if !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
             names.push(name.to_owned());
@@ -688,7 +721,7 @@ fn stream_json_with_headers<E: SseBytesEmitter>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rocm_core::{AppPaths, ManagedServiceRecord, RocmCliConfig};
     use std::io::Write;
@@ -1464,14 +1497,17 @@ mod tests {
         custom.write()?;
 
         let error = select_local_chat_service(&paths, None)
-            .expect_err("default local assistant should not pick unvalidated services")
-            .to_string();
-        assert!(error.contains(BUILTIN_ASSISTANT_MODEL_ID));
+            .expect_err("default local assistant should not pick unvalidated services");
+        assert!(error.to_string().contains(BUILTIN_ASSISTANT_MODEL_ID));
         let status = provider_status(&paths, "local")?;
         assert_eq!(status.auth_status, "no_ready_builtin_assistant_service");
         assert_eq!(status.models, vec!["sshleifer/tiny-gpt2".to_owned()]);
         // Each name listed for the user selects that service when passed as --model.
-        let names = ready_local_service_model_names(&paths);
+        let names = error
+            .downcast_ref::<NoReadyLocalService>()
+            .expect("no match carries the ready names")
+            .ready_model_names
+            .clone();
         assert_eq!(names, vec!["sshleifer/tiny-gpt2".to_owned()]);
         assert_eq!(
             select_local_chat_service(&paths, Some(&names[0]))?.service_id,
@@ -1511,6 +1547,57 @@ mod tests {
         assert_eq!(status.auth_status, "ready");
         assert!(custom_served > 0);
         assert!(qwen_served > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn local_provider_no_match_lists_ready_names_newest_first_without_repeats() -> Result<()> {
+        let (root, paths) = temp_app_paths("local-provider-ready-names");
+        paths.ensure()?;
+        // The oldest repeats the newest's name in another case, so it must
+        // drop out; the order must follow `created_at_unix_ms`, newest first.
+        let planted = [
+            ("svc-oldest", "ORG/NEWER", 100),
+            ("svc-newest", "org/newer", 300),
+            ("svc-middle", "org/older", 200),
+        ];
+        let mut servers = Vec::new();
+        for (service_id, model, created_at) in planted {
+            let server = spawn_models_only_server(model)?;
+            let mut record = ManagedServiceRecord::new(
+                &paths,
+                service_id,
+                "vllm",
+                model,
+                model,
+                "127.0.0.1",
+                server.port(),
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            record.status = "ready".to_owned();
+            record.created_at_unix_ms = created_at;
+            record.write()?;
+            servers.push(server);
+        }
+
+        let error = select_local_chat_service(&paths, Some("nobody/serves-this"))
+            .expect_err("no ready service serves that model");
+        for server in servers {
+            server.stop()?;
+        }
+        fs::remove_dir_all(root).ok();
+
+        let missing = error
+            .downcast_ref::<NoReadyLocalService>()
+            .expect("no match carries the ready names");
+        assert_eq!(
+            missing.ready_model_names,
+            vec!["org/newer".to_owned(), "org/older".to_owned()]
+        );
         Ok(())
     }
 
@@ -2538,18 +2625,18 @@ mod tests {
         Ok(())
     }
 
-    struct ModelsOnlyServer {
+    pub(crate) struct ModelsOnlyServer {
         port: u16,
         stop_tx: mpsc::Sender<()>,
         handle: thread::JoinHandle<Result<usize>>,
     }
 
     impl ModelsOnlyServer {
-        fn port(&self) -> u16 {
+        pub(crate) fn port(&self) -> u16 {
             self.port
         }
 
-        fn stop(self) -> Result<usize> {
+        pub(crate) fn stop(self) -> Result<usize> {
             let _ = self.stop_tx.send(());
             match self.handle.join() {
                 Ok(result) => result,
@@ -2559,6 +2646,24 @@ mod tests {
     }
 
     fn spawn_models_only_server(model_id: impl Into<String>) -> Result<ModelsOnlyServer> {
+        spawn_models_server_answering(model_id, usize::MAX)
+    }
+
+    /// A server that lists `model_id` on `GET /v1/models` the first
+    /// `models_answers` times and answers 404 after that, so a service backed
+    /// by it is ready to one readiness scan and gone for the next.
+    ///
+    /// One answer per scan holds because
+    /// `rocm_core::endpoint_readiness::managed_service_endpoint_readiness`
+    /// sends one listing `GET` per service per scan, and its chat probe
+    /// (`openai_chat_completion_probe`) counts this server's 404 on the `POST`
+    /// as serving (any status below 500). That is the count for a chat without
+    /// `--tools`; with `--tools`, `chat::turn::local_assistant_service_ready_for_chat`
+    /// probes once more first.
+    pub(crate) fn spawn_models_server_answering(
+        model_id: impl Into<String>,
+        models_answers: usize,
+    ) -> Result<ModelsOnlyServer> {
         let model_id = model_id.into();
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
@@ -2566,6 +2671,7 @@ mod tests {
         let (stop_tx, stop_rx) = mpsc::channel();
         let handle = thread::spawn(move || -> Result<usize> {
             let mut served = 0;
+            let mut models_answered = 0;
             loop {
                 if stop_rx.try_recv().is_ok() {
                     return Ok(served);
@@ -2581,7 +2687,10 @@ mod tests {
                         stream.set_nonblocking(false)?;
                         stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
                         let request = read_http_request(&mut stream)?;
-                        if request.starts_with("GET /v1/models ") {
+                        if request.starts_with("GET /v1/models ")
+                            && models_answered < models_answers
+                        {
+                            models_answered += 1;
                             write_models_response(&mut stream, &model_id)?;
                         } else {
                             write_not_found_response(&mut stream)?;

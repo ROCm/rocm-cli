@@ -276,9 +276,10 @@ fn render_chat_prompt_result_unsanitized(
                     model_chose_tool_calls = true;
                     response
                 }
-                Err(error)
-                    if provider == "local" && local_provider_missing_service_error(&error) =>
-                {
+                Err(error) => {
+                    let Some(ready) = local_provider_missing_service_ready_names(&error) else {
+                        return Err(error);
+                    };
                     if let Some(response) = local_read_only_fallback_response_for_prompt(
                         provider,
                         assistant_model,
@@ -288,14 +289,13 @@ fn render_chat_prompt_result_unsanitized(
                         response
                     } else {
                         return Err(local_chat_service_needed_error(
-                            paths,
+                            &ready,
                             service_needed_model,
                             user_prompt,
                             rocm_tools,
                         ));
                     }
                 }
-                Err(error) => return Err(error),
             }
         }
     } else {
@@ -313,15 +313,17 @@ fn render_chat_prompt_result_unsanitized(
             },
         ) {
             Ok(response) => response,
-            Err(error) if provider == "local" && local_provider_missing_service_error(&error) => {
+            Err(error) => {
+                let Some(ready) = local_provider_missing_service_ready_names(&error) else {
+                    return Err(error);
+                };
                 return Err(local_chat_service_needed_error(
-                    paths,
+                    &ready,
                     service_needed_model,
                     user_prompt,
                     rocm_tools,
                 ));
             }
-            Err(error) => return Err(error),
         }
     };
     // Counted before the fallback and supplemental calls below are appended,
@@ -713,11 +715,17 @@ pub(crate) fn rocm_chat_tool_system_prompt_for_host(paths: Option<&AppPaths>) ->
     format!("{}\n\n{}", rocm_chat_tool_system_prompt(), facts.render())
 }
 
-fn local_provider_missing_service_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
+/// The ready local servers' names, when `error` says no ready local server
+/// matched the request. `None` for any other error, a failed scan of the
+/// services included, so that one surfaces as itself rather than as advice.
+/// Only `providers::select_local_chat_service`, which `providers::LocalProvider`
+/// calls, builds `providers::NoReadyLocalService`, so no other provider's error
+/// can match.
+fn local_provider_missing_service_ready_names(error: &anyhow::Error) -> Option<Vec<String>> {
+    error.chain().find_map(|cause| {
         cause
-            .to_string()
-            .contains("local provider has no ready managed service")
+            .downcast_ref::<providers::NoReadyLocalService>()
+            .map(|missing| missing.ready_model_names.clone())
     })
 }
 
@@ -733,17 +741,21 @@ fn local_rocm_tools_assistant_model(provider: &str, rocm_tools: bool) -> Option<
 /// that the request does not select (the default is the built-in assistant
 /// alone, and `--model` names one), it says a server is running, lists each by
 /// the name `--model` accepts, and prints the command that uses it.
+///
+/// `ready` is the list `providers::select_local_chat_service` collected in
+/// the scan that found no match and carried in its
+/// `providers::NoReadyLocalService` error, so the message describes that scan
+/// instead of a second one.
 fn local_chat_service_needed_error(
-    paths: &AppPaths,
+    ready: &[String],
     model: Option<&str>,
     prompt: &str,
     rocm_tools: bool,
 ) -> anyhow::Error {
-    let ready = providers::ready_local_service_model_names(paths);
     let text = if ready.is_empty() {
         local_chat_service_needed_text(model, prompt, rocm_tools)
     } else {
-        local_chat_other_service_text(&ready, model, prompt, rocm_tools)
+        local_chat_other_service_text(ready, model, prompt, rocm_tools)
     };
     anyhow::anyhow!(sanitize_terminal_text(&text))
 }
@@ -1780,6 +1792,67 @@ install therock";
     }
 
     #[test]
+    fn local_chat_lists_the_server_its_selection_saw_even_if_it_then_stops() -> Result<()> {
+        let (_root, paths) = test_paths("local-chat-one-scan");
+        paths.ensure()?;
+        // The server lists its model to one readiness probe only, so it is
+        // ready to the scan in `providers::select_local_chat_service` and
+        // gone to any later scan. The error must name it from that one scan:
+        // a second scan would find nothing and claim no server is running.
+        let server = providers::tests::spawn_models_server_answering("org/other", 1)?;
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-other",
+            "vllm",
+            "org/other",
+            "org/other",
+            "127.0.0.1",
+            server.port(),
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        record.status = "ready".to_owned();
+        record.write()?;
+
+        let rendered = render_chat_prompt_result(&paths, "local", None, "hello", false)
+            .expect_err("no built-in assistant is ready")
+            .to_string();
+        server.stop()?;
+
+        assert!(rendered.contains("A local server is running"), "{rendered}");
+        assert!(rendered.contains("\n  org/other\n"), "{rendered}");
+        assert!(!rendered.contains("No local assistant"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_chat_reports_a_failed_service_scan_as_itself() -> Result<()> {
+        let (_root, paths) = test_paths("local-chat-service-scan-fails");
+        // A `.json` entry that cannot be read as a file makes the scan of the
+        // services fail. This guards the `else` arm after
+        // `local_provider_missing_service_ready_names`: that error is not "no
+        // ready server", so it is returned as itself, never as advice. The
+        // behavior predates the single-scan change, which
+        // `local_chat_lists_the_server_its_selection_saw_even_if_it_then_stops`
+        // covers.
+        std::fs::create_dir_all(paths.services_dir().join("unreadable.json"))?;
+        let rendered = render_chat_prompt_result(&paths, "local", None, "hello", false)
+            .expect_err("a failed scan should be an error")
+            .to_string();
+
+        assert!(rendered.contains("failed to read"), "{rendered}");
+        assert!(!rendered.contains("No local assistant"), "{rendered}");
+        assert!(
+            !rendered.contains("A local server is running"),
+            "{rendered}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn local_chat_with_another_ready_server_names_it_and_its_command() {
         let ready = vec!["org/model:Q4".to_owned(), "other".to_owned()];
 
@@ -1794,8 +1867,14 @@ install therock";
         );
         assert!(!text.contains("--tools"), "{text}");
         assert!(text.contains("Your prompt was not sent."), "{text}");
+        assert!(text.contains("To chat with one of them, run:"), "{text}");
+        assert!(
+            text.contains("rocm chat --provider local --model other --prompt"),
+            "{text}"
+        );
 
         let with_tools = local_chat_other_service_text(&ready[..1], None, "status", true);
+        assert!(with_tools.contains("To chat with it, run:"), "{with_tools}");
         assert!(with_tools.contains("--tools is left out"), "{with_tools}");
         assert!(
             with_tools
