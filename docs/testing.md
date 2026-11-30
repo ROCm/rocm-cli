@@ -2630,7 +2630,10 @@ marker the refusal names is created, planned and really removed (`uninstall-23`)
 dashboard's approved-command path naming `setup.therock_venv`, with the home
 file and config folder left in place (`uninstall-24`); and a data setting naming
 a file through a home-folder link to `/proc`, refused as the system file it
-really is with the config folder left in place (`uninstall-25`).
+really is with the config folder left in place (`uninstall-25`). `uninstall-28` has a
+real `rocm install sdk` on a host with no Python ask a stand-in `uv` for a managed
+Python, checks the interpreter lands inside the data folder, and that `--keep-data`
+keeps it and a full uninstall removes it (Linux, the mock `e2e` job).
 The `uninstall` command does not start the file logger, which would otherwise
 create the data folder's `logs` folder before the plan is built:
 

@@ -353,3 +353,36 @@ Feature: Uninstall
     When the user dry-runs an uninstall from the copy in the plain install folder
     Then the uninstall plans to remove the binary
     And the copy in the plain install folder is still there
+
+  # The Python `uv` installs for an SDK install lives in the data folder, in
+  # `python`, not in uv's own default folder under the home folder. It once went
+  # to the home folder, so deleting an isolated data folder, or running
+  # `rocm uninstall`, left an interpreter of several hundred megabytes behind that
+  # nothing named. The promise is the placement and what uninstall does with it,
+  # held together: a real `rocm install sdk` has `uv` put its interpreter inside
+  # the data folder, `--keep-data` leaves it and a full uninstall removes it.
+  #
+  # Technical details: `fake-uv` makes the interpreter folder where the CLI says
+  # (`UV_PYTHON_INSTALL_DIR`) and, were the CLI to say nothing, in uv's default
+  # folder inside the scenario's home. It cannot supply a usable interpreter, so the
+  # install stops once `uv python find` names none; that is after the Python step,
+  # which is all this scenario needs of it. Linux only, for the same empty-`PATH`
+  # host as runtime-23. Runs on the mock `e2e` job. The environment the CLI gives
+  # `uv` is also unit-tested on every platform
+  # (`python_install_env_turns_launchers_and_registry_off_on_every_platform` in
+  # `apps/rocm/src/therock/python.rs`).
+  @id:uninstall-managed-python-lives-in-the-data-folder @requires-os:linux
+  Scenario: uninstall-28 - The Python uv installs goes into the data folder, which --keep-data keeps and a full uninstall removes
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv puts an interpreter where the CLI tells it to
+    When the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release
+    Then the install fails
+    And uv was asked to install a managed Python
+    And the interpreter uv installed is inside the data folder and not in uv's own default folder
+    When the user uninstalls keeping the data folder
+    Then the uninstall succeeds
+    And the interpreter uv installed is still there
+    When the user uninstalls
+    Then the uninstall succeeds
+    And the interpreter uv installed is gone

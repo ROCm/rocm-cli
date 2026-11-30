@@ -164,6 +164,12 @@ fn meaningful_cache_dir(value: Option<&OsStr>) -> Option<PathBuf> {
 /// across two mounts even when both resolve to the same underlying filesystem, so a bind
 /// mount or a `subPath` volume is enough to trigger the copy fallback.
 ///
+/// It also sets [`UV_PYTHON_INSTALL_DIR_ENV`] to `<data dir>/python` (see
+/// `managed_python_dir`), so the interpreters `uv python install` fetches are removed
+/// with the data directory; the pair is left out when the ambient
+/// [`UV_PYTHON_INSTALL_DIR_ENV`] already names a non-blank directory, which uv then
+/// reads as it is (see `resolve_uv_python_install_dir`).
+///
 /// Note this colocates with the *data directory*, not with a `--prefix` install root; see
 /// the `--prefix` caveat in `docs/manual-testing.md`.
 pub fn uv_command_env(paths: &AppPaths) -> Vec<(String, String)> {

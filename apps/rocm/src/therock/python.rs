@@ -457,6 +457,24 @@ const UV_PYTHON_INSTALL_NO_LAUNCHER_ENV: [(&str, &str); 2] = [
     ("UV_PYTHON_INSTALL_REGISTRY", "0"),
 ];
 
+/// The environment `uv python install` is spawned with: the shared uv environment plus the
+/// switches that keep a launcher or registry entry out of reach of `rocm uninstall`.
+///
+/// Built here, apart from the `Command`, so a unit test can read it on every platform:
+/// `UV_PYTHON_INSTALL_REGISTRY` only does anything on Windows, but the spawn test
+/// `python_install_spawn_confines_interpreter_and_launchers_to_the_data_dir` runs a fake
+/// `uv` script, and `write_fake_executable` in `rocm_core::fake_executable` writes bytes
+/// the OS can run as a program only on unix (its other arm is a plain `fs::write`).
+fn uv_python_install_env(paths: &AppPaths) -> Vec<(String, String)> {
+    let mut env = uv_command_env(paths);
+    env.extend(
+        UV_PYTHON_INSTALL_NO_LAUNCHER_ENV
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+    );
+    env
+}
+
 fn ensure_managed_python(
     paths: &AppPaths,
     requirement: PythonRequirement,
@@ -506,8 +524,7 @@ fn ensure_managed_python(
         // than `--no-bin`/`--no-registry`, which uv before 0.8.0 rejects; older uv
         // ignores unknown variables.
         .args(["python", "install", &version])
-        .envs(uv_command_env(paths))
-        .envs(UV_PYTHON_INSTALL_NO_LAUNCHER_ENV)
+        .envs(uv_python_install_env(paths))
         .stdin(Stdio::null())
         .stdout(install_stdio())
         .stderr(install_stdio())
@@ -2998,6 +3015,36 @@ exit 1
             );
         }
         Ok(())
+    }
+
+    /// The environment `uv python install` is spawned with names the interpreter dir under the
+    /// data dir and turns the launcher and registry entries off. Pure, so it runs on the
+    /// Windows job too, where `UV_PYTHON_INSTALL_REGISTRY` is the variable that matters.
+    #[test]
+    fn python_install_env_turns_launchers_and_registry_off_on_every_platform() {
+        let _guard = PROCESS_ENV_TEST_LOCK.lock().unwrap();
+        let (root, paths) = test_paths("python-install-env");
+        let env = uv_python_install_env(&paths);
+        let ambient_dir = std::env::var_os("UV_PYTHON_INSTALL_DIR").is_some();
+        fs::remove_dir_all(root).ok();
+        let value_of = |key: &str| {
+            env.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value_of("UV_PYTHON_INSTALL_BIN"), Some("0"));
+        assert_eq!(value_of("UV_PYTHON_INSTALL_REGISTRY"), Some("0"));
+        if !ambient_dir {
+            // An ambient directory is passed through by leaving the variable out, so only
+            // an unset one means the managed `python` leaf must be handed to uv.
+            assert_eq!(
+                value_of("UV_PYTHON_INSTALL_DIR").map(PathBuf::from),
+                Some(
+                    rocm_core::runtime::normalize_runtime_path_for_host(&paths.data_dir)
+                        .join("python")
+                )
+            );
+        }
     }
 
     /// The `uv python install` call keeps its interpreter and its launchers inside the data
