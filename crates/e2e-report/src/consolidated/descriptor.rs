@@ -201,18 +201,6 @@ const KNOWN_PLATFORMS: &[KnownPlatform] = &[
         os: "Linux",
         slugs: &["mi300x"],
     },
-    // The same gfx942 target (the queue's pull request lane is an MI325X), run on a
-    // self-hosted MI300X runner instead of on the shared GPU
-    // queue: a pull request's `e2e-gpu-report` is the queue's, so the self-hosted
-    // MI300X lane uploads under this name and renders beside it. No slug names it:
-    // the sidecar's `mi300x` is the queue's row, and a report with only a
-    // sidecar left cannot say which it came from.
-    KnownPlatform {
-        artifact: "e2e-gpu-selfhosted-report",
-        platform: "MI300X (self-hosted)",
-        os: "Linux",
-        slugs: &[],
-    },
     // The gfx target IS the slug for this lane: `platform_hardware_slug` has no
     // product-name mapping for it.
     KnownPlatform {
@@ -355,7 +343,6 @@ mod tests {
         for (name, platform, os) in [
             ("e2e-report", "Mock", "Linux"),
             ("e2e-gpu-report", "MI300X", "Linux"),
-            ("e2e-gpu-selfhosted-report", "MI300X (self-hosted)", "Linux"),
             ("e2e-gpu-rad3-report", "R9700", "Linux"),
             ("e2e-gpu-mi350p-report", "MI350P", "Linux"),
             ("e2e-gpu-w7900-report", "W7900", "Linux"),
@@ -376,8 +363,10 @@ mod tests {
 
     #[test]
     fn parse_descriptor_strips_nightly_workflow_channel_suffix() {
-        // Real artifact names from `.github/workflows/nightly.yml`, which always
-        // inserts the channel as the final segment before `-report`. A synthetic
+        // Artifact names of the shape `.github/workflows/nightly.yml` gives its
+        // lanes, which always inserts the channel as the final segment before
+        // `-report` (the Strix names are ones it uploads today; the `e2e-gpu-*`
+        // and `rad3`/`mi350p` ones are kept to pin the parser). A synthetic
         // label like "mi300x-release" wouldn't reproduce the bug this guards
         // against: nightly-channel artifacts falling through to
         // `fallback_descriptor` and being mislabeled "Linux".
@@ -428,7 +417,8 @@ mod tests {
         let new_lane = parse_descriptor(&queue_artifact_name("mi400x", true, None));
         assert_eq!(new_lane.platform, "MI400X (queue, advisory)");
         assert_eq!(new_lane.channel_from_name, None);
-        // A queue MI300X lane is not the self-hosted MI300X lane.
+        // A queue MI300X lane keeps its own label, apart from `e2e-gpu-report`,
+        // which the report labels MI300X too.
         assert_ne!(
             parse_descriptor("e2e-queue-mi300x-report").platform,
             parse_descriptor("e2e-gpu-report").platform

@@ -177,7 +177,7 @@ pub struct ScenarioDecl {
     /// on-demand runs and only runs in the merge queue, which opts in via
     /// `E2E_MERGE_QUEUE`. Keeps the PR feedback loop short while still exercising
     /// the heavy serves before a change lands. Only the Windows Strix and WSL2
-    /// lanes run in the merge queue; the native Linux GPU lanes (MI300X,
+    /// lanes run in the merge queue; the Linux GPU lanes (the gfx942 queue lane,
     /// Strix Ubuntu) do not.
     pub merge_queue: bool,
 }
@@ -784,7 +784,7 @@ mod tests {
                 gfx_target: Some("gfx942".into()),
                 has_amd_gpu: true,
                 // A job reaching all eight of an MI300X host's GPUs. This is
-                // not the real MI300X lane, whose job has seen one KFD GPU
+                // not the (retired) self-hosted MI300X lane, whose job had seen one KFD GPU
                 // node (docs/ci-hardware-testing.md, "GPU visibility on the
                 // hardware pool"), so a test resolving `ExpectPass` for a
                 // `@requires-multi-gpu` scenario here does not mean that lane
