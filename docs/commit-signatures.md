@@ -79,7 +79,11 @@ prek install -t pre-push    # pre-push
   spellings) and `user.signingkey` is set, with remediation if not.
 - **pre-push**: `cargo xtask verify-commits` — verifies every outgoing commit
   in `origin/main..HEAD` is signed (signature present and not bad) and
-  signed-off. The base is fixed at `origin/main`, so keep it fetched
+  signed-off. Presence is read from the commit object's signature header, so
+  an SSH-signed commit passes without a `gpg.ssh.allowedSignersFile`. Without
+  one git cannot check an SSH signature at all, so in that setup a bad or
+  malformed SSH signature is not caught locally either; only the CI gate below
+  judges it. The base is fixed at `origin/main`, so keep it fetched
   (`git fetch origin main`); on a branch targeting a different base, run the
   check manually with `--base <ref>` for an accurate range.
 
