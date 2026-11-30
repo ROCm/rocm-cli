@@ -188,16 +188,86 @@ fn anthropic_api_key_for_dash() -> Option<String> {
 /// Adapt the built-in `rocm-core` model recipes into the TUI-local summaries the
 /// serve-wizard picker consumes (the bin owns the `rocm-core` dependency so
 /// `rocm-dash-tui`, which `crate_edges.rs` still forbids one, stays free of it).
-fn model_recipe_summaries() -> Vec<ModelRecipeSummary> {
+fn model_recipe_summaries(config: &RocmCliConfig) -> Vec<ModelRecipeSummary> {
+    model_recipe_summaries_on(
+        rocm_core::runtime_is_windows(),
+        config.default_engine.as_deref(),
+    )
+}
+
+/// [`model_recipe_summaries`] with the host's OS injected, so both branches are
+/// assertable from Linux CI (see [`crate::serve_cmd::select_serve_engine_on`]).
+///
+/// A recipe is marked unavailable when the engine `rocm serve` *would actually
+/// pick for it here* is one the platform gate refuses. That question is put to
+/// the resolver rather than answered again from `preferred_engines`, because
+/// the two give different answers: a recipe listing `["aim", "vllm"]` falls
+/// past both on native Windows and lands on Lemonade, so reading the list
+/// would condemn 36 recipes that serve perfectly well.
+fn model_recipe_summaries_on(
+    windows: bool,
+    configured_default_engine: Option<&str>,
+) -> Vec<ModelRecipeSummary> {
     builtin_model_recipes()
         .into_iter()
-        .map(|r| ModelRecipeSummary {
-            // Same rule as the chat planner: a host-gated AIM first choice is
-            // not pre-selected when the recipe lists another engine.
-            preferred_engine: crate::freeform_planner::planner_recipe_engine(&r).map(str::to_owned),
-            id: r.canonical_model_id,
-            aliases: r.aliases,
-            task: r.task,
+        .map(|r| {
+            let unavailable_reason =
+                recipe_unavailable_reason(&r, windows, configured_default_engine);
+            ModelRecipeSummary {
+                // Same rule as the chat planner: a host-gated AIM first choice is
+                // not pre-selected when the recipe lists another engine.
+                preferred_engine: crate::freeform_planner::planner_recipe_engine(&r)
+                    .map(str::to_owned),
+                unavailable_reason,
+                id: r.canonical_model_id,
+                aliases: r.aliases,
+                task: r.task,
+            }
+        })
+        .collect()
+}
+
+/// Why `rocm serve <recipe>` would be refused on this host, if it would be.
+///
+/// No GPU summary is passed: that branch of the resolver only fires for the
+/// Instinct families, which do not exist on native Windows, so it cannot change
+/// the verdict — and probing the GPU to draw a list would put a hardware scan on
+/// the dash's launch path.
+fn recipe_unavailable_reason(
+    recipe: &rocm_core::ModelRecipeRecord,
+    windows: bool,
+    configured_default_engine: Option<&str>,
+) -> Option<String> {
+    let selection = crate::serve_engine_select::select_serve_engine_on(
+        None,
+        configured_default_engine,
+        Some(recipe),
+        None,
+        windows,
+    );
+    // Docker is treated as reachable, as the early `ensure_engine_allowed_on_os`
+    // gate does: whether a daemon is up is a different question from whether
+    // this OS has the adapter at all, and the dash must not shell out to
+    // `docker info` to draw a list.
+    let ruled_out =
+        crate::model_fit::engine_ruled_out_by_platform_on(&selection.engine, windows, || true);
+    crate::model_fit::unsupported_here_for(&selection.engine, ruled_out)
+}
+
+/// The serve-wizard engines this host has no adapter for, with the reason.
+///
+/// Driven off the wizard's own `ENGINES` inventory so the two cannot drift, and
+/// skipping its automatic entry, which names no engine — the CLI resolves that
+/// one, and only ever to something this host can run.
+fn unavailable_engines_on(windows: bool) -> Vec<(String, String)> {
+    rocm_dash_tui::ui::serve_wizard::ENGINES
+        .iter()
+        .skip(rocm_dash_tui::ui::serve_wizard::ENGINE_AUTO + 1)
+        .filter_map(|engine| {
+            let ruled_out =
+                crate::model_fit::engine_ruled_out_by_platform_on(engine, windows, || true);
+            crate::model_fit::unsupported_here_for(engine, ruled_out)
+                .map(|reason| ((*engine).to_owned(), reason))
         })
         .collect()
 }
@@ -327,7 +397,8 @@ pub fn resolved_args(
         anthropic_api_key: anthropic_api_key_for_dash(),
         chat_auto_consent: false,
         chat_mock: false,
-        model_recipes: model_recipe_summaries(),
+        model_recipes: model_recipe_summaries(config),
+        unavailable_engines: unavailable_engines_on(rocm_core::runtime_is_windows()),
         runtimes: runtime_summaries(paths, config),
         automations: automation_summaries(config),
         // The dash chat used to send a four-sentence preamble that never said
@@ -1977,7 +2048,7 @@ mod tests {
     #[test]
     fn model_recipe_summaries_carry_id_and_engine() {
         let records = builtin_model_recipes();
-        let summaries = model_recipe_summaries();
+        let summaries = model_recipe_summaries_on(false, None);
         assert!(!summaries.is_empty());
         assert_eq!(summaries.len(), records.len(), "no recipes dropped");
         // Every summary has a non-empty canonical id (the serve argv target).
@@ -1996,6 +2067,96 @@ mod tests {
         assert_eq!(
             first_summary.preferred_engine.as_ref(),
             first.preferred_engines.first()
+        );
+    }
+
+    /// Exactly which recipes the picker marks on native Windows.
+    ///
+    /// Named rather than counted on purpose. The tempting shortcut — mark
+    /// anything whose engines mention vLLM — would condemn the 36 `aim, vllm`
+    /// recipes too, and a bare count or an `any()` would not notice. Both lists
+    /// are asserted, so over-marking fails as loudly as under-marking.
+    #[test]
+    fn native_windows_marks_the_vllm_only_recipes_and_no_others() {
+        let summaries = model_recipe_summaries_on(true, None);
+        let marked: Vec<&str> = summaries
+            .iter()
+            .filter(|s| !s.is_available())
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(
+            marked,
+            vec![
+                "Qwen/Qwen2.5-0.5B-Instruct",
+                "Qwen/Qwen3.5-4B",
+                "Qwen/Qwen3-32B-FP8",
+                "zai-org/GLM-5-FP8",
+                "meta-llama/Llama-3.2-3B-Instruct",
+                "sshleifer/tiny-gpt2",
+                "Qwen/Qwen3.6-27B",
+                "google/gemma-4-31B-it",
+            ],
+            "only the recipes whose resolved engine is vLLM"
+        );
+        // The rest are servable, and the catalog is not silently shortened.
+        assert_eq!(summaries.len(), builtin_model_recipes().len());
+        for s in summaries.iter().filter(|s| s.is_available()) {
+            assert_eq!(s.unavailable_reason, None, "{}", s.id);
+        }
+        // A recipe listing AIM first and vLLM second falls past both here and
+        // lands on Lemonade, so it stays available — this is the case the
+        // shortcut above gets wrong.
+        let aim_then_vllm = summaries
+            .iter()
+            .find(|s| s.id == "meta-llama/Llama-3.3-70B-Instruct")
+            .expect("an aim,vllm recipe");
+        assert!(aim_then_vllm.is_available());
+    }
+
+    #[test]
+    fn nothing_is_marked_where_every_engine_has_an_adapter() {
+        let summaries = model_recipe_summaries_on(false, None);
+        let marked: Vec<&str> = summaries
+            .iter()
+            .filter(|s| !s.is_available())
+            .map(|s| s.id.as_str())
+            .collect();
+        assert!(marked.is_empty(), "nothing marked off Windows: {marked:?}");
+    }
+
+    /// A configured `default_engine` wins over every recipe preference in
+    /// `select_serve_engine`, so on native Windows it condemns the whole
+    /// catalog — and the picker has to say so rather than imply otherwise.
+    #[test]
+    fn a_configured_vllm_default_marks_every_recipe_on_native_windows() {
+        let summaries = model_recipe_summaries_on(true, Some("vllm"));
+        assert!(
+            summaries.iter().all(|s| !s.is_available()),
+            "a vLLM default rules out every recipe here"
+        );
+        assert!(
+            model_recipe_summaries_on(true, Some("lemonade"))
+                .iter()
+                .all(ModelRecipeSummary::is_available),
+            "a Lemonade default rules out none"
+        );
+    }
+
+    #[test]
+    fn the_engine_gate_names_vllm_and_aim_on_native_windows_only() {
+        let gated = unavailable_engines_on(true);
+        assert_eq!(
+            gated.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>(),
+            vec!["vllm", "aim"],
+            "lemonade stays available, and `automatic` is not an engine"
+        );
+        for (engine, reason) in &gated {
+            assert!(reason.contains("native Windows"), "{engine}: {reason}");
+            assert!(reason.contains("WSL or Linux"), "{engine}: {reason}");
+        }
+        assert!(
+            unavailable_engines_on(false).is_empty(),
+            "every engine is available off Windows"
         );
     }
 

@@ -50,7 +50,7 @@ use rocm_core::{
 
 use crate::diagnose_model;
 use crate::gpu_policy::{GpuVramUsage, gpu_vram_usage, vram_capacity_is_meaningful};
-use crate::serve_cmd::select_serve_engine;
+use crate::serve_engine_select::select_serve_engine;
 
 /// Answer `--model` for the machine running the command.
 ///
@@ -472,9 +472,24 @@ pub(crate) fn engine_ruled_out_by_platform_with(
     engine: &str,
     docker_reachable: impl FnOnce() -> bool,
 ) -> PlatformRuleOut {
-    if rocm_core::runtime_is_windows() && engine.eq_ignore_ascii_case("vllm") {
+    engine_ruled_out_by_platform_on(engine, rocm_core::runtime_is_windows(), docker_reachable)
+}
+
+/// [`engine_ruled_out_by_platform_with`] with the host's OS injected too.
+///
+/// `runtime_is_windows` is a `const fn` over the compile target, so a caller
+/// that reads it directly can only ever be tested on one branch — and a
+/// `cfg(windows)` test does not run in this repo's Linux CI at all. Taking
+/// `windows` as a parameter is what lets both branches be asserted from
+/// anywhere.
+pub(crate) fn engine_ruled_out_by_platform_on(
+    engine: &str,
+    windows: bool,
+    docker_reachable: impl FnOnce() -> bool,
+) -> PlatformRuleOut {
+    if windows && engine.eq_ignore_ascii_case("vllm") {
         PlatformRuleOut::NativeWindowsVllm
-    } else if rocm_core::runtime_is_windows() && engine.eq_ignore_ascii_case("aim") {
+    } else if windows && engine.eq_ignore_ascii_case("aim") {
         PlatformRuleOut::NativeWindowsAim
     } else if engine.eq_ignore_ascii_case("aim") && !docker_reachable() {
         PlatformRuleOut::AimDockerUnavailable
@@ -492,7 +507,7 @@ pub(crate) fn engine_ruled_out_by_platform_with(
 /// passed in rather than re-derived from `engine` here, so a test can
 /// exercise the "ruled out" branch on Linux CI and the "allowed" branch on a
 /// Windows runner without either one being unreachable.
-fn unsupported_here_for(engine: &str, ruled_out: PlatformRuleOut) -> Option<String> {
+pub(crate) fn unsupported_here_for(engine: &str, ruled_out: PlatformRuleOut) -> Option<String> {
     match ruled_out {
         PlatformRuleOut::Allowed => None,
         PlatformRuleOut::AimDockerUnavailable => Some(format!(

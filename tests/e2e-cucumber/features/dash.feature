@@ -1223,3 +1223,102 @@ Feature: Interactive dashboard
     Then the services manager is closed
     When the user quits the dashboard with Caps Lock on
     Then the dashboard exits successfully
+
+  # ROCMAI-1546: the serve wizard offered every catalogued model and every
+  # engine on every host, so on native Windows it presented vLLM-only models
+  # and the vLLM/AIM engines that `rocm serve` then refused — after the user
+  # had already passed the approval gate.
+  #
+  # `Qwen/Qwen3.6-27B` resolves to vLLM and is refused here;
+  # `meta-llama/Llama-3.3-70B-Instruct` lists AIM then vLLM, falls past both on
+  # native Windows and serves on Lemonade, so it must stay offered. Both are
+  # asserted because the tempting fix — marking anything whose recipe mentions
+  # vLLM — passes the first and fails the second.
+  @id:dash-serve-wizard-marks-models-this-host-cannot-serve @requires-os:windows
+  Scenario: dash-67 - The model list marks what this machine cannot serve
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user opens the model list
+    Then the model list marks "Qwen/Qwen3.6-27B" as unavailable here
+    And the model list offers "meta-llama/Llama-3.3-70B-Instruct" normally
+    When the user presses Escape
+    And the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  @id:dash-serve-wizard-refuses-an-unservable-model @requires-os:windows
+  Scenario: dash-68 - Choosing a model this machine cannot serve explains why
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user opens the model list
+    And the user filters the model list to "Qwen3.6-27B"
+    And the user presses Enter in the serve wizard
+    Then the model list explains "serve it from WSL or Linux" and stages nothing
+    When the user presses Escape
+    And the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # Engine cycles automatic → lemonade → vllm, so two Rights land on vLLM; from
+  # Engine, Down walks Device → Host → Port → Mode → Launch.
+  @id:dash-serve-wizard-refuses-an-engine-with-no-adapter @requires-os:windows
+  Scenario: dash-69 - Launching on an engine this machine has no adapter for is refused
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user types "demo-model" into the serve wizard
+    And the user expands the serve wizard's Advanced settings
+    And the user presses Down 1 times in the serve wizard
+    And the user presses Right 2 times in the serve wizard
+    And the user presses Down 5 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    Then the serve wizard refuses to launch and says "serve it from WSL or Linux"
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # The control for dash-67..69. Everything above is invisible on a host with
+  # every adapter, and a marking bug that fired unconditionally would be caught
+  # here rather than only on the Windows lane.
+  @id:dash-serve-wizard-marks-nothing-where-every-engine-runs @requires-os:linux
+  Scenario: dash-70 - Nothing is marked where every engine has an adapter
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user opens the model list
+    Then the model list marks nothing as unavailable
+    And the model list offers "Qwen/Qwen3.6-27B" normally
+    When the user presses Escape
+    And the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # The companion control for dash-69, and the only check that its key sequence
+  # reaches Launch at all: the same keys on a host with every adapter must
+  # stage the launch rather than refuse it. Without this, an off-by-one in the
+  # cycling or the walk to Launch would make dash-69 pass on Windows for the
+  # wrong reason — no approval staged looks the same as a refusal.
+  @id:dash-serve-wizard-stages-a-launch-where-the-engine-runs @requires-os:linux
+  Scenario: dash-71 - The same keys stage a vLLM launch where vLLM has an adapter
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user types "demo-model" into the serve wizard
+    And the user expands the serve wizard's Advanced settings
+    And the user presses Down 1 times in the serve wizard
+    And the user presses Right 2 times in the serve wizard
+    And the user presses Down 5 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    Then the serve wizard stages a launch on "vllm"
+    When the user presses Escape
+    Then the serve wizard approval closes and the wizard stays open
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully

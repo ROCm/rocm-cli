@@ -1570,6 +1570,106 @@ async fn press_enter_in_serve_wizard(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to press Enter in the serve wizard: {e}"));
 }
 
+#[when(expr = "the user presses Right {int} times in the serve wizard")]
+async fn press_right_in_serve_wizard(world: &mut E2eWorld, times: u32) {
+    for _ in 0..times {
+        session(world)
+            .send("\x1b[C")
+            .unwrap_or_else(|e| panic!("failed to cycle right in the serve wizard: {e}"));
+    }
+}
+
+// Enter on the Model field (where the wizard opens focused) is what opens the
+// recipe picker, so this step deliberately does no navigation first.
+#[when("the user opens the model list")]
+async fn open_model_list(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to open the model list: {e}"));
+    tui.wait_for_screen("Pick a model recipe", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the model list did not open: {e}"));
+}
+
+#[when(expr = "the user filters the model list to {string}")]
+async fn filter_model_list(world: &mut E2eWorld, text: String) {
+    let tui = session(world);
+    tui.send(&text)
+        .unwrap_or_else(|e| panic!("failed to filter the model list by {text:?}: {e}"));
+    tui.wait_for_screen(&format!("filter: {text}"), default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the model list did not take the filter: {e}"));
+}
+
+/// The row for `model` is on screen AND carries the unavailable mark.
+///
+/// Both halves matter: the point of the change is that the model stays listed
+/// and says why, so an assertion that only checked for the mark would also pass
+/// if the row had been dropped from a different part of the list.
+#[then(expr = "the model list marks {string} as unavailable here")]
+async fn model_list_marks_unavailable(world: &mut E2eWorld, model: String) {
+    let tui = session(world);
+    tui.wait_for_screen(&model, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("{model} is not listed at all: {e}"));
+    let screen = tui.screen_text();
+    let row = screen
+        .lines()
+        .find(|line| line.contains(&model))
+        .unwrap_or_else(|| panic!("no row for {model}:\n{screen}"));
+    assert!(
+        row.contains("unavailable:"),
+        "{model} is listed without the unavailable mark:\n{row}"
+    );
+    assert!(
+        row.contains("WSL or Linux"),
+        "{model} is marked without naming where it would serve:\n{row}"
+    );
+}
+
+#[then(expr = "the model list offers {string} normally")]
+async fn model_list_offers_normally(world: &mut E2eWorld, model: String) {
+    let tui = session(world);
+    tui.wait_for_screen(&model, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("{model} is not listed: {e}"));
+    let screen = tui.screen_text();
+    let row = screen
+        .lines()
+        .find(|line| line.contains(&model))
+        .unwrap_or_else(|| panic!("no row for {model}:\n{screen}"));
+    assert!(
+        !row.contains("unavailable:"),
+        "{model} is wrongly marked unavailable:\n{row}"
+    );
+}
+
+#[then("the model list marks nothing as unavailable")]
+async fn model_list_marks_nothing(world: &mut E2eWorld) {
+    let screen = session(world).screen_text();
+    assert!(
+        !screen.contains("unavailable:"),
+        "a host that can serve every engine marked something:\n{screen}"
+    );
+}
+
+#[then(expr = "the model list explains {string} and stages nothing")]
+async fn model_list_explains(world: &mut E2eWorld, message: String) {
+    let tui = session(world);
+    tui.wait_for_screen(&message, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the model list did not explain the refusal: {e}"));
+    let screen = tui.screen_text();
+    assert!(
+        screen.contains("Pick a model recipe"),
+        "the list must stay open so another model can be chosen:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Approve"),
+        "choosing an unservable model must stage no launch:\n{screen}"
+    );
+}
+
 // The approval card is what the user is asked to approve, so the staged
 // command line is asserted there: an automatic form stages a bare
 // `serve <model>`, with no engine or port flag the CLI should be choosing.
@@ -1586,6 +1686,29 @@ async fn serve_wizard_asks_to_approve_automatic(world: &mut E2eWorld, command: S
     assert!(
         screen.contains(&command) && !screen.contains("--engine") && !screen.contains("--port"),
         "expected a bare `{command}` with no engine or port flag:\n{screen}"
+    );
+}
+
+/// The approval card is up AND carries `--engine <engine>`.
+///
+/// Pins the key arithmetic the Windows-only engine-gate scenarios depend on:
+/// if cycling or the walk to Launch were off by one, Enter would do something
+/// else and no approval would be staged — which on the Windows lane would look
+/// identical to the refusal those scenarios are asserting.
+#[then(expr = "the serve wizard stages a launch on {string}")]
+async fn serve_wizard_stages_launch_on(world: &mut E2eWorld, engine: String) {
+    let tui = session(world);
+    tui.wait_for_screen(
+        "Port: automatic; endpoint shown after launch",
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the serve wizard did not stage an approval: {e}"));
+    let screen = tui.screen_text();
+    let flag = format!("--engine {engine}");
+    assert!(
+        screen.contains(&flag),
+        "expected the staged command to carry `{flag}`:\n{screen}"
     );
 }
 

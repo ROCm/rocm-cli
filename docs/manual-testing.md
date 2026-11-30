@@ -1730,6 +1730,42 @@ automated stop test uses the scripted engine or a planted record. If you do see
 verdict, whereas a *rocm* "exited unexpectedly" line for a stop you asked for is
 the real regression.
 
+### 4g. The Serve Wizard On A Host With No vLLM (ROCMAI-1546)
+
+**Native Windows only.** This checks that the dash serve wizard refuses what the
+CLI refuses, instead of offering it and failing after the approval gate. On
+Linux and WSL every engine is available, so nothing here is marked and the
+section proves nothing — that is the control, not a pass.
+
+```powershell
+rocm dash
+```
+
+Open the Observe tab, press `w` for the serve wizard, and with the Model field
+focused press Enter to open the recipe picker.
+
+Expected result in the picker:
+
+- the recipes this machine can serve are listed **first**;
+- below them, the vLLM-only recipes — `Qwen/Qwen3.6-27B` and
+  `google/gemma-4-31B-it` are the two featured ones — are dimmed and read
+  `unavailable: vllm has no adapter on native Windows; serve it from WSL or
+  Linux`, with no engine named;
+- they are still listed and still findable: typing `gemma` narrows to them
+  rather than hiding them;
+- pressing Enter on one does **not** fill the Model field or stage a launch; the
+  wizard says why and the picker stays open to choose something else.
+
+Then Esc back to the form, expand `Advanced settings`, and cycle Engine to
+`vllm`. Expect the row to read `unavailable: …`, the collapsed summary to say
+`Customized · engine needs attention`, and Launch to refuse with the same
+WSL-or-Linux guidance — for any model, including one Lemonade could serve.
+
+The case worth checking deliberately, because it is the one a careless fix gets
+wrong: a recipe listing AIM first and vLLM second (`meta-llama/Llama-3.3-70B-Instruct`)
+must stay **available** here. On native Windows the CLI falls past both and
+serves it on Lemonade, so marking it would be a false refusal.
+
 ## 5. Reuse Is Exempt From The No-GPU Refusal
 
 **Linux or WSL only.** Unlike the rest of this file, the commands below are

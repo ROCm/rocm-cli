@@ -266,6 +266,14 @@ pub struct ServeWizardState {
     /// The dashboard builds the wizard with [`Default`], so it stays `false`
     /// there and nothing about the dashboard's behaviour changes.
     pub focused_host: bool,
+    /// Engines from [`ENGINES`] this host has no adapter for, each with the
+    /// reason, as `(engine, reason)`.
+    ///
+    /// The bin fills this from the same platform gate `rocm serve` enforces, so
+    /// the wizard cannot offer an engine the launch would then refuse. Empty —
+    /// the default — means every engine is available, which is the case on
+    /// Linux and the behaviour every caller had before this existed.
+    pub unavailable_engines: Vec<(String, String)>,
 }
 
 impl Default for ServeWizardState {
@@ -287,6 +295,7 @@ impl Default for ServeWizardState {
             active_job: None,
             message: None,
             focused_host: false,
+            unavailable_engines: Vec::new(),
         }
     }
 }
@@ -388,10 +397,28 @@ impl ServeWizardState {
             return "Automatic";
         }
         match self.validate_advanced() {
+            Err((Field::Engine, _)) => "Customized · engine needs attention",
             Err((Field::Port, _)) => "Customized · port needs attention",
             Err((Field::Host, _)) => "Customized · host needs attention",
             _ => "Customized",
         }
+    }
+
+    /// The engine currently chosen, or `None` while it is automatic (where the
+    /// CLI picks, and only ever picks one this host can run).
+    #[must_use]
+    pub fn chosen_engine(&self) -> Option<&'static str> {
+        (self.engine_idx != ENGINE_AUTO).then(|| ENGINES[self.engine_idx.min(ENGINES.len() - 1)])
+    }
+
+    /// Why this host cannot serve on the chosen engine; `None` when it can.
+    #[must_use]
+    pub fn chosen_engine_unavailable(&self) -> Option<&str> {
+        let chosen = self.chosen_engine()?;
+        self.unavailable_engines
+            .iter()
+            .find(|(engine, _)| engine.eq_ignore_ascii_case(chosen))
+            .map(|(_, reason)| reason.as_str())
     }
 
     /// Validate the whole form. On success returns the concrete port to emit
@@ -406,6 +433,14 @@ impl ServeWizardState {
     /// The host/port half of [`Self::validate`], independent of the model, so
     /// the collapsed summary can report a broken hidden override on its own.
     fn validate_advanced(&self) -> Result<Option<u16>, (Field, String)> {
+        // Refuse an engine this host has no adapter for before anything else:
+        // the CLI would refuse the launch anyway, and finding that out after
+        // the approval gate is the whole complaint. An automatic engine never
+        // lands here — the CLI resolves that one, and only to something it can
+        // actually run.
+        if let Some(reason) = self.chosen_engine_unavailable() {
+            return Err((Field::Engine, reason.to_owned()));
+        }
         let host = self.host.trim();
         if host.is_empty() {
             return Err((
@@ -447,10 +482,12 @@ impl ServeWizardState {
         let port = self.validate()?;
         let model = self.model.trim();
         let mut args = vec!["serve".to_string(), model.to_string()];
-        // Automatic engine → the CLI resolves it.
-        if self.engine_idx != ENGINE_AUTO {
+        // Automatic engine → the CLI resolves it, and no `--engine` is emitted.
+        // Same definition the host gate asks, so the engine that reaches argv
+        // is exactly the one that was checked against this host.
+        if let Some(engine) = self.chosen_engine() {
             args.push("--engine".to_string());
-            args.push(ENGINES[self.engine_idx.min(ENGINES.len() - 1)].to_string());
+            args.push(engine.to_string());
         }
         // Device policy is automatic and GPU-required; omitting `--device`
         // already means `gpu_required` in the CLI.
@@ -513,6 +550,9 @@ pub fn on_key(
                 w.model = summary.id;
                 w.picker = None;
             }
+            // Keep the picker open so the user can choose something else, and
+            // say why rather than letting Enter look broken.
+            PickerOutcome::Unavailable(reason) => w.message = Some(reason),
             PickerOutcome::Cancelled => w.picker = None,
             PickerOutcome::None => {}
         }
@@ -1064,10 +1104,21 @@ fn field_line<'a>(
             bracketed(&w.model, model_placeholder),
             value_style,
         )),
-        Field::Engine => spans.push(Span::styled(
-            chevroned(ENGINES[w.engine_idx.min(ENGINES.len() - 1)]),
-            value_style,
-        )),
+        Field::Engine => {
+            spans.push(Span::styled(
+                chevroned(ENGINES[w.engine_idx.min(ENGINES.len() - 1)]),
+                value_style,
+            ));
+            // The engine stays selectable so the user can read why this host
+            // refuses it, and so cycling past it still works; Launch is what
+            // actually refuses.
+            if let Some(reason) = w.chosen_engine_unavailable() {
+                spans.push(Span::styled(
+                    format!("  unavailable: {reason}"),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+        }
         // Read-only: no chevrons, no brackets — nothing to change here.
         Field::Device => spans.push(Span::styled(DEVICE_POLICY, value_style)),
         Field::Host => {
@@ -1331,6 +1382,153 @@ mod tests {
             assert_eq!(field, Field::Host, "{host}");
             assert_eq!(msg, PUBLIC_HOST_NEEDS_CLI, "{host}");
         }
+    }
+
+    /// The gate the bin installs on native Windows: vLLM and AIM have no
+    /// adapter there, Lemonade does.
+    fn native_windows_engine_gate() -> Vec<(String, String)> {
+        vec![
+            (
+                "vllm".to_owned(),
+                "vllm has no adapter on native Windows; serve it from WSL or Linux".to_owned(),
+            ),
+            (
+                "aim".to_owned(),
+                "aim has no adapter on native Windows; serve it from WSL or Linux".to_owned(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn an_engine_this_host_has_no_adapter_for_is_refused_before_launching() {
+        for (idx, engine) in [(2, "vllm"), (3, "aim")] {
+            assert_eq!(ENGINES[idx], engine, "index/engine pairing");
+            let w = ServeWizardState {
+                model: "m".into(),
+                engine_idx: idx,
+                unavailable_engines: native_windows_engine_gate(),
+                ..Default::default()
+            };
+            let (field, msg) = w.build_args().unwrap_err();
+            assert_eq!(field, Field::Engine, "{engine}");
+            assert!(msg.contains("native Windows"), "{engine}: {msg}");
+            assert!(msg.contains("WSL or Linux"), "{engine}: {msg}");
+        }
+    }
+
+    #[test]
+    fn a_gated_host_still_launches_on_an_engine_it_does_have() {
+        // Lemonade is not in the gate, so the form builds as it always did —
+        // the refusal is per engine, not a blanket block on a Windows host.
+        let w = ServeWizardState {
+            model: "m".into(),
+            engine_idx: 1,
+            unavailable_engines: native_windows_engine_gate(),
+            ..Default::default()
+        };
+        assert_eq!(ENGINES[1], "lemonade");
+        assert_eq!(
+            w.build_args().unwrap(),
+            vec!["serve", "m", "--engine", "lemonade"]
+        );
+    }
+
+    #[test]
+    fn an_automatic_engine_is_never_refused_by_the_host_gate() {
+        // Automatic emits no `--engine`; the CLI resolves one, and only ever to
+        // something this host can run. Gating it here would block the default
+        // form outright on Windows.
+        let w = ServeWizardState {
+            model: "m".into(),
+            unavailable_engines: native_windows_engine_gate(),
+            ..Default::default()
+        };
+        assert_eq!(w.engine_idx, ENGINE_AUTO);
+        assert_eq!(w.chosen_engine_unavailable(), None);
+        assert_eq!(w.build_args().unwrap(), vec!["serve", "m"]);
+    }
+
+    #[test]
+    fn no_engine_is_refused_where_the_host_gate_is_empty() {
+        // Linux: every engine stays launchable, which is the behaviour every
+        // caller had before the gate existed.
+        for (idx, engine) in ENGINES.iter().enumerate() {
+            let w = ServeWizardState {
+                model: "m".into(),
+                engine_idx: idx,
+                ..Default::default()
+            };
+            assert_eq!(w.chosen_engine_unavailable(), None, "{engine}");
+            assert!(w.build_args().is_ok(), "{engine}");
+        }
+    }
+
+    #[test]
+    fn a_gated_engine_makes_the_collapsed_advanced_summary_say_so() {
+        let w = ServeWizardState {
+            model: "m".into(),
+            engine_idx: 2,
+            unavailable_engines: native_windows_engine_gate(),
+            ..Default::default()
+        };
+        assert_eq!(w.advanced_summary(), "Customized · engine needs attention");
+    }
+
+    #[test]
+    fn the_engine_row_shows_why_this_host_refuses_the_chosen_engine() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let theme = Theme::from_name("default-dark");
+        let backend = TestBackend::new(116, 28);
+        let mut term = Terminal::new(backend).unwrap();
+        let w = ServeWizardState {
+            model: "m".into(),
+            engine_idx: 2,
+            advanced_expanded: true,
+            unavailable_engines: native_windows_engine_gate(),
+            ..Default::default()
+        };
+        let jobs = State::default();
+        term.draw(|f| draw_serve_wizard(f, f.area(), &w, &jobs, &[], &theme))
+            .unwrap();
+        let out: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(out.contains("vllm"), "the engine is still shown:\n{out}");
+        assert!(
+            out.contains("unavailable: vllm has no adapter"),
+            "the row says why:\n{out}"
+        );
+    }
+
+    #[test]
+    fn choosing_an_unservable_recipe_explains_why_and_leaves_the_model_alone() {
+        let recipes = vec![ModelRecipeSummary {
+            id: "Qwen/Qwen3.6-27B".into(),
+            aliases: vec![],
+            task: "chat".into(),
+            preferred_engine: Some("vllm".into()),
+            unavailable_reason: Some(
+                "vllm has no adapter on native Windows; serve it from WSL or Linux".into(),
+            ),
+        }];
+        let mut wiz = Some(ServeWizardState {
+            picker: Some(ModelPicker::default()),
+            ..Default::default()
+        });
+        let mut jobs = State::default();
+        let effects = on_key(&mut wiz, &mut jobs, &recipes, key(KeyCode::Enter));
+        assert!(effects.is_empty(), "nothing is launched");
+        let w = wiz.as_ref().unwrap();
+        assert!(w.model.is_empty(), "the model field is not filled");
+        assert!(w.picker.is_some(), "the picker stays open to choose again");
+        let msg = w.message.as_deref().unwrap_or_default();
+        assert!(msg.contains("native Windows"), "{msg}");
+        assert!(msg.contains("WSL or Linux"), "{msg}");
     }
 
     #[test]
@@ -2533,6 +2731,7 @@ mod tests {
             aliases: vec!["glm".into()],
             task: "chat".into(),
             preferred_engine: Some("vllm".into()),
+            unavailable_reason: None,
         }];
         let mut wiz = Some(ServeWizardState::default()); // field 0 = Model
         let mut jobs = State::default();
@@ -2570,12 +2769,14 @@ mod tests {
                 aliases: vec!["qwen".into()],
                 task: "chat".into(),
                 preferred_engine: None,
+                unavailable_reason: None,
             },
             ModelRecipeSummary {
                 id: "GLM-4".into(),
                 aliases: vec!["glm".into()],
                 task: "chat".into(),
                 preferred_engine: None,
+                unavailable_reason: None,
             },
         ];
         let mut wiz = Some(ServeWizardState::default());
@@ -2598,6 +2799,7 @@ mod tests {
             aliases: vec![],
             task: "chat".into(),
             preferred_engine: None,
+            unavailable_reason: None,
         }];
         let mut wiz = Some(ServeWizardState::default());
         let mut jobs = State::default();

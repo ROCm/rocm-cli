@@ -1163,7 +1163,7 @@ fn preferred_engine_action_target(
     // AIM is host-gated (GPU family, platform), so name the engine `rocm serve`
     // would pick on this host instead of assuming AIM.
     let host = host_gpu.get_or_init(|| rocm_core::detect_host_gpu_summary(paths));
-    crate::serve_cmd::select_serve_engine(None, None, Some(recipe), Some(host)).engine
+    crate::serve_engine_select::select_serve_engine(None, None, Some(recipe), Some(host)).engine
 }
 
 #[allow(dead_code)]
