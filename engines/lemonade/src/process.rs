@@ -1089,6 +1089,8 @@ pub(crate) fn spawn_serve_http_background(
 mod tests {
     use super::*;
     use crate::DEFAULT_MODEL;
+    // Used by the Linux-only staging test, so unused (and denied) on other hosts.
+    #[cfg(target_os = "linux")]
     use crate::sdk_root::OfferedSdk;
     use rocm_engine_protocol::DevicePolicy;
     use serde_json::json;
