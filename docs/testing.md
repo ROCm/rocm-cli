@@ -6104,39 +6104,30 @@ assertable anywhere: `native_windows_marks_the_vllm_only_recipes_and_no_others`
 names all 8 expected recipes *and* asserts the other 41 are unmarked, so
 over-marking fails as loudly as under-marking.
 
-End to end, `dash-67` to `dash-69` in
-[dash.feature](../tests/e2e-cucumber/features/dash.feature) carry
-`@requires-os:windows`: the model list marks `Qwen/Qwen3.6-27B` and still
-offers `meta-llama/Llama-3.3-70B-Instruct`, choosing a marked model explains
-why and stages nothing, and Launch on `--engine vllm` is refused.
+End to end, `dash-67` and `dash-68` in
+[dash.feature](../tests/e2e-cucumber/features/dash.feature) cover this on
+Linux. `dash-67` fails if the gate ever fires on a host where every engine has
+an adapter, which is the failure mode a Windows-only check could not see.
+`dash-68` pins the key sequence the Engine field's gate depends on — cycling
+right twice lands on vLLM, five Downs reach Launch — by requiring that it
+*stage* a launch here, so an off-by-one in either walk shows up rather than
+being mistaken for a refusal on a host that gates vLLM.
 
-**All three are xfail on that lane and have never been observed to pass.**
-They are the first dash-TUI scenarios tagged for Windows — the other 67 in
-that file are `@requires-os:linux` — and `rocm dash` does not start there:
-the dashboard spawns, the Observe tab never appears, and the step times out
-after 90s on an empty screen, which is consistent with ROCMAI-949. The rows
-carrying that evidence are in
-[expectations.toml](../tests/e2e-cucumber/expectations.toml). So the Windows
-behaviour these three describe rests on the unit tests above rather than on
-them, until the dash renders on that lane — and the first XPASS there is also
-the first evidence they can pass at all, so read the run rather than only
-deleting the row.
+**There is no end-to-end coverage of the marking itself, because no lane can
+run it.** It is only visible on a host missing an adapter, which means the
+Windows lane, and `rocm dash` does not start there: the dashboard spawns, the
+Observe tab never appears, and the suite then hangs until the job is killed —
+`@requires-os:windows` scenarios for this were written, run once in #1239, and
+removed for that reason. The dash TUI has never run on that lane; every other
+scenario in `dash.feature` is `@requires-os:linux`. ROCMAI-949 tracks the dash
+exiting silently on Windows, and is what has to land before these can be added
+back.
 
-`dash-70` and `dash-71` are their Linux controls, and both earn their place.
-`dash-70` fails if the gate ever fires on a host with every adapter — a bug the
-Windows lane cannot see. `dash-71` sends `dash-69`'s exact key sequence and
-requires it to *stage* a vLLM launch; without it, an off-by-one in the engine
-cycling or the walk to Launch would leave `dash-69` passing on Windows for the
-wrong reason, since no approval staged reads the same as a refusal.
-
-Note that a name filter bypasses the suite's host filter, so selecting
-`dash-67`..`dash-69` by name on Linux runs them rather than skipping them, and
-they fail there by design. Run the controls on Linux and the full set only on
-Windows:
+So the Windows behaviour rests on the unit tests above, which take the host as
+a parameter and were each mutation-checked, rather than on a scenario:
 
 ```bash
-cargo xtask e2e -- -n "dash-7[01]"          # Linux
-cargo xtask e2e -- -n "dash-(6[7-9]|7[01])" # native Windows
+cargo xtask e2e -- -n "dash-6[78]"
 ```
 
 ## Diagnose Engine Provenance

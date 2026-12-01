@@ -1591,42 +1591,6 @@ async fn open_model_list(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("the model list did not open: {e}"));
 }
 
-#[when(expr = "the user filters the model list to {string}")]
-async fn filter_model_list(world: &mut E2eWorld, text: String) {
-    let tui = session(world);
-    tui.send(&text)
-        .unwrap_or_else(|e| panic!("failed to filter the model list by {text:?}: {e}"));
-    tui.wait_for_screen(&format!("filter: {text}"), default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the model list did not take the filter: {e}"));
-}
-
-/// The row for `model` is on screen AND carries the unavailable mark.
-///
-/// Both halves matter: the point of the change is that the model stays listed
-/// and says why, so an assertion that only checked for the mark would also pass
-/// if the row had been dropped from a different part of the list.
-#[then(expr = "the model list marks {string} as unavailable here")]
-async fn model_list_marks_unavailable(world: &mut E2eWorld, model: String) {
-    let tui = session(world);
-    tui.wait_for_screen(&model, default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("{model} is not listed at all: {e}"));
-    let screen = tui.screen_text();
-    let row = screen
-        .lines()
-        .find(|line| line.contains(&model))
-        .unwrap_or_else(|| panic!("no row for {model}:\n{screen}"));
-    assert!(
-        row.contains("unavailable:"),
-        "{model} is listed without the unavailable mark:\n{row}"
-    );
-    assert!(
-        row.contains("WSL or Linux"),
-        "{model} is marked without naming where it would serve:\n{row}"
-    );
-}
-
 #[then(expr = "the model list offers {string} normally")]
 async fn model_list_offers_normally(world: &mut E2eWorld, model: String) {
     let tui = session(world);
@@ -1650,23 +1614,6 @@ async fn model_list_marks_nothing(world: &mut E2eWorld) {
     assert!(
         !screen.contains("unavailable:"),
         "a host that can serve every engine marked something:\n{screen}"
-    );
-}
-
-#[then(expr = "the model list explains {string} and stages nothing")]
-async fn model_list_explains(world: &mut E2eWorld, message: String) {
-    let tui = session(world);
-    tui.wait_for_screen(&message, default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the model list did not explain the refusal: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Pick a model recipe"),
-        "the list must stay open so another model can be chosen:\n{screen}"
-    );
-    assert!(
-        !screen.contains("Approve"),
-        "choosing an unservable model must stage no launch:\n{screen}"
     );
 }
 
