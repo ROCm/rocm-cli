@@ -298,8 +298,8 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/b7/8d/3f849fcb7935925
 
 [[packages]]
 name = "flash-attn"
-version = "2.8.3"
-wheels = [{ url = "https://rocm.frameworks.amd.com/whl-multi-arch/vllm/flash-attn/flash_attn-2.8.3-cp314-cp314-linux_x86_64.whl", hashes = { sha256 = "79bf29742277e665e696241e21164a11563ae7f3f44fb1151175d52bef44b683" } }]
+version = "2.8.3+rocm10.1.0"
+wheels = [{ url = "https://rocm.frameworks.amd.com/whl-multi-arch/vllm/flash-attn/flash_attn-2.8.3%2Brocm10.1.0-cp314-cp314-linux_x86_64.whl", hashes = { sha256 = "23864ea8962729f6bbfe2f2ce7950697e1f76441c8b765f4b9fa0f16751b10b0" } }]
 
 [[packages]]
 name = "flydsl"
