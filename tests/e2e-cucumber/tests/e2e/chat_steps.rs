@@ -629,18 +629,23 @@ async fn no_line_holding_the_folder_is_offered(world: &mut E2eWorld) {
     );
 }
 
-// ── Local chat with no usable server (chat-26 .. chat-29) ───────────
+// ── Local chat with no usable server (chat-26 .. chat-30) ───────────
 
 /// A model no planted service serves, for chat-29.
 const UNSERVED_MODEL: &str = "Nobody/Serves-This";
 
-/// Run `rocm chat --provider local --prompt Hello` with `extra` arguments in
-/// front, and keep stdout, stderr and the exit code for the `Then` steps; every
-/// scenario here expects a failure, which they check.
+/// The prompt chat-26 .. chat-30 send. It holds a space and shell
+/// metacharacters, so the command the CLI prints quotes it, and chat-26 running
+/// that command shows the quoting survives a shell's word splitting.
+const LOCAL_CHAT_PROMPT: &str = "What is 17*23?";
+
+/// Run `rocm chat --provider local --prompt <LOCAL_CHAT_PROMPT>` with `extra`
+/// arguments in front, and keep stdout, stderr and the exit code for the `Then`
+/// steps; every scenario here expects a failure, which they check.
 fn run_local_chat_for_failure(world: &mut E2eWorld, extra: &[&str]) {
     let mut args = vec!["chat"];
     args.extend_from_slice(extra);
-    args.extend_from_slice(&["--provider", "local", "--prompt", "Hello"]);
+    args.extend_from_slice(&["--provider", "local", "--prompt", LOCAL_CHAT_PROMPT]);
     let (stdout, stderr, rc) = crate::run_rocm(world, &args);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -657,6 +662,14 @@ async fn user_sends_oneshot_chat_without_a_model(world: &mut E2eWorld) {
 )]
 async fn user_sends_oneshot_tools_chat_without_a_model(world: &mut E2eWorld) {
     run_local_chat_for_failure(world, &["--tools"]);
+}
+
+#[when(
+    "the user sends a one-shot chat prompt with ROCm tools through the CLI naming the served model"
+)]
+async fn user_sends_oneshot_tools_chat_naming_the_served_model(world: &mut E2eWorld) {
+    let model = world.model_name.clone().expect("no model name set");
+    run_local_chat_for_failure(world, &["--tools", "--model", &model]);
 }
 
 #[when("the user sends a one-shot chat prompt through the CLI naming a model no server serves")]
@@ -724,12 +737,11 @@ async fn user_runs_the_printed_chat_command(world: &mut E2eWorld) {
         .into_iter()
         .next()
         .expect("the CLI printed no chat command");
-    let args: Vec<String> = line
-        .split_whitespace()
-        .skip(1)
-        .map(|arg| arg.trim_matches('\'').to_owned())
-        .collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // The CLI quotes each argument for a POSIX shell, so split it the way a
+    // shell would; a prompt or model name with a space stays one argument.
+    let words = shlex::split(line)
+        .unwrap_or_else(|| panic!("the printed chat command is not valid shell: {line}"));
+    let args: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
     let (stdout, stderr, rc) = crate::run_rocm(world, &args);
     assert!(
         rc == 0,
@@ -748,7 +760,7 @@ async fn served_model_received_the_prompt(world: &mut E2eWorld) {
     assert!(
         requests
             .iter()
-            .any(|request| request.to_string().contains("Hello")),
+            .any(|request| request.to_string().contains(LOCAL_CHAT_PROMPT)),
         "the model must receive the prompt when the printed command is run, got {requests:?}"
     );
 }
@@ -784,6 +796,23 @@ async fn cli_offers_a_command_without_tools(world: &mut E2eWorld) {
     );
 }
 
+#[then("the CLI says --tools uses only the built-in assistant, not that no model was given")]
+async fn cli_says_tools_ignores_the_model(world: &mut E2eWorld) {
+    let stderr = chat_stderr(world);
+    assert!(
+        stderr.contains("A local server is running"),
+        "a ready server must not be reported as missing:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Without --model"),
+        "the user passed --model, so the message must not say they did not:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("With --tools") && stderr.contains("even when --model names another model"),
+        "the message must say --tools uses only the built-in assistant:\n{stderr}"
+    );
+}
+
 #[then("the CLI says no ready server serves that model and lists the ready one")]
 async fn cli_lists_the_ready_server_for_an_unserved_model(world: &mut E2eWorld) {
     let model = world.model_name.clone().expect("no model name set");
@@ -806,7 +835,7 @@ async fn served_model_never_received_the_prompt(world: &mut E2eWorld) {
         .chat_requests();
     let sent = requests
         .iter()
-        .filter(|request| request.to_string().contains("Hello"))
+        .filter(|request| request.to_string().contains(LOCAL_CHAT_PROMPT))
         .collect::<Vec<_>>();
     assert!(
         sent.is_empty(),

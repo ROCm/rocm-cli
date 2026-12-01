@@ -2935,22 +2935,28 @@ cargo test -p rocm-dash-tui --lib chat_runtime
 built-in assistant, so a ready server serving another model is named instead of
 reported as missing. `chat-26` (`chat-local-ready-other-server-is-named`),
 `chat-27` (`chat-local-no-server-fails`), `chat-28`
-(`chat-local-ready-other-server-with-tools`) and `chat-29`
-(`chat-local-unserved-model-lists-ready-servers`) drive the CLI against a
-planted non-assistant server, no server, the same server with `--tools`, and a
-`--model` nothing serves. Each requires a non-zero exit with an empty standard
+(`chat-local-ready-other-server-with-tools`), `chat-29`
+(`chat-local-unserved-model-lists-ready-servers`) and `chat-30`
+(`chat-local-tools-ignores-a-ready-model`) drive the CLI against a planted
+non-assistant server, no server, the same server with `--tools`, a `--model`
+nothing serves, and `--tools` with `--model` naming the ready server. Each
+requires a non-zero exit with an empty standard
 output and the message on stderr (the ready server listed by its `--model`
 name with the command that uses it, `--tools` left out of that command with the
-reason, or "No local assistant is running yet."). `chat-26`, `chat-28` and
-`chat-29` also require that the served model never received the prompt (its
-readiness probe is not the prompt), and `chat-26` then runs the command it was
-shown and requires that the reply prints and the model receives the prompt:
+reason, or "No local assistant is running yet."). `chat-30` also requires that
+the error says `--tools` uses only the built-in assistant and never says
+"Without --model". `chat-26`, `chat-28`, `chat-29` and `chat-30` also require
+that the served model never received the prompt (its readiness probe is not
+the prompt), and `chat-26` then runs the command it was shown, split as a shell
+would split it, and requires that the reply prints and the model receives the
+prompt, which holds a space and shell metacharacters:
 
 ```bash
 cargo xtask e2e -- -n "chat-26"
 cargo xtask e2e -- -n "chat-27"
 cargo xtask e2e -- -n "chat-28"
 cargo xtask e2e -- -n "chat-29"
+cargo xtask e2e -- -n "chat-30"
 cargo test -p rocm --bin rocm chat::turn
 ```
 

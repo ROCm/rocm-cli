@@ -372,6 +372,19 @@ Feature: Chat and endpoint detection
     And the CLI offers a chat command for that model without --tools and says why
     And the served model never received the prompt
 
+  # `--tools` uses the built-in assistant even when `--model` names a ready
+  # server, so the request fails; the message must say so rather than tell a
+  # user who passed `--model` that they passed none. Runs on mock (no GPU).
+  @id:chat-local-tools-ignores-a-ready-model
+  Scenario: chat-30 - With ROCm tools and --model naming a ready server, the advice says --tools uses only the built-in assistant
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt with ROCm tools through the CLI naming the served model
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says --tools uses only the built-in assistant, not that no model was given
+    And the CLI offers a chat command for that model without --tools and says why
+    And the served model never received the prompt
+
   # A `--model` no ready server serves used to read as a missing server too.
   # The error now lists what is ready. Runs on mock (no GPU).
   @id:chat-local-unserved-model-lists-ready-servers

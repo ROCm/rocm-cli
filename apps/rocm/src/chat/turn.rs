@@ -214,6 +214,9 @@ fn render_chat_prompt_result_unsanitized(
     let mut progress = progress;
     let user_prompt = latest_user_chat_message(prompt);
     let assistant_model = local_rocm_tools_assistant_model(provider, rocm_tools).or(model);
+    // With `--tools` on the local provider the user's `--model` is not used, so
+    // the message about a missing server gets none; it says why instead
+    // (`TOOLS_USE_ONLY_BUILTIN_ASSISTANT`).
     let service_needed_model = if local_rocm_tools_assistant_model(provider, rocm_tools).is_some() {
         None
     } else {
@@ -729,6 +732,10 @@ fn local_provider_missing_service_ready_names(error: &anyhow::Error) -> Option<V
     })
 }
 
+/// Why a `--tools` local chat ignores `--model`; printed wherever the advice
+/// drops a `--model` the user may have passed.
+const TOOLS_USE_ONLY_BUILTIN_ASSISTANT: &str = "With --tools, `rocm chat --provider local` uses only the built-in assistant, even when --model names another model.";
+
 fn local_rocm_tools_assistant_model(provider: &str, rocm_tools: bool) -> Option<&'static str> {
     (provider == "local" && rocm_tools).then_some(providers::BUILTIN_ASSISTANT_MODEL_ID)
 }
@@ -739,8 +746,9 @@ fn local_rocm_tools_assistant_model(provider: &str, rocm_tools: bool) -> Option<
 ///
 /// With no ready server it tells the user to start one. With a ready server
 /// that the request does not select (the default is the built-in assistant
-/// alone, and `--model` names one), it says a server is running, lists each by
-/// the name `--model` accepts, and prints the command that uses it.
+/// alone, and `--model` names one, except with `--tools`, which always uses the
+/// built-in assistant), it says a server is running, lists each by the name
+/// `--model` accepts, and prints the command that uses it.
 ///
 /// `ready` is the list `providers::select_local_chat_service` collected in
 /// the scan that found no match and carried in its
@@ -802,9 +810,18 @@ fn local_chat_other_service_text(
             "A local server is running, but not the built-in assistant ({}).",
             providers::BUILTIN_ASSISTANT_MODEL_ID
         );
+        // With `--tools`, `render_chat_prompt_result_unsanitized` passes no
+        // model even when the user named one (its `service_needed_model`, set
+        // from `local_rocm_tools_assistant_model`), so "Without --model" would
+        // contradict the command the user typed.
         let _ = writeln!(
             output,
-            "Without --model, `rocm chat --provider local` uses only the built-in assistant."
+            "{}",
+            if rocm_tools {
+                TOOLS_USE_ONLY_BUILTIN_ASSISTANT
+            } else {
+                "Without --model, `rocm chat --provider local` uses only the built-in assistant."
+            }
         );
     }
     let _ = writeln!(output);
@@ -896,6 +913,10 @@ fn local_chat_service_needed_text(model: Option<&str>, prompt: &str, rocm_tools:
         "After the server is ready, run:\n  {}",
         format_structured_tool_call("rocm", &chat_args)
     );
+    if rocm_tools {
+        // That command has no `--model` even if the user passed one; say why.
+        let _ = writeln!(output, "{TOOLS_USE_ONLY_BUILTIN_ASSISTANT}");
+    }
     let _ = writeln!(output);
     let _ = writeln!(
         output,
@@ -1789,6 +1810,41 @@ install therock";
         assert!(!rendered.contains("Nothing was changed."));
         assert!(!rendered.contains("install sdk"));
         assert!(!rendered.contains("setup TheRock with an LLM"));
+        assert!(
+            rendered.contains(TOOLS_USE_ONLY_BUILTIN_ASSISTANT),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn local_chat_with_tools_a_model_and_no_server_says_why_the_model_is_dropped() {
+        let (_root, paths) = test_paths("local-chat-no-service-tools-model");
+        // `--tools` uses the built-in assistant whatever `--model` names, so
+        // the command it offers leaves `--model` out; the message says why
+        // instead of dropping the user's flag silently.
+        let rendered =
+            render_chat_prompt_result(&paths, "local", Some("org/other"), "What is 17*23?", true)
+                .expect_err("missing local assistant should be an error")
+                .to_string();
+        assert!(rendered.contains("No local assistant is running yet."));
+        assert!(
+            rendered.contains("rocm chat --tools --provider local --prompt"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("--model org/other"), "{rendered}");
+        assert!(
+            rendered.contains(TOOLS_USE_ONLY_BUILTIN_ASSISTANT),
+            "{rendered}"
+        );
+
+        let without_tools =
+            render_chat_prompt_result(&paths, "local", Some("org/other"), "hi", false)
+                .expect_err("missing local assistant should be an error")
+                .to_string();
+        assert!(
+            !without_tools.contains(TOOLS_USE_ONLY_BUILTIN_ASSISTANT),
+            "{without_tools}"
+        );
     }
 
     #[test]
@@ -1825,6 +1881,51 @@ install therock";
         assert!(rendered.contains("A local server is running"), "{rendered}");
         assert!(rendered.contains("\n  org/other\n"), "{rendered}");
         assert!(!rendered.contains("No local assistant"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_chat_with_tools_and_a_model_does_not_say_no_model_was_given() -> Result<()> {
+        let (_root, paths) = test_paths("local-chat-tools-with-model");
+        paths.ensure()?;
+        // `--tools` sends the prompt to the built-in assistant whatever
+        // `--model` names, so with only `org/other` ready the request fails.
+        // The message must not tell a user who passed `--model` that they
+        // passed none.
+        let server = providers::tests::spawn_models_server_answering("org/other", usize::MAX)?;
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-other",
+            "vllm",
+            "org/other",
+            "org/other",
+            "127.0.0.1",
+            server.port(),
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        record.status = "ready".to_owned();
+        record.write()?;
+
+        let rendered =
+            render_chat_prompt_result(&paths, "local", Some("org/other"), "What is 17*23?", true)
+                .expect_err("--tools needs the built-in assistant, which is not ready")
+                .to_string();
+        server.stop()?;
+
+        assert!(rendered.contains("A local server is running"), "{rendered}");
+        assert!(!rendered.contains("Without --model"), "{rendered}");
+        assert!(
+            rendered.contains(TOOLS_USE_ONLY_BUILTIN_ASSISTANT),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("rocm chat --provider local --model org/other --prompt"),
+            "{rendered}"
+        );
         Ok(())
     }
 
@@ -1876,6 +1977,13 @@ install therock";
         let with_tools = local_chat_other_service_text(&ready[..1], None, "status", true);
         assert!(with_tools.contains("To chat with it, run:"), "{with_tools}");
         assert!(with_tools.contains("--tools is left out"), "{with_tools}");
+        // Wording only: `local_chat_with_tools_and_a_model_does_not_say_no_model_was_given`
+        // proves the behavior, that `--tools` ignores a ready `--model`.
+        assert!(!with_tools.contains("Without --model"), "{with_tools}");
+        assert!(
+            with_tools.contains(TOOLS_USE_ONLY_BUILTIN_ASSISTANT),
+            "{with_tools}"
+        );
         assert!(
             with_tools
                 .lines()

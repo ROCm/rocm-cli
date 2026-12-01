@@ -2493,8 +2493,9 @@ assistant (`Qwen3-4B-Instruct-2507-GGUF`). When it is not running but another
 local server is ready, the command fails with an error on stderr that says a
 server is running, lists each ready server by the name `--model` accepts and
 prints the `rocm chat --provider local --model <name> --prompt …` command that
-uses it; with `--tools` that command leaves `--tools` out, because ROCm tools
-work only with the built-in assistant. A `--model` that no ready server serves
+uses it. `--tools` always uses the built-in assistant, even when `--model`
+names another model, so with `--tools` that command leaves `--tools` out and
+the error says why. A `--model` that no ready server serves
 gets the same list. When nothing can answer the prompt, the prompt is not sent
 and the exit code is non-zero. With no server at all the error on stderr says
 "No local assistant is running yet." and how to start one. With `--tools`, a
