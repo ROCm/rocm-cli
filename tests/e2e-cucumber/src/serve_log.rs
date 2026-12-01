@@ -379,10 +379,12 @@ pub fn port_is_bindable(port: u16) -> std::io::Result<()> {
 /// `/proc/<pid>/fd` and can stall on a descriptor that points at a hung mount,
 /// so the listing cannot be left unbounded: it is built on the branch that
 /// reports a timeout.
+#[cfg(target_os = "linux")]
 const HOLDER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a finished or killed holder probe gets for its output pipes to close
 /// ([`crate::capability::output_within`]'s `grace`).
+#[cfg(target_os = "linux")]
 const HOLDER_PROBE_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Text naming whatever holds loopback TCP `port`, for a failure message.
@@ -390,7 +392,7 @@ const HOLDER_PROBE_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// Runs `ss` (every socket state, so a bound-but-not-listening or lingering
 /// socket shows too) and `fuser -v`, and reports each tool's output or why it
 /// could not run. Best-effort and Linux-only; elsewhere it says so. Each tool
-/// is killed after [`HOLDER_PROBE_TIMEOUT`], so this returns within a few
+/// is killed after `HOLDER_PROBE_TIMEOUT` (5 s), so this returns within a few
 /// seconds, but it still blocks its thread for that long: async callers use
 /// [`port_holders_async`].
 pub fn port_holders(port: u16) -> String {
