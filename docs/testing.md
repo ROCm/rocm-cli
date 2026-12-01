@@ -6110,6 +6110,18 @@ End to end, `dash-67` to `dash-69` in
 offers `meta-llama/Llama-3.3-70B-Instruct`, choosing a marked model explains
 why and stages nothing, and Launch on `--engine vllm` is refused.
 
+**All three are xfail on that lane and have never been observed to pass.**
+They are the first dash-TUI scenarios tagged for Windows — the other 67 in
+that file are `@requires-os:linux` — and `rocm dash` does not start there:
+the dashboard spawns, the Observe tab never appears, and the step times out
+after 90s on an empty screen, which is consistent with ROCMAI-949. The rows
+carrying that evidence are in
+[expectations.toml](../tests/e2e-cucumber/expectations.toml). So the Windows
+behaviour these three describe rests on the unit tests above rather than on
+them, until the dash renders on that lane — and the first XPASS there is also
+the first evidence they can pass at all, so read the run rather than only
+deleting the row.
+
 `dash-70` and `dash-71` are their Linux controls, and both earn their place.
 `dash-70` fails if the gate ever fires on a host with every adapter — a bug the
 Windows lane cannot see. `dash-71` sends `dash-69`'s exact key sequence and

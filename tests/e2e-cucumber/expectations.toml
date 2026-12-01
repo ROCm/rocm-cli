@@ -254,3 +254,37 @@ serve_timeout_secs = 600
 when = { effective_engine = "lemonade", os = "linux" }
 bug = "ROCMAI-1318"
 reason = "Observed: on Linux the install after a failed Lemonade backend alignment installs the llamacpp:rocm backend again instead of reusing the pinned one, so the scenario's reuse check fails."
+
+# dash-67..69: the first dash-TUI scenarios ever tagged for the Windows lane.
+# The other 67 in dash.feature are `@requires-os:linux`, so nothing had
+# established that `rocm dash` runs there at all -- and it does not. Observed on
+# the Strix Halo Windows lane in #1239: "the user opens the dashboard with demo
+# data" passes (the process spawns), then the Observe tab never appears and the
+# step times out after 90s with the captured screen completely EMPTY -- no
+# dashboard frame was ever drawn. That matches ROCMAI-949, where the dash exits
+# silently on Windows after ~45s because the AMD driver's atiadlxx.dll
+# fail-fasts; the empty screen and the timeout are what that looks like from a
+# PTY. The cause is inferred from the symptom rather than traced here, which is
+# why the reasons below say "consistent with" rather than asserting it.
+#
+# These rows are therefore about the dash not starting, NOT about the behaviour
+# the scenarios assert. That behaviour is covered on any host by the unit tests
+# in `dash.rs`, `model_picker.rs` and `serve_wizard.rs`, which inject the host
+# flag, and by dash-70/dash-71 on Linux. Not `flaky`: it is deterministic, so an
+# XPASS is a stale row -- and the first XPASS here is also the first evidence
+# these three can pass anywhere, so whoever sees it should read the run rather
+# than only deleting the row.
+[["dash-serve-wizard-marks-models-this-host-cannot-serve"]]
+when = { os = "windows" }
+bug = "ROCMAI-949"
+reason = "The dash TUI never renders on the Windows lane: the Observe tab times out after 90s with an empty screen, before the model list this scenario reads is reachable. Consistent with the silent dash exit in ROCMAI-949."
+
+[["dash-serve-wizard-refuses-an-unservable-model"]]
+when = { os = "windows" }
+bug = "ROCMAI-949"
+reason = "The dash TUI never renders on the Windows lane: the Observe tab times out after 90s with an empty screen, before the model list this scenario reads is reachable. Consistent with the silent dash exit in ROCMAI-949."
+
+[["dash-serve-wizard-refuses-an-engine-with-no-adapter"]]
+when = { os = "windows" }
+bug = "ROCMAI-949"
+reason = "The dash TUI never renders on the Windows lane: the Observe tab times out after 90s with an empty screen, before the serve wizard this scenario fills in is reachable. Consistent with the silent dash exit in ROCMAI-949."
