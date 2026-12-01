@@ -3731,8 +3731,12 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
                 "e2e-gpu-strix-ubuntu",
                 "e2e-gpu-strix-windows",
                 "e2e-report",
-                "e2e-wsl"
+                "e2e-windows-strix-settled",
+                "e2e-wsl",
+                "e2e-wsl-settled"
             ],
+            // The Strix settle jobs are required-check candidates: a force-cancel that
+            // lands while one still polls ends it `cancelled` and its context with it.
             "the canceller must wait for every job but the lane it cancels"
         );
     }
@@ -4907,6 +4911,223 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         assert_eq!(calls, 2, "{log}");
         assert!(log.contains("could not list this run's jobs"), "{log}");
         assert_eq!(settle_results(&output)["lane-a"]["result"], "success");
+    }
+
+    /// The Strix Halo lanes are required through a settle job each, because the
+    /// lane's own check name is unstable (a skipped matrix job reports under the
+    /// unresolved `${{ matrix.sdk_version }}`). `(settle job id, lane job id, the name the
+    /// settle job's steps use for the lane)`; the lane job id is also the id the settle
+    /// job reads the lane under.
+    const STRIX_SETTLE_JOBS: [(&str, &str, &str); 2] = [
+        ("e2e-wsl-settled", "e2e-wsl", "WSL2"),
+        (
+            "e2e-windows-strix-settled",
+            "e2e-gpu-strix-windows",
+            "Windows",
+        ),
+    ];
+
+    #[test]
+    fn strix_settle_jobs_read_their_lane_by_the_name_the_api_reports() {
+        // A misspelt LANES entry reads as `absent`, which the gate fails on a
+        // change that was due to run the lane: so the failure would be a red
+        // required check on every pull request, not a silent pass.
+        let sh = read_workflow("e2e-selfhosted.yml");
+        for (settle_id, lane_id, label) in STRIX_SETTLE_JOBS {
+            let settle = job_block(&sh, settle_id);
+            let lane = job_block(&sh, lane_id);
+            let name = job_scalar(lane, "name");
+            assert!(
+                name.ends_with("${{ matrix.sdk_version }})"),
+                "`{lane_id}` is a matrix lane: {name}"
+            );
+            assert_eq!(
+                block_scalar_lines(settle, "LANES"),
+                [format!(
+                    "{lane_id}={}",
+                    name.replace("${{ matrix.sdk_version }}", "current")
+                )],
+                "`{settle_id}` LANES must name the `current` leg of `{lane_id}` as the API reports it"
+            );
+            assert_eq!(
+                env_value(settle, "LANE_ID"),
+                lane_id,
+                "`{settle_id}` must gate on the lane id it settled"
+            );
+
+            // The settle job's own name is fixed, since that is the context
+            // branch protection matches, and has no matrix to leave it unresolved.
+            let settle_name = job_scalar(settle, "name");
+            assert!(
+                !settle_name.contains("${{"),
+                "`{settle_id}` name must be a fixed string: {settle_name}"
+            );
+            assert!(
+                !settle.contains("\n    strategy:"),
+                "`{settle_id}` must not be a matrix job"
+            );
+
+            // Deadlines are ordered and the job's cap lets the script stop itself.
+            let queue: u32 = env_value(settle, "QUEUE_DEADLINE_MINUTES").parse().unwrap();
+            let hard: u32 = env_value(settle, "HARD_DEADLINE_MINUTES").parse().unwrap();
+            let lane_run: u32 = env_value(settle, "LANE_RUN_MINUTES").parse().unwrap();
+            let cap: u32 = job_scalar(settle, "timeout-minutes").parse().unwrap();
+            let lane_timeout: u32 = job_scalar(lane, "timeout-minutes").parse().unwrap();
+            assert!(
+                lane_run >= lane_timeout,
+                "LANE_RUN_MINUTES ({lane_run}) must cover `{lane_id}`'s timeout-minutes ({lane_timeout})"
+            );
+            assert!(
+                queue + lane_run <= hard,
+                "a leg that starts just before the queue deadline ({queue}m) must finish \
+                 ({lane_run}m) before the hard deadline ({hard}m)"
+            );
+            assert!(
+                hard < cap,
+                "the hard deadline ({hard}m) must come before the job's timeout ({cap}m)"
+            );
+            assert_eq!(
+                job_scalar(settle, "runs-on"),
+                "ubuntu-24.04 # one LTS: only polls the GitHub API",
+                "the settle job polls on a GitHub-hosted runner, which is always there"
+            );
+
+            // It runs whenever the lane's gate (`changes`) did, so the required
+            // check reports on every change, and not on a dispatch, where the lane
+            // is chosen by an input.
+            let condition = job_if(settle);
+            for needed in [
+                "always()",
+                "needs.changes.result != 'skipped'",
+                "github.event_name != 'workflow_dispatch'",
+            ] {
+                assert!(
+                    condition.contains(needed),
+                    "`{settle_id}` must run on `{needed}`: {condition}"
+                );
+            }
+            // The settle step runs only for a lane that is due, and the verdict step
+            // reads exactly what it wrote. Each of these can be broken without the
+            // gate-script test noticing, since that test supplies the script's env
+            // itself: a verdict step fed `SERVE: ""` passes a lane that failed, a
+            // hard-coded `CHANGES_RESULT` hides a failed `changes`, and a settle step
+            // that never runs leaves `LANE_RESULTS` empty.
+            let wait = named_step(
+                settle,
+                &format!("- name: Wait for the {label} lane to finish or time out in the queue"),
+            );
+            assert_eq!(step_key(&wait, "id"), "settle", "{settle_id}: {wait}");
+            assert_eq!(
+                step_key(&wait, "if"),
+                "needs.changes.result == 'success' && needs.changes.outputs.serve == 'true'",
+                "`{settle_id}`'s settle step runs for a due lane only"
+            );
+            let verdict = named_step(
+                settle,
+                &format!("- name: Require the {label} lane to have passed when it was due"),
+            );
+            assert_eq!(
+                step_key(&verdict, "if"),
+                "always()",
+                "`{settle_id}`'s verdict step runs even when polling failed"
+            );
+            for (key, value) in [
+                ("CHANGES_RESULT", "${{ needs.changes.result }}"),
+                ("SERVE", "${{ needs.changes.outputs.serve }}"),
+                ("LANE_RESULTS", "${{ steps.settle.outputs.lane_results }}"),
+            ] {
+                assert_eq!(
+                    env_value(&verdict, key),
+                    value,
+                    "`{settle_id}`'s verdict step must feed the gate `{key}` from the job it reads"
+                );
+            }
+            assert!(
+                verdict
+                    .lines()
+                    .any(|l| l.trim() == "run: bash .github/scripts/strix-lane-gate.sh"),
+                "`{settle_id}`'s verdict step must run the gate: {verdict}"
+            );
+        }
+    }
+
+    /// Run `.github/scripts/strix-lane-gate.sh`; returns its exit code and log.
+    #[cfg(unix)]
+    fn run_strix_gate(changes: &str, serve: &str, lane_results: &str) -> (i32, String) {
+        let script = repo_root().join(".github/scripts/strix-lane-gate.sh");
+        let out = std::process::Command::new("bash")
+            .arg(script)
+            .env("CHANGES_RESULT", changes)
+            .env("SERVE", serve)
+            .env("LANE_ID", "e2e-wsl")
+            .env("LANE_RESULTS", lane_results)
+            .output()
+            .expect("running the strix lane gate");
+        let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
+        log.push_str(&String::from_utf8_lossy(&out.stderr));
+        (
+            out.status.code().expect("gate exited with a status code"),
+            log,
+        )
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn strix_gate_passes_only_a_lane_that_was_due_and_succeeded_or_was_not_due() {
+        if !settle_has_jq() {
+            return;
+        }
+        let result = |r: &str| format!(r#"{{"e2e-wsl": {{"result": "{r}"}}}}"#);
+
+        // Due and green: pass.
+        let (code, log) = run_strix_gate("success", "true", &result("success"));
+        assert_eq!(code, 0, "{log}");
+
+        // Due and anything but green: fail, including the two that mean "never
+        // ran" (no runner took it; not in the run), which must not read as a skip.
+        for bad in [
+            "failure",
+            "cancelled",
+            "abandoned",
+            "absent",
+            "skipped",
+            "pending",
+        ] {
+            let (code, log) = run_strix_gate("success", "true", &result(bad));
+            assert_eq!(code, 1, "a due lane ending `{bad}` must fail: {log}");
+            assert!(log.contains(bad), "the failure names `{bad}`: {log}");
+        }
+        // The settle job wrote nothing (it failed before its output): fail.
+        for empty in ["", "{}"] {
+            let (code, log) = run_strix_gate("success", "true", empty);
+            assert_eq!(code, 1, "no lane result on a due lane must fail: {log}");
+            assert!(log.contains("'absent'"), "the reason is `absent`: {log}");
+        }
+        // Output that is not JSON still ends 1 (not jq's own exit code) and says why.
+        let (code, log) = run_strix_gate("success", "true", "not json");
+        assert_eq!(code, 1, "unreadable lane results must fail with 1: {log}");
+        assert!(
+            log.contains("'unreadable'"),
+            "the reason is `unreadable`: {log}"
+        );
+
+        // Not due: pass whatever the lane reports, including nothing.
+        for serve in ["false", ""] {
+            for lane in ["", "{}", &result("skipped"), &result("failure")] {
+                let (code, log) = run_strix_gate("success", serve, lane);
+                assert_eq!(code, 0, "serve={serve:?} lane={lane:?}: {log}");
+            }
+        }
+
+        // `changes` is the lane's gate: when it did not succeed nobody knows
+        // whether the lane was due, so neither a green lane nor `serve=false`
+        // may pass.
+        for changes in ["failure", "cancelled", "skipped"] {
+            for serve in ["true", "false", ""] {
+                let (code, log) = run_strix_gate(changes, serve, &result("success"));
+                assert_eq!(code, 1, "changes={changes} serve={serve:?}: {log}");
+            }
+        }
     }
 
     /// The `name:` of `step`, a block as `step_block` returns it (its first
@@ -12008,6 +12229,24 @@ jobs:
                             || needs.e2e-gpu-settled.result == 'cancelled' \
                             || (needs.e2e-gpu-settled.outputs.abandoned_count != '' \
                             && needs.e2e-gpu-settled.outputs.abandoned_count != '0')) }}"
+                    .to_owned(),
+                matrix_lane: false,
+            },
+            // Each Strix settle job skips on `closed` because its own condition
+            // reads `needs.changes.result != 'skipped'`, and `changes` is what a
+            // closed PR skips (see `pr-closed`'s comment in the workflow). It also
+            // skips on a dispatch, where the lane is chosen by an input.
+            PinnedIf {
+                job: "e2e-wsl-settled",
+                condition: "always() && needs.changes.result != 'skipped' \
+                            && github.event_name != 'workflow_dispatch'"
+                    .to_owned(),
+                matrix_lane: false,
+            },
+            PinnedIf {
+                job: "e2e-windows-strix-settled",
+                condition: "always() && needs.changes.result != 'skipped' \
+                            && github.event_name != 'workflow_dispatch'"
                     .to_owned(),
                 matrix_lane: false,
             },

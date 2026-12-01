@@ -258,7 +258,9 @@ self-hosted runner can never stall `ci.yml`'s merge-required checks:
 | `e2e-wsl` | `e2e-selfhosted.yml` | Strix Halo / Ubuntu under WSL2 (self-hosted) | no |
 
 The blocking mock job passes when every applicable scenario is pass-or-xfail with
-no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow
+no XPASS or unexpected failure; the GPU jobs are non-blocking themselves (the
+WSL2 and Strix Halo Windows lanes have a settle job each that the repository can
+require, see [Blocking vs. non-blocking](../../docs/ci-hardware-testing.md#blocking-vs-non-blocking)). Each workflow
 consolidates its own platforms: `ci.yml`'s `e2e-report` the mock platform,
 `e2e-selfhosted.yml`'s `e2e-report` the self-hosted platforms, and
 `nightly.yml`'s `e2e-report-nightly` the nightly lanes below. `e2e-wsl` runs the suite in an
