@@ -6992,10 +6992,18 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   SVM detector: `amdgpu_log_hits` keeps a kernel-log line only when it contains
   `amdgpu` or `amdkfd`, and that is what excludes `kvm_amd`'s messages about
   the virtualisation extension. The detector downstream matches the phrase
-  `svm mapping failed`, which those lines never contain, so widening *it* would
-  not admit them; widening the line filter to a bare `svm` would, and that is
-  the change `an_svm_mapping_failure_is_kept_and_the_virtualisation_lines_are_not`
-  and `diagnose-96` fail on.
+  `svm mapping failed`, which those lines never contain, so widening *it*
+  would not admit them; widening the line filter to a bare `svm` would.
+
+  What that widening costs is narrower than it looks, and is worth stating
+  exactly rather than overclaiming. `kvm_amd`'s boot lines would land in
+  `dmesg_amdgpu_tail`, which `rocm examine --json` prints and a problem report
+  carries, so a healthy host's report would carry boot noise. The *verdict*
+  is unaffected: nothing in the SVM phrase list matches those lines, so
+  `an_svm_mapping_failure_is_kept_and_the_virtualisation_lines_are_not` and
+  `diagnose-96` both still pass under that mutation. They pin the phrase gate,
+  not the line filter. An earlier revision of this paragraph said they fail on
+  it; they do not, and a reviewer running the mutation found so.
 
   `an_svm_failure_survives_a_later_flood_of_unrelated_amdgpu_lines`, alongside
   it, pins the other half of that selection: the window keeps at most

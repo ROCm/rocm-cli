@@ -3008,11 +3008,15 @@ Finally, apply the pair the plan offered, reboot, and run the verify line it
 printed:
 
 ```bash
-grep -o 'amdgpu\.gttsize=[0-9]*\|\(amd\)\?ttm\.pages_limit=[0-9]*' /proc/cmdline
+grep -o 'amdgpu\.gttsize=[0-9]*' /proc/cmdline && grep -o '\(amd\)\?ttm\.pages_limit=[0-9]*' /proc/cmdline
 ```
 
 Expected result: it prints both parameters with the values the plan offered,
-and `rocm diagnose` no longer reports the entry as a match. Then load a model
+and exits 0. Worth checking the other half too, because the point of the `&&`
+is that one parameter is not enough: drop `ttm.pages_limit` from
+`GRUB_CMDLINE_LINUX_DEFAULT`, reboot, and the same line must print only
+`amdgpu.gttsize` and exit non-zero. With both set, `rocm diagnose` no longer
+reports the entry as a match. Then load a model
 larger than the old ceiling but inside the new one (`rocm serve <model>`) and
 check the kernel log:
 

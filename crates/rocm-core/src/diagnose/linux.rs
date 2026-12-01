@@ -7,9 +7,9 @@
 //! helpers that pick which package manager's commands to print.
 
 use super::scoring::{
-    KEYWORDS_APU_UNIFIED_MEMORY, KEYWORDS_CONTAINER, KEYWORDS_DPKG_BROKEN, KEYWORDS_IOMMU_HANG,
-    KEYWORDS_KFD_PERMISSION, KEYWORDS_MODULE_NOT_LOADED, KEYWORDS_REPO_BROKEN, amd_gpu_count,
-    finalize, keyword_score, zero,
+    KEYWORDS_CONTAINER, KEYWORDS_DPKG_BROKEN, KEYWORDS_IOMMU_HANG, KEYWORDS_KFD_PERMISSION,
+    KEYWORDS_MODULE_NOT_LOADED, KEYWORDS_REPO_BROKEN, amd_gpu_count, apu_unified_memory_keywords,
+    finalize, keyword_score, symptom_matches, zero,
 };
 use super::{Diagnosis, Fix};
 use crate::examine::Examination;
@@ -723,6 +723,20 @@ pub(super) fn check_12_repo_native_broken(e: &Examination, symptom: &str) -> Dia
 /// [`crate::fix`].
 pub const APU_UNIFIED_MEMORY_FIX_ID: &str = "fix-24-apu-unified-memory";
 
+/// What a paste has to name before the two bare parameter-name keywords in
+/// [`KEYWORDS_APU_UNIFIED_MEMORY`](super::scoring::KEYWORDS_APU_UNIFIED_MEMORY)
+/// are scored at all.
+///
+/// Only the two lines that are a refused reservation. `already allocated by
+/// svm` is deliberately absent: the entry's own reasoning, in
+/// [`SVM_ALREADY_ALLOCATED_LOG_SCORE`] and in the keyword table, is that an
+/// address collision is a different fault and corroboration rather than
+/// proof. Letting it anchor the parameter names would hand it 30 + 20 = 50 and
+/// make it proof after all, through a phrase that names no failure -- the same
+/// verdict `svm_evidence` refuses the identical line in the kernel log.
+const APU_UNIFIED_MEMORY_ANCHOR_PATTERN: &str =
+    "svm mapping failed|exceeds resident system memory limit";
+
 /// 4 KiB pages per MiB.
 ///
 /// The two kernel parameters this check reads are in different units:
@@ -1099,7 +1113,17 @@ pub(super) fn check_24_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
         }
     }
 
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_APU_UNIFIED_MEMORY);
+    // The two bare parameter-name keywords are scored only once the paste has
+    // named a refused reservation; see `APU_UNIFIED_MEMORY_ANCHOR_PATTERN`.
+    // Dropping them from 25 to 20 covered only the consistent-pair host, whose
+    // structural score is 0. Every other host carries a non-zero one into this
+    // line -- 15 for an untouched APU, 25 for a single parameter -- and 40
+    // points of parameter names took each of those over the threshold on a
+    // machine with nothing wrong. The gate selects a subset of the table
+    // rather than refusing to score, so the weaker failure lines still surface
+    // as the sub-threshold evidence they are.
+    let anchored = symptom_matches(symptom, APU_UNIFIED_MEMORY_ANCHOR_PATTERN);
+    let (kw_score, kw_ev) = keyword_score(symptom, apu_unified_memory_keywords(anchored));
     score += kw_score;
     evidence.extend(kw_ev);
 
@@ -1196,6 +1220,87 @@ pub(super) fn check_24_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
         }
     };
 
+    // `verify` and `notes` belong to the GRUB edit as much as `needs_sudo`
+    // does, so the branch that makes no edit does not inherit them. Built once
+    // below the match, the no-edit plan said "there is nothing to edit here"
+    // and then carried "the GTT aperture the commands above set ... is the
+    // figure to raise" (there is no such figure), "if the failure persists
+    // after this change" (no change was made), and a verify step grepping
+    // `/proc/cmdline` for exactly the two parameters it had just told the user
+    // not to set. fix-4 is the precedent for an empty `verify` on a plan with
+    // nothing to check.
+    let (verify, notes) = if edits_grub {
+        (
+            // Reads the parameters back off the live command line rather than
+            // reporting that the editor exited: the only thing that proves the
+            // change took is the kernel having been booted with it.
+            //
+            // Two greps joined by `&&`, not one `grep -o` with `\|`: the
+            // alternation exits 0 when EITHER parameter is present, so a user
+            // whose GRUB edit landed only one of them -- a typo, or a distro
+            // dropping a token -- was shown a check that passed. The plan
+            // tells them to set both, and `(Some, None)` / `(None, Some)` are
+            // conditions this very entry reports, so the verify has to mean
+            // both. `&&` is this project's convention for a multi-condition
+            // verify (`RENDER_GROUP_VERIFY`, fix-12).
+            //
+            // One constant, not a second copy: `fix-24` is print-only, so the
+            // automated "the two plans agree" gate skips it, and a fix applied
+            // to one copy only would pass the whole suite.
+            crate::fix::APU_UNIFIED_MEMORY_VERIFY.to_owned(),
+            vec![
+                "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look \
+                 for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. Do not simply \
+                 give it the largest value on offer. The carve-out is taken from the operating \
+                 system's RAM for as long as the machine is on, and the host-memory ceiling an \
+                 SVM reservation is checked against is worked out from the RAM that is left -- so \
+                 raising it can cause the very failure this entry reports. The GTT aperture the \
+                 commands above set is memory on top of the carve-out, handed out only as it is \
+                 used, and it is the figure to raise for a larger model. Leave the carve-out at \
+                 the smallest value the board will boot and drive the display with, commonly 512 \
+                 MiB to 4 GiB. The carve-out is what the GPU reports as its own VRAM."
+                    .to_owned(),
+                "An SVM mapping failure in the kernel log is a reservation refused against the \
+                 host-memory ceiling, which the kernel works out from MemTotal -- the RAM it \
+                 reports as usable, already net of the BIOS carve-out -- and not from the RAM \
+                 installed on the board. Raising the aperture does not move that ceiling, so if \
+                 the failure persists after this change look at what else draws on host memory: a \
+                 model loaded by mmap, another process still holding KFD memory, or a BIOS \
+                 carve-out large enough to shrink the RAM the ceiling is derived from."
+                    .to_owned(),
+                "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms \
+                 packages are installed, because they ship their own copy of TTM. Set the name \
+                 your own driver uses; setting the other one has no effect."
+                    .to_owned(),
+            ],
+        )
+    } else {
+        (
+            // Nothing was changed, so there is nothing to read back. An empty
+            // `verify` is rendered as absent rather than as a blank step.
+            String::new(),
+            vec![
+                "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look \
+                 for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. It is taken \
+                 from the operating system's RAM for as long as the machine is on, and the \
+                 host-memory ceiling an SVM reservation is checked against is worked out from the \
+                 RAM that is left. On a host with this little memory that makes it the one \
+                 setting worth touching: lowering it to the smallest value the board will boot \
+                 and drive the display with, commonly 512 MiB, returns the difference to the \
+                 ceiling. The carve-out is what the GPU reports as its own VRAM."
+                    .to_owned(),
+                "An SVM mapping failure in the kernel log is a reservation refused against the \
+                 host-memory ceiling, which the kernel works out from MemTotal -- the RAM it \
+                 reports as usable, already net of the BIOS carve-out -- and not from the RAM \
+                 installed on the board. No aperture figure moves that ceiling, which is why none \
+                 is offered here; what is left to look at is what else draws on host memory: a \
+                 model loaded by mmap, another process still holding KFD memory, or a BIOS \
+                 carve-out large enough to shrink the RAM the ceiling is derived from."
+                    .to_owned(),
+            ],
+        )
+    };
+
     let fix = Fix {
         summary,
         commands,
@@ -1204,37 +1309,8 @@ pub(super) fn check_24_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
         needs_sudo: edits_grub,
         needs_reboot: edits_grub,
         fix_id: APU_UNIFIED_MEMORY_FIX_ID.to_owned(),
-        // Reads the parameters back off the live command line rather than
-        // reporting that the editor exited: the only thing that proves the
-        // change took is the kernel having been booted with it.
-        verify:
-            "grep -o 'amdgpu\\.gttsize=[0-9]*\\|\\(amd\\)\\?ttm\\.pages_limit=[0-9]*' /proc/cmdline"
-                .to_owned(),
-        notes: vec![
-            "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look for \
-             UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. Do not simply give \
-             it the largest value on offer. The carve-out is taken from the operating system's \
-             RAM for as long as the machine is on, and the host-memory ceiling an SVM \
-             reservation is checked against is worked out from the RAM that is left -- so \
-             raising it can cause the very failure this entry reports. The GTT aperture the \
-             commands above set is memory on top of the carve-out, handed out only as it is \
-             used, and it is the figure to raise for a larger model. Leave the carve-out at the \
-             smallest value the board will boot and drive the display with, commonly 512 MiB to \
-             4 GiB. The carve-out is what the GPU reports as its own VRAM."
-                .to_owned(),
-            "An SVM mapping failure in the kernel log is a reservation refused against the \
-             host-memory ceiling, which the kernel works out from MemTotal -- the RAM it reports \
-             as usable, already net of the BIOS carve-out -- and not from the RAM installed on \
-             the board. Raising the aperture does not move that ceiling, so if the failure \
-             persists after this change look at what else draws on host memory: a model loaded \
-             by mmap, another process still holding KFD memory, or a BIOS carve-out large enough \
-             to shrink the RAM the ceiling is derived from."
-                .to_owned(),
-            "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms \
-             packages are installed, because they ship their own copy of TTM. Set the name your \
-             own driver uses; setting the other one has no effect."
-                .to_owned(),
-        ],
+        verify,
+        notes,
         ..Fix::default()
     };
     finalize(APU_UNIFIED_MEMORY_FIX_ID, TITLE, score, evidence, fix)
@@ -2936,6 +3012,257 @@ mod tests {
         );
     }
 
+    /// The plan that edits nothing carries no verify step and no note that
+    /// describes an edit.
+    ///
+    /// `notes` and `verify` used to be built once below the three-way match,
+    /// for all three outcomes alike, so the branch whose own commands say
+    /// "there is nothing to edit here" went on to describe the edit: a note
+    /// reading "the GTT aperture the commands above set ... is the figure to
+    /// raise for a larger model", when the commands above set no figure; a
+    /// note reading "if the failure persists after this change", when no
+    /// change was made; and a verify step grepping `/proc/cmdline` for exactly
+    /// the two parameters the plan had just told the user not to set.
+    ///
+    /// The edit-GRUB branch is driven in the same test, because the property
+    /// is a difference between the two and asserting it on one side only would
+    /// pass on a plan that carried nothing anywhere.
+    #[test]
+    fn the_no_edit_plan_carries_no_verify_and_no_note_about_an_edit() {
+        // Phrases that are true only of a plan that changes something. Written
+        // out rather than derived from the notes under test: a check that
+        // pulled its needles out of the same strings it inspects passes
+        // whatever those strings say.
+        const DESCRIBES_AN_EDIT: &[&str] = &[
+            "the commands above set",
+            "persists after this change",
+            "the figure to raise for a larger model",
+        ];
+
+        fn plan_for(ram_gib: f64) -> Fix {
+            let mut e = apu_host();
+            e.system_ram_gib = Some(ram_gib);
+            e.dmesg_amdgpu_tail = vec![
+                "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                    .to_owned(),
+            ];
+            let finding = check_24_apu_unified_memory(&e, "");
+            assert!(
+                finding.score >= MIN_SCORE_FOR_MATCH,
+                "{ram_gib}: {finding:?}"
+            );
+            finding.fix.expect("a matched finding carries a fix")
+        }
+
+        // 4 GiB: below the floor, so no figure is offered and nothing is
+        // edited.
+        let no_edit = plan_for(4.0);
+        assert!(
+            no_edit.verify.is_empty(),
+            "nothing was changed, so there is nothing to read back: {}",
+            no_edit.verify
+        );
+        for note in &no_edit.notes {
+            for phrase in DESCRIBES_AN_EDIT {
+                assert!(
+                    !note.contains(phrase),
+                    "the no-edit plan's notes describe an edit it did not make (`{phrase}`): \
+                     {note}"
+                );
+            }
+        }
+        // It is not left with nothing to say, though: the carve-out is the one
+        // lever such a host still has, and the summary points at it.
+        assert!(
+            no_edit
+                .notes
+                .iter()
+                .any(|n| n.contains("UMA Frame Buffer Size")),
+            "the carve-out is still the advice worth giving here: {:?}",
+            no_edit.notes
+        );
+
+        // 128 GiB: a figure is offered, GRUB is edited, and both the verify
+        // step and the edit-describing notes belong.
+        let edits = plan_for(128.0);
+        assert_eq!(
+            edits.verify,
+            crate::fix::APU_UNIFIED_MEMORY_VERIFY,
+            "the editing plan has to tell the user how to check the edit took"
+        );
+        assert!(
+            edits
+                .notes
+                .iter()
+                .any(|n| n.contains("the figure to raise for a larger model")),
+            "the editing plan keeps the note about the figure it set: {:?}",
+            edits.notes
+        );
+    }
+
+    /// fix-24's verify line must mean BOTH parameters, run in `/bin/sh`
+    /// against a planted command line.
+    ///
+    /// It was one `grep -o` with a `\|` alternation, which exits 0 when
+    /// **either** parameter is present. A user whose GRUB edit landed only
+    /// `amdgpu.gttsize` -- a typo, a distro dropping the other token -- ran
+    /// the plan's own check after rebooting and was shown a clean result, with
+    /// nothing distinguishing the one line it printed from the two they were
+    /// told to expect. "Only one of the pair is set" is a fault this very
+    /// entry reports in its `(Some, None)` and `(None, Some)` arms.
+    ///
+    /// Run rather than read: the defect is the exit status of a shell
+    /// pipeline, which an assertion about the string could only restate.
+    /// `/proc/cmdline` is substituted for a temporary file so the line under
+    /// test is otherwise the shipped one, character for character.
+    #[cfg(unix)]
+    #[test]
+    fn the_apu_verify_line_passes_only_when_both_parameters_are_set() {
+        fn exits_zero(cmdline: &str) -> (bool, String) {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let planted = dir.path().join("cmdline");
+            std::fs::write(&planted, format!("{cmdline}\n")).expect("the cmdline is planted");
+            let line = crate::fix::APU_UNIFIED_MEMORY_VERIFY
+                .replace("/proc/cmdline", &planted.display().to_string());
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&line)
+                .output()
+                .expect("/bin/sh runs");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        }
+
+        let (ok, printed) = exits_zero(
+            "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 ro amdgpu.gttsize=24576 \
+             ttm.pages_limit=6291456",
+        );
+        assert!(ok, "both parameters set must pass: {printed}");
+        assert!(
+            printed.contains("amdgpu.gttsize=24576") && printed.contains("ttm.pages_limit=6291456"),
+            "the check prints the figures for the user to read back: {printed}"
+        );
+
+        // The out-of-tree amdgpu-dkms spelling is the same pass.
+        let (ok, printed) =
+            exits_zero("BOOT_IMAGE=/vmlinuz amdgpu.gttsize=24576 amdttm.pages_limit=6291456");
+        assert!(ok, "amdttm.pages_limit is the same parameter: {printed}");
+
+        // Either one alone is the case that used to pass and must not.
+        let (ok, printed) = exits_zero("BOOT_IMAGE=/vmlinuz root=/dev/sda1 amdgpu.gttsize=24576");
+        assert!(
+            !ok,
+            "only amdgpu.gttsize took, so the check must fail rather than report success: \
+             {printed}"
+        );
+        let (ok, printed) =
+            exits_zero("BOOT_IMAGE=/vmlinuz root=/dev/sda1 ttm.pages_limit=6291456");
+        assert!(!ok, "only ttm.pages_limit took: {printed}");
+        let (ok, _) = exits_zero("BOOT_IMAGE=/vmlinuz root=/dev/sda1 quiet splash");
+        assert!(!ok, "neither parameter set must fail");
+    }
+
+    /// The diagnose-side plan and the `rocm fix` recipe check the same thing.
+    ///
+    /// `fix-24` is print-only, so `acting_fix_ids()` does not see it and the
+    /// automated "two copies must agree" gate never looks at it; its
+    /// `commands` legitimately differ by host RAM, so it is correctly absent
+    /// from `SAME_PLAN_IDS` too. `verify` is the one part of the plan that is
+    /// host-independent, and without this a fix applied to one copy only would
+    /// pass the whole suite.
+    #[test]
+    fn the_apu_unified_memory_verify_matches_the_catalog_copy() {
+        let (catalog_verify, _, _) =
+            crate::fix::recipe_verify_notes_and_run_commands(APU_UNIFIED_MEMORY_FIX_ID)
+                .expect("fix-24-apu-unified-memory is in the recipe catalog");
+        let mut e = apu_host();
+        e.amdgpu_gttsize_mib = Some(98_304);
+        e.ttm_pages_limit = Some(8_388_608);
+        let fix = check_24_apu_unified_memory(&e, "")
+            .fix
+            .expect("an inconsistent pair builds a Fix");
+        assert_eq!(
+            fix.verify, catalog_verify,
+            "the verify line for fix-24-apu-unified-memory diverged between `diagnose` and \
+             `rocm fix`"
+        );
+    }
+
+    /// A paste that names only the two parameters cannot diagnose an
+    /// untouched machine, whatever its structural score.
+    ///
+    /// The sibling `a_cmdline_paste_alone_cannot_reach_the_threshold_by_summing`
+    /// drives the one host where the structural score is 0 -- a consistent
+    /// pair -- so lowering the two parameter-name weights from 25 to 20 was
+    /// enough to make it pass while leaving every other host exposed. An
+    /// integrated GPU with neither parameter set is the commonest real state
+    /// and scores 15 before the keyword table is consulted, so the same paste
+    /// reached 15 + 20 + 20 = 55 there and handed a healthy machine the
+    /// GRUB-editing, reboot-requiring plan.
+    #[test]
+    fn an_untuned_apu_given_only_the_parameter_names_is_not_diagnosed() {
+        // Neither parameter set, nothing in the log: the `(None, None)` arm
+        // and nothing else.
+        let untuned = apu_host();
+        // Exactly what a user researching the problem pastes: the entry's own
+        // advice, or a forum post, naming both parameters and no failure.
+        let names_only = "I read that I should set amdgpu.gttsize and ttm.pages_limit -- \
+                          is that right for this box?";
+        let finding = check_24_apu_unified_memory(&untuned, names_only);
+        // The literal is the `(None, None)` arm's own weight, written out
+        // rather than read back from the arm, so that moving either the arm or
+        // the keyword weights has to fail here instead of staying in sync with
+        // itself.
+        assert_eq!(
+            finding.score, 15,
+            "the parameter names must add nothing to a paste that reports no failure: {finding:?}"
+        );
+        assert!(
+            finding.score < MIN_SCORE_FOR_MATCH,
+            "an untouched machine whose owner typed the parameter names must not be diagnosed: \
+             {finding:?}"
+        );
+
+        // The single-parameter arms carry 25, so they were over the line too.
+        let mut one_set = apu_host();
+        one_set.amdgpu_gttsize_mib = Some(24_576);
+        assert!(
+            check_24_apu_unified_memory(&one_set, names_only).score < MIN_SCORE_FOR_MATCH,
+            "25 + 40 cleared the threshold on a host whose paste reports no failure either"
+        );
+
+        // And the anchor opens: the same paste beside a real refusal still
+        // counts the parameter names, so the fix withholds rather than deletes
+        // them. One failure phrase, not two -- `keyword_score` keeps the top
+        // two hits, so a paste naming both refusal lines would fill both slots
+        // itself and prove nothing about the parameter names.
+        let with_failure = format!("{names_only}\namdgpu: SVM mapping failed");
+        let matched = check_24_apu_unified_memory(&untuned, &with_failure);
+        assert!(
+            matched.score >= MIN_SCORE_FOR_MATCH,
+            "a real refusal still matches: {matched:?}"
+        );
+        assert!(
+            matched
+                .evidence
+                .iter()
+                .any(|line| line.contains("kernel parameter")),
+            "behind the anchor the parameter names are still scored as corroboration: {:?}",
+            matched.evidence
+        );
+
+        // The collision line is not an anchor. It is corroboration in the
+        // keyword table and in `svm_evidence` alike, so letting it admit 20
+        // more points would make it proof after all.
+        let collision = format!("{names_only}\namdgpu: Address: 0x7f00 already allocated by SVM");
+        assert!(
+            check_24_apu_unified_memory(&untuned, &collision).score < MIN_SCORE_FOR_MATCH,
+            "an address collision plus the parameter names is not a refused reservation"
+        );
+    }
+
     /// A consistent pair that is simply too small scores nothing, and the
     /// entry says which question it answered rather than letting "they agree"
     /// be read as "the size is right".
@@ -3097,6 +3424,13 @@ mod tests {
     /// tells the user to run -- so a healthy machine whose owner pasted it
     /// matched and was handed the GRUB-editing remediation. The same defect
     /// `KEYWORDS_VLLM_EXTENSION_LOAD` was fixed for, and the same test shape.
+    ///
+    /// This drives the one host where the structural score is 0, so lowering
+    /// the weights to 20 was enough to make it pass. It was not enough for any
+    /// other host, which is why the two entries now also sit behind
+    /// `APU_UNIFIED_MEMORY_ANCHOR_PATTERN` and why
+    /// `an_untuned_apu_given_only_the_parameter_names_is_not_diagnosed` exists
+    /// beside this one.
     #[test]
     fn a_cmdline_paste_alone_cannot_reach_the_threshold_by_summing() {
         let mut healthy = apu_host();

@@ -6602,9 +6602,15 @@ const UNIFIED_MEMORY_CAPPED_PAGES: u64 = 32 * 1024 * PAGES_PER_MIB;
 /// extension rather than shared virtual memory. They are here to hold the
 /// *line filter* in `examine/host_env.rs`, which keeps a kernel-log line only
 /// when it says `amdgpu` or `amdkfd`. Widened to a bare `svm`, that filter
-/// would admit these two, and the phrase list would then match them on
-/// `already allocated by svm`'s weaker neighbours -- so a healthy host would
-/// carry boot noise in `dmesg_amdgpu_tail`.
+/// would admit these two, and a healthy host would carry boot noise in
+/// `dmesg_amdgpu_tail` -- which `rocm examine --json` prints and a problem
+/// report carries.
+///
+/// It would *not* change this scenario's verdict, and this comment used to
+/// claim it would: the SVM phrase list matches neither line, so the detector
+/// still reports no failure and the scenario still passes under that
+/// mutation. These lines hold the filter against a reader, not against the
+/// suite.
 const KERNEL_LOG_WITHOUT_SVM_FAILURE: &str = "\
 [    3.100000] kvm_amd: SVM: Virtual VMLOAD VMSAVE supported
 [    3.100001] kvm_amd: SVM: LBR virtualization supported
