@@ -1671,9 +1671,15 @@ That costs one request per quantization, so the read is bounded twice — the
 12 smallest quantizations at most, and the same two-minute budget for the
 whole repository. Anything past either is listed as **not estimated**, with the
 reason, and never guessed; naming that quantization on its own reads and sizes
-it. A row can also be *read* and still not sizeable — one shard of a split
-model carries the metadata and not the weights — and that row says so
-separately, because naming it alone gives the same answer rather than a size.
+it, because that asks for the one header this run skipped, on a fresh budget
+and outside the cap. A quantization that was *reached* and could not be read —
+a gated or private repository, a file that is not there, a header that will not
+parse — is listed separately and is **not** offered that remedy: naming it asks
+for the same file again and fails the same way, so the reason on its row is
+what to act on. A row can also be *read* and still not sizeable — one shard of
+a split model carries the metadata and not the weights — and that row says so
+separately too, because naming it alone gives the same answer rather than a
+size.
 The
 header line counts only the quantizations this host's memory produced a verdict
 for, so it never reports as "does not fit" a file that was never read, or one

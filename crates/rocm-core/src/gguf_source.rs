@@ -37,7 +37,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long listing a repository and reading a header may take in all. The
 /// per-request timeout alone would let sixteen slow windows hold the command for
 /// sixteen minutes.
-const TOTAL_BUDGET: Duration = Duration::from_mins(2);
+///
+/// Public because the figure is prose a user reads before running the command
+/// -- `rocm diagnose --help` under `--model`, the README, `docs/manual-testing.md`
+/// -- and a doc comment cannot interpolate a constant, so those copies are
+/// literals that nothing but a test holds to this value. The two tests that do
+/// are `the_readme_spells_the_read_budget_as_the_constant_sets_it` here and
+/// `the_model_help_states_the_budget_the_repository_read_shares` in
+/// `apps/rocm/src/cli.rs`.
+pub const TOTAL_BUDGET: Duration = Duration::from_mins(2);
 const DEFAULT_HUB: &str = "https://huggingface.co";
 /// The most quantizations one repository probe reads a header for.
 ///
@@ -1021,8 +1029,39 @@ impl From<HubFailure> for anyhow::Error {
 /// and only with the deadline behind it: the timeout every request is given is
 /// what is left of the budget, capped, so a transport failure before the
 /// deadline is a hub that is unreachable or a connection that broke.
+///
+/// The deadline is necessary and not sufficient. `ureq` reports every
+/// connection-level failure as `Transport` -- DNS lookups that failed, a
+/// refused connection, a TLS handshake that broke -- and each of those is
+/// permanent, so attributing one to the budget tells the reader to retry by
+/// name when retrying cannot help. The cause is what separates them, exactly
+/// as [`is_a_read_timeout`] separates a body read the socket deadline stopped
+/// from one that merely ended early: the budget firing always surfaces as an
+/// `io` error of timeout kind, whether the socket deadline tripped
+/// (`ureq::ErrorKind::Io`) or `TcpStream::connect_timeout` did
+/// (`ureq::ErrorKind::ConnectionFailed` carrying `io::ErrorKind::TimedOut`),
+/// while a refusal carries `ConnectionRefused` and a DNS failure carries
+/// neither.
 fn stopped_by_the_budget(error: &ureq::Error, now: Instant, deadline: Instant) -> bool {
-    matches!(error, ureq::Error::Transport(_)) && now >= deadline
+    matches!(error, ureq::Error::Transport(_))
+        && now >= deadline
+        && underlying_io_error(error).is_some_and(is_a_read_timeout)
+}
+
+/// The `io::Error` a `ureq` failure carries, wherever it sits in the chain.
+///
+/// `ureq` wraps the cause rather than re-reporting its kind, and the depth
+/// differs by path -- a body read puts it one level down, `connect_timeout`
+/// two -- so the chain is walked rather than the source inspected once.
+fn underlying_io_error(error: &dyn std::error::Error) -> Option<&io::Error> {
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<io::Error>() {
+            return Some(io);
+        }
+        cause = error.source();
+    }
+    None
 }
 
 /// Whether an `io` failure reading a response body is the socket's own deadline
@@ -1319,11 +1358,15 @@ mod tests {
         }
     }
 
-    /// The README spells the cap out as a figure, where `rocm diagnose --help`
-    /// is generated from the constant and `docs/manual-testing.md` points the
-    /// reader at that help. A number copied into prose has nothing holding it
-    /// to [`MAX_PROBED_QUANTIZATIONS`], so this does: raising the cap without
-    /// the README, or editing the README's figure on its own, fails here.
+    /// The README spells the cap out as a figure, and so does `--model`'s help
+    /// in `apps/rocm/src/cli.rs`: a doc comment cannot interpolate a constant,
+    /// so both are literals and neither is generated. `docs/manual-testing.md`
+    /// points the reader at that help rather than restating the figure. A
+    /// number copied into prose has nothing holding it to
+    /// [`MAX_PROBED_QUANTIZATIONS`], so this does for the README, and
+    /// `the_model_help_states_the_cap_on_quantizations_read_in_one_command` in
+    /// `cli.rs` does for the help: raising the cap without the README, or
+    /// editing the README's figure on its own, fails here.
     #[test]
     fn the_readme_spells_the_probe_cap_as_the_constant_sets_it() {
         const PHRASE: &str = " smallest quantizations at most";
@@ -1350,6 +1393,42 @@ mod tests {
             !readme[..at].ends_with(|c: char| c.is_ascii_digit()),
             "the README's figure is longer than {MAX_PROBED_QUANTIZATIONS}"
         );
+    }
+
+    /// The companion to the cap test above, for the other figure the same new
+    /// prose states. [`TOTAL_BUDGET`] bounds the whole repository read, and the
+    /// README spells it out in words twice -- once for a single remote file and
+    /// once for the repository answer. Neither is generated, so without this
+    /// the budget could be changed and both sentences left behind.
+    #[test]
+    fn the_readme_spells_the_read_budget_as_the_constant_sets_it() {
+        // Literals, not a phrase built from `TOTAL_BUDGET`. A derived string
+        // matches whatever the constant happens to say, so it would hold for
+        // every value of it and pin nothing; these have to be rewritten by
+        // hand when the budget moves, which is the point. The assertion below
+        // is what makes the constant and the words meet.
+        const SPELLED_MINUTES: u64 = 2;
+        const PHRASES: [&str; 2] = ["two-minute budget", "two minutes in all"];
+        assert_eq!(
+            TOTAL_BUDGET.as_secs(),
+            SPELLED_MINUTES * 60,
+            "the README says {PHRASES:?} and `--model`'s help says `{}`; TOTAL_BUDGET no \
+             longer agrees with that, so every copy of the figure has to be rewritten",
+            PHRASES[0]
+        );
+        let readme = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
+        )
+        .expect("README.md at the repo root");
+        for phrase in PHRASES {
+            // Exactly once, so there is no second copy for a stale figure to
+            // hide in -- the same rule the cap's test above applies.
+            assert_eq!(
+                readme.matches(phrase).count(),
+                1,
+                "the README has to say `{phrase}` exactly once"
+            );
+        }
     }
 
     #[test]
@@ -1755,6 +1834,18 @@ mod tests {
     /// gated repository walks into the same failure again -- and a read that
     /// fails at all is a likely one to have been running when the shared
     /// deadline passed, so the clock on its own would get this wrong often.
+    ///
+    /// A refused connection is the case the clock alone gets wrong in the
+    /// other direction, and it is why the deadline is necessary and not
+    /// sufficient: a broken mirror or a bad `HF_ENDPOINT` is permanent, lands
+    /// as `Transport` like a timeout does, and is most likely to be the read
+    /// still running when a shared budget expires. Classified by the clock it
+    /// would be called the budget and get the retry-by-name remedy, which
+    /// cannot help. The cause is what separates them.
+    ///
+    /// Mutation: drop the `underlying_io_error(...).is_some_and(...)` term
+    /// from `stopped_by_the_budget` and the refusal assertion below goes red;
+    /// drop the `now >= deadline` term and the still-running one does.
     #[test]
     fn a_status_the_hub_chose_is_never_the_budget_however_late_it_lands() {
         let a_while = Duration::from_mins(1);
@@ -1777,13 +1868,54 @@ mod tests {
             matches!(unreachable, ureq::Error::Transport(_)),
             "premise: this has to be a transport failure, not a status: {unreachable:?}"
         );
+        // The premise the assertion under it rests on, asserted rather than
+        // assumed: a refusal has to be reaching this function as a non-timeout
+        // `io` cause, or the function would be being given the easy case.
+        assert_eq!(
+            underlying_io_error(&unreachable).map(io::Error::kind),
+            Some(io::ErrorKind::ConnectionRefused),
+            "premise: a refused connection carries its own `io` kind: {unreachable:?}"
+        );
         assert!(
-            stopped_by_the_budget(&unreachable, Instant::now(), spent),
-            "a transport failure with the deadline behind it is the budget"
+            !stopped_by_the_budget(&unreachable, Instant::now(), spent),
+            "a refused connection is permanent and stays permanent once the deadline passes; \
+             calling it the budget offers a retry that cannot work"
         );
         assert!(
             !stopped_by_the_budget(&unreachable, Instant::now(), running),
             "a hub that cannot be reached while the budget still has time left is not the budget"
+        );
+        // The other side of the same coin: the budget firing really does reach
+        // here as a timeout-kind `io` cause, so tightening the classifier did
+        // not make "the budget ran out" unreachable. A one-second read timeout
+        // against a server that accepts and never answers is the budget's own
+        // shape -- the socket deadline is what is left of it.
+        let (base, _connections) = stalling_server(Duration::from_secs(5));
+        let timed_out = ureq::AgentBuilder::new()
+            .build()
+            .get(&format!("{base}/stalls"))
+            .timeout(Duration::from_secs(1))
+            .call()
+            .expect_err("the server never answers");
+        assert_eq!(
+            underlying_io_error(&timed_out).map(io::Error::kind),
+            Some(io::ErrorKind::TimedOut),
+            "premise: a request the clock stopped carries a timeout `io` kind: {timed_out:?}"
+        );
+        assert!(
+            stopped_by_the_budget(&timed_out, Instant::now(), spent),
+            "a request the clock stopped, with the deadline behind it, is the budget"
+        );
+        // And the deadline term earns its place. A request can time out on its
+        // own per-request cap ([`REQUEST_TIMEOUT`]) while the shared budget
+        // still has minutes left: that is one slow file, and the next
+        // quantization is still worth asking for. Without this the classifier
+        // would call the first slow file a spent budget and report every row
+        // after it as unreached.
+        assert!(
+            !stopped_by_the_budget(&timed_out, Instant::now(), running),
+            "a request stopped by its own per-request cap while the shared budget still has \
+             time left is one slow file, not the budget running out"
         );
     }
 

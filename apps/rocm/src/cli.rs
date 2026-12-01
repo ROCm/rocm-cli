@@ -1676,6 +1676,54 @@ mod tests {
         );
     }
 
+    // The other bound on a repository read, and the other figure the same help
+    // sentence states: `TOTAL_BUDGET` in `gguf_source.rs`. The cap above has
+    // this test and the budget did not, so two figures in one sentence were
+    // held to the code to different standards. A doc comment cannot interpolate
+    // a constant, so nothing but this ties the words to the budget they
+    // describe. `docs/manual-testing.md` states the same figure as the
+    // observation a tester checks, so it is pinned here too rather than left as
+    // the one uncovered copy. Mutation: change `TOTAL_BUDGET` and this fails on
+    // the stale sentences.
+    #[test]
+    fn the_model_help_states_the_budget_the_repository_read_shares() {
+        // A literal, for the reason the sibling test in `gguf_source.rs` gives:
+        // a phrase built from the constant would match every value of it.
+        const SPELLED_MINUTES: u64 = 2;
+        const PHRASE: &str = "two-minute budget";
+        assert_eq!(
+            rocm_core::gguf_source::TOTAL_BUDGET.as_secs(),
+            SPELLED_MINUTES * 60,
+            "`rocm diagnose --help` says `{PHRASE}`; TOTAL_BUDGET no longer agrees"
+        );
+        let mut command = Cli::command();
+        let model = command
+            .find_subcommand_mut("diagnose")
+            .expect("diagnose subcommand")
+            .get_arguments()
+            .find(|arg| arg.get_id() == "model")
+            .expect("`rocm diagnose` must offer --model");
+        let model_help = model
+            .get_long_help()
+            .or_else(|| model.get_help())
+            .expect("--model must be documented")
+            .to_string();
+        let flat = model_help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(PHRASE),
+            "`rocm diagnose --help` must state the budget the command actually \
+             applies (`{PHRASE}`):\n{model_help}"
+        );
+        let manual = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manual-testing.md"),
+        )
+        .expect("docs/manual-testing.md at the repo root");
+        assert!(
+            manual.contains("finishes within two minutes"),
+            "docs/manual-testing.md has to state the same budget a tester waits out"
+        );
+    }
+
     // `--yes` approves a restart, so on its own it asks for something that was
     // never requested. Mutation: removing `requires = "restart_services"` from
     // either subcommand's `yes` makes that subcommand's argv parse and fails

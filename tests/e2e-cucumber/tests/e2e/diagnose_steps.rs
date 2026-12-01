@@ -5640,8 +5640,14 @@ async fn assert_every_quantization_is_answered(world: &mut E2eWorld) {
         ["Q2_K", "Q4_K_M", "Q8_0"],
         "each row is named by its own quantization: {model:#}"
     );
-    // Each row carries figures read from its own file, not one file's figures
-    // repeated: the declared sizes differ, so the weights must differ too.
+    // Each row is sized from its own file's declared length. Deliberately a
+    // weaker claim than "a header was read per file": the hub serves the same
+    // fixture for every range request, so all three headers are identical and
+    // each row's weights are its own listed size less that one shared data
+    // offset -- three different figures would come out even if one header had
+    // been fetched and reused. The request count asserted by
+    // `assert_the_hub_was_asked_once_per_quantization` is what proves the
+    // per-file read; this proves the sizes behind it were not shared.
     let weights: Vec<u64> = rows
         .iter()
         .map(|row| {
@@ -5695,8 +5701,16 @@ async fn assert_the_quantizations_past_the_cap_say_why(world: &mut E2eWorld) {
     }
     let evidence = evidence_text(&model);
     assert!(
-        evidence.contains("not read, for the reason on its row"),
+        evidence.contains("not read because this command stopped first, for the reason on its row"),
         "an incomplete answer must not read as a complete one: {model:#}"
+    );
+    // These rows are past the cap, so the remedy genuinely works on them and
+    // has to be offered. The same sentence is withheld from a row the hub
+    // refused, where naming it repeats the refusal -- asserted apart from this
+    // one in `gguf_repo_fit.rs`, which can plant that outcome directly.
+    assert!(
+        evidence.contains("reads and sizes it on its own"),
+        "a row the cap skipped is sized by naming it, and must be told so: {model:#}"
     );
 }
 
@@ -7028,8 +7042,9 @@ fn plant_fake_journalctl(world: &E2eWorld, kernel_log: &str) {
 /// `run_rocm_with_scenario_env` takes `command_env` rather than borrowing it, so
 /// a scenario that runs the CLI twice gets the real host on the second run
 /// unless it re-states the fixture. That is not a detail worth discovering from
-/// a mysterious result: without this, the second run of diagnose-98 described
-/// the runner instead of the planted APU.
+/// a mysterious result: without this, the second run of diagnose-97 described
+/// the runner instead of the planted APU. diagnose-97 is the only scenario that
+/// runs the CLI twice against one planted machine, and so the only caller here.
 fn restate_planted_machine_env(world: &mut E2eWorld) {
     world.command_env.push((
         "ROCM_CLI_TEST_HOST_ROOT",

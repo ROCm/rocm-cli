@@ -206,6 +206,51 @@ impl RepositoryFit {
     pub fn fitting(&self) -> usize {
         self.quantizations.iter().filter(|q| q.fits()).count()
     }
+
+    /// How many were never fetched because this command stopped first: past the
+    /// probe cap, or past the shared budget.
+    ///
+    /// Apart from [`Self::unreadable`] because only these have the remedy:
+    /// asking for one by name gets a fresh budget and is not subject to the
+    /// cap, so the header this command skipped is read on that run.
+    #[must_use]
+    pub fn skipped(&self) -> usize {
+        self.quantizations
+            .iter()
+            .filter(|quant| {
+                matches!(
+                    quant.outcome,
+                    QuantFitOutcome::NotEstimated {
+                        reason: NotEstimatedReason::BudgetSpent
+                            | NotEstimatedReason::TooManyQuantizations,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    /// How many were reached and could not be read: a gated or private `403`, a
+    /// `404`, a malformed header, a hub that did not say how large the file is.
+    ///
+    /// Counted apart from [`Self::skipped`] because the remedy differs and
+    /// offering the wrong one sends the user round a loop: naming one of these
+    /// as `owner/repo:QUANT` requests the identical URL and fails identically.
+    #[must_use]
+    pub fn unreadable(&self) -> usize {
+        self.quantizations
+            .iter()
+            .filter(|quant| {
+                matches!(
+                    quant.outcome,
+                    QuantFitOutcome::NotEstimated {
+                        reason: NotEstimatedReason::HeaderUnreadable,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
 }
 
 /// Whether `readiness` is an answer about a bare `owner/repo`: a reference the
@@ -384,20 +429,40 @@ fn apply_repository_fit(readiness: &mut ModelReadiness, fit: RepositoryFit) {
         plural(total, "quantization", "quantizations"),
         plural(read, "a GGUF header", "GGUF headers"),
     ));
-    // Two different reasons a row carries no figures, and only one of them has
-    // this remedy. A row nobody read -- past the probe cap, or past the budget
-    // -- is sized by naming it alone, because that asks for the one header this
-    // command skipped. A row that *was* read and still has no figures is a file
-    // the formula cannot size at all: one shard of a split model carries the
-    // metadata and not the weights, and `rocm diagnose --model owner/repo:QUANT`
-    // on that shard says exactly the same thing again. Offering the remedy for
-    // both sent the second group round a loop.
-    let unread = total - read;
-    if unread > 0 {
+    // Three different reasons a row carries no figures, and only the first has
+    // the "name it and it is sized" remedy.
+    //
+    // A row this command never fetched -- past the probe cap, or past the
+    // budget -- is sized by naming it alone, because that asks for the one
+    // header this run skipped, on a fresh budget and outside the cap.
+    //
+    // A row that was *reached* and could not be read is not: a gated or private
+    // `403`, a `404`, a malformed header. Naming it requests the identical URL
+    // and fails identically, so the only honest remedy is the cause on its own
+    // row. Counting it into the group above was the same loop the read-but-
+    // unsizeable split below was pulled out of, one level up: the per-row text
+    // told these two apart and this sentence did not.
+    //
+    // A row that *was* read and still has no figures is a file the formula
+    // cannot size at all: one shard of a split model carries the metadata and
+    // not the weights, and `rocm diagnose --model owner/repo:QUANT` on that
+    // shard says exactly the same thing again.
+    let skipped = fit.skipped();
+    if skipped > 0 {
         readiness.evidence.push(format!(
-            "{unread} of the {total} {} not read, for the reason on its row; naming one as \
-             `{}:QUANT` reads and sizes it on its own",
-            plural(unread, "was", "were"),
+            "{skipped} of the {total} {} not read because this command stopped first, for the \
+             reason on its row; naming one as `{}:QUANT` reads and sizes it on its own",
+            plural(skipped, "was", "were"),
+            fit.repository
+        ));
+    }
+    let unreadable = fit.unreadable();
+    if unreadable > 0 {
+        readiness.evidence.push(format!(
+            "{unreadable} of the {total} {} reached and could not be read, for the reason on its \
+             row; naming one as `{}:QUANT` asks for the same file again and gives the same \
+             answer, so the reason on the row is what to act on",
+            plural(unreadable, "was", "were"),
             fit.repository
         ));
     }
@@ -418,12 +483,16 @@ fn apply_repository_fit(readiness: &mut ModelReadiness, fit: RepositoryFit) {
         readiness.evidence.push(format!(
             "none of them was compared with this host: {}, so each row gives what the \
              quantization needs and no verdict",
+            // A row that carries figures, not merely the first `Estimated` one:
+            // a split-model shard is `Estimated` with no total, `uncompared`
+            // has no arm for it, and it would fall through to the bare
+            // "nothing was compared" -- losing the host-level reason this
+            // sentence exists to give. The branch is entered on
+            // `estimated > 0`, which counts sized rows, so a sized row is
+            // always there to find and the fallback stays unreachable here.
             fit.quantizations
                 .iter()
-                .find_map(|quant| match &quant.outcome {
-                    QuantFitOutcome::Estimated(estimate) => Some(uncompared(estimate)),
-                    QuantFitOutcome::NotEstimated { .. } => None,
-                })
+                .find_map(|quant| quant.sized().map(uncompared))
                 .unwrap_or("nothing was compared")
         ));
     } else if fit.compared() > 0 && fit.fitting() == 0 {
@@ -1206,6 +1275,150 @@ mod tests {
         assert!(
             !evidence.contains("`o/r:QUANT` reads and sizes it on its own"),
             "naming a shard on its own repeats the same refusal: {evidence}"
+        );
+    }
+
+    /// A quantization the hub refused is told apart from one this command
+    /// skipped, because only the second has the remedy.
+    ///
+    /// `unread = total - read` lumped all three no-figure reasons together and
+    /// handed the whole bucket one sentence: name it and "it reads and sizes it
+    /// on its own". That is true past the cap or the budget -- naming one asks
+    /// for the header this run skipped, on a fresh budget and outside the cap
+    /// -- and false for a file that was reached and refused, which goes to the
+    /// identical URL and fails identically. The single-quantization gated
+    /// repository below is the sharpest form: `unreadable = 1, total = 1`, so
+    /// the only sentence printed was the one that cannot work.
+    ///
+    /// Mutation: fold `unreadable()` back into the skipped sentence -- or count
+    /// `HeaderUnreadable` in `skipped()` -- and the remedy assertion goes red.
+    #[test]
+    fn a_quantization_the_hub_refused_is_not_offered_the_remedy_for_one_that_was_skipped() {
+        let gated = QuantProbe {
+            file: "m-Q4_K_M.gguf".to_owned(),
+            size: Some(4 << 30),
+            outcome: QuantProbeOutcome::NotRead {
+                reason: NotProbed::Unreadable,
+                detail: "the hub answered 403: the repository is gated".to_owned(),
+            },
+        };
+        let mut readiness = not_curated("o/r");
+        attach_repository_fit(
+            &mut readiness,
+            &ContextRequest::default(),
+            &host(24.0),
+            &FakeRepository::new(RepositoryProbe {
+                quants: vec![gated],
+                projectors: 0,
+            }),
+        );
+        let fit = readiness.quantizations.as_ref().expect("a repository fit");
+        assert_eq!(
+            (fit.unreadable(), fit.skipped(), fit.read()),
+            (1, 0, 0),
+            "premise: one row, reached and refused, nothing skipped: {fit:?}"
+        );
+
+        let evidence = readiness.evidence.join("\n");
+        assert!(
+            evidence.contains("1 of the 1 was reached and could not be read"),
+            "a refused row has to be named as reached, not as skipped: {evidence}"
+        );
+        assert!(
+            !evidence.contains("`o/r:QUANT` reads and sizes it on its own"),
+            "naming a gated file requests the same URL and fails the same way, so this \
+             remedy may not be offered for it: {evidence}"
+        );
+        assert!(
+            !evidence.contains("not read because this command stopped first"),
+            "nothing was skipped here: {evidence}"
+        );
+
+        // The other side, so the remedy is not merely deleted for everyone: a
+        // row the cap really did skip still gets it, in the same sentence slot.
+        let mut skipped_only = not_curated("o/r");
+        attach_repository_fit(
+            &mut skipped_only,
+            &ContextRequest::default(),
+            &host(24.0),
+            &FakeRepository::new(RepositoryProbe {
+                quants: vec![
+                    read("m-Q2_K.gguf", 2 << 30),
+                    unread("m-Q8_0.gguf", 8 << 30, NotProbed::TooManyQuantizations),
+                ],
+                projectors: 0,
+            }),
+        );
+        let evidence = skipped_only.evidence.join("\n");
+        assert!(
+            evidence.contains("1 of the 2 was not read because this command stopped first"),
+            "a row the cap skipped has to say so: {evidence}"
+        );
+        assert!(
+            evidence.contains("`o/r:QUANT` reads and sizes it on its own"),
+            "and it is the row that keeps the remedy: {evidence}"
+        );
+    }
+
+    /// The "none of them was compared" sentence gives the host's own reason
+    /// even when a figureless row sorts above every sized one.
+    ///
+    /// That sentence carries the whole explanation once, instead of repeating
+    /// it on every row, and it reads it off an example row. A split-model
+    /// shard is `Estimated` with no total, and `uncompared` has no arm for
+    /// `SplitFile`, so taking the first `Estimated` row regardless of figures
+    /// fell through to the bare "nothing was compared" -- dropping the one
+    /// fact the reader needs, that this host's memory could not be read.
+    /// Smallest-first ordering makes a small shard sorting above the sized
+    /// rows ordinary rather than contrived.
+    ///
+    /// Mutation: change the `find_map` to `quant.estimate().map(uncompared)`
+    /// and this goes red on the vague fallback. The sibling test above, whose
+    /// rows are all sized, stays green under that mutation -- which is why
+    /// this case needs its own test rather than an extra assertion there.
+    #[test]
+    fn the_uncompared_summary_names_the_host_reason_even_when_a_figureless_row_sorts_first() {
+        let fit = repository_fit(
+            "o/r",
+            RepositoryProbe {
+                // Smallest first, as the probe orders them: the shard leads.
+                quants: vec![
+                    read_shard("m-Q2_K-00001-of-00003.gguf", 2 << 30),
+                    read("m-Q4_K_M.gguf", 4 << 30),
+                ],
+                projectors: 0,
+            },
+            &request(),
+            &host_without_memory(AcceleratorMemory::Unknown),
+        );
+        assert_eq!(
+            (
+                fit.quantizations[0].sized().is_some(),
+                fit.quantizations[0].estimate().is_some()
+            ),
+            (false, true),
+            "premise: the first row has to be read, figureless and first: {fit:?}"
+        );
+        assert_eq!(fit.estimated(), 1, "premise: one sized row: {fit:?}");
+        assert_eq!(fit.compared(), 0, "premise: nothing compared: {fit:?}");
+
+        let mut readiness = not_curated("o/r");
+        apply_repository_fit(&mut readiness, fit);
+        let summary = readiness
+            .evidence
+            .iter()
+            .find(|line| line.contains("none of them was compared"))
+            .unwrap_or_else(|| panic!("no comparison summary in {:?}", readiness.evidence));
+        // The literal the host's own reason produces, written out rather than
+        // taken from `uncompared`: reading it from the function under test
+        // would match whatever that function returned, including the fallback.
+        assert!(
+            summary.contains("this host's GPU memory could not be read"),
+            "the summary has to give the host's reason, not a shard's absence of one: {summary}"
+        );
+        assert!(
+            !summary.contains("nothing was compared"),
+            "the vague fallback means an example row with figures was not found: {summary}"
         );
     }
 
