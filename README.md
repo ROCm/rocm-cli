@@ -25,14 +25,21 @@ full-screen terminal user interface (TUI) dashboard for GPU telemetry, model ser
 
 It ships as prebuilt binaries (`rocm` and `rocmd`) for Linux and Windows
 (x86_64), needs no Python, Rust, or existing ROCm install, and includes
-inference engine adapters for Lemonade and vLLM.
+inference engine adapters for Lemonade, vLLM, and AIM.
+
+<!-- GitHub-only: every docs/rocm-docs/ wrapper that includes README text
+starts at or below the platform-support-table-start marker (install/installation.md
+and compatibility.md start exactly at it), so the site never links to itself.
+Keep this link above the marker. -->
+For the full documentation, see the
+[ROCm CLI documentation](https://rocm.docs.amd.com/projects/rocm-cli/en/latest/).
 
 <!-- platform-support-table-start -->
 | Platform | Prebuilt binary | Notes |
 |---|---|---|
-| Linux (x86_64) | Yes | Ubuntu 24.04 or newer; full support, including the live dashboard and both inference engines |
-| Windows (x86_64) | Yes | CLI and Lemonade serving; live dashboard shows GPU/CPU/memory and running managed servers, without per-server throughput; no vLLM |
-| WSL2 (x86_64) | Yes (Linux binary) | Ubuntu 24.04 or newer; full support, including the live dashboard |
+| Linux (x86_64) | Yes | Ubuntu 24.04 or newer; full support, including the live dashboard and the Lemonade, vLLM, and AIM engines |
+| Windows (x86_64) | Yes | CLI and Lemonade serving; live dashboard shows GPU/CPU/memory and running managed servers, without per-server throughput; no vLLM or AIM |
+| WSL2 (x86_64) | Yes (Linux binary) | Ubuntu 24.04 or newer; includes the live dashboard; GPU serving is confirmed only for Lemonade in the end-to-end test run on Strix Halo and for vLLM on a pre-release ROCm 10.2 SDK; AIM is not yet verified |
 | macOS | No | No official installer, release, CI, or QA coverage |
 <!-- platform-support-table-end -->
 
@@ -255,6 +262,22 @@ If your shell can't find the `rocm` command, for example with
 The directory is `~/.local/bin` on Linux, `%USERPROFILE%\.local\bin` on Windows,
 or the folder you set with `ROCM_CLI_INSTALL_DIR`.
 
+### Python package (not published yet)
+
+The release workflow also builds `rocm-cli` as a Python wheel for Linux x86_64
+and Windows x86_64: the same prebuilt `rocm` and `rocmd` binaries that are in
+the signed release archives, with no Python code and no source distribution.
+The wheels are built and tested on every release, but publishing them to PyPI
+is switched off until the project name is registered and its publisher is
+configured, so `pip install rocm-cli` does not work yet. Use the installers
+above.
+
+A binary that a Python package manager installed is left alone by
+`rocm uninstall`, which says to remove it with `pip uninstall rocm-cli`,
+`pipx uninstall rocm-cli` or `uv tool uninstall rocm-cli` instead. See
+`docs/release-trust.md` for how this channel is secured, and for the one layout
+(a Windows `pipx` or `uv tool` launcher) the uninstall cannot recognise.
+
 ## Build from source
 
 Building requires [Rust](https://rustup.rs/); the pinned toolchain in
@@ -321,7 +344,8 @@ Follow these steps:
    `lemonade`. The lines mean:
 
    - `active_runtime_status`: `ready` means a managed ROCm runtime is already
-     active, so you can skip step 3.
+     active, so you can skip step 3. `unset` means no managed ROCm runtime is
+     installed yet, so continue with step 3.
    - `effective_default_engine`: `lemonade` or `vllm`. The engine decides which
      model you serve in step 4.
 
@@ -355,22 +379,33 @@ Follow these steps:
 
 5. Send the model a prompt. Pass the same model name you served:
 
+   - `lemonade`:
+
+     ```
+     rocm chat --provider local --model qwen --prompt "Explain ROCm in one sentence"
+     ```
+
+   - `vllm`:
+
+     ```
+     rocm chat --provider local --model Qwen/Qwen2.5-1.5B-Instruct --prompt "Explain ROCm in one sentence"
+     ```
+
+   To open the interactive chat instead, run `rocm chat` with no options. Chat
+   is a preview feature.
+
+6. Stop the server. List the running servers:
+
    ```
-   rocm chat --provider local --model qwen --prompt "Explain ROCm in one sentence"
+   rocm services list
    ```
 
-   On a `vllm` engine, use `--model Qwen/Qwen2.5-1.5B-Instruct`. To open the
-   interactive chat instead, run `rocm chat` with no options. Chat is a preview
-   feature.
-
-6. Stop the server with the `stop` command from the deployment summary. It has
-   this form:
+   Each server has a `stop:` line with its full command. Run that command. It
+   has this form:
 
    ```
    rocm services stop <service-id> --yes
    ```
-
-   To find the service ID later, run `rocm services list`.
 
 For other models and engine options, see
 [Configure ROCm and serve a model](#configure-rocm-and-serve-a-model) and
@@ -1375,7 +1410,9 @@ followed. The two archive rows the report prints are tagged
 The report also lists `Engine installs`: each Lemonade copy on disk and its
 size. Lemonade installs into the active ROCm runtime's own folder when one is
 active and into the data folder otherwise, so a machine that installed
-Lemonade before its first SDK can hold two full copies (about 25 GiB each).
+Lemonade before its first SDK can hold two full copies (about 25 GiB each when
+Lemonade downloaded a ROCm runtime of its own; see
+[Inference engines](#inference-engines)).
 
 The copy Lemonade runs from is `in use`. A copy it is not using right now is
 marked `not used right now`, which is not a promise it stays unused. Because
@@ -1433,13 +1470,35 @@ record, so it tries the alignment again sooner. See
 [Lemonade backend alignment](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install) for the details and for
 `ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT`, which turns all of this off.
 
+Lemonade's ROCm backend also needs a ROCm runtime, and unless it is given one
+it downloads its own: several gigabytes, separate from the managed SDK. ROCm
+CLI offers it the active SDK instead, through `ROCM_PATH`, and Lemonade uses
+the SDK when its `major.minor` ROCm version matches the one the backend is
+built for (the pin above, which ROCm CLI sets to the SDK's version where it
+can). Then only the llama.cpp backend is downloaded; on a Linux gfx1151 host
+the whole Lemonade tree measured 1.4 GB, not the 25 GiB of one that carries its
+own ROCm runtime. On Linux the SDK's wheel layout has no
+unversioned `libamdhip64.so`, which is what Lemonade looks for, so ROCm CLI
+stages a small root of its own in `<data>/engines/lemonade/sdk-root` whose
+`lib/libamdhip64.so` links to the SDK's HIP library and whose `.info/version`
+copies the SDK's version; the libraries llama.cpp loads still come from the
+SDK. An SDK whose version differs, for example one newer than any Lemonade
+llama.cpp ROCm build, is not reused: Lemonade downloads its own ROCm runtime
+as it always did, and `rocm storage report` lists it with the rest of the
+Lemonade tree. The install notice below says whether the SDK is offered. On
+Windows only the install is given the SDK; the `lemond` that `rocm serve` starts
+is not (see
+[Lemonade and the active ROCm SDK](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-and-the-active-rocm-sdk)).
+
 Before Lemonade writes a new install, whether from
 `rocm engines install lemonade` or the first `rocm serve` that needs it, it
 prints:
 
 - The folder it is installing into
 - The download (up to about 4.4 GiB) and disk use (up to about 25 GiB) of its
-  llama.cpp ROCm backend
+  llama.cpp ROCm backend with a ROCm runtime of its own
+- Whether the active ROCm SDK is offered to Lemonade as its ROCm runtime, and
+  that the sizes above do not apply when Lemonade uses it
 - Any Lemonade install it is not reusing
 
 The backend figures are upper bounds: Lemonade picks the backend after the
@@ -2407,6 +2466,9 @@ standard input, it sends one prompt and prints the reply.
   the default), `openai`, or `anthropic`. A cloud provider needs setup
   first: run `rocm config enable-provider <provider>` and
   `rocm config set-provider-key <provider>`. See [Configuration](#configuration).
+- Without `--model`, `local` uses only the built-in assistant model
+  (`Qwen3-4B-Instruct-2507-GGUF` on Lemonade) and fails if that model is not
+  being served. Any other model that `rocm serve` runs needs `--model`.
 - `--tools` lets an OpenAI-compatible provider request ROCm tool calls.
 - `--provider`, `--model`, and `--tools` apply to the one-prompt form. The
   dashboard chat ignores them.
@@ -2731,7 +2793,10 @@ the folder before anything is removed.
 
 When you run `rocm` from a cargo `target` build, `uninstall` skips binary
 removal. Pass `--force-dev-binaries` to remove the ROCm CLI binaries in that build
-directory.
+directory. It also skips binary removal when `rocm` runs from a Python
+environment that a package manager (`pip`, `pipx`, `uv tool`) may own, and names
+the command that removes it (`pip uninstall rocm-cli`); `--force-dev-binaries`
+does not change that.
 
 Before removing anything, `uninstall` prints warnings, among them:
 

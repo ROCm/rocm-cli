@@ -55,6 +55,7 @@ mod e2e {
     pub mod symptom_file_steps;
     pub mod therock_steps;
     pub mod tui_driver;
+    pub mod uninstall_python_steps;
     pub mod uninstall_steps;
     pub mod update_steps;
     pub mod vllm_tensorizer_steps;
@@ -106,6 +107,13 @@ pub struct E2eWorld {
     pub cli_output: Option<String>,
     pub cli_outputs: Option<Vec<String>>,
     pub cli_stderr: Option<String>,
+    /// Output of a SECOND command, for a scenario whose point is that two commands
+    /// agree: the human `examine` report against its `--json` form, help examples
+    /// against the model listing. Usually that command's stdout.
+    ///
+    /// Keep `cli_stderr` for what a command wrote to stderr: a step that reads a
+    /// second command's stdout out of it looks like a claim about stderr.
+    pub cli_other_output: Option<String>,
     pub cli_rc: Option<i32>,
     /// One entry per `rocm serve` run a scenario made, with the stderr and exit
     /// code `cli_outputs` has no room for (see `e2e_cucumber::serve_plan`).
@@ -449,6 +457,7 @@ impl Default for E2eWorld {
             cli_output: None,
             cli_outputs: None,
             cli_stderr: None,
+            cli_other_output: None,
             cli_rc: None,
             serve_runs: None,
             cli_elapsed: None,
@@ -883,7 +892,8 @@ impl Drop for E2eWorld {
         // hence the returned status is discarded here. The serve retry, where a
         // failed stop changes the next attempt's meaning, does read it.
         if let Some(root) = &self.isolated_root {
-            stop_managed_services(root.path());
+            let env = self.isolate_env();
+            stop_managed_services(root.path(), &env);
         }
         // A scenario that made the audit directory read-only must give it back
         // before the TempDir below tries to remove it, even if a step panicked.
@@ -911,7 +921,10 @@ impl Drop for E2eWorld {
 /// record existed yet, or the stop failed, the next attempt runs against a device
 /// the previous one still owns, and the run must say so rather than let it look
 /// like a genuinely broken serve.
-fn stop_managed_services(root: &std::path::Path) -> String {
+fn stop_managed_services(
+    root: &std::path::Path,
+    env: &[(&'static str, std::ffi::OsString)],
+) -> String {
     let services_dir = root.join("data").join("services");
     let entries = match std::fs::read_dir(&services_dir) {
         Ok(entries) => entries,
@@ -943,9 +956,14 @@ fn stop_managed_services(root: &std::path::Path) -> String {
         }
         let mut cmd = std::process::Command::new(rocm_binary());
         cmd.args(["services", "stop", service_id, "--yes"]);
-        cmd.env("ROCM_CLI_CONFIG_DIR", root.join("config"));
-        cmd.env("ROCM_CLI_DATA_DIR", root.join("data"));
-        cmd.env("ROCM_CLI_CACHE_DIR", root.join("cache"));
+        // The scenario's own environment (`E2eWorld::isolate_env`), not a rebuilt
+        // subset of it: the cache directory in particular is not always
+        // `root/cache` (a CI lane redirects it to a shared dir, see `cache_dir_for`),
+        // so a hand-rolled copy runs the stop against a different cache
+        // directory than the scenario used.
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
         outcomes.push(match cmd.output() {
             Ok(out) if out.status.success() => format!("{service_id}: stopped"),
             Ok(out) => format!(
@@ -1520,9 +1538,15 @@ fn inference_timeout_for(world: &E2eWorld) -> u64 {
 /// listing several models is not chatted with at its first entry.
 ///
 /// `tools` is merged into the request body for the tool-definitions scenario.
-/// The exchange itself lives in [`e2e_cucumber::chat_request`], which runs it
-/// off the scenario-polling thread so a step blocked on a `rocm` command
-/// elsewhere cannot time it out.
+/// `thinking` says whether a reasoning model may think first; see
+/// [`e2e_cucumber::chat_request::Thinking`]. The exchange itself lives in
+/// [`e2e_cucumber::chat_request`], which runs it off the scenario-polling thread
+/// so a step blocked on a `rocm` command elsewhere cannot time it out.
+///
+/// When every attempt fails, the panic carries the scenario's service log and
+/// the router's `/health` next to the attempts' diagnostics (see
+/// [`e2e_cucumber::serve_log::chat_failure_evidence`]): the log is archived
+/// here because teardown stops the service and deletes it.
 ///
 /// Retries once on a TRANSPORT failure of either request, and only for a
 /// scenario expected to PASS — the same rule the serve relaunch uses. The FIRST
@@ -1537,6 +1561,7 @@ pub async fn request_chat_completion(
     world: &mut E2eWorld,
     prompt: &str,
     tools: Option<serde_json::Value>,
+    thinking: e2e_cucumber::chat_request::Thinking,
 ) -> serde_json::Value {
     let endpoint = world.endpoint.clone().expect("no endpoint configured");
     // Only the FIRST attempt gets this scenario's full (possibly `@serve-timeout`
@@ -1554,18 +1579,47 @@ pub async fn request_chat_completion(
     } else {
         vec![first, retry]
     };
-    e2e_cucumber::chat_request::request_chat_completion(
+    let failure = match e2e_cucumber::chat_request::request_chat_completion(
         &endpoint,
         world.model_name.as_deref(),
         prompt,
         tools,
+        thinking,
         &budgets,
     )
     .await
+    {
+        Ok(response) => return response,
+        Err(failure) => failure,
+    };
+    let services_dir = world
+        .isolated_root
+        .as_ref()
+        .map(|root| root.path().join("data").join("services"))
+        .unwrap_or_default();
+    let evidence = e2e_cucumber::serve_log::chat_failure_evidence(
+        &endpoint,
+        &services_dir,
+        &results_path(),
+        world.current_scenario.as_deref().unwrap_or("scenario"),
+    )
+    .await;
+    panic!("{failure}\n{evidence}");
 }
 
+/// The chat of the scenarios that only assert a reply from the right model.
+///
+/// It asks for no thinking, which on a small reasoning model is what keeps the
+/// reply inside the inference budget (see
+/// [`e2e_cucumber::chat_request::Thinking`]).
 pub async fn send_chat(world: &mut E2eWorld) {
-    let response = request_chat_completion(world, "Hello", None).await;
+    let response = request_chat_completion(
+        world,
+        "Hello",
+        None,
+        e2e_cucumber::chat_request::Thinking::Off,
+    )
+    .await;
     world.chat_response = Some(response);
 }
 
@@ -1758,14 +1812,13 @@ async fn run_suite() {
             // cold-start window (keeps the collapsed one-job-per-platform run
             // inside its time budget).
             let decl = ScenarioDecl::from_tags(&scenario.tags);
-            if let Some(id) = &decl.id {
-                let engine = decl.effective_engine(cap);
+            if decl.id.is_some() {
                 // A matching xfail matrix override (fail-fast for a known-bug
                 // serve) takes precedence; otherwise a `@serve-timeout:<secs>` tag
                 // (a genuinely slow serve, e.g. a large model) applies. Absent
                 // both → the step default.
                 world.serve_timeout_override = matrix.serve_timeout_override(&decl, cap);
-                world.expect_xfail = matrix.is_xfail(id, cap, engine);
+                world.expect_xfail = matrix.is_xfail(&decl, cap);
             }
             Box::pin(async {})
         })

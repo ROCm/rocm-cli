@@ -491,9 +491,10 @@ Expected result:
 
 - The engine uses its selected supported GPU backend, ROCm or Vulkan. The
   deployment summary's `device:` row is the engine's own account of the backend
-  it was launched on (Lemonade reads back the `backend_requested` it recorded),
-  so check it by reading that row rather than inferring it from the absence of a
-  fallback warning. Every engine reports it in the same
+  it was launched on (Lemonade reads back the `backend_requested` it recorded and
+  reports its family, so a `rocm-stable` or `rocm-nightly` llama.cpp build shows
+  as `rocm`), so check it by reading that row rather than inferring it from the
+  absence of a fallback warning. Every engine reports it in the same
   `<backend> [gpu <n>] [(<gpu name>)]` shape — so expect something like
   `rocm gpu 0 (AMD Instinct MI300X)`, with the ordinal omitted when the launch
   pinned none (no `--gpu`, nothing recorded in the engine's `gpu_indices`) and
@@ -623,6 +624,33 @@ folder run `rocm engines install lemonade --yes`. Expected result:
   warns that only 2.0 GiB is free for a backend of up to about 4.4 GiB and
   carries on: Lemonade picks the backend after this point and a smaller one may
   fit. (Stop it before the download if you do not want one.)
+
+To check that Lemonade uses the active ROCm SDK instead of downloading a ROCm
+runtime of its own (a GPU host where Lemonade selects `llamacpp:rocm`, with a
+release SDK active that Lemonade's backend is built for, such as 10.1.x against
+the pin in `resources/backend_versions.json`), run
+`rocm engines install lemonade --yes` in a fresh data folder. Expected result:
+
+- The install notice has a line `The active ROCm SDK (<version>) is offered to
+  Lemonade as its ROCm runtime.`
+- Lemonade's backend install shows `[1/1]` with the llama.cpp archive only, no
+  `[2/2]` ROCm runtime step, and `<runtime>/bin` holds `llamacpp` and no
+  `therock` or `therock-wheels` folder.
+- On Linux, `<data>/engines/lemonade/sdk-root/<name>/lib/libamdhip64.so` links to
+  the SDK's `libamdhip64.so.<N>`, and `.info/version` holds the SDK's version.
+- `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` is ready on
+  the GPU, and `/proc/<llama-server pid>/maps` (Linux) names
+  `libamdhip64`, `libhipblas` and `librocblas` from the SDK, not from the
+  Lemonade tree. `Qwen3.5-0.8B-GGUF` serves through the router route the same way.
+- With an SDK of another `major.minor` version (for example 10.2.0 against a 10.1
+  pin that cannot be aligned), the notice says the same, but the backend install
+  shows a `[2/2] ROCm runtime` step: Lemonade downloaded its own.
+- On Windows, the same install shows `[1/1]`. The `lemond` that `rocm serve`
+  starts afterwards is deliberately not given `ROCM_PATH` or the SDK's `PATH`
+  entries (the Environment tab of Process Explorer's properties for
+  `lemond.exe` shows the parent's values, not the SDK's `_rocm_sdk_core`
+  folder), and `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` loads
+  the model.
 
 To check the refusal of a Linux or WSL host too old for the pinned Lemonade
 server (no download needed): the pinned build needs glibc 2.38 and OpenSSL 3
@@ -1064,7 +1092,7 @@ and the serve reports the server as it found it.
 
 #### Windows host check
 
-The Windows build-and-test job runs the workspace unit tests, which include two
+The `windows-debug` job runs the workspace unit tests, which include two
 `#[cfg(windows)]` tests in `proc_lifecycle.rs` that stop a real `ping` process
 through the PID hold, the creation-time read and the System32 `taskkill`. It does
 not run any scenario, and nothing there stages the unrun parts: the end-to-end
@@ -1729,6 +1757,42 @@ automated stop test uses the scripted engine or a planted record. If you do see
 verdict, whereas a *rocm* "exited unexpectedly" line for a stop you asked for is
 the real regression.
 
+### 4g. The Serve Wizard On A Host With No vLLM (ROCMAI-1546)
+
+**Native Windows only.** This checks that the dash serve wizard refuses what the
+CLI refuses, instead of offering it and failing after the approval gate. On
+Linux and WSL every engine is available, so nothing here is marked and the
+section proves nothing — that is the control, not a pass.
+
+```powershell
+rocm dash
+```
+
+Open the Observe tab, press `w` for the serve wizard, and with the Model field
+focused press Enter to open the recipe picker.
+
+Expected result in the picker:
+
+- the recipes this machine can serve are listed **first**;
+- below them, the vLLM-only recipes — `Qwen/Qwen3.6-27B` and
+  `google/gemma-4-31B-it` are the two featured ones — are dimmed and read
+  `unavailable: vllm has no adapter on native Windows; serve it from WSL or
+  Linux` in place of the usual `engine:` column;
+- they are still listed and still findable: typing `gemma` narrows to them
+  rather than hiding them;
+- pressing Enter on one does **not** fill the Model field or stage a launch; the
+  wizard says why and the picker stays open to choose something else.
+
+Then Esc back to the form, expand `Advanced settings`, and cycle Engine to
+`vllm`. Expect the row to read `unavailable: …`, the collapsed summary to say
+`Customized · engine needs attention`, and Launch to refuse with the same
+WSL-or-Linux guidance — for any model, including one Lemonade could serve.
+
+The case worth checking deliberately, because it is the one a careless fix gets
+wrong: a recipe listing AIM first and vLLM second (`meta-llama/Llama-3.3-70B-Instruct`)
+must stay **available** here. On native Windows the CLI falls past both and
+serves it on Lemonade, so marking it would be a false refusal.
+
 ## 5. Reuse Is Exempt From The No-GPU Refusal
 
 **Linux or WSL only.** Unlike the rest of this file, the commands below are
@@ -2016,7 +2080,7 @@ Expected result:
 Stop the service afterwards (`rocm services stop <service-id> --yes`). The
 automated scenario is the `@nightly` `serve-vllm-key-guards-every-route` in
 [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature),
-which runs after merge in the nightly runs on Instinct GPUs (MI300X, and MI350P
+which runs after merge in the nightly runs on Instinct GPUs (MI300X and MI350P,
 on the shared GPU queue).
 
 ## 8. ComfyUI Verification
@@ -2226,6 +2290,19 @@ Expected result:
   (scenario `lifecycle-34`).
 - With `rocm uninstall --keep-binaries`, the review says the `PATH` change and
   fish completions stay too, and they do (scenario `lifecycle-25`).
+- Run from a Python environment (a `pyvenv.cfg` at the environment's root, or a
+  `RECORD` in its `site-packages` listing the executable, as `pip`, `pipx` and
+  `uv tool` leave), `rocm uninstall --dry-run` says `binary removal skipped
+  because <path> sits in a Python environment` and names `pip uninstall
+  rocm-cli`, `pipx uninstall rocm-cli` and `uv tool uninstall rocm-cli`. No
+  binary and no `PATH` change is planned, and `--force-dev-binaries` does not
+  change that (scenario `uninstall-26`). The same binary in an ordinary install
+  folder is still planned for removal (scenario `uninstall-27`). To check it by
+  hand, `python -m venv /tmp/v`, copy `rocm` and `rocmd` into `/tmp/v/bin`
+  (`Scripts` on Windows) and run
+  `/tmp/v/bin/rocm uninstall --dry-run --keep-config --keep-data --keep-cache`.
+  A Windows `pipx` or `uv tool` launcher copied to a folder with no Python
+  environment around it is not recognised ([release-trust.md](release-trust.md)).
 - On a home folder ROCm CLI never touched, the dry run says
   `Nothing managed by rocm-cli would be removed.` and leaves the home folder
   empty (scenario `uninstall-06`): run
@@ -2662,14 +2739,18 @@ them by hand on a release build.
 
 Linux, a helper that never finishes. Stand a hanging `sudo` in for the real
 one, on a `PATH` that holds nothing else (so the run is not as root and changes
-no group):
+no group). The fix reads the owner of `/dev/kfd` and the host's groups before it
+runs anything, so `stat` and `getent` stand-ins answer `render`, and `render`
+and `video`:
 
 ```bash
 ROCM=$(command -v rocm)
 FAKE=$(mktemp -d)
 printf '#!/bin/sh\nexec /bin/sleep 600\n' > "$FAKE/sudo"
 printf '#!/bin/sh\nexit 1\n' > "$FAKE/usermod"
-chmod +x "$FAKE/sudo" "$FAKE/usermod"
+printf '#!/bin/sh\necho "crw-rw----|root|render"\n' > "$FAKE/stat"
+printf '#!/bin/sh\necho render:x:110:\necho video:x:44:\n' > "$FAKE/getent"
+chmod +x "$FAKE/sudo" "$FAKE/usermod" "$FAKE/stat" "$FAKE/getent"
 PATH="$FAKE" "$ROCM" fix fix-4-render-group --yes; echo "exit $?"
 ```
 
@@ -2681,6 +2762,22 @@ Expected result:
 - The exit code is 4. Nothing says `NOT changed`, and there is no
   `Added <user> to render,video.` line.
 - `pgrep -f 'sleep 600'` finds nothing afterwards.
+
+Linux, no group to name. Make `stat` answer `UNKNOWN` (a group with no name)
+and take `render` out of the `getent` stand-in, then preview the fix:
+
+```bash
+printf '#!/bin/sh\necho "crw-rw----|root|UNKNOWN"\n' > "$FAKE/stat"
+printf '#!/bin/sh\necho video:x:44:\nexit 2\n' > "$FAKE/getent"
+PATH="$FAKE" "$ROCM" fix fix-4-render-group --dry-run; echo "exit $?"
+```
+
+Expected result: there is no `Will run:` line, stderr says ``No group to add
+<user> to: /dev/kfd is owned by 'UNKNOWN', which is not a group name, and the
+host has no 'render' group. Nothing was changed.``, and the exit code is 3.
+With the `getent` stand-in removed, stderr instead says ``Could not read the
+current group database: getent could not be started: it was not found; nothing
+was changed.`` and the exit code is 4.
 
 Windows, a read that fails. In a PowerShell window, empty `PATH` for that window
 only and start `rocm.exe` by its full path:

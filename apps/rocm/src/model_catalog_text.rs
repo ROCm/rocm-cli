@@ -23,7 +23,7 @@
 //! `rocm examine` report and the engine-inventory listing. The two halves do not
 //! call each other: this module reaches only the engine-availability helpers in
 //! `engine_ipc.rs`, `PlatformRuleOut` and the platform-gate functions that
-//! `main.rs` re-imports from `model_fit.rs`, and `serve_cmd.rs`'s
+//! `main.rs` re-imports from `model_fit.rs`, and `serve_engine_select.rs`'s
 //! `select_serve_engine`.
 //!
 //! The two renderers and `format_bytes` are `pub(crate)`; `main.rs` imports them
@@ -1264,7 +1264,7 @@ fn preferred_engine_action_target(
     // AIM is host-gated (GPU family, platform), so name the engine `rocm serve`
     // would pick on this host instead of assuming AIM.
     let host = host_gpu.get_or_init(|| rocm_core::detect_host_gpu_summary(paths));
-    crate::serve_cmd::select_serve_engine(None, None, Some(recipe), Some(host)).engine
+    crate::serve_engine_select::select_serve_engine(None, None, Some(recipe), Some(host)).engine
 }
 
 #[allow(dead_code)]

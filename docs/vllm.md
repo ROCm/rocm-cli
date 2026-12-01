@@ -6,12 +6,14 @@ SPDX-License-Identifier: MIT
 
 # vLLM adapter
 
-`rocm-engine-vllm` is a first-party adapter around an existing vLLM
-installation. It is intended for Linux and WSL ROCm GPU serving.
+`rocm-engine-vllm` is a first-party adapter for vLLM. It is intended for Linux
+and WSL ROCm GPU serving.
 
-The adapter does not install vLLM automatically and does not run CPU mode.
-Install or build vLLM in a ROCm-capable Python environment first, then make the
-`vllm` command visible to ROCm CLI.
+`rocm engines install vllm` installs vLLM into a ROCm CLI-managed runtime.
+`rocm serve --engine vllm` never installs it, and the adapter does not run CPU
+mode. To serve with a vLLM that you installed or built yourself, make the
+`vllm` command visible to ROCm CLI: put it on `PATH`, or set
+`ROCM_CLI_VLLM_COMMAND` or `ROCM_CLI_VLLM_PYTHON`.
 
 Native Windows vLLM serving is skipped in this adapter. On native Windows,
 `rocm serve --engine vllm`, `rocm engines install vllm` and
@@ -19,6 +21,21 @@ Native Windows vLLM serving is skipped in this adapter. On native Windows,
 runtime check, download, or launch; `rocm engines list` shows the same decision
 as `runtime: unsupported_native_windows`. Use WSL or Linux for vLLM ROCm
 serving, or the Lemonade engine (`--engine lemonade`). No CPU fallback is used.
+
+The `rocm dash` serve wizard honours the same decision rather than offering a
+choice the launch would then refuse. Its model picker marks a recipe this host
+cannot serve, sorts it below the servable ones, and names the reason instead of
+a preferred engine; choosing one explains why rather than staging a launch. Its
+Engine field still lists every engine, but a gated one shows `unavailable: …`
+and Launch refuses with the same WSL-or-Linux guidance. Which recipes those are
+is not read off the catalog's `preferred_engines`: the wizard asks the same
+resolver `rocm serve` uses, so a recipe listing `aim` then `vllm` — which falls
+past both on native Windows and lands on Lemonade — stays available.
+
+That verdict is taken once, when the dash starts. The host's OS cannot change
+under it, but a configured `default_engine` can: setting one from the dash's
+own engine manager does not re-mark the list, so restart `rocm dash` after
+changing it to see the result.
 
 On Linux and WSL, an installed vLLM is also checked by importing its compiled
 extensions (`vllm._C`, `vllm._rocm_C`, `vllm._C_stable_libtorch`) after `torch`,
@@ -32,10 +49,13 @@ best-effort and reports nothing when it cannot run (a vLLM found through
 `torch` that does not import, a probe that fails for another reason
 or exceeds one minute); an extension absent from the wheel is not a failure.
 
-For ROCm CLI-managed TheRock runtimes, prefer building vLLM from source against
-the existing TheRock PyTorch stack. A prebuilt vLLM ROCm wheel can replace the
-TheRock torch packages or target a different ROCm soname set; that is not a
-valid no-fallback setup for ROCm CLI GPU serving.
+If you install vLLM into a ROCm CLI-managed TheRock runtime yourself instead of
+with `rocm engines install vllm`, build it from source against that runtime's
+TheRock PyTorch stack. A prebuilt vLLM ROCm wheel that you install by hand can
+replace the TheRock torch packages or target a different ROCm soname set; that
+is not a valid no-fallback setup for ROCm CLI GPU serving.
+`rocm engines install vllm` handles the torch packages itself (see "Torch
+alignment on engine install").
 
 Building from source compiles HIP sources, so it needs the ROCm compiler
 toolchain. That is opt-in: install the runtime with `rocm install sdk --devel`,
