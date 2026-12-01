@@ -1224,6 +1224,43 @@ Feature: Interactive dashboard
     When the user quits the dashboard with Caps Lock on
     Then the dashboard exits successfully
 
+  # ROCMAI-1476: every operational dialog that streams a job — serve a model,
+  # install the SDK, update, examine, logs — renders through the one shared job
+  # console, and that console opened at the first line of output and stayed
+  # there. On a long install the newest line was permanently off screen and the
+  # dialog looked stalled while the work was still running.
+  #
+  # The Logs dialog is the route this is driven through because it is the only
+  # streaming console reachable on the no-GPU lane: `l` on Observe runs
+  # `rocm logs` against planted logs, with no engine and no network. Its output
+  # is tens of lines against a dozen rows of dialog, so where the view sits is
+  # plainly visible on screen.
+  #
+  # "The beginning of the output" is the file-locations block `rocm logs`
+  # always prints first; a dialog still showing it is a dialog that never
+  # moved. The remaining halves of the behaviour — the paused notice naming the
+  # key that resumes, and a finished job NOT claiming to be paused — need a job
+  # still running when a keystroke lands, which no no-GPU route provides (the
+  # dash-63 note describes the same gap for the same reason). Those two are
+  # pinned a level down by `ui/job_console.rs`'s
+  # `a_paused_console_says_so_and_names_the_key_that_resumes` and
+  # `a_finished_console_never_claims_to_be_paused`, which assert the rendered
+  # wording rather than a helper.
+  @id:dash-dialog-follows-newest-output @requires-os:linux
+  Scenario: dash-67 - A dialog streaming a job's output opens at the newest output, not the oldest
+    Given recorded command logs with more output than a dialog window can show
+    When the user opens the dashboard
+    And the user opens the Observe view
+    And the user opens the logs dialog
+    And the user shrinks the terminal so the dialog cannot show everything
+    Then the dialog is showing the end of the output rather than its beginning
+    When the user scrolls the dialog back to the beginning
+    Then the dialog is showing the beginning of the output
+    When the user scrolls the dialog to the end
+    Then the dialog is showing the end of the output rather than its beginning
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
   # ROCMAI-1546: the serve wizard offered every catalogued model and every
   # engine on every host, so on native Windows it presented vLLM-only models
   # and the vLLM/AIM engines that `rocm serve` then refused. The marking itself
@@ -1232,7 +1269,7 @@ Feature: Interactive dashboard
   # that fired unconditionally would mark something on a host where every
   # engine runs, and this catches that.
   @id:dash-serve-wizard-marks-nothing-where-every-engine-runs @requires-os:linux
-  Scenario: dash-67 - Nothing is marked where every engine has an adapter
+  Scenario: dash-68 - Nothing is marked where every engine has an adapter
     When the user opens the dashboard with demo data
     And the user opens the Observe view
     And the user opens the serve wizard
@@ -1250,7 +1287,7 @@ Feature: Interactive dashboard
   # adapter that must stage the launch, so an off-by-one in either walk shows
   # up here rather than being mistaken for a refusal on a host that gates vLLM.
   @id:dash-serve-wizard-stages-a-launch-where-the-engine-runs @requires-os:linux
-  Scenario: dash-68 - The same keys stage a vLLM launch where vLLM has an adapter
+  Scenario: dash-69 - The same keys stage a vLLM launch where vLLM has an adapter
     When the user opens the dashboard with demo data
     And the user opens the Observe view
     And the user opens the serve wizard

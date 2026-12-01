@@ -1065,7 +1065,7 @@ and the serve reports the server as it found it.
 
 #### Windows host check
 
-The Windows build-and-test job runs the workspace unit tests, which include two
+The `windows-debug` job runs the workspace unit tests, which include two
 `#[cfg(windows)]` tests in `proc_lifecycle.rs` that stop a real `ping` process
 through the PID hold, the creation-time read and the System32 `taskkill`. It does
 not run any scenario, and nothing there stages the unrun parts: the end-to-end
@@ -2053,7 +2053,7 @@ Expected result:
 Stop the service afterwards (`rocm services stop <service-id> --yes`). The
 automated scenario is the `@nightly` `serve-vllm-key-guards-every-route` in
 [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature),
-which runs after merge in the nightly runs on Instinct GPUs (MI300X, and MI350P
+which runs after merge in the nightly runs on Instinct GPUs (MI300X and MI350P,
 on the shared GPU queue).
 
 ## 8. ComfyUI Verification
