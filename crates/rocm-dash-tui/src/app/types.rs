@@ -89,6 +89,11 @@ pub struct ResolvedArgs {
     /// Adapted by the bin (`apps/rocm`, which has `rocm-core`) so this crate
     /// needs no `rocm-core` dep. Empty when none are available.
     pub model_recipes: Vec<crate::ui::model_picker::ModelRecipeSummary>,
+    /// Serve engines this host has no adapter for, as `(engine, reason)`.
+    /// Decided by the bin from the same platform gate `rocm serve` enforces, so
+    /// the wizard cannot offer an engine the launch would then refuse. Empty
+    /// when every engine is available.
+    pub unavailable_engines: Vec<(String, String)>,
     /// Registered ROCm runtimes for the runtime manager (Phase 3 Wave 2).
     /// Adapted by the bin (`apps/rocm`, which has `rocm-core`) so this crate
     /// needs no `rocm-core` dep. Empty when none are available.

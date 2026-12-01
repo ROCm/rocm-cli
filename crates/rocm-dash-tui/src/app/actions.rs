@@ -219,7 +219,10 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
         }
         KeyAction::OpenServeWizard => {
             state.close_overlays();
-            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState::default());
+            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState {
+                unavailable_engines: state.unavailable_engines.clone(),
+                ..Default::default()
+            });
         }
         KeyAction::OpenEngineManager => {
             state.close_overlays();
