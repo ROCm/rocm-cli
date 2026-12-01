@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! A stand-in for `uv`, for the ComfyUI dependency-install scenarios.
+//! A stand-in for `uv`, for the scenarios that must run it deterministically and offline
+//! (the ComfyUI dependency install, the managed Python).
 //!
 //! `rocm comfyui install` shells out to `uv` to resolve ComfyUI's Python
 //! dependencies. A scenario that has to be deterministic and offline plants
@@ -21,8 +22,17 @@
 //! depending on timing. Unset by default because a scenario that never pipes
 //! anything in may leave stdin attached to something that never ends.
 //!
+//! `FAKE_UV_INSTALLS_PYTHON` — when set, `uv python install <version>` lays an
+//! interpreter folder down the way the real one does, under the directory the
+//! variable `fake_uv_python::INSTALL_DIR_ENV` names (`UV_PYTHON_INSTALL_DIR`)
+//! holds when that is set and under `<home>/.local/share/uv/python` (uv's own
+//! default on Linux) when it is not, so a scenario can tell where the CLI had it go.
+//! Unset: no folder is made.
+//!
 //! A Rust binary rather than a shell script so the scenarios run on Windows
 //! too.
+
+use e2e_cucumber::fake_uv_python::{INSTALL_DIR_ENV, default_install_dir, interpreter_path};
 
 fn main() {
     if std::env::var_os("FAKE_UV_DRAIN_STDIN").is_some() {
@@ -41,6 +51,9 @@ fn main() {
         writeln!(file, "{}", args.join(" "))
             .unwrap_or_else(|e| panic!("failed to write FAKE_UV_LOG {}: {e}", log.display()));
     }
+    if std::env::var_os("FAKE_UV_INSTALLS_PYTHON").is_some() {
+        install_python();
+    }
     if let Ok(line) = std::env::var("FAKE_UV_STDOUT") {
         println!("{line}");
     }
@@ -51,4 +64,33 @@ fn main() {
         Err(_) => 0,
     };
     std::process::exit(code);
+}
+
+/// Do what `uv python install <version>` does on disk: put the interpreter folder
+/// [`interpreter_path`] names under the install directory. Any other command is left alone.
+fn install_python() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [command, subcommand, version, ..] = args.as_slice() else {
+        return;
+    };
+    if command != "python" || subcommand != "install" {
+        return;
+    }
+    let dir = std::env::var_os(INSTALL_DIR_ENV).map_or_else(
+        || {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .unwrap_or_else(|| panic!("fake-uv: neither {INSTALL_DIR_ENV} nor HOME is set"));
+            default_install_dir(std::path::Path::new(&home))
+        },
+        std::path::PathBuf::from,
+    );
+    let interpreter = interpreter_path(&dir, version);
+    let bin = interpreter
+        .parent()
+        .unwrap_or_else(|| panic!("fake-uv: {} has no parent", interpreter.display()));
+    std::fs::create_dir_all(bin)
+        .unwrap_or_else(|e| panic!("fake-uv: failed to create {}: {e}", bin.display()));
+    std::fs::write(&interpreter, "not a real interpreter\n")
+        .unwrap_or_else(|e| panic!("fake-uv: failed to write the interpreter: {e}"));
 }

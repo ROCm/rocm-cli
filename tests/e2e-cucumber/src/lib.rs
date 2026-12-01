@@ -14,6 +14,7 @@ pub mod chat_request;
 pub mod dash_screen;
 pub mod device_memory;
 pub mod expectation;
+pub mod fake_uv_python;
 pub mod fixture_binary;
 pub mod harness_diagnostics;
 pub mod help_text;
