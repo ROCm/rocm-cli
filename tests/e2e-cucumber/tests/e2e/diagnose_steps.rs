@@ -60,6 +60,13 @@ const OTHER_PROGRAM_GPU_FAULT_SYMPTOM: &str = ":0:rocdevice.cpp:3000: \
 /// The catalog entry [`GPU_MEMORY_FAULT_SYMPTOM`] must reach.
 const GPU_MEMORY_FAULT_FIX_ID: &str = "fix-24-vllm-gpu-memory-fault";
 
+/// The command fix-24 tells the user to run, value included. Typed out rather
+/// than read from the CLI so that changing the recommended reservation is a
+/// deliberate edit here too (see `check_24_vllm_gpu_memory_fault` in
+/// crates/rocm-core/src/diagnose/engine.rs).
+const GPU_MEMORY_FAULT_PLAN_COMMAND: &str =
+    "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3";
+
 /// A print-only recipe (no runner, applies on linux+windows) whose `--dry-run`
 /// is deterministic across environments — used for the preview scenario. Other
 /// recipes gate on host state (e.g. `$USER`) and return non-zero even for a
@@ -1513,9 +1520,9 @@ async fn assert_import_failure_fix_is_runnable_here(world: &mut E2eWorld) {
 }
 
 /// Runs `rocm fix <fix_id>` and checks that it prints its advisory plan rather
-/// than refusing on this platform. Shared by the steps that follow a diagnosis
-/// to the fix it named.
-fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) {
+/// than refusing on this platform, and returns what it printed. Shared by the
+/// steps that follow a diagnosis to the fix it named.
+fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) -> String {
     let (fix_output, fix_stderr, rc) = crate::run_rocm(world, &["fix", fix_id]);
     assert_eq!(
         rc,
@@ -1527,6 +1534,7 @@ fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) {
         fix_output.to_lowercase().contains("print-only"),
         "{fix_id} is advisory, so it must say it only printed a plan:\n{fix_output}"
     );
+    fix_output
 }
 
 #[then("the OOM remedy distinguishes a busy GPU from a model that does not fit")]
@@ -1586,13 +1594,23 @@ async fn assert_gpu_memory_fault_fix_is_printable_here(world: &mut E2eWorld) {
         .unwrap_or_else(|| panic!("the matched cause must name a fix id:\n{output}"))
         .to_owned();
     // The diagnosis says the remedy is a smaller reservation, so the plan it
-    // hands over has to be the `rocm serve` flag that does that.
+    // hands over has to be the `rocm serve` command that does that, with the
+    // value that makes it small. The literal is deliberate: the CLI carries the
+    // plan twice (`check_24_vllm_gpu_memory_fault` in
+    // crates/rocm-core/src/diagnose/engine.rs and the fix-24 `FixRecipe` in
+    // crates/rocm-core/src/fix/catalog.rs), and a value read back from either
+    // copy would pass whatever number both were changed to.
     assert!(
-        fix.to_string()
-            .contains("rocm serve <model> --engine vllm --gpu-memory-utilization"),
-        "the plan must name the reservation flag:\n{output}"
+        fix.to_string().contains(GPU_MEMORY_FAULT_PLAN_COMMAND),
+        "the diagnosis must hand over `{GPU_MEMORY_FAULT_PLAN_COMMAND}`:\n{output}"
     );
-    assert_fix_is_printable_here(world, &fix_id);
+    // And the plan `rocm fix` then prints, which is the one the user is told to
+    // apply with, must be the same command.
+    let fix_output = assert_fix_is_printable_here(world, &fix_id);
+    assert!(
+        fix_output.contains(GPU_MEMORY_FAULT_PLAN_COMMAND),
+        "`rocm fix {fix_id}` must print `{GPU_MEMORY_FAULT_PLAN_COMMAND}`:\n{fix_output}"
+    );
 }
 
 #[then("no vLLM GPU memory fault is reported")]
