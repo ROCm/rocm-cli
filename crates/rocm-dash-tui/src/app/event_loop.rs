@@ -1003,7 +1003,7 @@ mod tests {
         let start = Instant::now();
         let mut due = start;
 
-        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(60));
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_mins(1));
 
         assert!(
             !s.chat_probe_dispatch,
