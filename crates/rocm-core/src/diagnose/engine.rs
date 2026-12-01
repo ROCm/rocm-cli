@@ -728,8 +728,10 @@ pub(super) fn check_23_vllm_extension_load(_e: &Examination, symptom: &str) -> D
 /// runner, and the diagnosis is never `auto_applicable`), says in terms that it
 /// is a workaround, and its notes tell the reader the match came from keywords.
 /// `a_gpu_fault_that_never_mentions_vllm_is_not_a_vllm_cause` pins the case with
-/// no vLLM text at all, and `a_fault_line_that_names_no_engine_is_reported_when_a_neighbour_does`
-/// pins the one this gate exists for.
+/// no vLLM text at all, `a_fault_line_that_names_no_engine_is_reported_when_a_neighbour_does`
+/// pins the one this gate exists for, and
+/// `create_kv_cache_views_alone_anchors_the_gpu_memory_fault_to_vllm` pins the
+/// function-name anchor with neither of the other two present.
 ///
 /// Naming vLLM with `--engine` stands in for this gate, as it does for
 /// [`check_16_vllm_oom`]'s anchor: the user has said the whole paste is vLLM's,
@@ -2587,6 +2589,39 @@ mod tests {
                     .iter()
                     .all(|d| d.id != "fix-24-vllm-gpu-memory-fault"),
                 "{line}"
+            );
+        }
+    }
+
+    /// A paste whose only vLLM identifier is `create_kv_cache_views`: no
+    /// `vllm` and no `EngineCore` text, which `FAULT_TORCH` carries as its
+    /// prefix and which would match the anchor first. It is the one fixture
+    /// that isolates the third alternative in
+    /// [`VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN`]: the same text without the
+    /// function name is nobody's (see
+    /// `a_gpu_fault_that_never_mentions_vllm_is_not_a_vllm_cause`). The two
+    /// keywords sum to 60, which clears [`MIN_SCORE_FOR_MATCH`] unaided.
+    #[test]
+    fn create_kv_cache_views_alone_anchors_the_gpu_memory_fault_to_vllm() {
+        let paste = "torch.AcceleratorError: illegal memory access was encountered in \
+                     create_kv_cache_views";
+        let lowered = paste.to_lowercase();
+        assert!(
+            !lowered.contains("vllm") && !lowered.contains("enginecore"),
+            "the fixture must not carry another anchor: {paste}"
+        );
+        for (family, host) in [("linux", linux_base()), ("wsl", wsl_base())] {
+            let report = diagnose(&host, paste);
+            let top = &report.matched[0];
+            assert_eq!(
+                top.id, "fix-24-vllm-gpu-memory-fault",
+                "{family}: {:?}",
+                report.matched
+            );
+            assert!(
+                top.score >= MIN_SCORE_FOR_MATCH,
+                "{family}: score was {}",
+                top.score
             );
         }
     }
