@@ -59,20 +59,19 @@ otherwise the job fails at once.
 ## Pull requests
 
 A pull request from this repository also runs its gfx942 check on the queue, on
-an MI325X.
+an MI325X; it is the pull request's only gfx942 check, since the self-hosted
+MI300X runners are retired. The same gate runs for a push to `main` or to a
+`release/**` branch and for a manual dispatch from a branch (`platform` `all` or
+`gfx942-queue`), which would otherwise have no gfx942 lane.
 The gate job `e2e-gpu-queue` in
 [`e2e-selfhosted.yml`](../.github/workflows/e2e-selfhosted.yml) runs on a
 GitHub-hosted runner, holds no queue credential and needs only `actions: write`:
 it dispatches [`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml) on
 `main` with the pull request's branch, waits for that run, and publishes the
 release-channel report of the MI325X lane as `e2e-gpu-report`. The consolidated
-report labels that cell MI300X, since an MI325X lane probes as `mi300x` and the
-same name is the nightly's self-hosted MI300X lane. The run's files are the artifact
+report labels that cell MI300X, since an MI325X lane probes as `mi300x`. The run's files are the artifact
 `queue-pr-run-results` from `queue-pr-run.yml`, as `queue-run-results` is
 `queue-run.yml`'s.
-The self-hosted MI300X lane of the same pull request uploads
-`e2e-gpu-selfhosted-report`, shown beside it as "MI300X (self-hosted)": the queue
-run is the primary gfx942 check and the self-hosted one the second.
 
 A pull request's run is a preset of the queue side: one GPU model (MI325X, which
 has the same gfx942 target as the MI300X), the
@@ -82,28 +81,37 @@ at once (the queue side sets the limit). The
 queue side does not take one while the nightly goes, or when it has no healthy
 MI325X worker: the gate job then fails with the reason the queue gave, which is
 capacity, not a failing test (the consolidated report's gfx942 check,
-[`mi300x-gate.sh`](../.github/scripts/mi300x-gate.sh), still counts a run the
+[`gfx942-gate.sh`](../.github/scripts/gfx942-gate.sh), still counts a run the
 queue refused as a lane that ran and failed). The nightly window is the exception, being by design:
 the gate ends green with a note in its summary to re-run once the window has
 passed (the queue side defines the window), and
-the consolidated report reads the lane as skipped, not missing; the gfx942 check
-still needs a passing report from the self-hosted lane, since a skipped lane is
-never a pass. A superseded push cancels the gate job, which cancels
+the consolidated report reads the lane as skipped, not missing; on a pull request
+the gfx942 check still needs a passing report, since a skipped lane is
+never a pass. A superseded push to a pull request cancels the gate job, which cancels
 the run it started, freeing the runner; the queue side's lanes are left to their
 own budgets. The queue run tests the branch as it is when the run starts, not
-the pull request's merge with its base, which the self-hosted lane checks out.
+the pull request's merge with its base. For a push or a dispatch the gate first
+reads the branch's tip and, when a newer commit has moved it since the run was
+started, skips with a note and dispatches nothing: the queue would test that newer
+commit (which has a run of its own where this is a push; a dispatch from a branch
+without one ends skipped). A tip it cannot read fails the job instead. The check
+guards the moment of dispatch only: `queue-pr-run.yml` runs one at a time per
+branch and GitHub cancels an older run that is still pending when a newer one is
+dispatched for the same branch, so two pushes to `main` in quick succession can
+leave the older one's gate failing with "left no report" (an advisory failure,
+since gfx942 is not required of a push).
 A pull request from a fork gets no queue run, since
 its token cannot dispatch, and neither does one from Dependabot, whose token is
 read-only whatever the workflow asks for (its gate is skipped) and the queue only checks out branches of this
-repository. `e2e-selfhosted.yml` is the only workflow that may name
+repository; neither has any other gfx942 lane. `e2e-selfhosted.yml` is the only workflow that may name
 `queue-pr-run.yml`; the runner is set up to run `queue-pr-run.yml` only as it is
 on `main`, never the pull request's own copy of any workflow.
 
 **Merge order.** The queue side (the runner's allow-list and the pull request
 run kind) goes live before the gate does anything. The gate is switched by the
 repository variable `QUEUE_PR_GATE`: until it is `true` the gate ends green with
-a note in its summary, as a skip, not a pass of the gfx942 check, and the
-self-hosted `e2e-gpu` is the only gfx942 check that runs. Set it once the queue
+a note in its summary, as a skip, not a pass of the gfx942 check, so on a pull
+request that check stays red while no other lane covers gfx942. Set it once the queue
 side is deployed. Without it, merging `queue-pr-run.yml` first would turn every
 pull request red.
 
@@ -211,10 +219,10 @@ model downloads are left to the tools doing them, so a model that downloads
 more slowly than its scenario waits fails that scenario. The lane fetches only
 the host's crates, so it refuses to start with `CARGO_BUILD_TARGET` set.
 
-The queue is the only scheduled run of the R9700, MI350P and W7900 lanes: their
-self-hosted nightly jobs were removed from `nightly.yml`. The MI300X nightly
-job is still there, and the queue's `mi300x` lane is an additional signal to it.
-The lanes write only into the queue artifact, and the
+The queue is the only scheduled run of the MI300X, R9700, MI350P and W7900 lanes:
+their self-hosted nightly jobs were removed from `nightly.yml`, the MI300X one
+(`e2e-gpu-nightly`, with the self-hosted MI300X runners it ran on) last. The
+lanes write only into the queue artifact, and the
 `e2e-gpu-<channel>-report` artifacts that `nightly.yml`'s consolidated report
 reads are not produced from them. The report fetches the queue's artifact
 itself instead, so the support matrix, the `E2E-Support-Matrix` and
@@ -327,7 +335,7 @@ queue has (MI325X, MI350X, MI355X) is on them.
   has to keep writing those files to `/out/<channel>/results`, as
   [`scripts/run-e2e-lane.sh`](../scripts/run-e2e-lane.sh) does.
 - **How it reads.** A queue row is labelled `MI325X (queue) Linux (release)`,
-  so it is not confused with the self-hosted MI300X lane, and a lane the queue
+  so it is told apart from a lane of another model that reports the same slug, and a lane the queue
   does not block on is `MI325X (queue, advisory) Linux (release)`. The page
   opens with a `Queue lanes` table: one row per lane the queue ran or named,
   with its gate, phase, exit status and the channels that reported. A phase with

@@ -9,11 +9,14 @@ name: E2E self-hosted
 # THIS workflow's supersession, never the required checks in ci.yml. Only
 # pull_request runs are superseded (see `concurrency:` below).
 #
-# Per-PR scope: a pull request runs one Linux GPU target, gfx942, as two checks
-# (`e2e-gpu-queue`, the primary, on an MI325X of the shared GPU queue, and
-# `e2e-gpu`, the second, on a self-hosted MI300X runner; vLLM is the effective
-# engine on both, and no other target here runs it) and one Windows GPU pool (the Strix Halo pool:
-# `e2e-gpu-strix-windows` and `e2e-wsl`). The Strix
+# Per-PR scope: a pull request runs one Linux GPU target, gfx942, as one check
+# (`e2e-gpu-queue`, on an MI325X of the shared GPU queue; vLLM is the effective
+# engine there, and no other target here runs it) and one Windows GPU pool (the
+# Strix Halo pool: `e2e-gpu-strix-windows` and `e2e-wsl`). The queue lane also
+# runs on a push to `main` or `release/**` and on a manual dispatch (a branch
+# of this repository), where it tests the branch tip the run was started for;
+# a fork's or Dependabot's pull request gets no gfx942 lane, since neither
+# token can dispatch it (docs/nightly-on-the-queue.md). The Strix
 # Ubuntu lane keeps its push / dispatch triggers; it does not start on
 # pull_request or merge_group. There is no W7900 lane here: W7900 is covered only
 # by the scheduled queue nightly's `w7900-dual` lane (docs/nightly-on-the-queue.md),
@@ -46,9 +49,7 @@ on:
     # every GPU lane skips because `changes` skips. This frees runners only where
     # the cancel completes: a job queued for a runner that is not picking it up
     # (a lane whose runner is busy) may not finish cancelling, so this
-    # does NOT clear such queued runs. Where the MI300X job is the one that
-    # reaches its runner, its stale-run guard ends it and `cancel-stale-run`
-    # cancels the run (same-repo PRs only); the Strix lanes carry no guard.
+    # does NOT clear such queued runs (the Strix lanes carry no stale-run guard).
     types: [opened, synchronize, reopened, closed]
   merge_group:
     branches: [main]
@@ -59,11 +60,11 @@ on:
   workflow_dispatch:
     inputs:
       platform:
-        description: Which self-hosted runner(s) to target
+        description: Which lane(s) to target
         type: choice
         default: all
         # Each value also selectable on its own; `all` covers every lane below.
-        options: [all, app-dev-gpu, strix-ubuntu, strix-windows, strix-wsl]
+        options: [all, gfx942-queue, strix-ubuntu, strix-windows, strix-wsl]
       name_filter:
         description: "Scenario-name regex (cucumber --name); empty = full suite"
         type: string
@@ -125,7 +126,7 @@ jobs:
     outputs:
       # The string 'true' or 'false'; consumers compare `== 'true'`. Narrow
       # GPU-serve gate; forced true off-PR so the merge queue runs the
-      # full matrix (every lane but MI300X and Strix Ubuntu, which skip
+      # full matrix (every lane but the queue lane and Strix Ubuntu, which skip
       # merge_group) and its
       # required checks are never starved.
       serve: ${{ steps.classify.outputs.serve == 'true' }}
@@ -172,9 +173,7 @@ jobs:
   # Exists only to start a run in the PR's concurrency group when the PR is
   # merged or closed: that run cancels the PR's older run. A GPU job of that run
   # which is queued for a runner that is not picking it up may not finish
-  # cancelling (observed on queued runs). A same-repo PR's run whose MI300X job
-  # reaches its runner is then cancelled by `e2e-gpu`'s stale-run guard and
-  # `cancel-stale-run`.
+  # cancelling (observed on queued runs).
   pr-closed:
     name: Supersede runs of a closed PR
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
@@ -184,397 +183,29 @@ jobs:
     steps:
       - run: echo "PR closed; its earlier E2E runs are superseded by this run."
 
-  e2e-gpu:
-    name: E2E tests (MI300X, ${{ matrix.sdk_version }})
-    timeout-minutes: 90
-    # `mi300x`, not `amd-gpu`: every AMD GPU runner carries `amd-gpu`, including
-    # the Strix Halo hosts, so `[self-hosted, linux, amd-gpu]` let this lane land
-    # on gfx1151 — red on the WSL host, and (worse) a silent pass published as
-    # an MI300X report, which the consolidated grid renders as MI300X.
-    #
-    # On a pull request this lane is the second gfx942 check: the first is the
-    # queue run of `e2e-gpu-queue` below, which does not wait for one of these
-    # runners. This lane is kept for the runners' own coverage (their runtime and
-    # cache). Where the queue lane takes the pull request, a lane that ran and
-    # failed still fails `E2E consolidated report (self-hosted)` through
-    # `mi300x-gate.sh`; one that never got a runner is absent, not failed.
-    runs-on: [self-hosted, linux, mi300x]
-    needs: [changes]
-    # Read by `cancel-stale-run`. `e2e-report` cannot read it (it reaches this
-    # lane through `e2e-gpu-settled`), so a stale run also uploads an
-    # `mi300x-stale-run` marker, which the gfx942 check reads as an absent lane.
-    outputs:
-      stale: ${{ steps.stale.outputs.stale }}
-    strategy:
-      fail-fast: false
-      # n-1/n-2 (ROCMAI-430) only fan out on a release-branch push — see the
-      # `changes` job's `sdk_version_matrix` output; everywhere else this is a
-      # single-element `["current"]` matrix, so the ordinary PR/merge-queue path
-      # runs exactly one job, unchanged from before this matrix existed.
-      matrix:
-        sdk_version: ${{ fromJSON(needs.changes.result == 'skipped' && '["current"]' || needs.changes.outputs.sdk_version_matrix) }}
-    # No build-and-test gate (cross-workflow needs is unavailable): the job builds
-    # the rocm binary itself, and this check isn't in the required list (see the
-    # file header), so a broken build here still can't block a merge; ci.yml's
-    # required build-and-test / mock e2e remain the authoritative build gate.
-    #
-    # Not on merge_group: this check is not required for merging, and the queue
-    # does not wait for it, so with limited MI300X runner capacity the queue
-    # entry's job can stay queued long after its PR merged — an orphaned run
-    # that only delays the PR runs behind it. (The other lanes still run in
-    # the merge queue.)
-    if: >-
-      always()
-      && needs.changes.result == 'success'
-      && github.event_name != 'merge_group'
-      && (
-        (github.event_name != 'workflow_dispatch'
-          && needs.changes.outputs.serve == 'true')
-        || (github.event_name == 'workflow_dispatch'
-          && (inputs.platform == 'all' || inputs.platform == 'app-dev-gpu'))
-      )
-    continue-on-error: false
-    # Job-level, so it replaces the workflow's `contents: read`: that is
-    # restated. `pull-requests: read` is for the stale-run guard's PR lookup.
-    # No write scope: this job builds and runs PR code on a persistent runner,
-    # and untrusted code and a write-scoped token do not share a job here (the
-    # cancel lives in `cancel-stale-run`, which runs none).
-    permissions:
-      contents: read
-      pull-requests: read
-    env:
-      # GPU lane: the E2E harness fails if its probe finds no usable AMD GPU
-      # or no GPU scenario runs (see tests/e2e-cucumber/README.md).
-      E2E_EXPECT_GPU: "1"
-      # Bound serve readiness below the 35-min job cap so a serve that never comes
-      # ready fails the scenario with a real error instead of hanging until the
-      # job is cancelled. 300s is ample for a real MI300X vLLM cold-start;
-      # per-scenario overrides in expectations.toml / a `@serve-timeout` tag adjust
-      # it (shorter for known bugs, longer for large models).
-      E2E_SERVE_TIMEOUT_SECS: "300"
-      # Opt-in @nightly scenarios on a manual dispatch (default off). The nightly
-      # workflow sets this unconditionally; here it lets a scoped dispatch confirm
-      # a single nightly scenario (e.g. the 27B serve) without the full nightly run.
-      E2E_INCLUDE_NIGHTLY: "${{ inputs.include_nightly && '1' || '' }}"
-    steps:
-      # Stale-run guard: a run whose PR was closed or merged, or whose head has
-      # moved on, has no use for the MI300X. `concurrency` cancels superseded
-      # runs, but a job already waiting for a self-hosted runner does not always
-      # leave the queue (see `pr-closed`), so the job checks the PR the moment it
-      # gets a runner, before the ~45 min of build + serve work, and ends without
-      # running anything. It only reads and records `stale`; `cancel-stale-run`
-      # (a hosted job, no checkout) then cancels the run.
-      #
-      # This has to be a step: a job-level `if` is evaluated before the job is
-      # queued, when the PR may still be open and current, and cannot be
-      # re-evaluated later. Every later step but the marker's is gated on
-      # `steps.stale.outputs` so the job ends without running them, and without
-      # failing; the marker steps run only when stale, and tell the gfx942 check
-      # in `e2e-report` that this is not a lane that ran without a report.
-      #
-      # Fails open: if the PR cannot be read (or `gh` is missing), the job runs
-      # as before. One assumption: any API head that differs from the event's
-      # counts as newer. A read that lags a fresh push could show an older head
-      # and wrongly end a current run (and, for a same-repo PR, cancel it); that
-      # costs the run's non-blocking lanes (the cancel ends the whole run), which a
-      # re-run recovers, so it is accepted.
-      - name: Skip a stale run (closed PR or superseded head)
-        id: stale
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if ! command -v gh >/dev/null; then
-            echo "::warning::gh is not installed on this runner; the stale-run guard did not run"
-            exit 0
-          fi
-          if ! pr=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" \
-            --jq '[.state, .head.sha] | @tsv'); then
-            echo "::warning::could not read PR #${PR_NUMBER}; running the job unchecked"
-            exit 0
-          fi
-          IFS=$'\t' read -r state head_sha <<<"$pr"
-          if [ -z "$state" ] || [ -z "$head_sha" ]; then
-            echo "::warning::PR #${PR_NUMBER} came back without a state or head sha; running the job unchecked"
-            exit 0
-          fi
-          if [ "$state" = closed ]; then
-            reason="PR #${PR_NUMBER} is closed"
-          elif [ "$head_sha" != "$EVENT_HEAD_SHA" ]; then
-            reason="PR #${PR_NUMBER} head moved from ${EVENT_HEAD_SHA} to ${head_sha}"
-          else
-            exit 0
-          fi
-          echo "stale=true" >> "$GITHUB_OUTPUT"
-          echo "::notice::${reason}; skipping this job"
-          echo "- :no_entry_sign: \`e2e-gpu\` skipped itself: ${reason}" >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.stale.outputs.stale != 'true'
-        with:
-          persist-credentials: false
-
-      # Reclaim the GPU before running: a serve leaked by a killed or
-      # timed-out prior run (its Drop teardown never executed) keeps an engine
-      # process on the card and starves this job's serves. Scoped to E2E-owned
-      # trees: a manual /workload serve is matched only if its command line
-      # also names an E2E root — see the exposure documented in
-      # scripts/reclaim-gpu.sh.
-      - name: Reclaim GPU from stray E2E processes
-        if: steps.stale.outputs.stale != 'true'
-        run: bash scripts/reclaim-gpu.sh
-
-      # GPU preflight: fail fast (~90s) instead of hanging to the job cap when the
-      # GPU is missing, the driver is wedged, or the card is still held by a
-      # leftover serve. Two gates — a bounded poll on free memory, then an
-      # assertion that no leaked E2E engine process survives — because neither
-      # sees what the other does. A serve here needs most of the card, so the
-      # floor is generous; but against a 192 GiB MI300X a 16 GiB floor only trips
-      # past ~176 GiB held, which is why the process gate exists (#446). The
-      # floor stays for the case the process gate cannot see: a non-E2E tenant
-      # exhausting a shared host. See .github/scripts/gpu-preflight.sh.
-      - name: GPU preflight (bounded wait for an available GPU)
-        if: steps.stale.outputs.stale != 'true'
-        env:
-          GPU_PREFLIGHT_MIN_FREE_GIB: 16
-        run: |
-          bash .github/scripts/gpu-preflight.sh
-
-      # cache: false — on this self-hosted runner we persist the build cache
-      # ourselves via CARGO_TARGET_DIR (below). The action's built-in
-      # Swatinem/rust-cache otherwise tries to SAVE the large target dir to
-      # GitHub's cache service in a post-step (slow/hangs) and its cleanup wipes
-      # the local target.
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        if: steps.stale.outputs.stale != 'true'
-        with:
-          cache: false
-
-      # `actions/checkout` runs `git clean -ffdx`, which deletes the gitignored
-      # `target/` inside the repo every job → a full ~15min rebuild each run.
-      # Point CARGO_TARGET_DIR at a sibling of the checkout ($RUNNER_WORKSPACE is
-      # the checkout's parent — untouched by git clean and persistent between jobs
-      # on a self-hosted runner), so cargo rebuilds incrementally.
-      - name: Run E2E tests on GPU hardware
-        if: steps.stale.outputs.stale != 'true'
-        run: |
-          export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/e2e-target"
-          # Share heavy immutable artifacts (TheRock runtimes ~3.3GB, HF weights,
-          # vLLM venv) across scenarios so they download once per runner, not per
-          # scenario. Persistent path; service state stays isolated per scenario.
-          export E2E_SHARED_CACHE_DIR="$RUNNER_WORKSPACE/e2e-shared"
-          # Share uv's wheel download/build cache so `rocm install sdk` is a warm
-          # ~34s per scenario instead of a cold ~160s (measured on MI300X).
-          #
-          # On RUNNER_WORKSPACE, next to the runtimes it populates, because uv can
-          # only hardlink out of this cache into a managed environment when the two
-          # are reachable without crossing a mount point. Anywhere else and it
-          # silently falls back to copying every file, so each runtime carries its
-          # own full copy of the ROCm SDK and torch stack. uv exits 0 either way and
-          # two of the three install paths discard its warning, so the fallback is
-          # invisible unless you compare inodes.
-          #
-          # ~23GB per ROCm generation, and uv never evicts, so this shares the work
-          # volume's budget with e2e-target/e2e-shared/e2e-prewarm rather than
-          # having a quota of its own. What keeps it from starving them — and from
-          # starving `.runner`, whose credentials live on the same volume and need a
-          # repo-Administration token to re-register — is the runner pod's
-          # `uv-cache-gc` initContainer. On the way up it sweeps abandoned `.tmp*`
-          # extractions, then deletes `archive-v0` outright if FREE space on the
-          # volume is under 60GiB. It is a free-space floor, not a size cap: the
-          # floor covers two full ~25GB fills, because a ROCm generation transition
-          # installs the new runtime beside the old one and both are resident until
-          # the next pod start. The work volume is ~295G, so the floor has room to
-          # mean something.
-          #
-          # That GC bounds ONE directory: the `uv-cache` subPath of the work PVC,
-          # which surfaces in this container as <runner-root>/uv-cache. Pointing the
-          # cache anywhere else on the volume keeps the hardlinks but escapes the
-          # floor. The 49G/49G strand that motivated all of this was a *different*
-          # volume — the dedicated 50Gi cache PVC, since deleted — where no floor
-          # existed at all; escaping this one puts the same failure back on a volume
-          # that also holds the runner credentials.
-          # $RUNNER_WORKSPACE is <runner-root>/_work/<repo>, so derive the root.
-          runner_root="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          export E2E_SHARED_UV_CACHE_DIR="$runner_root/uv-cache"
-          # Share ONE installed managed runtime across the serve/chat scenarios so
-          # `rocm install sdk` runs once per runner, not once per scenario (the
-          # per-scenario install count — each a multi-GiB TheRock SDK, plus an
-          # additional ~8.8 GiB compiler/headers tarball on any scenario passing
-          # `--devel` — is what blew the time cap). The
-          # "a managed runtime is active" precondition symlinks each scenario's
-          # data/runtimes here (see use_shared_runtimes); clean-slate scenarios
-          # stay isolated. Persisted across runs on RUNNER_WORKSPACE and refreshed
-          # by `xtask e2e-prewarm` when the channel index publishes a newer version.
-          #
-          # CRITICAL: the shared dir IS the pre-warm's own `data/runtimes`, and we
-          # NEVER move it. `install sdk` bakes ABSOLUTE paths (install_root,
-          # python_executable) into the runtime manifest; a post-install `mv` would
-          # leave those pointing at a deleted location and every serve would fail
-          # instantly (observed on run 29320025393). Installing in place keeps the
-          # baked paths valid, and each scenario's data/runtimes symlink resolves to
-          # this same real tree.
-          prewarm="$RUNNER_WORKSPACE/e2e-prewarm-multi-arch-v2"
-          export E2E_SHARED_RUNTIMES_DIR="$prewarm/data/runtimes"
-
-          # Build the rocm and rocmd binaries ONCE and reuse them for both the
-          # pre-warm and suite so xtask does not rebuild. Honors
-          # CARGO_TARGET_DIR set above.
-          #
-          # `--features rocm/e2e-test-hooks` is the *floor* a pre-built binary
-          # must carry, not an exact match for what `cargo xtask e2e` builds
-          # when it builds for itself: xtask now also enables
-          # `rocm/e2e-oom-fault-injection`, so its feature set is a strict
-          # superset of this one. `xtask/src/workflow_contract.rs` asserts the
-          # floor for that reason.
-          #
-          # The floor is what matters here. The suite's deterministic failure
-          # seams (e.g. the scripted Lemonade backend-install failure) are
-          # compiled out without it, so a pre-built binary that omits the feature
-          # leaves those scenarios unable to reach their premise — they then fail
-          # as regressions on whichever lane happens to select them. Every lane
-          # that pre-builds and exports ROCM_CLI_BINARY must pass it.
-          #
-          # The fault-injection hook is deliberately NOT added here. Scenarios
-          # needing it carry `@requires-oom-fault-injection`, which this lane
-          # cannot satisfy (no `ROCM_E2E_OOM_FAULT_INJECTION=1`, since only xtask
-          # sets it), so they resolve to a reported skip rather than a silent
-          # pass — see docs/testing.md, "The OOM fault-injection capability".
-          cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
-          export ROCM_CLI_BINARY="$CARGO_TARGET_DIR/release/rocm"
-          export ROCM_CLI_ROCMD_BINARY="$CARGO_TARGET_DIR/release/rocmd"
-
-          # Pre-warm the shared runtime ONCE, SERIALLY, before the suite — never
-          # lazily inside a concurrent scenario (two multi-GiB installs racing the
-          # same dir). Installs directly into the persistent pre-warm data dir (no
-          # mv), so the manifest's absolute install_root stays valid for every
-          # scenario. Uses the prebuilt binary (no cargo run --release) and the
-          # shared uv + HF caches.
-          #
-          # This is a CACHE, not a one-shot: `xtask e2e-prewarm` installs when the
-          # tree is empty, installs the newer runtime side-by-side and activates it
-          # when the channel index has moved on, and otherwise reuses what is there.
-          # The old guard here tested directory existence only, so it never
-          # reinstalled and every lane froze on the first runtime it ever saw
-          # (16 days stale on both MI300X runners when measured — EAI-8057).
-          HF_HOME="$E2E_SHARED_CACHE_DIR/huggingface" \
-          UV_CACHE_DIR="$E2E_SHARED_UV_CACHE_DIR" \
-            cargo xtask e2e-prewarm --channel release --prewarm-dir "$prewarm" \
-              --release-label "${MATRIX_SDK_VERSION}"
-
-          # Optional scenario-name filter for a scoped dispatch — lets a manual
-          # run select only the large-model scenario instead of the whole suite.
-          NAME_FILTER="${GITHUB_EVENT_INPUTS_NAME_FILTER}"
-          if [ -n "$NAME_FILTER" ]; then
-            echo "name filter active: $NAME_FILTER"
-            cargo xtask e2e -- --name "$NAME_FILTER"
-          else
-            cargo xtask e2e
-          fi
-        env:
-          MATRIX_SDK_VERSION: ${{ matrix.sdk_version }}
-          E2E_RELEASE_PINS: ${{ needs.changes.outputs.sdk_pins }}
-          GITHUB_EVENT_INPUTS_NAME_FILTER: ${{ github.event.inputs.name_filter }}
-
-      # Three mutually-exclusive steps, not one templated `name:` (ROCMAI-430):
-      # `xtask::e2e_report`'s static contract test greps `name: e2e-*` lines
-      # literally, so a GH-expression-computed name would be invisible to it. The
-      # `current` leg's name is UNCHANGED from before this matrix existed — it's
-      # also what a single-element (non-release-branch) matrix always uploads.
-      # `e2e-gpu-selfhosted-report`, not `e2e-gpu-report`: that name is the pull
-      # request gate's (`e2e-gpu-queue`), whose queue run is the MI325X lane for
-      # pull requests; this one, on the self-hosted runners, shows beside it as
-      # "MI300X (self-hosted)".
-      - name: Upload E2E report (current)
-        if: always() && steps.stale.outputs.stale != 'true' && matrix.sdk_version == 'current'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-selfhosted-report
-          path: tests/e2e-cucumber/results/
-
-      - name: Upload E2E report (n-1)
-        if: always() && steps.stale.outputs.stale != 'true' && matrix.sdk_version == 'n-1'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-n-1-report
-          path: tests/e2e-cucumber/results/
-
-      - name: Upload E2E report (n-2)
-        if: always() && steps.stale.outputs.stale != 'true' && matrix.sdk_version == 'n-2'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-n-2-report
-          path: tests/e2e-cucumber/results/
-
-      # `e2e-report` no longer reads this job's `stale` output (it reads the lane
-      # through `e2e-gpu-settled`, which carries only a result), so a run that
-      # skipped itself as stale says so in an artifact, one per attempt: the MI300X
-      # check reads it as an absent lane rather than one that ran and exported
-      # nothing. (Unlike the lanes' reports, these steps run only when stale.)
-      # The name has no matrix leg: the guard runs on a pull request only, where
-      # the matrix is the single leg `current`, so two legs cannot collide.
-      - name: Record that this run skipped itself as stale
-        if: always() && steps.stale.outputs.stale == 'true'
-        run: echo stale > "${RUNNER_TEMP}/mi300x-stale-run"
-
-      - name: Upload the stale-run marker
-        if: always() && steps.stale.outputs.stale == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mi300x-stale-run-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/mi300x-stale-run
-          if-no-files-found: error
-
-  # Cancels a run `e2e-gpu` found stale. A separate job, on a GitHub-hosted
-  # runner with no checkout, so the `actions: write` token never shares a job
-  # with PR code (`e2e-gpu` runs it on a persistent runner). It is the internal
-  # half of this workflow's split: only a same-repo PR is sent a cancel. A fork
-  # PR (external; GitHub holds its self-hosted lanes for approval where the
-  # repository setting requires it, and gives it a read-only token) just has
-  # `e2e-gpu`'s steps skipped. Cancelling the whole run frees the PR's
-  # concurrency group and stops its other stale lanes; the MI300X itself was
-  # already freed when `e2e-gpu` skipped itself. A failed cancel (e.g. a token
-  # without `actions: write`) is tolerated. `e2e-report` is gated on `always()`,
-  # so it still runs after the cancel, but its missing-report check is gated on
-  # `!cancelled()` and is skipped in a cancelled run. The `mi300x-stale-run`
-  # marker's exemption is therefore for runs that are not cancelled: a fork PR (no
-  # cancel is sent), or a cancel that fails or loses a race with the check.
-  cancel-stale-run:
-    name: Cancel a stale run
-    needs: [e2e-gpu]
-    if: >-
-      always()
-      && github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && needs.e2e-gpu.outputs.stale == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: write
-    steps:
-      - name: Cancel this run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh run cancel "$GITHUB_RUN_ID" || echo "::warning::could not cancel run ${GITHUB_RUN_ID}; its other lanes keep running"
-
-  # The queue lane of a pull request: an MI325X (gfx942, the MI300X's target) on
-  # the shared GPU queue instead of a self-hosted runner that has to be free
+  # The queue lane of a pull request: an MI325X (gfx942) on the shared GPU queue
   # (docs/nightly-on-the-queue.md). It dispatches queue-pr-run.yml on main with
   # the PR's branch, waits for that run, and publishes its release-channel report
   # as `e2e-gpu-report`. The consolidated grid labels that artifact "MI300X" (an
-  # MI325X lane probes as `mi300x`, and nightly's self-hosted MI300X lane shares
-  # the name), so the cell reads MI300X though the queue ran it on an MI325X. The
-  # queue run is the primary gfx942 check; `e2e-gpu` above, on a real MI300X, is
-  # the second. This job runs on a GitHub-hosted runner and holds no queue
-  # credential: dispatching needs `actions: write`, nothing more.
+  # MI325X lane probes as `mi300x`), so the cell reads MI300X though the queue
+  # ran it on an MI325X. The queue run is the pull request's only gfx942 check.
+  # This job runs on a GitHub-hosted runner and holds no queue credential:
+  # dispatching needs `actions: write`, nothing more.
   #
-  # Only a pull request from this repository: a fork's token cannot dispatch, and
-  # the queue only checks out branches of this repository. A run the queue does
+  # Only a branch of this repository: a pull request from a fork has no such
+  # branch and its token cannot dispatch, a Dependabot token is read-only, and the
+  # queue only checks out branches of this repository. Besides a same-repository
+  # pull request, the lane runs on a push (`main`, `release/**`) and on a manual
+  # dispatch from a branch (`platform` all or gfx942-queue; `name_filter` and
+  # `include_nightly` do not reach the queue). Not on merge_group: the queue does
+  # not wait for this check, and the lane would hold a merge-queue run for hours.
+  # A push or dispatch run tests the branch as it is when the queue run starts,
+  # so the job first checks that the branch tip is still the commit it was
+  # started for, and skips when a newer commit has moved it: for a push that
+  # commit has a run of its own, and a dispatch from a branch without one simply
+  # ends skipped. The lane runs the queue's release channel once: no
+  # `sdk_version` n-1/n-2 legs, unlike the Strix lanes on a release-branch push.
+  # A run the queue does
   # not take (too many going, or the nightly's window) fails this job, with the
   # queue's reason, rather than passing: a missing report is never green.
   e2e-gpu-queue:
@@ -586,9 +217,10 @@ jobs:
     needs: [changes]
     permissions:
       actions: write
-    # Set when the queue refused for the nightly window: a skip of this job, not a
-    # failure. The gfx942 check in `e2e-report` still needs a self-hosted pass then:
-    # a skipped lane is never a pass.
+    # Set when this job skipped itself on purpose (the queue refused for the
+    # nightly window, the lane is switched off, or the branch moved on): a skip,
+    # not a failure. On a pull request the gfx942 check in `e2e-report` still
+    # fails then: a skipped lane is never a pass.
     outputs:
       skipped: ${{ steps.queue.outputs.skipped }}
     # No `always()`: a job that keeps its condition true through a cancellation
@@ -596,14 +228,24 @@ jobs:
     if: >-
       needs.changes.result == 'success'
       && needs.changes.outputs.serve == 'true'
-      && github.event_name == 'pull_request'
-      && github.event.action != 'closed'
-      && github.event.pull_request.head.repo.full_name == github.repository
       && github.actor != 'dependabot[bot]'
+      && (
+        (github.event_name == 'pull_request'
+          && github.event.action != 'closed'
+          && github.event.pull_request.head.repo.full_name == github.repository)
+        || (github.event_name == 'push'
+          && github.ref_type == 'branch')
+        || (github.event_name == 'workflow_dispatch'
+          && github.ref_type == 'branch'
+          && (inputs.platform == 'all' || inputs.platform == 'gfx942-queue'))
+      )
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
+      # Empty on a pull request, whose run is superseded by the next push to it;
+      # the commit a push or dispatch run was started for, otherwise.
+      STARTED_FOR_SHA: ${{ github.event_name != 'pull_request' && github.sha || '' }}
       QUEUE_PR_GATE: ${{ vars.QUEUE_PR_GATE }}
     steps:
       - name: Run on the queue
@@ -613,9 +255,10 @@ jobs:
           # The switch for the queue side: the gate does nothing until the
           # repository variable QUEUE_PR_GATE is `true`, which is set once the queue
           # side (the runner's allow-list and the pull request run kind) is
-          # deployed. Without it, a merge of queue-pr-run.yml ahead of the queue
-          # side would turn every pull request's gfx942 check red unless the
-          # self-hosted lane passes: a switched-off lane is a skipped one.
+          # deployed. A switched-off lane is a skipped one, and a skipped lane is
+          # never a pass, so while it is off every pull request's gfx942 check
+          # (`gfx942-gate.sh`) is red: the switch records that the queue side is
+          # not yet ready, not that gfx942 is covered some other way.
           if [ "${QUEUE_PR_GATE:-}" != true ]; then
             echo "skipped=true" >> "$GITHUB_OUTPUT"
             echo "::notice::the queue lane is switched off: the repository variable QUEUE_PR_GATE is not true"
@@ -626,6 +269,23 @@ jobs:
           if ! [[ "$HEAD_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]]; then
             echo "::error::the branch name is not one the queue takes: it must start with a letter, a digit or an underscore, hold only letters, digits and . _ / -, and be at most 200 characters"
             exit 1
+          fi
+          # A push or dispatch run is for one commit, and the queue tests the
+          # branch as it is when its run starts: a branch that has moved on since
+          # is a skip, said so, because the queue would test the newer commit
+          # (which has a run of its own where this is a push). A tip that cannot
+          # be read is not a skip.
+          if [ -n "${STARTED_FOR_SHA:-}" ]; then
+            tip=$(gh api "repos/${GH_REPO}/git/ref/heads/${HEAD_REF}" --jq .object.sha) || {
+              echo "::error::could not read the tip of ${HEAD_REF}"
+              exit 1
+            }
+            if [ "$tip" != "${STARTED_FOR_SHA}" ]; then
+              echo "skipped=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::${HEAD_REF} has moved on from ${STARTED_FOR_SHA} to ${tip}; the queue lane is left to the newer commit's run"
+              echo "The queue lane did not run: ${HEAD_REF} moved on from ${STARTED_FOR_SHA}, and the queue tests the branch as it is when its run starts." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
           fi
           # A dispatch runs the workflow as it is on main. The pull request that
           # adds queue-pr-run.yml cannot dispatch it until it is merged: that is a
@@ -765,7 +425,7 @@ jobs:
           [ -n "$run_id" ] || exit 0
           gh run cancel "$run_id" || true
 
-      # A report is uploaded whatever the verdict, as the self-hosted lane's is:
+      # A report is uploaded whatever the verdict, as the other lanes' are:
       # a failing run's report is what the consolidated grid is for.
       - name: Upload E2E report
         if: always() && hashFiles('report/report.json') != ''
@@ -775,10 +435,12 @@ jobs:
           path: report/
 
   # Second AMD GPU architecture: the Strix Halo (gfx1151) Ubuntu lane. DevLab
-  # Dispatch ephemeral pool, opt-in only via the `devlab-dispatch` label (see
-  # e2e-gpu for why an unscoped label can silently mis-route a job to the wrong
-  # architecture; these hosts also carry `strix-halo`, but nothing reaches them
-  # without `devlab-dispatch`). A fresh runner is registered per job and
+  # Dispatch ephemeral pool, opt-in only via the `devlab-dispatch` label: an
+  # unscoped label such as `amd-gpu` is carried by hosts of more than one
+  # architecture and can silently mis-route a job to the wrong one, and a
+  # mis-routed lane can pass and publish a report under the wrong platform.
+  # These hosts also carry `strix-halo`, but nothing reaches them
+  # without `devlab-dispatch`. A fresh runner is registered per job and
   # destroyed after, so there is no cross-run disk to protect: no HOME/
   # CARGO_HOME override (pool hosts have room under the default paths, unlike
   # the full-partition static host this replaced), though CARGO_TARGET_DIR
@@ -786,8 +448,8 @@ jobs:
   # mid-job. Non-blocking while this hardware is proven out.
   e2e-gpu-strix-ubuntu:
     name: E2E tests (Strix Halo, Ubuntu, ${{ matrix.channel }}, ${{ matrix.sdk_version }})
-    # 45min: see e2e-gpu — one collapsed job runs all serves + per-scenario
-    # install sdk; the cap must exceed the run so the job writes platform.json.
+    # 45min: one collapsed job runs all serves + per-scenario install sdk; the
+    # cap must exceed the run so the job writes platform.json.
     # Raised from 35 after moving to the pool: RUNNER_WORKSPACE (CARGO_TARGET_DIR,
     # e2e-shared, the prewarm tree) is cold every job here, unlike the static host
     # this replaced, and a run took 26m54s against the old 35min cap (run
@@ -800,9 +462,13 @@ jobs:
     timeout-minutes: ${{ inputs.include_nightly && 125 || 45 }}
     runs-on: [self-hosted, linux, devlab-dispatch, strix-halo]
     needs: [changes]
-    # See `e2e-gpu`: no build-and-test gate (cross-workflow); strix-ubuntu.
+    # No build-and-test gate (cross-workflow `needs` is unavailable): the job
+    # builds the rocm binary itself, and this check isn't in the required list
+    # (see the file header), so a broken build here can't block a merge;
+    # ci.yml's required build-and-test / mock e2e remain the authoritative build
+    # gate.
     # Not on pull_request: a PR gets one Linux GPU target (gfx942, the only
-    # per-PR target where vLLM runs, as `e2e-gpu-queue` and `e2e-gpu`) and one Windows
+    # per-PR target where vLLM runs, as `e2e-gpu-queue`) and one Windows
     # pool (Strix Halo). Not on
     # merge_group either: over 7 days 35% of its merge-queue jobs (98 of 281) were
     # cancelled at the 45 min cap, and the queue does not wait for this
@@ -824,7 +490,10 @@ jobs:
       fail-fast: false
       matrix:
         channel: [release, nightly]
-        # See `e2e-gpu` (ROCMAI-430): layered alongside the pre-existing
+        # ROCMAI-430: the three newest final releases on the release channel's
+        # package indexes (the `changes` job's `sdk_version_matrix` output),
+        # fanned out ONLY on a release-branch push; everywhere else this is the
+        # single-element `current` matrix. Layered alongside the pre-existing
         # `channel` dimension above, not replacing it — this lane is the only
         # job with two independent matrix axes.
         sdk_version: ${{ fromJSON(needs.changes.result == 'skipped' && '["current"]' || needs.changes.outputs.sdk_version_matrix) }}
@@ -848,8 +517,8 @@ jobs:
       # an idle runner can miss it. Raise the wait budget rather than let that
       # read as a product failure; a genuine hang still fails, just later.
       E2E_TUI_TIMEOUT_SECS: "90"
-      # Match the MI300X dispatch path: opt into the platform-adaptive large-model
-      # scenario only when the manual include_nightly input is enabled.
+      # Opt into the platform-adaptive large-model scenario only when the manual
+      # include_nightly input is enabled.
       E2E_INCLUDE_NIGHTLY: "${{ inputs.include_nightly && '1' || '' }}"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -899,7 +568,7 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/e2e-target"
           export E2E_SHARED_CACHE_DIR="$RUNNER_WORKSPACE/e2e-shared"
           # Share ONE installed managed runtime across serve/chat scenarios, and
-          # PRE-WARM it in place before the suite (mirrors e2e-gpu). This is not an
+          # PRE-WARM it in place before the suite. This is not an
           # optimization — it is REQUIRED for correctness. `install sdk` bakes
           # ABSOLUTE paths (install_root, python_executable, rocm_sdk.*) into the
           # runtime manifest. If the first scenario installs into its own isolated
@@ -913,16 +582,35 @@ jobs:
           export E2E_SHARED_RUNTIMES_DIR="$prewarm/data/runtimes"
 
           # Build the rocm and rocmd binaries once; reuse them for pre-warm + suite.
-          # See the e2e-gpu lane for why the e2e-test-hooks feature is the
-          # floor a pre-built binary must carry (xtask builds a superset).
+          #
+          # `--features rocm/e2e-test-hooks` is the *floor* a pre-built binary
+          # must carry, not an exact match for what `cargo xtask e2e` builds
+          # when it builds for itself: xtask also enables
+          # `rocm/e2e-oom-fault-injection`, so its feature set is a strict
+          # superset of this one. `xtask/src/workflow_contract.rs` asserts the
+          # floor for that reason. The suite's deterministic failure seams (e.g.
+          # the scripted Lemonade backend-install failure) are compiled out
+          # without it, so a pre-built binary that omits the feature leaves
+          # those scenarios unable to reach their premise: they then fail as
+          # regressions on whichever lane selects them. Every lane that
+          # pre-builds and exports ROCM_CLI_BINARY must pass it.
+          #
+          # The fault-injection hook is deliberately NOT added here. Scenarios
+          # needing it carry `@requires-oom-fault-injection`, which this lane
+          # cannot satisfy (no `ROCM_E2E_OOM_FAULT_INJECTION=1`, since only xtask
+          # sets it), so they resolve to a reported skip rather than a silent
+          # pass — see docs/testing.md, "The OOM fault-injection capability".
           cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
           export ROCM_CLI_BINARY="$CARGO_TARGET_DIR/release/rocm"
           export ROCM_CLI_ROCMD_BINARY="$CARGO_TARGET_DIR/release/rocmd"
 
           # Pre-warm once, serially, in place (no mv/symlink), and refresh it when
           # the channel index has moved on — the tree is a cache, not a one-shot.
-          # See the e2e-gpu lane and `xtask e2e-prewarm` for why the old
-          # existence-only guard froze this lane on its first runtime (EAI-8057).
+          # `xtask e2e-prewarm` installs when the tree is empty, installs the
+          # newer runtime side-by-side and activates it when the channel index
+          # has moved on, and otherwise reuses what is there. The old guard
+          # tested directory existence only, so it never reinstalled and the
+          # lane froze on the first runtime it ever saw (EAI-8057).
           HF_HOME="$E2E_SHARED_CACHE_DIR/huggingface" \
             cargo xtask e2e-prewarm --channel "${MATRIX_CHANNEL}" --prewarm-dir "$prewarm" \
               --release-label "${MATRIX_SDK_VERSION}"
@@ -941,8 +629,10 @@ jobs:
           E2E_RELEASE_PINS: ${{ needs.changes.outputs.sdk_pins }}
           GITHUB_EVENT_INPUTS_NAME_FILTER: ${{ github.event.inputs.name_filter }}
 
-      # Three mutually-exclusive steps per the `sdk_version` leg, same as
-      # `e2e-gpu` (ROCMAI-430); the `current` leg's name is unchanged from
+      # Three mutually-exclusive steps per the `sdk_version` leg (ROCMAI-430),
+      # not one templated `name:`: `xtask::e2e_report`'s static contract test
+      # greps `name: e2e-*` lines literally, so a GH-expression-computed name
+      # would be invisible to it. The `current` leg's name is unchanged from
       # before the matrix existed, keeping `${{ matrix.channel }}` as the only
       # templated segment so `without_channel_matrix_segment` still strips it
       # down to the canonical base name.
@@ -972,8 +662,8 @@ jobs:
   # which has no GPU. Non-blocking so it never gates the PR.
   e2e-gpu-strix-windows:
     name: E2E tests (Strix Halo, Windows, ${{ matrix.sdk_version }})
-    # 45min: see e2e-gpu — one collapsed job runs all serves + per-scenario
-    # install sdk; the cap must exceed the run so the job writes platform.json.
+    # 45min: one collapsed job runs all serves + per-scenario install sdk; the
+    # cap must exceed the run so the job writes platform.json.
     # Matches e2e-gpu-strix-ubuntu's raised cap: this lane moved onto the same
     # cold DevLab Dispatch pool, where RUNNER_WORKSPACE is fresh every job, so
     # it should not keep the old warm-host 35min budget the Ubuntu lane also
@@ -985,7 +675,7 @@ jobs:
       fail-fast: false
       matrix:
         sdk_version: ${{ fromJSON(needs.changes.result == 'skipped' && '["current"]' || needs.changes.outputs.sdk_version_matrix) }}
-    # See `e2e-gpu`: no build-and-test gate (cross-workflow); strix-windows.
+    # See `e2e-gpu-strix-ubuntu`: no build-and-test gate (cross-workflow); strix-windows.
     if: >-
       always()
       && needs.changes.result == 'success'
@@ -1026,7 +716,7 @@ jobs:
       # (Windows PowerShell 5.1, always present) rather than `pwsh` (PowerShell 7),
       # which this self-hosted runner does not have installed.
       # Reclaim the GPU from any E2E serve leaked by a killed/timed-out prior run
-      # (see e2e-gpu). PowerShell (5.1) equivalent; best-effort.
+      # (see e2e-gpu-strix-ubuntu). PowerShell (5.1) equivalent; best-effort.
       - name: Reclaim GPU from stray E2E processes
         shell: powershell
         run: |
@@ -1233,7 +923,7 @@ jobs:
         shell: powershell
         run: |
           # Share ONE installed managed runtime across serve/chat scenarios, and
-          # PRE-WARM it in place before the suite (mirrors e2e-gpu / strix-ubuntu).
+          # PRE-WARM it in place before the suite (mirrors e2e-gpu-strix-ubuntu).
           # REQUIRED for correctness, not just speed: `install sdk` bakes ABSOLUTE
           # paths (install_root, python_executable, rocm_sdk.*, .rocm-cli-runtime.json)
           # into the runtime manifest. If the first scenario installs into its own
@@ -1260,7 +950,7 @@ jobs:
           # Build the rocm and rocmd binaries once; reuse them for pre-warm + suite.
           # This job does not set CARGO_TARGET_DIR, so the binaries land in
           # the default target\release (fall back to it when the env var is unset).
-          # See the e2e-gpu lane for why the e2e-test-hooks feature is the
+          # See the e2e-gpu-strix-ubuntu lane for why the e2e-test-hooks feature is the
           # floor a pre-built binary must carry (xtask builds a superset).
           cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1339,7 +1029,7 @@ jobs:
       fail-fast: false
       matrix:
         sdk_version: ${{ fromJSON(needs.changes.result == 'skipped' && '["current"]' || needs.changes.outputs.sdk_version_matrix) }}
-    # See `e2e-gpu`: no build-and-test gate (cross-workflow); strix-wsl. Gated on
+    # See `e2e-gpu-strix-ubuntu`: no build-and-test gate (cross-workflow); strix-wsl. Gated on
     # `serve` like the sibling lanes rather than on the classify-changes
     # action's broader `heavy` category: the consolidated report gates on
     # `serve` too, so a change that matches `heavy` but not `serve`
@@ -1846,7 +1536,7 @@ jobs:
           export E2E_SHARED_RUNTIMES_DIR="$prewarm/data/runtimes"
 
           # Build the rocm and rocmd binaries once; reuse them for pre-warm + suite.
-          # See the e2e-gpu lane for why the e2e-test-hooks feature is the
+          # See the e2e-gpu-strix-ubuntu lane for why the e2e-test-hooks feature is the
           # floor a pre-built binary must carry (xtask builds a superset).
           cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
           export ROCM_CLI_BINARY="$CARGO_TARGET_DIR/release/rocm"
@@ -1854,7 +1544,7 @@ jobs:
 
           # Pre-warm once, serially, in place (no mv/symlink), and refresh it when
           # the channel index has moved on — the tree is a cache, not a one-shot.
-          # See the e2e-gpu lane and `xtask e2e-prewarm` for why the old
+          # See the e2e-gpu-strix-ubuntu lane and `xtask e2e-prewarm` for why the old
           # existence-only guard froze this lane on its first runtime (EAI-8057).
           HF_HOME="$E2E_SHARED_CACHE_DIR/huggingface" \
             cargo xtask e2e-prewarm --channel release --prewarm-dir "$prewarm" \
@@ -1908,7 +1598,7 @@ jobs:
           exit 0
 
       # Three literal-named conditional steps rather than one templated `name:`
-      # — see e2e-gpu's upload-step comment for why. `if-no-files-found: error`
+      # — see e2e-gpu-strix-ubuntu's upload-step comment for why. `if-no-files-found: error`
       # on all three: the copy-out step above is deliberately best-effort (it
       # must not report red just because an earlier step already failed the
       # job), so this is the only place left to catch a copy that failed for
@@ -1943,113 +1633,6 @@ jobs:
           path: tests/e2e-cucumber/results/
           if-no-files-found: error
 
-  # GitHub has no queue timeout: `timeout-minutes` counts from the moment a
-  # runner takes the job, so an `e2e-gpu` queued on a runner pool at 0 replicas
-  # sits there for up to 24 hours and holds back every job that `needs` it,
-  # `e2e-report` included. The pull request's gfx942 requirement is met by the
-  # queue lane OR this one (see `e2e-report`), so the report must not wait on a
-  # lane that never gets a runner. This job stands in for `e2e-gpu` in the
-  # report's `needs`: it polls this run's job list and settles once every
-  # `e2e-gpu` leg has finished or can be given up on (still queued after
-  # QUEUE_DEADLINE_MINUTES, or unfinished after HARD_DEADLINE_MINUTES). A leg that
-  # started is waited for, so a lane that runs still lands in the report. A leg
-  # given up on is `abandoned`, which the gfx942 decision reads as absent.
-  # .github/scripts/settle-e2e-lanes.sh holds the logic, as for the nightly; the
-  # legs are listed by display name and a contract test checks the list against
-  # the lane. Only the MI300X lane is read through here: the other self-hosted
-  # lanes stay directly in the report's `needs`, as before.
-  e2e-gpu-settled:
-    name: E2E MI300X self-hosted lane settled (queue deadline)
-    runs-on: ubuntu-24.04 # one LTS: only polls the GitHub API
-    # HARD_DEADLINE_MINUTES + slack; the script stops itself at the hard
-    # deadline, before this cap.
-    timeout-minutes: 390
-    needs: [changes]
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      lane_results: ${{ steps.settle.outputs.lane_results }}
-      abandoned_count: ${{ steps.settle.outputs.abandoned_count }}
-    # The report's own condition: it settles the lane the report reads.
-    if: >-
-      always()
-      && (needs.changes.outputs.serve == 'true'
-        || github.event_name == 'workflow_dispatch')
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Wait for the MI300X self-hosted lane to finish or time out in the queue
-        id: settle
-        env:
-          GH_TOKEN: ${{ github.token }}
-          # A leg still queued this long after it was created is given up on:
-          # long enough for a runner pool to scale up from zero, short enough
-          # that the report does not sit on a lane with no runner.
-          # On a pull request the queue lane takes (the condition of
-          # `MI300X_REQUIRED` in the report) it is the primary gfx942 check, so a
-          # leg with no runner for 30 minutes is given up on. Any other run (a push,
-          # release or dispatch, or a fork or dependabot pull request, which the
-          # queue lane skips) has this lane as its only gfx942 signal, so a pool
-          # that is merely busy gets hours (it waited a day before this job).
-          QUEUE_DEADLINE_MINUTES: ${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && '30' || '240' }}
-          # A leg that started is waited for, but not past this: the queue
-          # deadline plus the lane's timeout-minutes (90) plus slack.
-          HARD_DEADLINE_MINUTES: ${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && '125' || '360' }}
-          # The lane's timeout-minutes; the script refuses a queue deadline
-          # that, plus this, would pass the hard deadline.
-          LANE_RUN_MINUTES: "90"
-          # The consolidated report's gfx942 check reads only `e2e-gpu` (the
-          # pull-request leg): the release-branch n-1/n-2 legs are settled here so
-          # the run ends, and each shows as its own check, but they are not part of
-          # the gfx942 requirement.
-          LANES: |
-            e2e-gpu=E2E tests (MI300X, current)
-            e2e-gpu-n-1=E2E tests (MI300X, n-1)
-            e2e-gpu-n-2=E2E tests (MI300X, n-2)
-        run: bash .github/scripts/settle-e2e-lanes.sh
-
-  # Ends the run when `e2e-gpu-settled` gave up on a leg, on any event: a job queued on a
-  # runner pool with no runner cannot be cancelled on its own and would keep the
-  # run, and its check, pending for a day. It runs after the report and every
-  # other lane, which is why it needs them all but `e2e-gpu` itself (it cannot
-  # wait for the job it ends); the queue lane and the report are done by then.
-  # It also runs when the settle job itself failed or was cancelled, as the
-  # nightly's does: a job killed by its own timeout reports `cancelled`, and
-  # nothing else bounds the wait then. The force-cancel ends this job's own run, so
-  # this job shows as cancelled, like the abandoned leg.
-  cancel-abandoned-mi300x-lane:
-    name: Cancel the MI300X self-hosted lane that never got a runner
-    runs-on: ubuntu-24.04 # one LTS: only calls the GitHub API
-    timeout-minutes: 10
-    permissions:
-      actions: write
-    needs:
-      - e2e-gpu-settled
-      - e2e-gpu-queue
-      - e2e-gpu-strix-ubuntu
-      - e2e-gpu-strix-windows
-      - e2e-wsl
-      - e2e-report
-    if: ${{ always() && (needs.e2e-gpu-settled.result == 'failure' || needs.e2e-gpu-settled.result == 'cancelled' || (needs.e2e-gpu-settled.outputs.abandoned_count != '' && needs.e2e-gpu-settled.outputs.abandoned_count != '0')) }}
-    steps:
-      - name: Cancel the run's unfinished lanes
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # Tolerated, as `cancel-stale-run` does: a pull request that cannot cancel
-        # (a read-only token on a dependabot or fork run) is left as it was before
-        # this job, with a warning, not turned red.
-        run: |
-          # A force-cancel, not a plain cancel: a leg whose `if` is `always()` (the
-          # lane's) survives a plain cancel, and a plain cancel from here would end
-          # THIS step too (a step with no `if` does not run on after a cancel), so
-          # nothing after it would run. A force-cancel ignores `if`, and every other
-          # job has finished (this job needs them).
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel" ||
-            echo "::warning::could not cancel run ${GITHUB_RUN_ID}; the MI300X self-hosted leg stays queued"
-
   # Consolidate this workflow's self-hosted platform reports into one GPU-side
   # cross-platform grid (Summary + merged HTML). Distinct name from ci.yml's
   # required `E2E consolidated report` so it does NOT collide with that required
@@ -2064,11 +1647,8 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # `e2e-gpu` is read through `e2e-gpu-settled`, not listed here: a lane queued
-    # on a pool with no runner would hold this report for up to 24 hours.
     needs:
       - changes
-      - e2e-gpu-settled
       - e2e-gpu-queue
       - e2e-gpu-strix-ubuntu
       - e2e-gpu-strix-windows
@@ -2119,9 +1699,9 @@ jobs:
       # the reports that arrived, so that lane would drop out of the grid with
       # no row and no FAIL. On a `continue-on-error` lane nothing else is red
       # either. So check it here: every lane that ran (any `needs` result but
-      # `skipped`, and not self-skipped as `stale`) must have uploaded its report
-      # artifact. The two gfx942 lanes (the queue's MI325X, the self-hosted MI300X) are not in this list: the step after this
-      # one decides them together. This reads the run's
+      # `skipped`) must have uploaded its report
+      # artifact. The gfx942 lane (the queue's MI325X) is not in this list: the
+      # step after this one decides it. This reads the run's
       # artifact list rather than e2e-artifacts/, because download-artifact
       # flattens a single match into the root and loses its name. The list also
       # holds earlier attempts' artifacts, so a re-run that uploads nothing can
@@ -2158,15 +1738,6 @@ jobs:
             [ -n "$job" ] || continue
             result=$(jq -r --arg job "$job" '.[$job].result // "absent"' <<<"$NEEDS")
             [ "$result" = skipped ] && continue
-            # A lane that publishes `stale=true` skipped its uploads by design
-            # and is not a missing report. Only e2e-selfhosted.yml's `e2e-gpu`
-            # stale-run guard publishes it; the line is inert in nightly.yml and
-            # is there because a contract test keeps the two copies of this script
-            # identical. Say so in the summary rather than dropping the lane silently.
-            if [ "$(jq -r --arg job "$job" '.[$job].outputs.stale // ""' <<<"$NEEDS")" = true ]; then
-              echo "- :no_entry_sign: \`$job\` skipped itself as stale; it has no column in the grid above" >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
             # A lane that said it skipped itself on purpose (the queue's nightly
             # window) uploads nothing and is not missing.
             [ "$(jq -r --arg job "$job" '.[$job].outputs.skipped // ""' <<<"$NEEDS")" = true ] && continue
@@ -2181,42 +1752,34 @@ jobs:
           done <<<"$LANE_REPORTS"
           exit "$missing"
 
-      # The gfx942 lanes are not in LANE_REPORTS above: on a pull request gfx942
-      # is met by the queue lane (`e2e-gpu-queue`, the primary) OR the self-hosted
-      # one (`e2e-gpu`, a bonus), so a missing report from one is not an error
-      # while the other passed. .github/scripts/mi300x-gate.sh holds the rule:
-      # gfx942 counts as passed only when a lane passed WITH an exported report;
-      # a lane that was cancelled, skipped or never got a runner is absent, not
-      # failed; a lane that ran and failed still fails; and with no passing report
-      # from either lane the check fails. It reads `e2e-gpu` through
-      # `e2e-gpu-settled`, which gives up on a lane that never gets a runner.
-      # Required only where the queue lane takes the pull request (same
-      # repository, not dependabot, `serve` true), the conditions of
-      # `e2e-gpu-queue`'s own `if`; anywhere else (a push, a dispatch, a fork) there
-      # is no either-or, and a lane that ran without a report is the only failure.
-      - name: Check the gfx942 requirement (queue or self-hosted)
+      # The gfx942 lane is not in LANE_REPORTS above: on a pull request gfx942 is
+      # met by the queue lane (`e2e-gpu-queue`) alone.
+      # .github/scripts/gfx942-gate.sh holds the rule: gfx942 counts as passed
+      # only when the lane passed WITH an exported report; a lane that was
+      # cancelled or skipped is absent, and a skipped lane is never a pass, so
+      # the check fails until the lane has run. Required only of a pull request
+      # the queue lane takes (same repository, not dependabot, `serve` true),
+      # the pull request conditions of `e2e-gpu-queue`'s own `if`; of a push or a
+      # dispatch the lane runs too, but its skip (the branch moved on) is not a
+      # failure, and a lane that ran without a report is the only one. A fork's
+      # pull request has no gfx942 lane at all.
+      - name: Check the gfx942 requirement (queue lane)
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
-          MI300X_REQUIRED: ${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+          GFX942_REQUIRED: ${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
           QUEUE_RESULT: ${{ needs.e2e-gpu-queue.result }}
           QUEUE_SKIPPED: ${{ needs.e2e-gpu-queue.outputs.skipped }}
           QUEUE_ARTIFACT: e2e-gpu-report
-          SELFHOSTED_RESULT: ${{ fromJSON(needs.e2e-gpu-settled.outputs.lane_results || '{}').e2e-gpu.result }}
-          SELFHOSTED_ARTIFACT: e2e-gpu-selfhosted-report
-          # Per attempt: the artifact list holds every attempt's, and a re-run
-          # must not read an earlier attempt's stale marker.
-          STALE_ARTIFACT: mi300x-stale-run-${{ github.run_attempt }}
-          SETTLE_RESULT: ${{ needs.e2e-gpu-settled.result }}
         run: |
           ARTIFACTS=$(gh api --paginate \
             "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
             --jq '.artifacts[].name') || {
-            echo "::error::could not list this run's artifacts, so the gfx942 lanes were not checked"
+            echo "::error::could not list this run's artifacts, so the gfx942 lane was not checked"
             exit 1
           }
           export ARTIFACTS
-          bash .github/scripts/mi300x-gate.sh
+          bash .github/scripts/gfx942-gate.sh
 
       - name: Upload consolidated report
         if: always()

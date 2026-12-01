@@ -2017,7 +2017,7 @@ Expected result:
 Stop the service afterwards (`rocm services stop <service-id> --yes`). The
 automated scenario is the `@nightly` `serve-vllm-key-guards-every-route` in
 [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature),
-which runs after merge in the nightly runs on Instinct GPUs (MI300X, and MI350P
+which runs after merge in the nightly runs on Instinct GPUs (MI300X and MI350P,
 on the shared GPU queue).
 
 ## 8. ComfyUI Verification

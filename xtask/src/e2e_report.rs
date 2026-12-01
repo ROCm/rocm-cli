@@ -141,7 +141,7 @@ fn label_for_root_report(dir: &Path) -> String {
 }
 
 /// Strips the literal `${{ matrix.channel }}` template segment a channel
-/// matrix inserts into its artifact names — nightly's six GPU lanes and, per
+/// matrix inserts into its artifact names — nightly's GPU lanes and, per
 /// ROCMAI-125, `e2e-gpu-strix-ubuntu`'s `[release, nightly]` leg — so
 /// a name like `e2e-gpu-${{ matrix.channel }}-report` compares as its
 /// canonical `e2e-gpu-report` base. This scan is text-based over the raw
@@ -202,9 +202,6 @@ mod tests {
     const CANONICAL_REPORT_ARTIFACTS: &[&str] = &[
         "e2e-report",
         "e2e-gpu-report",
-        "e2e-gpu-selfhosted-report",
-        "e2e-gpu-n-1-report",
-        "e2e-gpu-n-2-report",
         "e2e-gpu-rad3-report",
         "e2e-gpu-mi350p-report",
         "e2e-gpu-w7900-report",
@@ -300,10 +297,7 @@ mod tests {
             // its own breadth-over-versions tradeoff -- so strip the `-n-1`/
             // `-n-2` legs before comparing; the `current` leg's name is
             // unaffected by the matrix and must still match nightly's.
-            // `-selfhosted` is the self-hosted MI300X lane, beside the queue's
-            // `e2e-gpu-report` (an MI325X) on a pull request; nightly
-            // runs the one MI300X lane under that base name.
-            for suffix in ["-n-1-report", "-n-2-report", "-selfhosted-report"] {
+            for suffix in ["-n-1-report", "-n-2-report"] {
                 for name in &mut names {
                     if let Some(rest) = name.strip_suffix(suffix) {
                         *name = format!("{rest}-report");
@@ -321,7 +315,15 @@ mod tests {
             names
         };
         let nightly = lanes("nightly.yml");
-        let per_pr = lanes("e2e-selfhosted.yml");
+        // The gfx942 queue lane's `e2e-gpu-report` is not a job of nightly.yml:
+        // its nightly counterpart is the shared GPU queue's own nightly, whose
+        // `mi300x` lane the nightly report imports (`e2e-queue-mi300x-*`, see
+        // `e2e_queue_import` and the workflow contract test
+        // `nightly_report_imports_the_latest_queue_run_without_depending_on_it`).
+        let per_pr: Vec<String> = lanes("e2e-selfhosted.yml")
+            .into_iter()
+            .filter(|name| name != "e2e-gpu-report")
+            .collect();
         assert!(
             !per_pr.is_empty(),
             "per-PR lane scan found nothing to check"

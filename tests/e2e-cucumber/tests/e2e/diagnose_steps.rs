@@ -4961,7 +4961,7 @@ async fn assert_gguf_text_report_is_labelled(world: &mut E2eWorld) {
     // ESTIMATED with the outcome its own figures imply, and one that was not,
     // UNDETERMINED -- so the label is checked on whichever lane runs this, not
     // only accepted. A GPU-less hosted runner takes the second branch; a lane
-    // that measures dedicated VRAM (the MI300X self-hosted lane) or a shared
+    // that measures dedicated VRAM (an Instinct lane of the shared GPU queue) or a shared
     // pool (the Linux Strix Halo lanes, and the planted APU of diagnose-87 on any
     // Linux lane, which only ever reaches the "fits" label) takes the first.
     //

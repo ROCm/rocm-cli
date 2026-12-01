@@ -24,7 +24,7 @@
 #
 #   lane                        pool      floor    trips only past
 #   Strix Halo (GTT aperture)   ~62 GiB    8 GiB   ~54 GiB held
-#   MI300X                      192 GiB   16 GiB   ~176 GiB held
+#   discrete card (default)     192 GiB   16 GiB   ~176 GiB held
 #
 # A leftover llama-server holding 10-20 GiB clears every one of them. Gate 2
 # catches that process by name, through the same rules the reclaim step acts on.
@@ -34,9 +34,9 @@
 # exhaust the pool while running nothing the reclaim rules match. They are
 # complementary, and each is the only one that catches its own case.
 #
-# ONE SCRIPT, SIX LANES. This body was six near-identical copies across
-# e2e-selfhosted.yml and nightly.yml (#294), differing only in the floor — so a
-# fix landed six times, and the one time it landed five, nothing noticed for
+# ONE SCRIPT FOR EVERY NATIVE LINUX LANE. This body was six near-identical copies
+# across e2e-selfhosted.yml and nightly.yml (#294), differing only in the floor —
+# so a fix landed six times, and the one time it landed five, nothing noticed for
 # months. The only per-lane input is GPU_PREFLIGHT_MIN_FREE_GIB. The two
 # PowerShell blocks on the Windows-native lanes and the two advisory bodies on
 # the WSL lanes stay where they are: native Windows has no bash to run this
