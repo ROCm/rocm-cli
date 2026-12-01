@@ -3266,7 +3266,8 @@ jobs:
             );
         }
         // A lane cut off with no report is named as that, not as an absent one,
-        // and only where gfx942 is not required.
+        // whether or not gfx942 is required of the run (the exit code is the same
+        // either way: `gfx942_gate_passes_only_on_a_queue_lane_with_a_report`).
         let (code, log, summary) = run_gfx942_gate(false, "cancelled", &[]);
         assert_eq!(code, 1, "{log}");
         assert!(
@@ -3274,12 +3275,22 @@ jobs:
             "{summary}"
         );
         assert!(log.contains("queue: cut off, no report"), "{log}");
-        let (_, _, summary) = run_gfx942_gate(true, "cancelled", &[]);
+        let (code, log, summary) = run_gfx942_gate(true, "cancelled", &[]);
+        assert_eq!(code, 1, "{log}");
         assert!(
-            summary.contains("(`e2e-gpu-queue`): absent (result: cancelled)")
-                && !summary.contains("cut off, no report"),
+            summary.contains("(`e2e-gpu-queue`): cut off, no report (result: cancelled)")
+                && !summary.contains("absent (result"),
             "{summary}"
         );
+        assert!(log.contains("queue: cut off, no report"), "{log}");
+        // A lane that did not run at all stays absent, required or not.
+        for required in [true, false] {
+            let (_, _, summary) = run_gfx942_gate(required, "skipped", &[]);
+            assert!(
+                summary.contains("(`e2e-gpu-queue`): absent (result: skipped)"),
+                "{summary}"
+            );
+        }
     }
 
     #[test]

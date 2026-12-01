@@ -285,8 +285,9 @@ Feature: Model serving
   # host has several. Where KFD lists no GPU node or cannot be read, the count
   # falls back to the amdgpu DRM cards, which can describe the whole host.
   # No lane is documented to run it: docs/ci-hardware-testing.md ("GPU
-  # visibility on the hardware pool") records a job seeing one KFD GPU node on
-  # the MI300X, MI350P and R9700 lanes, and no per-job count for the others.
+  # visibility on the hardware pool") records a job that saw one KFD GPU node on
+  # the retired self-hosted MI300X lane and on the MI350P and R9700 lanes, and no
+  # per-job count for the others.
   @id:serve-rocr-reindexed-gpu-index-rejected @requires-gpu @requires-multi-gpu @requires-os:linux
   Scenario: serve-20 - Serving pinned past the ROCR-reindexed visible set is refused
     When the user serves a model pinned past the ROCR-reindexed visible set

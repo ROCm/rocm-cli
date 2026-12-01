@@ -57,6 +57,11 @@ classify() {
         echo no-report
       fi
       ;;
+    # Deliberately defensive: `needs.<job>.result` is only ever success, failure,
+    # cancelled or skipped (a timeout reads as `cancelled`), so the workflow never
+    # reaches `timed_out`, `absent` or the empty string; they keep the gate total
+    # for a result of another shape. `gfx942_gate_passes_only_on_a_queue_lane_with_a_report`
+    # (xtask/src/workflow_contract.rs) feeds `timed_out` and the empty string.
     failure | timed_out) echo failed ;;
     cancelled | skipped | absent | "") echo absent ;;
     # A result nobody here has reasoned about must not read as an absent lane.
@@ -97,10 +102,11 @@ else
   reason="gfx942 is not required of this run; a lane that ran fails only if it exported no report"
 fi
 
-# A lane that ran, was cut off and left no report is not "absent": say so where the
-# verdict blames it for that.
+# A lane that ran, was cut off and left no report is not "absent": say so in the
+# label, whether or not gfx942 is required of the run. Only the label differs: the
+# verdict above is already set.
 queue_label="${queue}"
-if [[ "${required}" != true && "${queue}" = absent ]] &&
+if [[ "${queue}" = absent ]] &&
   ran_without_report "${QUEUE_RESULT-}" "${QUEUE_SKIPPED-}" "${QUEUE_ARTIFACT}"; then
   queue_label="cut off, no report"
 fi

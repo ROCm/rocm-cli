@@ -60,11 +60,11 @@ pub(super) fn parse_descriptor(name: &str) -> Descriptor {
     };
 
     // The self-hosted sdk_version matrix (ROCMAI-430) runs non-`current` legs
-    // under a distinct artifact name (`e2e-gpu-n-1-report`) so the two legs'
-    // uploads don't collide; strip that suffix BEFORE matching the platform
-    // table below, then fold it back into the platform label so the two legs
-    // still render as distinct rows/columns instead of two identical-looking
-    // "MI300X Linux" entries.
+    // under a distinct artifact name (`e2e-gpu-strix-windows-n-1-report`) so the
+    // two legs' uploads don't collide; strip that suffix BEFORE matching the
+    // platform table below, then fold it back into the platform label so the
+    // two legs still render as distinct rows/columns instead of two
+    // identical-looking "Strix Halo Windows" entries.
     let (core, release_label) = match core.strip_suffix("-n-1") {
         Some(rest) => (rest, Some("n-1")),
         None => match core.strip_suffix("-n-2") {
@@ -431,10 +431,18 @@ mod tests {
         // distinct artifact name so they don't collide with each other or with
         // the `current` leg's unchanged name. Platform/OS must still resolve
         // correctly, with the leg folded into the platform label so the rows
-        // don't render as two identical "MI300X Linux" entries.
+        // don't render as two identical "Strix Halo Windows" entries.
         for (name, platform, os) in [
-            ("e2e-gpu-n-1-report", "MI300X (n-1)", "Linux"),
-            ("e2e-gpu-n-2-report", "MI300X (n-2)", "Linux"),
+            (
+                "e2e-gpu-strix-windows-n-1-report",
+                "Strix Halo (n-1)",
+                "Windows",
+            ),
+            (
+                "e2e-gpu-strix-windows-n-2-report",
+                "Strix Halo (n-2)",
+                "Windows",
+            ),
             ("e2e-gpu-strix-wsl-n-1-report", "Strix Halo (n-1)", "WSL2"),
         ] {
             let d = parse_descriptor(name);

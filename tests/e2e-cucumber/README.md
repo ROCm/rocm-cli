@@ -255,6 +255,15 @@ self-hosted runner can never stall `ci.yml`'s merge-required checks:
 | `e2e-gpu-strix-windows` | `e2e-selfhosted.yml` | Strix Halo / Windows (self-hosted) | no |
 | `e2e-wsl` | `e2e-selfhosted.yml` | Strix Halo / Ubuntu under WSL2 (self-hosted) | no |
 
+The table lists the self-hosted lanes, so it has no row for `e2e-gpu-queue`, the
+same workflow's gfx942 lane: it runs on an MI325X of the shared GPU queue (the
+report labels that cell MI300X) and is the only gfx942 check on a pull request
+from this repository, since the self-hosted MI300X runners are retired. It
+dispatches the queue's own run and publishes that run's release report, so it is
+non-blocking like the lanes above, and `name_filter` and `include_nightly` do not
+reach it ([ci-hardware-testing.md](../../docs/ci-hardware-testing.md) and
+[nightly-on-the-queue.md](../../docs/nightly-on-the-queue.md) cover its triggers).
+
 The blocking mock job passes when every applicable scenario is pass-or-xfail with
 no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow
 consolidates its own platforms: `ci.yml`'s `e2e-report` the mock platform,
