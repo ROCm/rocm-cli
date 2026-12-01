@@ -407,7 +407,7 @@ pin is gone, so on a discrete GPU an unchanged command now reserves vLLM's own
 (higher) default; on an APU it reserves 0.3 (see below). Pass
 `--gpu-memory-utilization 0.8` to restore the previous reservation.
 
-### APUs, whose GPU shares system memory
+### APUs whose GPU shares system memory
 
 On a unified-memory APU (Strix Halo, for example) vLLM's default is a share of
 the machine's memory, not of a card's own: on a 108 GiB device it sized a ~98 GiB

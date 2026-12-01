@@ -3696,9 +3696,20 @@ async fn assert_reused_running_service(world: &mut E2eWorld) {
     // Whitespace-insensitive: the heading is rendered onto an 80-column PTY
     // grid, so a soft wrap falling between "already" and "running" would break a
     // literal `contains`.
+    //
+    // The heading is asserted whole, and the refusal absent by name, because a
+    // bare "already running" is in both: the reuse heading
+    // (`serve_summary.rs`'s "Deployment summary (already running)") and the
+    // refusal `service_launch/spawn.rs` raises for a recipe mismatch ("... is
+    // already running for engine ... with different serve options").
+    let flattened = screen_without_whitespace(&screen);
     assert!(
-        screen_without_whitespace(&screen).contains("alreadyrunning"),
+        flattened.contains("Deploymentsummary(alreadyrunning)"),
         "expected the summary to reflect the reused live service:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("differentserveoptions"),
+        "a reused service must not be refused as running with different serve options:\n{screen}"
     );
 }
 
@@ -4051,7 +4062,7 @@ async fn assert_launch_was_left_on_vllm_default(world: &mut E2eWorld) {
     assert_eq!(
         recorded_memory_reservations(world),
         Vec::<String>::new(),
-        "no --gpu-memory-utilization may be passed on a host whose GPU has its own memory"
+        "no --gpu-memory-utilization may be passed when no default applies to this host"
     );
 }
 

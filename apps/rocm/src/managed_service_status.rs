@@ -197,6 +197,14 @@ pub(crate) fn live_service_started_with(
     model_ref: &str,
     recipe: Option<&rocm_engine_protocol::EngineRecipeHint>,
 ) -> bool {
+    // Encoding a hint cannot fail: every field of `EngineRecipeHint` is a string,
+    // a list or a string-keyed map (`rocm-engine-protocol`). So this `else` is
+    // unreachable, and answers "not the same recipe" rather than threading a
+    // `Result` through the `wanted_here` callback of
+    // `serve_recipe::engine_recipe_with_shared_memory_default`. The siblings that
+    // add `.context("failed to encode engine recipe hint")?`
+    // (`service_launch/spawn.rs`, `service_launch/readiness.rs`) are already
+    // fallible.
     let Ok(requested) = recipe.map(serde_json::to_string).transpose() else {
         return false;
     };

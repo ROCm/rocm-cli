@@ -5576,9 +5576,9 @@ On an APU whose GPU shares system memory, `rocm serve` starts vLLM with
 `--gpu-memory-utilization 0.3` when nothing else chose a value, and prints a
 note saying so (see [vllm.md](vllm.md#apus-whose-gpu-shares-system-memory)).
 Scenarios in
-[model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature); serve-72 to serve-74 read the
-engine recipe the launch recorded, not only the screen, and serve-75 asserts
-that the running server was reused. The test-only `ready` hook of the
+[model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature); serve-72 to serve-74, serve-76
+and serve-77 read the engine recipe the launch recorded, not only the screen,
+and serve-75 asserts that the running server was reused. The test-only `ready` hook of the
 managed-launch fixture records that recipe, and the planted host root stands in
 for the GPU the mock lane does not have (`@requires-no-gpu`, Linux only):
 
@@ -5590,7 +5590,16 @@ for the GPU the mock lane does not have (`@requires-no-gpu`, Linux only):
   GPU keeps vLLM's own reservation.
 - `serve-75` (`@id:serve-apu-reuses-a-server-started-without-the-default`): a
   running vLLM server started without the default is still reused rather than
-  refused over "different serve options".
+  refused over "different serve options"; the `Then` asserts the "already
+  running" heading whole and that the refusal's wording is absent.
+- `serve-76` (`@id:serve-apu-vllm-reserves-a-smaller-share-when-the-gpu-count-is-unreadable`):
+  an `amd-smi` that runs but declines to list the GPUs leaves the count
+  unreadable, which counts as one GPU, so the APU is still given 0.3. The stub
+  records that it was asked for the count. serve-72 to serve-75 plant no
+  `amd-smi`.
+- `serve-77` (`@id:serve-apu-vllm-keeps-its-own-default-beside-a-second-gpu`):
+  an `amd-smi` that lists two GPUs makes the APU target unattributable, so no
+  `--gpu-memory-utilization` is passed and no note is printed.
 
 Unit coverage, including the multi-GPU exemption and the live-service
 comparison:

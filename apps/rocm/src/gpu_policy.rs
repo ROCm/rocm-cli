@@ -26,8 +26,12 @@
 //! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
 //! `drm_device_is_amd`, `parse_gpu_vram_usage`), the serve-plan low-VRAM
 //! warning (`gpu_low_memory_warning`, `vram_capacity_is_meaningful`,
-//! `serve_gpu_low_memory_warning`), and the best-effort `amd-smi`-based GPU
-//! count (`detect_gpu_count`).
+//! `serve_gpu_low_memory_warning`), the best-effort `amd-smi`-based GPU
+//! count (`detect_gpu_count`), and whether the GPU a serve launches on shares
+//! system memory (`host_gpu_shares_system_memory`, with
+//! `host_gpu_shares_system_memory_with`, `apu_target_shares_system_memory` and
+//! `gpu_count_leaves_target_attributable` beneath it; added after the
+//! relocation, so not part of it).
 //!
 //! One item physically interleaved in this span in `main.rs` stayed there
 //! instead of moving: `const fn device_policy_name` sits immediately after
@@ -43,17 +47,20 @@
 //! `serve_gpu_low_memory_warning`, and `vram_capacity_is_meaningful`;
 //! `service_control.rs` calls into it for `parse_device_policy` (from
 //! `restart_child_argv`); `serve_cmd.rs` calls into it for
-//! `detect_gpu_count`, `gpu_vram_usage`, `parse_device_policy`,
-//! `parse_gpu_selection`, `select_gpu_indices_under_launch_lock`,
-//! `serve_gpu_low_memory_warning`, and `validate_pinned_gpu_index`;
+//! `detect_gpu_count`, `gpu_vram_usage`, `host_gpu_shares_system_memory`,
+//! `parse_device_policy`, `parse_gpu_selection`,
+//! `select_gpu_indices_under_launch_lock`, `serve_gpu_low_memory_warning`, and
+//! `validate_pinned_gpu_index`;
 //! `engine_ipc.rs` calls into it for `parse_device_policy` (from
 //! `run_builtin_engine_serve_http`, itself reached from `dispatch()`'s own
 //! `__engine-serve-http` arm one level further down). `effective_gpu_count`,
 //! `auto_select_gpu_indices`, `select_auto_gpu_index`,
 //! `simulated_low_vram_usage`, `gpu_vram_usage_amd_smi`,
 //! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
-//! `drm_device_is_amd`, `parse_gpu_vram_usage`, `gpu_low_memory_warning`, and
-//! `busy_gpu_indices` have no callers outside this module and stay private;
+//! `drm_device_is_amd`, `parse_gpu_vram_usage`, `gpu_low_memory_warning`,
+//! `busy_gpu_indices`, `host_gpu_shares_system_memory_with`,
+//! `apu_target_shares_system_memory`, and `gpu_count_leaves_target_attributable`
+//! have no callers outside this module and stay private;
 //! `GpuVramUsage` and its fields are `pub(crate)` for the same reason —
 //! `model_fit.rs`'s `classify_accelerator_memory`, `serve_cmd.rs`'s
 //! `collect_serve_notes`, and their own tests construct and read them

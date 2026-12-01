@@ -6028,6 +6028,76 @@ async fn machine_with_two_amd_cards(world: &mut E2eWorld) {
     plant_amd_smi_reporting_one_gpu(world, CARVE_OUT_BYTES);
 }
 
+/// Where the stub `amd-smi` of the GPU-count scenarios records that it was asked
+/// to list the GPUs, so a scenario can tell "the count was read and was
+/// unreadable" from "nothing ever asked".
+fn amd_smi_list_marker(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("amd-smi-list-asked")
+}
+
+/// An `amd-smi` that answers `list` with `answer` (and fails the `metric` query
+/// the VRAM telemetry makes, so the sysfs counters stay the VRAM source) and
+/// records each `list` it is asked, at [`amd_smi_list_marker`].
+fn plant_amd_smi_answering_list(world: &mut E2eWorld, answer: &str, exit_code: u8) {
+    let marker = amd_smi_list_marker(world);
+    let script = format!(
+        "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = list ]; then\n    echo asked >> '{}'\n    \
+         printf '%s' '{answer}'\n    exit {exit_code}\n  fi\ndone\nexit 1\n",
+        marker.display()
+    );
+    install_amd_smi(world, &script);
+}
+
+#[given(
+    "a machine whose only GPU shares system memory, and whose amd-smi will not say how many GPUs it has"
+)]
+async fn machine_whose_gpu_count_is_unreadable(world: &mut E2eWorld) {
+    // The same APU as `machine_with_a_readable_shared_pool`, with an `amd-smi`
+    // that runs and fails the count (its `list` exits non-zero with nothing on
+    // stdout): the "declines" shape of an unreadable count. The other shapes --
+    // `amd-smi` not installed, and a `/dev/kfd` the pre-flight declines to open --
+    // reach the same `None` from `detect_gpu_count`.
+    plant_single_gpu_with_memory(
+        world,
+        GFX1151_TARGET_VERSION,
+        Some(CARVE_OUT_BYTES),
+        Some(APERTURE_BYTES),
+    );
+    plant_amd_smi_answering_list(world, "", 1);
+}
+
+#[given(
+    "a machine whose integrated GPU shares system memory, and whose amd-smi counts a second GPU"
+)]
+async fn machine_whose_amd_smi_counts_a_second_gpu(world: &mut E2eWorld) {
+    // The APU of `machine_with_a_readable_shared_pool`, with `amd-smi` listing two
+    // devices. Its sysfs shows one card only, so the two cannot be told apart by
+    // anything but the count this scenario is about: the host's single gfx target
+    // names a part, and with a second GPU nothing says it is the one the server
+    // will use.
+    plant_single_gpu_with_memory(
+        world,
+        GFX1151_TARGET_VERSION,
+        Some(CARVE_OUT_BYTES),
+        Some(APERTURE_BYTES),
+    );
+    plant_amd_smi_answering_list(world, r#"[{"gpu":0},{"gpu":1}]"#, 0);
+}
+
+#[then("amd-smi was asked how many GPUs the machine has")]
+async fn assert_amd_smi_was_asked_for_the_gpu_count(world: &mut E2eWorld) {
+    assert!(
+        amd_smi_list_marker(world).is_file(),
+        "the stub amd-smi was never asked to list the GPUs, so this scenario did not reach the \
+         count it is about"
+    );
+}
+
 /// Put an `amd-smi` on PATH that reports exactly one GPU of `total_vram_bytes`,
 /// and let the pre-flight launch it.
 ///
@@ -6061,9 +6131,18 @@ fn plant_amd_smi_reporting_one_gpu(world: &mut E2eWorld, total_vram_bytes: u64) 
         "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = metric ]; then\n    printf '%s' \
          '{payload}'\n    exit 0\n  fi\ndone\nexit 1\n"
     );
+    install_amd_smi(world, &script);
+}
+
+/// Install `script` as the one `amd-smi` in reach of the launched CLI, and let
+/// the KFD pre-flight launch it. [`plant_amd_smi_reporting_one_gpu`] documents
+/// why each of the two seams below is needed; every stub shares them, so a stub
+/// that answers `list` (the GPU count) rather than `metric` is the same machine
+/// answering a different question.
+fn install_amd_smi(world: &mut E2eWorld, script: &str) {
     rocm_core::fake_executable::write_fake_executable(
         &shared_pool_bin_dir(world).join("amd-smi"),
-        &script,
+        script,
     )
     .expect("failed to write the fake amd-smi");
 

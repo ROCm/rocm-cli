@@ -2009,7 +2009,10 @@ Expected result:
   it instead of refusing over "different serve options".
 - On a host where `amd-smi` lists a second GPU (a discrete one), no default is
   applied. If the count cannot be read (no `amd-smi`), it counts as one GPU and
-  the default is applied.
+  the default is applied. Scenarios serve-77 and serve-76 (respectively) cover
+  both against a stand-in `amd-smi` (see
+  [testing.md](testing.md#serve-apu-memory-default)); this step is for a real
+  host.
 - A model larger than 0.3 of the machine's memory fails to start under the
   default; the `note:` printed with the default says a larger value is needed.
 

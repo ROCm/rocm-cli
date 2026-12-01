@@ -1294,3 +1294,28 @@ Feature: Model serving
     And a live managed vLLM serve is already running
     When the user opens its interactive serve summary
     Then the summary reflects the reused already-running service
+
+  # The two ways the GPU count decides the default, which serve-72 to serve-75 do
+  # not reach: their planted host has no usable `amd-smi`, so they never say which
+  # of these is in play. A count that cannot be read is taken as one GPU, so the
+  # APU default is still applied; a second GPU makes the host's single gfx target
+  # unattributable to the GPU the server will use, so it is not. Each plants an
+  # `amd-smi` that records being asked for the count, and reads the engine recipe
+  # recorded for the launch (what the engine is started with) beside the summary.
+  @id:serve-apu-vllm-reserves-a-smaller-share-when-the-gpu-count-is-unreadable @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-76 - An APU whose GPU count cannot be read is still given the smaller reservation
+    Given a machine whose only GPU shares system memory, and whose amd-smi will not say how many GPUs it has
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then amd-smi was asked how many GPUs the machine has
+    And the deployment summary says vLLM was given a smaller memory reservation
+    And the launched vLLM server was started with a 0.3 memory reservation
+
+  @id:serve-apu-vllm-keeps-its-own-default-beside-a-second-gpu @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-77 - An APU beside a second GPU is left on vLLM's own memory reservation
+    Given a machine whose integrated GPU shares system memory, and whose amd-smi counts a second GPU
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then amd-smi was asked how many GPUs the machine has
+    And the launched vLLM server was left on vLLM's own memory reservation
+    And the deployment summary does not mention a default memory reservation
