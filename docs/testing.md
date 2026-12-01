@@ -1402,7 +1402,7 @@ cargo test -p rocm --bin rocm engine_runtime_selection_rejects_ambiguous_default
 cargo test -p rocm --bin rocm permissions_
 ```
 
-Self-hosted GPU CI smoke is intentionally non-mutating. The MI300X job builds
+Self-hosted GPU CI smoke is intentionally non-mutating. The self-hosted jobs build
 the workspace, runs `rocm examine`, then runs `detect` and `capabilities` for
 all first-party engine adapters: Lemonade and vLLM.
 Live serving acceptance remains separate because it needs engine-specific
@@ -3513,20 +3513,22 @@ That a real vLLM server loads the middleware and refuses keyless calls is
 covered by the `@nightly` GPU scenario `serve-vllm-key-guards-every-route`
 ([model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)),
 which runs in the scheduled nightly runs on Instinct GPUs, where vLLM is the
-serving engine: the MI300X job in [nightly.yml](../.github/workflows/nightly.yml)
-and the shared GPU queue's Instinct lanes, MI350P among them
-([nightly-on-the-queue.md](nightly-on-the-queue.md)). Those run after merge, not
-per PR. It is not tagged `@merge-queue`:
-the merge queue runs no lane where vLLM is the engine (the MI300X lane does not
-run on `merge_group`), so under that tag it would run nowhere. To run it on a
-branch before merge, dispatch `e2e-selfhosted.yml` on the MI300X lane with a
-`name_filter`, which bypasses the harness's tag gates (`@nightly` included), so
-the scenario runs without `include_nightly`:
+serving engine: the shared GPU queue's Instinct lanes, MI300X and MI350P among
+them ([nightly-on-the-queue.md](nightly-on-the-queue.md)). Those run after merge,
+not per PR. It is not tagged `@merge-queue`:
+the merge queue runs no lane where vLLM is the engine (the gfx942 queue lane does
+not run on `merge_group`), so under that tag it would run nowhere. To run it on a
+branch before merge, run it on a gfx942 host with a scenario-name filter, which
+bypasses the harness's tag gates (`@nightly` included), so the scenario runs
+without `E2E_INCLUDE_NIGHTLY`:
 
 ```bash
-gh workflow run e2e-selfhosted.yml --ref <branch> \
-  -f platform=app-dev-gpu -f name_filter='^serve-61 '
+cargo xtask e2e -- --name '^serve-61 '
 ```
+
+`e2e-selfhosted.yml` has no dispatch input for a name filter on gfx942: its
+`gfx942-queue` platform runs the queue's release-channel suite, and `name_filter`
+and `include_nightly` do not reach the queue.
 
 Lemonade backend selection and alignment focused tests (reading the
 `llamacpp` rows out of `lemonade backends` when other recipes have indented
@@ -4607,7 +4609,7 @@ bad config from failing a `serve` after its launch. The user-visible side is `au
 exit) and `serve-40` in
 [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)
 (GPU lanes: serving with no watcher enabled starts no helper. It pins lemonade, so
-the Strix Halo Windows and Ubuntu lanes and the MI300X lane, whose default
+the Strix Halo Windows and Ubuntu lanes and the Instinct lanes, whose default
 engine is vLLM, all serve it with lemonade, and it has no row in
 [expectations.toml](../tests/e2e-cucumber/expectations.toml): the Linux row it
 carried while lemonade serving there was broken (ROCMAI-898) was deleted once the
@@ -4667,8 +4669,7 @@ It carries `@requires-gpu` and deliberately no `@requires-engine`, because the
 engine is the CLI's to pick here — so the lane that exercises the Lemonade half
 is whichever GPU lane defaults to Lemonade (the Strix Halo lanes, and W7900 on
 the queue nightly only) and the vLLM half falls to the Instinct lane. Of all
-these lanes only gfx942 (two checks: `e2e-gpu-queue`, an MI325X on the shared GPU queue,
-and `e2e-gpu`, a self-hosted MI300X) and the Strix Halo
+these lanes only gfx942 (`e2e-gpu-queue`, an MI325X on the shared GPU queue) and the Strix Halo
 Windows and WSL2 lanes run on pull requests ([e2e-selfhosted.yml](../.github/workflows/e2e-selfhosted.yml), when
 the `serve` path filter matches; W7900 has no per-PR lane any more and runs only
 on the queue nightly), and none of their check names is a required status
@@ -4940,15 +4941,15 @@ that the private download directory is removed. A failed install also exits
 non-zero and removes that directory, and a good download installs once and
 exits zero. It is Unix-only.
 
-The eight native Linux GPU preflights are one script,
+The native Linux GPU preflights (the Strix Halo Ubuntu lanes) are one script,
 [`gpu-preflight.sh`](../.github/scripts/gpu-preflight.sh), which each lane runs
-with its own `GPU_PREFLIGHT_MIN_FREE_GIB` (16 on the discrete lanes, 8 on
-Strix). It applies two gates, because neither sees what the other does: a
+with its own `GPU_PREFLIGHT_MIN_FREE_GIB` (the script's default is 16, for a
+discrete card; the Strix lanes pass 8). It applies two gates, because neither sees what the other does: a
 bounded wait on free memory, and then `reclaim-gpu.sh --assert-clear`. The
 memory floor is a fixed number of GiB against whatever pool `rocm-smi` reports,
 so its sensitivity is set by the pool's size rather than by what a serve holds —
 against a ~62 GiB Strix GTT aperture it trips only past ~54 GiB held, and
-against a 192 GiB MI300X only past ~176 GiB, so a leftover `llama-server`
+against a 192 GiB discrete card only past ~176 GiB, so a leftover `llama-server`
 holding 10–20 GiB clears every lane. The process assertion catches that by
 name. Every external call the script makes is bounded by `timeout 15`, the
 `--assert-clear` scan included: that scan reads `/proc/<pid>/cmdline` for every
@@ -6127,6 +6128,58 @@ either is ignored. It carries only `@requires-os:linux`:
 cargo xtask e2e -- -n "dash-66"
 ```
 
+## The Serve Wizard Offers Only What This Host Can Serve
+
+The dash serve wizard used to list every catalogued model and every engine on
+every host, so on native Windows it offered the vLLM-only recipes and the
+vLLM/AIM engines that `rocm serve` then refused — after the approval gate
+(ROCMAI-1546). The bin now decides, in `model_recipe_summaries_on` and
+`unavailable_engines_on` ([dash.rs](../apps/rocm/src/dash.rs)), which recipes
+and engines this host cannot serve, and hands the TUI plain `(engine, reason)`
+strings — `crates/rocm-dash-tui` may not depend on `rocm-core`.
+
+The decision is **not** read off a recipe's `preferred_engines`. It asks
+`select_serve_engine_on` ([serve_engine_select.rs](../apps/rocm/src/serve_engine_select.rs)) which
+engine `rocm serve` would actually resolve, then puts that through
+`engine_ruled_out_by_platform_on` ([model_fit.rs](../apps/rocm/src/model_fit.rs)).
+The distinction is the whole bug: of 49 built-in recipes, 8 resolve to vLLM and
+are refused on native Windows, while 36 list `aim` then `vllm`, fall past both
+there and serve on Lemonade. Reading the list would condemn all 44.
+
+Both of those `_on` functions are new host-injectable variants of existing
+helpers. `runtime_is_windows()` is a `const fn` over the compile target, so a
+`#[cfg(windows)]` test never runs in this repo's Linux CI — the ROCMAI-438
+problem. Taking `windows: bool` as a parameter is what makes both branches
+assertable anywhere: `native_windows_marks_the_vllm_only_recipes_and_no_others`
+names all 8 expected recipes *and* asserts the other 41 are unmarked, so
+over-marking fails as loudly as under-marking.
+
+End to end, `dash-68` and `dash-69` in
+[dash.feature](../tests/e2e-cucumber/features/dash.feature) cover this on
+Linux. `dash-68` fails if the gate ever fires on a host where every engine has
+an adapter, which is the failure mode a Windows-only check could not see.
+`dash-69` pins the key sequence the Engine field's gate depends on — cycling
+right twice lands on vLLM, five Downs reach Launch — by requiring that it
+*stage* a launch here, so an off-by-one in either walk shows up rather than
+being mistaken for a refusal on a host that gates vLLM.
+
+**There is no end-to-end coverage of the marking itself, because no lane can
+run it.** It is only visible on a host missing an adapter, which means the
+Windows lane, and `rocm dash` does not start there: the dashboard spawns, the
+Observe tab never appears, and the suite then hangs until the job is killed —
+`@requires-os:windows` scenarios for this were written, run once in #1239, and
+removed for that reason. The dash TUI has never run on that lane; every other
+scenario in `dash.feature` is `@requires-os:linux`. ROCMAI-949 tracks the dash
+exiting silently on Windows, and is what has to land before these can be added
+back.
+
+So the Windows behaviour rests on the unit tests above, which take the host as
+a parameter and were each mutation-checked, rather than on a scenario:
+
+```bash
+cargo xtask e2e -- -n "dash-6[89]"
+```
+
 ## Diagnose Engine Provenance
 
 `rocm diagnose --engine vllm` (ROCMAI-955) says which engine a symptom came
@@ -7135,8 +7188,8 @@ exact), and that a host that measured its GPU gets a comparison while one that
 could not is told why. Which branch runs depends on the lane: the GPU-less
 hosted runners take the "could not compare" one (the text report must then read
 UNDETERMINED), and a lane that measures its GPU takes the compared one, where
-the text report must read ESTIMATED: the MI300X self-hosted lane
-(`E2E tests (MI300X, ...)` in `e2e-selfhosted.yml`) against dedicated VRAM, and
+the text report must read ESTIMATED: the Instinct lanes of the shared
+GPU queue (and `e2e-gpu-queue` on a pull request) against dedicated VRAM, and
 the Linux Strix Halo lanes against the shared pool. The "does not fit" half
 depends on the host's VRAM, so it is covered by the unit tests, not by a
 scenario. Nothing in either runs against a real GPU

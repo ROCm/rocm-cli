@@ -21,8 +21,7 @@ thus their own concurrency group — means an offline runner can only ever stall
 that workflow's own supersession, never `ci.yml`'s required checks (only
 pull-request runs are superseded there). See `EAI-7548`.
 [`workflow_contract.rs`](../xtask/src/workflow_contract.rs)'s
-`self_hosted_workflow_owns_the_gpu_lanes` test checks that `e2e-gpu`,
-`e2e-gpu-strix-ubuntu`, and `e2e-gpu-strix-windows` still appear as job keys in
+`self_hosted_workflow_owns_the_gpu_lanes` test checks that `e2e-gpu-strix-ubuntu` and `e2e-gpu-strix-windows` still appear as job keys in
 `e2e-selfhosted.yml`, while its sibling `ci_yml_schedules_no_self_hosted_job`
 asserts `ci.yml` has no `runs-on` carrying a self-hosted label, so a PR that
 moves one of these lanes back into `ci.yml` fails CI rather than merging
@@ -36,9 +35,9 @@ differs is when each runs and what hardware it covers.
 
 | Rung | Workflow | Trigger | Lanes | Blocks a merge/tag? |
 |---|---|---|---|---|
-| Per-PR smoke gate | `e2e-selfhosted.yml` | `push`/`pull_request`/`merge_group` (see "Triggers") | The self-hosted jobs in the Platforms table below, except `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` (see below) | No — absent from the required-status-check list |
-| Nightly coverage gate | `nightly.yml` | `schedule` (06:00 UTC daily) + `workflow_dispatch` | MI300X (`e2e-gpu-nightly`), Strix Halo Ubuntu (`e2e-gpu-nightly-strix`), Windows (`e2e-gpu-nightly-strix-windows`) and WSL2 (`e2e-wsl-nightly`), each run against both the `release` and `nightly` package channel (`strategy.matrix.channel: [release, nightly]`, ROCMAI-429) | No — not part of any PR or push-to-main event |
-| Release-candidate regression gate | `e2e-selfhosted.yml` | `push` to a `release/**` branch (ROCMAI-120/EAI-8761), ahead of cutting the `v*` tag `release.yml` publishes from | The full self-hosted matrix: every platform in the table below, including `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` but runs on a `release/**` push | No — same non-required status as the per-PR gate; a hardware signal for whoever cuts the tag, not an automated block |
+| Per-PR smoke gate | `e2e-selfhosted.yml` | `push`/`pull_request`/`merge_group` (see "Triggers") | The gfx942 queue lane `e2e-gpu-queue` (pull requests, pushes and dispatches; not `merge_group`) and the self-hosted jobs in the Platforms table below, except `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` (see below) | No — absent from the required-status-check list |
+| Nightly coverage gate | `nightly.yml` | `schedule` (06:00 UTC daily) + `workflow_dispatch` | Strix Halo Ubuntu (`e2e-gpu-nightly-strix`), Windows (`e2e-gpu-nightly-strix-windows`) and WSL2 (`e2e-wsl-nightly`), each run against both the `release` and `nightly` package channel (`strategy.matrix.channel: [release, nightly]`, ROCMAI-429) | No — not part of any PR or push-to-main event |
+| Release-candidate regression gate | `e2e-selfhosted.yml` | `push` to a `release/**` branch (ROCMAI-120/EAI-8761), ahead of cutting the `v*` tag `release.yml` publishes from | The full matrix: the gfx942 queue lane (one `current` leg) and every platform in the table below, including `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` but runs on a `release/**` push | No — same non-required status as the per-PR gate; a hardware signal for whoever cuts the tag, not an automated block |
 
 R9700 and MI350P were dropped from the per-PR gate (ROCMAI-125) and moved to
 the nightly-only rung. Their self-hosted nightly jobs, and W7900's, have since
@@ -46,40 +45,46 @@ been removed from `nightly.yml`: they never got a runner. The queue (below) is
 the scheduled run of R9700 (`r9700s`), MI350P (`mi350p`) and W7900
 (`w7900-dual`). The decommissioning of the runners themselves is separate.
 
-A pull request now runs on one Linux GPU target (gfx942) and one Windows GPU pool.
-The Linux target is checked twice, on two different parts:
+The self-hosted MI300X runners (label `mi300x`) are
+retired: no job targets that label any more, in `e2e-selfhosted.yml` or in
+`nightly.yml`, and their lane (`e2e-gpu`), its settle and cancel jobs and its
+nightly counterpart (`e2e-gpu-nightly`) are gone. gfx942 is covered on the shared
+GPU queue instead, on an MI325X, and the queue's own nightly runs the Instinct
+lanes, `mi300x` among them (see [nightly-on-the-queue.md](nightly-on-the-queue.md)).
+The decommissioning of the runners themselves is separate.
 
-- `e2e-gpu-queue`, the primary, dispatches `queue-pr-run.yml` on the shared GPU
-  queue, where the run is on an MI325X (the same gfx942 target as the MI300X),
-  and publishes the queue run's release report as the
-  `e2e-gpu-report` cell. The report labels that cell MI300X: an MI325X lane
-  probes as `mi300x`, and the nightly's self-hosted MI300X lane shares the name.
-- `e2e-gpu`, the second, runs on the self-hosted MI300X runner and reports as
-  `e2e-gpu-selfhosted-report`.
+A pull request runs on one Linux GPU target (gfx942) and one Windows GPU pool.
+The Linux target is `e2e-gpu-queue`, which dispatches `queue-pr-run.yml` on the
+shared GPU queue, where the run is on an MI325X, and publishes the queue run's
+release report as the `e2e-gpu-report` cell. The report labels that cell MI300X:
+an MI325X lane probes as `mi300x`.
 
-Either lane satisfies the gfx942 requirement of a pull request, and the queue is
-the one to count on: the self-hosted runners can sit at zero replicas. The
-`E2E consolidated report (self-hosted)` job decides it
-([`mi300x-gate.sh`](../.github/scripts/mi300x-gate.sh), named from when the queue
-lane was an MI300X too): gfx942 counts as passed
-only when at least one lane passed **with an exported report**; a self-hosted
-lane that was cancelled, skipped or never got a runner counts as absent, not
-failed; a lane that ran and failed still fails the check; and when neither lane
-produced a passing report the check fails. A skipped lane, or one that exported
-no report, is never a pass. The report does not wait on `e2e-gpu` directly: a job
-queued for a runner cannot be timed out, so `e2e-gpu-settled` gives up on it after
-30 minutes in the queue, and `cancel-abandoned-mi300x-lane` then ends the run with a
-force-cancel (a plain cancel leaves the queued job alive: its `if` is `always()`).
-The force-cancel ends that job's own run, so the canceller shows as cancelled
-too. On a push, a release push, a
-dispatch, or a fork or dependabot pull request, which have no queue lane and
-no other gfx942 signal, the queue deadline is 4 hours, not 30 minutes, and a lane
-that ran without a report, one that never got a runner, or an unreadable result
-(the settle job failed) fails there. A re-run of only the failed jobs does
-not refresh the report after a self-hosted failure, as `e2e-gpu-settled` has
-already succeeded: re-run all jobs for that.
+The same lane runs where gfx942 would otherwise have no lane at all: on a push to
+`main` or to a `release/**` branch, and on a manual dispatch from a branch
+(`platform` `all` or `gfx942-queue`; `name_filter` and `include_nightly` do not
+reach the queue). A tag, the merge queue, a fork's pull request and a Dependabot
+pull request get no gfx942 lane: the merge queue does not wait for the check, and
+the other two cannot dispatch (a fork's token cannot, and the queue only checks
+out branches of this repository; Dependabot's is read-only). The queue tests a
+branch as it is when its run starts, so a push or dispatch run first checks that
+the branch tip is still the commit it was started for, and skips, saying so, when
+a newer commit has moved it (for a push that commit has a run of its own; a
+dispatch from a branch without one just ends skipped). The queue lane runs the
+release channel once: unlike the Strix lanes, it has no `n-1`/`n-2` SDK-version
+legs on a release-branch push.
 
-vLLM is the effective engine on both; gfx942 (MI300X and MI325X) is the only target
+The `E2E consolidated report (self-hosted)` job decides the gfx942 requirement
+([`gfx942-gate.sh`](../.github/scripts/gfx942-gate.sh)). On a pull request the
+queue lane takes (same repository, not Dependabot), gfx942 counts as passed only
+when the lane passed **with an exported report**: a lane that ran and failed, one
+that exported no report, and one that was skipped or cancelled all fail the check,
+and a skipped lane is never a pass, so the check stays red until the lane has run
+(re-run it once the queue's nightly window has passed, or once the repository
+variable `QUEUE_PR_GATE` is set). On a push or a dispatch, gfx942 is not
+required: a lane that ran and exported no report fails, and a skipped one (the
+branch moved on) does not.
+
+vLLM is the effective engine on the queue lane; gfx942 is the only target
 of a pull request that runs it.
 The Windows pool is the Strix Halo pool (`e2e-gpu-strix-windows` and
 `e2e-wsl`). The Strix Halo
@@ -193,7 +198,6 @@ separate tier flag or tag filter to maintain.
 | Job | Workflow | Platform | Runner labels | GPU declared (`E2E_EXPECT_GPU`) |
 |---|---|---|---|---|
 | `e2e` | `ci.yml` | Mock (no GPU) | GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` | unset |
-| `e2e-gpu` | `e2e-selfhosted.yml` | MI300X (AMD Instinct, bare-metal Linux) | self-hosted `[self-hosted, linux, mi300x]` | `1` |
 | `e2e-gpu-strix-ubuntu` | `e2e-selfhosted.yml` | Strix Halo (gfx1151) on Ubuntu | self-hosted `[self-hosted, linux, devlab-dispatch, strix-halo]` | `1` |
 | `e2e-gpu-strix-windows` | `e2e-selfhosted.yml` | Strix Halo (gfx1151) on Windows 11 | self-hosted `[self-hosted, windows, devlab-dispatch, strix-halo]` | `1` |
 | `e2e-wsl` | `e2e-selfhosted.yml` | Strix Halo (gfx1151) on Ubuntu under WSL2 | self-hosted `[self-hosted, windows, devlab-dispatch, strix-halo]` | `0` |
@@ -202,8 +206,8 @@ On `pull_request` and `merge_group`, `e2e-gpu-strix-ubuntu` is skipped; it still
 runs on `push` and dispatch. Over 7 days 35% of its merge-queue jobs (98 of 281)
 were cancelled at the 45 min cap; the check is not required and the queue does
 not wait for it. On a
-PR the other lanes above run: MI300X (`e2e-gpu`, beside the MI325X queue gate
-`e2e-gpu-queue` described earlier) and the Windows Strix Halo pool.
+PR the other lanes above run: the Windows Strix Halo pool, beside the MI325X
+queue gate `e2e-gpu-queue` described earlier.
 
 The last column is the lane's declaration of whether it has a GPU. On a lane
 that declares `1`, the harness fails before any scenario runs if its capability
@@ -246,9 +250,10 @@ run cap and never ran. Whether a `native`- or `wsl`-labeled runner remains
 registered no longer matters: nothing targets one.
 
 Every label in a `runs-on` must narrow the pool to one kind of hardware. In
-particular the MI300X lane pins `mi300x` rather than `amd-gpu`: `amd-gpu` is
-carried by every AMD GPU runner, Strix Halo included, so it selects a
-mixed-silicon pool. `every_self_hosted_lane_pins_a_hardware_label` in
+particular a lane pins a hardware label such as `strix-halo` (with
+`devlab-dispatch`) rather than `amd-gpu`: `amd-gpu` is carried by AMD GPU runners
+of more than one architecture, so it selects a mixed-silicon pool (it once let
+the MI300X lane land on a Strix Halo host). `every_self_hosted_lane_pins_a_hardware_label` in
 `xtask/src/workflow_contract.rs` enforces this, because the failure is quiet —
 the lane simply passes on the wrong GPU and reports under the label it was
 named for.
@@ -266,45 +271,11 @@ against mistakes, not evasion. The runner is registered to this repository
 alone, so no runner group reaches it. See
 [nightly-on-the-queue.md](nightly-on-the-queue.md).
 
-`e2e-gpu` starts with a stale-run guard (`pull_request` only). Once the job
-has a runner it asks the API for the PR's state and current head. If the PR is
-closed, or its head differs from the event's head sha, it records `stale` and
-skips every remaining step without failing the job, so the MI300X is free
-within seconds. It is a step because a job-level `if` is evaluated before the
-job is queued. The guard only reads (`pull-requests: read`); it holds no write
-token, because the job runs PR code on a persistent runner. A second job,
-`cancel-stale-run`, on a GitHub-hosted runner with no checkout and
-`actions: write`, then cancels the run, which frees the PR's concurrency group
-and stops its other stale lanes. That follows the split this document already
-draws between internal and external contributors: only a same-repo PR is sent a
-cancel, while a fork PR (an external contributor, whose hardware lanes are held
-for approval where the repository setting requires it, with a read-only token) just has `e2e-gpu`
-skip its steps and the rest of its run continue. A failed cancel is tolerated.
-The consolidated report does not count a lane that skipped itself as a missing
-report: the lane uploads an `mi300x-stale-run` marker, which the gfx942 check reads
-as an absent lane. `e2e-report` is gated on `always()`, so it
-still runs after the cancel, but its missing-report check is gated on
-`!cancelled()` and is skipped in a cancelled run. The exemption is therefore for
-runs that are not cancelled: a fork PR (no cancel is sent), or a cancel that
-fails or loses a race with the check. If the PR cannot be read, the job runs as
-before. Only the MI300X lane is guarded: a stale run whose MI300X job already
-finished, or never gets to run, keeps its queued Strix jobs until something else
-cancels them. A consequence: a re-run of an older run, or of a PR's run after it
-merged, cancels itself at this step; to test a specific commit on MI300X, push a
-branch or tag at it and use `workflow_dispatch` on that.
-
-The guard treats any API head that differs from the event's as newer, so a read
-that lags a fresh push can end a current run and, for a same-repo PR, cancel all
-of it, non-blocking lanes included. To recover, re-run the cancelled run from the
-Actions tab ("Re-run all jobs"): by then the API reports the current head, so the
-guard passes. If the PR has moved on or merged since, a re-run would cancel
-itself again; use `workflow_dispatch` on the branch instead.
-
 `e2e` is the blocking, GitHub-hosted mock job: `@requires-gpu` scenarios
 resolve to skip here, and known bugs resolve to xfail from
 `expectations.toml`. It is a required check and must stay green.
 
-The self-hosted jobs (`e2e-gpu`, `e2e-gpu-strix-ubuntu`, `e2e-gpu-strix-windows`,
+The self-hosted jobs (`e2e-gpu-strix-ubuntu`, `e2e-gpu-strix-windows`,
 and `e2e-wsl`) run on AMD GPU systems, so they
 exercise host/GPU detection, engine `detect`/`capabilities`, and live serving
 scenarios that the mock job cannot. The WSL lane declares no usable GPU
@@ -382,10 +353,9 @@ or a `build-and-test` that reached no verdict) `E2E tests` runs no scenario and
 concludes `success`, so this check reports
 success and gates nothing beyond what `E2E tests` does;
 `e2e-selfhosted.yml`'s `e2e-report` covers its self-hosted GPU platforms (a
-pull request runs only the gfx942 (MI325X queue and MI300X self-hosted) and Windows Strix Halo pool lanes among them);
+pull request runs only the gfx942 (MI325X queue) and Windows Strix Halo pool lanes among them);
 `nightly.yml`'s `e2e-report-nightly` covers a strict superset of those
-platforms (it adds MI300X's `e2e-gpu-nightly` and the Strix Halo Ubuntu,
-Windows and WSL2 nightly lanes) with the `@nightly` scenarios included. The
+platforms (it adds the Strix Halo Ubuntu, Windows and WSL2 nightly lanes) with the `@nightly` scenarios included. The
 R9700, MI350P and W7900 nightlies run on the queue, whose lanes the report reads
 separately (next paragraph). Each joins its platforms'
 reports — including partial or failed runs — by scenario id into one HTML report
@@ -468,8 +438,7 @@ publishes an explicit "evidence unavailable" notice when
 `release-readiness-nightly` fails outright, instead of leaving the wiki showing
 a stale verdict with no sign it's stale.
 
-The lane artifacts are named canonically (`e2e-gpu-n-1-report`, `e2e-gpu-n-2-report`,
-`e2e-gpu-report`, `e2e-gpu-selfhosted-report`, `e2e-gpu-strix-ubuntu-n-1-report`,
+The lane artifacts are named canonically (`e2e-gpu-report`, `e2e-gpu-strix-ubuntu-n-1-report`,
 `e2e-gpu-strix-ubuntu-n-2-report`, `e2e-gpu-strix-ubuntu-report`,
 `e2e-gpu-strix-windows-n-1-report`, `e2e-gpu-strix-windows-n-2-report`,
 `e2e-gpu-strix-windows-report`, `e2e-gpu-strix-wsl-n-1-report`,
@@ -496,7 +465,7 @@ self-hosted pool, and on the shared GPU queue's Linux pods
 (`lspci`, `/sys/bus/pci`, and possibly `/sys/class/drm`) describes the whole
 host. What the job can use can be narrower, and shows in what it can read
 through the kernel's compute topology (`/sys/class/kfd/kfd/topology/nodes`)
-and the render nodes (`/dev/dri/renderD*`). On the MI300X lane a job has
+and the render nodes (`/dev/dri/renderD*`). On the retired self-hosted MI300X lane a job had
 seen eight AMD GPUs on the bus but one kernel GPU node and one render
 device; on the MI350P and Radeon R9700 lanes, one kernel GPU node with
 several AMD GPUs on the bus (their exact bus and render-device counts were
@@ -546,7 +515,7 @@ re-express the assertion, do not tag it out or weaken it.
 None of the tables above vary the serve engine as a matrix dimension, because
 no workflow passes an explicit `--engine` or configures a `default_engine`,
 so hardware/OS is what drives the engine the E2E harness expects by default
-(`select_serve_engine` in [`serve_cmd.rs`](../apps/rocm/src/serve_cmd.rs)
+(`select_serve_engine` in [`serve_engine_select.rs`](../apps/rocm/src/serve_engine_select.rs)
 checks explicit/configured overrides first, then the GPU-family preference
 — but only if the model's recipe actually supports that engine — then the
 recipe's own first preferred engine, and finally the platform default).
@@ -577,8 +546,8 @@ otherwise `vllm` is only preferred for the `*-dcgpu` families and
   (Ubuntu, Windows, WSL2) and their nightly counterparts are lemonade-only —
   no matrix value turns a Strix lane into a vLLM lane.
 - gfx942 is the only per-PR target where vLLM is the effective engine, so the
-  per-PR vLLM lanes are the two gfx942 checks: `e2e-gpu-queue` (an MI325X on the
-  queue) and `e2e-gpu` (a self-hosted MI300X).
+  per-PR vLLM lane is the gfx942 check, `e2e-gpu-queue` (an MI325X on the
+  queue).
 - Adding a vLLM lane to the default-engine lanes above means adding hardware
   from a vLLM-eligible family, not adding an `engine:` value to a workflow
   matrix. A scenario that needs a specific engine regardless of host pins it
@@ -589,9 +558,9 @@ otherwise `vllm` is only preferred for the `*-dcgpu` families and
 
 The GPU jobs (in `e2e-selfhosted.yml`) run automatically on `push`,
 `pull_request` (all lanes but `e2e-gpu-strix-ubuntu`), and
-`merge_group` (the Windows Strix Halo and WSL2 lanes only: MI300X and Strix Ubuntu
-are not required for merging and so are skipped in the merge queue rather
-than left queued on limited runner capacity or hung at their cap after its PR
+`merge_group` (the Windows Strix Halo and WSL2 lanes only: the gfx942 queue lane and
+Strix Ubuntu are not required for merging and so are skipped in the merge queue rather
+than left queued on limited capacity or hung at their cap after its PR
 has merged) when the workflow's own `changes` job's
 `serve` path filter is `true`. That job classifies paths
 through the [classify-changes](../.github/actions/classify-changes/action.yml)
@@ -600,13 +569,13 @@ definition of each category. A new push to a pull request
 cancels that PR's older run; push, `merge_group` and manual runs each get a
 group of their own, so none is cancelled or replaced by another. The heavy
 `@merge-queue` serves therefore no longer run on gfx942, the only per-PR vLLM
-target (`e2e-gpu-queue` and `e2e-gpu`): they run only on the Windows Strix Halo and WSL2 lanes (both set
+target (`e2e-gpu-queue`): they run only on the Windows Strix Halo and WSL2 lanes (both set
 `E2E_MERGE_QUEUE` for `merge_group`), and the only vLLM serve
 before a change lands is the per-PR canary (`serve-05`), which runs when the
-`serve` filter matches. **The merge queue has no native Linux GPU lane**: MI300X
-and Strix Ubuntu both skip `merge_group`, so it runs only Windows Strix and
+`serve` filter matches. **The merge queue has no Linux GPU lane**: the gfx942
+queue lane and Strix Ubuntu both skip `merge_group`, so it runs only Windows Strix and
 WSL2. `push` fires on `main` and on any `release/**` branch, so pushing to a
-release branch runs the full self-hosted matrix (all four lanes) ahead of
+release branch runs every lane (the gfx942 queue lane and the three Strix lanes; only the Strix lanes expand the `sdk_version` matrix below) ahead of
 cutting the `v*` tag that `release.yml` builds/publishes from — this is the
 release-candidate regression gate; `pull_request` fires against any base
 branch. Merging or closing a pull request also starts a run (`closed` is a
@@ -614,9 +583,7 @@ listed `pull_request` activity type) that joins that PR's group and runs only a
 no-op job, so it supersedes the PR's earlier run and frees runners where the
 cancel completes. A run whose job is still queued for a runner may not finish
 cancelling, so it can keep its place in the queue until the runner picks the
-job up. For a same-repo PR whose MI300X job is that one, its stale-run guard
-(see Platforms) ends the job as its first step and a hosted job cancels the run;
-the Strix lanes carry no guard.
+job up; no lane carries a stale-run guard to end itself.
 
 On a release-branch push, every self-hosted GPU job additionally expands into
 a `strategy.matrix.sdk_version` of `[current, n-1, n-2]` (ROCMAI-430) — three
@@ -650,7 +617,7 @@ plus broad-dependency safety nets), **not** a blanket `**/*.rs`. So a Rust chang
 that cannot affect serving — e.g. a dashboard-only or unrelated-crate PR — skips
 the heavy GPU matrix, while compile coverage for every crate still runs on
 `ci.yml`'s always-on build/test lanes. Off `pull_request` (push/merge_group) the
-filter is forced `true`, so the full matrix (minus MI300X and Strix Ubuntu
+filter is forced `true`, so the full matrix (minus the gfx942 queue lane and Strix Ubuntu
 in the merge queue) always runs there. It is also forced `true` on a pull
 request that changes a file that neither a category of the action nor its
 `inert` list (files no gated job reads, such as the issue templates) names, so
@@ -670,9 +637,9 @@ compensating for the hosted gate).
 They can also be triggered manually via `e2e-selfhosted.yml`'s
 `workflow_dispatch`, independent of the `serve` gate, with these inputs:
 
-- `platform` (choice: `all`, `app-dev-gpu`, `strix-ubuntu`, `strix-windows`,
-  `strix-wsl`) — which self-hosted job(s) to run. `app-dev-gpu`
-  maps to `e2e-gpu`, `strix-ubuntu` to `e2e-gpu-strix-ubuntu`, `strix-windows` to
+- `platform` (choice: `all`, `gfx942-queue`, `strix-ubuntu`, `strix-windows`,
+  `strix-wsl`) — which job(s) to run. `gfx942-queue`
+  maps to `e2e-gpu-queue`, `strix-ubuntu` to `e2e-gpu-strix-ubuntu`, `strix-windows` to
   `e2e-gpu-strix-windows`, and `strix-wsl` to `e2e-wsl`. (The mock lane has its own `platform` input on `ci.yml`; it
   is not part of this workflow.)
 - `name_filter` (string) — a scenario-name regex forwarded to the cucumber
@@ -686,7 +653,7 @@ They can also be triggered manually via `e2e-selfhosted.yml`'s
 Dispatch the GPU lanes with, e.g.:
 
 ```bash
-gh workflow run e2e-selfhosted.yml --ref <ref> -f platform=app-dev-gpu
+gh workflow run e2e-selfhosted.yml --ref <ref> -f platform=gfx942-queue
 ```
 
 ## Nightly lanes that never get a runner
@@ -745,9 +712,8 @@ from `main`, so a `skip_build` dispatch from `main` still updates the wiki.
 A lane added to `nightly.yml` must be added to the `LANES` list of
 `e2e-lanes-settled`;
 `nightly_report_reads_lanes_through_the_queue_deadline_job` fails until it is,
-and also fails if a job waits on a lane directly. The per-PR workflow uses
-the same settle script for its MI300X self-hosted lane only (`e2e-gpu-settled`);
-its other lanes stay in the report's `needs`.
+and also fails if a job waits on a lane directly. The per-PR workflow does not
+use the settle script: its lanes stay in the report's `needs`.
 
 ## The shared pre-warmed runtime
 
@@ -844,7 +810,7 @@ into the runtime manifest, so a tree that is moved after installation leaves eve
 serve pointing at a path that no longer exists.
 
 This replaced an existence-only guard that never reinstalled, which had frozen both
-MI300X runners on a 16-day-old runtime and left drift from a fresh install untested
+MI300X runners (since retired) on a 16-day-old runtime and left drift from a fresh install untested
 (`EAI-8057`). The decision logic lives in `xtask` rather than the workflows because
 the pre-warm block is duplicated across multiple jobs in two shells;
 [`xtask/src/e2e_prewarm.rs`](../xtask/src/e2e_prewarm.rs) carries unit tests for each freshness verdict, and the
@@ -882,7 +848,7 @@ Two failures of the pre-warm's installs are not the lane's failure:
 
 ## Blocking vs. non-blocking
 
-The self-hosted jobs — `e2e-gpu`, `e2e-gpu-strix-ubuntu`,
+The self-hosted jobs — `e2e-gpu-strix-ubuntu`,
 `e2e-gpu-strix-windows`, and `e2e-wsl` — all run with
 check names that are absent from branch protection's required-status-check
 list (see below), so a hardware failure never gates a PR merge no matter how
@@ -890,9 +856,8 @@ it reports. They run with `continue-on-error: false`, so a real
 regression shows red instead of always green. Their results also surface in
 the self-hosted consolidated report for visibility. A lane that ran but uploaded
 no report (it died before writing its results) fails the consolidated report
-job, naming the lane, rather than silently dropping out of the grid (a lane that
-skipped itself as stale is the exception, and the two gfx942 lanes of a pull
-request are decided together by `mi300x-gate.sh`, see above); on a
+job, naming the lane, rather than silently dropping out of the grid (the gfx942
+queue lane is decided by `gfx942-gate.sh`, see above); on a
 `continue-on-error: true` lane that is the only red signal for such a failure.
 The nightly report job applies the same check to every nightly lane.
 
@@ -945,9 +910,9 @@ does not dispatch self-hosted-runner jobs from an external fork's
 against branches and PRs within the repository (and on `workflow_dispatch`,
 which requires write access to trigger), unless a maintainer approves a fork
 run (see below). A same-repo PR's token can be granted write scopes, and only the
-GitHub-hosted `cancel-stale-run` job holds one (`actions: write`) in
-`e2e-selfhosted.yml`; the self-hosted jobs, which run PR code, hold read scopes
-only. Whether GitHub requires approval for every fork run or only a first-time
+GitHub-hosted queue lane `e2e-gpu-queue` holds one (`actions: write`, to dispatch
+the queue run) in `e2e-selfhosted.yml`; the self-hosted jobs, which run PR code,
+hold read scopes only. Whether GitHub requires approval for every fork run or only a first-time
 contributor's is a repository setting, not something these workflows control.
 
 That holds for every self-hosted runner here, and so does its limit: approval

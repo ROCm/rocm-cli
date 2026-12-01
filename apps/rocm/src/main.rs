@@ -65,6 +65,7 @@ mod runtime_uninstall;
 mod runtimes_cmd;
 mod serve_cmd;
 mod serve_device_probe;
+mod serve_engine_select;
 mod serve_port;
 mod serve_progress;
 mod serve_recipe;
