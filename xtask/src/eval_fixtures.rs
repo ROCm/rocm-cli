@@ -109,6 +109,10 @@ struct Evals {
 struct Eval {
     id: String,
     prompt: String,
+    /// Which dataset file declared this evaluation. Not in the JSON: it is set
+    /// as each file is parsed, so a problem can name the file to open.
+    #[serde(skip)]
+    source: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -450,9 +454,8 @@ fn dataset_problems(root: &Path, cases: &[Case]) -> Result<Vec<String>> {
         let head = case.symptom.split(':').next().unwrap_or_default().trim();
         if head.is_empty() || !eval.prompt.contains(head) {
             problems.push(format!(
-                "the symptom {head:?} of the case {:?} does not appear in its prompt in the \
-                 eval dataset",
-                case.id
+                "the symptom {head:?} of the case {:?} does not appear in its prompt in {}",
+                case.id, eval.source
             ));
         }
     }
@@ -468,21 +471,26 @@ fn load_evaluations(root: &Path) -> Result<Vec<Eval>> {
     let required = root.join(EVALS_FILE);
     let text = fs::read_to_string(&required)
         .with_context(|| format!("failed to read {}", required.display()))?;
-    let mut evaluations = parse_dataset(&required, &text)?;
+    let mut evaluations = parse_dataset(&required, &text, EVALS_FILE)?;
     let optional = root.join(EXTENDED_EVALS_FILE);
     if optional.exists() {
         let text = fs::read_to_string(&optional)
             .with_context(|| format!("failed to read {}", optional.display()))?;
-        evaluations.extend(parse_dataset(&optional, &text)?);
+        evaluations.extend(parse_dataset(&optional, &text, EXTENDED_EVALS_FILE)?);
     }
     Ok(evaluations)
 }
 
-/// The evaluations one dataset file declares.
-fn parse_dataset(path: &Path, text: &str) -> Result<Vec<Eval>> {
+/// The evaluations one dataset file declares, each tagged with `source` so a
+/// problem can name the file that holds the case.
+fn parse_dataset(path: &Path, text: &str, source: &'static str) -> Result<Vec<Eval>> {
     let evals: Evals = serde_json::from_str(text)
         .with_context(|| format!("{} is not a valid eval dataset", path.display()))?;
-    Ok(evals.evaluations)
+    Ok(evals
+        .evaluations
+        .into_iter()
+        .map(|eval| Eval { source, ..eval })
+        .collect())
 }
 
 /// Directories under the fixtures directory that no case owns.
@@ -766,16 +774,18 @@ mod tests {
         let (_tmp, root) = scratch();
         let text = fs::read_to_string(root.join(EXTENDED_EVALS_FILE)).expect("extended dataset");
         let extended: Evals = serde_json::from_str(&text).expect("parse");
-        let parked = extended
-            .evaluations
-            .first()
-            .expect("an extended evaluation");
+        // Any parked case that owns a replay exercises the lookup; pinning the
+        // first one would fail for an unrelated reason if the dataset were
+        // reordered or that case lost its recording.
+        let replays = cases(&root);
         assert!(
-            cases(&root).iter().any(|case| case.id == parked.id),
-            "expected the parked case {:?} to own a replay",
-            parked.id
+            extended
+                .evaluations
+                .iter()
+                .any(|eval| replays.iter().any(|case| case.id == eval.id)),
+            "no parked case owns a replay, so this test would pass vacuously"
         );
-        let problems = dataset_problems(&root, &cases(&root)).expect("problems");
+        let problems = dataset_problems(&root, &replays).expect("problems");
         assert!(problems.is_empty(), "{problems:?}");
     }
 
@@ -1306,7 +1316,41 @@ mod tests {
             verify(&root).expect_err("a drifted prompt must fail")
         );
         assert!(
-            message.contains("does not appear in its prompt"),
+            message.contains(&format!("does not appear in its prompt in {EVALS_FILE}")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_symptom_mismatch_names_the_dataset_that_declares_the_case() {
+        // Which of the two files to open, as the sibling "neither declares this
+        // id" message already says.
+        let (_tmp, root) = scratch();
+        generate(&root).expect("generate");
+        let path = root.join(EXTENDED_EVALS_FILE);
+        let mut dataset: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read extended"))
+                .expect("parse");
+        for eval in dataset["evaluations"]
+            .as_array_mut()
+            .expect("evaluations")
+            .iter_mut()
+        {
+            eval["prompt"] = serde_json::Value::from("a prompt carrying no symptom");
+        }
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&dataset).expect("serialise"),
+        )
+        .expect("write extended");
+        let message = format!(
+            "{:#}",
+            verify(&root).expect_err("a drifted prompt must fail")
+        );
+        assert!(
+            message.contains(&format!(
+                "does not appear in its prompt in {EXTENDED_EVALS_FILE}"
+            )),
             "{message}"
         );
     }

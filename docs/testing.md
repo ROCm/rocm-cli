@@ -7504,9 +7504,14 @@ To add a case, add an entry to
 [`evals/fixtures/cases.json`](../skills/rocm-doctor/evals/fixtures/cases.json) (the
 case id, `current` or `older`, the error text the agent would pass as the symptom,
 and optionally a `host` and an `apply` fix id, which must be `fix-4-render-group` and matched
-by the replayed diagnosis), run the command above, and add the case to
-[`evals/evals.json`](../skills/rocm-doctor/evals/evals.json) with the same id. The
-check also fails when a case id is not an id in `evals.json`, or when the part of the
+by the replayed diagnosis), run the command above, and add the case with the same id to
+one of the two eval datasets:
+[`evals/evals.json`](../skills/rocm-doctor/evals/evals.json), which the `amd/skills`
+catalog grades, or
+[`evals/extended_evals.json`](../skills/rocm-doctor/evals/extended_evals.json), which it
+does not. A new case belongs in `evals.json` unless it is being kept out of the graded
+run on purpose; see [Skill quality](skill-quality.md). The check accepts an id declared
+in either file and fails when neither declares it, or when the part of the
 symptom before its first `:` does not appear in that case's prompt, because the hook
 finds a replay by id and a recording for a different question grades nothing. A
 directory that no case owns fails the check, and the command never deletes one:
@@ -7533,8 +7538,9 @@ in its prompt. The older- and current-CLI prompts used to say "on Linux", and on
 Windows host the agent answered that its own machine is Windows and declined to run the
 CLI at all, so the recorded replies never printed. A case that cannot pass on a Windows
 host, because its catalog entries apply on Linux and WSL2 only or because the command
-it expects depends on the shell, says so in its `note` in
-[`evals.json`](../skills/rocm-doctor/evals/evals.json).
+it expects depends on the shell, says so in its `note` in whichever dataset declares
+it, [`evals.json`](../skills/rocm-doctor/evals/evals.json) or
+[`extended_evals.json`](../skills/rocm-doctor/evals/extended_evals.json).
 
 A real `rocm` on the machine can answer before the stub. The agent's shell does not
 always keep the stub first on `PATH`, so a machine that has a `rocm` installed (a
