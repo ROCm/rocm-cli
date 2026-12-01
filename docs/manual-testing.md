@@ -2002,8 +2002,8 @@ rocm diagnose --symptom '<the line, unedited>' --engine vllm
 ```
 
 Expected result: the first line names the engine. On Linux and WSL it reads
-`Engine: vllm (named with --engine; every non-blank line of the symptom was
-read as vllm's).` and the vLLM out-of-memory cause follows. The line says how
+`Engine: vllm (named with --engine; the entries that read it took the symptom
+as vllm's without looking for vllm in it).` and the vLLM out-of-memory cause follows. The line says how
 the symptom was read, not that anything matched: with an unrelated paste (a
 plain Python traceback) it is the same line and no vLLM cause follows. On native
 Windows it reads `Engine: vllm (named with --engine; no entry for vllm exists

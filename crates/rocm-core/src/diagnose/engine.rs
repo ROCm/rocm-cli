@@ -1781,8 +1781,8 @@ mod tests {
         // catalog reads it, but nothing for vLLM is in the paste. The line says
         // how the symptom was read, which is still true, and claims no match --
         // and the report holds no vLLM cause beside it.
-        let read_line = "Engine: vllm (named with --engine; every non-blank line of the symptom \
-                         was read as vllm's).";
+        let read_line = "Engine: vllm (named with --engine; the entries that read it took the \
+                         symptom as vllm's without looking for vllm in it).";
         for (label, paste) in [
             (
                 "unrelated paste",

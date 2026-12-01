@@ -1006,8 +1006,8 @@ async fn assert_text_says_matched_as_vllm(world: &mut E2eWorld) {
     assert_eq!(
         named.lines().next(),
         Some(
-            "Engine: vllm (named with --engine; every non-blank line of the symptom was \
-             read as vllm's)."
+            "Engine: vllm (named with --engine; the entries that read it took the symptom \
+             as vllm's without looking for vllm in it)."
         ),
         "the text report must open by naming the engine it took the symptom as:\n{named}"
     );
@@ -1030,8 +1030,8 @@ async fn assert_text_says_read_as_vllm_without_a_match(world: &mut E2eWorld) {
     assert_eq!(
         named.lines().next(),
         Some(
-            "Engine: vllm (named with --engine; every non-blank line of the symptom was \
-             read as vllm's)."
+            "Engine: vllm (named with --engine; the entries that read it took the symptom \
+             as vllm's without looking for vllm in it)."
         ),
         "the text report must open by saying how it read the symptom:\n{named}"
     );
@@ -1396,6 +1396,13 @@ fn find_matched<'a>(
 
 #[then("no vLLM startup OOM is reported")]
 async fn assert_no_vllm_oom_reported(world: &mut E2eWorld) {
+    assert_no_cause_reported(world, "fix-16-vllm-oom", "another engine's OOM");
+}
+
+/// Asserts that diagnose exited 0 and that `fix_id` is not among the causes it
+/// matched. `what` names the other failure the scenario feeds in, which must not
+/// be attributed to vLLM. The counterpart of [`assert_established_cause`].
+fn assert_no_cause_reported(world: &E2eWorld, fix_id: &str, what: &str) {
     assert_eq!(
         world.cli_rc,
         Some(0),
@@ -1407,10 +1414,10 @@ async fn assert_no_vllm_oom_reported(world: &mut E2eWorld) {
         .and_then(serde_json::Value::as_array)
         .unwrap_or_else(|| panic!("report must carry a `matched` array:\n{output}"));
     assert!(
-        !matched.iter().any(|diagnosis| {
-            diagnosis.get("id").and_then(serde_json::Value::as_str) == Some("fix-16-vllm-oom")
-        }),
-        "another engine's OOM must not be attributed to vLLM:\n{output}"
+        !matched
+            .iter()
+            .any(|d| d.get("id").and_then(serde_json::Value::as_str) == Some(fix_id)),
+        "{what} must not be attributed to vLLM ({fix_id}):\n{output}"
     );
 }
 
@@ -1600,36 +1607,35 @@ async fn assert_gpu_memory_fault_fix_is_printable_here(world: &mut E2eWorld) {
     // crates/rocm-core/src/diagnose/engine.rs and the fix-24 `FixRecipe` in
     // crates/rocm-core/src/fix/catalog.rs), and a value read back from either
     // copy would pass whatever number both were changed to.
+    // In the `commands` array, not anywhere in the fix: the same line also
+    // sits in `verify`, and a plan whose actionable list lost it would still
+    // contain it there.
+    let commands = fix
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("the fix must carry a `commands` array:\n{output}"));
     assert!(
-        fix.to_string().contains(GPU_MEMORY_FAULT_PLAN_COMMAND),
-        "the diagnosis must hand over `{GPU_MEMORY_FAULT_PLAN_COMMAND}`:\n{output}"
+        commands
+            .iter()
+            .any(|c| c.as_str() == Some(GPU_MEMORY_FAULT_PLAN_COMMAND)),
+        "the diagnosis must hand over `{GPU_MEMORY_FAULT_PLAN_COMMAND}` among its commands:\n{output}"
     );
     // And the plan `rocm fix` then prints, which is the one the user is told to
-    // apply with, must be the same command.
+    // apply with, must carry the same command under `Commands:`, the block
+    // `assert_plan_says_which_shell_each_step_runs_in` reads the same way.
     let fix_output = assert_fix_is_printable_here(world, &fix_id);
     assert!(
-        fix_output.contains(GPU_MEMORY_FAULT_PLAN_COMMAND),
-        "`rocm fix {fix_id}` must print `{GPU_MEMORY_FAULT_PLAN_COMMAND}`:\n{fix_output}"
+        printed_commands(&fix_output).contains(&GPU_MEMORY_FAULT_PLAN_COMMAND),
+        "`rocm fix {fix_id}` must print `{GPU_MEMORY_FAULT_PLAN_COMMAND}` under `Commands:`:\n{fix_output}"
     );
 }
 
 #[then("no vLLM GPU memory fault is reported")]
 async fn assert_no_gpu_memory_fault_reported(world: &mut E2eWorld) {
-    assert_eq!(
-        world.cli_rc,
-        Some(0),
-        "diagnose should exit 0 (it is a query)"
-    );
-    let (report, output) = parsed_diagnosis(world);
-    let matched = report
-        .get("matched")
-        .and_then(serde_json::Value::as_array)
-        .unwrap_or_else(|| panic!("report must carry a `matched` array:\n{output}"));
-    assert!(
-        !matched.iter().any(|diagnosis| {
-            diagnosis.get("id").and_then(serde_json::Value::as_str) == Some(GPU_MEMORY_FAULT_FIX_ID)
-        }),
-        "another program's GPU fault must not be attributed to vLLM:\n{output}"
+    assert_no_cause_reported(
+        world,
+        GPU_MEMORY_FAULT_FIX_ID,
+        "another program's GPU fault",
     );
 }
 
@@ -1679,18 +1685,24 @@ fn assert_established_cause(world: &E2eWorld, fix_id: &str, what: &str) {
     );
 }
 
-#[then("the printed plan says which shell each step runs in")]
-async fn assert_plan_says_which_shell_each_step_runs_in(world: &mut E2eWorld) {
-    let output = world.cli_output.as_ref().expect("no fix preview output");
-    // The rendered block is a `Commands:` header followed by one `  $ <line>`
-    // per entry; `map_while` stops at the first line that is not one of those,
-    // which is the `Flags:` row underneath.
-    let commands: Vec<&str> = output
+/// The command lines of the `Commands:` block of a printed plan.
+///
+/// The rendered block is a `Commands:` header followed by one `  $ <line>` per
+/// entry; `map_while` stops at the first line that is not one of those, which is
+/// the `Flags:` row underneath, so a line under `Verify:` is never returned.
+fn printed_commands(output: &str) -> Vec<&str> {
+    output
         .lines()
         .skip_while(|line| !line.starts_with("Commands:"))
         .skip(1)
         .map_while(|line| line.strip_prefix("  $ "))
-        .collect();
+        .collect()
+}
+
+#[then("the printed plan says which shell each step runs in")]
+async fn assert_plan_says_which_shell_each_step_runs_in(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no fix preview output");
+    let commands = printed_commands(output);
     assert!(
         !commands.is_empty(),
         "the preview printed no command block at all:\n{output}"

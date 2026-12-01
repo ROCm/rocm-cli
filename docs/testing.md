@@ -6133,13 +6133,14 @@ test runs `diagnose_with_engine` with an accented path, a box-drawing
 character and an emoji, and fails if the escaping is dropped.
 
 The text report (not `--json`) opens with a line naming the engine. Where an
-entry on the examined platform reads it, the line says every non-blank line of
-the symptom was read as that engine's; that is how it was read, not a claim
-that anything matched, so an unrelated or empty paste gets the same line and no
-vLLM cause. Where no entry on the examined platform reads that engine, the line
-says the flag
-changed nothing; that is native Windows today, and a platform the catalog does
-not cover. The answer comes from `reads_engine_here` in
+entry on the examined platform reads it, the line says the entries that read
+it took the symptom as that engine's without looking for the engine in it
+(`fix-16-vllm-oom` counts every non-blank line as vLLM's, and
+`fix-24-vllm-gpu-memory-fault` drops its requirement that the text name vLLM);
+that is how it was read, not a claim that anything matched, so an unrelated or
+empty paste gets the same line and no vLLM cause. Where no entry on the examined
+platform reads that engine, the line says the flag changed nothing; that is
+native Windows today, and a platform the catalog does not cover. The answer comes from `reads_engine_here` in
 [catalog.rs](../crates/rocm-core/src/diagnose/catalog.rs), which reads the same
 `CHECKERS` table and platform family the checks run from, so the line follows
 the catalog rather than a list of operating systems. The answer is not
