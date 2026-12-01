@@ -577,14 +577,23 @@ mod tests {
     #[test]
     fn discovered_model_replaces_placeholder_when_none_configured() {
         // The 404 regression: no explicit model → the served id must be adopted.
-        let out = with_discovered_model(
-            placeholder_config(),
-            None,
-            Some("Qwen/Qwen2.5-1.5B-Instruct".to_string()),
-        );
+        let before = placeholder_config();
+        assert!(!before.model_named, "premise: the stand-in is unnamed");
+        let out =
+            with_discovered_model(before, None, Some("Qwen/Qwen2.5-1.5B-Instruct".to_string()));
         assert_eq!(out.model, "Qwen/Qwen2.5-1.5B-Instruct");
+        // Adopting the id must also set the flag the config carries, or the
+        // model assertion above passes while the config still reports that
+        // nothing named this model.
+        assert!(out.model_named, "an adopted served id counts as named");
     }
 
+    /// The flag is deliberately not asserted here. Reaching this branch with a
+    /// flag that is already false needs a config no caller builds — an explicit
+    /// model always arrives named — and the two realistic fixtures cover it
+    /// anyway: `failed_discovery_keeps_placeholder` catches the flag being
+    /// written where no model is, and `configured_endpoint_preserves_explicit_model`
+    /// catches a named model being unmarked.
     #[test]
     fn explicit_model_is_never_overridden() {
         let mut cfg = placeholder_config();
@@ -597,6 +606,10 @@ mod tests {
     fn failed_discovery_keeps_placeholder() {
         let out = with_discovered_model(placeholder_config(), None, None);
         assert_eq!(out.model, crate::llm::DEFAULT_CHAT_MODEL);
+        assert!(
+            !out.model_named,
+            "a failed discovery leaves the stand-in unnamed"
+        );
     }
 
     /// One-shot HTTP server on an ephemeral loopback port that answers a single
@@ -689,6 +702,9 @@ mod tests {
         let cfg = crate::llm::detected_llm_config(&base, None);
         let out = discover_configured_chat_model(cfg, None, true).await;
         assert_eq!(out.model, "served-model-id");
+        // Through the real `/v1/models` fetch: the config the caller returns
+        // carries the flag too, not only the id.
+        assert!(out.model_named, "an adopted served id counts as named");
     }
 
     /// Matrix (configured URL + explicit model + reachable): discovery must not
@@ -700,18 +716,36 @@ mod tests {
         let cfg = crate::llm::detected_llm_config(&base, Some("user-model"));
         let out = discover_configured_chat_model(cfg, Some("user-model"), true).await;
         assert_eq!(out.model, "user-model");
+        // The realistic explicit-model state — the flag arrives true — so this
+        // catches the early return clearing it, which the unnamed fixtures
+        // above cannot see.
+        assert!(out.model_named, "a model the user named stays named");
     }
 
-    /// Matrix (configured URL + no model + unreachable): fail honestly — the
-    /// configured endpoint is never swapped and no `/v1/models` fetch is even
-    /// attempted (`probe_ok == false` gates it out, so startup pays no fetch
-    /// timeout). base_url and the placeholder model are left untouched.
+    /// Matrix (configured URL + no model + probe says unreachable): fail
+    /// honestly — the endpoint is never swapped and no `/v1/models` fetch is
+    /// attempted, so startup pays no fetch timeout. base_url and the
+    /// placeholder model are left untouched, and the placeholder stays unnamed.
+    ///
+    /// The server here is deliberately LIVE while `probe_ok` is `false`, which
+    /// production reaches only when the TCP handshake does not complete inside
+    /// `probe_endpoint`'s 300 ms `crate::llm::PROBE_TIMEOUT` (a lossy or
+    /// high-latency link, or a full accept backlog) or the URL does not
+    /// resolve. It is chosen because a dead port cannot tell "never probed"
+    /// from "probed in vain" — both yield nothing — so it would hold whatever
+    /// the gate did. Against a server that *would* answer, the placeholder
+    /// surviving is only possible if the gate stopped the fetch.
     #[tokio::test]
     async fn configured_endpoint_unreachable_is_never_replaced() {
-        let cfg = crate::llm::detected_llm_config("http://127.0.0.1:9/v1", None);
+        let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
+        let cfg = crate::llm::detected_llm_config(&base, None);
         let out = discover_configured_chat_model(cfg.clone(), None, false).await;
         assert_eq!(out.base_url, cfg.base_url);
         assert_eq!(out.model, crate::llm::DEFAULT_CHAT_MODEL);
+        assert!(
+            !out.model_named,
+            "an endpoint the probe called unreachable names no model"
+        );
     }
 
     /// EAI-7347: startup now reuses `detect_local_chat` (the same detection the
@@ -734,6 +768,11 @@ mod tests {
             .await
             .expect("local server detected");
         assert_eq!(cfg.base_url, PROBED);
+        // Port 1 answers nothing, so the listing fetch finds no id and the
+        // stand-in goes on the wire. Marking it named here is what the flag
+        // exists to prevent, and nothing else in the suite covers this path.
+        assert_eq!(cfg.model, crate::llm::DEFAULT_CHAT_MODEL);
+        assert!(!cfg.model_named, "a stand-in nobody named is not named");
     }
 
     #[test]

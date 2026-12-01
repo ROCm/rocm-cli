@@ -144,16 +144,19 @@ impl ChatRuntime {
             // default. `chat_llm` stays `None` and the Chat tab is never drawn here.
             None
         } else if args.chat_mock {
-            state.set_chat_config(
-                Some(crate::llm::LlmConfig {
-                    base_url: "mock://offline-demo".to_string(),
-                    model: "mock-agent".to_string(),
-                    model_named: true,
-                    api_key: None,
-                    auth_header: None,
-                }),
-                true,
-            );
+            let mock_cfg = crate::llm::LlmConfig {
+                base_url: "mock://offline-demo".to_string(),
+                model: "mock-agent".to_string(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            };
+            // The transcript title comes from the agent, not from this config
+            // (`sync_active_model` → `transcript_title`), so the agent below is
+            // given this config's own model rather than a second literal beside
+            // it that could drift from it.
+            let mock_model = mock_cfg.model.clone();
+            state.set_chat_config(Some(mock_cfg), true);
             Some(std::sync::Arc::new(
                 crate::agent::MockAgentClient::with_tool_call_and_approval_trigger(
                     "GPU-2 is running hot: 87% util, 71°C, drawing 250 W (90 GB/192 GB VRAM).",
@@ -174,10 +177,7 @@ impl ChatRuntime {
                     },
                     chat_tx.clone(),
                 )
-                // Must match the mock config's model above: the chat tab titles
-                // itself from the agent, so a different id here shows the demo
-                // talking to a model its own endpoint line never mentions.
-                .with_model("mock-agent"),
+                .with_model(mock_model),
             ) as SharedAgent)
         } else {
             // An endpoint we launched ourselves (managed-services registry) takes
