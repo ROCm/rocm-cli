@@ -79,8 +79,8 @@ queue lane takes (same repository, not Dependabot), gfx942 counts as passed only
 when the lane passed **with an exported report**: a lane that ran and failed, one
 that exported no report, and one that was skipped or cancelled all fail the check,
 and a skipped lane is never a pass, so the check stays red until the lane has run
-(re-run it once the queue's nightly window has passed, or once the repository
-variable `QUEUE_PR_GATE` is set). On a push or a dispatch, gfx942 is not
+(re-run it once the repository variable `QUEUE_PR_GATE` is set; a run the queue
+refused fails the lane, whatever the hour). On a push or a dispatch, gfx942 is not
 required: a lane that ran and exported no report fails, and a skipped one (the
 branch moved on) does not.
 
