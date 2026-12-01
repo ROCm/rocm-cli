@@ -72,6 +72,12 @@
 //!   (the WSL lane's `apt-get update` loop, for one) leaves no trace in the API
 //!   and is not counted.
 //!
+//! Three of these rules rest on facts about GitHub and the workflows that no
+//! test here covers: that a re-entering pull request gets a new head commit,
+//! that a retry loop inside a step leaves no trace in the API, and which lanes
+//! admit `merge_group` (each lane's `if:` in [`GPU_WORKFLOW`]). Every other
+//! rule names the test that holds it.
+//!
 //! The computation, [`summarize`], is a pure function over the fetched runs and
 //! jobs, so its tests need no network.
 
@@ -1023,6 +1029,30 @@ mod tests {
                 .iter()
                 .any(|c| c == "repos/o/r/actions/runs/11/jobs?filter=all&per_page=100")
         );
+    }
+
+    /// Without `--repo`, every endpoint names the repository with the literal
+    /// `{owner}/{repo}` placeholders, which `gh api` fills from the current
+    /// checkout or `GH_REPO` (`gh api --help`).
+    #[test]
+    fn without_repo_every_endpoint_asks_gh_for_the_current_repository() {
+        let calls = std::sync::Mutex::new(Vec::new());
+        let api = |endpoint: &str, jq: &str| -> Result<String> {
+            calls.lock().unwrap().push(endpoint.to_owned());
+            over_target_api(endpoint, jq)
+        };
+        let args = Args {
+            days: 30,
+            repo: None,
+            json: false,
+        };
+        run_with(&args, 1_795_734_000, api, &mut Vec::new()).unwrap();
+        let calls = calls.into_inner().unwrap();
+        // Both run listings and the jobs of both GPU runs.
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        for call in &calls {
+            assert!(call.starts_with("repos/{owner}/{repo}/actions/"), "{call}");
+        }
     }
 
     #[test]
