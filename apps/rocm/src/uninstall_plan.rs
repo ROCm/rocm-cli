@@ -419,8 +419,10 @@ fn real_location_of_non_dir(path: &Path, canonicalize: Canonicalize<'_>) -> Opti
 
 /// Whether `dir` carries the marker as a regular file of its own. A link named
 /// like the marker is not one: anything that can plant a link there could
-/// point it at any file, and ROCm CLI only ever writes a plain file.
-fn is_root_marker(dir: &Path) -> bool {
+/// point it at any file, and ROCm CLI only ever writes a plain file. The SDK
+/// install's venv rebuild (`therock/venv.rs`'s `venv_folder_state`) takes the
+/// marker as proof the same way, through this function.
+pub(crate) fn is_root_marker(dir: &Path) -> bool {
     fs::symlink_metadata(dir.join(rocm_core::ROCM_CLI_ROOT_MARKER))
         .is_ok_and(|meta| meta.file_type().is_file())
 }
