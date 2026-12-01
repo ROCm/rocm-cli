@@ -40,6 +40,42 @@ pub(crate) const COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED: &str = "Neither opti
 /// for the user to read. The `\$` keeps the anchor literal in sh, bash and fish.
 pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "^($(stat -c %G /dev/kfd 2>/dev/null)|render|video)\$" && ls -l /dev/kfd && rocminfo | head -n 5"#;
 
+/// The placeholder fix-9's lines carry for the discrete GPU's index, which only
+/// the user can name (`--device-index`).
+pub(crate) const DGPU_INDEX: &str = "<dGPU-index>";
+/// fix-9's lines, each shared verbatim by this recipe, the `Fix` that
+/// `diagnose/host.rs`'s `check_9_igpu_dgpu_collision` builds, and the runner
+/// (`run_hip_visible_devices` in `fix/runners.rs`), so the three show the same
+/// query and the same change. The runner puts the index it was given in place
+/// of [`DGPU_INDEX`] with [`with_device_index`].
+pub(crate) const IGPU_QUERY_LINUX: &str = "rocminfo | grep -E 'Agent |Marketing|gfx'";
+/// See [`IGPU_QUERY_LINUX`].
+pub(crate) const IGPU_QUERY_WINDOWS: &str =
+    "& \"$env:HIP_PATH\\bin\\hipInfo.exe\" | Select-String \"device#|Name|gcnArchName\"";
+/// See [`IGPU_QUERY_LINUX`].
+pub(crate) const IGPU_PIN_LINUX: &str = "export HIP_VISIBLE_DEVICES=<dGPU-index>";
+/// See [`IGPU_QUERY_LINUX`].
+pub(crate) const IGPU_PIN_WINDOWS: &str = "setx HIP_VISIBLE_DEVICES <dGPU-index>";
+/// fix-9's verify line. It reads the variable the change persisted, in a new
+/// shell, rather than setting an index of its own.
+pub(crate) const IGPU_VERIFY: &str =
+    "python -c \"import torch; print(torch.cuda.device_count(), torch.cuda.get_device_name(0))\"";
+
+/// `line` with [`DGPU_INDEX`] replaced by `index`.
+pub(crate) fn with_device_index(line: &str, index: i64) -> String {
+    line.replace(DGPU_INDEX, &index.to_string())
+}
+
+/// The line fix-6 puts `bin_dir` on `PATH` with, on Linux and WSL: the line
+/// `run_path_export_linux` in `fix/runners.rs` appends to the shell rc file, and
+/// the line `diagnose/host.rs`'s `check_6_path_missing` prints. The recipe's
+/// `echo` line is this one for `/opt/rocm/bin`, held by
+/// `the_path_fix_plan_diagnose_prints_is_the_one_fix_appends`. Quoted, so a
+/// directory with a space in it stays one `PATH` entry.
+pub(crate) fn path_export_line(bin_dir: &str) -> String {
+    format!("export PATH=\"{bin_dir}:$PATH\"")
+}
+
 /// One operating system a recipe applies on, and what it does there.
 ///
 /// Scope and class are held together rather than in two parallel lists because
@@ -160,8 +196,13 @@ impl FixRecipe {
     /// it does not apply here at all — callers reach the OS gate in [`apply`]
     /// before the class is ever acted on, and understating is the safe default.
     pub(super) fn class_here(&self) -> FixClass {
-        self.platform(current_os())
-            .map_or(FixClass::PrintOnly, |p| p.class)
+        self.class_on_os(current_os())
+    }
+
+    /// What this recipe does on the platform `os`, [`FixClass::PrintOnly`] when it
+    /// does not apply there (the same understatement as [`Self::class_here`]).
+    pub(super) fn class_on_os(&self, os: &str) -> FixClass {
+        self.platform(os).map_or(FixClass::PrintOnly, |p| p.class)
     }
 
     /// The operating systems this applies on, in catalog order.
@@ -269,8 +310,16 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: RENDER_GROUP_ID,
         title: "Add user to render/video groups",
-        rationale: "The current user can't open /dev/kfd because they aren't in the render group. Adding the user is the safe, standard fix.",
-        commands: &["sudo usermod -a -G render,video \"$USER\""],
+        rationale: "The current user can't open /dev/kfd because they aren't in the group that owns it. Adding the user is the safe, standard fix.",
+        // The groups are the host's, so the line names them with a
+        // placeholder. `rocm diagnose` prints the resolved line and the runner
+        // its `Will run:` line, both from `fix/render_group.rs`.
+        commands: &[
+            "# <kfd-group> is the group that owns /dev/kfd, or render when that group has no name.",
+            "# video follows when it is another group. Only groups this host has are named, and",
+            "# `rocm fix` prints the line it runs as `Will run:`.",
+            "sudo usermod -a -G <kfd-group>,video \"$USER\"",
+        ],
         needs_sudo: true,
         needs_reboot: false,
         needs_relogin: true,
@@ -396,17 +445,17 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         title: "Hide the iGPU with HIP_VISIBLE_DEVICES",
         rationale: "Both an APU iGPU and a discrete AMD GPU are visible. Pin the runtime to the dGPU so the iGPU doesn't destabilise it.",
         commands: &[
-            "# Linux:",
-            "rocminfo | grep -E 'Agent |Marketing|gfx'   # find the dGPU index",
-            "export HIP_VISIBLE_DEVICES=<dGPU-index>",
-            "# Windows:",
-            "& \"$env:HIP_PATH\\bin\\hipInfo.exe\" | Select-String \"device#|Name\"",
-            "setx HIP_VISIBLE_DEVICES <dGPU-index>",
+            "# Linux (find the dGPU index, then pin it):",
+            IGPU_QUERY_LINUX,
+            IGPU_PIN_LINUX,
+            "# Windows (find the dGPU index, then pin it):",
+            IGPU_QUERY_WINDOWS,
+            IGPU_PIN_WINDOWS,
         ],
         needs_sudo: false,
         needs_reboot: false,
         needs_relogin: false,
-        verify: "python -c \"import torch; print(torch.cuda.device_count(), torch.cuda.get_device_name(0))\"",
+        verify: IGPU_VERIFY,
         verify_linux: None,
         notes: &[
             "Pass --device-index N to persist the env var; without it, this fix only prints the rocminfo / hipInfo query so you can identify N.",
@@ -838,7 +887,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-19-shm-too-small",
         title: "Raise the shared memory allowance",
-        rationale: "A serving workload needs gigabytes of /dev/shm; a container gives it 64 MB by default, and WSL2 ships the same default. When the allowance runs out the workload crashes without the message ever naming shared memory -- a data-loader worker killed by a bus error, or a failed write to a temporary file -- so there is no route from what the user sees back to the cause.",
+        rationale: "A serving workload needs gigabytes of /dev/shm; a container gives it 64 MB by default. WSL2 normally gives /dev/shm half the VM's memory, but it can still be short there inside a container, in a VM given little memory, or after a remount. When the allowance runs out the workload crashes without the message ever naming shared memory -- a data-loader worker killed by a bus error, or a failed write to a temporary file -- so there is no route from what the user sees back to the cause.",
         // Two situations, one cause. A running container cannot be resized, so
         // the container case is a restart rather than a command that changes
         // this machine; the host case is a remount plus the fstab line that
@@ -864,7 +913,8 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         ],
         doc_url: None,
         // Not `PRINT_ON_LINUX`: the size of a tmpfs has nothing to do with the
-        // amdgpu module, and WSL2 ships the same 64 MB default a container does.
+        // amdgpu module, and a WSL2 distro can be short of it too: inside a
+        // container, in a VM given little memory, or after a remount.
         // Print-only on both because every remedy above needs sudo.
         applies_on: PRINT_ON_LINUX_AND_WSL,
         runner: None,
@@ -1165,14 +1215,38 @@ pub(crate) fn recipe_verify_notes_and_run_commands(
     })
 }
 
+/// Test-only: the ids of the recipes that act on the machine somewhere, that
+/// is, are [`FixClass::Auto`] or [`FixClass::NeedsArgument`] on at least one
+/// platform, in catalog order.
+#[cfg(test)]
+pub(crate) fn acting_fix_ids() -> Vec<&'static str> {
+    RECIPES
+        .iter()
+        .filter(|r| {
+            r.applies_on
+                .iter()
+                .any(|p| matches!(p.class, FixClass::Auto | FixClass::NeedsArgument))
+        })
+        .map(|r| r.fix_id)
+        .collect()
+}
+
 /// Test-only: the Linux and WSL verify line of a recipe, when it has one.
 #[cfg(test)]
 pub(crate) fn recipe_linux_verify(fix_id: &str) -> Option<&'static str> {
     find_recipe(fix_id).and_then(|recipe| recipe.verify_linux)
 }
 
+/// Test-only: the rationale `rocm fix <fix_id>` prints, when the recipe exists.
+/// Lets a checker's tests hold the printed reason to the behaviour they pin.
+#[cfg(test)]
+pub(crate) fn recipe_rationale(fix_id: &str) -> Option<&'static str> {
+    find_recipe(fix_id).map(|recipe| recipe.rationale)
+}
+
 /// What one Windows shell did with a line typed into it.
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 pub(crate) struct ShellRun {
     pub shell: &'static str,
     pub success: bool,
@@ -1195,7 +1269,8 @@ pub(crate) struct ShellRun {
 /// session's path, which lists the PowerShell 7 modules first. 5.1 then picks
 /// the PSReadLine built for 7, cannot load it, and writes "Cannot load PSReadline
 /// module" to stderr, which the tests below treat as a failure of the line.
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 pub(crate) fn run_typed_in_powershell(text: &str, env: &[(&str, Option<&str>)]) -> ShellRun {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -1224,7 +1299,8 @@ pub(crate) fn run_typed_in_powershell(text: &str, env: &[(&str, Option<&str>)]) 
 
 /// Runs `line` the way a user would type it into cmd (`cmd /C`, with the line
 /// passed unquoted and unescaped). `env` is as for [`run_typed_in_powershell`].
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 pub(crate) fn run_typed_in_cmd(line: &str, env: &[(&str, Option<&str>)]) -> ShellRun {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -1250,7 +1326,8 @@ pub(crate) fn run_typed_in_cmd(line: &str, env: &[(&str, Option<&str>)]) -> Shel
 }
 
 /// Runs one printed line in cmd and in Windows PowerShell, in that order.
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 pub(crate) fn run_typed_in_cmd_and_powershell(
     line: &str,
     env: &[(&str, Option<&str>)],
@@ -1261,7 +1338,8 @@ pub(crate) fn run_typed_in_cmd_and_powershell(
     ]
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 fn shell_run(shell: &'static str, out: std::process::Output) -> ShellRun {
     ShellRun {
         shell,
@@ -2479,7 +2557,8 @@ mod tests {
         // apply() returns 1 only when a platform's class is Auto and the recipe
         // has no runner (`Plan::MissingRunner`). `a_recipe_that_acts_has_a_runner`
         // keeps that impossible; assert the reachability argument here so
-        // reference.md's row 1 is accounted for rather than silently untested.
+        // the manifest's `internal` exit code is accounted for rather than
+        // silently untested.
         assert!(
             RECIPES.iter().all(|r| {
                 !r.applies_on.iter().any(|p| p.class.applies_itself()) || r.runner.is_some()

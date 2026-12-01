@@ -18,6 +18,21 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The command that re-extracts the Lemonade runtime tree and reinstalls the best
+/// llama.cpp backend, as every message advising it prints it. A macro so that a
+/// constant message can be built with `concat!`; elsewhere use
+/// [`REINSTALL_LEMONADE_COMMAND`]. Defined before the modules so they can use it.
+macro_rules! reinstall_lemonade_command {
+    () => {
+        "rocm engines install lemonade --reinstall"
+    };
+}
+
+/// `reinstall_lemonade_command!` as a `&str`: the one place the recovery
+/// command is spelled, so the messages that name it cannot drift apart.
+pub(crate) const REINSTALL_LEMONADE_COMMAND: &str = reinstall_lemonade_command!();
+
+mod alignment_record;
 mod archive_cache;
 mod archive_extract;
 /// Shared archive generator and filesystem oracle for the extraction property
@@ -26,6 +41,7 @@ mod archive_extract;
 #[path = "../../../crates/rocm-core/src/archive_props.rs"]
 mod archive_props;
 mod backend_alignment;
+mod context_size;
 mod device_policy;
 mod direct_llama;
 mod footprint;
@@ -562,7 +578,7 @@ fn launch_service(mut request: LaunchRequest) -> Result<LaunchResponse> {
     let serve_request = launch_serve_request(&request, &state_path, &log_path);
     let current_exe =
         std::env::current_exe().context("failed to discover current Lemonade engine binary")?;
-    let args = crate::process::serve_http_command_args(&serve_request);
+    let args = crate::process::serve_http_command_args(&serve_request)?;
     crate::state::write_running_state(
         &serve_request,
         &runtime,
@@ -910,14 +926,23 @@ mod tests {
     use super::*;
 
     /// Characterization: health and chat read the served name from the persisted
-    /// state. This holds with or without this change (`healthcheck_service_at`
-    /// already preferred `canonical_model_id`), so it guards the reading, not the
-    /// writing; `router_state_keeps_requested_text_and_records_router_name` covers
-    /// what a router serve persists.
+    /// state. That part holds with or without the device-row fold
+    /// (`healthcheck_service_at` already preferred `canonical_model_id`), so it
+    /// guards the reading, not the writing;
+    /// `router_state_keeps_requested_text_and_records_router_name` covers what a
+    /// router serve persists. The same run also pins the backend word the health
+    /// answer's `device` leads with for each route's recorded `backend_requested`,
+    /// which does depend on the fold in `device_policy::reported_device`.
     #[test]
     fn health_and_chat_read_the_served_name_from_the_persisted_state() {
         use crate::test_http::{Reply, spawn_fixture};
-        for (tag, served_name) in [("router", "Qwen3-0.6B-GGUF"), ("direct", "qwen-smoke")] {
+        // `backend_requested` as each route records it: the router writes the
+        // Lemonade backend word, the direct route the `bin/llamacpp/<dir>` its
+        // packaged llama-server runs from (`router_serve.rs`, `direct_llama.rs`).
+        for (tag, served_name, recorded_backend, reported_backend) in [
+            ("router", "Qwen3-0.6B-GGUF", "vulkan", "vulkan"),
+            ("direct", "qwen-smoke", "rocm-stable", "rocm"),
+        ] {
             let expected = served_name.to_owned();
             let (port, server) = spawn_fixture(Duration::from_secs(5), move |recorded| {
                 let chat = recorded.method == "POST";
@@ -926,7 +951,7 @@ mod tests {
                     body: if chat {
                         json!({"choices": [{"message": {"content": "ok"}}]})
                     } else {
-                        json!({"all_models_loaded": [{"model_name": expected, "recipe_options": {"llamacpp_backend": "vulkan"}}]})
+                        json!({"all_models_loaded": [{"model_name": expected, "recipe_options": {"llamacpp_backend": recorded_backend}}]})
                     }
                     .to_string(),
                     last: chat,
@@ -981,7 +1006,7 @@ mod tests {
             }
             crate::state::merge_json_state(
                 &request.state_path,
-                &json!({"backend_requested": "vulkan"}),
+                &json!({"backend_requested": recorded_backend}),
             )
             .unwrap();
             let response = healthcheck_service_at(&request.state_path).unwrap();
@@ -997,6 +1022,16 @@ mod tests {
                 .to_owned();
             let state = crate::state::read_service_state(&request.state_path).unwrap();
             assert_eq!(response.status, "ready");
+            // The message and the state together: the row leads with the backend
+            // family, while the state still holds the directory that
+            // `assert_simple_model_served_directly` (serve-58) reads.
+            assert_eq!(
+                response.device.split_whitespace().next(),
+                Some(reported_backend),
+                "{tag}: {}",
+                response.device
+            );
+            assert_eq!(state["backend_requested"], recorded_backend);
             assert_eq!(state["model_ref"], "qwen-smoke");
             assert_eq!(chat_model, served_name);
             assert_eq!(state["canonical_model_id"], served_name);
@@ -1046,7 +1081,7 @@ mod tests {
             );
             assert_eq!(serve.model_ref, resolved.canonical_model_id, "{requested}");
             // The wrapper process is started with that same identity.
-            let args = crate::process::serve_http_command_args(&serve);
+            let args = crate::process::serve_http_command_args(&serve).unwrap();
             assert_eq!(args[2], reported, "{args:?}");
         }
     }
@@ -1097,6 +1132,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn write_registry(manifest: &install::LemonadeInstallManifest) {
+        write_registry_with_labels(manifest, &["reasoning"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_registry_with_labels(manifest: &install::LemonadeInstallManifest, labels: &[&str]) {
         let resources = manifest.runtime_dir.join("resources");
         std::fs::create_dir_all(&resources).unwrap();
         std::fs::write(
@@ -1107,7 +1147,7 @@ mod tests {
                     "checkpoint": "owner/serve-test-repo:Q4_0",
                     "suggested": true,
                     "size": 0.38,
-                    "labels": ["reasoning"]
+                    "labels": labels
                 }
             })
             .to_string(),
@@ -1266,6 +1306,50 @@ mod tests {
         assert_eq!(state["model_ref"], "qwen-smoke");
         assert_eq!(state["canonical_model_id"], "qwen-smoke");
         assert_eq!(state["status"], "stopped");
+    }
+
+    /// The pinned 2026.44.1 catalog labels its small chat models `chat`. A serve
+    /// of such a name must take the direct route, not start the router; the
+    /// recorded load method says which one served.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_registered_name_labelled_chat_is_served_directly_through_serve_http() {
+        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let manifest = fake_runtime::manifest(dir, 0, None);
+        write_registry_with_labels(&manifest, &["chat", "reasoning"]);
+        install_fake_llama_server(&manifest, "#!/bin/sh\nexit 0\n");
+        let gguf = dir.join(
+            "cache/huggingface/hub/models--owner--serve-test-repo/snapshots/rev/model-Q4_0.gguf",
+        );
+        std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
+        std::fs::write(&gguf, b"gguf").unwrap();
+        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+            let chat = recorded.method == "POST";
+            Reply {
+                status: 200,
+                body: if chat {
+                    json!({"choices": [{"message": {"content": "ok"}}]})
+                } else {
+                    json!({"data": [{"id": "Qwen3-0.6B-GGUF"}]})
+                }
+                .to_string(),
+                last: chat,
+            }
+        });
+        let mut request = fake_request(dir, "Qwen3-0.6B-GGUF");
+        request.port = port;
+        let context = fake_context(dir, manifest);
+        serve_http_resolving(request.clone(), |_| Ok(context)).unwrap();
+        server.join().unwrap();
+
+        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        assert_eq!(
+            state["load_response"]["method"], "lemonade-packaged-llama-server",
+            "{state}"
+        );
+        assert_eq!(state["backend_mode"], "lemonade-packaged-llama-server");
     }
 
     #[cfg(target_os = "linux")]

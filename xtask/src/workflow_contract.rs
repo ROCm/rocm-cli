@@ -16,7 +16,7 @@
 //! `concurrency.group`, then assert on those extracted values.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
@@ -1116,9 +1116,11 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
     /// adopted by an edit to this repository, which CI then exercises.
     #[test]
     fn no_workflow_runs_on_the_moving_ubuntu_latest_label() {
-        let workflows = all_workflows();
+        let workflows = all_workflows_and_actions();
         assert!(
-            workflows.iter().any(|(name, _)| name == "ci.yml"),
+            workflows
+                .iter()
+                .any(|(name, _)| name == ".github/workflows/ci.yml"),
             "expected ci.yml among the workflows (directory scan sanity check)"
         );
         for (name, text) in workflows {
@@ -1912,7 +1914,7 @@ jobs:
                 .filter(|l| !l.starts_with('#') && !l.is_empty())
                 .collect::<Vec<_>>(),
             ["stale: ${{ steps.stale.outputs.stale }}"],
-            "e2e-gpu must publish exactly the guard's `stale` output for `e2e-report`"
+            "e2e-gpu must publish exactly the guard's `stale` output for `cancel-stale-run`"
         );
 
         let steps = job_steps(block).expect("e2e-gpu has steps");
@@ -1972,6 +1974,12 @@ jobs:
                 cond == format!(
                     "always() && steps.stale.outputs.stale != 'true' && matrix.sdk_version == '{leg}'"
                 )
+            } else if name == "Record that this run skipped itself as stale"
+                || name == "Upload the stale-run marker"
+            {
+                // The marker steps run only for a stale run, the opposite gate:
+                // they tell `e2e-report`, which cannot read this job's output.
+                cond == "always() && steps.stale.outputs.stale == 'true'"
             } else {
                 cond == STALE_RUN_GATE.strip_prefix("if: ").unwrap()
             };
@@ -2361,6 +2369,9 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
 
     const REPORT_CHECK_STEP: &str = "- name: Check every lane that ran uploaded its report";
 
+    /// The per-PR workflow's gfx942 lanes: the queue lane and the self-hosted one.
+    const MI300X_LANES: &[&str] = &["e2e-gpu", "e2e-gpu-queue"];
+
     /// A step block, found by its exact `- name:` line, including that line.
     fn named_step(block: &str, name_line: &str) -> String {
         let lines: Vec<&str> = block.lines().collect();
@@ -2486,9 +2497,20 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
                     .filter(|job| job_block(text, job).contains("gh workflow run queue-pr-run.yml"))
                     .map(|job| (job, String::from("the queue"))),
             );
+            // The per-PR workflow's MI300X lanes are decided together by
+            // `.github/scripts/mi300x-gate.sh` (the queue lane OR the self-hosted
+            // one), so a missing report from one is not an error while the other
+            // passed: they are not in LANE_REPORTS (see
+            // `mi300x_requirement_is_met_by_the_queue_or_the_self_hosted_lane`).
+            let gated: &[&str] = if workflow == "e2e-selfhosted.yml" {
+                MI300X_LANES
+            } else {
+                &[]
+            };
             let expected: Vec<String> = job_ids(text)
                 .iter()
                 .filter(|job| lanes.iter().any(|(lane, _)| lane == *job))
+                .filter(|job| !gated.contains(&job.as_str()))
                 .map(|job| format!("{job}={}", uploaded_report_artifact(workflow, text, job)))
                 .collect();
             // Read from the step itself, so a LANE_REPORTS left elsewhere in the
@@ -2506,6 +2528,11 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
             let reads_lanes_through_needs = workflow != "nightly.yml";
             if reads_lanes_through_needs {
                 for (job, _) in &lanes {
+                    // `e2e-gpu` is read through `e2e-gpu-settled` instead, so a
+                    // lane queued on a pool with no runner cannot hold the report.
+                    if job == "e2e-gpu" && workflow == "e2e-selfhosted.yml" {
+                        continue;
+                    }
                     assert!(
                         block.lines().any(|line| line.trim() == format!("- {job}")),
                         "{workflow} `{report_job}` must list `{job}` under needs, or the \
@@ -2565,6 +2592,502 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         // races other threads' spawns (see `rocm_core::fake_executable`; its own
         // tests cover the helper, and the report-check tests run this stub).
         rocm_core::fake_executable::write_fake_executable(stub, body).expect("plant gh stub");
+    }
+
+    /// The job-level `if:` condition, flattened across folded (`>-`)
+    /// continuation lines so a clause split over several lines cannot hide.
+    ///
+    /// Scoped to the indent-4 key, so a step-level `if:` (indent 8) can never
+    /// be mistaken for the job's own gate.
+    fn job_if(block: &str) -> String {
+        let start = block
+            .lines()
+            .position(|line| indent_of(line) == 4 && line.trim_start().starts_with("if:"))
+            .expect("job declares a job-level `if:`");
+        let scoped = block.lines().skip(start).collect::<Vec<_>>().join("\n");
+        let value = flattened_values(&scoped, "if")
+            .into_iter()
+            .next()
+            .expect("job-level `if:` has an extractable value");
+        // Drop the block-scalar indicator (`>-`, `|`, …) the folded form opens
+        // with, so the condition reads the same however it was spelled.
+        value
+            .trim_start_matches(['>', '|', '-', '+'])
+            .trim()
+            .to_owned()
+    }
+
+    const E2E_VERDICT_STEP: &str = "- name: Require the required E2E tests job to have passed";
+
+    /// The consolidated report job's verdict step, found by its exact name.
+    fn e2e_verdict_step() -> String {
+        let ci = read_workflow("ci.yml");
+        named_step(job_block(&ci, "e2e-report"), E2E_VERDICT_STEP)
+    }
+
+    /// The job name the verdict step reads, from the step's own `env:`.
+    fn e2e_verdict_required_job(step: &str) -> String {
+        step.lines()
+            .find_map(|line| line.trim().strip_prefix("REQUIRED_JOB:"))
+            .expect("the verdict step names the job it reads in `REQUIRED_JOB`")
+            .trim()
+            .to_owned()
+    }
+
+    /// `E2E consolidated report` is a required merge check named after the
+    /// `E2E tests` lane, so it has to be produced whenever that lane is and it
+    /// has to carry the verdict of the lane's REQUIRED leg. Both halves failed
+    /// silently before: a job-level `heavy` clause skipped the job on a light
+    /// pull request (branch protection counts a skipped required check as
+    /// satisfied), and rendering the HTML succeeded when every scenario failed.
+    ///
+    /// The verdict is deliberately not `needs.e2e.result`: `e2e` is a matrix
+    /// over two Ubuntu images, the result aggregates both, and only the
+    /// 24.04 leg (`E2E tests`) is a required check. Reading the aggregate would
+    /// make the 26.04 leg block merges through this check.
+    #[test]
+    fn consolidated_e2e_report_cannot_be_skipped_and_carries_the_required_legs_verdict() {
+        let ci = read_workflow("ci.yml");
+        let lane = job_block(&ci, "e2e");
+        let report = job_block(&ci, "e2e-report");
+        let condition = job_if(report);
+
+        assert!(
+            !condition.contains("heavy"),
+            "e2e-report's job-level `if:` is `{condition}`, which gates on the `heavy` path \
+             filter: on a PR that matches no heavy path the job is SKIPPED, and branch \
+             protection treats a skipped required check as satisfied, so the check silently \
+             stops gating anything. Mirror the `e2e` job's condition instead and decide what \
+             work happens at the step level."
+        );
+        assert_eq!(
+            condition,
+            job_if(lane),
+            "e2e-report's job-level `if:` must mirror the `e2e` job's exactly, so the two are \
+             produced and skipped as a pair; a clause on one side only skips a required check"
+        );
+        assert!(
+            condition.contains("always()"),
+            "e2e-report's job-level `if:` is `{condition}`, which lacks `always()`: without it \
+             a failed `E2E tests` lane skips the report entirely, and those are the runs \
+             worth rendering"
+        );
+        assert!(
+            report.lines().any(|line| line.trim() == "- e2e"),
+            "e2e-report must list `e2e` under needs: the verdict reads that job's conclusion \
+             from the API, which is only final once the job has finished"
+        );
+        // Every job the condition reads must be listed under `needs:`. A
+        // `needs.<job>` of a job that is not a need is not available, the
+        // condition can never be true, and the job is skipped on every run,
+        // which branch protection counts as satisfied.
+        for referenced in condition
+            .split("needs.")
+            .skip(1)
+            .filter_map(|rest| rest.split('.').next())
+        {
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.trim() == format!("- {referenced}")),
+                "e2e-report's job-level `if:` reads `needs.{referenced}`, so `{referenced}` must \
+                 be listed under needs: otherwise the condition can never be true and the \
+                 REQUIRED check is skipped on every run"
+            );
+        }
+        // The exact set, not mere presence: job-level permissions replace the
+        // workflow-wide set, so `contents: read` is repeated for checkout, the
+        // verdict step's job listing needs `actions: read`, and nothing may be
+        // added (a write scope would sit next to a job that runs repository code).
+        assert_eq!(
+            job_mapping(report, "permissions"),
+            BTreeMap::from([
+                ("actions".to_owned(), "read".to_owned()),
+                ("contents".to_owned(), "read".to_owned()),
+            ]),
+            "e2e-report's permissions must be exactly `actions: read` (the verdict step lists \
+             the run's jobs) and `contents: read` (checkout)"
+        );
+        assert_eq!(
+            job_mapping(lane, "outputs").get("ran").map(String::as_str),
+            Some("${{ steps.gate.outputs.run }}"),
+            "the `e2e` job must publish its gate decision as `ran`; the report's download \
+             and render steps read it"
+        );
+
+        // The verdict is the LAST step, so the report is still rendered for a
+        // failing run, and it reads the required job rather than the aggregate.
+        let steps: Vec<&str> = report
+            .lines()
+            .filter(|line| indent_of(line) == 6 && line.trim_start().starts_with("- "))
+            .collect();
+        assert_eq!(
+            steps.last().map(|line| line.trim()),
+            Some(E2E_VERDICT_STEP),
+            "the verdict step must be the report job's last step"
+        );
+        // Every step that builds the report is gated on `ran`: when the lane's
+        // gate decides not to run (a pull request touching no heavy path, a
+        // `clippy` that did not succeed) it executes nothing, so an ungated
+        // `cargo xtask e2e-report` (no checkout) or download would fail this
+        // REQUIRED check where `E2E tests` itself passes. The condition is
+        // compared EXACTLY: `always() || ran` or `ran || true` would contain the
+        // gate and still run the step. The verdict step is the one that must NOT
+        // be gated on it, or a lane that ran nothing could never be judged.
+        let ran_gate = "needs.e2e.outputs.ran == 'true'";
+        let mut blocks: Vec<Vec<&str>> = Vec::new();
+        for line in report.lines().skip_while(|l| l.trim() != "steps:") {
+            if indent_of(line) == 6 && line.trim_start().starts_with("- ") {
+                blocks.push(Vec::new());
+            }
+            if let Some(block) = blocks.last_mut() {
+                block.push(line);
+            }
+        }
+        let verdict_block = blocks.pop().expect("the report job has steps");
+        let step_if = |block: &[&str]| -> Option<String> {
+            block.iter().find_map(|line| {
+                (indent_of(line) == 8)
+                    .then(|| line.trim().strip_prefix("if:").map(|v| v.trim().to_owned()))
+                    .flatten()
+            })
+        };
+        assert!(
+            blocks.len() >= 5,
+            "expected the checkout, toolchain, download, render and upload steps before the \
+             verdict, found {}",
+            blocks.len()
+        );
+        let gated = [ran_gate.to_owned(), format!("always() && {ran_gate}")];
+        for block in &blocks {
+            let condition = step_if(block);
+            assert!(
+                condition.as_ref().is_some_and(|c| gated.contains(c)),
+                "every report-building step of e2e-report must be gated on exactly \
+                 `{ran_gate}` (optionally behind `always() &&`), the `e2e` job's `ran` \
+                 output: when the lane's gate decides not to run it executes nothing, so an \
+                 ungated step runs without artifacts or a checkout and fails this required \
+                 check. This step's `if:` is {condition:?}:\n{}",
+                block.join("\n")
+            );
+        }
+        assert!(
+            step_if(&verdict_block).is_some_and(|c| !c.contains("ran")),
+            "the verdict step must not be gated on `ran`: it is what judges a lane that ran \
+             nothing"
+        );
+        let step = e2e_verdict_step();
+        let step_lines: Vec<&str> = step.lines().map(str::trim).collect();
+        for required in [
+            "if: ${{ !cancelled() }}",
+            "GH_TOKEN: ${{ github.token }}",
+            "RAN: ${{ needs.e2e.outputs.ran }}",
+        ] {
+            assert!(
+                step_lines.contains(&required),
+                "the verdict step must carry `{required}`:\n{step}"
+            );
+        }
+        assert!(
+            !step.contains("needs.e2e.result"),
+            "the verdict must not read `needs.e2e.result`: it aggregates the non-required \
+             ubuntu-26.04 leg too, which would make that leg block merges:\n{step}"
+        );
+
+        // A failing verdict must fail the check: neither the job nor the step
+        // may swallow it.
+        for line in report.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            assert!(
+                !line.contains("continue-on-error"),
+                "e2e-report must not carry `continue-on-error`: it would turn a failing \
+                 verdict into a pass: `{}`",
+                line.trim()
+            );
+        }
+
+        // The producer/consumer pair: the name the verdict looks for must be the
+        // name the required 24.04 leg reports under, or the step fails closed on
+        // every run (or, if loosened, reads the wrong leg). The whole expression
+        // is compared, so the 26.04 arm cannot also produce the bare name: two
+        // jobs would then match and the verdict would fail every run.
+        let required = e2e_verdict_required_job(&step);
+        let name_line = lane
+            .lines()
+            .find(|line| indent_of(line) == 4 && line.trim_start().starts_with("name:"))
+            .expect("the `e2e` job has a name");
+        assert_eq!(
+            name_line.trim(),
+            format!(
+                "name: ${{{{ matrix.os == 'ubuntu-24.04' && '{required}' || \
+                 format('{required} ({{0}})', matrix.os) }}}}"
+            ),
+            "REQUIRED_JOB (`{required}`) must be the bare name the `e2e` job gives its \
+             ubuntu-24.04 leg and only that leg; the other leg is `{required} (<os>)`"
+        );
+    }
+
+    /// Run the verdict step's real script under `bash -e`, as a `run:` step
+    /// does, with a stub `gh` that records its arguments and answers each call
+    /// as `outcomes` says (the last outcome repeats), and `ran` as the `e2e`
+    /// job's `ran` output. An outcome is `ok` (print `listing`, exit 0), `fail`
+    /// (exit 1 like an API outage) or `partial` (print `listing`, then exit 1,
+    /// as `--paginate` does when a later page fails). Returns the exit code,
+    /// everything the script logged, and the arguments of each `gh` call, one
+    /// string per call.
+    #[cfg(unix)]
+    fn run_e2e_verdict_sequence(
+        listing: &str,
+        outcomes: &[&str],
+        ran: &str,
+    ) -> (i32, String, Vec<String>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = dir.path().join("verdict.sh");
+        let calls = dir.path().join("calls");
+        let listing_path = dir.path().join("jobs.json");
+        let step = e2e_verdict_step();
+        std::fs::write(
+            &script,
+            dedent(&run_block(&step).expect("the verdict step has a `run: |` block"))
+                .expect("the verdict step's script is not empty"),
+        )
+        .expect("write script");
+        std::fs::write(&listing_path, listing).expect("write listing");
+        // The nth call reads the nth word of OUTCOMES, or the last one.
+        let body = "#!/bin/sh\n\
+            echo \"$*\" >> \"$CALLS\"\n\
+            n=$(wc -l < \"$CALLS\" | tr -d ' ')\n\
+            outcome=$(printf '%s\\n' $OUTCOMES | sed -n \"${n}p\")\n\
+            [ -n \"$outcome\" ] || outcome=$(printf '%s\\n' $OUTCOMES | tail -n 1)\n\
+            case \"$outcome\" in\n\
+              ok) cat \"$LISTING\" ;;\n\
+              partial) cat \"$LISTING\"; echo 'HTTP 502' >&2; exit 1 ;;\n\
+              *) echo 'HTTP 502' >&2; exit 1 ;;\n\
+            esac\n";
+        rocm_core::fake_executable::write_fake_executable(&dir.path().join("gh"), body)
+            .expect("plant gh stub");
+
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("bash")
+            .arg("-e")
+            .arg(&script)
+            .env("PATH", path)
+            .env("CALLS", &calls)
+            .env("LISTING", &listing_path)
+            .env("OUTCOMES", outcomes.join(" "))
+            .env("REQUIRED_JOB", e2e_verdict_required_job(&step))
+            .env("RAN", ran)
+            .env("RETRY_DELAY_SECS", "0")
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("GITHUB_RUN_ID", "1")
+            .output()
+            .expect("running the verdict script");
+        let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
+        log.push_str(&String::from_utf8_lossy(&out.stderr));
+        let made = std::fs::read_to_string(&calls)
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        (
+            out.status
+                .code()
+                .expect("verdict exited with a status code"),
+            log,
+            made,
+        )
+    }
+
+    /// As [`run_e2e_verdict_sequence`] for the two steady cases: every call
+    /// prints `listing`, or (when it is `None`) every call fails.
+    #[cfg(unix)]
+    fn run_e2e_verdict(listing: Option<&str>, ran: &str) -> (i32, String, Vec<String>) {
+        match listing {
+            Some(text) => run_e2e_verdict_sequence(text, &["ok"], ran),
+            None => run_e2e_verdict_sequence("", &["fail"], ran),
+        }
+    }
+
+    /// One page of the run's job list, as `gh api` prints it.
+    #[cfg(unix)]
+    fn jobs_page(jobs: &[(&str, Option<&str>)]) -> String {
+        let jobs: Vec<serde_json::Value> = jobs
+            .iter()
+            .map(|(name, conclusion)| serde_json::json!({ "name": name, "conclusion": conclusion }))
+            .collect();
+        serde_json::json!({ "total_count": jobs.len(), "jobs": jobs }).to_string()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn e2e_verdict_follows_the_required_leg_and_fails_closed() {
+        // The contract test above pins the step's inputs; this runs its logic,
+        // so a verdict that never fails (or always does) cannot pass for one.
+        if !jq_available_or_skip("e2e_verdict_follows_the_required_leg_and_fails_closed") {
+            return;
+        }
+        let step = e2e_verdict_step();
+        let required = e2e_verdict_required_job(&step);
+        let other_leg = format!("{required} (ubuntu-26.04)");
+        let other = other_leg.as_str();
+
+        // Every verdict states its reason, so a pass and a failure cannot be
+        // told apart by the exit code alone.
+        let verdict = |listing: Option<&str>, code: i32, said: &str| {
+            let (got, log, _) = run_e2e_verdict(listing, "true");
+            assert_eq!(got, code, "wanted exit {code} saying `{said}`; got:\n{log}");
+            assert!(log.contains(said), "wanted `{said}` in:\n{log}");
+        };
+
+        // The required leg decides, whatever the other leg did.
+        verdict(
+            Some(&jobs_page(&[
+                (&required, Some("success")),
+                (other, Some("success")),
+            ])),
+            0,
+            "concluded success",
+        );
+        verdict(
+            Some(&jobs_page(&[
+                (&required, Some("success")),
+                (other, Some("failure")),
+            ])),
+            0,
+            "concluded success",
+        );
+        verdict(
+            Some(&jobs_page(&[
+                (&required, Some("failure")),
+                (other, Some("success")),
+            ])),
+            1,
+            "concluded 'failure'",
+        );
+        // Anything but a success is a failure, including a job that has not
+        // concluded or never ran.
+        for conclusion in [Some("cancelled"), Some("skipped"), Some("timed_out"), None] {
+            let shown = conclusion.unwrap_or("none");
+            verdict(
+                Some(&jobs_page(&[(&required, conclusion)])),
+                1,
+                &format!("concluded '{shown}'"),
+            );
+        }
+        // The job list is paginated: `gh api --paginate` prints one document per
+        // page, and the required job can be on any of them.
+        let paged = format!(
+            "{}\n{}",
+            jobs_page(&[("build-and-test", Some("success"))]),
+            jobs_page(&[(&required, Some("success"))])
+        );
+        verdict(Some(&paged), 0, "concluded success");
+        let paged_failure = format!(
+            "{}\n{}",
+            jobs_page(&[("build-and-test", Some("success"))]),
+            jobs_page(&[(&required, Some("failure"))])
+        );
+        verdict(Some(&paged_failure), 1, "concluded 'failure'");
+
+        // Fail CLOSED where no verdict can be established.
+        verdict(
+            Some(&jobs_page(&[
+                (other, Some("success")),
+                ("clippy", Some("success")),
+            ])),
+            1,
+            "expected exactly one job named",
+        );
+        verdict(
+            Some(&jobs_page(&[
+                (&required, Some("success")),
+                (&required, Some("success")),
+            ])),
+            1,
+            "expected exactly one job named",
+        );
+        verdict(Some(&jobs_page(&[])), 1, "expected exactly one job named");
+        verdict(
+            Some("<html>not json</html>"),
+            1,
+            "could not read this run's job list",
+        );
+        verdict(None, 1, "could not list this run's jobs");
+        // An outage is retried before it is believed, and the retries are
+        // bounded.
+        let listing_call = "api --paginate \
+            repos/owner/repo/actions/runs/1/jobs?filter=latest&per_page=100";
+        let (_, _, calls) = run_e2e_verdict(None, "true");
+        assert_eq!(
+            calls, [listing_call; 3],
+            "a failing job listing is tried three times, no more"
+        );
+        // The request itself is pinned: `--paginate` (the required job can be on
+        // any page), `filter=latest` (a re-run's latest attempt, not an earlier
+        // one) and this run's id.
+        let (_, _, calls) =
+            run_e2e_verdict(Some(&jobs_page(&[(&required, Some("success"))])), "true");
+        assert_eq!(
+            calls,
+            [listing_call],
+            "a job listing that works is read once, with the paginated latest-attempt request"
+        );
+
+        // Recovery: an outage that clears is believed once it has cleared, and a
+        // listing that failed part-way is never read as a complete one.
+        let good = jobs_page(&[(&required, Some("success"))]);
+        for outcomes in [
+            &["fail", "fail", "ok"][..],
+            &["fail", "ok"][..],
+            &["partial", "ok"][..],
+        ] {
+            let (code, log, calls) = run_e2e_verdict_sequence(&good, outcomes, "true");
+            assert_eq!(code, 0, "outcomes {outcomes:?} must recover:\n{log}");
+            assert_eq!(
+                calls.len(),
+                outcomes.len(),
+                "outcomes {outcomes:?}: the first success ends the retries, it is neither \
+                 discarded nor followed by another call"
+            );
+        }
+        // A success is final: a failing call after it is never made, so it
+        // cannot undo the verdict (this is what the `break` is for).
+        let (code, log, calls) = run_e2e_verdict_sequence(&good, &["fail", "ok", "fail"], "true");
+        assert_eq!(code, 0, "{log}");
+        assert_eq!(calls.len(), 2, "the retries stop at the first success");
+        // `--paginate` prints the pages it has read and then exits non-zero when
+        // a later page fails. That output must not survive as the job list: here
+        // it would even read as a passing verdict.
+        let (code, log, calls) = run_e2e_verdict_sequence(&good, &["partial"], "true");
+        assert_eq!(
+            code, 1,
+            "a listing that failed part-way is not a listing:\n{log}"
+        );
+        assert_eq!(calls.len(), 3);
+        assert!(
+            log.contains("could not list this run's jobs") && !log.contains("concluded"),
+            "{log}"
+        );
+
+        // A lane that ran nothing: `E2E tests` concluded success without
+        // executing a scenario (its gate decided not to run), so the verdict
+        // reports success and says no scenario ran. The `e2e` job's `ran` output
+        // is `true` or `false` in production, so `false` is the no-op value.
+        let (code, log, _) =
+            run_e2e_verdict(Some(&jobs_page(&[(&required, Some("success"))])), "false");
+        assert_eq!(code, 0, "{log}");
+        assert!(
+            log.contains("without running any scenario"),
+            "a verdict over a no-op lane must say no scenario ran:\n{log}"
+        );
+        let (code, log, _) =
+            run_e2e_verdict(Some(&jobs_page(&[(&required, Some("success"))])), "true");
+        assert_eq!(code, 0, "{log}");
+        assert!(
+            !log.contains("without running any scenario"),
+            "a lane that ran its scenarios must not be reported as a no-op:\n{log}"
+        );
     }
 
     /// Run a report job's missing-report check script under `bash -e`, as a
@@ -2668,24 +3191,20 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
             .find(|(workflow, ..)| *workflow == "e2e-selfhosted.yml")
             .expect("the per-PR workflow has a report check");
         let results = [
-            ("e2e-gpu", "success"),
-            // The queue gate is a lane of this check too: skipped here, as for a
-            // pull request that gets no queue run.
-            ("e2e-gpu-queue", "skipped"),
             ("e2e-gpu-strix-ubuntu", "skipped"),
-            ("e2e-gpu-strix-windows", "skipped"),
+            ("e2e-gpu-strix-windows", "success"),
             ("e2e-wsl", "skipped"),
         ];
         let (code, ..) = run_report_check_with_stale(&step, &results, &[], Some(&[]));
         assert_eq!(code, 1, "a lane that ran without a report is still flagged");
         let (code, log, summary) =
-            run_report_check_with_stale(&step, &results, &["e2e-gpu"], Some(&[]));
+            run_report_check_with_stale(&step, &results, &["e2e-gpu-strix-windows"], Some(&[]));
         assert_eq!(
             code, 0,
             "a stale-skipped lane is not a missing report: {log}"
         );
         assert!(
-            summary.contains("`e2e-gpu` skipped itself as stale"),
+            summary.contains("`e2e-gpu-strix-windows` skipped itself as stale"),
             "the lane's absence from the grid is said in the summary: {summary}"
         );
     }
@@ -2715,7 +3234,14 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         // `nightly` legs); flatten to the individual artifact names the real
         // upload steps would produce, matching what `gh api` would list.
         let every_artifact: Vec<&str> = lanes.iter().flat_map(|(_, a)| a.split(',')).collect();
-        let (victim, victim_artifact) = (&lanes[0].0, &lanes[0].1);
+        // A lane with one artifact: the channel-axis lanes list two, and removing
+        // one of them is a different case from the lane uploading nothing.
+        let (victim, victim_artifact) = lanes
+            .iter()
+            .find(|(_, artifact)| !artifact.contains(','))
+            .map(|(job, artifact)| (job, artifact))
+            .expect("a lane with a single report artifact");
+        let victim_at = lanes.iter().position(|(job, _)| job == victim).unwrap();
         let all = |result: &'static str| -> Vec<(&str, &str)> {
             jobs.iter().map(|job| (*job, result)).collect()
         };
@@ -2738,7 +3264,7 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         );
 
         let mut failed = all("success");
-        failed[0].1 = "failure";
+        failed[victim_at].1 = "failure";
         let (code, log, summary) = run_report_check(&step, &failed, Some(&without_victim));
         assert_eq!(
             code, 1,
@@ -2764,7 +3290,7 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         // A gate that skipped itself for the nightly window ends green with no
         // report, and is not missing; the same lane without that output is.
         let mut self_skipped = all("success");
-        self_skipped[0].1 = "success+skipped";
+        self_skipped[victim_at].1 = "success+skipped";
         let (code, log, _) = run_report_check(&step, &self_skipped, Some(&without_victim));
         assert_eq!(
             code, 0,
@@ -2772,7 +3298,7 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         );
 
         let mut skipped = all("success");
-        skipped[0].1 = "skipped";
+        skipped[victim_at].1 = "skipped";
         let (code, log, _) = run_report_check(&step, &skipped, Some(&without_victim));
         assert_eq!(
             code, 0,
@@ -2857,7 +3383,9 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
 
         // A lane absent from `needs` has no result to say it was skipped, so
         // it is checked rather than waved through.
-        let (code, log, _) = run_report_check(&step, &all("success")[1..], Some(&without_victim));
+        let mut victim_not_in_needs = all("success");
+        victim_not_in_needs.remove(victim_at);
+        let (code, log, _) = run_report_check(&step, &victim_not_in_needs, Some(&without_victim));
         assert_eq!(
             code, 1,
             "a lane missing from `needs` must not pass unchecked:\n{log}"
@@ -2870,7 +3398,7 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
         // `cancelled` is what a lane cut off by its timeout reports: it is
         // checked like any lane that ran, and passes only if it still uploaded.
         let mut timed_out = all("success");
-        timed_out[0].1 = "cancelled";
+        timed_out[victim_at].1 = "cancelled";
         let (code, log, _) = run_report_check(&step, &timed_out, Some(&without_victim));
         assert_eq!(
             code, 1,
@@ -2962,6 +3490,670 @@ printf '%s' \"$pr\" | jq -r \"$q\"\n";
             .trim()
             .trim_matches('"')
             .to_owned()
+    }
+
+    const MI300X_GATE_STEP: &str = "- name: Check the gfx942 requirement (queue or self-hosted)";
+
+    #[test]
+    fn mi300x_requirement_is_met_by_the_queue_or_the_self_hosted_lane() {
+        // A pull request's gfx942 requirement is either lane. The self-hosted
+        // lane can sit queued for a day on a pool at zero replicas, so the report
+        // reads it through `e2e-gpu-settled` (a job that gives up on it) instead
+        // of through `needs`, and the decision is `mi300x-gate.sh`, fed both lanes.
+        let sh = read_workflow("e2e-selfhosted.yml");
+        let report = job_block(&sh, "e2e-report");
+        let needs = job_needs(report);
+        assert!(
+            !needs.contains(&"e2e-gpu".to_owned()),
+            "`e2e-report` must not wait on `e2e-gpu` directly: queued on a pool with no runner \
+             it would hold the report for 24 hours"
+        );
+        for lane in ["e2e-gpu-settled", "e2e-gpu-queue"] {
+            assert!(
+                needs.contains(&lane.to_owned()),
+                "`e2e-report` must need `{lane}`"
+            );
+        }
+
+        // The settle job knows every leg of the MI300X lane, by display name.
+        let lane = job_block(&sh, "e2e-gpu");
+        let name = job_scalar(lane, "name");
+        assert_eq!(name, "E2E tests (MI300X, ${{ matrix.sdk_version }})");
+        let settle = job_block(&sh, "e2e-gpu-settled");
+        let expected: Vec<String> = [
+            ("e2e-gpu", "current"),
+            ("e2e-gpu-n-1", "n-1"),
+            ("e2e-gpu-n-2", "n-2"),
+        ]
+        .iter()
+        .map(|(id, leg)| format!("{id}={}", name.replace("${{ matrix.sdk_version }}", leg)))
+        .collect();
+        assert_eq!(
+            block_scalar_lines(settle, "LANES"),
+            expected,
+            "`e2e-gpu-settled` LANES must list every sdk_version leg of `e2e-gpu` by the display \
+             name the API reports; a misspelt name reads as `absent`"
+        );
+        // The deadlines are ordered and the job's cap lets the script stop itself.
+        // `${{ <MI300X_REQUIRED's condition> && '<pr>' || '<other>' }}`: a short
+        // queue deadline where the queue lane is the primary check, a long one
+        // where this lane is the only gfx942 signal (a fork or dependabot pull
+        // request included). Both pairs must be ordered.
+        let required_cond = env_value(&named_step(report, MI300X_GATE_STEP), "MI300X_REQUIRED")
+            .trim_start_matches("${{ ")
+            .trim_end_matches(" }}")
+            .to_string();
+        let both = |key: &str| -> [u32; 2] {
+            let expr = env_value(settle, key);
+            assert!(
+                expr.starts_with(&format!("${{{{ {required_cond} && '")),
+                "{key} must differ by the queue lane's condition: {expr}"
+            );
+            let quoted: Vec<&str> = expr.split('\'').skip(1).step_by(2).collect();
+            let n = quoted.len();
+            [
+                quoted[n - 2].parse().unwrap(),
+                quoted[n - 1].parse().unwrap(),
+            ]
+        };
+        let (queues, hards) = (
+            both("QUEUE_DEADLINE_MINUTES"),
+            both("HARD_DEADLINE_MINUTES"),
+        );
+        assert!(
+            queues[0] < queues[1],
+            "a pull request gives up sooner: {queues:?}"
+        );
+        let lane_run: u32 = env_value(settle, "LANE_RUN_MINUTES").parse().unwrap();
+        let cap: u32 = job_scalar(settle, "timeout-minutes").parse().unwrap();
+        let lane_timeout: u32 = job_scalar(lane, "timeout-minutes").parse().unwrap();
+        assert!(
+            lane_run >= lane_timeout,
+            "LANE_RUN_MINUTES ({lane_run}) must cover `e2e-gpu`'s timeout-minutes ({lane_timeout})"
+        );
+        for (queue, hard) in queues.into_iter().zip(hards) {
+            assert!(
+                queue + lane_run <= hard,
+                "a leg that starts just before the queue deadline ({queue}m) must finish \
+                 ({lane_run}m) before the hard deadline ({hard}m)"
+            );
+            assert!(
+                hard < cap,
+                "the hard deadline ({hard}m) must come before the job's timeout ({cap}m)"
+            );
+        }
+        assert_eq!(
+            job_scalar(settle, "runs-on"),
+            "ubuntu-24.04 # one LTS: only polls the GitHub API",
+            "the settle job polls on a GitHub-hosted runner, which is always there"
+        );
+
+        // The gate step reads both lanes and runs even when a lane failed.
+        let step = named_step(report, MI300X_GATE_STEP);
+        let lines: Vec<&str> = step.lines().map(str::trim).collect();
+        for required in [
+            "if: ${{ !cancelled() }}",
+            "QUEUE_RESULT: ${{ needs.e2e-gpu-queue.result }}",
+            "QUEUE_SKIPPED: ${{ needs.e2e-gpu-queue.outputs.skipped }}",
+            "SELFHOSTED_RESULT: ${{ fromJSON(needs.e2e-gpu-settled.outputs.lane_results || '{}').e2e-gpu.result }}",
+            "bash .github/scripts/mi300x-gate.sh",
+        ] {
+            assert!(
+                lines.contains(&required),
+                "the MI300X gate step must carry `{required}`:\n{step}"
+            );
+        }
+        // The artifact names are the lanes' own upload steps'.
+        assert_eq!(
+            env_value(&step, "QUEUE_ARTIFACT"),
+            uploaded_report_artifact("e2e-selfhosted.yml", &sh, "e2e-gpu-queue")
+        );
+        assert_eq!(
+            env_value(&step, "SELFHOSTED_ARTIFACT"),
+            uploaded_report_artifact("e2e-selfhosted.yml", &sh, "e2e-gpu")
+        );
+        // Required only where the queue lane takes the pull request: its own `if`.
+        let required = env_value(&step, "MI300X_REQUIRED");
+        for part in [
+            "github.event_name == 'pull_request'",
+            "needs.changes.outputs.serve == 'true'",
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            "github.actor != 'dependabot[bot]'",
+        ] {
+            assert!(
+                required.contains(part) && job_block(&sh, "e2e-gpu-queue").contains(part),
+                "MI300X_REQUIRED must mirror the queue lane's `if`; missing `{part}`"
+            );
+        }
+
+        // The canceller ends the run after everything but the lane it cancels.
+        let cancel = job_block(&sh, "cancel-abandoned-mi300x-lane");
+        let cancel_needs = job_needs(cancel);
+        assert!(
+            !cancel_needs.contains(&"e2e-gpu".to_owned())
+                && !cancel_needs.contains(&"cancel-stale-run".to_owned()),
+            "the canceller must not wait on the lane it cancels (or on a job that does)"
+        );
+        for job in ["e2e-gpu-settled", "e2e-report", "e2e-gpu-queue"] {
+            assert!(
+                cancel_needs.contains(&job.to_owned()),
+                "the canceller must wait for `{job}`, or it cancels a job still producing a report"
+            );
+        }
+        assert!(cancel.lines().any(|line| line.trim() == "actions: write"));
+        let condition = job_scalar(cancel, "if");
+        assert!(
+            condition.starts_with("${{ always()")
+                && condition.contains("abandoned_count")
+                && condition.contains("needs.e2e-gpu-settled.result == 'failure'")
+                && condition.contains("needs.e2e-gpu-settled.result == 'cancelled'"),
+            "{condition}"
+        );
+
+        // The pieces whose loss no behaviour test would see, pinned exactly.
+        assert_eq!(
+            env_value(&step, "MI300X_REQUIRED"),
+            "${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' \
+             && github.event.pull_request.head.repo.full_name == github.repository \
+             && github.actor != 'dependabot[bot]' }}",
+            "MI300X_REQUIRED must hold the queue lane's whole `if`, joined by `&&`"
+        );
+        assert_eq!(
+            env_value(&step, "STALE_ARTIFACT"),
+            "mi300x-stale-run-${{ github.run_attempt }}",
+            "the marker is per attempt: the artifact list holds every attempt's"
+        );
+        assert!(
+            lines.contains(&"SETTLE_RESULT: ${{ needs.e2e-gpu-settled.result }}"),
+            "the gate must see the settle job's own result:\n{step}"
+        );
+        for required in [
+            "export ARTIFACTS",
+            "--paginate \\",
+            "exit 1",
+            "GH_TOKEN: ${{ github.token }}",
+        ] {
+            assert!(
+                step.contains(required),
+                "the MI300X gate step must carry `{required}`:\n{step}"
+            );
+        }
+        // The stale lane leaves its marker, which the gate reads as an absent lane.
+        let stale_upload = named_step(lane, "- name: Upload the stale-run marker");
+        assert!(
+            stale_upload.contains("name: mi300x-stale-run-${{ github.run_attempt }}")
+                && stale_upload.contains("path: ${{ runner.temp }}/mi300x-stale-run")
+                && stale_upload.contains("steps.stale.outputs.stale == 'true'")
+                && stale_upload.contains("if-no-files-found: error"),
+            "{stale_upload}"
+        );
+        let stale_record = named_step(lane, "- name: Record that this run skipped itself as stale");
+        assert!(
+            stale_record.contains("echo stale > \"${RUNNER_TEMP}/mi300x-stale-run\""),
+            "the marker the upload reads must be the file the record step writes:\n{stale_record}"
+        );
+
+        // The settle job hands over what the report reads, runs the script and can
+        // list the run's jobs.
+        for required in [
+            "lane_results: ${{ steps.settle.outputs.lane_results }}",
+            "abandoned_count: ${{ steps.settle.outputs.abandoned_count }}",
+            "run: bash .github/scripts/settle-e2e-lanes.sh",
+            "id: settle",
+            "- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            "GH_TOKEN: ${{ github.token }}",
+            "actions: read",
+            "needs: [changes]",
+        ] {
+            assert!(
+                settle.lines().any(|line| line.trim() == required),
+                "`e2e-gpu-settled` must carry `{required}`"
+            );
+        }
+
+        // The canceller runs the cancel, with a token, after every job it must not
+        // cut off.
+        assert!(
+            cancel.contains(
+                "-X POST \"repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel\""
+            ) && !cancel.contains("gh run cancel")
+                && cancel.contains("GH_TOKEN: ${{ github.token }}")
+                && cancel.contains("::warning::"),
+            "the canceller must cancel this run with a token, tolerating a refusal:\n{cancel}"
+        );
+        let mut cancel_needs = cancel_needs;
+        cancel_needs.sort();
+        assert_eq!(
+            cancel_needs,
+            [
+                "e2e-gpu-queue",
+                "e2e-gpu-settled",
+                "e2e-gpu-strix-ubuntu",
+                "e2e-gpu-strix-windows",
+                "e2e-report",
+                "e2e-wsl"
+            ],
+            "the canceller must wait for every job but the lane it cancels"
+        );
+    }
+
+    /// Run `mi300x-gate.sh` and return its exit code, log and step summary.
+    /// `queue` and `selfhosted` are `result`, or `success+skipped` for a lane that
+    /// skipped itself on purpose; `uploaded` names the artifacts the run holds.
+    #[cfg(unix)]
+    fn run_mi300x_gate(
+        required: bool,
+        queue: &str,
+        selfhosted: &str,
+        uploaded: &[&str],
+    ) -> (i32, String, String) {
+        run_mi300x_gate_settled(required, queue, selfhosted, uploaded, "success")
+    }
+
+    /// As `run_mi300x_gate`, with the settle job's own result chosen.
+    #[cfg(unix)]
+    fn run_mi300x_gate_settled(
+        required: bool,
+        queue: &str,
+        selfhosted: &str,
+        uploaded: &[&str],
+        settle: &str,
+    ) -> (i32, String, String) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let summary = dir.path().join("summary.md");
+        std::fs::write(&summary, "").expect("write summary");
+        let (queue, queue_skipped) = queue.split_once('+').unwrap_or((queue, ""));
+        let out = std::process::Command::new("bash")
+            .arg(repo_root().join(".github/scripts/mi300x-gate.sh"))
+            .env("MI300X_REQUIRED", required.to_string())
+            .env("QUEUE_RESULT", queue)
+            .env(
+                "QUEUE_SKIPPED",
+                if queue_skipped.is_empty() { "" } else { "true" },
+            )
+            .env("QUEUE_ARTIFACT", "e2e-gpu-report")
+            .env("SELFHOSTED_RESULT", selfhosted)
+            .env("SELFHOSTED_ARTIFACT", "e2e-gpu-selfhosted-report")
+            .env("STALE_ARTIFACT", "mi300x-stale-run")
+            .env("SETTLE_RESULT", settle)
+            .env("ARTIFACTS", uploaded.join("\n") + "\n")
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .output()
+            .expect("running the MI300X gate");
+        let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
+        log.push_str(&String::from_utf8_lossy(&out.stderr));
+        (
+            out.status
+                .code()
+                .expect("the gate exited with a status code"),
+            log,
+            std::fs::read_to_string(&summary).expect("read summary"),
+        )
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mi300x_gate_passes_on_either_lane_with_a_report_and_never_on_absence() {
+        const Q: &str = "e2e-gpu-report";
+        const S: &str = "e2e-gpu-selfhosted-report";
+        // (queue, self-hosted, artifacts, expected exit, why)
+        let cases: &[(&str, &str, &[&str], i32, &str)] = &[
+            // The reported problem: the queue lane passed, the self-hosted lane
+            // never got a runner or was cancelled.
+            (
+                "success",
+                "abandoned",
+                &[Q],
+                0,
+                "queue passed, self-hosted never got a runner",
+            ),
+            (
+                "success",
+                "cancelled",
+                &[Q],
+                0,
+                "queue passed, self-hosted cancelled",
+            ),
+            (
+                "success",
+                "skipped",
+                &[Q],
+                0,
+                "queue passed, self-hosted skipped",
+            ),
+            (
+                "success",
+                "absent",
+                &[Q],
+                0,
+                "queue passed, self-hosted not in the run",
+            ),
+            // The bonus lane is enough on its own.
+            (
+                "skipped",
+                "success",
+                &[S],
+                0,
+                "self-hosted passed, queue skipped",
+            ),
+            (
+                "success+skipped",
+                "success",
+                &[S],
+                0,
+                "self-hosted passed, queue skipped itself",
+            ),
+            (
+                "cancelled",
+                "success",
+                &[S],
+                0,
+                "self-hosted passed, queue cancelled",
+            ),
+            ("success", "success", &[Q, S], 0, "both passed"),
+            // A skipped lane, or one with no exported report, is never a pass.
+            ("skipped", "skipped", &[], 1, "both skipped"),
+            (
+                "success+skipped",
+                "abandoned",
+                &[],
+                1,
+                "queue skipped itself, self-hosted never ran",
+            ),
+            (
+                "success",
+                "abandoned",
+                &[],
+                1,
+                "queue succeeded but exported no report",
+            ),
+            ("success", "success", &[], 1, "neither exported a report"),
+            (
+                "success",
+                "cancelled",
+                &[S],
+                1,
+                "queue exported no report; the cancelled lane's stray artifact is no pass",
+            ),
+            ("cancelled", "cancelled", &[], 1, "both cancelled"),
+            // A lane that ran and failed still fails, whatever the other did.
+            (
+                "success",
+                "failure",
+                &[Q, S],
+                1,
+                "self-hosted ran and failed, queue passed",
+            ),
+            (
+                "failure",
+                "success",
+                &[Q, S],
+                1,
+                "queue ran and failed, self-hosted passed",
+            ),
+            (
+                "failure",
+                "abandoned",
+                &[],
+                1,
+                "queue failed, self-hosted absent",
+            ),
+            (
+                "success",
+                "timed_out",
+                &[Q],
+                1,
+                "self-hosted timed out while running",
+            ),
+            (
+                "success",
+                "something-new",
+                &[Q],
+                1,
+                "an unknown result is not read as absent",
+            ),
+            (
+                "success+skipped",
+                "abandoned",
+                &[Q],
+                1,
+                "queue skipped itself, stray report is no pass",
+            ),
+            (
+                "success",
+                "abandoned",
+                &["x-e2e-gpu-report"],
+                1,
+                "a substring is not the artifact",
+            ),
+            (
+                "success",
+                "success",
+                &[Q, "mi300x-stale-run"],
+                0,
+                "stale self-hosted lane, queue passed",
+            ),
+            (
+                "skipped",
+                "success",
+                &["mi300x-stale-run"],
+                1,
+                "a stale self-hosted lane is no pass",
+            ),
+        ];
+        for (queue, selfhosted, uploaded, want, why) in cases {
+            let (code, log, summary) = run_mi300x_gate(true, queue, selfhosted, uploaded);
+            assert_eq!(code, *want, "{why} (required):\n{log}");
+            let mark = if *want == 0 {
+                ":white_check_mark:"
+            } else {
+                ":x:"
+            };
+            assert!(
+                summary.contains(&format!("gfx942: {mark}")),
+                "{why}: the verdict mark is said in the summary: {summary}"
+            );
+        }
+        // The cancelled lane is named absent, not failed, in the summary.
+        let (_, _, summary) = run_mi300x_gate(true, "success", "abandoned", &[Q]);
+        assert!(
+            summary.contains("counts as absent, not failed"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mi300x_gate_does_not_read_an_unknown_self_hosted_result_as_an_absent_lane() {
+        const Q: &str = "e2e-gpu-report";
+        const S: &str = "e2e-gpu-selfhosted-report";
+        // The settle job failed, was cancelled or never ran: `lane_results` is empty.
+        for settle in ["failure", "cancelled"] {
+            // Where either lane suffices, the queue lane's pass still counts.
+            let (code, log, _) = run_mi300x_gate_settled(true, "success", "", &[Q], settle);
+            assert_eq!(code, 0, "queue passed, settle {settle}:\n{log}");
+            let (code, log, summary) = run_mi300x_gate_settled(true, "skipped", "", &[], settle);
+            assert_eq!(code, 1, "nothing passed, settle {settle}:\n{log}");
+            assert!(
+                summary.contains(&format!(
+                    "the settle job (`e2e-gpu-settled`) ended {settle}"
+                )),
+                "the summary names the settle job as the reason: {summary}"
+            );
+            assert!(
+                !summary.contains("never got a runner counts as absent"),
+                "an unknown result is not explained as a lane that never ran: {summary}"
+            );
+            // Where only the self-hosted lane is judged, it fails closed.
+            let (code, log, summary) = run_mi300x_gate_settled(false, "skipped", "", &[S], settle);
+            assert_eq!(code, 1, "off a queue run, settle {settle}:\n{log}");
+            assert!(summary.contains("unknown"), "{summary}");
+        }
+        // The lane's own stale marker outranks a broken settle job, on every kind of run.
+        for settle in ["failure", "cancelled"] {
+            for required in [true, false] {
+                let (code, log, summary) =
+                    run_mi300x_gate_settled(required, "skipped", "", &["mi300x-stale-run"], settle);
+                // Required: nothing passed, so it fails for that reason, not for "unknown".
+                assert_eq!(
+                    code,
+                    i32::from(required),
+                    "stale lane, required {required}, settle {settle}:\n{log}"
+                );
+                assert!(!summary.contains("unknown"), "{summary}");
+            }
+        }
+        // A cut-off lane with no report is named as that, not as an absent one.
+        let (code, log, summary) =
+            run_mi300x_gate_settled(false, "skipped", "cancelled", &[], "success");
+        assert_eq!(code, 1, "{log}");
+        assert!(
+            summary.contains("(`e2e-gpu`): cut off, no report (result: cancelled)"),
+            "{summary}"
+        );
+        // The same label for the queue lane, and only off a queue run: where either lane
+        // suffices a cancelled lane is plainly absent.
+        let (code, log, summary) = run_mi300x_gate_settled(false, "cancelled", "", &[], "success");
+        assert_eq!(code, 1, "{log}");
+        assert!(
+            summary.contains("(`e2e-gpu-queue`): cut off, no report (result: cancelled)"),
+            "{summary}"
+        );
+        assert!(
+            log.contains("queue: cut off, no report"),
+            "the annotation says it too: {log}"
+        );
+        let (_, _, summary) =
+            run_mi300x_gate_settled(true, "cancelled", "cancelled", &[], "success");
+        assert!(
+            summary.contains("(`e2e-gpu-queue`): absent (result: cancelled)")
+                && !summary.contains("cut off"),
+            "{summary}"
+        );
+        // An empty result with a healthy settle job is a lane absent from the run.
+        let (code, log, _) = run_mi300x_gate_settled(false, "skipped", "", &[], "success");
+        assert_eq!(code, 0, "{log}");
+        // A stale marker from another attempt is a different artifact name.
+        let (code, log, _) =
+            run_mi300x_gate(true, "failure", "success", &[Q, S, "mi300x-stale-run-1"]);
+        assert_eq!(code, 1, "a failed queue lane still fails:\n{log}");
+        let (code, log, _) =
+            run_mi300x_gate(true, "skipped", "success", &[S, "x-mi300x-stale-run"]);
+        assert_eq!(
+            code, 0,
+            "a near-miss marker name does not mark the lane stale:\n{log}"
+        );
+        // `::error::` is emitted when the requirement is not met.
+        let (code, log, _) = run_mi300x_gate(true, "skipped", "skipped", &[]);
+        assert_eq!(code, 1);
+        assert!(log.contains("::error::gfx942 requirement not met"), "{log}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mi300x_gate_off_a_queue_run_judges_each_lane_as_the_missing_report_check_does() {
+        // A push, a dispatch or a fork's pull request has no queue lane: there is
+        // no either-or. A lane that ran fails if it exported no report, whatever
+        // its result (a lane cut off by its timeout reports `cancelled`), and an
+        // absent lane is not an error.
+        const Q: &str = "e2e-gpu-report";
+        const S: &str = "e2e-gpu-selfhosted-report";
+        const STALE: &str = "mi300x-stale-run";
+        // (queue, self-hosted, artifacts, expected exit, why)
+        let cases: &[(&str, &str, &[&str], i32, &str)] = &[
+            ("skipped", "skipped", &[], 0, "nothing ran"),
+            (
+                "skipped",
+                "abandoned",
+                &[],
+                1,
+                "self-hosted never got a runner and no queue lane covers it",
+            ),
+            ("skipped", "absent", &[], 0, "self-hosted not in the run"),
+            ("skipped", "success", &[S], 0, "self-hosted passed"),
+            (
+                "skipped",
+                "failure",
+                &[S],
+                0,
+                "a failing suite is the report's to show",
+            ),
+            (
+                "skipped",
+                "success",
+                &[],
+                1,
+                "self-hosted ran and exported nothing",
+            ),
+            (
+                "skipped",
+                "failure",
+                &[],
+                1,
+                "self-hosted failed and exported nothing",
+            ),
+            (
+                "skipped",
+                "cancelled",
+                &[],
+                1,
+                "self-hosted cut off by its timeout, no report",
+            ),
+            (
+                "skipped",
+                "cancelled",
+                &[S],
+                0,
+                "self-hosted cut off but still uploaded",
+            ),
+            (
+                "skipped",
+                "success",
+                &[STALE],
+                0,
+                "self-hosted skipped itself as stale",
+            ),
+            (
+                "skipped",
+                "success",
+                &[S, STALE],
+                0,
+                "stale marker beats a leftover report",
+            ),
+            (
+                "success",
+                "skipped",
+                &[],
+                1,
+                "queue ran and exported nothing",
+            ),
+            (
+                "failure",
+                "skipped",
+                &[],
+                1,
+                "queue failed and exported nothing",
+            ),
+            ("success", "skipped", &[Q], 0, "queue passed"),
+            (
+                "success+skipped",
+                "skipped",
+                &[],
+                0,
+                "queue skipped itself on purpose",
+            ),
+            (
+                "success",
+                "skipped",
+                &["x-e2e-gpu-report"],
+                1,
+                "a substring is not the artifact",
+            ),
+        ];
+        for (queue, selfhosted, uploaded, want, why) in cases {
+            let (code, log, _) = run_mi300x_gate(false, queue, selfhosted, uploaded);
+            assert_eq!(code, *want, "{why} (not required):\n{log}");
+        }
     }
 
     #[test]
@@ -6023,6 +7215,8 @@ fi
         for needed in [
             "cargo xtask e2e-queue-import",
             "--queue-dir queue-results/results",
+            // The log is where the lanes and their gates come from.
+            "--log queue-results/job.log",
             "--absent",
             "--artifacts-dir e2e-artifacts",
             "--section-out queue-results/queue-lanes.md",
@@ -6363,6 +7557,7 @@ fi
             e2e_fail_total: None,
             build_skipped: false,
             queue_absent: None,
+            queue_unlisted: None,
             commits: CommitBuckets::default(),
             known_issues: vec![],
         });
@@ -6383,6 +7578,7 @@ fi
             e2e_fail_total: Some(0),
             build_skipped: false,
             queue_absent: None,
+            queue_unlisted: None,
             commits: CommitBuckets::default(),
             known_issues: vec![],
         });
@@ -6994,47 +8190,1215 @@ fi
         }
     }
 
-    /// Extract the literal glob entries from ci.yml's pull-request `rust:`
-    /// paths-filter bucket, stopping at the next sibling filter key. Scoped to
-    /// an exact `rust:` line (not a prefix match) so this doesn't also pick up
-    /// the unrelated `rust: ${{ … }}` job output a few lines above it.
-    fn rust_paths_filter_entries(ci: &str) -> Vec<String> {
-        let lines: Vec<&str> = ci.lines().collect();
-        let start = lines
-            .iter()
-            .position(|line| line.trim() == "rust:")
-            .unwrap_or_else(|| panic!("ci.yml declares a `rust:` paths-filter bucket"));
-        let key_indent = indent_of(lines[start]);
-        let end = lines[start + 1..]
-            .iter()
-            .position(|line| !line.trim().is_empty() && indent_of(line) <= key_indent)
-            .map_or(lines.len(), |offset| start + 1 + offset);
-        lines[start + 1..end]
-            .iter()
-            .filter_map(|line| strip_comment(line).trim().strip_prefix("- "))
-            .map(|item| strip_quotes(item.trim()))
+    /// The shared action both workflows' `changes` jobs classify paths with.
+    const CLASSIFY_ACTION: &str = ".github/actions/classify-changes/action.yml";
+
+    pub(crate) fn read_classify_action() -> String {
+        let p = repo_root().join(CLASSIFY_ACTION);
+        std::fs::read_to_string(&p)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
+            .replace("\r\n", "\n")
+    }
+
+    /// Every local composite action as `(path, text)`, read from the directory
+    /// so an action added later is covered by the scans that use this.
+    fn all_local_actions() -> Vec<(String, String)> {
+        let dir = repo_root().join(".github/actions");
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
+            .map(|entry| entry.expect("action dir entry").path())
+            .flat_map(|action| [action.join("action.yml"), action.join("action.yaml")])
+            .filter(|path| path.is_file())
+            .collect();
+        paths.sort();
+        paths
+            .into_iter()
+            .map(|path| {
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+                    .replace("\r\n", "\n");
+                let rel = path
+                    .strip_prefix(repo_root())
+                    .expect("action under the repo root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (rel, text)
+            })
             .collect()
     }
 
-    /// `forces_full_workspace` (xtask/src/affected.rs) names the doc paths
-    /// that fall back to a full-workspace run because an xtask test reads
-    /// them directly ([`crate::affected::XTASK_READ_DOCS`]). If one of them
-    /// isn't ALSO in ci.yml's `rust` paths-filter bucket,
-    /// `needs.changes.outputs.rust` stays false for a PR that touches only
-    /// that doc, and the `test` job's every step — including `cargo nextest
-    /// run`, which is what would have caught the drift — never runs at all.
+    /// The workflows and the local actions, every file a `uses:` or a runner
+    /// label can sit in.
+    fn all_workflows_and_actions() -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = all_workflows()
+            .into_iter()
+            .map(|(name, text)| (format!(".github/workflows/{name}"), text))
+            .collect();
+        files.extend(all_local_actions());
+        files
+    }
+
+    /// The path filters declared in the action's paths-filter `filters: |`
+    /// block, as `(name, globs)` in file order. Comments are dropped.
+    pub(crate) fn paths_filters(action: &str) -> Vec<(String, Vec<String>)> {
+        let lines: Vec<&str> = action.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| strip_comment(line).trim() == "filters: |")
+            .expect("the action passes paths-filter a `filters: |` block");
+        let block_indent = indent_of(lines[at]);
+        let body: Vec<&str> = lines[at + 1..]
+            .iter()
+            .take_while(|line| line.trim().is_empty() || indent_of(line) > block_indent)
+            .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+            .copied()
+            .collect();
+        let key_indent = body.iter().map(|line| indent_of(line)).min().unwrap_or(0);
+        let mut filters: Vec<(String, Vec<String>)> = Vec::new();
+        for line in body {
+            let code = strip_comment(line).trim();
+            if indent_of(line) == key_indent {
+                let name = code
+                    .strip_suffix(':')
+                    .unwrap_or_else(|| panic!("filter key `{code}` ends with `:`"));
+                filters.push((name.to_owned(), Vec::new()));
+            } else if let Some(item) = code.strip_prefix("- ") {
+                filters
+                    .last_mut()
+                    .expect("a glob comes after its filter key")
+                    .1
+                    .push(strip_quotes(item.trim()));
+            }
+        }
+        filters
+    }
+
+    pub(crate) fn paths_filter<'a>(
+        filters: &'a [(String, Vec<String>)],
+        name: &str,
+    ) -> &'a [String] {
+        filters
+            .iter()
+            .find_map(|(key, globs)| (key == name).then_some(globs.as_slice()))
+            .unwrap_or_else(|| panic!("the action declares a `{name}` path filter"))
+    }
+
+    /// Whether `path` matches the paths-filter glob `pattern`, as picomatch
+    /// with `dot: true` (what paths-filter v4 passes) reads the globs used
+    /// here: `**` is any number of whole segments, `*` any run of characters
+    /// inside one segment, dotfiles included.
+    fn glob_matches(pattern: &str, path: &str) -> bool {
+        fn segment(pattern: &[u8], name: &[u8]) -> bool {
+            match (pattern.split_first(), name.split_first()) {
+                (None, None) => true,
+                (Some((b'*', rest)), _) => {
+                    segment(rest, name) || (!name.is_empty() && segment(pattern, &name[1..]))
+                }
+                (Some((p, rest)), Some((n, tail))) if p == n => segment(rest, tail),
+                _ => false,
+            }
+        }
+        fn segments(pattern: &[&str], path: &[&str]) -> bool {
+            match pattern.split_first() {
+                None => path.is_empty(),
+                Some((&"**", rest)) => (0..=path.len()).any(|skip| segments(rest, &path[skip..])),
+                Some((head, rest)) => path.split_first().is_some_and(|(first, tail)| {
+                    segment(head.as_bytes(), first.as_bytes()) && segments(rest, tail)
+                }),
+            }
+        }
+        let pattern: Vec<&str> = pattern.split('/').collect();
+        let path: Vec<&str> = path.split('/').collect();
+        segments(&pattern, &path)
+    }
+
+    pub(crate) fn filter_matches(globs: &[String], path: &str) -> bool {
+        globs.iter().any(|glob| glob_matches(glob, path))
+    }
+
     #[test]
-    fn forces_full_workspace_docs_are_in_the_rust_filter() {
-        let ci = read_workflow("ci.yml");
-        let rust_filter = rust_paths_filter_entries(&ci);
-        for doc in crate::affected::XTASK_READ_DOCS {
+    fn glob_matches_reads_globs_the_way_paths_filter_does() {
+        for (pattern, path) in [
+            ("**", ".cargo/config.toml"),
+            ("**", "README.md"),
+            ("**/*.rs", "build.rs"),
+            ("**/*.rs", "apps/rocm/src/main.rs"),
+            ("apps/**", "apps/rocm/src/data.json"),
+            (".cargo/**", ".cargo/config.toml"),
+            ("rust-toolchain*", "rust-toolchain.toml"),
+            (
+                "**/proptest-regressions/**",
+                "apps/rocm/proptest-regressions/x.txt",
+            ),
+            ("README.md", "README.md"),
+        ] {
             assert!(
-                rust_filter.iter().any(|entry| entry == doc),
-                "`{doc}` is in `forces_full_workspace` (xtask/src/affected.rs) but \
-                 missing from ci.yml's `rust` paths-filter bucket, so an edit to it \
-                 alone skips the rust-gated jobs entirely instead of running the \
-                 test that reads it"
+                glob_matches(pattern, path),
+                "`{pattern}` must match `{path}`"
             );
+        }
+        for (pattern, path) in [
+            ("**/*.rs", "apps/rocm/src/main.rsx"),
+            ("apps/**", "crates/apps/x"),
+            ("*.md", "docs/testing.md"),
+            ("README.md", "docs/README.md"),
+            ("docs/**", "docsx/a.md"),
+        ] {
+            assert!(
+                !glob_matches(pattern, path),
+                "`{pattern}` must not match `{path}`"
+            );
+        }
+    }
+
+    /// The `Force a full run` step of the action: its dedented script and its
+    /// `env:` entries as `(variable, expression)`.
+    fn force_full_run_step(action: &str) -> (String, Vec<(String, String)>) {
+        let step = job_steps(action)
+            .expect("the action has a `steps:` list")
+            .into_iter()
+            .find_map(|(name, step)| (name == "Force a full run").then_some(step))
+            .expect("the action has a \"Force a full run\" step");
+        let script = dedent(&run_block(&step).expect("the step has a block-scalar `run:`"))
+            .expect("the step's script is not empty");
+        let lines: Vec<&str> = step.lines().collect();
+        let env_at = lines
+            .iter()
+            .position(|line| strip_comment(line).trim() == "env:")
+            .expect("the step passes its inputs through `env:`");
+        let env_indent = indent_of(lines[env_at]);
+        let env = lines[env_at + 1..]
+            .iter()
+            .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+            .take_while(|line| indent_of(line) > env_indent)
+            .map(|line| {
+                let (key, value) = line
+                    .trim()
+                    .split_once(": ")
+                    .unwrap_or_else(|| panic!("env entry `{line}` is `KEY: value`"));
+                (key.to_owned(), value.trim().to_owned())
+            })
+            .collect();
+        (script, env)
+    }
+
+    /// The filter whose `_files` list an `env:` expression reads, if it reads one.
+    fn files_output_filter(expression: &str) -> Option<&str> {
+        expression
+            .strip_prefix("${{ steps.filter.outputs.")?
+            .strip_suffix("_files }}")
+    }
+
+    #[cfg(unix)]
+    struct Classification {
+        forced: String,
+        stdout: String,
+    }
+
+    /// Run the action's `Force a full run` step under bash, as the runner
+    /// does on `event`, with every `_files` list it reads computed by matching
+    /// `changed` against `filters` the way paths-filter does. Off
+    /// pull_request the filter step is skipped, so every list is empty.
+    ///
+    /// An `env:` expression the test cannot compute fails the test rather
+    /// than expanding to nothing, so the step cannot start reading an input
+    /// this test silently feeds as empty.
+    #[cfg(unix)]
+    fn classify(
+        event: &str,
+        changed: &[&str],
+        filters: &[(String, Vec<String>)],
+    ) -> Classification {
+        let action = read_classify_action();
+        let (script, env) = force_full_run_step(&action);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output = dir.path().join("github_output");
+        std::fs::write(&output, "").expect("write GITHUB_OUTPUT");
+        let mut command = std::process::Command::new("bash");
+        command
+            .arg("-c")
+            .arg(&script)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GITHUB_OUTPUT", &output);
+        for (key, expression) in &env {
+            let value = if expression == "${{ github.event_name }}" {
+                event.to_owned()
+            } else if let Some(filter) = files_output_filter(expression) {
+                if event == "pull_request" {
+                    let globs = paths_filter(filters, filter);
+                    let files: Vec<&str> = changed
+                        .iter()
+                        .copied()
+                        .filter(|path| filter_matches(globs, path))
+                        .collect();
+                    serde_json::to_string(&files).expect("serialize a file list")
+                } else {
+                    String::new()
+                }
+            } else {
+                panic!("the step reads `{expression}` into {key}, which this test does not feed")
+            };
+            command.env(key, value);
+        }
+        let out = command
+            .output()
+            .expect("running the classifier script (needs bash and jq)");
+        assert!(
+            out.status.success(),
+            "the classifier script failed (it needs jq on PATH): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let written = std::fs::read_to_string(&output).expect("read GITHUB_OUTPUT");
+        let forced: Vec<&str> = written
+            .lines()
+            .filter_map(|line| line.strip_prefix("forced="))
+            .collect();
+        assert_eq!(
+            forced.len(),
+            1,
+            "the classifier writes `forced=` exactly once; wrote {written:?}"
+        );
+        Classification {
+            forced: forced[0].to_owned(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        }
+    }
+
+    /// A pull request whose only change is a file no category names runs
+    /// everything, and says which file did it. Before the catch-all, a
+    /// `.cargo/config.toml`-only change matched no category, so every gated
+    /// job skipped and the required checks went green on an untested change.
+    /// Here every category is emptied so the file is unclassified whatever
+    /// the real globs say; the real globs are exercised below.
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_request_changing_an_unclassified_file_forces_a_full_run() {
+        if !jq_available_or_skip("a_pull_request_changing_an_unclassified_file_forces_a_full_run") {
+            return;
+        }
+        let action = read_classify_action();
+        let empty: Vec<(String, Vec<String>)> = paths_filters(&action)
+            .into_iter()
+            .map(|(name, globs)| {
+                let globs = if name == "all" { globs } else { Vec::new() };
+                (name, globs)
+            })
+            .collect();
+        let outcome = classify("pull_request", &[".cargo/config.toml"], &empty);
+        assert_eq!(outcome.forced, "true");
+        let notice: Vec<&str> = outcome
+            .stdout
+            .lines()
+            .filter(|line| line.starts_with("::notice"))
+            .collect();
+        assert_eq!(notice.len(), 1, "one notice: {}", outcome.stdout);
+        assert!(
+            notice[0].contains(r#"[".cargo/config.toml"]"#),
+            "the notice names the unclassified file: {}",
+            notice[0]
+        );
+
+        // The same with the real globs: a new kind of top-level file.
+        let real = paths_filters(&action);
+        let outcome = classify(
+            "pull_request",
+            &["apps/rocm/src/main.rs", "a-new-tool.cfg"],
+            &real,
+        );
+        assert_eq!(outcome.forced, "true");
+        assert!(
+            outcome
+                .stdout
+                .contains("::notice title=Unclassified files force a full run::")
+                && outcome.stdout.contains(r#"["a-new-tool.cfg"]"#),
+            "the notice names only the unclassified file: {}",
+            outcome.stdout
+        );
+    }
+
+    /// A pull request whose every file is in some category, or inert, is not
+    /// forced: each job still skips unless its own category matched.
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_request_whose_files_are_all_classified_is_not_forced() {
+        if !jq_available_or_skip("a_pull_request_whose_files_are_all_classified_is_not_forced") {
+            return;
+        }
+        let filters = paths_filters(&read_classify_action());
+        for changed in [
+            &[][..],
+            &[
+                "apps/rocm/src/main.rs",
+                "crates/rocm-core/src/model_catalog.json",
+                ".cargo/config.toml",
+                "docs/testing.md",
+                "README.md",
+                "skills/rocm-doctor/SKILL.md",
+                "about.toml",
+                "ruff.toml",
+                ".readthedocs.yaml",
+                "install.sh",
+                "LICENSE.TXT",
+                ".github/workflows/ci.yml",
+                ".github/actions/classify-changes/action.yml",
+            ][..],
+            &["CODE_OF_CONDUCT.md", ".github/ISSUE_TEMPLATE/bug_report.md"][..],
+        ] {
+            let outcome = classify("pull_request", changed, &filters);
+            assert_eq!(outcome.forced, "false", "{changed:?}");
+            assert!(
+                !outcome.stdout.contains("::notice"),
+                "no notice when nothing is unclassified ({changed:?}): {}",
+                outcome.stdout
+            );
+        }
+    }
+
+    /// Off pull_request nothing is narrowed: the filter step is skipped, and
+    /// every category is forced on, so the merge queue and `main` run the
+    /// full suite.
+    #[cfg(unix)]
+    #[test]
+    fn every_event_but_pull_request_forces_a_full_run() {
+        let filters = paths_filters(&read_classify_action());
+        for event in ["push", "merge_group", "workflow_dispatch", "schedule"] {
+            assert_eq!(
+                classify(event, &["README.md"], &filters).forced,
+                "true",
+                "{event}"
+            );
+        }
+    }
+
+    /// The catch-all subtracts every category's `_files` list from the
+    /// changed files. A category whose list it does not read counts all of
+    /// its files as unclassified, so a filter added without wiring it here
+    /// would force a full run on every pull request touching it. The lists
+    /// hold names an author chose, so they reach the script through `env:`
+    /// only, never as a `${{ }}` inside `run:`.
+    #[test]
+    fn changes_classifier_reads_every_filter() {
+        let action = read_classify_action();
+        assert!(
+            action
+                .lines()
+                .any(|line| strip_comment(line).trim() == "list-files: json"),
+            "paths-filter must publish its file lists as JSON (`list-files: json`)"
+        );
+        let filters = paths_filters(&action);
+        assert_eq!(
+            paths_filter(&filters, "all"),
+            ["**"],
+            "the `all` filter lists every changed file"
+        );
+        let (script, env) = force_full_run_step(&action);
+        assert!(
+            !script.contains("${{"),
+            "the catch-all script must read its inputs from `env:`, not `${{{{ }}}}`:\n{script}"
+        );
+        let read: BTreeMap<&str, &str> = env
+            .iter()
+            .filter_map(|(key, expression)| Some((files_output_filter(expression)?, key.as_str())))
+            .collect();
+        assert_eq!(read.get("all"), Some(&"ALL_FILES"), "env: {env:?}");
+        for (name, _) in &filters {
+            if name == "all" {
+                continue;
+            }
+            let key = read.get(name.as_str()).unwrap_or_else(|| {
+                panic!(
+                    "the `{name}` filter's `_files` list is not in the catch-all's env:, so \
+                     every file only it matches would count as unclassified"
+                )
+            });
+            assert!(
+                key.starts_with("CLASSIFIED_"),
+                "`{name}_files` must be read as a CLASSIFIED_* variable, which the script \
+                 subtracts; it is read as {key}"
+            );
+        }
+        for filter in read.keys() {
+            assert!(
+                filters.iter().any(|(name, _)| name == filter),
+                "the catch-all reads `{filter}_files`, but no `{filter}` filter is declared"
+            );
+        }
+    }
+
+    /// For every path category, paths it must match: one per glob, each
+    /// matched by that glob and by no other glob of the category, so
+    /// dropping any glob fails `every_path_category_glob_is_pinned_by_a_sample`.
+    const CATEGORY_SAMPLES: &[(&str, &[&str])] = &[
+        (
+            "rust",
+            &[
+                "examples/tool.rs",
+                "Cargo.toml",
+                "Cargo.lock",
+                "rust-toolchain.toml",
+                "clippy.toml",
+                ".cargo/config.toml",
+                "apps/rocm/assets/data.json",
+                "crates/rocm-core/src/model_catalog.json",
+                "engines/vllm/worker/settings.toml",
+                "xtask/assets/data.json",
+                "tests/install-sh/run.sh",
+                "fixtures/proptest-regressions/seed.txt",
+                "README.md",
+                "docs/testing.md",
+                "skills/rocm-cli-assistant/SKILL.md",
+                "MANIFEST.md",
+                "CONTRIBUTING.md",
+                "coverage-floors.toml",
+                "runtime-deps.toml",
+                "doctor-catalog.json",
+                "lychee.toml",
+                "scripts/run-e2e-lane.sh",
+                "install.sh",
+                ".github/scripts/gpu-preflight.sh",
+                ".github/dependabot.yml",
+                ".pre-commit-config.yaml",
+                ".github/workflows/ci.yml",
+                ".github/actions/classify-changes/action.yml",
+            ],
+        ),
+        (
+            "heavy",
+            &[
+                "build.rs",
+                "Cargo.toml",
+                "Cargo.lock",
+                "rust-toolchain.toml",
+                ".cargo/config.toml",
+                "clippy.toml",
+                "runtime-deps.toml",
+                "scripts/README.txt",
+                "xtask/assets/data.json",
+                "engines/vllm/worker/settings.toml",
+                "apps/rocm/assets/data.json",
+                "crates/rocm-core/src/model_catalog.json",
+                "tool.py",
+                ".github/scripts/gpu-preflight.sh",
+                ".github/scripts/Invoke-WslBash.ps1",
+                "smoke.feature",
+                "tests/e2e-cucumber/fixtures/data.json",
+                "tests/remote-ssh/Dockerfile",
+                "skills/rocm-doctor/reference.md",
+                "install.cmd",
+                "LICENSE.TXT",
+                "docs/keys/rocm-cli-release-current-public.pem",
+                ".github/prompts/issue-triage.txt",
+                ".github/workflows/ci.yml",
+                ".github/actions/classify-changes/action.yml",
+            ],
+        ),
+        (
+            "tpn",
+            &[
+                "Cargo.lock",
+                "apps/rocm/Cargo.toml",
+                "about.toml",
+                "about.hbs",
+                "THIRD_PARTY_NOTICES.txt",
+                "xtask/src/tpn.rs",
+                ".github/workflows/ci.yml",
+                ".github/actions/classify-changes/action.yml",
+            ],
+        ),
+        (
+            "lint",
+            &[
+                "scripts/README.txt",
+                "engines/vllm/worker/settings.toml",
+                "tool.py",
+                "tool.sh",
+                "tool.ps1",
+                "ruff.toml",
+                "PSScriptAnalyzerSettings.psd1",
+                ".github/workflows/ci.yml",
+                ".github/actions/classify-changes/action.yml",
+            ],
+        ),
+        (
+            "docs",
+            &[
+                "docs/rocm-docs/index.md",
+                "README.md",
+                "CONTRIBUTING.md",
+                "docs/vllm.md",
+                "docs/wsl.md",
+                ".readthedocs.yaml",
+                ".github/workflows/ci.yml",
+                ".github/actions/classify-changes/action.yml",
+            ],
+        ),
+        (
+            "skills",
+            &[
+                "skills/rocm-doctor/SKILL.md",
+                ".github/workflows/ci.yml",
+                ".github/actions/classify-changes/action.yml",
+            ],
+        ),
+        (
+            "serve",
+            &[
+                "engines/vllm/Cargo.toml",
+                "crates/rocm-core/src/lib.rs",
+                "crates/rocm-engine-protocol/src/lib.rs",
+                "apps/rocm/src/main.rs",
+                "apps/rocmd/src/main.rs",
+                "tests/e2e-cucumber/README.md",
+                "crates/e2e-report/src/lib.rs",
+                "xtask/src/main.rs",
+                "smoke.feature",
+                "scripts/run-e2e-lane.sh",
+                ".github/scripts/gpu-preflight.sh",
+                "Cargo.toml",
+                "Cargo.lock",
+                "rust-toolchain.toml",
+                ".cargo/config.toml",
+                ".github/workflows/e2e-selfhosted.yml",
+                ".github/actions/classify-changes/action.yml",
+            ],
+        ),
+        (
+            "inert",
+            &[
+                "AGENTS.md",
+                "CODE_OF_CONDUCT.md",
+                "SECURITY.md",
+                ".github/CODEOWNERS",
+                ".github/ISSUE_TEMPLATE/bug_report.md",
+                ".github/pull_request_template.md",
+                ".github/prompts/release-readiness-narrative.txt",
+                ".github/triage-maintainers.txt",
+                ".github/scan_tools_configs/zizmor.yml",
+            ],
+        ),
+    ];
+
+    /// Every glob of every path category is held in place by a sample path
+    /// that only it matches: removing a glob fails here, and so does
+    /// narrowing one until it no longer matches its sample, but a narrowing
+    /// that keeps the sample (`tests/remote-ssh/**` cut down to the sample
+    /// `tests/remote-ssh/Dockerfile`) passes. A new glob or category needs its
+    /// sample added above. The serve matrix deliberately leaves out the dash
+    /// crates.
+    #[test]
+    fn every_path_category_glob_is_pinned_by_a_sample() {
+        let filters = paths_filters(&read_classify_action());
+        for (category, globs) in &filters {
+            if category == "all" {
+                continue;
+            }
+            let samples = CATEGORY_SAMPLES
+                .iter()
+                .find_map(|(name, samples)| (name == category).then_some(*samples))
+                .unwrap_or_else(|| {
+                    panic!("the `{category}` category has no entry in CATEGORY_SAMPLES")
+                });
+            for sample in samples {
+                assert!(
+                    filter_matches(globs, sample),
+                    "`{sample}` must be in the `{category}` category"
+                );
+            }
+            for glob in globs {
+                assert!(
+                    samples.iter().any(|sample| {
+                        glob_matches(glob, sample)
+                            && globs
+                                .iter()
+                                .filter(|other| *other != glob)
+                                .all(|other| !glob_matches(other, sample))
+                    }),
+                    "no sample in CATEGORY_SAMPLES for `{category}` is matched by `{glob}` \
+                     alone, so removing the glob would go unnoticed"
+                );
+            }
+        }
+        for (category, _) in CATEGORY_SAMPLES {
+            assert!(
+                filters.iter().any(|(name, _)| name == category),
+                "CATEGORY_SAMPLES names `{category}`, which the action does not declare"
+            );
+        }
+        let serve = paths_filter(&filters, "serve");
+        for path in [
+            "crates/rocm-dash-tui/src/lib.rs",
+            "crates/rocm-dash-tui/Cargo.toml",
+        ] {
+            assert!(
+                !filter_matches(serve, path),
+                "`{path}` cannot change serve behaviour and must stay out of `serve`"
+            );
+        }
+    }
+
+    /// Cargo's configuration is in every category that compiles, and the files
+    /// the builds and tests read (crate data, fixtures, docs) are in `rust`. A
+    /// file in none of them used to skip every gated job.
+    /// [`every_path_category_glob_is_pinned_by_a_sample`] pins each glob.
+    #[test]
+    fn cargo_config_crate_data_and_docs_are_classified() {
+        let filters = paths_filters(&read_classify_action());
+        for category in ["rust", "heavy", "serve"] {
+            assert!(
+                filter_matches(paths_filter(&filters, category), ".cargo/config.toml"),
+                "`.cargo/config.toml` must be in the `{category}` category"
+            );
+        }
+        let rust = paths_filter(&filters, "rust");
+        for path in [
+            "crates/rocm-core/src/model_catalog.json",
+            "apps/rocm/assets/x.json",
+            "engines/vllm/worker/x.toml",
+            "tests/e2e-cucumber/fixtures/x.ps1",
+            "tests/remote-ssh/examination.json",
+            "README.md",
+            "docs/nightly-on-the-queue.md",
+            "docs/architecture.md",
+            "skills/rocm-cli-assistant/SKILL.md",
+            "doctor-catalog.json",
+            "Cargo.lock",
+            "Cargo.toml",
+            "apps/rocm/Cargo.toml",
+            "rust-toolchain.toml",
+            "xtask/assets/data.json",
+            "fixtures/proptest-regressions/seed.txt",
+            "runtime-deps.toml",
+        ] {
+            assert!(
+                filter_matches(rust, path),
+                "`{path}` must be in the `rust` category"
+            );
+        }
+        // CI's own definition, workflow or action, re-runs whatever it gates.
+        for (name, globs) in &filters {
+            assert_eq!(
+                filter_matches(globs, ".github/workflows/ci.yml"),
+                filter_matches(globs, ".github/actions/classify-changes/action.yml"),
+                "the `{name}` category must hold `.github/actions/**` exactly when it holds \
+                 `.github/workflows/**`"
+            );
+        }
+    }
+
+    /// The repository files a job's own lines name: a local action it `uses:`
+    /// (`./x` stands for `x/action.yml`) and every path under `.github/`,
+    /// `scripts/`, `tests/` or an `install*` file at the root that a `run:`,
+    /// `with:` or `env:` line spells out and that exists in the tree, written
+    /// from the root or from the workspace variable. A path built at run time
+    /// or written relative to another directory is not seen.
+    fn job_file_refs(block: &str) -> std::collections::BTreeSet<String> {
+        const ROOTS: [&str; 4] = [".github/", "scripts/", "tests/", "install"];
+        let root = repo_root();
+        let mut refs = std::collections::BTreeSet::new();
+        for line in block.lines() {
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
+            let code = strip_comment(line);
+            let trimmed = code.trim().trim_start_matches("- ").trim();
+            if let Some(action) = trimmed.strip_prefix("uses:") {
+                if let Some(dir) = strip_quotes(action.trim()).strip_prefix("./") {
+                    refs.insert(format!("{}/action.yml", dir.trim_end_matches('/')));
+                }
+                continue;
+            }
+            let is_path_char =
+                |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\');
+            for token in code.split(|c: char| !is_path_char(c)) {
+                let token = token.replace('\\', "/");
+                // `$env:GITHUB_WORKSPACE\x` and `${{ github.workspace }}/x`
+                // name `x` from the root.
+                let token = token.strip_prefix("GITHUB_WORKSPACE").unwrap_or(&token);
+                let token = token
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .trim_end_matches(['.', '/']);
+                if ROOTS.iter().any(|r| token.starts_with(r)) && root.join(token).is_file() {
+                    refs.insert(token.to_owned());
+                }
+            }
+        }
+        refs
+    }
+
+    #[test]
+    fn job_file_refs_finds_run_paths_and_local_actions() {
+        let block = "    steps:\n\
+                     \x20     - uses: ./.github/actions/classify-changes\n\
+                     \x20     - run: bash .github/scripts/gpu-preflight.sh\n\
+                     \x20     - run: python .\\scripts\\release_readiness.py --self-test\n\
+                     \x20       & \"$env:GITHUB_WORKSPACE\\.github\\scripts\\Invoke-WslBash.ps1\" -Script\n\
+                     \x20       bash ${{ github.workspace }}/scripts/run-e2e-lane.sh\n\
+                     \x20     # bash scripts/reclaim-gpu.sh\n\
+                     \x20     - run: echo tests/no/such/file.sh\n";
+        let refs: Vec<String> = job_file_refs(block).into_iter().collect();
+        assert_eq!(
+            refs,
+            [
+                ".github/actions/classify-changes/action.yml",
+                ".github/scripts/Invoke-WslBash.ps1",
+                ".github/scripts/gpu-preflight.sh",
+                "scripts/release_readiness.py",
+                "scripts/run-e2e-lane.sh",
+            ]
+        );
+    }
+
+    /// A job gated on a path category runs only when that category matches, so
+    /// every file the job runs or reads must be in it: otherwise a pull request
+    /// that changes only that file skips the job that uses it. A changed file
+    /// that matches some category is not forced to a full run, so being in
+    /// another category does not help. Checked for every job of both
+    /// workflows that read `changes` outputs, against every path category the
+    /// job reads (a step-level gate counts as the job's). "Every file" means
+    /// every file [`job_file_refs`] finds: a local action, or a path under
+    /// `.github/`, `scripts/`, `tests/` or `install*` spelled out in the job.
+    /// Each workflow must yield at least one gated job and one such file, so a
+    /// workflow whose gates or paths stop being recognised fails instead of
+    /// passing with nothing checked.
+    #[test]
+    fn every_file_a_gated_job_uses_is_in_its_gating_category() {
+        let filters = paths_filters(&read_classify_action());
+        let mut problems = Vec::new();
+        for workflow in ["ci.yml", "e2e-selfhosted.yml"] {
+            let text = read_workflow(workflow);
+            let mut gated_jobs = 0usize;
+            let mut checked = 0usize;
+            for (job, block) in ci_jobs(&text) {
+                let gates: Vec<&(String, Vec<String>)> = changes_output_reads(&block)
+                    .into_iter()
+                    .filter_map(|name| filters.iter().find(|(f, _)| *f == name))
+                    .collect();
+                if gates.is_empty() {
+                    continue;
+                }
+                gated_jobs += 1;
+                for file in job_file_refs(&block) {
+                    checked += 1;
+                    for (category, globs) in &gates {
+                        if !filter_matches(globs, &file) {
+                            problems.push(format!(
+                                "{workflow} job `{job}` uses {file}, which its gate \
+                                 `{category}` does not match"
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(
+                gated_jobs > 0,
+                "found no job in {workflow} gated on a path category"
+            );
+            assert!(checked > 0, "found no file a gated job in {workflow} uses");
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// A file a test reads from outside its crate selects the reader in
+    /// `cargo xtask affected` ([`crate::cross_crate_reads::CROSS_CRATE_READS`],
+    /// [`crate::affected::XTASK_READ_DOCS`]). If the `rust` category did not
+    /// also match it, `needs.changes.outputs.rust` would stay false for a pull
+    /// request that touches only that file, and the `test` job's every step —
+    /// including the `cargo nextest run` that would run the reader — would
+    /// skip. None of them may be `inert` either.
+    #[test]
+    fn every_cross_crate_read_is_in_the_rust_filter() {
+        let filters = paths_filters(&read_classify_action());
+        let rust = paths_filter(&filters, "rust");
+        let inert = paths_filter(&filters, "inert");
+        // A path each table pattern matches: `*.rs` is a file-name suffix, a
+        // trailing `/` a directory prefix, anything else an exact path.
+        let samples = |pattern: &str| -> Vec<String> {
+            if let Some(suffix) = pattern.strip_prefix('*') {
+                vec![format!("x{suffix}"), format!("some/dir/x{suffix}")]
+            } else if pattern.ends_with('/') {
+                vec![format!("{pattern}x.md"), format!("{pattern}sub/x.json")]
+            } else {
+                vec![pattern.to_owned()]
+            }
+        };
+        let paths: Vec<String> = crate::cross_crate_reads::CROSS_CRATE_READS
+            .iter()
+            .flat_map(|(pattern, _)| samples(pattern))
+            .chain(
+                crate::affected::XTASK_READ_DOCS
+                    .iter()
+                    .map(ToString::to_string),
+            )
+            .collect();
+        for path in paths {
+            assert!(
+                filter_matches(rust, &path),
+                "`{path}` is read by a test from outside its crate, but the `rust` category \
+                 in {CLASSIFY_ACTION} does not match it, so an edit to it alone skips the \
+                 rust-gated jobs instead of running the test that reads it"
+            );
+            assert!(
+                !filter_matches(inert, &path),
+                "`{path}` is read by a test, so it cannot be `inert`"
+            );
+        }
+    }
+
+    /// Both workflows classify paths through the one action: neither keeps a
+    /// private copy of the filters to drift from the other (the self-hosted
+    /// copy of `heavy` had already lost `runtime-deps.toml`). The local action
+    /// is read from the workspace, so the job checks out first.
+    #[test]
+    fn both_change_jobs_classify_through_the_shared_action() {
+        for workflow in ["ci.yml", "e2e-selfhosted.yml"] {
+            let text = read_workflow(workflow);
+            let block = job_block(&text, "changes");
+            let steps = job_steps(block).expect("the `changes` job has steps");
+            let uses = |step: &str| {
+                step.lines()
+                    .filter_map(|line| {
+                        strip_comment(line)
+                            .trim()
+                            .trim_start_matches("- ")
+                            .strip_prefix("uses: ")
+                    })
+                    .map(str::trim)
+                    .next()
+                    .map(str::to_owned)
+            };
+            let classify_at = steps
+                .iter()
+                .position(|(_, step)| {
+                    uses(step).as_deref() == Some("./.github/actions/classify-changes")
+                })
+                .unwrap_or_else(|| {
+                    panic!("{workflow}'s `changes` job must use ./.github/actions/classify-changes")
+                });
+            assert!(
+                steps[..classify_at]
+                    .iter()
+                    .any(|(_, step)| uses(step).is_some_and(|u| u.starts_with("actions/checkout@"))),
+                "{workflow}'s `changes` job must check out before using the local action"
+            );
+            assert_eq!(
+                steps[classify_at]
+                    .1
+                    .lines()
+                    .find_map(|line| strip_comment(line).trim().strip_prefix("id: ")),
+                Some("classify"),
+                "{workflow}: the classify step's id is `classify`, which the outputs read"
+            );
+            // paths-filter reads a pull request's files from the API.
+            // Exactly these: `contents: read` to check out, `pull-requests:
+            // read` for paths-filter, and no write scope.
+            let permissions = job_mapping(block, "permissions");
+            let want: BTreeMap<String, String> = [("contents", "read"), ("pull-requests", "read")]
+                .into_iter()
+                .map(|(scope, level)| (scope.to_owned(), level.to_owned()))
+                .collect();
+            assert_eq!(permissions, want, "{workflow}'s `changes` job permissions");
+        }
+        // The filter step runs on pull requests only: anywhere else there is
+        // no pull request to list, and the catch-all forces every category.
+        let action = read_classify_action();
+        let filter_step = job_steps(&action)
+            .expect("the action has steps")
+            .into_iter()
+            .find_map(|(_, step)| step.contains("dorny/paths-filter@").then_some(step))
+            .expect("the action runs paths-filter");
+        let lines: Vec<&str> = filter_step.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| strip_comment(line).trim() == "id: filter"),
+            "the paths-filter step's id is `filter`, which the outputs read"
+        );
+        assert!(
+            lines.iter().any(
+                |line| strip_comment(line).trim() == "if: github.event_name == 'pull_request'"
+            ),
+            "the paths-filter step must be gated on `github.event_name == 'pull_request'`"
+        );
+        for (path, text) in all_workflows_and_actions() {
+            if path == CLASSIFY_ACTION {
+                continue;
+            }
+            assert!(
+                !text.contains("dorny/paths-filter"),
+                "{path} runs paths-filter itself; classify through {CLASSIFY_ACTION} instead"
+            );
+        }
+    }
+
+    /// The `value:` of every output the action declares.
+    fn action_outputs(action: &str) -> BTreeMap<String, String> {
+        let block = top_level_block(action, "outputs");
+        let mut outputs = BTreeMap::new();
+        let mut current: Option<String> = None;
+        for line in block.lines() {
+            let code = strip_comment(line);
+            if code.trim().is_empty() {
+                continue;
+            }
+            if indent_of(code) == 2 {
+                current = code.trim().strip_suffix(':').map(str::to_owned);
+            } else if let (Some(name), Some(value)) =
+                (&current, code.trim().strip_prefix("value: "))
+            {
+                outputs.insert(name.clone(), value.trim().to_owned());
+            }
+        }
+        outputs
+    }
+
+    /// The `changes` outputs a workflow reads: every whole
+    /// `needs.changes.outputs.<name>` reference outside a YAML comment. The
+    /// name runs to the end of the identifier, so `rust_x` is not a read of
+    /// `rust`, and a reference preceded by an identifier character is not one.
+    fn changes_output_reads(text: &str) -> std::collections::BTreeSet<String> {
+        const PREFIX: &str = "needs.changes.outputs.";
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        let mut reads = std::collections::BTreeSet::new();
+        for line in text.lines() {
+            let code = if line.trim_start().starts_with('#') {
+                ""
+            } else {
+                strip_comment(line)
+            };
+            for (at, _) in code.match_indices(PREFIX) {
+                if code[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_ident(c) || c == '.')
+                {
+                    continue;
+                }
+                let name: String = code[at + PREFIX.len()..]
+                    .chars()
+                    .take_while(|c| is_ident(*c))
+                    .collect();
+                reads.insert(name);
+            }
+        }
+        reads
+    }
+
+    #[test]
+    fn changes_output_reads_skips_comments_and_longer_names() {
+        let text = "\
+    if: needs.changes.outputs.rust == 'true'
+    # needs.changes.outputs.lint == 'true'
+# needs.changes.outputs.e2e == 'true'
+    if: x # needs.changes.outputs.docs
+    if: needs.changes.outputs.heavy_x == 'true'
+    if: xneeds.changes.outputs.tpn == 'true'
+";
+        let reads: Vec<String> = changes_output_reads(text).into_iter().collect();
+        assert_eq!(reads, ["heavy_x", "rust"]);
+    }
+
+    /// Every output is a comparison with the string 'true'. paths-filter sets
+    /// a filter's output to the string 'false' when it does not match, and
+    /// 'false' is truthy in an expression, so the old
+    /// `steps.filter.outputs.X || steps.all.outputs.forced` never let a forced
+    /// run win on a pull request.
+    #[test]
+    fn change_outputs_compare_with_the_string_true() {
+        let action = read_classify_action();
+        let outputs = action_outputs(&action);
+        let filters = paths_filters(&action);
+        for (name, _) in &filters {
+            if name == "all" || name == "inert" {
+                continue;
+            }
+            assert_eq!(
+                outputs.get(name).map(String::as_str),
+                Some(
+                    format!(
+                        "${{{{ steps.filter.outputs.{name} == 'true' || \
+                         steps.all.outputs.forced == 'true' }}}}"
+                    )
+                    .as_str()
+                ),
+                "the action's `{name}` output"
+            );
+        }
+        for name in outputs.keys() {
+            assert!(
+                filters.iter().any(|(filter, _)| filter == name),
+                "the action's `{name}` output is not a path category"
+            );
+        }
+        let mut read_outputs = std::collections::BTreeSet::new();
+        // Outputs that are not a path category, each read by its workflow.
+        let not_categories = [
+            ("ci.yml", "windows"),
+            ("e2e-selfhosted.yml", "sdk_version_matrix"),
+            ("e2e-selfhosted.yml", "sdk_pins"),
+        ];
+        for workflow in ["ci.yml", "e2e-selfhosted.yml"] {
+            let text = read_workflow(workflow);
+            let job = job_mapping(job_block(&text, "changes"), "outputs");
+            let reads = changes_output_reads(&text);
+            for (key, value) in &job {
+                assert!(
+                    reads.contains(key),
+                    "{workflow}'s `changes` job exports `{key}`, which no job reads"
+                );
+                if not_categories.contains(&(workflow, key.as_str())) {
+                    continue;
+                }
+                assert_eq!(
+                    value,
+                    &format!("${{{{ steps.classify.outputs.{key} == 'true' }}}}"),
+                    "{workflow}'s `changes` output `{key}`"
+                );
+                assert!(
+                    outputs.contains_key(key),
+                    "the action has no `{key}` output"
+                );
+                read_outputs.insert(key.clone());
+            }
+            // Every category a job reads is exported.
+            for name in &reads {
+                assert!(
+                    job.contains_key(name),
+                    "{workflow} reads `needs.changes.outputs.{name}`, which `changes` does not export"
+                );
+            }
+        }
+        for name in outputs.keys() {
+            assert!(
+                read_outputs.contains(name),
+                "the action's `{name}` output is exported by no `changes` job"
+            );
+        }
+    }
+
+    /// Dependabot's github-actions updater reads `.github/workflows` from `/`
+    /// but does not follow a local `uses: ./...` into a composite action, so
+    /// each local action's directory is listed by name, or its pins (the
+    /// paths-filter one in classify-changes) are never bumped. The list is
+    /// compared both ways, so an entry left behind by a removed action fails
+    /// too.
+    #[test]
+    fn dependabot_bumps_the_pins_in_every_local_action() {
+        let config = std::fs::read_to_string(repo_root().join(".github/dependabot.yml"))
+            .expect("reading .github/dependabot.yml")
+            .replace("\r\n", "\n");
+        let start = config
+            .find("  - package-ecosystem: github-actions\n")
+            .expect("dependabot.yml has a github-actions entry");
+        let rest = &config[start + 1..];
+        let entry = &rest[..rest.find("\n  - package-ecosystem:").unwrap_or(rest.len())];
+        assert!(
+            !entry
+                .lines()
+                .any(|line| line.trim().starts_with("directory:")),
+            "the github-actions entry lists `directories:`; Dependabot rejects `directory:` \
+             alongside it"
+        );
+        let lines: Vec<&str> = entry.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.trim() == "directories:")
+            .expect("the github-actions entry has a `directories:` list");
+        let indent = indent_of(lines[at]);
+        let directories: Vec<String> = lines[at + 1..]
+            .iter()
+            .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+            .take_while(|line| indent_of(line) > indent)
+            .filter_map(|line| strip_comment(line).trim().strip_prefix("- "))
+            .map(|item| strip_quotes(item.trim()))
+            .collect();
+        let mut wanted = vec!["/".to_owned()];
+        for (path, _) in all_local_actions() {
+            let dir = path
+                .rsplit_once('/')
+                .expect("an action file sits in a directory")
+                .0;
+            wanted.push(format!("/{dir}"));
+        }
+        let mut listed = directories;
+        listed.sort();
+        wanted.sort();
+        assert_eq!(
+            listed, wanted,
+            "dependabot.yml's github-actions `directories:` must list `/` and every local \
+             action's directory, and nothing else (a stale entry names a removed action)"
+        );
+    }
+
+    /// Every third-party action, in a workflow or a local action, is pinned to
+    /// a full commit SHA with the version in a trailing comment: a moving tag
+    /// lets a retagged or compromised action into CI silently.
+    #[test]
+    fn every_action_reference_is_pinned_to_a_full_commit_sha() {
+        let mut checked = 0;
+        for (path, text) in all_workflows_and_actions() {
+            for line in text.lines() {
+                let Some(reference) = line.trim().trim_start_matches("- ").strip_prefix("uses: ")
+                else {
+                    continue;
+                };
+                if reference.starts_with("./") {
+                    continue;
+                }
+                checked += 1;
+                let (target, comment) = reference.split_once(" # ").unwrap_or_else(|| {
+                    panic!("{path}: `{reference}` has no `# <version>` comment")
+                });
+                let sha = target
+                    .rsplit_once('@')
+                    .unwrap_or_else(|| panic!("{path}: `{reference}` has no `@<sha>`"))
+                    .1;
+                assert!(
+                    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{path}: `{reference}` is not pinned to a full commit SHA"
+                );
+                assert!(!comment.trim().is_empty(), "{path}: `{reference}`");
+            }
+        }
+        assert!(checked > 0, "found no `uses:` to check");
+    }
+
+    /// `clippy.toml` sets which lints fire, so a change to it alone must still
+    /// run clippy: in CI through the classify-changes action's `rust` category
+    /// (the `clippy` job) and `heavy` category (the Windows lane's clippy
+    /// steps), and before a push through the two clippy hooks' `files:`
+    /// patterns. An unclassified file would force a full run anyway; naming it
+    /// in both categories keeps that from depending on nobody marking it inert.
+    #[test]
+    fn a_clippy_toml_only_change_still_runs_clippy() {
+        let filters = paths_filters(&read_classify_action());
+        for category in ["rust", "heavy"] {
+            assert!(
+                filter_matches(paths_filter(&filters, category), "clippy.toml"),
+                "the classify-changes action's `{category}` category must match \
+                 `clippy.toml`, or an edit to it alone skips the clippy it configures"
+            );
+        }
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        for id in ["cargo-clippy", "cargo-clippy-e2e"] {
+            let block = hook_block(&config, id);
+            let files = block
+                .lines()
+                .find_map(|line| strip_comment(line).trim().strip_prefix("files:"))
+                .map_or_else(
+                    || panic!("hook `{id}` sets a `files:` pattern:\n{block}"),
+                    |value| strip_quotes(value.trim()),
+                );
+            let pattern = regex::Regex::new(&files).expect("the `files:` pattern compiles");
+            for path in ["clippy.toml", "crates/rocm-core/src/lib.rs"] {
+                assert!(
+                    pattern.is_match(path),
+                    "hook `{id}`'s `files: {files}` must match `{path}`"
+                );
+            }
         }
     }
 
@@ -8397,6 +10761,13 @@ fi
             ),
             (
                 "windows-release",
+                "Wheel builder self-test",
+                &["build_wheel.py --self-test"],
+                &[],
+                HEAVY,
+            ),
+            (
+                "windows-release",
                 "Pinned key consistency check",
                 &["cargo xtask verify-pinned-keys"],
                 &[],
@@ -8681,6 +11052,44 @@ fi
         }
     }
 
+    /// The CI installs of cargo-about (`ci.yml`'s `third-party-notices` job,
+    /// `dependabot-manifests.yml`'s `generate` job) run after a
+    /// setup-rust-toolchain step whose rust-cache restores `~/.cargo/bin`
+    /// (its `cache-bin` input defaults on), and are gated on a miss of their
+    /// own `Cache cargo-about` key. When that key misses but the rust-cache
+    /// restore (`cache-bin`) or an earlier step left a cargo-about in
+    /// `~/.cargo/bin`, a plain `cargo install` can fail the job with "binary
+    /// `cargo-about` already exists in destination", so each install line
+    /// carries `--force`. Every workflow and local action is read, so a new
+    /// install site is covered when it is spelled on one line as
+    /// `cargo install cargo-about@...`. Flags before the crate name, a command
+    /// wrapped over several lines, `cargo +toolchain install` and
+    /// `cargo binstall` are not seen. At least one install must be found, or
+    /// the check would pass with nothing left to check.
+    #[test]
+    fn every_ci_cargo_about_install_overwrites_a_restored_binary() {
+        let mut installs = 0;
+        for (path, text) in all_workflows_and_actions() {
+            for line in text.lines() {
+                let code = strip_comment(line);
+                if !code.contains("cargo install cargo-about@") {
+                    continue;
+                }
+                installs += 1;
+                assert!(
+                    code.split_whitespace().any(|word| word == "--force"),
+                    "{path} installs cargo-about without `--force`; a cargo-about that \
+                     rust-cache left in ~/.cargo/bin can fail the install:\n{line}"
+                );
+            }
+        }
+        assert!(
+            installs > 0,
+            "no workflow or local action runs `cargo install cargo-about@`; \
+             update this test if the install moved"
+        );
+    }
+
     /// Extract one prek hook's complete YAML block by its `- id:` value, up
     /// to the next line at or above this hook's own `- id:` indent — the
     /// same indent-based termination `job_block` and `nested_block` already
@@ -8797,6 +11206,54 @@ fi
         }
     }
 
+    /// hawkeye reports an included file that has no comment-style rule as
+    /// `unsupported` and still exits 0, so a new `includes` glob without a
+    /// matching `[[rules]]` entry, or a deleted rules block, would stop
+    /// enforcing headers on that file type with every check green.
+    /// `--fail-on-unknown` turns that into a failure, so both the local hook
+    /// and the CI step must pass it.
+    #[test]
+    fn license_header_checks_fail_on_files_hawkeye_cannot_check() {
+        let flag = "--fail-on-unknown";
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let entry = hook_block(&config, "license-headers")
+            .lines()
+            .map(strip_comment)
+            .find_map(|line| line.trim().strip_prefix("entry:"))
+            .expect("the license-headers hook has an `entry:`");
+        let words: Vec<&str> = entry.split_whitespace().collect();
+        assert!(
+            words.contains(&"hawkeye") && words.contains(&"check") && words.contains(&flag),
+            "the license-headers hook's `entry:` is `{entry}`, which must run `hawkeye check \
+             {flag}`: without it hawkeye exits 0 for an included file type it has no rule for"
+        );
+
+        let ci = read_workflow("ci.yml");
+        let step = named_step(
+            job_block(&ci, "license-headers"),
+            "- name: Check license headers",
+        );
+        let code: Vec<&str> = step.lines().map(strip_comment).collect();
+        assert!(
+            code.iter().any(|line| {
+                line.contains("hawkeye")
+                    && line.contains(" check ")
+                    && line.split_whitespace().any(|word| word == flag)
+            }),
+            "the CI `Check license headers` step must run `hawkeye check {flag}`, or a file \
+             type hawkeye has no rule for is skipped with the job green:\n{step}"
+        );
+        assert!(
+            !code
+                .iter()
+                .any(|line| line.contains("|| true") || line.contains("continue-on-error")),
+            "the CI `Check license headers` step must not swallow hawkeye's exit status \
+             (`|| true`, `continue-on-error`), or the flag above cannot fail the job:\n{step}"
+        );
+    }
+
     /// `cargo xtask check-architecture-doc` is only a gate if all three places
     /// that can fail a change actually run it: the pre-commit hook, the pre-push
     /// hook (which reads the working tree, so it catches a commit made with
@@ -8852,15 +11309,9 @@ fi
              like the other xtask checks in the clippy job"
         );
 
-        let start = ci
-            .find("            rust:\n")
-            .expect("ci.yml defines the `rust` path filter");
-        let end = start
-            + ci[start..]
-                .find("            heavy:\n")
-                .expect("ci.yml defines the `heavy` path filter after `rust`");
+        let filters = paths_filters(&read_classify_action());
         assert!(
-            ci[start..end].contains("- 'docs/architecture.md'"),
+            filter_matches(paths_filter(&filters, "rust"), "docs/architecture.md"),
             "the `rust` path filter must include docs/architecture.md, so a doc-only edit \
              re-runs `{command}`"
         );
@@ -8917,6 +11368,102 @@ fi
                 .any(|line| strip_comment(line).contains("advisory")),
             "the cargo-module-size hook's name and entry must not say advisory:\n{block}"
         );
+    }
+
+    /// The `feature-naming` hook runs the e2e suite's naming guard at commit time,
+    /// so a mis-numbered scenario or a missing `@id:` fails the commit that stages
+    /// it instead of a CI run. Its entry names a test target by file name, so the
+    /// target must still exist. Its `files:` filter is checked against fixed
+    /// sample paths: it must match a `.feature` file directly under
+    /// `tests/e2e-cucumber/features/` and the guard itself, and must not match a
+    /// `.feature` file under a directory that only contains that path further
+    /// down (which the `^` anchor rules out), a name that continues past
+    /// `.feature` (which the `$` anchor rules out), or a `.feature` file or
+    /// README elsewhere in the crate. It stays at pre-commit and in `local-tools`,
+    /// and sets none of `types:`, `types_or:`, `exclude:` or `always_run:`, so
+    /// `files:` alone decides when it fires.
+    #[test]
+    fn feature_naming_hook_runs_the_naming_guard_when_a_feature_file_is_staged() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let block = hook_block(&config, "feature-naming");
+        assert!(
+            hook_block_sets(
+                block,
+                "entry: cargo test -p e2e-cucumber --test feature_naming"
+            ),
+            "feature-naming hook must run exactly the `feature_naming` test target:\n{block}"
+        );
+        assert!(
+            repo_root()
+                .join("tests/e2e-cucumber/tests/feature_naming.rs")
+                .is_file(),
+            "the feature-naming hook's entry names tests/e2e-cucumber/tests/feature_naming.rs, \
+             which no longer exists"
+        );
+        for (flag, why) in [
+            (
+                "stages: [pre-commit]",
+                "it is the commit-time mirror of a CI test",
+            ),
+            (
+                "pass_filenames: false",
+                "cargo would read one appended filename as a test-name filter that \
+                 matches no test, so the hook would pass having run nothing",
+            ),
+            ("language: system", "it runs the local cargo"),
+            (
+                "groups: [local-tools]",
+                "it compiles e2e-cucumber, and `local-tools` is the group for hooks \
+                 that need a full Rust compile",
+            ),
+        ] {
+            assert!(
+                hook_block_sets(block, flag),
+                "feature-naming hook must set `{flag}`: {why}:\n{block}"
+            );
+        }
+        for filter_key in ["types:", "types_or:", "exclude:", "always_run:"] {
+            assert!(
+                !hook_block_mentions(block, filter_key),
+                "feature-naming hook must not set `{filter_key}`: `files:` alone decides \
+                 when it fires, and the samples below check only `files:`:\n{block}"
+            );
+        }
+
+        let files = strip_quotes(
+            block
+                .lines()
+                .find_map(|line| strip_comment(line).trim().strip_prefix("files: "))
+                .unwrap_or_else(|| {
+                    panic!("feature-naming hook must set a `files:` filter:\n{block}")
+                }),
+        );
+        let filter = regex::Regex::new(&files)
+            .unwrap_or_else(|e| panic!("feature-naming `files:` is not a valid regex: {e}"));
+        for path in [
+            "tests/e2e-cucumber/features/chat.feature",
+            "tests/e2e-cucumber/features/new_area.feature",
+            "tests/e2e-cucumber/tests/feature_naming.rs",
+        ] {
+            assert!(
+                filter.is_match(path),
+                "feature-naming `files:` filter {files:?} must match {path}"
+            );
+        }
+        for path in [
+            "vendor/tests/e2e-cucumber/features/x.feature",
+            "tests/e2e-cucumber/features/x.feature.orig",
+            "tests/e2e-cucumber/src/x.feature",
+            "tests/e2e-cucumber/README.md",
+        ] {
+            assert!(
+                !filter.is_match(path),
+                "feature-naming `files:` filter {files:?} must not match {path}, or the \
+                 hook compiles e2e-cucumber on commits it has nothing to say about"
+            );
+        }
     }
 
     // Extractor guards: prove the helpers above actually parse the shapes they
@@ -9441,6 +11988,26 @@ jobs:
                 condition: "always() && github.event_name == 'pull_request' \
                             && github.event.pull_request.head.repo.full_name == github.repository \
                             && needs.e2e-gpu.outputs.stale == 'true'"
+                    .to_owned(),
+                matrix_lane: false,
+            },
+            // The report's own condition: skips because the `serve` output of a
+            // skipped `changes` is empty.
+            PinnedIf {
+                job: "e2e-gpu-settled",
+                condition: "always() && (needs.changes.outputs.serve == 'true' \
+                            || github.event_name == 'workflow_dispatch')"
+                    .to_owned(),
+                matrix_lane: false,
+            },
+            // Skips on `closed`: every job it needs is skipped, so the count of
+            // abandoned legs is empty and its condition is false.
+            PinnedIf {
+                job: "cancel-abandoned-mi300x-lane",
+                condition: "${{ always() && (needs.e2e-gpu-settled.result == 'failure' \
+                            || needs.e2e-gpu-settled.result == 'cancelled' \
+                            || (needs.e2e-gpu-settled.outputs.abandoned_count != '' \
+                            && needs.e2e-gpu-settled.outputs.abandoned_count != '0')) }}"
                     .to_owned(),
                 matrix_lane: false,
             },
@@ -11120,7 +13687,7 @@ permissions:
 
     /// What the pull request's gate job may and may not do: it holds no queue
     /// credential, dispatches the workflow as it is on main, and publishes only
-    /// the queue run's release report as the MI300X one.
+    /// the queue run's release report as the gfx942 one.
     #[test]
     fn the_pull_request_gate_dispatches_the_workflow_on_main_and_nothing_else() {
         let text = read_workflow("e2e-selfhosted.yml");
@@ -11211,7 +13778,7 @@ permissions:
             gate.contains("=~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"),
             "the branch name must be checked before it is passed on"
         );
-        // Its one report, the MI300X cell the queue's run stands for.
+        // Its one report, the gfx942 cell the queue's run stands for.
         assert_eq!(
             uploaded_report_artifact("e2e-selfhosted.yml", &text, "e2e-gpu-queue"),
             "e2e-gpu-report"
@@ -11234,12 +13801,17 @@ permissions:
 
     /// The queue side's half of the gate's contract, as the gate reads it: the
     /// first line of `refused.txt` starts with this when the queue refused for
-    /// the nightly's window, and the MI300X lane's release report sits at this
+    /// the nightly's window, and the MI325X lane's release report sits at this
     /// path of the `queue-pr-run-results` artifact. The queue side is not in this
     /// repository: these are the gate's half, shared by the script check, the
     /// mock runs and the doc check below so none can drift alone.
     const QUEUE_NIGHTLY_REFUSAL: &str = "nightly:";
-    const QUEUE_REPORT_PATH: &str = "mi300x/release/results/report.json";
+    const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
+    /// The lane the queue side ran pull requests on before it moved to mi325x: the
+    /// gate still reads it, so either order of the two deployments works. Only the
+    /// mock runs, which are Unix-only, use it.
+    #[cfg(unix)]
+    const QUEUE_REPORT_PATH_BEFORE_MI325X: &str = "mi300x/release/results/report.json";
 
     /// One run of the gate's script against a mock `gh`: what to answer and what
     /// the queue run published.
@@ -11498,10 +14070,10 @@ esac
         let run = run_gate_script(&Gate {
             results: Some(vec![
                 (QUEUE_REPORT_PATH, "{}"),
-                ("mi300x/release/results/platform.json", "{}"),
+                ("mi325x/release/results/platform.json", "{}"),
                 // Another lane's and another channel's files are not this job's.
                 ("w7900/release/results/report.json", "{}"),
-                ("mi300x/nightly/results/report.json", "{}"),
+                ("mi325x/nightly/results/report.json", "{}"),
             ]),
             ..Gate::default()
         });
@@ -11535,6 +14107,46 @@ esac
         );
     }
 
+    /// The queue side and this workflow are deployed apart: while the queue still
+    /// runs pull requests on mi300x, the gate takes that lane's report, and it
+    /// prefers mi325x's when both are there.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_reads_the_mi300x_lane_until_the_queue_side_moves() {
+        if !jq_available() {
+            return;
+        }
+        let before = run_gate_script(&Gate {
+            results: Some(vec![
+                (QUEUE_REPORT_PATH_BEFORE_MI325X, "{}"),
+                ("mi300x/release/results/platform.json", "{}"),
+            ]),
+            ..Gate::default()
+        });
+        assert_eq!(before.code, 0, "{}", before.log);
+        assert_eq!(
+            before.report,
+            ["platform.json", "report.json"],
+            "{}",
+            before.log
+        );
+        let both = run_gate_script(&Gate {
+            results: Some(vec![
+                (QUEUE_REPORT_PATH_BEFORE_MI325X, "{}"),
+                (QUEUE_REPORT_PATH, "{}"),
+                ("mi325x/release/results/platform.json", "{}"),
+            ]),
+            ..Gate::default()
+        });
+        assert_eq!(both.code, 0, "{}", both.log);
+        assert_eq!(
+            both.report,
+            ["platform.json", "report.json"],
+            "{}",
+            both.log
+        );
+    }
+
     #[test]
     #[cfg(unix)]
     fn queue_gate_script_follows_the_runs_verdict_but_still_publishes_its_report() {
@@ -11548,7 +14160,7 @@ esac
         });
         assert_eq!(failed.code, 1, "{}", failed.log);
         assert_eq!(failed.report, ["report.json"], "{}", failed.log);
-        // A run with no MI300X release report is red, whatever else it published.
+        // A run with no MI325X release report is red, whatever else it published.
         let none = run_gate_script(&Gate {
             results: Some(vec![("w7900/release/results/report.json", "{}")]),
             ..Gate::default()
@@ -11556,7 +14168,8 @@ esac
         assert_eq!(none.code, 1, "{}", none.log);
         assert!(none.report.is_empty());
         assert!(
-            none.log.contains("left no MI300X release report"),
+            none.log
+                .contains("left no MI325X (or, until the queue side moves, MI300X) release report"),
             "{}",
             none.log
         );
@@ -11866,7 +14479,7 @@ esac
                     "results=queue-results/{}",
                     QUEUE_REPORT_PATH.trim_end_matches("/report.json")
                 )),
-            "the gate must read refused.txt and the MI300X release results directory"
+            "the gate must read refused.txt and the MI325X release results directory"
         );
         let doc = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -12332,14 +14945,37 @@ esac
         );
     }
 
-    /// The job's time limit, the lanes' wait and run limits and what the doc and
-    /// the workflow comment say of them move together: a lane may wait its whole
-    /// wait limit and then run its whole run limit, and the job's limit must
-    /// leave the 30 minutes finishing and publishing a run can take after both.
+    /// The nightly's lane wait and run limits, in seconds, as the doc's run inputs
+    /// give them, and the text the doc and `queue-run.yml`'s comment say of them.
+    /// The job's time limit follows from them in
+    /// `the_queue_job_timeouts_cover_the_publish_commands_bound`.
     #[test]
-    fn the_queue_run_timeout_covers_the_wait_and_run_limits_the_doc_gives() {
+    fn the_queue_run_limits_in_the_doc_and_the_workflow_comment_agree() {
         let doc = docs_nightly_on_the_queue();
         let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (wait_secs, run_secs) = queue_run_limits(&flat);
+        let wait_text = format!("{} h {} min", wait_secs / 3600, wait_secs % 3600 / 60);
+        assert!(flat.contains(&wait_text), "the doc must say {wait_text}");
+        let run_text = format!("{} h", run_secs / 3600);
+        assert_eq!(run_secs % 3600, 0, "the run limit is whole hours");
+        assert!(
+            flat.contains(&format!("{run_text} ({run_secs} s")),
+            "the doc's start section must give the run limit as {run_text} ({run_secs} s"
+        );
+        let text = read_workflow("queue-run.yml");
+        assert!(
+            text.contains(&format!("{wait_secs} s ({wait_text})")),
+            "queue-run.yml's comment must give the wait as {wait_secs} s ({wait_text})"
+        );
+        assert!(
+            text.contains(&format!("{run_text} counted from its start")),
+            "queue-run.yml's comment must give the run limit as {run_text}"
+        );
+    }
+
+    /// The nightly's lane wait and run limits as the doc's run inputs give them,
+    /// in seconds, each also in the doc's start section.
+    fn queue_run_limits(flat: &str) -> (u64, u64) {
         // The wait limit as the run inputs give it: the bullet "- the wait — ...
         // at most N seconds", anchored on the bullet's own opening like the run
         // limit below, so no earlier "at most N" in the doc can be picked up.
@@ -12370,49 +15006,127 @@ esac
             flat.contains(&format!("({run_secs} s")),
             "the doc's start section must give the same run limit"
         );
-        let run_text = format!("{} h", run_secs / 3600);
-        assert_eq!(run_secs % 3600, 0, "the run limit is whole hours");
-        assert!(
-            flat.contains(&format!("{run_text} ({run_secs} s")),
-            "the doc's start section must give the run limit as {run_text} ({run_secs} s"
-        );
-        let text = read_workflow("queue-run.yml");
-        assert!(
-            text.contains(&format!("{wait_secs} s ({wait_text})")),
-            "queue-run.yml's comment must give the wait as {wait_secs} s ({wait_text})"
-        );
-        assert!(
-            text.contains(&format!("{run_text} counted from its start")),
-            "queue-run.yml's comment must give the run limit as {run_text}"
-        );
-        let timeout_minutes: u64 = text
-            .lines()
-            .find_map(|line| line.strip_prefix("    timeout-minutes: "))
-            .expect("queue-run.yml's job has timeout-minutes")
-            .trim()
+        (wait_secs, run_secs)
+    }
+
+    /// The most seconds the publish command asks for a run and follows it, for
+    /// lanes that wait at most `wait_secs` to be started and run at most
+    /// `run_secs`. The command is kept with the queue side, outside this
+    /// repository, so its constants are written out here and in the doc, and this
+    /// is the one place that sums them: the start asked again for 3600 s, a pause
+    /// of 30 s and one last start call of 600 s; the wait for the run (the two
+    /// limits, 120 s for a cancelled lane to stop, 600 s for a passed lane's
+    /// files, one poll of 60 s and one finish of 1800 s); then one more poll, one
+    /// status call (60 s each) and a last finish.
+    fn publish_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
+        PUBLISH_START_SECS + publish_follow_secs(wait_secs, run_secs) + 60 + 60 + 1800
+    }
+
+    /// The start, asked again for 3600 s, a pause of 30 s and one last call of 600 s.
+    const PUBLISH_START_SECS: u64 = 3600 + 30 + 600;
+
+    /// The wait for a run, in the sum above.
+    fn publish_follow_secs(wait_secs: u64, run_secs: u64) -> u64 {
+        wait_secs + run_secs + 120 + 600 + 60 + 1800
+    }
+
+    /// The `timeout-minutes` of the one job block it is given.
+    fn job_timeout_minutes(block: &str) -> u64 {
+        job_scalar(block, "timeout-minutes")
             .parse()
-            .expect("timeout-minutes is a number");
+            .expect("timeout-minutes is a number")
+    }
+
+    /// A job that waits on the queue side must outlast the publish command: past
+    /// its time limit GitHub cuts the job off, the lane reads as cancelled and
+    /// nothing is published. Each run job's limit is the command's bound, rounded
+    /// up to a minute, plus the 20 minutes its comment names for the runner's own
+    /// delays; the gate job's is the pull request run's plus 10 minutes, and a
+    /// GitHub-hosted job ends at 360 minutes whatever it says.
+    #[test]
+    fn the_queue_job_timeouts_cover_the_publish_commands_bound() {
+        let doc = docs_nightly_on_the_queue();
+        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+        let margin = 20;
+        let mut run_timeouts = Vec::new();
+        // The lanes' wait and run limits: the nightly's are read from the doc's
+        // run inputs; a pull request's are the preset in the doc's "Pull requests"
+        // section, checked below.
+        let (nightly_wait, nightly_run) = queue_run_limits(&flat);
+        for (file, wait_secs, run_secs) in [
+            ("queue-run.yml", nightly_wait, nightly_run),
+            ("queue-pr-run.yml", 45 * 60, 75 * 60),
+        ] {
+            let bound_secs = publish_bound_secs(wait_secs, run_secs);
+            let follow_secs = publish_follow_secs(wait_secs, run_secs);
+            let bound = bound_secs.div_ceil(60);
+            let timeout = bound + margin;
+            let text = read_workflow(file);
+            assert_eq!(
+                job_timeout_minutes(job_block(&text, "run")),
+                timeout,
+                "{file}: timeout-minutes must be the publish command's {bound_secs} s bound ({bound} min) plus {margin} min"
+            );
+            // The comment's words, joined past the line breaks, from the bound to
+            // the timeout line: the totals it gives are the derived ones and the
+            // sentence ends at `timeout-minutes`, so a stale total cannot sit in
+            // the stretch the test reads.
+            let comment = text
+                .lines()
+                .map(|line| line.trim().trim_start_matches("# "))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let needed = format!(
+                "the publish command gives up after {bound} min at the latest (docs/nightly-on-the-queue.md has the sum). {margin} min are margin for the runner's own delays and the upload: {timeout} min. timeout-minutes: {timeout}"
+            );
+            assert!(
+                comment.contains(&needed),
+                "{file}: the comment above timeout-minutes must say: {needed}"
+            );
+            // The doc gives the same sums, step by step.
+            for needed in [
+                format!("the whole is {bound_secs} s, {bound} min"),
+                format!("`timeout-minutes` is {timeout}"),
+                format!("the wait is {follow_secs} s"),
+                format!("({PUBLISH_START_SECS} s)"),
+            ] {
+                assert!(
+                    flat.contains(&needed),
+                    "docs/nightly-on-the-queue.md must say, for {file}: {needed}"
+                );
+            }
+            run_timeouts.push(timeout);
+        }
         assert!(
-            timeout_minutes * 60 >= wait_secs + run_secs + 30 * 60,
-            "timeout-minutes: {timeout_minutes} leaves less than 30 minutes after a {wait_secs} s wait and a {run_secs} s run"
+            flat.contains("lane that waits at most 45 minutes to be started and runs at most 75"),
+            "the doc must give a pull request's lane limits, 45 and 75 min, which the bound above uses"
         );
-        // What the timeout holds beyond the two limits and the 30 minutes: the
-        // margin the comment names. Derived, so it cannot drift from the number.
+        let selfhosted = read_workflow("e2e-selfhosted.yml");
+        let gate = job_timeout_minutes(job_block(&selfhosted, "e2e-gpu-queue"));
+        let pr_run = run_timeouts[1];
         assert_eq!(
-            (wait_secs + run_secs) % 60,
-            0,
-            "the limits are whole minutes"
+            gate,
+            pr_run + 10,
+            "e2e-gpu-queue waits for queue-pr-run.yml: its timeout-minutes is that job's {pr_run} plus 10"
         );
-        let margin_minutes = timeout_minutes - (wait_secs + run_secs) / 60 - 30;
-        // The comment's last lines and the timeout line, exactly: a stale total or
-        // margin anywhere else in the file cannot satisfy this.
+        for needed in [
+            format!("The queue run's own limit is {pr_run} min;"),
+            format!("add\n    # 10 min: {gate}. A GitHub-hosted job ends at 360 min"),
+        ] {
+            assert!(
+                selfhosted.contains(&needed),
+                "e2e-selfhosted.yml: the comment above e2e-gpu-queue's timeout-minutes must say: {needed}"
+            );
+        }
         assert!(
-            text.contains(&format!(
-                "    # publishing the run can take 30 min more, and {margin_minutes} min are margin for the\n\
-                 \x20   # runner's own delays: {timeout_minutes} min.\n\
-                 \x20   timeout-minutes: {timeout_minutes}\n"
+            gate <= 360,
+            "e2e-gpu-queue runs on a GitHub-hosted runner, which ends a job at 360 min: {gate} would never be reached"
+        );
+        assert!(
+            flat.contains(&format!(
+                "plus 10 min for the dispatch and the download: {gate}"
             )),
-            "queue-run.yml's comment must give the 30 min, the {margin_minutes} min margin and the {timeout_minutes} min total, right above timeout-minutes"
+            "docs/nightly-on-the-queue.md must give the gate job's {gate} min limit"
         );
     }
 

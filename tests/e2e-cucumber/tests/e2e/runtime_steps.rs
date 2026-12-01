@@ -45,7 +45,13 @@ fn linked_runtimes_target(world: &E2eWorld) -> std::path::PathBuf {
         .path()
         .join("data")
         .join("real-runtimes");
-    let resolved = real.canonicalize().unwrap_or(real);
+    canonical_without_verbatim(&real)
+}
+
+/// `path` canonicalized, minus the verbatim `\\?\` prefix Windows adds (see
+/// [`linked_runtimes_target`] for why), or `path` itself if it cannot be.
+pub(crate) fn canonical_without_verbatim(path: &std::path::Path) -> std::path::PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let text = resolved.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return std::path::PathBuf::from(format!(r"\\{rest}"));
@@ -175,23 +181,33 @@ async fn setup_runtime_with_engine(world: &mut E2eWorld) {
     assert_engine_ready(world);
 }
 
-/// Point a pre-warmed shared tree at its canonical runtime when nothing is
-/// active yet.
+/// Point this scenario at the runtime a pre-warmed shared tree pins when
+/// nothing is active yet.
 ///
 /// The pre-warm activates what it installs, but the marker lives in the shared
 /// tree while `active_runtime_key` is read per scenario, and a repaired tree
 /// holds a superseded runtime beside its replacement. Left unset, the CLI
 /// refuses to auto-select from more than one runtime and every serve behind this
 /// precondition fails for a reason that names none of this.
+///
+/// Which runtime is `runtime_key_when_unset`'s call: the one the tree's
+/// `active.json` marker pins while the registry still holds it, and only when the
+/// tree names none, the newest canonical wheel runtime in `rocm runtimes list`.
+/// The marker comes first because `rocm runtimes activate` rewrites the shared
+/// `active.json` (for a symlinked scenario that marker is the shared one, see the
+/// doc of `E2eWorld::activate_shared_runtime`), so activating the newest installed
+/// runtime would move a release `n-2` leg pinned to 7.14.1 onto a newer SDK for
+/// every scenario after it (rocm-cli#1131).
 fn activate_shared_runtime_if_unset(world: &mut E2eWorld, runtimes: &str) {
     if !runtimes.contains("active_runtime_key: <unset>") {
         return;
     }
-    let runtime_key = e2e_cucumber::capability::canonical_wheel_runtime_key(runtimes)
-        .unwrap_or_else(|| {
-            panic!("shared runtime tree has no canonical wheel runtime:\n{runtimes}")
-        })
-        .to_owned();
+    let shared = crate::shared_runtimes_dir();
+    let runtime_key =
+        e2e_cucumber::shared_runtime::runtime_key_when_unset(shared.as_deref(), runtimes)
+            .unwrap_or_else(|| {
+                panic!("shared runtime tree has no canonical wheel runtime:\n{runtimes}")
+            });
     crate::run_rocm_ok(world, &["runtimes", "activate", &runtime_key]);
 }
 
@@ -2054,5 +2070,31 @@ async fn assert_no_runtime_registered(world: &mut E2eWorld) {
     assert!(
         stdout.contains("installed: none") || stdout.contains("managed_runtimes: 0"),
         "the refused adoption left a runtime registered:\n{stdout}"
+    );
+}
+
+/// Having removed every `--family` the user could try, the refusal has to leave
+/// somewhere to go — and that somewhere must be true on whatever host runs it.
+///
+/// This scenario asks for `--family gfx90c`, which is refused by
+/// `unsupported_requested_target_message` before any host probe runs, so the
+/// runner's own GPU has no bearing on the refusal. That makes this lane the
+/// proof that the refusal does not predict a backend: these runners are
+/// ROCm-capable, so an earlier draft's "`rocm serve <model>` runs on Lemonade's
+/// Vulkan backend" was being asserted green here on exactly the kind of host
+/// where it is false. `rocm examine` holds either way, and is the command that
+/// reports the real support level this PR added.
+#[then("the refusal points at examining what this host supports")]
+async fn assert_unsupported_family_points_at_examine(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    assert!(
+        output.contains("rocm examine"),
+        "the refusal took every package family away, so it must leave the user a \
+         next step:\n{output}"
+    );
+    assert!(
+        !output.contains("rocm serve"),
+        "this refusal never looked at the host's GPU, so it must not predict \
+         which backend serving would use here:\n{output}"
     );
 }
