@@ -15,6 +15,7 @@ __pycache__/
 /.hawkeye-bin/
 # skillscope writes its JSON run reports here.
 /.skillscope/
+/.skillgauge/
 /.claude
 /.supergoal/
 /plans/

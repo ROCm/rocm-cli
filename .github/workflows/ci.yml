@@ -1633,7 +1633,7 @@ jobs:
       # that actually runs. install-claude stays off; structural needs no
       # agent.
       - name: Check skill structure, dataset, and references
-        uses: amd/skillscope@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
+        uses: amd/skillgauge@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
         with:
           command: structural
           skills: skills/rocm-doctor

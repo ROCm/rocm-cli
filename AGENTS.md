@@ -424,7 +424,7 @@ Two checks gate it, and they cover different things:
   context, `Skill checks (skillscope)` (the job's `name:`, not the
   `skill-evals` job id), before a red run actually blocks a merge. Reproduce
   it locally with
-  `uv tool install git+https://github.com/amd/skillscope@v0.1.0`, then
+  `uv tool install git+https://github.com/amd/skillgauge@v0.1.0`, then
   `skillscope structural --skills-dir 'skills/rocm-doctor' --skill-files
   skill-card.md --skill-sections Description,Owner,License`. Add `--external`
   to check the outbound URLs too; CI does not, because a rate-limited host is
