@@ -7468,6 +7468,12 @@ index. `vllm-companion-03` checks that a cross-line companion with no plain
 wheel is refused before any package install.
 The [step definitions](../tests/e2e-cucumber/tests/e2e/vllm_companion_steps.rs)
 use shell stand-ins that record installed versions separately from command arguments.
+Unit tests in [install.rs](../engines/vllm/src/install.rs) cover the recovery and
+refusal decisions directly (`cargo test -p rocm-engine-vllm -- cross_line_recovery
+strict_no_local_requirement_for_cross_line`) and the SDK torch/torchvision/torchaudio
+stack retention and realignment
+(`cargo test -p rocm-engine-vllm -- installed_torch_stack_pins
+install_vllm_rocm10_discover_realigns_the_trio`).
 
 Run against a freshly built CLI:
 
@@ -7475,3 +7481,6 @@ Run against a freshly built CLI:
 cargo build -p rocm
 ROCM_CLI_BINARY=$PWD/target/debug/rocm cargo xtask e2e -- -n '^vllm-companion-'
 ```
+
+The `-n` form selects by scenario name and bypasses the harness's own gating, so it
+needs a Linux host for these scenarios.

@@ -2955,7 +2955,7 @@ ROCM_CLI_CACHE_DIR=$SANDBOX/rocm-cache/ \
 Expected result: exit 0, `removed cache <sandbox>/rocm-cache`, the link is
 gone, and `real-cache/keep` is still there.
 
-## vLLM SDK 10.1 Retained Stack
+## 22. vLLM SDK 10.1 Retained Stack
 
 On a Linux or WSL host with a supported AMD GPU and an installed ROCm 10.1
 wheel runtime, record that runtime's exact `torch`, `torchvision`, and
