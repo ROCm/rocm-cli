@@ -568,7 +568,7 @@ fn e2e_simulate_gpu_fault_launch() -> bool {
 /// The sentence the scenario asserts is composed by
 /// [`crate::serve_summary::fatal_startup_note`] from the engine's line. The bail
 /// is in the log because the supervisor writes it there on a real launch, after
-/// the engine's line, as here. The first marker line wins, so the engine's line
+/// the engine's line, as here. The first specific-marker line wins, so the engine's line
 /// is what the note quotes whether or not the bail is skipped: that the bail is
 /// never read as a failure of its own is pinned by `rocm-core`'s
 /// `the_engines_own_bail_is_not_read_back_as_a_second_failure`, not by the
@@ -2700,6 +2700,80 @@ mod tests {
             message.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS"),
             "{message}"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The ordinary terminal path: the interactive startup wait ended because the
+    /// server process exited, and `settle_ended_launch` (the one call
+    /// `launch_managed_service` makes for it) reads the cause from the service's
+    /// own log. Asserted with the state it settles, so a note cannot be named
+    /// for a launch that was not recorded as ended.
+    #[test]
+    fn settle_ended_launch_names_a_fatal_engine_error_and_records_the_stop() {
+        let (root, paths) = test_paths("settle-ended-fatal");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, std::process::id(), "starting");
+        record.engine = "vllm".to_owned();
+        record.write().expect("write");
+        fs::write(
+            &record.log_path,
+            "INFO loading weights\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n\
+             Traceback (most recent call last):\n\
+             RuntimeError: HIP error: hipErrorIllegalAddress\n",
+        )
+        .expect("log");
+
+        let message = settle_ended_launch(
+            &paths,
+            &record.service_id,
+            "ProcessExited",
+            "model on vllm failed: the server process exited".to_owned(),
+            &|_| false,
+        );
+
+        assert!(
+            message.starts_with("model on vllm failed: the server process exited\n  note: "),
+            "{message}"
+        );
+        assert!(
+            message.contains("the engine reported a fatal error during startup")
+                && message.contains("`RuntimeError: HIP error: hipErrorIllegalAddress`"),
+            "the note names the cause under the wrapper: {message}"
+        );
+        assert!(!message.contains("ran out of GPU memory"), "{message}");
+        let settled = ManagedServiceRecord::read_manifest(&paths, &record.service_id)
+            .expect("the manifest is still there");
+        assert_eq!(settled.status, "stopped", "the launch is recorded as ended");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settle_ended_launch_gives_an_out_of_memory_death_the_memory_note_alone() {
+        // The class's other member: an OOM log carries the engine-core wrapper
+        // too, and the one note it gets is the memory one.
+        let (root, paths) = test_paths("settle-ended-oom");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, std::process::id(), "starting");
+        record.engine = "vllm".to_owned();
+        record.write().expect("write");
+        fs::write(
+            &record.log_path,
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+        )
+        .expect("log");
+
+        let message = settle_ended_launch(
+            &paths,
+            &record.service_id,
+            "ProcessExited",
+            "headline".to_owned(),
+            &|_| false,
+        );
+
+        assert!(message.contains("ran out of GPU memory"), "{message}");
+        assert!(!message.contains("fatal error during startup"), "{message}");
         let _ = fs::remove_dir_all(root);
     }
 

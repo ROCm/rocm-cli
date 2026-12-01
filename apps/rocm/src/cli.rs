@@ -632,8 +632,12 @@ rocm serve qwen --verbose --device gpu_required")]
         /// Keep waiting until the server answers requests or its engine gives up
         /// (vLLM and AIM after 5 minutes by default, raised with
         /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`;
-        /// a vLLM engine that logs a fatal error while starting ends the wait
-        /// within seconds, and the failure names that line),
+        /// a vLLM engine that logs a fatal error while starting gives up within
+        /// seconds of that line instead, but this wait checks that the server is
+        /// still running only between its 45-second readiness passes, so the
+        /// failure can arrive up to about 45 seconds later; it names that line,
+        /// except for a server an earlier `rocm serve` launched, which it names
+        /// no cause for),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
         /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits

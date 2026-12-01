@@ -3790,6 +3790,7 @@ async fn plant_gpu_fault_launch(world: &mut E2eWorld) {
 }
 
 #[then("the deployment summary names the engine's fatal startup error")]
+#[then("the serve failure names the engine's fatal startup error")]
 async fn assert_gpu_fault_named(world: &mut E2eWorld) {
     let screen = world
         .tui
@@ -3800,11 +3801,11 @@ async fn assert_gpu_fault_named(world: &mut E2eWorld) {
     let flattened = screen_without_whitespace(&screen);
     assert!(
         flattened.contains("theenginereportedafatalerrorduringstartup"),
-        "the summary must say the engine hit a fatal error:\n{screen}"
+        "the screen must say the engine hit a fatal error:\n{screen}"
     );
     // The engine's own line is what names the cause. The planted log carries it
     // twice, once as the engine wrote it and once quoted by the supervisor's
-    // bail, which a real launch writes after it. The first marker line wins, so
+    // bail, which a real launch writes after it. The first specific-marker line wins, so
     // this passes whether or not the bail is skipped; the skip itself is pinned
     // by `the_engines_own_bail_is_not_read_back_as_a_second_failure` in
     // `crates/rocm-core/src/vllm_fatal.rs`. What is asserted here is that the
@@ -3813,17 +3814,18 @@ async fn assert_gpu_fault_named(world: &mut E2eWorld) {
     assert!(
         flattened
             .contains("HSA_STATUS_ERROR_EXCEPTION:AnHSAILoperationresultedinahardwareexception"),
-        "the summary must quote the engine's own fault line:\n{screen}"
+        "the screen must quote the engine's own fault line:\n{screen}"
     );
     assert!(
         !flattened.contains(&screen_without_whitespace(
             rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
         )),
-        "the summary must not quote the supervisor's own bail back:\n{screen}"
+        "the screen must not quote the supervisor's own bail back:\n{screen}"
     );
 }
 
 #[then("the deployment summary does not blame GPU memory")]
+#[then("the serve failure does not blame GPU memory")]
 async fn assert_gpu_fault_is_not_blamed_on_memory(world: &mut E2eWorld) {
     let screen = world
         .tui
@@ -3834,6 +3836,34 @@ async fn assert_gpu_fault_is_not_blamed_on_memory(world: &mut E2eWorld) {
     assert!(
         !flattened.contains("ranoutofGPUmemory") && !flattened.contains("--gpu-memory-utilization"),
         "a GPU fault is not an out-of-memory failure:\n{screen}"
+    );
+}
+
+#[then("the deployment summary reports the launch as failed to start")]
+async fn assert_summary_reports_failed_to_start(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    // The three places the summary says what state the launch is in. The note
+    // is asserted by the step beside this one; here are the heading and the
+    // status row, which `render_summary` derives from the same cause value as
+    // the note (`EndedLaunchCause::status_label`) and which used to read
+    // "not ready yet" and `starting` next to a note saying the server cannot
+    // recover.
+    assert!(
+        flattened.contains("Deploymentsummary(failedtostart)"),
+        "the heading must say the launch failed to start:\n{screen}"
+    );
+    assert!(
+        flattened.contains("statusfailedtostart"),
+        "the status row must say the launch failed to start:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("notreadyyet") && !flattened.contains("statusstarting"),
+        "a launch known to have failed must not be shown as still starting:\n{screen}"
     );
 }
 

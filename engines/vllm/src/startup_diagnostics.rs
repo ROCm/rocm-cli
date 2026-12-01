@@ -123,16 +123,24 @@ pub(crate) fn fatal_startup_message(fatal_line: &str, log_path: Option<&Path>) -
 const FATAL_WATCH_MAX_READ: u64 = 4 * 1024 * 1024;
 
 /// Follows the startup log between readiness polls and reports the first fatal
-/// line (see [`rocm_core::vllm_fatal_startup_line`]) that appears in it.
+/// line (see [`rocm_core::vllm_fatal_startup_finding`]) that appears in it.
 ///
 /// vLLM's API-server process stays alive and silent after its engine core dies,
 /// so the child exiting is not a signal the wait can rely on; the log is. Each
-/// [`poll`](Self::poll) reads only the bytes added since the last one, so the
-/// cost of watching does not grow with the log. The log is created afresh for
-/// each launch, so reading from the start sees only this launch.
+/// [`poll`](Self::poll) reads only the bytes added since the last one, at most
+/// [`FATAL_WATCH_MAX_READ`] of them, so the cost of watching grows with what the
+/// log gained between polls, not with the log. The one case that reads more than
+/// the new bytes is an unterminated line: it is left unconsumed and read again
+/// from its start on the next poll until its newline arrives, so a line that is
+/// repainted without one (a `\r` progress bar) costs up to the read budget on
+/// every poll. The log is created afresh for each launch, so reading from the
+/// start sees only this launch.
 pub(crate) struct FatalLogWatch {
     path: Option<std::path::PathBuf>,
     offset: u64,
+    /// The engine core's generic wrapper line, found with no cause beside it and
+    /// held back for one poll (see [`poll`](Self::poll)).
+    held_wrapper: Option<String>,
 }
 
 impl FatalLogWatch {
@@ -140,10 +148,22 @@ impl FatalLogWatch {
         Self {
             path: log_path.map(Path::to_path_buf),
             offset: 0,
+            held_wrapper: None,
         }
     }
 
     /// The first fatal line in what the log gained since the previous call.
+    ///
+    /// A line with a specific marker is reported at once. The engine core's
+    /// generic wrapper (`EngineCore failed to start`) is not: vLLM logs it before
+    /// the traceback that names the cause
+    /// ([`rocm_core::FatalStartupFinding::wrapper_only`]), and that traceback may
+    /// land in a later read than the wrapper. A wrapper with no cause beside it
+    /// is therefore held for one call, and reported by the next one unless that
+    /// read finds a specific marker, which is reported instead. A wrapper costs
+    /// one poll interval, and a child that exits within it is reported by the
+    /// wait's own exit check without a line; the failure that launch prints
+    /// afterwards names the cause from the whole log.
     ///
     /// A missing or unreadable log reports nothing: the watch is a shortcut past
     /// the readiness timeout, not a requirement of it. An unterminated last line
@@ -154,6 +174,20 @@ impl FatalLogWatch {
     /// the watch cannot stand still on it. A log that shrank (replaced
     /// or truncated) is read again from its start.
     pub(crate) fn poll(&mut self) -> Option<String> {
+        let finding = self.scan_new_bytes();
+        if let Some(specific) = finding.as_ref().filter(|finding| !finding.wrapper_only) {
+            self.held_wrapper = None;
+            return Some(specific.line.clone());
+        }
+        if let Some(held) = self.held_wrapper.take() {
+            return Some(held);
+        }
+        self.held_wrapper = finding.map(|finding| finding.line);
+        None
+    }
+
+    /// The finding in the complete lines the log gained since the last read.
+    fn scan_new_bytes(&mut self) -> Option<rocm_core::FatalStartupFinding> {
         use std::io::{Read, Seek, SeekFrom};
 
         let mut file = std::fs::File::open(self.path.as_deref()?).ok()?;
@@ -180,7 +214,7 @@ impl FatalLogWatch {
         // read at all, so a bail never quotes it cut short, and the next call
         // scans it whole.
         self.offset += consumed as u64;
-        rocm_core::vllm_fatal_startup_line(&String::from_utf8_lossy(&chunk[..consumed]))
+        rocm_core::vllm_fatal_startup_finding(&String::from_utf8_lossy(&chunk[..consumed]))
     }
 }
 
@@ -1504,8 +1538,9 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
     #[test]
     fn the_watch_reads_each_byte_once() {
         // A line already read and found healthy is not read again, so a fatal
-        // marker is attributed to the poll that saw it, and the cost of a poll
-        // does not grow with the log.
+        // marker is attributed to the poll that saw it, and a poll reads what the
+        // log gained since the last one (up to `FATAL_WATCH_MAX_READ`), not the
+        // log from its start.
         let (_dir, path) = watched_log();
         let mut watch = FatalLogWatch::new(Some(&path));
         // The write ends mid-line, so consuming the whole chunk (rather than
@@ -1598,8 +1633,11 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
             watch.offset, FATAL_WATCH_MAX_READ,
             "a run that fills the budget is consumed"
         );
-        append(&path, "\nEngineCore failed to start\n");
-        assert_eq!(watch.poll().as_deref(), Some("EngineCore failed to start"));
+        append(&path, "\nGPU stall detected on queue 3\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
     }
 
     #[test]
@@ -1612,8 +1650,71 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         );
         assert_eq!(watch.poll(), None);
 
-        fs::write(&path, "EngineCore failed to start\n").expect("replace the log");
-        assert_eq!(watch.poll().as_deref(), Some("EngineCore failed to start"));
+        fs::write(&path, "GPU stall detected on queue 3\n").expect("replace the log");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
+    }
+
+    #[test]
+    fn the_wrapper_is_held_for_the_traceback_that_names_the_cause() {
+        // `logger.exception("EngineCore failed to start.")` writes the wrapper and
+        // then the traceback; a poll that lands between the two must not name the
+        // wrapper when the next one will have the cause.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(
+            &path,
+            "(EngineCore pid=7) ERROR core.py:1510 EngineCore failed to start.\n",
+        );
+        assert_eq!(
+            watch.poll(),
+            None,
+            "the wrapper alone is held, not reported"
+        );
+        append(
+            &path,
+            "Traceback (most recent call last):\n\
+             RuntimeError: HIP error: hipErrorIllegalAddress\n",
+        );
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("RuntimeError: HIP error: hipErrorIllegalAddress")
+        );
+        assert_eq!(watch.poll(), None, "the held wrapper was dropped, not kept");
+    }
+
+    #[test]
+    fn a_wrapper_with_no_cause_after_it_is_reported_by_the_next_poll() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(
+            &path,
+            "(EngineCore pid=7) ERROR core.py:1510 EngineCore failed to start.\n",
+        );
+        assert_eq!(watch.poll(), None);
+        // Whatever the next read gains, if it names no cause, the wrapper is what
+        // there is to report.
+        append(&path, "INFO shutting down\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("(EngineCore pid=7) ERROR core.py:1510 EngineCore failed to start.")
+        );
+        assert_eq!(watch.poll(), None, "it is reported once");
+    }
+
+    #[test]
+    fn a_wrapper_is_reported_by_the_next_poll_when_the_log_has_not_grown() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(&path, "EngineCore failed to start.\n");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("EngineCore failed to start."),
+            "a log that went quiet must not keep the wrapper held forever"
+        );
     }
 
     #[test]

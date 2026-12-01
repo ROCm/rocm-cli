@@ -94,7 +94,9 @@ pub(crate) struct DeploymentSummary {
     /// What a launch that never became ready died of, when its engine log says
     /// ([`launch_ended_cause`]). Rendered as the last note and, because a launch
     /// that is known to have ended is not "still loading", in place of the
-    /// generic did-not-report-ready explanation: both come from this one value.
+    /// generic did-not-report-ready explanation, and the heading and `status`
+    /// row read [`EndedLaunchCause::status_label`] instead of "not ready yet"
+    /// and the recorded `starting`: all of it comes from this one value.
     pub ended_launch: Option<EndedLaunchCause>,
 }
 
@@ -199,13 +201,18 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
     let ready = summary.status == "ready";
     let smoke_failed = summary.smoke_failure.is_some() && !summary.already_running;
     let heading = if summary.already_running {
-        "Deployment summary (already running)"
+        "Deployment summary (already running)".to_owned()
     } else if smoke_failed {
-        "Deployment summary (smoke test failed)"
+        "Deployment summary (smoke test failed)".to_owned()
+    } else if let Some(cause) = &summary.ended_launch {
+        // A launch whose log says what it died of is not "not ready yet": that
+        // heading is for one that may still be loading. Derived from the cause
+        // that also drives the note below, so the two cannot disagree.
+        format!("Deployment summary ({})", cause.status_label())
     } else if ready {
-        "Deployment summary"
+        "Deployment summary".to_owned()
     } else {
-        "Deployment summary (not ready yet)"
+        "Deployment summary (not ready yet)".to_owned()
     };
 
     // (label, value) rows, in the order the ticket calls out. Throughput is
@@ -239,6 +246,8 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
                 "status",
                 if smoke_failed {
                     "started, smoke test failed".to_owned()
+                } else if let Some(cause) = &summary.ended_launch {
+                    cause.status_label().to_owned()
                 } else {
                     summary.status.clone()
                 },
@@ -268,7 +277,7 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
     let label_width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
 
     let mut out = String::new();
-    out.push_str(heading);
+    out.push_str(&heading);
     out.push('\n');
     for (label, value) in rows {
         let _ = writeln!(out, "  {label:<label_width$}  {value}");
@@ -530,8 +539,9 @@ fn compute_metrics(
 /// vacuous.
 ///
 /// The caller reads the cause once and prints from that value alone. The
-/// interactive summary ([`DeploymentSummary::ended_launch`]) takes its note and
-/// whether to add the "may still be loading" explanation from it; a `--wait`
+/// interactive summary ([`DeploymentSummary::ended_launch`]) takes its note, its
+/// heading and `status` row, and whether to add the "may still be loading"
+/// explanation from it; a `--wait`
 /// failure (`died_during_wait` in `service_launch/readiness.rs`) takes its note
 /// and whether to offer the readiness-timeout advice from it; the interactive
 /// wait's failure (`settle_ended_launch` there) takes its note. None of them
@@ -626,6 +636,18 @@ impl EndedLaunchCause {
             Self::OutOfMemory(note) | Self::FatalEngineError(note) => note,
         }
     }
+
+    /// What the summary's heading and `status` row call a launch that ended
+    /// for this cause, in place of the recorded `starting` and the "not ready
+    /// yet" of a launch that may still be loading. The same for both causes:
+    /// each says the server will not become ready as it is, which is not the
+    /// same as the process having exited (the summary is printed for a server
+    /// that can still be up, with its engine core dead).
+    pub(crate) const fn status_label(&self) -> &'static str {
+        match self {
+            Self::OutOfMemory(_) | Self::FatalEngineError(_) => "failed to start",
+        }
+    }
 }
 
 /// Classify a vLLM launch that failed to become ready from its log tail.
@@ -653,9 +675,10 @@ pub(crate) fn ended_launch_cause(
 /// see [`rocm_core::vllm_fatal_startup_line`]), naming the line that says so.
 ///
 /// `None` when the tail has no such line, or when `status` is not a launch that
-/// failed to become ready ([`serve_failed_to_become_ready`]). The engine stops
-/// waiting on the same line the moment it is written, so "waiting longer will
-/// not help" is true of the launch this note describes, not only advice.
+/// failed to become ready ([`serve_failed_to_become_ready`]). The engine's wait
+/// stops on a line of this kind within a poll or two of its being written (see
+/// `FatalLogWatch` in `rocm-engine-vllm`), so "waiting longer will not help" is
+/// true of the launch this note describes, not only advice.
 pub(crate) fn fatal_startup_note(status: &str, log_tail: &str) -> Option<String> {
     if !serve_failed_to_become_ready(status) {
         return None;
@@ -929,13 +952,35 @@ mod tests {
             "a launch known to have ended is not still loading: {}",
             redacted(&rendered)
         );
-        // Still flagged as not ready, and the logs row is still there.
-        assert!(
-            rendered.contains("not ready yet"),
-            "{}",
-            redacted(&rendered)
-        );
+        // The heading and the status row say the launch failed, together with
+        // the note, and the logs row is still there.
+        assert_failed_to_start(&rendered);
         assert!(rendered.contains("rocm logs --service"));
+    }
+
+    /// The three places a failed launch's summary says what state it is in
+    /// agree: the heading, the `status` row and (by the caller) the note, and
+    /// none of them is the "not ready yet" / `starting` of a launch that may
+    /// still be loading.
+    fn assert_failed_to_start(rendered: &str) {
+        assert!(
+            rendered.starts_with("Deployment summary (failed to start)\n"),
+            "heading: {}",
+            redacted(rendered)
+        );
+        let status = rendered
+            .lines()
+            .find(|line| line.trim_start().starts_with("status"))
+            .unwrap_or_else(|| panic!("no status row: {}", redacted(rendered)));
+        assert!(
+            status.trim_end().ends_with("failed to start"),
+            "status row: {status}"
+        );
+        assert!(
+            !rendered.contains("not ready yet") && !status.contains("starting"),
+            "a launch known to have failed is not pending: {}",
+            redacted(rendered)
+        );
     }
 
     #[test]
@@ -954,6 +999,9 @@ mod tests {
             "{}",
             redacted(&rendered)
         );
+        // The memory note says the attempt ended, so the summary is framed the
+        // way the fatal-error one is: the two causes are one class.
+        assert_failed_to_start(&rendered);
     }
 
     #[test]
@@ -970,6 +1018,13 @@ mod tests {
         assert!(
             !rendered.contains("fatal error during startup")
                 && !rendered.contains("ran out of GPU memory"),
+            "{}",
+            redacted(&rendered)
+        );
+        // Nothing says it ended, so it keeps the pending framing.
+        assert!(
+            rendered.starts_with("Deployment summary (not ready yet)\n")
+                && !rendered.contains("failed to start"),
             "{}",
             redacted(&rendered)
         );
@@ -1356,6 +1411,26 @@ mod tests {
     const GPU_FAULT_LOG: &str = "INFO loading weights\n\
         (EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception\n\
         (EngineCore pid=7) ERROR EngineCore failed to start.\n";
+
+    #[test]
+    fn the_note_names_the_cause_under_the_wrapper_not_the_wrapper() {
+        // vLLM logs the wrapper first and the traceback with the cause after it;
+        // the note quotes the cause. With no cause beside it, the wrapper is what
+        // there is to quote.
+        let with_cause = "(EngineCore pid=7) ERROR EngineCore failed to start.\n\
+                          Traceback (most recent call last):\n\
+                          RuntimeError: HIP error: hipErrorIllegalAddress\n";
+        let note = fatal_startup_note("starting", with_cause).expect("a fatal note");
+        assert!(
+            note.contains("`RuntimeError: HIP error: hipErrorIllegalAddress`"),
+            "{note}"
+        );
+        assert!(!note.contains("EngineCore failed to start"), "{note}");
+
+        let alone = "(EngineCore pid=7) ERROR EngineCore failed to start.\n";
+        let note = fatal_startup_note("starting", alone).expect("a fatal note");
+        assert!(note.contains("EngineCore failed to start"), "{note}");
+    }
 
     #[test]
     fn a_fatal_engine_error_is_named_in_the_failed_launch_note() {

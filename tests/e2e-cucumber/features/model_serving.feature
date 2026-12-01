@@ -733,6 +733,7 @@ Feature: Model serving
     Then the deployment summary blames this launch for GPU memory
     And the deployment summary names the GPU memory knobs
     And the deployment summary quotes the engine's own failing line
+    And the deployment summary reports the launch as failed to start
     # The fabricated launch has no process behind it, so `rocm serve` must not
     # start the background automation daemon to supervise one. Without this the
     # suppression was untested: deleting the guard left the scenario green and a
@@ -1264,6 +1265,7 @@ Feature: Model serving
     Then the deployment summary names the engine's fatal startup error
     And the deployment summary does not blame GPU memory
     And the deployment summary does not say the server may still be loading
+    And the deployment summary reports the launch as failed to start
 
   # The `--wait` half of serve-72. A `--wait` ends in the failure `died_during_wait`
   # builds (`apps/rocm/src/service_launch/readiness.rs`), not in the summary, and
@@ -1281,3 +1283,23 @@ Feature: Model serving
     When the user serves a model with --wait on that engine
     Then the --wait failure names the engine's fatal startup error
     And the --wait failure does not advise a longer readiness timeout
+
+  # The interactive half of serve-73: a launch without --wait that ends because
+  # the server process exited is settled by `settle_ended_launch`
+  # (`apps/rocm/src/service_launch/readiness.rs`), which reads the cause from the
+  # service's own log and appends the note to the failure. Neither serve-72 (a
+  # fabricated launch that skips the startup wait) nor serve-73 (--wait) reaches
+  # it. Same stand-in engine as serve-65 and serve-73
+  # (`ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault`), so the process death, the
+  # settling and the sentence are the shipped code; @requires-oom-fault-injection
+  # keeps it off the self-hosted lanes. The record is checked too, so the note
+  # cannot name a fault for a launch that was not settled.
+  @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
+    Given a managed vLLM engine will die of a GPU fault while it starts
+    When the user serves a model with that engine under a real terminal
+    Then the serve fails saying the server process exited
+    And the serve failure names the engine's fatal startup error
+    And the serve failure does not blame GPU memory
+    And the failed launch is recorded as stopped
+    And no background automation daemon was left behind

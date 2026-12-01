@@ -933,12 +933,18 @@ Expected result:
   with `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`). If the server is killed or stopped meanwhile, it exits non-zero
   with `the server exited before it became ready` and a `rocm logs --service`
   pointer, and the record shows `stopped`. A vLLM engine that logs a fatal error
-  during startup (`EngineCore failed to start`, `HSA_STATUS_ERROR_`, `GPU stall detected`,
-  `hipErrorIllegalAddress`, `illegal memory access`) ends the wait within seconds,
-  not at the timeout, and the failure names that log line instead of advising a longer timeout.
-  A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies.
-  When the not-ready deployment summary is printed for such a launch, it carries the same
-  note and does not also say the server "may still be loading".
+  during startup (the lines are listed in
+  [docs/vllm.md](vllm.md#fatal-engine-errors-during-startup)) gives up within seconds
+  of that line, not at the timeout, but `--wait` checks that the server is still
+  running only between its 45-second readiness passes, so the failure can arrive up
+  to about 45 seconds after the line. It names that log line instead of advising a
+  longer timeout.
+  A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies
+  and keeps the readiness-timeout advice.
+  When the deployment summary is printed for such a launch, its heading and `status` row
+  read `failed to start` instead of `not ready yet` and `starting`, it carries the same
+  note, and it does not also say the server "may still be loading". A launch that ran out
+  of GPU memory is framed the same way.
 - The logs command shows the exact service failure or startup output.
 - The log views tell an empty log from one they could not show, and each view
   reads its own files, so check each separately. In a Linux or WSL shell,

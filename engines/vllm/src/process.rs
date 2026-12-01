@@ -1375,7 +1375,7 @@ mod tests {
                 "echo 'INFO loading weights'; \
                  echo '(EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception'; \
                  echo '(EngineCore pid=7) ERROR EngineCore failed to start.'; \
-                 sleep 60",
+                 exec sleep 60",
             ])
             .stdout(log_file)
             .spawn()
@@ -1414,6 +1414,56 @@ mod tests {
         );
     }
 
+    /// A fault raised as a Python exception: vLLM's `logger.exception` writes
+    /// the `EngineCore failed to start.` wrapper first and the traceback with
+    /// the cause after it. The wait must name the cause, not the wrapper that
+    /// precedes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_traceback_after_the_wrapper_names_the_cause_not_the_wrapper() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log = dir.path().join("vllm.log");
+        let log_file = fs::File::create(&log).expect("create log");
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s\\n' 'INFO loading weights' \
+                    '(EngineCore pid=7) ERROR EngineCore failed to start.' \
+                    'Traceback (most recent call last):' \
+                    'RuntimeError: HIP error: hipErrorIllegalAddress'; \
+                 exec sleep 60",
+            ])
+            .stdout(log_file)
+            .spawn()
+            .expect("spawn stand-in server");
+
+        let started = Instant::now();
+        let outcome = wait_for_vllm_ready(
+            &mut child,
+            "127.0.0.1",
+            1,
+            "some/model",
+            Duration::from_mins(1),
+            Some(&log),
+        );
+        let waited = started.elapsed();
+        child.kill().ok();
+        child.wait().ok();
+
+        let message = format!(
+            "{:#}",
+            outcome.expect_err("a fatal engine error must fail the wait")
+        );
+        assert!(waited < Duration::from_secs(20), "{waited:?}: {message}");
+        assert!(
+            message.starts_with(&format!(
+                "{}RuntimeError: HIP error: hipErrorIllegalAddress)",
+                rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
+            )),
+            "the cause under the wrapper is the line named: {message}"
+        );
+    }
+
     /// The same child with no fatal line is still waited on: the early exit is
     /// driven by the line, not by the log having content.
     #[cfg(unix)]
@@ -1423,7 +1473,7 @@ mod tests {
         let log = dir.path().join("vllm.log");
         let log_file = fs::File::create(&log).expect("create log");
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "echo 'INFO loading weights: 40%'; sleep 60"])
+            .args(["-c", "echo 'INFO loading weights: 40%'; exec sleep 60"])
             .stdout(log_file)
             .spawn()
             .expect("spawn stand-in server");
