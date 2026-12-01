@@ -1410,7 +1410,9 @@ followed. The two archive rows the report prints are tagged
 The report also lists `Engine installs`: each Lemonade copy on disk and its
 size. Lemonade installs into the active ROCm runtime's own folder when one is
 active and into the data folder otherwise, so a machine that installed
-Lemonade before its first SDK can hold two full copies (about 25 GiB each).
+Lemonade before its first SDK can hold two full copies (about 25 GiB each when
+Lemonade downloaded a ROCm runtime of its own; see
+[Inference engines](#inference-engines)).
 
 The copy Lemonade runs from is `in use`. A copy it is not using right now is
 marked `not used right now`, which is not a promise it stays unused. Because
@@ -1468,13 +1470,35 @@ record, so it tries the alignment again sooner. See
 [Lemonade backend alignment](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install) for the details and for
 `ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT`, which turns all of this off.
 
+Lemonade's ROCm backend also needs a ROCm runtime, and unless it is given one
+it downloads its own: several gigabytes, separate from the managed SDK. ROCm
+CLI offers it the active SDK instead, through `ROCM_PATH`, and Lemonade uses
+the SDK when its `major.minor` ROCm version matches the one the backend is
+built for (the pin above, which ROCm CLI sets to the SDK's version where it
+can). Then only the llama.cpp backend is downloaded; on a Linux gfx1151 host
+the whole Lemonade tree measured 1.4 GB, not the 25 GiB of one that carries its
+own ROCm runtime. On Linux the SDK's wheel layout has no
+unversioned `libamdhip64.so`, which is what Lemonade looks for, so ROCm CLI
+stages a small root of its own in `<data>/engines/lemonade/sdk-root` whose
+`lib/libamdhip64.so` links to the SDK's HIP library and whose `.info/version`
+copies the SDK's version; the libraries llama.cpp loads still come from the
+SDK. An SDK whose version differs, for example one newer than any Lemonade
+llama.cpp ROCm build, is not reused: Lemonade downloads its own ROCm runtime
+as it always did, and `rocm storage report` lists it with the rest of the
+Lemonade tree. The install notice below says whether the SDK is offered. On
+Windows only the install is given the SDK; the `lemond` that `rocm serve` starts
+is not (see
+[Lemonade and the active ROCm SDK](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-and-the-active-rocm-sdk)).
+
 Before Lemonade writes a new install, whether from
 `rocm engines install lemonade` or the first `rocm serve` that needs it, it
 prints:
 
 - The folder it is installing into
 - The download (up to about 4.4 GiB) and disk use (up to about 25 GiB) of its
-  llama.cpp ROCm backend
+  llama.cpp ROCm backend with a ROCm runtime of its own
+- Whether the active ROCm SDK is offered to Lemonade as its ROCm runtime, and
+  that the sizes above do not apply when Lemonade uses it
 - Any Lemonade install it is not reusing
 
 The backend figures are upper bounds: Lemonade picks the backend after the
@@ -2433,6 +2457,9 @@ standard input, it sends one prompt and prints the reply.
   the default), `openai`, or `anthropic`. A cloud provider needs setup
   first: run `rocm config enable-provider <provider>` and
   `rocm config set-provider-key <provider>`. See [Configuration](#configuration).
+- Without `--model`, `local` uses only the built-in assistant model
+  (`Qwen3-4B-Instruct-2507-GGUF` on Lemonade) and fails if that model is not
+  being served. Any other model that `rocm serve` runs needs `--model`.
 - `--tools` lets an OpenAI-compatible provider request ROCm tool calls.
 - `--provider`, `--model`, and `--tools` apply to the one-prompt form. The
   dashboard chat ignores them.
@@ -2710,7 +2737,8 @@ Each `--keep-*` flag skips the removal of one category:
 - `--keep-binaries` keeps the installed ROCm CLI binaries.
 - `--keep-config` keeps your saved settings.
 - `--keep-data` keeps app data such as logs, services, engines, downloaded
-  models, the managed ROCm SDK installs, and the managed `uv` package cache.
+  models, the managed ROCm SDK installs, the managed Python interpreters
+  (`<data-dir>/python`), and the managed `uv` package cache.
 - `--keep-cache` keeps the caches under the cache directory. It doesn't cover
   the managed `uv` package cache, which `--keep-data` controls.
 
@@ -2779,6 +2807,16 @@ lives outside the folders being removed is left in place; delete it yourself if
 you no longer need it. If one sits inside a folder being removed (for example
 `ROCM_CLI_CACHE_DIR=~/.cache`), the review says it WILL BE DELETED before you
 confirm, and which `--keep-` flag keeps it.
+
+The Python interpreters rocm-cli provisions live in `<data-dir>/python` and go
+with the data folder, so `--keep-data` keeps them. Unlike the `uv` and model
+caches above, the interpreter folder is not named in the review. If
+`UV_PYTHON_INSTALL_DIR` is already set in the environment, rocm-cli does not set
+it and `uv` uses that folder instead of `<data-dir>/python`; `uninstall` has no
+check of its own for it, so it is deleted, without a warning, only when it
+happens to sit inside a config, data or cache folder being removed, and left
+alone otherwise. Interpreters installed before this change stay where they were:
+they are not migrated or cleaned up, and `uninstall` does not touch them.
 
 `rocm uninstall` removes a config, data, or cache folder inside your home
 folder as usual. It never removes:

@@ -1980,8 +1980,11 @@ cargo xtask e2e -- -n "comfyui-1[5-9]"
 ```
 
 `comfyui-14` is different: it installs ComfyUI into a real, isolated managed
-runtime and checks the ROCm torch stack survives with no `nvidia-*` packages
-added. It carries `@requires-gpu @nightly @requires-os:linux @requires-bare-metal`
+runtime and checks the ROCm torch stack survives and that no `nvidia-*` packages
+were added beyond the runtime's own baseline (it logs the baseline to the console
+and to `runtime-baseline.log` in the uploaded results directory). Where the baseline
+already holds a CUDA torch's `nvidia-*` set, the exact torch-stack version check is
+what catches a CUDA torch. It carries `@requires-gpu @nightly @requires-os:linux @requires-bare-metal`
 and does a real `install sdk --yes` first (system-package consent, and a sudo
 OpenMPI install on vLLM families). Those tags gate it only in a
 harness-selected run, which needs the nightly opt-in and a bare-metal Linux AMD
@@ -2531,6 +2534,24 @@ Lemonade copies ROCm CLI keeps (ROCMAI-825), all on the mock lane:
   the install on the old-host hooks. It checks that the refusal says the
   installed copy stays as it is rather than "Nothing was downloaded.", and that
   every file of the planted tree is unchanged.
+- `lemonade-installs-10` and `-11` (Linux) plant a managed SDK with the Linux
+  wheel layout (only `libamdhip64.so.7`, as the wheel ships it) and report the
+  drive nearly full, so the install stops before downloading. `-10` plants a
+  version file: it checks that the install says the active ROCm SDK is offered
+  to Lemonade as its ROCm runtime, and that the root staged for it in the data
+  folder's `sdk-root` folder links to the SDK's HIP library and carries its
+  version (the refusal for space leaves that root behind). `-11` plants no
+  version file: it checks that the install does not say the SDK is offered and
+  that no root is staged, because Lemonade would take a version-less root for
+  any ROCm version. That Lemonade then skips its download is its own decision
+  and needs a real backend download, so it is a manual check
+  ([manual-testing.md](manual-testing.md)) and unit-tested as a mirror of
+  its probe in [sdk_root.rs](../engines/lemonade/src/sdk_root.rs).
+- `lemonade-installs-12` (Windows) plants a managed SDK with the Windows wheel
+  layout (`bin\amdhip64_7.dll` and a version file) and reports the drive nearly
+  full, as `-10` does. It checks that the install says the active ROCm SDK is
+  offered to Lemonade and that no root is staged, because Lemonade accepts that
+  SDK root as it is. It runs only on the Windows lane; the Linux mock lane skips it.
 - `lemonade-installs-03` plants a data-folder copy and a copy inside a runtime
   and checks `rocm storage report` lists both and flags the unused one.
 - `lemonade-installs-04` uninstalls that runtime and checks the install record
@@ -2541,6 +2562,17 @@ Lemonade copies ROCm CLI keeps (ROCMAI-825), all on the mock lane:
   removed with it, and uninstall then leaves it). A copy inside a registered
   runtime is never marked reclaimable, because it is reused when that runtime
   becomes active; two registered runtimes are covered by a unit test.
+
+The variables Windows hands a logged `lemond` start are unit-tested in
+[process.rs](../engines/lemonade/src/process.rs): which variables are withheld
+(`the_logged_windows_start_withholds_only_the_sdk_variables`), the arguments and
+variables built (`a_logged_windows_start_is_given_the_pinning_and_not_the_sdk`,
+Linux), and the spawn itself, which runs a script and reads the log
+(`a_logged_lemond_start_on_windows_receives_the_pinning_and_not_the_sdk`, on the
+Windows job). The one line in `spawn_lemond_unchecked` that connects the two
+compiles only on Windows and has no test of its own. The Windows end-to-end job
+is what exercises serving with the start's environment (`serve-07` and the other
+Lemonade serve scenarios there).
 
 Run them alone with `cargo xtask e2e -- -n "lemonade-installs-"`.
 
@@ -2630,7 +2662,10 @@ marker the refusal names is created, planned and really removed (`uninstall-23`)
 dashboard's approved-command path naming `setup.therock_venv`, with the home
 file and config folder left in place (`uninstall-24`); and a data setting naming
 a file through a home-folder link to `/proc`, refused as the system file it
-really is with the config folder left in place (`uninstall-25`).
+really is with the config folder left in place (`uninstall-25`). `uninstall-28` has a
+real `rocm install sdk` on a host with no Python ask a stand-in `uv` for a managed
+Python, checks the interpreter lands inside the data folder, and that `--keep-data`
+keeps it and a full uninstall removes it (Linux, the mock `e2e` job).
 The `uninstall` command does not start the file logger, which would otherwise
 create the data folder's `logs` folder before the plan is built:
 
@@ -3497,6 +3532,9 @@ cargo test -p rocm-engine-lemonade llamacpp_backend::tests::a_warning
 cargo test -p rocm-engine-lemonade llamacpp_backend::tests::a_field_wider
 cargo test -p rocm-engine-lemonade backend_alignment::tests::tier2
 cargo test -p rocm-engine-lemonade backend_alignment::tests::align_falls_through_to_tier2
+cargo test -p rocm-engine-lemonade backend_alignment::tests::align_downloads_nothing
+cargo test -p rocm-engine-lemonade backend_alignment::tests::align_goes_straight_to_tier2
+cargo test -p rocm-engine-lemonade backend_alignment::tests::release_ships_asset
 cargo test -p rocm-engine-lemonade backend_alignment::tests::llamacpp_asset_name
 ```
 
@@ -6077,6 +6115,58 @@ either is ignored. It carries only `@requires-os:linux`:
 
 ```bash
 cargo xtask e2e -- -n "dash-66"
+```
+
+## The Serve Wizard Offers Only What This Host Can Serve
+
+The dash serve wizard used to list every catalogued model and every engine on
+every host, so on native Windows it offered the vLLM-only recipes and the
+vLLM/AIM engines that `rocm serve` then refused — after the approval gate
+(ROCMAI-1546). The bin now decides, in `model_recipe_summaries_on` and
+`unavailable_engines_on` ([dash.rs](../apps/rocm/src/dash.rs)), which recipes
+and engines this host cannot serve, and hands the TUI plain `(engine, reason)`
+strings — `crates/rocm-dash-tui` may not depend on `rocm-core`.
+
+The decision is **not** read off a recipe's `preferred_engines`. It asks
+`select_serve_engine_on` ([serve_engine_select.rs](../apps/rocm/src/serve_engine_select.rs)) which
+engine `rocm serve` would actually resolve, then puts that through
+`engine_ruled_out_by_platform_on` ([model_fit.rs](../apps/rocm/src/model_fit.rs)).
+The distinction is the whole bug: of 49 built-in recipes, 8 resolve to vLLM and
+are refused on native Windows, while 36 list `aim` then `vllm`, fall past both
+there and serve on Lemonade. Reading the list would condemn all 44.
+
+Both of those `_on` functions are new host-injectable variants of existing
+helpers. `runtime_is_windows()` is a `const fn` over the compile target, so a
+`#[cfg(windows)]` test never runs in this repo's Linux CI — the ROCMAI-438
+problem. Taking `windows: bool` as a parameter is what makes both branches
+assertable anywhere: `native_windows_marks_the_vllm_only_recipes_and_no_others`
+names all 8 expected recipes *and* asserts the other 41 are unmarked, so
+over-marking fails as loudly as under-marking.
+
+End to end, `dash-68` and `dash-69` in
+[dash.feature](../tests/e2e-cucumber/features/dash.feature) cover this on
+Linux. `dash-68` fails if the gate ever fires on a host where every engine has
+an adapter, which is the failure mode a Windows-only check could not see.
+`dash-69` pins the key sequence the Engine field's gate depends on — cycling
+right twice lands on vLLM, five Downs reach Launch — by requiring that it
+*stage* a launch here, so an off-by-one in either walk shows up rather than
+being mistaken for a refusal on a host that gates vLLM.
+
+**There is no end-to-end coverage of the marking itself, because no lane can
+run it.** It is only visible on a host missing an adapter, which means the
+Windows lane, and `rocm dash` does not start there: the dashboard spawns, the
+Observe tab never appears, and the suite then hangs until the job is killed —
+`@requires-os:windows` scenarios for this were written, run once in #1239, and
+removed for that reason. The dash TUI has never run on that lane; every other
+scenario in `dash.feature` is `@requires-os:linux`. ROCMAI-949 tracks the dash
+exiting silently on Windows, and is what has to land before these can be added
+back.
+
+So the Windows behaviour rests on the unit tests above, which take the host as
+a parameter and were each mutation-checked, rather than on a scenario:
+
+```bash
+cargo xtask e2e -- -n "dash-6[89]"
 ```
 
 ## Diagnose Engine Provenance

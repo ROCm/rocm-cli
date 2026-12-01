@@ -61,6 +61,15 @@ filesystem: a bind mount is enough to trigger the fallback even when both paths
 resolve to one underlying filesystem. Making `--prefix` do this automatically is
 tracked separately.
 
+The Python interpreters `uv python install` fetches live at `<data-dir>\python`, so
+an isolated data dir is self-contained and deleting it removes them. An ambient
+`UV_PYTHON_INSTALL_DIR` is honoured instead. Nothing in `rocm uninstall` looks for
+it (unlike the `uv` and Hugging Face caches, which its review names), so that
+directory is removed, without a warning, only if it happens to sit inside a folder
+being removed.
+Interpreters installed before this change stay where they were and keep serving
+the installs that use them; they are not migrated or cleaned up.
+
 ## 1. First-Time Setup
 
 Start rocm-cli:
@@ -624,6 +633,33 @@ folder run `rocm engines install lemonade --yes`. Expected result:
   warns that only 2.0 GiB is free for a backend of up to about 4.4 GiB and
   carries on: Lemonade picks the backend after this point and a smaller one may
   fit. (Stop it before the download if you do not want one.)
+
+To check that Lemonade uses the active ROCm SDK instead of downloading a ROCm
+runtime of its own (a GPU host where Lemonade selects `llamacpp:rocm`, with a
+release SDK active that Lemonade's backend is built for, such as 10.1.x against
+the pin in `resources/backend_versions.json`), run
+`rocm engines install lemonade --yes` in a fresh data folder. Expected result:
+
+- The install notice has a line `The active ROCm SDK (<version>) is offered to
+  Lemonade as its ROCm runtime.`
+- Lemonade's backend install shows `[1/1]` with the llama.cpp archive only, no
+  `[2/2]` ROCm runtime step, and `<runtime>/bin` holds `llamacpp` and no
+  `therock` or `therock-wheels` folder.
+- On Linux, `<data>/engines/lemonade/sdk-root/<name>/lib/libamdhip64.so` links to
+  the SDK's `libamdhip64.so.<N>`, and `.info/version` holds the SDK's version.
+- `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` is ready on
+  the GPU, and `/proc/<llama-server pid>/maps` (Linux) names
+  `libamdhip64`, `libhipblas` and `librocblas` from the SDK, not from the
+  Lemonade tree. `Qwen3.5-0.8B-GGUF` serves through the router route the same way.
+- With an SDK of another `major.minor` version (for example 10.2.0 against a 10.1
+  pin that cannot be aligned), the notice says the same, but the backend install
+  shows a `[2/2] ROCm runtime` step: Lemonade downloaded its own.
+- On Windows, the same install shows `[1/1]`. The `lemond` that `rocm serve`
+  starts afterwards is deliberately not given `ROCM_PATH` or the SDK's `PATH`
+  entries (the Environment tab of Process Explorer's properties for
+  `lemond.exe` shows the parent's values, not the SDK's `_rocm_sdk_core`
+  folder), and `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` loads
+  the model.
 
 To check the refusal of a Linux or WSL host too old for the pinned Lemonade
 server (no download needed): the pinned build needs glibc 2.38 and OpenSSL 3
@@ -1729,6 +1765,42 @@ automated stop test uses the scripted engine or a planted record. If you do see
 `failed`, read the service log: an adapter's own error there is the adapter's
 verdict, whereas a *rocm* "exited unexpectedly" line for a stop you asked for is
 the real regression.
+
+### 4g. The Serve Wizard On A Host With No vLLM (ROCMAI-1546)
+
+**Native Windows only.** This checks that the dash serve wizard refuses what the
+CLI refuses, instead of offering it and failing after the approval gate. On
+Linux and WSL every engine is available, so nothing here is marked and the
+section proves nothing — that is the control, not a pass.
+
+```powershell
+rocm dash
+```
+
+Open the Observe tab, press `w` for the serve wizard, and with the Model field
+focused press Enter to open the recipe picker.
+
+Expected result in the picker:
+
+- the recipes this machine can serve are listed **first**;
+- below them, the vLLM-only recipes — `Qwen/Qwen3.6-27B` and
+  `google/gemma-4-31B-it` are the two featured ones — are dimmed and read
+  `unavailable: vllm has no adapter on native Windows; serve it from WSL or
+  Linux` in place of the usual `engine:` column;
+- they are still listed and still findable: typing `gemma` narrows to them
+  rather than hiding them;
+- pressing Enter on one does **not** fill the Model field or stage a launch; the
+  wizard says why and the picker stays open to choose something else.
+
+Then Esc back to the form, expand `Advanced settings`, and cycle Engine to
+`vllm`. Expect the row to read `unavailable: …`, the collapsed summary to say
+`Customized · engine needs attention`, and Launch to refuse with the same
+WSL-or-Linux guidance — for any model, including one Lemonade could serve.
+
+The case worth checking deliberately, because it is the one a careless fix gets
+wrong: a recipe listing AIM first and vLLM second (`meta-llama/Llama-3.3-70B-Instruct`)
+must stay **available** here. On native Windows the CLI falls past both and
+serves it on Lemonade, so marking it would be a false refusal.
 
 ## 5. Reuse Is Exempt From The No-GPU Refusal
 

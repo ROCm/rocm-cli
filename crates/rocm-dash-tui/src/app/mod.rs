@@ -60,6 +60,7 @@ mod update_check;
 pub(crate) use actions::request_quit;
 pub use actions::{KeyAction, handle_mouse, tab_bar_hit};
 pub use event_loop::run;
+pub(crate) use scroll::TailViewport;
 pub use terminal::{PreExitHookGuard, set_pre_exit_hook, spawn_termination_watcher};
 pub(crate) use terminal::{
     SHUTTING_DOWN, exit_on_ctrl_c, is_ctrl_c, lock_terminal_writer, restore_terminal,
@@ -156,6 +157,22 @@ pub struct AppState {
     /// Horizontal scroll offset (columns) of the active job console — log lines
     /// drawn wider than the console wrap off-screen, so the wheel/H-wheel pans.
     pub console_hscroll: u16,
+    /// Last-measured upper bound for `console_scroll`, written back by the
+    /// renderer each frame (see `ui::job_console::draw_job_console`), mirroring
+    /// `chat_max_scroll`. Measured against the viewport, so it is the offset at
+    /// which the newest output line is the last row on screen.
+    pub console_max_scroll: u16,
+    /// Whether the job console keeps itself pinned to the newest output line as
+    /// the job streams. True while an overlay's console is at the tail — which
+    /// is where it opens — and false from the moment the user scrolls back,
+    /// until they return to the bottom.
+    pub console_follow: bool,
+    /// The job id *and run* the console view above currently describes, so a
+    /// manager that swaps or restarts its own `active_job` without reopening
+    /// the overlay gets a reset view rather than the previous run's scroll
+    /// position. The run is what makes a re-run under a stable id (Examine's
+    /// `r`) count as a change. Maintained by `sync_console_to_job`.
+    pub console_job: Option<(String, u64)>,
     /// Monotonic UI repaint counter, incremented once per tick (~250ms). Drives
     /// frame-based animation (e.g. the job-console braille progress spinner)
     /// without threading a clock through the render path.
@@ -309,6 +326,9 @@ pub struct AppState {
     /// Built-in model recipes for the serve wizard's picker. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub model_recipes: Vec<crate::ui::model_picker::ModelRecipeSummary>,
+    /// Serve engines this host has no adapter for, as `(engine, reason)`. Set
+    /// from `ResolvedArgs` in the event loop; empty by default.
+    pub unavailable_engines: Vec<(String, String)>,
     /// Registered ROCm runtimes for the runtime manager. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub runtimes: Vec<crate::ui::runtime_manager::RuntimeSummary>,
@@ -418,6 +438,9 @@ impl AppState {
             instance_detail_max_scroll: 0,
             console_scroll: 0,
             console_hscroll: 0,
+            console_max_scroll: 0,
+            console_follow: true,
+            console_job: None,
             tick_count: 0,
             dock_logs_scroll: 0,
             last_dock_area: None,
@@ -465,6 +488,7 @@ impl AppState {
             config_manager: None,
             bench_run: None,
             model_recipes: Vec::new(),
+            unavailable_engines: Vec::new(),
             runtimes: Vec::new(),
             automations: Vec::new(),
             tool_executor: None,
