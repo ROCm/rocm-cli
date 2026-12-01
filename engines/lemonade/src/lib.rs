@@ -1242,7 +1242,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn direct_serve_through_serve_http_uses_the_requested_alias() {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
@@ -1261,7 +1261,7 @@ mod tests {
         );
         std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
         std::fs::write(&gguf, b"gguf").unwrap();
-        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+        let (port, server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |recorded| {
             let chat = recorded.method == "POST";
             Reply {
                 status: 200,
@@ -1314,7 +1314,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_registered_name_labelled_chat_is_served_directly_through_serve_http() {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
@@ -1325,7 +1325,7 @@ mod tests {
         );
         std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
         std::fs::write(&gguf, b"gguf").unwrap();
-        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+        let (port, server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |recorded| {
             let chat = recorded.method == "POST";
             Reply {
                 status: 200,
@@ -1380,7 +1380,7 @@ mod tests {
         u16,
         std::thread::JoinHandle<Vec<crate::test_http::Recorded>>,
     ) {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let pulled = "models--owner--serve-test-repo/snapshots/rev/model-Q4_0.gguf";
         let manifest = fake_runtime::manifest(dir, 0, (!cached).then_some(pulled));
         write_registry(&manifest);
@@ -1390,7 +1390,7 @@ mod tests {
             std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
             std::fs::write(&gguf, b"gguf").unwrap();
         }
-        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+        let (port, server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |recorded| {
             let chat = recorded.method == "POST";
             Reply {
                 status: 200,
@@ -1566,7 +1566,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_router_load_failure_is_not_served_directly_when_the_host_is_not_linux() {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
@@ -1585,7 +1585,7 @@ mod tests {
         std::fs::write(&gguf, b"gguf").unwrap();
         // The endpoint answers, but never lists the model: the router's load is
         // verified false, which is a tagged load failure.
-        let (port, _server) = spawn_fixture(Duration::from_secs(3), |_| Reply {
+        let (port, _server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |_| Reply {
             status: 200,
             body: json!({"data": []}).to_string(),
             last: false,
