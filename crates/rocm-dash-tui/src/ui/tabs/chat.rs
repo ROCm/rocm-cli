@@ -16,7 +16,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use crate::app::{AppState, ChatConsent, ChatRole, ChatTurn};
+use crate::app::{AppState, ChatConsent, ChatRole, ChatTurn, TailViewport};
 use crate::ui::panel::{self, BoxRole};
 use crate::ui::theme::Theme;
 
@@ -237,41 +237,6 @@ fn consent_gate_lines<'a>(
     }
 }
 
-/// Render the scrolling transcript. Empty state shows an actionable hint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChatViewport {
-    rendered_rows: usize,
-    viewport_rows: usize,
-    max_scroll: u16,
-    scroll: u16,
-    follow: bool,
-}
-
-impl ChatViewport {
-    fn measure(
-        rendered_rows: usize,
-        viewport_rows: usize,
-        old_scroll: u16,
-        old_follow: bool,
-    ) -> Self {
-        let max_scroll =
-            u16::try_from(rendered_rows.saturating_sub(viewport_rows)).unwrap_or(u16::MAX);
-        let scroll = if old_follow {
-            max_scroll
-        } else {
-            old_scroll.min(max_scroll)
-        };
-        let follow = old_follow || old_scroll > max_scroll;
-        Self {
-            rendered_rows,
-            viewport_rows,
-            max_scroll,
-            scroll,
-            follow,
-        }
-    }
-}
-
 /// Shorten `s` to `max` cells, spending the last one on an ellipsis so the cut
 /// is visible.
 fn ellipsize(s: &str, max: usize) -> String {
@@ -360,7 +325,7 @@ fn draw_transcript(f: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
     let rendered_rows = Paragraph::new(lines.as_slice())
         .wrap(wrap)
         .line_count(body_width);
-    let viewport = ChatViewport::measure(
+    let viewport = TailViewport::measure(
         rendered_rows,
         usize::from(inner.height),
         state.chat_scroll,
@@ -746,7 +711,7 @@ mod tests {
 
     #[test]
     fn deliberate_bottom_position_does_not_enable_follow() {
-        let viewport = ChatViewport::measure(30, 10, 20, false);
+        let viewport = TailViewport::measure(30, 10, 20, false);
 
         assert_eq!(viewport.scroll, viewport.max_scroll);
         assert!(!viewport.follow);
