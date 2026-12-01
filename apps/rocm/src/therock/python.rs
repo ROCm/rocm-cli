@@ -451,18 +451,21 @@ pub(super) fn managed_python_version(requirement: PythonRequirement) -> String {
     PythonResolverEnv::from_process_env().managed_python_version(requirement)
 }
 
-/// Set on `uv python install` so it leaves no launcher or registry entry outside the data dir.
+/// Set on `uv python install` so uv writes no launcher (a `bin` entry for the interpreter) and,
+/// on Windows, no registry entry. These are uv's own switches for not installing the executable
+/// into its `bin` directory and not registering the interpreter, so neither is written
+/// anywhere, and none is left outside the data dir for `rocm uninstall` to miss.
 const UV_PYTHON_INSTALL_NO_LAUNCHER_ENV: [(&str, &str); 2] = [
     ("UV_PYTHON_INSTALL_BIN", "0"),
     ("UV_PYTHON_INSTALL_REGISTRY", "0"),
 ];
 
 /// The environment `uv python install` is spawned with: the shared uv environment plus the
-/// switches that keep a launcher or registry entry out of reach of `rocm uninstall`.
+/// switches that stop uv writing a launcher or registry entry at all.
 ///
 /// Built here, apart from the `Command`, so a unit test can read it on every platform:
 /// `UV_PYTHON_INSTALL_REGISTRY` only does anything on Windows, but the spawn test
-/// `python_install_spawn_confines_interpreter_and_launchers_to_the_data_dir` runs a fake
+/// `python_install_spawn_hands_uv_the_data_dir_and_the_launcher_switches` runs a fake
 /// `uv` script, and `write_fake_executable` in `rocm_core::fake_executable` writes bytes
 /// the OS can run as a program only on unix (its other arm is a plain `fs::write`).
 fn uv_python_install_env(paths: &AppPaths) -> Vec<(String, String)> {
@@ -520,9 +523,9 @@ fn ensure_managed_python(
     };
     let install_output = Command::new(&uv)
         // uv would otherwise write a launcher under `~/.local/bin` (or a Windows
-        // registry entry) that outlives the data dir. Environment variables rather
-        // than `--no-bin`/`--no-registry`, which uv before 0.8.0 rejects; older uv
-        // ignores unknown variables.
+        // registry entry) that outlives the data dir; these variables make it write
+        // neither. Environment variables rather than `--no-bin`/`--no-registry`,
+        // which uv before 0.8.0 rejects; older uv ignores unknown variables.
         .args(["python", "install", &version])
         .envs(uv_python_install_env(paths))
         .stdin(Stdio::null())
@@ -3018,8 +3021,10 @@ exit 1
     }
 
     /// The environment `uv python install` is spawned with names the interpreter dir under the
-    /// data dir and turns the launcher and registry entries off. Pure, so it runs on the
-    /// Windows job too, where `UV_PYTHON_INSTALL_REGISTRY` is the variable that matters.
+    /// data dir and carries the switches that stop uv writing a launcher or registry entry.
+    /// It shows the variables are handed to uv; no real uv runs here to show it honours them.
+    /// Pure, so it runs on the Windows job too, where `UV_PYTHON_INSTALL_REGISTRY` is the
+    /// variable that matters.
     #[test]
     fn python_install_env_turns_launchers_and_registry_off_on_every_platform() {
         let _guard = PROCESS_ENV_TEST_LOCK.lock().unwrap();
@@ -3047,12 +3052,13 @@ exit 1
         }
     }
 
-    /// The `uv python install` call keeps its interpreter and its launchers inside the data
-    /// dir: the install directory is `<data-dir>/python` and the launcher and registry
-    /// switches are off. Run against a fake `uv` that logs its environment.
+    /// The `uv python install` call is given the interpreter directory `<data-dir>/python` and
+    /// the variables that stop uv writing a launcher or registry entry. Run against a fake `uv`
+    /// that logs its environment, so it shows what the CLI hands uv, not what a real uv then
+    /// writes: the fake does not read the two switches, and a real uv is not run here.
     #[cfg(unix)]
     #[test]
-    fn python_install_spawn_confines_interpreter_and_launchers_to_the_data_dir() -> Result<()> {
+    fn python_install_spawn_hands_uv_the_data_dir_and_the_launcher_switches() -> Result<()> {
         use rocm_core::fake_executable::write_fake_executable;
         if current_platform_wheel_tags().is_err() {
             return Ok(());

@@ -368,9 +368,10 @@ Feature: Uninstall
   # install stops once `uv python find` names none; that is after the Python step,
   # which is all this scenario needs of it. Linux only, for the same empty-`PATH`
   # host as runtime-23. Runs on the mock `e2e` job. The environment the CLI gives
-  # `uv` is also unit-tested on every platform
-  # (`python_install_env_turns_launchers_and_registry_off_on_every_platform` in
-  # `apps/rocm/src/therock/python.rs`).
+  # `uv` is also unit-tested on every platform, including the launcher and registry
+  # switches (`python_install_env_turns_launchers_and_registry_off_on_every_platform`
+  # in `apps/rocm/src/therock/python.rs`): that proves the switches are handed to
+  # `uv`, not that a real `uv` honours them, which `fake-uv` does not read.
   @id:uninstall-managed-python-lives-in-the-data-folder @requires-os:linux
   Scenario: uninstall-28 - The Python uv installs goes into the data folder, which --keep-data keeps and a full uninstall removes
     Given a canonical release pip index fixture

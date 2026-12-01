@@ -2784,12 +2784,12 @@ confirm, and which `--keep-` flag keeps it.
 The Python interpreters rocm-cli provisions live in `<data-dir>/python` and go
 with the data folder, so `--keep-data` keeps them. Unlike the `uv` and model
 caches above, the interpreter folder is not named in the review. If
-`UV_PYTHON_INSTALL_DIR` is set, rocm-cli hands that folder to `uv` instead of
-`<data-dir>/python`; `uninstall` has no check of its own for it, so it is
-deleted, without a warning, only when it happens to sit inside a config, data or
-cache folder being removed, and left alone otherwise. Interpreters that `uv`
-installed before they moved into the data folder stay where they are; `uninstall`
-does not touch them.
+`UV_PYTHON_INSTALL_DIR` is already set in the environment, rocm-cli does not set
+it and `uv` uses that folder instead of `<data-dir>/python`; `uninstall` has no
+check of its own for it, so it is deleted, without a warning, only when it
+happens to sit inside a config, data or cache folder being removed, and left
+alone otherwise. Interpreters installed before this change stay where they were:
+they are not migrated or cleaned up, and `uninstall` does not touch them.
 
 `rocm uninstall` removes a config, data, or cache folder inside your home
 folder as usual. It never removes:

@@ -31,6 +31,8 @@
 //! A Rust binary rather than a shell script so the scenarios run on Windows
 //! too.
 
+use e2e_cucumber::fake_uv_python::{default_install_dir, interpreter_path};
+
 fn main() {
     if std::env::var_os("FAKE_UV_DRAIN_STDIN").is_some() {
         use std::io::Read as _;
@@ -63,8 +65,8 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Do what `uv python install <version>` does on disk: put `cpython-<version>-fake/`
-/// holding an interpreter under the install directory. Any other command is left alone.
+/// Do what `uv python install <version>` does on disk: put the interpreter folder
+/// [`interpreter_path`] names under the install directory. Any other command is left alone.
 fn install_python() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [command, subcommand, version, ..] = args.as_slice() else {
@@ -80,17 +82,16 @@ fn install_python() {
                 .unwrap_or_else(|| {
                     panic!("fake-uv: neither UV_PYTHON_INSTALL_DIR nor HOME is set")
                 });
-            std::path::PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("uv")
-                .join("python")
+            default_install_dir(std::path::Path::new(&home))
         },
         std::path::PathBuf::from,
     );
-    let bin = dir.join(format!("cpython-{version}-fake")).join("bin");
-    std::fs::create_dir_all(&bin)
+    let interpreter = interpreter_path(&dir, version);
+    let bin = interpreter
+        .parent()
+        .unwrap_or_else(|| panic!("fake-uv: {} has no parent", interpreter.display()));
+    std::fs::create_dir_all(bin)
         .unwrap_or_else(|e| panic!("fake-uv: failed to create {}: {e}", bin.display()));
-    std::fs::write(bin.join("python"), "not a real interpreter\n")
+    std::fs::write(&interpreter, "not a real interpreter\n")
         .unwrap_or_else(|e| panic!("fake-uv: failed to write the interpreter: {e}"));
 }

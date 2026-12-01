@@ -16,16 +16,13 @@
 use std::path::{Path, PathBuf};
 
 use cucumber::{given, then, when};
+use e2e_cucumber::fake_uv_python::{default_install_dir, is_interpreter_path};
 
 use crate::E2eWorld;
 use crate::e2e::therock_steps::{CURRENT_ROCM_VERSION, RAW_ARCH, UV_INVOCATION_LOG};
 use crate::e2e::uninstall_steps::{
     data_dir, home, output, root, run_command_in, run_uninstall, stderr,
 };
-
-/// The file `fake-uv` leaves in the interpreter folder it makes. The folder's own
-/// name carries the Python version, so the scenario finds it by this.
-const INTERPRETER_FILE: &str = "python";
 
 /// Every interpreter `fake-uv` put under `folder`, however deep.
 fn interpreters_under(folder: &Path) -> Vec<PathBuf> {
@@ -39,15 +36,7 @@ fn interpreters_under(folder: &Path) -> Vec<PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
-            } else if path
-                .file_name()
-                .is_some_and(|name| name == INTERPRETER_FILE)
-                && path
-                    .parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name.to_string_lossy().starts_with("cpython-"))
-            {
+            } else if is_interpreter_path(&path) {
                 found.push(path);
             }
         }
@@ -58,11 +47,7 @@ fn interpreters_under(folder: &Path) -> Vec<PathBuf> {
 /// Where `uv` puts an interpreter when the CLI does not say, inside the
 /// scenario's home. See `fake-uv`'s `install_python`.
 fn uv_default_python_dir(world: &E2eWorld) -> PathBuf {
-    home(world)
-        .join(".local")
-        .join("share")
-        .join("uv")
-        .join("python")
+    default_install_dir(&home(world))
 }
 
 #[given("the recording uv puts an interpreter where the CLI tells it to")]
