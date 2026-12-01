@@ -193,6 +193,7 @@ Pull requests are normally squash-merged, and by default the squash commit's mes
 Reviewers look for the following:
 
 - Tests cover the new behavior
+- Platform-specific changes name the platform they target and a check that runs there and would fail without them, as AGENTS.md section 3 states
 - No secrets, credentials, or internal hostnames in committed files
 - Third-party dependencies recorded in `Cargo.lock`
 - License headers on new source files (see `licenserc.toml`)
