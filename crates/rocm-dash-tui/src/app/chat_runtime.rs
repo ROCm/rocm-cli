@@ -456,7 +456,7 @@ mod tests {
     use super::super::types::Focus;
     use super::*;
     use crate::agent::MockAgentClient;
-    use crate::app::{ChatConsent, ChatRole};
+    use crate::app::{ChatConsent, ChatProbe, ChatRole};
 
     fn mock(reply: &str) -> SharedAgent {
         Arc::new(MockAgentClient::new(reply))
@@ -643,6 +643,74 @@ mod tests {
         assert_eq!(
             last_turn(&s).content,
             "could not switch to openai: openai requires OPENAI_API_KEY in the environment"
+        );
+    }
+
+    /// The revert puts the previous provider back, and the liveness verdict
+    /// has to go back with it. The optimistic switch already discarded the
+    /// verdict taken against the local endpoint; a `Down` re-established by an
+    /// answer still in flight, or left over, would report the restored backend
+    /// dead without anything having asked the endpoint it is now using.
+    #[test]
+    fn a_failed_switch_discards_the_liveness_verdict_along_with_the_provider() {
+        let (tx, _rx) = channel();
+        let current = mock("openai-backed");
+        let mut rt = ChatRuntime {
+            agent: Some(current),
+            local_agent: None,
+        };
+        let mut s = st();
+        s.active_provider = ChatProvider::Anthropic; // the optimistic switch
+        s.provider_switch = Some(ProviderSwitch {
+            previous: ChatProvider::Local,
+            target: ChatProvider::Anthropic,
+        });
+        s.chat_probe = ChatProbe::Down;
+        s.chat_probing = true;
+
+        rt.drain_provider_switch(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            s.active_provider,
+            ChatProvider::Local,
+            "precondition: the keyless switch failed and reverted"
+        );
+        assert_eq!(s.chat_probe, ChatProbe::Unknown);
+        assert!(
+            !s.chat_probing,
+            "and the stale question is no longer counted as in flight"
+        );
+    }
+
+    /// Same rule on the other revert path: the detected endpoint could not be
+    /// built, so the provider goes back and the verdict about the endpoint
+    /// that acceptance discarded must not be the one left standing.
+    #[test]
+    fn a_failed_endpoint_rebuild_discards_the_liveness_verdict_along_with_the_provider() {
+        let (tx, _rx) = channel();
+        let stale = mock("cloud");
+        let mut rt = ChatRuntime {
+            agent: Some(stale.clone()),
+            local_agent: Some(stale),
+        };
+        let mut s = st();
+        s.chat_llm = None;
+        s.chat_endpoint_rebuild = Some(ChatProvider::Anthropic);
+        s.active_provider = ChatProvider::Local; // the optimistic switch
+        s.chat_probe = ChatProbe::Down;
+        s.chat_probing = true;
+
+        rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            s.active_provider,
+            ChatProvider::Anthropic,
+            "precondition: the rebuild failed and reverted"
+        );
+        assert_eq!(s.chat_probe, ChatProbe::Unknown);
+        assert!(
+            !s.chat_probing,
+            "and the stale question is no longer counted as in flight"
         );
     }
 

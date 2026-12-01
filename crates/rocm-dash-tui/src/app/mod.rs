@@ -223,6 +223,14 @@ pub struct AppState {
     /// to ask the endpoint for its models off the reducer. Keeps `apply_action`
     /// I/O-free (it only mutates).
     pub(crate) chat_probe_dispatch: bool,
+    /// Which question an in-flight liveness answer belongs to.
+    ///
+    /// Advanced by `forget_chat_probe`, so an answer stamped with an earlier
+    /// value is about an endpoint — or a provider — the chat has moved on
+    /// from. `chat_llm`'s `base_url` cannot carry that on its own: a
+    /// `/provider` switch deliberately leaves it pointing at the local
+    /// endpoint it stopped using.
+    pub(crate) chat_probe_epoch: u64,
     /// A locally-detected chat endpoint awaiting the user's use/save/dismiss
     /// choice (the in-TUI "detect a local engine" flow). `None` normally.
     pub chat_detect_offer: Option<crate::llm::LlmConfig>,
@@ -450,6 +458,7 @@ impl AppState {
             chat_probe: ChatProbe::default(),
             chat_probing: false,
             chat_probe_dispatch: false,
+            chat_probe_epoch: 0,
             chat_detect_offer: None,
             chat_detecting: false,
             chat_detect_dispatch: false,

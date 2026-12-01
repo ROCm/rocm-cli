@@ -169,6 +169,29 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
 }
 
+/// Whether `base_url` names something an HTTP request could reach.
+///
+/// Not every configured chat backend is an HTTP endpoint. The offline demo
+/// backend (`--chat-mock`) is configured with `mock://offline-demo`, which
+/// names no server at all, so a request to it cannot fail for any reason worth
+/// reporting — a liveness rule that asked it anyway would read the failure as
+/// the served model having stopped.
+///
+/// A missing scheme counts as HTTP, matching [`parse_host_port`], so an
+/// endpoint a user configured as `127.0.0.1:8000/v1` is still checked rather
+/// than silently exempted. Pure — no DNS, no connection; whether anything is
+/// *listening* is [`probe_endpoint`]'s question.
+pub(crate) fn is_http_endpoint(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let scheme_is_http = match trimmed.split_once("://") {
+        Some((scheme, _)) => {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }
+        None => true,
+    };
+    scheme_is_http && parse_host_port(trimmed).is_some()
+}
+
 /// Best-effort TCP liveness probe for a candidate endpoint.
 ///
 /// Returns `true` only if a connection to the parsed host:port succeeds within `timeout`.
@@ -295,6 +318,37 @@ pub fn detected_llm_config(base_url: &str, model: &str) -> LlmConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The case this exists for: the offline demo backend's `base_url` names a
+    /// scheme nothing can send an HTTP request to, so nothing may try.
+    #[test]
+    fn a_non_http_scheme_is_not_an_http_endpoint() {
+        assert!(!is_http_endpoint("mock://offline-demo"));
+        assert!(!is_http_endpoint("file:///tmp/models"));
+        assert!(!is_http_endpoint("ws://127.0.0.1:8000/v1"));
+    }
+
+    #[test]
+    fn http_and_https_urls_are_http_endpoints() {
+        assert!(is_http_endpoint("http://127.0.0.1:8000/v1"));
+        assert!(is_http_endpoint("https://gateway.example.com/v1"));
+        assert!(is_http_endpoint("HTTPS://gateway.example.com/v1"));
+    }
+
+    /// A user may configure a `chat_url` without one, and `parse_host_port`
+    /// already defaults it to http. Refusing it here would silently exempt
+    /// that endpoint from the liveness check rather than reject it loudly.
+    #[test]
+    fn a_missing_scheme_still_names_an_http_endpoint() {
+        assert!(is_http_endpoint("127.0.0.1:8000/v1"));
+        assert!(is_http_endpoint("  localhost:13305/api/v1  "));
+    }
+
+    #[test]
+    fn a_url_with_no_host_is_not_an_http_endpoint() {
+        assert!(!is_http_endpoint("http://"));
+        assert!(!is_http_endpoint(""));
+    }
 
     #[test]
     fn pick_first_model_reads_data_array() {

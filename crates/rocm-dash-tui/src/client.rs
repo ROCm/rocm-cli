@@ -80,11 +80,13 @@ pub enum ClientMsg {
     },
     /// Whether the chat endpoint answered when asked for its served models.
     ///
-    /// `base_url` names which endpoint was asked: the chat can be pointed
-    /// somewhere else while the request is in flight, and an answer about the
-    /// endpoint that was replaced must not be applied to the one replacing it.
+    /// `base_url` names which endpoint was asked and `epoch` which question it
+    /// answers: the chat can be pointed somewhere else, or switched to another
+    /// provider, while the request is in flight, and an answer about what it
+    /// moved on from must not be applied to what replaced it.
     ChatEndpointProbe {
         base_url: String,
+        epoch: u64,
         alive: bool,
     },
     /// A mutating tool surfaced an approval request (Phase 4). Posted by the

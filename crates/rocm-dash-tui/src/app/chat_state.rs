@@ -116,16 +116,23 @@ impl AppState {
     /// Raises the one-shot `chat_probe_dispatch` edge so `event_loop` makes the
     /// request off the reducer. I/O-free.
     ///
-    /// Scoped to an accepted local endpoint. A cloud provider is never asked:
-    /// `chat_llm` keeps pointing at the local URL a `/provider` switch
-    /// replaced, so without the provider check a stopped local service would
-    /// report a cloud chat dead. Before consent there is nothing to check
-    /// either — the gate runs its own detection, and no message has been sent.
+    /// Scoped to an accepted local endpoint that is an HTTP one. A cloud
+    /// provider is never asked: `chat_llm` keeps pointing at the local URL a
+    /// `/provider` switch replaced, so without the provider check a stopped
+    /// local service would report a cloud chat dead. Before consent there is
+    /// nothing to check either — the gate runs its own detection, and no
+    /// message has been sent. And a backend whose `base_url` is not an HTTP
+    /// endpoint at all — the offline demo agent's `mock://offline-demo` — has
+    /// no server to ask, so a request to it could only ever fail and be read
+    /// as its model having stopped.
     fn ask_whether_endpoint_serves(&mut self) {
         if self.chat_probing
             || self.active_provider != ChatProvider::Local
             || self.chat_consent != ChatConsent::Accepted
-            || self.chat_llm.is_none()
+            || !self
+                .chat_llm
+                .as_ref()
+                .is_some_and(|c| crate::llm::is_http_endpoint(&c.base_url))
         {
             return;
         }
@@ -159,11 +166,20 @@ impl AppState {
 
     /// Record whether the chat endpoint answered.
     ///
-    /// `base_url` is the endpoint the answer is *about*. A reply that arrives
-    /// after the chat moved on is dropped: the request is made off the reducer
-    /// against a cloned config, so a swap inside its timeout would otherwise
-    /// land the old endpoint's verdict on the new one — which is exactly what
-    /// [`forget_chat_probe`](Self::forget_chat_probe) exists to prevent.
+    /// `epoch` and `base_url` together say what the answer is *about*, and a
+    /// reply that outlived either is dropped. The request is made off the
+    /// reducer against a cloned config, so anything that happens inside its
+    /// timeout would otherwise land the old verdict on the new situation.
+    ///
+    /// `base_url` catches a *replaced endpoint*. It cannot catch a `/provider`
+    /// switch, which deliberately leaves `chat_llm` pointing at the local URL
+    /// it stopped using, so the stale reply would match on URL and push
+    /// "Detecting a local engine…" into whatever chat is now active, including
+    /// a cloud one. `epoch` catches that: every
+    /// [`forget_chat_probe`](Self::forget_chat_probe) — and so every provider
+    /// switch, failed switch revert, and endpoint change — advances it, and an
+    /// answer stamped with an earlier one is about a question nobody is still
+    /// asking.
     ///
     /// An endpoint found silent *for the first time* also starts a local-engine
     /// detect, so the tab offers a way back rather than only reporting the dead
@@ -180,11 +196,12 @@ impl AppState {
     /// - The endpoint carries a credential. Detection only ever finds
     ///   unauthenticated local engines, so offering one in place of a gateway
     ///   the user configured deliberately is a downgrade they did not ask for.
-    pub fn set_chat_probe_result(&mut self, base_url: &str, alive: bool) {
-        if self
-            .chat_llm
-            .as_ref()
-            .is_none_or(|c| c.base_url != base_url)
+    pub fn set_chat_probe_result(&mut self, base_url: &str, epoch: u64, alive: bool) {
+        if epoch != self.chat_probe_epoch
+            || self
+                .chat_llm
+                .as_ref()
+                .is_none_or(|c| c.base_url != base_url)
         {
             return;
         }
@@ -213,13 +230,17 @@ impl AppState {
     /// over would report a freshly accepted endpoint stopped before it has been
     /// asked anything.
     ///
-    /// Clears the in-flight flag too. An answer still on its way is about the
-    /// endpoint being replaced; `set_chat_probe_result` drops it on arrival,
-    /// and leaving the flag set would block the new endpoint from being asked
-    /// until that dead reply landed.
+    /// Clears the in-flight flag and the undrained dispatch edge too. An answer
+    /// still on its way, or a question not yet sent, is about the endpoint
+    /// being replaced; advancing the epoch is what makes
+    /// `set_chat_probe_result` drop that answer on arrival, and leaving the
+    /// in-flight flag set would block the new endpoint from being asked until
+    /// the dead reply landed.
     pub(crate) const fn forget_chat_probe(&mut self) {
         self.chat_probe = ChatProbe::Unknown;
         self.chat_probing = false;
+        self.chat_probe_dispatch = false;
+        self.chat_probe_epoch = self.chat_probe_epoch.wrapping_add(1);
     }
 
     /// Record that the chat endpoint's port is served by a managed instance, so
@@ -439,7 +460,9 @@ mod tests {
     use super::ENDPOINT_DOWN_MSG;
     use crate::app::test_support::st;
     use crate::app::types::NO_CHAT_BACKEND_MSG;
-    use crate::app::{AppState, ChatConsent, ChatEndpointHealth, ChatProvider, ChatRole, ChatTurn};
+    use crate::app::{
+        AppState, ChatConsent, ChatEndpointHealth, ChatProbe, ChatProvider, ChatRole, ChatTurn,
+    };
 
     const SERVED_PORT: u16 = 8000;
 
@@ -661,7 +684,8 @@ mod tests {
             .expect("an endpoint to answer about")
             .base_url
             .clone();
-        s.set_chat_probe_result(&url, alive);
+        let epoch = s.chat_probe_epoch;
+        s.set_chat_probe_result(&url, epoch, alive);
     }
 
     /// A chat accepted against an endpoint the dashboard never registered —
@@ -970,12 +994,64 @@ mod tests {
             }),
             true,
         );
-        s.set_chat_probe_result(&asked, false);
+        // The *current* epoch, so the URL is the only thing that makes this
+        // answer stale — the epoch guard is `an_answer_after_a_provider_switch
+        // _is_discarded`'s subject, and sharing one here would let either guard
+        // alone carry both tests.
+        let epoch = s.chat_probe_epoch;
+        s.set_chat_probe_result(&asked, epoch, false);
 
         assert_eq!(
             s.chat_endpoint_health(),
             ChatEndpointHealth::Serving,
             "the new endpoint has not been asked anything"
+        );
+    }
+
+    /// The companion case the URL guard cannot catch. A `/provider` switch
+    /// deliberately leaves `chat_llm` pointing at the local endpoint it stopped
+    /// using, so a reply about that endpoint matches on URL — and applying it
+    /// would push a local-engine hunt into a cloud chat that never touched it.
+    /// A question raised but not yet drained is about the backend the switch
+    /// leaves behind, so it has to go with the verdict. Left queued, the event
+    /// loop would send it after the switch and stamp it with the *new* epoch,
+    /// making a stale question look current.
+    #[test]
+    fn a_question_not_yet_sent_is_dropped_when_the_chat_moves_on() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        s.enter_tab(crate::app::ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "precondition: a question is queued but not yet sent"
+        );
+
+        s.active_provider = ChatProvider::Anthropic;
+        s.forget_chat_probe();
+
+        assert!(!s.chat_probe_dispatch);
+    }
+
+    #[test]
+    fn an_answer_after_a_provider_switch_is_discarded() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        s.enter_tab(crate::app::ActiveTab::Chat);
+        let asked = s.chat_llm.as_ref().expect("endpoint").base_url.clone();
+        let epoch = s.chat_probe_epoch;
+
+        // What `/provider anthropic` does to the reducer: the endpoint is left
+        // alone, so only the epoch distinguishes before from after.
+        s.active_provider = ChatProvider::Anthropic;
+        s.forget_chat_probe();
+        s.set_chat_probe_result(&asked, epoch, false);
+
+        assert_eq!(
+            s.chat_probe,
+            ChatProbe::Unknown,
+            "a verdict about the backend the chat left must not be recorded"
+        );
+        assert!(
+            !s.chat_detect_dispatch && s.chat.is_empty(),
+            "and no local-engine hunt may be announced in a cloud chat"
         );
     }
 
@@ -1033,6 +1109,43 @@ mod tests {
         s.enter_tab(crate::app::ActiveTab::Chat);
 
         assert!(!s.chat_probe_dispatch);
+    }
+
+    /// The offline demo backend (`--chat-mock`) is `Local` and accepted, but
+    /// its `base_url` names no server at all. A request to it cannot do
+    /// anything but fail, and reading that as the model having stopped left
+    /// the tab refusing every message and hunting for a replacement engine —
+    /// which is what broke the mock-backed e2e scenarios.
+    #[test]
+    fn a_backend_that_is_not_an_http_endpoint_is_never_asked() {
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "mock://offline-demo".into(),
+                model: "mock-agent".into(),
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        assert_eq!(s.active_provider, ChatProvider::Local, "precondition");
+        assert_eq!(s.chat_consent, ChatConsent::Accepted, "precondition");
+
+        s.enter_tab(crate::app::ActiveTab::Chat);
+
+        assert!(
+            !s.chat_probe_dispatch && !s.chat_probing,
+            "there is no server here to ask"
+        );
+        assert_eq!(
+            s.chat_endpoint_health(),
+            ChatEndpointHealth::Serving,
+            "so the offline backend stays usable"
+        );
+        assert!(
+            s.chat.is_empty(),
+            "and the empty-chat surface is what the tab shows"
+        );
     }
 
     /// Before consent nothing has been sent and the gate runs its own

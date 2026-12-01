@@ -504,6 +504,7 @@ pub(in crate::ui) mod tests {
             chat_probe: crate::app::ChatProbe::Unknown,
             chat_probing: false,
             chat_probe_dispatch: false,
+            chat_probe_epoch: 0,
             chat_consent: crate::app::ChatConsent::Unavailable,
             chat_detect_offer: None,
             chat_detecting: false,

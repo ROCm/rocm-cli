@@ -915,6 +915,29 @@ mod tests {
         );
     }
 
+    /// A `/provider` switch leaves `chat_llm` pointing at the endpoint it
+    /// stopped using, so the liveness verdict is the only thing that can say
+    /// the question no longer applies. Left standing, a `Down` would report
+    /// the backend that replaced it dead, and would re-surface on a switch
+    /// back to Local without anything having re-asked.
+    #[test]
+    fn slash_provider_discards_the_liveness_verdict_of_the_backend_it_leaves() {
+        let mut s = st();
+        s.chat_probe = crate::app::ChatProbe::Down;
+        s.chat_probing = true;
+
+        assert_eq!(
+            s.handle_slash_command("/provider anthropic"),
+            SlashOutcome::Handled
+        );
+
+        assert_eq!(s.chat_probe, crate::app::ChatProbe::Unknown);
+        assert!(
+            !s.chat_probing,
+            "and the outstanding question is no longer counted as in flight"
+        );
+    }
+
     #[test]
     fn slash_provider_switch_captures_previous_provider() {
         // (Phase-8 polish) A failed switch must revert to the provider that was
