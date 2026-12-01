@@ -491,9 +491,10 @@ Expected result:
 
 - The engine uses its selected supported GPU backend, ROCm or Vulkan. The
   deployment summary's `device:` row is the engine's own account of the backend
-  it was launched on (Lemonade reads back the `backend_requested` it recorded),
-  so check it by reading that row rather than inferring it from the absence of a
-  fallback warning. Every engine reports it in the same
+  it was launched on (Lemonade reads back the `backend_requested` it recorded and
+  reports its family, so a `rocm-stable` or `rocm-nightly` llama.cpp build shows
+  as `rocm`), so check it by reading that row rather than inferring it from the
+  absence of a fallback warning. Every engine reports it in the same
   `<backend> [gpu <n>] [(<gpu name>)]` shape — so expect something like
   `rocm gpu 0 (AMD Instinct MI300X)`, with the ordinal omitted when the launch
   pinned none (no `--gpu`, nothing recorded in the engine's `gpu_indices`) and
@@ -1076,7 +1077,7 @@ and the serve reports the server as it found it.
 
 #### Windows host check
 
-The Windows build-and-test job runs the workspace unit tests, which include two
+The `windows-debug` job runs the workspace unit tests, which include two
 `#[cfg(windows)]` tests in `proc_lifecycle.rs` that stop a real `ping` process
 through the PID hold, the creation-time read and the System32 `taskkill`. It does
 not run any scenario, and nothing there stages the unrun parts: the end-to-end
@@ -2028,7 +2029,7 @@ Expected result:
 Stop the service afterwards (`rocm services stop <service-id> --yes`). The
 automated scenario is the `@nightly` `serve-vllm-key-guards-every-route` in
 [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature),
-which runs after merge in the nightly runs on Instinct GPUs (MI300X, and MI350P
+which runs after merge in the nightly runs on Instinct GPUs (MI300X and MI350P,
 on the shared GPU queue).
 
 ## 8. ComfyUI Verification

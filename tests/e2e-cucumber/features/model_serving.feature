@@ -54,7 +54,7 @@ Feature: Model serving
   # vLLM per-PR canary: one real vLLM serve runs on every PR so a broken serve is
   # caught before merge, while the heavier `@merge-queue` serves
   # (`serve-default-engine-working-endpoint`, `serve-default-engine-inference`,
-  # and `serve-readiness-contract`) run only in the merge queue (not on MI300X).
+  # and `serve-readiness-contract`) run only in the merge queue (not on gfx942).
   @id:serve-vllm-inference @requires-gpu @requires-engine:vllm
   Scenario: serve-05 - A served model responds to inference requests on vLLM
     Given a managed runtime is active
@@ -144,7 +144,7 @@ Feature: Model serving
   # Readiness contract: when the CLI reports a service ready, inference must work.
   # Engine-agnostic — the served model+engine follow the host (see
   # `a model is being served on GPU`), so this holds the contract on every GPU
-  # platform that runs it (the merge queue skips MI300X). Readiness is gated on a real inference probe, which is what makes
+  # platform that runs it (the merge queue skips gfx942). Readiness is gated on a real inference probe, which is what makes
   # this contract hold rather than race the model load.
   @id:serve-readiness-contract @requires-gpu @merge-queue
   Scenario: serve-12 - A service reported ready can immediately serve inference
@@ -285,8 +285,9 @@ Feature: Model serving
   # host has several. Where KFD lists no GPU node or cannot be read, the count
   # falls back to the amdgpu DRM cards, which can describe the whole host.
   # No lane is documented to run it: docs/ci-hardware-testing.md ("GPU
-  # visibility on the hardware pool") records a job seeing one KFD GPU node on
-  # the MI300X, MI350P and R9700 lanes, and no per-job count for the others.
+  # visibility on the hardware pool") records a job that saw one KFD GPU node on
+  # the retired self-hosted MI300X lane and on the MI350P and R9700 lanes, and no
+  # per-job count for the others.
   @id:serve-rocr-reindexed-gpu-index-rejected @requires-gpu @requires-multi-gpu @requires-os:linux
   Scenario: serve-20 - Serving pinned past the ROCR-reindexed visible set is refused
     When the user serves a model pinned past the ROCR-reindexed visible set
@@ -1031,10 +1032,10 @@ Feature: Model serving
   # where both engines take it from); this proves it is actually wired into a
   # real vLLM server. A full extra vLLM
   # serve, so `@nightly` rather than per-PR: it runs after merge in the nightly
-  # runs on Instinct GPUs, which serve with vLLM: the MI300X job in
-  # `nightly.yml` and the shared GPU queue's Instinct lanes (MI350P among them).
+  # runs on Instinct GPUs, which serve with vLLM: the shared GPU queue's Instinct
+  # lanes (MI300X and MI350P among them).
   # Not `@merge-queue`: the merge queue runs no lane where vLLM is the engine
-  # (the MI300X lane does not run on `merge_group`), so under that tag it
+  # (the gfx942 queue lane does not run on `merge_group`), so under that tag it
   # skipped everywhere.
   @id:serve-vllm-key-guards-every-route @requires-gpu @requires-engine:vllm @nightly
   Scenario: serve-61 - A key-protected vLLM endpoint refuses keyless requests outside the OpenAI API
