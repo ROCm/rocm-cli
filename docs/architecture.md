@@ -639,7 +639,7 @@ Pinned versions of the third-party runtimes rocm-cli manages, read from the work
 
 | File | Responsibility | Class |
 | --- | --- | --- |
-| [`lib.rs`](../crates/rocm-deps/src/lib.rs) | Includes the generated constants and derives Lemonade release names and download URLs from them. | flat |
+| [`lib.rs`](../crates/rocm-deps/src/lib.rs) | Includes the generated constants and derives Lemonade release names, download URLs and the install `env_id` from them. | flat |
 
 ### `crates/e2e-report`
 
@@ -816,7 +816,7 @@ Gherkin `.feature` files under `features/` backed by Rust step functions that dr
 | [`src/dash_screen.rs`](../tests/e2e-cucumber/src/dash_screen.rs) | Pure matching over captured dashboard screens and config files, so the logic the dashboard scenarios depend on has unit tests. | flat |
 | [`src/device_memory.rs`](../tests/e2e-cucumber/src/device_memory.rs) | Which device memory pool (VRAM, or GTT-backed memory on an APU) the drain-wait between serve scenarios judges, how it is sampled, and the free-memory floor. | flat |
 | [`src/expectation.rs`](../tests/e2e-cucumber/src/expectation.rs) | Resolves each scenario on this host to expected-pass, expected-fail or skip from its tags, the capability probe (including the pre-warm's engine-not-applicable marker, which skips the scenarios that start a vLLM server) and the [`expectations.toml`](../tests/e2e-cucumber/expectations.toml) matrix. | flat |
-| [`src/fixture_binary.rs`](../tests/e2e-cucumber/src/fixture_binary.rs) | Locates a fake-subprocess `[[bin]]` of this crate next to the running test binary. | flat |
+| [`src/fixture_binary.rs`](../tests/e2e-cucumber/src/fixture_binary.rs) | Locates a fake-subprocess `[[bin]]` of this crate next to the running test binary, and holds `FAKE_LEMONADE_INSTALL_REFUSAL`, the line `fake-lemonade` prints when it refuses a backend install, which serve-18's step counts in `rocm serve`'s output. | flat |
 | [`src/harness_diagnostics.rs`](../tests/e2e-cucumber/src/harness_diagnostics.rs) | Records a panic that escapes the cucumber run, which cucumber's silenced panic hook would hide, and the state of the standard streams, to stderr and a results-dir log. | flat |
 | [`src/help_text.rs`](../tests/e2e-cucumber/src/help_text.rs) | Readers for what the CLI's help promises: the models its `rocm serve` examples name, the values an option advertises, the names `rocm model --verbose` answers to, a command's one-line summary, and the whole sentence holding a phrase with any line wrap undone. Kept apart from the steps so unit tests can drive each against wrapped and unwrapped help. | flat |
 | [`src/http_server.rs`](../tests/e2e-cucumber/src/http_server.rs) | Shared `axum` test-server plumbing: bind an ephemeral loopback port, serve a router, shut down on drop. | flat |
@@ -838,9 +838,10 @@ Gherkin `.feature` files under `features/` backed by Rust step functions that dr
 | [`src/powershell_text_rule.rs`](../tests/e2e-cucumber/src/powershell_text_rule.rs) | The text rule for the Windows lines `rocm fix` and `rocm diagnose` print, a copy of the rule in `rocm-core` checked against a shared fixture table. | flat |
 | [`src/quit_and_wait.rs`](../tests/e2e-cucumber/src/quit_and_wait.rs) | Retry loop for quitting a TUI that may open a quit-confirm prompt first. | flat |
 | [`src/reader_failure.rs`](../tests/e2e-cucumber/src/reader_failure.rs) | Failure state shared between a background terminal reader and its waiters. | flat |
+| [`src/runtime_pins.rs`](../tests/e2e-cucumber/src/runtime_pins.rs) | Reads a pinned runtime version out of the workspace-root [`runtime-deps.toml`](../runtime-deps.toml) as plain data, so a planted runtime keyed by that pin (the Lemonade `env_id`) follows a version bump without importing `rocm-deps`. | flat |
 | [`src/runtime_root.rs`](../tests/e2e-cucumber/src/runtime_root.rs) | `check_runtime_root_not_nested`: judges the active runtime folder `rocm examine` prints and rejects a doubly nested `runtimes/wheel` path. | flat |
 | [`src/send_until.rs`](../tests/e2e-cucumber/src/send_until.rs) | Retry loop for sending an idempotent terminal input until its effect appears. | flat |
-| [`src/serve_log.rs`](../tests/e2e-cucumber/src/serve_log.rs) | Reads back a managed serve's service log and builds the failure report for a serve step, quoting the log tail. | flat |
+| [`src/serve_log.rs`](../tests/e2e-cucumber/src/serve_log.rs) | Reads back a managed serve's service log and builds the failure report for a serve step, quoting the log tail; and tells apart the two ways a failed `rocm serve --wait` reports a dead engine (`engine_death_report`). | flat |
 | [`src/serve_plan.rs`](../tests/e2e-cucumber/src/serve_plan.rs) | Explains why a `rocm serve` run printed no `resolved model:` line by keeping stderr's refusal alongside stdout. | flat |
 | [`src/shared_runtime.rs`](../tests/e2e-cucumber/src/shared_runtime.rs) | Picks which runtime a scenario activates out of the shared pre-warmed runtime tree, which may hold more than one. | flat |
 | [`src/shell_quote.rs`](../tests/e2e-cucumber/src/shell_quote.rs) | `single_quoted`, the one shell-quoting helper the stand-in script writers (`stand_in_stat`, `stand_in_uname`) share, with unit tests for a quote, a space and shell metacharacters. | flat |
@@ -858,6 +859,7 @@ Gherkin `.feature` files under `features/` backed by Rust step functions that dr
 | --- | --- | --- |
 | [`src/bin/fake-docker.rs`](../tests/e2e-cucumber/src/bin/fake-docker.rs) | A `docker` stand-in that always fails, optionally logging its arguments, for the AIM Docker-unavailable scenarios. | flat |
 | [`src/bin/fake-gh.rs`](../tests/e2e-cucumber/src/bin/fake-gh.rs) | A GitHub CLI stand-in for the installers' `pr-<number>` channel scenarios: answers `pr view`, `api` (filtered text for `install.sh`'s `--jq`, JSON for `install.ps1`) and `run download` from files in `FAKE_GH_DIR`, and logs every call. | flat |
+| [`src/bin/fake-lemonade.rs`](../tests/e2e-cucumber/src/bin/fake-lemonade.rs) | The `lemonade` CLI and `lemond` server of a planted Lemonade runtime, chosen by `argv[0]`: `lemond` stays alive for a bounded time, and `lemonade backends install` fails, for `@id:serve-lemonade-preparation-recovery`. | flat |
 | [`src/bin/fake-python.rs`](../tests/e2e-cucumber/src/bin/fake-python.rs) | A stand-in for the runtime's Python that answers the ComfyUI install's torch-stack probe and post-install GPU check. | flat |
 | [`src/bin/fake-tailscale.rs`](../tests/e2e-cucumber/src/bin/fake-tailscale.rs) | A Tailscale CLI stand-in that serves the status document named by `FAKE_TAILSCALE_STATUS`, for the `rocm remote` scenarios. | flat |
 | [`src/bin/fake-uv.rs`](../tests/e2e-cucumber/src/bin/fake-uv.rs) | A `uv` stand-in whose output, exit code, argument log and stdin handling are set by `FAKE_UV_*` variables, for the ComfyUI scenarios. | flat |
