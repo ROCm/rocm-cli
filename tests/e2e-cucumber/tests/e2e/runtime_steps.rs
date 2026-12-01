@@ -127,6 +127,13 @@ async fn setup_active_runtime(world: &mut E2eWorld) {
     if !e2e_cucumber::capability::host_capability().has_amd_gpu {
         return;
     }
+    // This branches on the GPU, not on `backs_background_model_with_mock`, on
+    // purpose: where the mock backs the model only because the engine is not
+    // applicable (`engine_not_applicable`), the host has a GPU and the shared
+    // tree already holds a runtime. That field is read from the marker
+    // `ensure_default_engine` (xtask/src/e2e_prewarm.rs) leaves in
+    // `E2E_SHARED_RUNTIMES_DIR`, and the pre-warm reaches it with the runtime
+    // installed or reused, so the `install sdk` branch below is not taken.
     // This precondition only needs *a* runtime present — it does not assert a
     // clean slate — so opt into the shared runtimes tree: the first scenario to
     // hit an empty shared tree installs once, and every later scenario finds the
@@ -1738,11 +1745,11 @@ async fn ask_rollback_help(world: &mut E2eWorld) {
     world.cli_output = Some(stdout);
 }
 
-#[then("the help states that rollback has no history")]
+#[then("the help states that rollback remembers only one runtime")]
 async fn rollback_help_states_limit(world: &mut E2eWorld) {
     let out = world.cli_output.clone().unwrap_or_default();
     assert!(
-        out.contains("rollback has no history"),
+        out.contains("rollback remembers only the runtime you just left"),
         "expected `rocm runtimes rollback --help` to state the single-level limit, got:\n{out}"
     );
 }

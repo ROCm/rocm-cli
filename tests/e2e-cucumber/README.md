@@ -128,8 +128,7 @@ scenarios:
   `report.json` is already there, empty, because `run_suite` in
   [`tests/e2e.rs`](tests/e2e.rs) creates it before calling
   `lane_verdict::preflight`, and on every self-hosted lane that ran its suite
-  the results upload step is gated on `always()` (`e2e-gpu`'s also skips a
-  run that found itself stale, which never reaches the suite), so the
+  the results upload step is gated on `always()`, so the
   consolidated report shows the lane as EMPTY.
 - **After the run**, it fails when no scenario executed (for example a `-n`
   filter that matches nothing), and on an `E2E_EXPECT_GPU=1` lane when no
@@ -252,10 +251,18 @@ self-hosted runner can never stall `ci.yml`'s merge-required checks:
 | Job | Workflow | Platform | Blocking |
 |---|---|---|---|
 | `e2e` | `ci.yml` | Mock (no GPU, GitHub-hosted) | yes |
-| `e2e-gpu` | `e2e-selfhosted.yml` | MI300X (self-hosted) | no |
 | `e2e-gpu-strix-ubuntu` | `e2e-selfhosted.yml` | Strix Halo / Ubuntu (self-hosted) | no |
 | `e2e-gpu-strix-windows` | `e2e-selfhosted.yml` | Strix Halo / Windows (self-hosted) | no |
 | `e2e-wsl` | `e2e-selfhosted.yml` | Strix Halo / Ubuntu under WSL2 (self-hosted) | no |
+
+The table lists the self-hosted lanes, so it has no row for `e2e-gpu-queue`, the
+same workflow's gfx942 lane: it runs on an MI325X of the shared GPU queue (the
+report labels that cell MI300X) and is the only gfx942 check on a pull request
+from this repository, since the self-hosted MI300X runners are retired. It
+dispatches the queue's own run and publishes that run's release report, so it is
+non-blocking like the lanes above, and `name_filter` and `include_nightly` do not
+reach it ([ci-hardware-testing.md](../../docs/ci-hardware-testing.md) and
+[nightly-on-the-queue.md](../../docs/nightly-on-the-queue.md) cover its triggers).
 
 The blocking mock job passes when every applicable scenario is pass-or-xfail with
 no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow
@@ -266,28 +273,22 @@ Ubuntu distro under WSL2 on the Strix Halo box, so it is the only lane that
 exercises `@requires-wsl` scenarios; `@requires-bare-metal` scenarios resolve to
 skip there.
 
-The nightly workflow runs the MI300X and the Strix Halo hardware from the
-table above as non-blocking lanes (`e2e-gpu-nightly`, `e2e-gpu-nightly-strix`,
+The nightly workflow runs the Strix Halo hardware from the
+table above as non-blocking lanes (`e2e-gpu-nightly-strix`,
 `e2e-gpu-nightly-strix-windows`, `e2e-wsl-nightly`) with
 `E2E_INCLUDE_NIGHTLY=1`, then consolidates them into the same cross-platform
-grid. R9700, MI350P and W7900 no longer have a self-hosted nightly lane in
+grid. MI300X, R9700, MI350P and W7900 no longer have a self-hosted nightly lane in
 `nightly.yml`: they run on the queue ([nightly-on-the-queue.md](../../docs/nightly-on-the-queue.md)),
 and the nightly report adds the queue's lanes to that grid. The shared large-model scenario follows each lane's serve engine: it
 serves `Qwen/Qwen3.6-27B` through vLLM on the Instinct lanes (MI300X, MI350P),
 and the `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL` checkpoint (hardware-verified
 on Strix Halo) through Lemonade on every other lane (Strix Halo, R9700, W7900).
 
-Use the self-hosted E2E workflow dispatch to run either model independently on a
-ref (the GPU platform / `include_nightly` / `name_filter` inputs live on
+Use the self-hosted E2E workflow dispatch to run the Lemonade model independently
+on a ref (the GPU platform / `include_nightly` / `name_filter` inputs live on
 `e2e-selfhosted.yml`, not `ci.yml`):
 
 ```bash
-# MI300X / vLLM / Qwen3.6-27B
-gh workflow run e2e-selfhosted.yml --ref <ref> \
-  -f platform=app-dev-gpu \
-  -f include_nightly=true \
-  -f name_filter='large platform-specific model'
-
 # Strix Halo Linux / Lemonade / Qwen3.6-35B-A3B-GGUF (UD-Q4_K_XL)
 gh workflow run e2e-selfhosted.yml --ref <ref> \
   -f platform=strix-ubuntu \
@@ -300,6 +301,11 @@ gh workflow run e2e-selfhosted.yml --ref <ref> \
   -f include_nightly=true \
   -f name_filter='large platform-specific model'
 ```
+
+The vLLM model (`Qwen/Qwen3.6-27B`, on the Instinct lanes) has no such dispatch:
+those lanes run on the queue, whose dispatch does not take `include_nightly` or
+`name_filter`. Run it on a gfx942 host with `E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e
+-- --name 'large platform-specific model'`.
 
 ## From scenarios to tests
 
