@@ -20,8 +20,7 @@
 //! * the report's `platform_slug` is replaced by the lane's name and channel. The
 //!   slug is what the report keys a grid column by, and queue lanes of different
 //!   models report one slug (an MI325X lane probes as `mi300x`, an MI355X as
-//!   `mi350p`), which would fold them, and the self-hosted MI300X lane, into one
-//!   column. The channel is there because a lane's manifest names the channel of
+//!   `mi350p`), which would fold them into one column. The channel is there because a lane's manifest names the channel of
 //!   the runtime it found, which need not be the one the lane was told to run.
 //! * which lanes exist and which of them the queue blocks on is read from the
 //!   run's job log, the only place either is published: the lane matrix, and the

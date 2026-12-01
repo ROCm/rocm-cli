@@ -926,14 +926,23 @@ mod tests {
     use super::*;
 
     /// Characterization: health and chat read the served name from the persisted
-    /// state. This holds with or without this change (`healthcheck_service_at`
-    /// already preferred `canonical_model_id`), so it guards the reading, not the
-    /// writing; `router_state_keeps_requested_text_and_records_router_name` covers
-    /// what a router serve persists.
+    /// state. That part holds with or without the device-row fold
+    /// (`healthcheck_service_at` already preferred `canonical_model_id`), so it
+    /// guards the reading, not the writing;
+    /// `router_state_keeps_requested_text_and_records_router_name` covers what a
+    /// router serve persists. The same run also pins the backend word the health
+    /// answer's `device` leads with for each route's recorded `backend_requested`,
+    /// which does depend on the fold in `device_policy::reported_device`.
     #[test]
     fn health_and_chat_read_the_served_name_from_the_persisted_state() {
         use crate::test_http::{Reply, spawn_fixture};
-        for (tag, served_name) in [("router", "Qwen3-0.6B-GGUF"), ("direct", "qwen-smoke")] {
+        // `backend_requested` as each route records it: the router writes the
+        // Lemonade backend word, the direct route the `bin/llamacpp/<dir>` its
+        // packaged llama-server runs from (`router_serve.rs`, `direct_llama.rs`).
+        for (tag, served_name, recorded_backend, reported_backend) in [
+            ("router", "Qwen3-0.6B-GGUF", "vulkan", "vulkan"),
+            ("direct", "qwen-smoke", "rocm-stable", "rocm"),
+        ] {
             let expected = served_name.to_owned();
             let (port, server) = spawn_fixture(Duration::from_secs(5), move |recorded| {
                 let chat = recorded.method == "POST";
@@ -942,7 +951,7 @@ mod tests {
                     body: if chat {
                         json!({"choices": [{"message": {"content": "ok"}}]})
                     } else {
-                        json!({"all_models_loaded": [{"model_name": expected, "recipe_options": {"llamacpp_backend": "vulkan"}}]})
+                        json!({"all_models_loaded": [{"model_name": expected, "recipe_options": {"llamacpp_backend": recorded_backend}}]})
                     }
                     .to_string(),
                     last: chat,
@@ -997,7 +1006,7 @@ mod tests {
             }
             crate::state::merge_json_state(
                 &request.state_path,
-                &json!({"backend_requested": "vulkan"}),
+                &json!({"backend_requested": recorded_backend}),
             )
             .unwrap();
             let response = healthcheck_service_at(&request.state_path).unwrap();
@@ -1013,6 +1022,16 @@ mod tests {
                 .to_owned();
             let state = crate::state::read_service_state(&request.state_path).unwrap();
             assert_eq!(response.status, "ready");
+            // The message and the state together: the row leads with the backend
+            // family, while the state still holds the directory that
+            // `assert_simple_model_served_directly` (serve-58) reads.
+            assert_eq!(
+                response.device.split_whitespace().next(),
+                Some(reported_backend),
+                "{tag}: {}",
+                response.device
+            );
+            assert_eq!(state["backend_requested"], recorded_backend);
             assert_eq!(state["model_ref"], "qwen-smoke");
             assert_eq!(chat_model, served_name);
             assert_eq!(state["canonical_model_id"], served_name);
@@ -1223,7 +1242,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn direct_serve_through_serve_http_uses_the_requested_alias() {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
@@ -1242,7 +1261,7 @@ mod tests {
         );
         std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
         std::fs::write(&gguf, b"gguf").unwrap();
-        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+        let (port, server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |recorded| {
             let chat = recorded.method == "POST";
             Reply {
                 status: 200,
@@ -1295,7 +1314,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_registered_name_labelled_chat_is_served_directly_through_serve_http() {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
@@ -1306,7 +1325,7 @@ mod tests {
         );
         std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
         std::fs::write(&gguf, b"gguf").unwrap();
-        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+        let (port, server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |recorded| {
             let chat = recorded.method == "POST";
             Reply {
                 status: 200,
@@ -1361,7 +1380,7 @@ mod tests {
         u16,
         std::thread::JoinHandle<Vec<crate::test_http::Recorded>>,
     ) {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let pulled = "models--owner--serve-test-repo/snapshots/rev/model-Q4_0.gguf";
         let manifest = fake_runtime::manifest(dir, 0, (!cached).then_some(pulled));
         write_registry(&manifest);
@@ -1371,7 +1390,7 @@ mod tests {
             std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
             std::fs::write(&gguf, b"gguf").unwrap();
         }
-        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+        let (port, server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |recorded| {
             let chat = recorded.method == "POST";
             Reply {
                 status: 200,
@@ -1547,7 +1566,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_router_load_failure_is_not_served_directly_when_the_host_is_not_linux() {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
@@ -1566,7 +1585,7 @@ mod tests {
         std::fs::write(&gguf, b"gguf").unwrap();
         // The endpoint answers, but never lists the model: the router's load is
         // verified false, which is a tagged load failure.
-        let (port, _server) = spawn_fixture(Duration::from_secs(3), |_| Reply {
+        let (port, _server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |_| Reply {
             status: 200,
             body: json!({"data": []}).to_string(),
             last: false,

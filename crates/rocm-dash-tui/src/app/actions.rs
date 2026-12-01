@@ -769,8 +769,16 @@ pub(crate) fn handle_key(
 /// Map a navigation key to a job-console pan delta `(lines, cols)` while a
 /// console is showing. `None` for non-scroll keys so they fall through to the
 /// console's own action handler (Ctrl+C / q / Esc / Enter). A page is 10 lines.
+///
+/// `End`/`Home` jump to the end/start, the meaning they already carry in the
+/// modal scroller and the row lists. On the console `End` is also how a reader
+/// who scrolled back resumes following in one key, which is what the paused
+/// footer hint names: pointing that hint at `PgDn` would promise a single key
+/// for something that moves ten lines per press.
 pub(crate) const fn console_scroll_delta(code: KeyCode) -> Option<(i16, i16)> {
     match code {
+        KeyCode::End => Some((i16::MAX, 0)),
+        KeyCode::Home => Some((i16::MIN, 0)),
         KeyCode::PageDown => Some((10, 0)),
         KeyCode::PageUp => Some((-10, 0)),
         KeyCode::Down => Some((1, 0)),
@@ -1221,6 +1229,13 @@ mod tests {
         assert_eq!(console_scroll_delta(KeyCode::PageUp), Some((-10, 0)));
         assert_eq!(console_scroll_delta(KeyCode::Down), Some((1, 0)));
         assert_eq!(console_scroll_delta(KeyCode::Right), Some((0, 4)));
+        // `End` is the key the paused footer tells the reader to press to
+        // resume following, so it has to reach the bound in one press — which
+        // is what the saturating `i16::MAX` delta buys. Asserted here because
+        // the footer test only pins the wording, and wording for a key that
+        // does nothing reads as coverage while being the opposite.
+        assert_eq!(console_scroll_delta(KeyCode::End), Some((i16::MAX, 0)));
+        assert_eq!(console_scroll_delta(KeyCode::Home), Some((i16::MIN, 0)));
         // Console action keys are NOT scroll keys (they reach on_console_key).
         assert_eq!(console_scroll_delta(KeyCode::Esc), None);
         assert_eq!(console_scroll_delta(KeyCode::Enter), None);
