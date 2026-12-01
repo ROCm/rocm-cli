@@ -2913,7 +2913,8 @@ server answers or its engine gives up
 and `ROCM_CLI_AIM_READY_TIMEOUT_SECS`; a vLLM engine that logs a fatal error stops its own wait within a poll of the line, but `--wait` checks that
 the server is still running only between its 45-second readiness passes (`wait_past_readiness_budget` in
 `apps/rocm/src/service_launch/readiness.rs`), so the failure can reach the user up to about 45 seconds
-later; see `serve-72` (the summary), `serve-73` (the `--wait` failure) and `serve-74` (the interactive failure) for what
+later; see `serve-72` (the summary), `serve-73` (the `--wait` failure), `serve-74` (the interactive failure) and `serve-75`
+(a `--wait` on a server an earlier launch started, which names no cause) for what
 the failure says and the unit test `a_fatal_engine_error_ends_the_readiness_wait_at_once` for the engine's timing);
 either way an exit fails the command. `--wait` with `--verbose` is refused (`serve-43`); `--foreground` is refused
 by the argument parser, covered by a unit test. Run the log follow above from a
@@ -5638,7 +5639,8 @@ fatal-error cause, and one without keeps `not ready yet` and `starting`
 failure appends the cause it is given and reads no log of its own
 (`report_ended_launch_appends_the_cause_it_is_given_and_reads_no_log_of_its_own`),
 and a wait on a server an earlier invocation launched names none
-(`a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log`).
+(`a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log`;
+`serve-75`, `@id:serve-wait-on-reused-server-names-no-cause`, is its end-to-end check).
 `serve-73` (`@id:serve-wait-fatal-startup-error-named`) is the end-to-end check of
 the `--wait` message, with a real child that logs a GPU fault and exits, and `serve-74`
 (`@id:serve-startup-exit-names-fatal-error`) is the same for a launch without `--wait`
@@ -5735,6 +5737,13 @@ failure sentence are the production path. `@id:serve-startup-exit-names-fatal-er
 (serve-74) runs the same stand-in under a real terminal without `--wait`, which is the path
 `settle_ended_launch` serves: the failure must name the line, not blame memory, and leave the
 record `stopped`.
+`@id:serve-wait-on-reused-server-names-no-cause` (serve-75) is the `--wait` on a server an
+earlier `rocm serve` launched. It needs no hook, so it is not tagged `@requires-oom-fault-injection` and runs on
+every no-GPU Linux lane (the mock lane among them): the record it plants has a live `sleep` behind it that ends mid-wait and a log carrying a
+GPU fault, and the scenario asserts that the failure keeps the readiness-timeout advice and quotes
+neither the fault line nor the fatal-error note. A `--wait` notices the death only when its 45-second readiness
+pass ends, so the scenario takes about that long. Drop the `already_running` clause of `launch_ended_cause`
+(`apps/rocm/src/serve_summary.rs`), or pass `reused: false` from `finish_wait_on_existing_service`, and it goes red.
 
 Only `cargo xtask e2e` enables the hook, by building the binary under test with
 `--features "rocm/e2e-test-hooks rocm/e2e-oom-fault-injection"`, and it is the

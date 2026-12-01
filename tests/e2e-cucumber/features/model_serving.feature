@@ -1304,3 +1304,28 @@ Feature: Model serving
     And the serve failure does not blame GPU memory
     And the failed launch is recorded as stopped
     And no background automation daemon was left behind
+
+  # The reused-server half of serve-73. A `--wait` that attaches to a server an
+  # earlier `rocm serve` launched (the service is reused, nothing is spawned)
+  # reaches the same `died_during_wait` (`apps/rocm/src/service_launch/readiness.rs`)
+  # when that server dies, but the log it would read belongs to a launch this
+  # invocation did not make, so the failure must name no cause from it: it keeps
+  # the readiness-timeout wording and carries no fatal-error note. serve-73 cannot
+  # see this, because there the invocation launched the engine itself. The
+  # attribution rule is `already_running` in `launch_ended_cause`
+  # (`apps/rocm/src/serve_summary.rs`), which `finish_wait_on_existing_service`
+  # reaches with `reused: true`; without it this serve would read like serve-73.
+  #
+  # Unlike serve-73 this needs no `e2e-oom-fault-injection` stand-in: nothing is
+  # spawned, so what is planted is the record of the earlier launch (live process,
+  # still `starting`) and the log that launch left. The planted process is a real
+  # `sleep` that ends while the wait is still probing, so the death, the settling
+  # and the failure text are the shipped code. A `--wait` notices the end only
+  # when the pass it is in finishes (one 45 s readiness budget,
+  # `READINESS_WAIT` in the same file), so this takes about that long.
+  @id:serve-wait-on-reused-server-names-no-cause @requires-no-gpu @requires-os:linux
+  Scenario: serve-75 - A --wait on an already-running server that dies of a GPU fault names no cause and keeps the timeout advice
+    Given a live managed vLLM serve is already running and its engine will die of a GPU fault
+    When the user serves that same model with --wait on the running server
+    Then the --wait failure says the server exited and offers the longer readiness timeout
+    And the --wait failure names no fatal startup error from the earlier launch's log

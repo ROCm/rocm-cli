@@ -3950,6 +3950,126 @@ async fn wait_failure_offers_no_longer_timeout(world: &mut E2eWorld) {
     );
 }
 
+/// How long the process planted for a reused server stays alive. The serve under
+/// test must find it live when it starts (it decides whether to reuse), and it
+/// must be gone by the time the `--wait` pass it is in ends (45 s, `READINESS_WAIT`
+/// in `apps/rocm/src/service_launch/readiness.rs`), which is when the death is
+/// noticed. 20 s leaves room on a loaded host at either end.
+const REUSED_SERVER_LIFETIME_SECS: u32 = 20;
+
+/// Start `sleep` detached from this test process and return its pid.
+///
+/// Started through a shell that exits at once, so the `sleep` is reparented and
+/// reaped by init: no zombie of ours, and nothing for scenario teardown to wait
+/// for. Its output is redirected, because `Command::output` would otherwise
+/// block until the `sleep` closed the inherited pipe.
+fn spawn_detached_sleeper(secs: u32) -> u32 {
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            &format!("sleep {secs} </dev/null >/dev/null 2>&1 & echo $!"),
+        ])
+        .output()
+        .expect("failed to start the stand-in server process");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("the shell did not report the stand-in server's pid")
+}
+
+#[given("a live managed vLLM serve is already running and its engine will die of a GPU fault")]
+async fn plant_live_serve_that_dies_of_a_gpu_fault(world: &mut E2eWorld) {
+    // The premise of `a live managed vLLM serve is already running`, with a real
+    // process behind the record so the death can happen during the `--wait`, and
+    // the log the earlier launch left: the engine core's GPU fault and its
+    // giving up, the lines `ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` writes for
+    // a launch this invocation makes. `starting` plus a live pid keeps the record
+    // live for the reuse decision, as for the other reuse scenarios.
+    let root = world.isolated_root.as_ref().expect("no isolated root");
+    let services = root.path().join("data").join("services");
+    let pid = spawn_detached_sleeper(REUSED_SERVER_LIFETIME_SECS);
+    write_service_record_with(
+        &services,
+        LIVE_REUSE_MODEL,
+        65_534,
+        ServiceRecordOptions {
+            status: "starting",
+            startup_phase: Some("initializing"),
+            supervisor_pid: pid,
+            engine_pid: Some(pid),
+            ..ServiceRecordOptions::default()
+        },
+    );
+    std::fs::write(
+        services.join("e2e-mock.log"),
+        "loading model weights\n\
+         (EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception\n\
+         (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+    )
+    .expect("failed to write the earlier launch's log");
+}
+
+#[when("the user serves that same model with --wait on the running server")]
+async fn serve_wait_on_the_running_server(world: &mut E2eWorld) {
+    // The same arguments as the reuse scenarios, plus `--wait`. The planted
+    // service is reused rather than launched, so the GPU-required pre-flight is
+    // bypassed and the run reaches `wait_on_existing_service`. Off the executor
+    // for the same reason as `serve_wait_on_gpu_fault_stand_in`: the wait takes
+    // most of a readiness pass.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &[
+            "serve",
+            LIVE_REUSE_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-reuse",
+            "--wait",
+        ],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the --wait failure says the server exited and offers the longer readiness timeout")]
+async fn wait_failure_keeps_the_timeout_advice(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no serve rc recorded");
+    let output = serve_output(world);
+    assert!(
+        rc != 0,
+        "a --wait whose server died must fail (exit {rc}):\n{output}"
+    );
+    assert!(
+        output.contains("the server exited before it became ready"),
+        "the failure must say the server exited:\n{output}"
+    );
+    assert!(
+        output.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS") && output.contains("allow longer"),
+        "a death with no known cause keeps the readiness-timeout advice:\n{output}"
+    );
+}
+
+#[then("the --wait failure names no fatal startup error from the earlier launch's log")]
+async fn wait_failure_names_no_cause_for_a_reused_server(world: &mut E2eWorld) {
+    // Asserted together with the outcome above: the exit and the unchanged
+    // timeout wording show the failure was produced, and these show what it
+    // withheld. The log does carry a fatal line, so a failure that read it would
+    // quote it and print the note (serve-73's assertions, inverted).
+    let output = serve_output(world);
+    assert!(
+        !output.contains("HSA_STATUS_ERROR_EXCEPTION")
+            && !output.contains("the engine reported a fatal error during startup"),
+        "a server this invocation did not launch must not be blamed from its log:\n{output}"
+    );
+    assert!(
+        !output.contains("failed to start") && !output.contains("The server cannot recover"),
+        "no launch of this invocation failed to start:\n{output}"
+    );
+}
+
 #[then("the deployment summary does not say the server may still be loading")]
 async fn assert_failed_launch_is_not_still_loading(world: &mut E2eWorld) {
     let screen = world

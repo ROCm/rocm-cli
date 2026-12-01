@@ -536,7 +536,10 @@ fn compute_metrics(
 /// `service_launch/readiness.rs` (the `--wait` path). No E2E assertion on the
 /// reuse *summary* can discriminate it: that path reports `log_path: None`, so
 /// the note is already withheld on that ground alone and the assertion would be
-/// vacuous.
+/// vacuous. The `--wait` path is the one an E2E scenario can reach, because its
+/// reused server's log is read: `@id:serve-wait-on-reused-server-names-no-cause`
+/// (serve-75) plants a log with a fatal line and fails when this clause is
+/// dropped.
 ///
 /// The caller reads the cause once and prints from that value alone. The
 /// interactive summary ([`DeploymentSummary::ended_launch`]) takes its note, its
