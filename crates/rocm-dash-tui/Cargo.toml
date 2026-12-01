@@ -64,8 +64,9 @@ rocm-dash-collectors = { path = "../rocm-dash-collectors" }
 libc.workspace = true
 
 [dev-dependencies]
-# Scratch directories for the replay-file tests, which stay off rocm-core.
-# Already in the lockfile; test-only.
+# Scratch directories for the replay-file tests, which stay off rocm-core (see
+# "Test scratch roots get a unique name" in docs/testing.md). Already in the
+# lockfile; test-only.
 tempfile = "3"
 # Property-based tests for the MiB/GiB/TiB formatters in `ui::format`. "A size
 # is printed in its own unit" has to hold at every unit boundary, and the narrow

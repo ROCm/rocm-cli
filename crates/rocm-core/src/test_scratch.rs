@@ -2,10 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! How tests name their scratch files and directories so no two calls collide.
-//!
-//! Shared by this crate's tests and by the tests of the crates that enable the
-//! `test-support` feature, so the scheme is not copied into each.
+//! The scratch-name suffix tests share, and the check that a path helper uses
+//! it. When to use them, and what to use instead, is in `docs/testing.md`
+//! ("Test scratch roots get a unique name").
 //!
 //! Compiled only for this crate's own tests and under the `test-support`
 //! feature, which a dependent crate enables from its `[dev-dependencies]`
@@ -16,14 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A name suffix no other call in this test process returns, shaped
-/// `<pid>-<millis>-<counter>`.
-///
-/// Test scratch paths are named `<label>-<suffix>`. The pid separates
-/// processes and the timestamp keeps names readable across runs, but neither
-/// separates two tests in one process: `cargo test` runs them on parallel
-/// threads, and two that start in the same millisecond with the same label got
-/// the same root, so one test's cleanup deleted the other's files. The counter
-/// is per-process and monotonic, so no two calls here can agree.
+/// `<pid>-<millis>-<counter>`: the pid separates processes and the
+/// per-process counter separates calls within one.
 pub fn unique_suffix() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
@@ -37,7 +30,8 @@ pub fn unique_suffix() -> String {
 /// The last `<this pid>-<number>-<number>` run that `text` holds as three
 /// `-`-separated fields, the last number optionally followed by a
 /// `.extension`, as `(pid, millis, counter)`. A [`unique_suffix`] has that
-/// shape, and so does any other name built the same way.
+/// shape, and so does any other name built the same way; what that means for
+/// the check is in `docs/testing.md` ("Test scratch roots get a unique name").
 fn embedded_suffix(text: &str) -> Option<(u32, u128, u64)> {
     let fields: Vec<&str> = text.split('-').collect();
     fields.windows(3).rev().find_map(|window| {
@@ -66,7 +60,8 @@ fn suffix_counter(root: &Path) -> Option<u64> {
 /// Called from many threads at once, no two roots may be equal. Called twice
 /// on this thread, some path component of each root must hold a run shaped
 /// like a [`unique_suffix`] from this process (as `embedded_suffix` reads it)
-/// whose counter rises between the two.
+/// whose counter rises between the two. What each part catches, and which helpers
+/// it suits, is in `docs/testing.md` ("Test scratch roots get a unique name").
 ///
 /// The removal ignores errors, so a `make_root` that only names a path and
 /// creates nothing can be checked too.

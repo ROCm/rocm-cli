@@ -44,6 +44,7 @@ mod report_rollup;
 mod rocm_releases;
 #[cfg(test)]
 mod rust_source;
+mod scratch_name_contract;
 mod signing;
 mod smoke;
 mod tpn;

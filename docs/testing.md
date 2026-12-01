@@ -191,6 +191,128 @@ for any of these known blind spots:
   `cfg_attr`. Write `#[cfg(unix)]` above `#[test]` instead, which the scan
   arms on.
 
+### Test scratch roots get a unique name
+
+This section is the one statement of the scratch-name rule; the code it
+mentions points here rather than repeating it.
+
+`cargo test` runs a crate's tests as threads of one process, so a scratch path
+named from the process id and a clock read (`<label>-<pid>-<millis>`) is the
+same for two tests that use the same label in the same millisecond, and one
+test's cleanup deletes the other's files. What to name a scratch path with
+depends on where the code is:
+
+- **Test code in a crate that enables `rocm-core`'s `test-support` feature:**
+  `unique_suffix()` from
+  [`test_scratch.rs`](../crates/rocm-core/src/test_scratch.rs), shaped
+  `<pid>-<millis>-<counter>`, whose per-process counter gives every call its
+  own name. `rocm-core`'s own tests have it, the unit tests of `rocm` and
+  `rocmd` reach it through their crate-root `test_support` module, and
+  integration tests (such as those under `apps/rocm/tests/`) and other crates
+  call `rocm_core::test_scratch` directly, through the feature in their
+  dev-dependencies.
+- **Test code in a crate that does not enable it:** a `tempfile` directory or a
+  local counter. Leaving the feature out is a choice, not a rule:
+  [`crate_edges.rs`](../xtask/src/crate_edges.rs) sorts dev-dependencies apart
+  in `edge_kind` and never fails on one (`dev_dependency_edges_never_fail`), so
+  any crate may add the dev-dependency. `rocm-dash-core` and `rocm-dash-tui`
+  leave it out to keep their tests to the layering that check enforces on
+  their normal dependencies.
+- **Production and tooling code:** `unique_suffix()` does not exist there (it is
+  compiled only for tests and under `test-support`), so keep a per-process
+  counter, or reserve the name exclusively (`create_new`, `create_dir`).
+
+These are rules for new and changed code, and not every existing site follows
+them yet. Among those that do not: the pid-only roots of the
+`build_entries_lists_children_on_real_fs` test in `rocm-dash-tui`'s
+[`folder_browser.rs`](../crates/rocm-dash-tui/src/ui/folder_browser.rs) and of
+`words_a_real_shell_reads` in its [`exec.rs`](../crates/rocm-dash-tui/src/ui/exec.rs),
+the session file `SessionWriter::new` in `rocm-dash-daemon`'s
+[`persist.rs`](../crates/rocm-dash-daemon/src/persist.rs) names from the clock
+alone, and the `source-<millis>` directory `download_and_extract_source` makes in
+[`comfyui/install.rs`](../apps/rocm/src/comfyui/install.rs).
+
+A new or changed helper that takes a label and returns a root should get a test
+that calls `assert_each_call_gets_its_own_root` from
+[`test_scratch.rs`](../crates/rocm-core/src/test_scratch.rs); some older helpers
+that use `unique_suffix()` have none. It checks in two parts:
+
+- **Concurrent:** it calls the helper from many threads at once and fails if
+  two calls share a root. This catches a name built from the pid and the
+  milliseconds, but a nanosecond name only by chance and a thread-id name
+  never.
+- **Deterministic:** it calls the helper twice on one thread and fails unless
+  some path component of each root holds `<pid>-<number>-<number>` as three
+  `-`-separated fields, with this process's pid and the last number optionally
+  followed by an extension, and that last number rises between the two calls.
+  The last such run in a component, and the last component holding one, are
+  the ones read. A `unique_suffix()` has that shape, and so does
+  `<label>-<pid>-<millis>-<counter>` with a counter of the helper's own. It
+  rejects, every time, a name with no `<this pid>-<number>-<number>` run (a
+  thread-id name, a nanosecond name without the pid, a `tempfile` name) and
+  one whose last number does not rise between the two calls. A clock in the
+  last field, as in `<label>-<pid>-<millis>-<nanos>`, rises and passes, so only
+  the concurrent part can catch such a name, and only by chance. The check
+  suits helpers named with `unique_suffix()` or the same shape, and not those
+  named by `tempfile`.
+
+A test enforces the rule rather than an `xtask` subcommand:
+`no_scratch_name_is_built_from_only_the_pid_and_a_clock` in `xtask`
+([`scratch_name_contract.rs`](../xtask/src/scratch_name_contract.rs)) scans every
+`.rs` file in the repository outside `target/` and dot-directories (which hold
+build output and other branches' worktrees), with comments and literals blanked,
+and fails on a `fn` body that has a pid read (`process::id()`, `getpid(`), a
+wall-clock read and a `format!(`, unless the same body also has one of the
+exemptions below. The test names each hit as `file:line` with the function. Run
+it on its own with:
+
+```bash
+cargo test -p xtask scratch_name_contract
+```
+
+A wall-clock read is `SystemTime::now(`, `Utc::now(` or `Local::now(`, or a call
+to one of the tree's helpers that returns the current time (`unix_time_millis(`,
+`current_unix_millis(` and the others listed in `CLOCK_READS` in the test). A
+new helper of that kind is added to that list by hand; nothing finds it.
+`Instant::now()` is a monotonic timer, not a clock read. Each `fn` is judged on
+its own body: a nested `fn` is judged separately, and a closure counts as part
+of the `fn` it is written in.
+
+Each exemption keeps two tests from silently sharing a name, but they do not
+promise the same thing:
+
+- `fetch_add(`, a counter, gives every call its own name.
+- `thread::current(` or `ThreadId`, a thread id, separates threads, not calls:
+  `scratch_dir` in [`runtime.rs`](../crates/rocm-core/src/runtime.rs) names its
+  root from the pid, the thread id and a label and wipes it first, so a test
+  calling it twice with one label gets one root.
+- `create_new(` or `create_dir(`, an exclusive create, makes a second claim on a
+  name fail rather than share it. `create_dir_all(` is not an exemption: it
+  succeeds on a directory that already exists, which is exactly the collision.
+
+A site that is safe for a reason the scan cannot see (it reserves the name
+exclusively in another function, runs once per process, or writes the pid and
+time into a file's content rather than its path) is a reviewed entry in the
+test's `ALLOWED` list, with the number of reported functions in the file and the
+reason. The test fails when that number changes or the file is gone, so a new
+site in a listed file is caught, as is an entry that is no longer needed. The
+count does not say which functions are the listed ones, so swapping one for
+another keeps it green.
+
+What it does not see:
+
+- It matches text, not values: a pid or clock value computed in another
+  function and passed in is missed, as is a pid read through an alias
+  (`use std::process::id; id()`).
+- A name assembled without `format!(` (pushed onto a `String`, say) is
+  invisible.
+- A `{` in a signature outside parentheses, such as `-> Foo<{ 3 }>`, is taken
+  as the start of the body, so that function's real body is not read.
+- Any exemption in the body exempts it, even one unrelated to the name, and a
+  counter fetched in another function and passed in reads as an offender.
+- A name from the pid and a label with no clock, and a name from a clock alone,
+  are not checked.
+
 ### The freeform planner never imports `chat`
 
 `chat.rs` calls the freeform planner, so a planner that imported `chat` back
