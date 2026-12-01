@@ -25,6 +25,15 @@
 //!   CI uploads, because the tail cannot show the engine's STARTUP banner (which
 //!   backend and device it chose), and the temp directory holding the original is
 //!   deleted with the scenario.
+//!
+//! The file also holds the loopback-port probing the harness uses when a fixed
+//! port is not usable: [`port_is_bindable`] (does a bind succeed),
+//! [`wait_for_port_usable`] (poll until it does, or report who holds it),
+//! [`kill_listeners_on_port_async`] (the bounded kill that wait retries with) and
+//! [`port_holders`] / [`port_holders_async`] / [`probe_text`] (the holder listing
+//! a failure quotes). The serve steps call all but the listing; `http_server.rs`
+//! calls only [`port_holders_async`], from the bind-failure path of its in-process
+//! test servers, which is not a serve step.
 
 use std::path::Path;
 use std::time::Duration;
@@ -478,15 +487,125 @@ fn describe_probe(
     }
 }
 
+/// How long the listener-kill command runs before it is killed.
+///
+/// `fuser -k` walks every process's `/proc/<pid>/fd` like the listing probes
+/// (see `HOLDER_PROBE_TIMEOUT`), and PowerShell's `Get-NetTCPConnection` is
+/// slow to start on a loaded Windows runner, so the bound is generous; it is
+/// only there so a stall cannot outlast the port wait that retries the kill.
+const KILL_LISTENERS_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a finished or killed kill command gets for its output pipes to close
+/// ([`crate::capability::output_within`]'s `grace`).
+const KILL_LISTENERS_DRAIN_GRACE: Duration = Duration::from_secs(1);
+
+/// The program and arguments that kill whatever listens on TCP `port`.
+fn kill_listeners_command(port: u16) -> (&'static str, Vec<String>) {
+    #[cfg(not(windows))]
+    {
+        // `fuser -k <port>/tcp` kills listeners; fall back to lsof→kill if absent.
+        (
+            "bash",
+            vec![
+                "-c".to_owned(),
+                format!(
+                    "fuser -k {port}/tcp 2>/dev/null || \
+                     (for p in $(lsof -t -iTCP:{port} -sTCP:LISTEN 2>/dev/null); do kill -9 \"$p\"; done)"
+                ),
+            ],
+        )
+    }
+    #[cfg(windows)]
+    {
+        (
+            "powershell",
+            vec![
+                "-NoProfile".to_owned(),
+                "-Command".to_owned(),
+                format!(
+                    "Get-NetTCPConnection -LocalPort {port} -State Listen -EA SilentlyContinue | \
+                     ForEach-Object {{ Stop-Process -Id $_.OwningProcess -Force -EA SilentlyContinue }}"
+                ),
+            ],
+        )
+    }
+}
+
+/// Run `program args` for at most `timeout` and say what went wrong, if anything.
+///
+/// `None` when the program ran to its end, whatever its exit status: the kill is
+/// best-effort, and the port wait that calls it is what decides whether the port
+/// came free. `Some` when it could not be started, could not be waited on, or was
+/// still running at the deadline and was killed
+/// ([`crate::capability::output_within`]). That kills the direct child only, so
+/// a grandchild stuck on a hung mount (the `fuser` under `bash`) can outlive it;
+/// the wait does not depend on it finishing.
+///
+/// Blocks its thread for up to `timeout`; async callers use
+/// [`kill_bounded_async`].
+pub fn kill_bounded(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    grace: Duration,
+) -> Option<String> {
+    use crate::capability::Finished;
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    match crate::capability::output_within(command, timeout, grace) {
+        Err(e) => Some(format!("(could not run {program}: {e})")),
+        Ok(Finished::WaitFailed(e)) => Some(format!("({program} could not be waited on: {e})")),
+        Ok(Finished::TimedOut { .. }) => Some(format!(
+            "({program} did not exit within {timeout:?} and was killed)"
+        )),
+        Ok(Finished::Exited { .. }) => None,
+    }
+}
+
+/// [`kill_bounded`] off the async worker.
+///
+/// The command blocks its thread while it waits, so it runs under
+/// `spawn_blocking`; the deadline inside [`kill_bounded`] is what ends a stalled
+/// one, since `spawn_blocking` alone would only drop the join handle.
+pub async fn kill_bounded_async(
+    program: &'static str,
+    args: Vec<String>,
+    timeout: Duration,
+    grace: Duration,
+) -> Option<String> {
+    match tokio::task::spawn_blocking(move || kill_bounded(program, &args, timeout, grace)).await {
+        Ok(note) => note,
+        Err(error) => Some(format!("({program} did not complete: {error})")),
+    }
+}
+
+/// Kill whatever process is listening on `port`, off the async worker.
+///
+/// Best-effort and platform-specific: the caller only needs the port eventually
+/// free, verified by polling, so a failure comes back as a note to print, never
+/// as an error. Bounded by `KILL_LISTENERS_TIMEOUT`.
+pub async fn kill_listeners_on_port_async(port: u16) -> Option<String> {
+    let (program, args) = kill_listeners_command(port);
+    kill_bounded_async(
+        program,
+        args,
+        KILL_LISTENERS_TIMEOUT,
+        KILL_LISTENERS_DRAIN_GRACE,
+    )
+    .await
+}
+
 /// Wait until loopback `port` both refuses connects and can be bound, or
 /// `budget` runs out.
 ///
 /// `probe` answers one poll: `(connect_was_refused, bind_result)`. `retry` runs
-/// between polls (the harness uses it to kill listeners again). Returns `None`
-/// once the port is usable, or a note naming what was still wrong and who holds
-/// the port ([`port_holders`]) when the budget ran out. Never fails: a serve that
-/// follows reports the note in its own failure evidence.
-pub async fn wait_for_port_usable<P, Fut, R>(
+/// between polls and is awaited: the harness uses it to kill listeners again,
+/// which blocks a thread for up to `KILL_LISTENERS_TIMEOUT` and so must not run
+/// on the async worker. Returns `None` once the port is usable, or a note
+/// naming what was still wrong and who holds the port ([`port_holders`]) when
+/// the budget ran out. Never fails: a serve that follows reports the note in its
+/// own failure evidence.
+pub async fn wait_for_port_usable<P, Fut, R, RFut>(
     port: u16,
     budget: Duration,
     poll: Duration,
@@ -496,7 +615,8 @@ pub async fn wait_for_port_usable<P, Fut, R>(
 where
     P: FnMut() -> Fut,
     Fut: std::future::Future<Output = (bool, std::io::Result<()>)>,
-    R: FnMut(),
+    R: FnMut() -> RFut,
+    RFut: std::future::Future<Output = ()>,
 {
     let deadline = tokio::time::Instant::now() + budget;
     loop {
@@ -510,7 +630,7 @@ where
                 port_holders_async(port).await
             ));
         }
-        retry();
+        retry().await;
         tokio::time::sleep(poll).await;
     }
 }
@@ -644,9 +764,9 @@ mod tests {
         serve_attempt_report, serve_cli_budget, service_log_for_endpoint, service_log_tail,
         slugify, tail_lines, wait_for_port_usable,
     };
-    // Only the Linux-gated tests below call these; the listing is Linux-only.
-    #[cfg(target_os = "linux")]
-    use super::{port_holders, port_holders_async};
+    use super::{
+        kill_bounded, kill_bounded_async, kill_listeners_command, port_holders, port_holders_async,
+    };
 
     #[test]
     fn cli_budget_outlasts_the_readiness_timeout_by_a_bounded_margin() {
@@ -1038,7 +1158,10 @@ managed service launched
                 };
                 std::future::ready((true, bind))
             },
-            || retries.set(retries.get() + 1),
+            || {
+                retries.set(retries.get() + 1);
+                std::future::ready(())
+            },
         )
         .await;
         assert_eq!(note, None);
@@ -1057,7 +1180,7 @@ managed service launched
                     Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)),
                 ))
             },
-            || {},
+            || std::future::ready(()),
         )
         .await
         .expect("a port that never frees must produce a note");
@@ -1130,14 +1253,142 @@ managed service launched
         assert_eq!(text, "on-stdout\non-stderr");
     }
 
-    /// The async listing runs the probes off the worker and still returns the
-    /// same shape: both tools named, each followed by its output or why not.
-    #[cfg(target_os = "linux")]
+    /// The async listing returns promptly on every platform and has the same
+    /// shape as the blocking one: on Linux both tools named, each followed by its
+    /// output or why not; elsewhere the fallback line.
     #[tokio::test(flavor = "current_thread")]
-    async fn the_async_holder_listing_names_both_tools() {
+    async fn the_async_holder_listing_returns_promptly_and_names_its_source() {
+        let started = std::time::Instant::now();
         let text = port_holders_async(1).await;
-        assert!(text.contains("ss -tanp 'sport = :1':"), "{text}");
-        assert!(text.contains("fuser -v 1/tcp:"), "{text}");
+        let elapsed = started.elapsed();
+        // Two probes at 5 s each is the worst case on Linux; the fallback is instant.
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "took {elapsed:?}: {text}"
+        );
+        if cfg!(target_os = "linux") {
+            assert!(text.contains("ss -tanp 'sport = :1':"), "{text}");
+            assert!(text.contains("fuser -v 1/tcp:"), "{text}");
+        } else {
+            assert_eq!(text, "no holder listing for port 1 on this platform");
+        }
+    }
+
+    /// Where there is no `ss`/`fuser` to run, the listing says so rather than
+    /// returning nothing: a failure message with an empty holder section would
+    /// read as "nothing holds the port".
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn port_holders_says_it_cannot_list_off_linux() {
+        assert_eq!(
+            port_holders(8080),
+            "no holder listing for port 8080 on this platform"
+        );
+    }
+
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// The deadline is what bounds the listener kill: a command that never exits
+    /// is killed and reported at it. Delete the deadline (a timeout longer than
+    /// the stand-in runs) and the elapsed assertion fails once the stand-in exits
+    /// on its own.
+    #[test]
+    fn a_kill_that_never_exits_is_killed_at_its_deadline() {
+        let (program, args) = never_exits();
+        let started = std::time::Instant::now();
+        let note = kill_bounded(
+            program,
+            &owned(args),
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "returned after {elapsed:?}, far past the 300ms deadline"
+        );
+        assert_eq!(
+            note.as_deref(),
+            Some(&*format!(
+                "({program} did not exit within 300ms and was killed)"
+            ))
+        );
+    }
+
+    /// A kill that ran to its end is not a problem to report, whatever it exited
+    /// with: `fuser -k` exits 1 when nothing listens, which is the normal case.
+    #[test]
+    fn a_kill_that_finishes_reports_nothing_even_when_it_fails() {
+        #[cfg(unix)]
+        let (program, args) = ("sh", owned(&["-c", "exit 1"]));
+        #[cfg(windows)]
+        let (program, args) = ("cmd.exe", owned(&["/C", "exit 1"]));
+        assert_eq!(
+            kill_bounded(
+                program,
+                &args,
+                Duration::from_secs(10),
+                Duration::from_secs(2)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_kill_that_is_not_installed_says_so() {
+        let note = kill_bounded(
+            "rocm-cli-test-no-such-kill-tool",
+            &[],
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        )
+        .expect("a missing program must be reported");
+        assert!(
+            note.starts_with("(could not run rocm-cli-test-no-such-kill-tool: "),
+            "{note}"
+        );
+    }
+
+    /// The kill command names the port it was asked about, on both platforms.
+    #[test]
+    fn the_kill_command_targets_the_port() {
+        let (program, args) = kill_listeners_command(11435);
+        assert_eq!(program, if cfg!(windows) { "powershell" } else { "bash" });
+        assert!(args.iter().any(|arg| arg.contains("11435")), "{args:?}");
+    }
+
+    /// The async kill runs the blocking command off the worker: on a
+    /// single-threaded runtime a ticker keeps ticking for the whole 300 ms the
+    /// stand-in is allowed. Replace `spawn_blocking` with a direct call and the
+    /// worker is held for those 300 ms, the ticker gets none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_async_kill_does_not_hold_the_worker() {
+        let (program, args) = never_exits();
+        let ticks = std::sync::atomic::AtomicU32::new(0);
+        let ticker = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let kill = kill_bounded_async(
+            program,
+            owned(args),
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+        );
+        let note = tokio::select! {
+            note = kill => note,
+            () = ticker => unreachable!("the ticker never ends"),
+        };
+        assert!(
+            note.is_some_and(|note| note.contains("was killed")),
+            "the stand-in must be killed at its deadline"
+        );
+        let ticks = ticks.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ticks >= 3, "the worker was held: only {ticks} ticks");
     }
 
     /// A scenario's services directory as `rocm serve --managed` leaves it: a

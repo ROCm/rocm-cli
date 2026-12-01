@@ -338,13 +338,20 @@ async fn wait_for_port_usable_killing(port: u16, kill_ports: &[u16]) -> Option<S
                 .is_err();
             (refused, e2e_cucumber::serve_log::port_is_bindable(port))
         },
-        || {
-            for &kill_port in kill_ports {
-                kill_listeners_on_port(kill_port);
-            }
-        },
+        || kill_listeners(kill_ports),
     )
     .await
+}
+
+/// Kill the listeners on each of `ports` (bounded and off the async worker, see
+/// [`e2e_cucumber::serve_log::kill_listeners_on_port_async`]), printing a note
+/// for any kill that could not run or had to be cut off.
+async fn kill_listeners(ports: &[u16]) {
+    for &port in ports {
+        if let Some(note) = e2e_cucumber::serve_log::kill_listeners_on_port_async(port).await {
+            eprintln!("listener kill for port {port}: {note}");
+        }
+    }
 }
 
 /// Best-effort: ensure the shared serve port is free before starting a new
@@ -368,8 +375,7 @@ async fn ensure_serve_port_free() -> String {
     // server too. Best-effort; then wait for the socket to actually close.
     // Also kill the CLI's auto-started lemonade assistant — it hogs a GPU core on
     // Vulkan (EAI-7052) and starves the vLLM serve under test; no scenario needs it.
-    kill_listeners_on_port(SERVE_PORT);
-    kill_listeners_on_port(ASSISTANT_PORT);
+    kill_listeners(&[SERVE_PORT, ASSISTANT_PORT]).await;
     let port_note = wait_for_port_usable_killing(SERVE_PORT, &[SERVE_PORT, ASSISTANT_PORT]).await;
     if let Some(note) = &port_note {
         eprintln!("{note}");
@@ -497,37 +503,6 @@ fn vram_pool(deadline: Instant) -> Probe<Pool> {
     amd_smi().or_else(rocm_smi)
 }
 
-/// Kill whatever process is listening on `port`. Best-effort and
-/// platform-specific; failures are ignored (the caller only needs the port
-/// eventually free, verified by polling).
-fn kill_listeners_on_port(port: u16) {
-    use std::process::Command;
-    #[cfg(unix)]
-    {
-        // `fuser -k <port>/tcp` kills listeners; fall back to lsof→kill if absent.
-        let _ = Command::new("bash")
-            .arg("-c")
-            .arg(format!(
-                "fuser -k {port}/tcp 2>/dev/null || \
-                 (for p in $(lsof -t -iTCP:{port} -sTCP:LISTEN 2>/dev/null); do kill -9 \"$p\"; done)"
-            ))
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Get-NetTCPConnection -LocalPort {port} -State Listen -EA SilentlyContinue | \
-                     ForEach-Object {{ Stop-Process -Id $_.OwningProcess -Force -EA SilentlyContinue }}"
-                ),
-            ])
-            .status();
-    }
-}
-
 // ── Given ──────────────────────────────────────────────────────────
 
 #[given("a model is being served on the default port")]
@@ -554,7 +529,7 @@ async fn occupy_default_serve_port(world: &mut E2eWorld) {
     // same way `ensure_serve_port_free` clears the default port (kill, then wait
     // for a successful bind, which also rides out a lingering TIME_WAIT socket)
     // instead of panicking the whole run over leftover state.
-    kill_listeners_on_port(SERVE_PORT + 1);
+    kill_listeners(&[SERVE_PORT + 1]).await;
     if let Some(note) = wait_for_port_usable_killing(SERVE_PORT + 1, &[SERVE_PORT + 1]).await {
         panic!("the next automatic port must be free before this scenario starts: {note}");
     }
