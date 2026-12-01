@@ -6134,6 +6134,58 @@ either is ignored. It carries only `@requires-os:linux`:
 cargo xtask e2e -- -n "dash-66"
 ```
 
+## The Serve Wizard Offers Only What This Host Can Serve
+
+The dash serve wizard used to list every catalogued model and every engine on
+every host, so on native Windows it offered the vLLM-only recipes and the
+vLLM/AIM engines that `rocm serve` then refused — after the approval gate
+(ROCMAI-1546). The bin now decides, in `model_recipe_summaries_on` and
+`unavailable_engines_on` ([dash.rs](../apps/rocm/src/dash.rs)), which recipes
+and engines this host cannot serve, and hands the TUI plain `(engine, reason)`
+strings — `crates/rocm-dash-tui` may not depend on `rocm-core`.
+
+The decision is **not** read off a recipe's `preferred_engines`. It asks
+`select_serve_engine_on` ([serve_engine_select.rs](../apps/rocm/src/serve_engine_select.rs)) which
+engine `rocm serve` would actually resolve, then puts that through
+`engine_ruled_out_by_platform_on` ([model_fit.rs](../apps/rocm/src/model_fit.rs)).
+The distinction is the whole bug: of 49 built-in recipes, 8 resolve to vLLM and
+are refused on native Windows, while 36 list `aim` then `vllm`, fall past both
+there and serve on Lemonade. Reading the list would condemn all 44.
+
+Both of those `_on` functions are new host-injectable variants of existing
+helpers. `runtime_is_windows()` is a `const fn` over the compile target, so a
+`#[cfg(windows)]` test never runs in this repo's Linux CI — the ROCMAI-438
+problem. Taking `windows: bool` as a parameter is what makes both branches
+assertable anywhere: `native_windows_marks_the_vllm_only_recipes_and_no_others`
+names all 8 expected recipes *and* asserts the other 41 are unmarked, so
+over-marking fails as loudly as under-marking.
+
+End to end, `dash-68` and `dash-69` in
+[dash.feature](../tests/e2e-cucumber/features/dash.feature) cover this on
+Linux. `dash-68` fails if the gate ever fires on a host where every engine has
+an adapter, which is the failure mode a Windows-only check could not see.
+`dash-69` pins the key sequence the Engine field's gate depends on — cycling
+right twice lands on vLLM, five Downs reach Launch — by requiring that it
+*stage* a launch here, so an off-by-one in either walk shows up rather than
+being mistaken for a refusal on a host that gates vLLM.
+
+**There is no end-to-end coverage of the marking itself, because no lane can
+run it.** It is only visible on a host missing an adapter, which means the
+Windows lane, and `rocm dash` does not start there: the dashboard spawns, the
+Observe tab never appears, and the suite then hangs until the job is killed —
+`@requires-os:windows` scenarios for this were written, run once in #1239, and
+removed for that reason. The dash TUI has never run on that lane; every other
+scenario in `dash.feature` is `@requires-os:linux`. ROCMAI-949 tracks the dash
+exiting silently on Windows, and is what has to land before these can be added
+back.
+
+So the Windows behaviour rests on the unit tests above, which take the host as
+a parameter and were each mutation-checked, rather than on a scenario:
+
+```bash
+cargo xtask e2e -- -n "dash-6[89]"
+```
+
 ## Diagnose Engine Provenance
 
 `rocm diagnose --engine vllm` (ROCMAI-955) says which engine a symptom came

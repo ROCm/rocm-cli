@@ -455,6 +455,7 @@ pub(in crate::ui) mod tests {
             quit_confirm_scroll: 0,
             quit_confirm_max_scroll: std::cell::Cell::new(0),
             services_past_attempts: 0,
+            unavailable_engines: Vec::new(),
             managed_registry_probe: None,
             launcher_hosted: false,
             lemonade_managed_installed: None,

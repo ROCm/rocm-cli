@@ -22,6 +22,21 @@ runtime check, download, or launch; `rocm engines list` shows the same decision
 as `runtime: unsupported_native_windows`. Use WSL or Linux for vLLM ROCm
 serving, or the Lemonade engine (`--engine lemonade`). No CPU fallback is used.
 
+The `rocm dash` serve wizard honours the same decision rather than offering a
+choice the launch would then refuse. Its model picker marks a recipe this host
+cannot serve, sorts it below the servable ones, and names the reason instead of
+a preferred engine; choosing one explains why rather than staging a launch. Its
+Engine field still lists every engine, but a gated one shows `unavailable: …`
+and Launch refuses with the same WSL-or-Linux guidance. Which recipes those are
+is not read off the catalog's `preferred_engines`: the wizard asks the same
+resolver `rocm serve` uses, so a recipe listing `aim` then `vllm` — which falls
+past both on native Windows and lands on Lemonade — stays available.
+
+That verdict is taken once, when the dash starts. The host's OS cannot change
+under it, but a configured `default_engine` can: setting one from the dash's
+own engine manager does not re-mark the list, so restart `rocm dash` after
+changing it to see the result.
+
 On Linux and WSL, an installed vLLM is also checked by importing its compiled
 extensions (`vllm._C`, `vllm._rocm_C`, `vllm._C_stable_libtorch`) after `torch`,
 in the runtime's own Python. A wheel built against a different torch than the
