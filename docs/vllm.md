@@ -602,7 +602,7 @@ a readiness wait that only watched the process would find out at its timeout.
 The engine's readiness wait follows the startup log too and stops at the first
 line that contains one of these, compared without regard to case (the list is
 `FATAL_STARTUP_MARKERS` in
-[`vllm_fatal.rs`](../crates/rocm-core/src/vllm_fatal.rs); this is the one place
+`crates/rocm-core/src/vllm_fatal.rs`; this is the one place
 the user-facing docs spell it out):
 
 - `EngineCore failed to start`, the wrapper vLLM logs when the engine core gives up
