@@ -507,19 +507,27 @@ fn compute_metrics(
 /// already-live service are never misattributed. The OOM-signature check in
 /// [`oom_memory_note`] narrows it further.
 ///
-/// The `already_running` exclusion is deliberately kept even though today's only
-/// producer of `already_running: true` — `spawn_managed_engine_child`'s reuse
-/// short-circuit — also reports `log_path: None`, so the `log_path` guard below
-/// would already catch that one case. The two say different things: `log_path`
-/// is a local "there is no log to read", while `already_running` is the
-/// attribution rule this function exists to enforce, and it must survive any
-/// future reuse path that does carry the reused service's log. The unit test
-/// `launch_ended_cause_ignores_an_already_running_services_log` discriminates
-/// it directly — it passes a log path that *does* contain an OOM signature
-/// together with `already_running: true` — so dropping the clause turns that
-/// test red. No E2E scenario can discriminate it: every real reuse path reports
-/// `log_path: None`, so the note is already withheld on that ground alone and an
-/// end-to-end assertion on the reuse summary would be vacuous.
+/// The `already_running` exclusion is deliberately kept even though the producer
+/// of `already_running: true` that reaches the summary,
+/// `spawn_managed_engine_child`'s reuse short-circuit, also reports
+/// `log_path: None`, so the `log_path` guard below would already catch that one
+/// case. The two say different things: `log_path` is a local "there is no log
+/// to read", while `already_running` is the attribution rule this function
+/// exists to enforce, and it must survive a reuse path that does carry the
+/// reused service's log. `--wait` on a server an earlier invocation launched is
+/// one: `launch_ended_cause_on_disk` in `service_launch/readiness.rs` hands this
+/// function the manifest's log path together with `reused` as `already_running`.
+/// Three unit tests discriminate the clause, each by passing a log that *does*
+/// carry a cause together with `already_running: true`, so dropping the clause
+/// turns all three red:
+/// `launch_ended_cause_ignores_an_already_running_services_log` (an OOM
+/// signature), `the_fatal_note_applies_only_to_a_vllm_launch_that_failed_to_become_ready`
+/// (its "a reused service" case, a fatal engine error) and
+/// `a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log` in
+/// `service_launch/readiness.rs` (the `--wait` path). No E2E assertion on the
+/// reuse *summary* can discriminate it: that path reports `log_path: None`, so
+/// the note is already withheld on that ground alone and the assertion would be
+/// vacuous.
 ///
 /// The caller reads the cause once and prints from that value alone. The
 /// interactive summary ([`DeploymentSummary::ended_launch`]) takes its note and

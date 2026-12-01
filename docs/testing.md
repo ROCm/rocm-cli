@@ -5612,10 +5612,14 @@ is read from the log at all:
 cargo test -p rocm --bin rocm launch_ended_cause_
 ```
 
-`launch_ended_cause_ignores_an_already_running_services_log` is the only
-check that discriminates the `already_running` clause of that gate: it passes a
-log path that *does* contain an OOM signature together with
-`already_running: true`. No E2E scenario can, because the real reuse path
+Three unit tests discriminate the `already_running` clause of that gate, each by
+passing a log that *does* carry a cause together with `already_running: true`:
+`launch_ended_cause_ignores_an_already_running_services_log` (an OOM signature),
+the "a reused service" case of
+`the_fatal_note_applies_only_to_a_vllm_launch_that_failed_to_become_ready` (a
+fatal engine error) and
+`a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log` (the
+`--wait` path). No E2E scenario can for the reuse summary, because that path
 reports no log path at all and the note is withheld on that ground alone.
 
 The cause is read once and everything printed for the launch comes from that one
