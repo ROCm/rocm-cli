@@ -1217,9 +1217,15 @@ has not started yet. An entry counts once however many lanes or attempts it
 re-ran. A retry loop inside a step leaves nothing in the API and is not
 counted. Only `merge_group` runs are read, so only the lanes whose `if:` in
 [e2e-selfhosted.yml](../.github/workflows/e2e-selfhosted.yml) admits
-`merge_group` can count. The module documentation of
-[gpu_rerun_rate.rs](../xtask/src/gpu_rerun_rate.rs) names the test behind each
-of these rules.
+`merge_group` can count: currently the Strix Halo Windows and WSL2 lanes.
+MI300X and Strix Halo Ubuntu skip `merge_group`, and the MI325X queue lane runs
+only on `pull_request` (see "Triggers" in
+[ci-hardware-testing.md](ci-hardware-testing.md#triggers)). The module
+documentation of [gpu_rerun_rate.rs](../xtask/src/gpu_rerun_rate.rs) names the
+test behind each rule above on how runs and jobs are counted. That a
+re-entering pull request gets a new head commit, that a retry loop inside a
+step leaves no trace, and which lanes run in the merge queue are facts about
+GitHub and the workflows, which no test here covers.
 
 The output also gives how many entries had a GPU lane conclude `failure` on its
 first attempt, which is what a re-run would have been for. A `cancelled` lane

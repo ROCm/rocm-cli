@@ -1006,6 +1006,30 @@ mod tests {
         );
     }
 
+    /// Without `--repo`, every endpoint names the repository with the literal
+    /// `{owner}/{repo}` placeholders, which `gh api` fills from the current
+    /// checkout or `GH_REPO` (`gh api --help`).
+    #[test]
+    fn without_repo_every_endpoint_asks_gh_for_the_current_repository() {
+        let calls = std::sync::Mutex::new(Vec::new());
+        let api = |endpoint: &str, jq: &str| -> Result<String> {
+            calls.lock().unwrap().push(endpoint.to_owned());
+            over_target_api(endpoint, jq)
+        };
+        let args = Args {
+            days: 30,
+            repo: None,
+            json: false,
+        };
+        run_with(&args, 1_795_734_000, api, &mut Vec::new()).unwrap();
+        let calls = calls.into_inner().unwrap();
+        // Both run listings and the jobs of both GPU runs.
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        for call in &calls {
+            assert!(call.starts_with("repos/{owner}/{repo}/actions/"), "{call}");
+        }
+    }
+
     #[test]
     fn fetch_reads_the_jobs_of_every_gpu_run_past_the_first_batch() {
         // More GPU runs than one batch of threads; the only re-run is in the
