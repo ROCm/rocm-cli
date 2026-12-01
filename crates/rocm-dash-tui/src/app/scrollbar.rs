@@ -611,6 +611,10 @@ mod tests {
             viewport_len: 10,
             target: ScrollTarget::Console,
         });
+        // The renderer writes the bar and the bound together, so a fixture that
+        // declares 100 lines over a 10-row viewport has to carry the bound they
+        // imply; without it the grab below clamps to a console that is 0 long.
+        s.console_max_scroll = 90;
         // Click near the bottom of the track → grab + jump near the end.
         let down = wheel(MouseEventKind::Down(MouseButton::Left), 60, 9);
         let a = resolve_mouse(down, &s);
@@ -747,6 +751,9 @@ mod tests {
             viewport_len: 10,
             target: ScrollTarget::Console,
         });
+        // Matches the bar the renderer would have drawn beside this bound; see
+        // `scrollbar_click_grabs_drag_scrolls_then_releases`.
+        s.console_max_scroll = 90;
         let down = wheel(MouseEventKind::Down(MouseButton::Left), 60, 9);
         let a = resolve_mouse(down, &s);
         apply_action(&mut s, a);
@@ -884,6 +891,10 @@ mod tests {
             let mut s = st();
             s.console_scroll = 5;
             s.dock_logs_scroll = 5;
+            // The console's offset is clamped to its measured bound, so
+            // without one the grab below collapses to 0 and this compares
+            // 0 == 0 — green with the drag logic deleted. Matches the handle.
+            s.console_max_scroll = 10;
             s.scrollbars.borrow_mut().push(ScrollbarHandle {
                 track: Rect::new(60, 0, 1, 10),
                 horizontal: false,
@@ -895,6 +906,11 @@ mod tests {
             let action = resolve_mouse(down, &s);
             apply_action(&mut s, action);
             let before = canonical_field(&s, target);
+            assert_ne!(
+                before, 0,
+                "{target:?} fixture collapsed to 0 — the comparison below \
+                 would hold however the drag behaved"
+            );
             let drag = wheel(MouseEventKind::Drag(MouseButton::Left), 60, 4);
             let action = resolve_mouse(drag, &s);
             apply_action(&mut s, action);
@@ -1150,9 +1166,12 @@ mod tests {
 
         for target in ScrollTarget::ALL {
             let mut s = AppState::new("t".into(), "default-dark".into());
-            // Chat's write is clamped to `chat_max_scroll` (default 0); every
-            // other target's field is an unclamped raw offset.
+            // Chat's and the console's writes are clamped to the bound their
+            // renderer last measured (default 0), because both derive
+            // follow-the-tail from landing on it; every other target's field is
+            // an unclamped raw offset.
             s.chat_max_scroll = u16::try_from(POS).unwrap();
+            s.console_max_scroll = u16::try_from(POS).unwrap();
 
             // Write side: through the real dispatch path (`actions.rs`'s
             // `KeyAction::ScrollGrab` arm → `apply_scroll_grab`), not a
