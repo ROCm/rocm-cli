@@ -265,7 +265,9 @@ reach it ([ci-hardware-testing.md](../../docs/ci-hardware-testing.md) and
 [nightly-on-the-queue.md](../../docs/nightly-on-the-queue.md) cover its triggers).
 
 The blocking mock job passes when every applicable scenario is pass-or-xfail with
-no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow
+no XPASS or unexpected failure; the GPU jobs are non-blocking themselves (the
+WSL2 and Strix Halo Windows lanes have a settle job each that the repository can
+require, see [Blocking vs. non-blocking](../../docs/ci-hardware-testing.md#blocking-vs-non-blocking)). Each workflow
 consolidates its own platforms: `ci.yml`'s `e2e-report` the mock platform,
 `e2e-selfhosted.yml`'s `e2e-report` the self-hosted platforms, and
 `nightly.yml`'s `e2e-report-nightly` the nightly lanes below. `e2e-wsl` runs the suite in an
