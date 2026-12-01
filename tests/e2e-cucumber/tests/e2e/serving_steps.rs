@@ -139,9 +139,14 @@ static SERVE_BASE_URL: LazyLock<String> =
 static MODELS_URL: LazyLock<String> =
     LazyLock::new(|| format!("http://127.0.0.1:{SERVE_PORT}/v1/models"));
 
-/// The OpenAI-compatible base URL a serve printed on its `endpoint:` row (see
-/// [`reported_endpoint`]), or [`SERVE_BASE_URL`] when nothing usable was
-/// printed, as for a failed launch.
+/// The OpenAI-compatible base URL a serve printed for itself, in either
+/// rendering [`reported_endpoint`] reads, or [`SERVE_BASE_URL`] when nothing
+/// usable was printed.
+///
+/// That is the case for a launch that failed before reporting an endpoint, and
+/// for any output that carries no endpoint row at all. A caller that holds a
+/// serve's interactive summary screen does not take the fallback silently: see
+/// [`serve_exits_and_endpoint_lists_model`].
 fn served_base_url(output: &str) -> String {
     reported_endpoint(output).map_or_else(|| SERVE_BASE_URL.to_string(), str::to_owned)
 }
@@ -753,9 +758,19 @@ async fn serve_exits_and_endpoint_lists_model(world: &mut E2eWorld) {
     let tui = world.tui.as_mut().expect("no pty session for `rocm serve`");
     tui.assert_exits_cleanly("the interactive serve", timeout)
         .await;
-    // The port may have moved off SERVE_PORT (#1130): read it from the
-    // `endpoint:` row the serve left on screen, falling back to the default.
+    // The port may have moved off SERVE_PORT (#1130): read it from the summary
+    // table's `endpoint` row the serve left on screen (a terminal serve prints
+    // that table, not the piped `endpoint:` row; both are read by
+    // `reported_endpoint`). A summary on screen without a readable row means the
+    // table's format moved from the parser, so say so rather than probing the
+    // default port: the summary heading is above the endpoint row, so a screen
+    // that scrolled the row off has scrolled the heading off first.
     let screen = tui.screen_text();
+    assert!(
+        reported_endpoint(&screen).is_some() || !screen.contains("Deployment summary"),
+        "the serve printed a deployment summary with no `endpoint` row \
+         `reported_endpoint` can read; update it to the table's format:\n{screen}"
+    );
     let base_url = served_base_url(&screen);
     let models_url = format!("{base_url}/models");
     assert!(

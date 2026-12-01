@@ -80,19 +80,39 @@ pub fn reported_engine(serve_stdout: &str) -> Option<&str> {
         .filter(|engine| !engine.is_empty())
 }
 
-/// The OpenAI-compatible base URL a serve printed on its `endpoint:` row, if any.
+/// What `rocm serve` appends to the base URL on the summary table's `endpoint`
+/// row (`chat_endpoint` in `apps/rocm/src/serve_cmd.rs`'s `serve`).
+const CHAT_COMPLETIONS_SUFFIX: &str = "/chat/completions";
+
+/// The OpenAI-compatible base URL a serve printed for itself, if any.
 ///
 /// `rocm serve` without `--port` takes the first bindable port from 11435
-/// upward, so a port something else holds moves the service (#1130); the
-/// printed row is the only account of where it went. The last matching row
-/// wins, and `anthropic endpoint:` rows are not matched.
+/// upward, so a port something else holds moves the service (#1130); what it
+/// printed is the only account of where it went. Two renderings carry it, and
+/// both are read:
+///
+/// - the `endpoint: <base>/v1` row of a piped or `--verbose` launch
+///   (`print_managed_launch_plain` in `apps/rocm/src/service_launch/start.rs`);
+/// - the `endpoint  <base>/v1/chat/completions` row, with no colon, of the
+///   summary table an interactive launch leaves on a terminal
+///   (`render_summary` in `apps/rocm/src/serve_summary.rs`).
+///
+/// The last matching row wins, so a retried serve that reprints its banner is
+/// read at its final port, and `anthropic endpoint` rows are not matched.
 #[must_use]
 pub fn reported_endpoint(serve_output: &str) -> Option<&str> {
     serve_output
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("endpoint:"))
-        .map(str::trim)
-        .rfind(|url| url.starts_with("http://") && url.ends_with("/v1"))
+        .filter_map(endpoint_row_base_url)
+        .next_back()
+}
+
+/// The `/v1` base URL on one `endpoint` row, in either rendering.
+fn endpoint_row_base_url(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix("endpoint")?;
+    let url = rest.strip_prefix(':').unwrap_or(rest).trim();
+    let base = url.strip_suffix(CHAT_COMPLETIONS_SUFFIX).unwrap_or(url);
+    (base.starts_with("http://") && base.ends_with("/v1")).then_some(base)
 }
 
 /// The engine named on a `rocm serve` command line.
@@ -504,10 +524,52 @@ mod tests {
         serve_cli_budget, service_log_for_endpoint, service_log_tail, slugify, tail_lines,
     };
 
+    /// What an interactive `rocm serve` leaves on an 80-column terminal: the
+    /// rows `render_summary` writes (`apps/rocm/src/serve_summary.rs`; its
+    /// `summary_shows_endpoint_model_and_metrics` pins the endpoint row's
+    /// value), here with the endpoint on the port the serve moved to. The rows
+    /// were copied from that renderer's output for a ready, smoke-tested launch.
+    const SUMMARY_SCREEN: &str = "\
+Deployment summary
+  status               ready
+  engine               vllm
+  device               rocm gpu 0 (AMD Instinct MI300X)
+  model                Qwen/Qwen2.5-7B-Instruct
+  endpoint             http://127.0.0.1:11436/v1/chat/completions
+  anthropic endpoint   http://127.0.0.1:41000
+  time to first token  180 ms
+  throughput (approx)  42.1 tok/s
+  service              vllm-qwen-1720000000
+  stop                 rocm services stop vllm-qwen-1720000000 --yes
+  logs                 rocm logs --service vllm-qwen-1720000000
+";
+
     #[test]
     fn reported_endpoint_reads_the_port_the_serve_moved_to() {
         let out = "Port: automatic; endpoint shown after launch\n  endpoint: http://127.0.0.1:11436/v1\n  anthropic endpoint: http://127.0.0.1:11436/anthropic\n";
         assert_eq!(reported_endpoint(out), Some("http://127.0.0.1:11436/v1"));
+    }
+
+    #[test]
+    fn reported_endpoint_reads_the_interactive_summary_table_row() {
+        assert_eq!(
+            reported_endpoint(SUMMARY_SCREEN),
+            Some("http://127.0.0.1:11436/v1")
+        );
+    }
+
+    #[test]
+    fn reported_endpoint_takes_the_last_row_a_retried_serve_printed() {
+        let plain = "managed service already running\n  endpoint: http://127.0.0.1:11435/v1\n\
+                     launched again\n  endpoint: http://127.0.0.1:11437/v1\n  status: ready\n";
+        assert_eq!(reported_endpoint(plain), Some("http://127.0.0.1:11437/v1"));
+        let table = "  endpoint             http://127.0.0.1:11435/v1/chat/completions\n\
+                     retrying\n\
+                     \x20 endpoint             http://127.0.0.1:11438/v1/chat/completions\n";
+        assert_eq!(reported_endpoint(table), Some("http://127.0.0.1:11438/v1"));
+        // A later row of the other rendering still wins.
+        let mixed = format!("  endpoint: http://127.0.0.1:11435/v1\n{SUMMARY_SCREEN}");
+        assert_eq!(reported_endpoint(&mixed), Some("http://127.0.0.1:11436/v1"));
     }
 
     #[test]
@@ -516,6 +578,11 @@ mod tests {
         assert_eq!(reported_endpoint("endpoint: shown after launch\n"), None);
         assert_eq!(
             reported_endpoint("anthropic endpoint: http://127.0.0.1:1/v1\n"),
+            None
+        );
+        // The anthropic row of the summary table names a different service URL.
+        assert_eq!(
+            reported_endpoint("  anthropic endpoint   http://127.0.0.1:41000/v1\n"),
             None
         );
     }
