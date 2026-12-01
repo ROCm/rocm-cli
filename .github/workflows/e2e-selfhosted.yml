@@ -19,13 +19,18 @@ name: E2E self-hosted
 # by the scheduled queue nightly's `w7900-dual` lane (docs/nightly-on-the-queue.md),
 # not on push, release/** or dispatch.
 #
-# These lanes are non-blocking because none of their check names are in
+# These lanes are non-blocking because none of their own check names are in
 # branch protection's required-status-check list (confirmed 2026-09-11) — not
 # because of `continue-on-error`, which is `false` on every lane, so a real
 # hardware regression shows red instead of always green. PRs #334, #335 and #343 all
 # landed while `E2E tests (Strix Halo, Ubuntu)` reported `cancelled` on the
-# merge_group ref, which a required check under ALLGREEN would have blocked;
-# renaming a lane is therefore safe.
+# merge_group ref, which a required check under ALLGREEN would have blocked.
+# The two Strix Halo lanes that run on a pull request have a settle job each
+# (`e2e-wsl-settled`, `e2e-windows-strix-settled`) under a fixed name, which is
+# the context to require for that lane; whether either is required is a
+# repository setting, not set here. Renaming one of those two lanes means
+# updating its settle job's LANES too, which a contract test in
+# xtask/src/workflow_contract.rs checks.
 
 on:
   push:
@@ -969,7 +974,8 @@ jobs:
 
   # First real Windows GPU coverage: the Strix Halo Windows 11 runner. The
   # existing windows-debug/windows-release jobs use GitHub-hosted windows-latest,
-  # which has no GPU. Non-blocking so it never gates the PR.
+  # which has no GPU. The lane itself is non-blocking; its settle job below is
+  # the context to require.
   e2e-gpu-strix-windows:
     name: E2E tests (Strix Halo, Windows, ${{ matrix.sdk_version }})
     # 45min: see e2e-gpu — one collapsed job runs all serves + per-scenario
@@ -2011,6 +2017,106 @@ jobs:
             e2e-gpu-n-2=E2E tests (MI300X, n-2)
         run: bash .github/scripts/settle-e2e-lanes.sh
 
+  # The required-check form of the two Strix Halo lanes below. `e2e-wsl` and
+  # `e2e-gpu-strix-windows` cannot be required themselves: each is skipped on a
+  # change that does not touch `serve`, and a skipped matrix job reports under the
+  # unresolved name `E2E tests (..., ${{ matrix.sdk_version }})`, so a required
+  # context named after the `current` leg would never report on that pull request.
+  # These two jobs always run (not on a dispatch, and not on a closed pull request,
+  # whose `changes` skips) under a fixed name. Each polls its lane through
+  # settle-e2e-lanes.sh, which marks a lane that never got a runner abandoned
+  # instead of waiting a day for it (the settle job is bounded; the lane is not,
+  # since an abandoned leg is not cancelled and `e2e-report` still lists it in its
+  # `needs`), then .github/scripts/strix-lane-gate.sh turns the result into a verdict: a lane that was due (`serve`) must have passed, and one
+  # that skips by design passes. Only the `current` leg is read: the n-1/n-2 legs
+  # exist only on a `release/**` push, which no branch protection waits on.
+  # The queue deadline is long on purpose, though chosen without a measured queue
+  # depth: both lanes run on the one Strix Halo pool, so a leg waits behind the
+  # other lane and other pull requests' runs, and a single-leg lane gets no
+  # `lane_started` protection from settle-e2e-lanes.sh. They also run on `push`
+  # and `merge_group`, where `changes` forces `serve` true.
+  e2e-wsl-settled:
+    name: E2E WSL2 lane settled
+    runs-on: ubuntu-24.04 # one LTS: only polls the GitHub API
+    # HARD_DEADLINE_MINUTES + slack; the script stops itself at the hard deadline.
+    timeout-minutes: 280
+    needs: [changes]
+    permissions:
+      contents: read
+      actions: read
+    if: >-
+      always()
+      && needs.changes.result != 'skipped'
+      && github.event_name != 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Wait for the WSL2 lane to finish or time out in the queue
+        id: settle
+        # Skip when the lane is not due: its job is then skipped under the
+        # unresolved matrix name, which matches no lane here, so polling would read
+        # `absent` (the gate ignores the result for a lane that is not due).
+        if: needs.changes.result == 'success' && needs.changes.outputs.serve == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_DEADLINE_MINUTES: "120"
+          # Queue deadline + the lane's timeout-minutes (120) + slack.
+          HARD_DEADLINE_MINUTES: "250"
+          LANE_RUN_MINUTES: "120"
+          LANES: |
+            e2e-wsl=E2E tests (Strix Halo, WSL2, current)
+        run: bash .github/scripts/settle-e2e-lanes.sh
+
+      - name: Require the WSL2 lane to have passed when it was due
+        if: always()
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          SERVE: ${{ needs.changes.outputs.serve }}
+          LANE_ID: e2e-wsl
+          LANE_RESULTS: ${{ steps.settle.outputs.lane_results }}
+        run: bash .github/scripts/strix-lane-gate.sh
+
+  e2e-windows-strix-settled:
+    name: E2E Strix Halo Windows lane settled
+    runs-on: ubuntu-24.04 # one LTS: only polls the GitHub API
+    timeout-minutes: 205
+    needs: [changes]
+    permissions:
+      contents: read
+      actions: read
+    if: >-
+      always()
+      && needs.changes.result != 'skipped'
+      && github.event_name != 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Wait for the Windows lane to finish or time out in the queue
+        id: settle
+        if: needs.changes.result == 'success' && needs.changes.outputs.serve == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_DEADLINE_MINUTES: "120"
+          # Queue deadline + the lane's timeout-minutes (45) + slack.
+          HARD_DEADLINE_MINUTES: "175"
+          LANE_RUN_MINUTES: "45"
+          LANES: |
+            e2e-gpu-strix-windows=E2E tests (Strix Halo, Windows, current)
+        run: bash .github/scripts/settle-e2e-lanes.sh
+
+      - name: Require the Windows lane to have passed when it was due
+        if: always()
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          SERVE: ${{ needs.changes.outputs.serve }}
+          LANE_ID: e2e-gpu-strix-windows
+          LANE_RESULTS: ${{ steps.settle.outputs.lane_results }}
+        run: bash .github/scripts/strix-lane-gate.sh
+
   # Ends the run when `e2e-gpu-settled` gave up on a leg, on any event: a job queued on a
   # runner pool with no runner cannot be cancelled on its own and would keep the
   # run, and its check, pending for a day. It runs after the report and every
@@ -2032,6 +2138,8 @@ jobs:
       - e2e-gpu-strix-ubuntu
       - e2e-gpu-strix-windows
       - e2e-wsl
+      - e2e-wsl-settled
+      - e2e-windows-strix-settled
       - e2e-report
     if: ${{ always() && (needs.e2e-gpu-settled.result == 'failure' || needs.e2e-gpu-settled.result == 'cancelled' || (needs.e2e-gpu-settled.outputs.abandoned_count != '' && needs.e2e-gpu-settled.outputs.abandoned_count != '0')) }}
     steps:
@@ -2046,7 +2154,8 @@ jobs:
           # lane's) survives a plain cancel, and a plain cancel from here would end
           # THIS step too (a step with no `if` does not run on after a cancel), so
           # nothing after it would run. A force-cancel ignores `if`, and every other
-          # job has finished (this job needs them).
+          # job has finished (this job needs them, the Strix settle jobs included: a
+          # force-cancel while one polls would leave its required context cancelled).
           gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel" ||
             echo "::warning::could not cancel run ${GITHUB_RUN_ID}; the MI300X self-hosted leg stays queued"
 
