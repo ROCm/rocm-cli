@@ -1782,15 +1782,40 @@ mod tests {
             let evidence = evidence_lines(&estimate).join("\n");
             let says_dedicated = evidence.contains("dedicated VRAM");
             let notes = estimate.notes.join("\n");
-            let denies_dedicated = notes.contains("shares with the operating system");
+            // Anchored on the fragment that names the subject, the way
+            // `model_readiness.rs` is. The sentence this note used to carry --
+            // "this host's integrated GPU has no dedicated VRAM: ... the
+            // ceiling on a pool it shares with the operating system ..." --
+            // contained the shorter "shares with the operating system" too, so
+            // an anchor on that alone matched the retired denial just as
+            // happily as the wording that replaced it.
+            let names_shared_pool =
+                notes.contains("a pool this integrated GPU shares with the operating system");
             assert!(
-                !(says_dedicated && denies_dedicated),
+                !(says_dedicated && names_shared_pool),
                 "shared={shared}: one report called the same figure dedicated VRAM and not \
                  dedicated VRAM.\nevidence:\n{evidence}\nnotes:\n{notes}"
             );
             assert_eq!(
                 says_dedicated, !shared,
                 "shared={shared}: the evidence line names the wrong kind of memory:\n{evidence}"
+            );
+            // The anchor above only discriminates if its absence is also an
+            // error: narrowing it without this turns a reworded note into a
+            // silently satisfied `!(false && false)`.
+            assert_eq!(
+                names_shared_pool, shared,
+                "shared={shared}: the note must describe the figure as a shared pool on exactly \
+                 the host that has one:\nnotes:\n{notes}"
+            );
+            // The claim retired from this note, kept here as its own check so
+            // it cannot come back under a reworded anchor: an integrated GPU
+            // usually does report VRAM -- the BIOS carve-out -- so denying the
+            // hardware is false where describing the figure is true.
+            assert!(
+                !notes.contains("no dedicated VRAM"),
+                "shared={shared}: the note may say what the figure is, not that the part has no \
+                 VRAM:\nnotes:\n{notes}"
             );
         }
     }
@@ -1850,7 +1875,11 @@ mod tests {
 
     #[test]
     fn a_shared_pool_is_compared_against_its_ceiling_and_said_to_be_shared() {
-        const SHARED: &str = "shares with the operating system";
+        // Names the subject, for the reason given on the anchor in
+        // `the_evidence_line_and_the_note_cannot_disagree_about_what_the_figure_is`:
+        // the retired denial carried the bare "shares with the operating
+        // system" as well, so only the longer fragment tells the two apart.
+        const SHARED: &str = "a pool this integrated GPU shares with the operating system";
         let (header, size) = llama(GIB_U as usize / 1024);
 
         let shared = estimate(
