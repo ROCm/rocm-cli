@@ -588,18 +588,19 @@ mod tests {
         assert!(out.model_named, "an adopted served id counts as named");
     }
 
-    /// The flag is deliberately not asserted here. Reaching this branch with a
-    /// flag that is already false needs a config no caller builds — an explicit
-    /// model always arrives named — and the two realistic fixtures cover it
-    /// anyway: `failed_discovery_keeps_placeholder` catches the flag being
-    /// written where no model is, and `configured_endpoint_preserves_explicit_model`
-    /// catches a named model being unmarked.
+    /// The fixture is the realistic one: an explicit model always reaches this
+    /// function already marked named, because `crate::llm::resolve_llm_config`
+    /// sets the flag from whether anything named the model. Asserting the flag
+    /// survives is what catches this branch unmarking a model somebody named —
+    /// and only this test can, because `discover_configured_chat_model` returns
+    /// at its own guard before ever calling here with an explicit model.
     #[test]
     fn explicit_model_is_never_overridden() {
-        let mut cfg = placeholder_config();
-        cfg.model = "my-model".to_string();
+        let cfg = crate::llm::detected_llm_config("http://127.0.0.1:11435/v1", Some("my-model"));
+        assert!(cfg.model_named, "premise: an explicit model arrives named");
         let out = with_discovered_model(cfg, Some("my-model"), Some("served-id".to_string()));
         assert_eq!(out.model, "my-model");
+        assert!(out.model_named, "an explicit model stays named");
     }
 
     #[test]
@@ -716,9 +717,9 @@ mod tests {
         let cfg = crate::llm::detected_llm_config(&base, Some("user-model"));
         let out = discover_configured_chat_model(cfg, Some("user-model"), true).await;
         assert_eq!(out.model, "user-model");
-        // The realistic explicit-model state — the flag arrives true — so this
-        // catches the early return clearing it, which the unnamed fixtures
-        // above cannot see.
+        // This is the only test that carries a named model through this
+        // function's own early return, so it is the only one that catches that
+        // return clearing the flag.
         assert!(out.model_named, "a model the user named stays named");
     }
 
@@ -727,14 +728,16 @@ mod tests {
     /// attempted, so startup pays no fetch timeout. base_url and the
     /// placeholder model are left untouched, and the placeholder stays unnamed.
     ///
-    /// The server here is deliberately LIVE while `probe_ok` is `false`, which
-    /// production reaches only when the TCP handshake does not complete inside
-    /// `probe_endpoint`'s 300 ms `crate::llm::PROBE_TIMEOUT` (a lossy or
-    /// high-latency link, or a full accept backlog) or the URL does not
-    /// resolve. It is chosen because a dead port cannot tell "never probed"
-    /// from "probed in vain" — both yield nothing — so it would hold whatever
-    /// the gate did. Against a server that *would* answer, the placeholder
-    /// surviving is only possible if the gate stopped the fetch.
+    /// The server here is deliberately LIVE while `probe_ok` is `false`.
+    /// Production probes the same URL it resolves the config from, so against a
+    /// server that would answer, the one way `probe_endpoint` still reports
+    /// `false` is the TCP connect not completing inside the timeout its caller
+    /// hands it — `crate::llm::PROBE_TIMEOUT`, which the const owns and the
+    /// probe takes as a parameter. A lossy link, or a full accept backlog, does
+    /// that. The pairing is chosen because a dead port cannot tell "never
+    /// probed" from "probed in vain": both yield nothing, so the test would
+    /// hold whatever the gate did. Against a server that *would* answer, the
+    /// placeholder surviving is only possible if the gate stopped the fetch.
     #[tokio::test]
     async fn configured_endpoint_unreachable_is_never_replaced() {
         let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
