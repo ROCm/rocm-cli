@@ -11,8 +11,18 @@
 //! directory are defined once here: a rename on the producing side cannot leave
 //! the consuming side matching nothing. The unit tests below tie the two halves
 //! together.
+//!
+//! The name of the environment variable the CLI hands `uv` is defined here too,
+//! because `fake-uv` is a `[[bin]]` target and cannot reach `rocm-core`, which this
+//! crate depends on only as a dev-dependency. A unit test ties it to the constant
+//! the CLI sets it with, so a rename there cannot leave the stand-in reading a name
+//! nothing sets.
 
 use std::path::{Path, PathBuf};
+
+/// The environment variable `fake-uv` reads the install directory from, as the real
+/// `uv` does. Tied to `rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV` by a unit test below.
+pub const INSTALL_DIR_ENV: &str = "UV_PYTHON_INSTALL_DIR";
 
 /// The file `fake-uv` leaves in the interpreter folder's `bin` folder.
 pub const INTERPRETER_FILE: &str = "python";
@@ -89,6 +99,12 @@ mod tests {
             &dir.join("other-3.12-fake/bin/python")
         ));
         assert!(!is_interpreter_path(&dir.join("cpython-3.12-fake/python")));
+    }
+
+    /// The variable `fake-uv` reads is the one the CLI sets on the `uv` it spawns.
+    #[test]
+    fn the_install_dir_variable_is_the_one_the_cli_sets() {
+        assert_eq!(INSTALL_DIR_ENV, rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV);
     }
 
     #[test]

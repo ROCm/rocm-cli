@@ -23,15 +23,16 @@
 //! anything in may leave stdin attached to something that never ends.
 //!
 //! `FAKE_UV_INSTALLS_PYTHON` — when set, `uv python install <version>` lays an
-//! interpreter folder down the way the real one does, under `UV_PYTHON_INSTALL_DIR`
-//! when that is set and under `<home>/.local/share/uv/python` (uv's own default
-//! on Linux) when it is not, so a scenario can tell where the CLI had it go.
+//! interpreter folder down the way the real one does, under the directory the
+//! variable `fake_uv_python::INSTALL_DIR_ENV` names (`UV_PYTHON_INSTALL_DIR`)
+//! holds when that is set and under `<home>/.local/share/uv/python` (uv's own
+//! default on Linux) when it is not, so a scenario can tell where the CLI had it go.
 //! Unset: no folder is made.
 //!
 //! A Rust binary rather than a shell script so the scenarios run on Windows
 //! too.
 
-use e2e_cucumber::fake_uv_python::{default_install_dir, interpreter_path};
+use e2e_cucumber::fake_uv_python::{INSTALL_DIR_ENV, default_install_dir, interpreter_path};
 
 fn main() {
     if std::env::var_os("FAKE_UV_DRAIN_STDIN").is_some() {
@@ -75,13 +76,11 @@ fn install_python() {
     if command != "python" || subcommand != "install" {
         return;
     }
-    let dir = std::env::var_os("UV_PYTHON_INSTALL_DIR").map_or_else(
+    let dir = std::env::var_os(INSTALL_DIR_ENV).map_or_else(
         || {
             let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
-                .unwrap_or_else(|| {
-                    panic!("fake-uv: neither UV_PYTHON_INSTALL_DIR nor HOME is set")
-                });
+                .unwrap_or_else(|| panic!("fake-uv: neither {INSTALL_DIR_ENV} nor HOME is set"));
             default_install_dir(std::path::Path::new(&home))
         },
         std::path::PathBuf::from,
