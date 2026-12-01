@@ -2013,6 +2013,10 @@ Expected result:
   both against a stand-in `amd-smi` (see
   [testing.md](testing.md#serve-apu-memory-default)); this step is for a real
   host.
+- A model whose catalog recipe already sets `--gpu-memory-utilization` keeps
+  that value and prints no default note. No recipe in `model_catalog.json` sets
+  one today, so there is no manual step; the unit test
+  `the_default_never_overrides_a_value_the_user_or_recipe_chose` covers it.
 - A model larger than 0.3 of the machine's memory fails to start under the
   default; the `note:` printed with the default says a larger value is needed.
 

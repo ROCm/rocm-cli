@@ -1802,8 +1802,10 @@ the memory fraction when a small model shouldn't reserve most of a large card.
 Without `--gpu-memory-utilization`, vLLM applies its own default, except on an
 APU whose GPU shares system memory (such as Strix Halo), where `rocm serve`
 asks for 0.3 and prints a `note:` saying so. That default is not applied on a
-host where `amd-smi` lists more than one GPU, nor when a running server of the
-model was started without it (that server is reused as it is)
+host where `amd-smi` lists more than one GPU, nor when the model's catalog
+recipe already sets `--gpu-memory-utilization` (that value is kept), nor when a
+running server of the model was started without it (that server is reused as it
+is)
 ([details](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#apus-whose-gpu-shares-system-memory)).
 Pass the flag to choose another value, for example
 `--gpu-memory-utilization 0.8`.

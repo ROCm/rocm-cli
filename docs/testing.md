@@ -5601,8 +5601,8 @@ for the GPU the mock lane does not have (`@requires-no-gpu`, Linux only):
   an `amd-smi` that lists two GPUs makes the APU target unattributable, so no
   `--gpu-memory-utilization` is passed and no note is printed.
 
-Unit coverage, including the multi-GPU exemption and the live-service
-comparison:
+Unit coverage, including the multi-GPU exemption, a catalog recipe's own
+value (kept, in both spellings) and the live-service comparison:
 
 ```bash
 cargo test -p rocm --bin rocm the_apu_default_needs_an_apu_target_and_an_attributable_count
