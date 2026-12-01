@@ -284,15 +284,24 @@ const fn announces_wait(wait_until_ready: bool, policy: &ServeStartupPolicy) -> 
 /// Reproduce the original plain, line-by-line managed-launch output. Used for
 /// non-interactive output (piped, CI, the chat assistant's `serve --managed`),
 /// where the animated summary is inappropriate. The interactive path renders the
-/// summary table via [`crate::serve_summary`] instead.
+/// summary table via [`crate::serve_summary`] instead. The `docs` rows are
+/// the ones that table shows, from [`crate::services_docs::launch_docs_rows`].
 pub(crate) fn print_managed_launch_plain(
+    paths: &rocm_core::AppPaths,
     report: &ManagedLaunchReport,
     endpoint_api_key: Option<&str>,
 ) {
+    let docs_rows = crate::services_docs::launch_docs_rows(paths, &report.service_id);
+    let print_docs_rows = || {
+        for (label, value) in &docs_rows {
+            println!("  {label}: {value}");
+        }
+    };
     if report.already_running {
         println!("managed service already running");
         println!("  service_id: {}", report.service_id);
         println!("  endpoint: {}", report.endpoint_url);
+        print_docs_rows();
         println!("  status: {}", report.status);
         println!("  note: existing service detected; no second process spawned");
         return;
@@ -303,6 +312,7 @@ pub(crate) fn print_managed_launch_plain(
         println!("  process_pid: {child_pid}");
     }
     println!("  endpoint: {}", report.endpoint_url);
+    print_docs_rows();
     if let Some(key) = endpoint_api_key {
         // Intentional one-time display of a freshly generated API key to the
         // terminal so the user can copy it — the designed delivery channel

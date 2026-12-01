@@ -454,6 +454,10 @@ pub(crate) enum ServicesCommand {
     /// however many servers are listed), and a server that does not answer in
     /// time simply has no device line. `--json` asks nothing and carries no
     /// device field: it is the stored records, returned as fast as before.
+    ///
+    /// Each running server gets a `docs:` line naming the command that serves
+    /// its API docs (`rocm services docs <id>`); a vLLM server also gets an
+    /// `engine docs:` line, the docs vLLM serves itself.
     List {
         /// Include failed, stopped, and old service records.
         #[arg(short, long)]
@@ -474,6 +478,23 @@ pub(crate) enum ServicesCommand {
         /// leaves the server running). Use it to watch a model download.
         #[arg(long, short = 'f')]
         follow: bool,
+    },
+    /// Serve browsable API docs for running local model servers until Ctrl+C.
+    ///
+    /// Serves a loopback-only page (Swagger UI) per running server listing the
+    /// routes it answers, with a working "Try it out" that sends requests
+    /// through the page to the server. Prints the page links, then serves them
+    /// until Ctrl+C; nothing keeps running afterwards and the model servers
+    /// are not touched. Refuses when the named server is not running, or when
+    /// no server is.
+    Docs {
+        /// Service id from `rocm services list`; without it, every running
+        /// server's docs are linked.
+        service_id: Option<String>,
+        /// Port to serve the docs on (127.0.0.1 only). Without it, 11430 is
+        /// used, or a free port when 11430 is taken.
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Stop a local model server.
     ///

@@ -538,7 +538,8 @@ rocm model --verbose"
     /// first prints the service id and how to follow its log; while it starts, the status line
     /// follows what the engine is doing (download, load, or the latest log line) until
     /// the server is ready or that wait fails. A ready server then prints a deployment
-    /// summary (status, endpoint, model, smoke-test metrics, and the backend device
+    /// summary (status, endpoint, model, the `rocm services docs` command for its
+    /// API docs, smoke-test metrics, and the backend device
     /// the engine reports). That device line is read back from the running server, so it
     /// is omitted until the engine can say; `rocm services list` shows it once known.
     /// A wait that fails
@@ -920,6 +921,25 @@ mod tests {
         }
         if reference == "unknown" {
             assert_eq!(number, env!("CARGO_PKG_VERSION"));
+        }
+    }
+
+    /// The API docs and each engine's `supported_routes` take an engine's
+    /// health route from one table; an engine `rocm serve` accepts but the
+    /// table lacks would get docs without a health route.
+    #[test]
+    fn every_supported_engine_has_a_health_route_and_no_other_engine_does() {
+        for engine in SUPPORTED_ENGINES {
+            assert!(
+                rocm_engine_protocol::engine_health_route(engine).is_some(),
+                "{engine} is missing from ENGINE_HEALTH_ROUTES"
+            );
+        }
+        for (engine, _) in rocm_engine_protocol::ENGINE_HEALTH_ROUTES {
+            assert!(
+                SUPPORTED_ENGINES.contains(&engine),
+                "ENGINE_HEALTH_ROUTES names {engine}, which `rocm serve` does not accept"
+            );
         }
     }
 

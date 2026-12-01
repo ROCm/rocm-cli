@@ -74,6 +74,7 @@ mod service_launch;
 mod service_log_follow;
 mod service_records;
 mod services_cmd;
+mod services_docs;
 mod services_text;
 mod setup_cmd;
 mod shell_quote;

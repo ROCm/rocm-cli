@@ -224,6 +224,39 @@ impl std::fmt::Display for ManagedServiceNotFound {
 impl std::error::Error for ManagedServiceNotFound {}
 
 impl ManagedServiceRecord {
+    /// The server's base URL as reached from this machine: a server bound to
+    /// every interface is reached on loopback, per [`crate::reachable_host`].
+    #[must_use]
+    pub fn local_base_url(&self) -> String {
+        crate::format_http_base_url(crate::reachable_host(&self.host), self.port)
+    }
+
+    /// The docs page the engine itself serves, for the engines that serve
+    /// one: vLLM documents every route it answers at `/docs`. Lemonade (and
+    /// the llama.cpp server behind it) and AIM serve none rocm-cli relies on.
+    ///
+    /// Named on the host the server was started on, as [`Self::endpoint_url`]
+    /// is, since `rocm serve` and `rocm services list` print the two side by
+    /// side: a server started with `--host 0.0.0.0` for remote clients gets
+    /// both on `0.0.0.0`, for the reader to put the machine's own name in.
+    /// [`Self::local_engine_docs_url`] is the same page as reached from here.
+    #[must_use]
+    pub fn engine_docs_url(&self) -> Option<String> {
+        self.engine_docs_on(&crate::format_http_base_url(&self.host, self.port))
+    }
+
+    /// [`Self::engine_docs_url`] on [`Self::local_base_url`]: the page as this
+    /// machine reaches it, for the docs `rocm services docs` serves to a
+    /// browser on this machine.
+    #[must_use]
+    pub fn local_engine_docs_url(&self) -> Option<String> {
+        self.engine_docs_on(&self.local_base_url())
+    }
+
+    fn engine_docs_on(&self, base_url: &str) -> Option<String> {
+        (self.engine == "vllm").then(|| format!("{base_url}/docs"))
+    }
+
     /// Read and parse the record for `service_id` exactly as it is on disk.
     ///
     /// The single loader behind every command that takes a service id, in both
@@ -759,6 +792,88 @@ mod tests {
                 .is_some(),
             "{error:?}"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn url_test_record(paths: &AppPaths, engine: &str, host: &str) -> ManagedServiceRecord {
+        ManagedServiceRecord::new(
+            paths,
+            "svc-1",
+            engine,
+            "qwen",
+            "Qwen/Qwen3.5",
+            host,
+            8000,
+            "managed",
+            0,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_server_bound_to_every_interface_is_reached_on_loopback() {
+        let (root, paths) = temp_app_paths("record-local-base-url");
+        for (host, expected) in [
+            ("127.0.0.1", "http://127.0.0.1:8000"),
+            ("0.0.0.0", "http://127.0.0.1:8000"),
+            ("::", "http://[::1]:8000"),
+            ("::1", "http://[::1]:8000"),
+            ("192.168.1.5", "http://192.168.1.5:8000"),
+        ] {
+            assert_eq!(
+                url_test_record(&paths, "vllm", host).local_base_url(),
+                expected,
+                "{host}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_vllm_names_docs_of_its_own() {
+        let (root, paths) = temp_app_paths("record-engine-docs-url");
+        for engine in ["lemonade", "aim", "unknown"] {
+            let record = url_test_record(&paths, engine, "127.0.0.1");
+            assert_eq!(record.engine_docs_url(), None, "{engine}");
+            assert_eq!(record.local_engine_docs_url(), None, "{engine}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The printed link sits next to `endpoint_url`, so it names the same
+    /// host; only the link the docs page follows from this machine is mapped.
+    #[test]
+    fn engine_docs_are_named_on_the_endpoint_host_and_reached_on_loopback() {
+        let (root, paths) = temp_app_paths("record-engine-docs-host");
+        for (host, printed, local) in [
+            ("0.0.0.0", "http://0.0.0.0:8000", "http://127.0.0.1:8000"),
+            ("::", "http://[::]:8000", "http://[::1]:8000"),
+            (
+                "127.0.0.1",
+                "http://127.0.0.1:8000",
+                "http://127.0.0.1:8000",
+            ),
+            (
+                "192.168.1.5",
+                "http://192.168.1.5:8000",
+                "http://192.168.1.5:8000",
+            ),
+        ] {
+            let record = url_test_record(&paths, "vllm", host);
+            assert_eq!(record.endpoint_url, format!("{printed}/v1"), "{host}");
+            assert_eq!(
+                record.engine_docs_url(),
+                Some(format!("{printed}/docs")),
+                "{host}"
+            );
+            assert_eq!(
+                record.local_engine_docs_url(),
+                Some(format!("{local}/docs")),
+                "{host}"
+            );
+        }
         let _ = fs::remove_dir_all(root);
     }
 

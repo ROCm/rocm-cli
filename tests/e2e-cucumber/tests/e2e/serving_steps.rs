@@ -28,7 +28,7 @@ use e2e_cucumber::serve_plan::{ServeRun, resolved_model};
 ///
 /// Distinct from every other e2e serve model so its service records can never
 /// collide with another scenario's.
-const LIVE_REUSE_MODEL: &str = "e2e/reuse-model";
+pub(crate) const LIVE_REUSE_MODEL: &str = "e2e/reuse-model";
 
 /// How long to wait for an interactive (PTY) serve summary to render and exit.
 ///
