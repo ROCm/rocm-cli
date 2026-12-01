@@ -83,13 +83,12 @@ Feature: Model serving
   # lemonade per-PR canary: one real lemonade serve runs on every PR (the
   # counterpart to the vLLM canary above).
   #
-  # ROCMAI-550's device-reporting Then is listed here for the lanes that run it,
-  # but it is NOT coverage on lemonade+linux: the whole scenario is xfail'd there
-  # (EAI-7423 -- the managed serve reaches ready then shuts down ~0.08s later),
-  # so no step of it is a live assertion on that lane. Moving the Then earlier
-  # would not change that: the service is gone before a healthcheck could report
-  # a device. The vLLM canary (serve-05) is what actually exercises device
-  # reporting on every PR today.
+  # ROCMAI-550's device-reporting Then is a live assertion on every lane that
+  # runs this scenario, lemonade+linux included: the ROCMAI-898 row that
+  # expected the whole scenario to fail there was deleted (#1185), so it is
+  # expected to pass, and expectations.toml's header gives the evidence. The
+  # device it checks is the one `reported_device` in
+  # engines/lemonade/src/device_policy.rs puts in the service's health report.
   @id:serve-lemonade-inference @requires-gpu @requires-engine:lemonade
   Scenario: serve-07 - A model served on lemonade responds to inference requests
     Given a managed runtime is active
