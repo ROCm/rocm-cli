@@ -805,10 +805,14 @@ mod tests {
 
     fn scratch_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "rocm-core-{label}-{}-{}",
-            std::process::id(),
-            unix_time_millis()
+            "rocm-core-{label}-{}",
+            crate::test_support::unique_suffix()
         ))
+    }
+
+    #[test]
+    fn scratch_dir_gives_each_call_its_own_root_even_for_one_label() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| scratch_dir("same-label"));
     }
 
     /// A write that runs out of space while staging says so in words, and

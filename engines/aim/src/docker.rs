@@ -817,17 +817,23 @@ exit 0
         }
     }
 
+    /// A scratch dir path for one fake-`docker` run, not yet created.
+    fn fake_docker_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "aim-docker-test-{}",
+            rocm_core::test_scratch::unique_suffix()
+        ))
+    }
+
+    #[test]
+    fn fake_docker_dir_gives_each_call_its_own_root() {
+        rocm_core::test_scratch::assert_each_call_gets_its_own_root(fake_docker_dir);
+    }
+
     /// Plants the fake `docker`, re-execs this test binary with just
     /// `test_path` selected and `extra_env` set, and asserts it succeeded.
     pub(crate) fn run_with_fake_docker(test_path: &str, extra_env: &[(&str, &str)]) -> Fixture {
-        let dir = std::env::temp_dir().join(format!(
-            "aim-docker-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = fake_docker_dir();
         let fake_bin = dir.join("bin");
         std::fs::create_dir_all(&fake_bin).unwrap();
         write_fake_executable(&fake_bin.join("docker"), FAKE_DOCKER_SCRIPT).unwrap();

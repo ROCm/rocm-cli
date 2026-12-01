@@ -1482,9 +1482,8 @@ mod tests {
         // root must still be the plain layout path, so existing installs and the
         // paths compared against them do not move.
         let root = std::env::temp_dir().join(format!(
-            "rocm-cli-plain-runtimes-{}-{}",
-            std::process::id(),
-            unix_time_millis()
+            "rocm-cli-plain-runtimes-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(root.join("data")).unwrap();
         // Resolved rather than canonicalized: on Windows `canonicalize` returns a

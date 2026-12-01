@@ -1255,9 +1255,8 @@ mod tests {
             .join("tests")
             .join("dash")
             .join(format!(
-                "past-attempts-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
+                "past-attempts-{}",
+                crate::test_support::unique_suffix()
             ));
         let p = AppPaths {
             config_dir: root.join("config"),
@@ -1314,9 +1313,8 @@ mod tests {
             .join("tests")
             .join("dash")
             .join(format!(
-                "past-attempts-stale-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
+                "past-attempts-stale-{}",
+                crate::test_support::unique_suffix()
             ));
         let p = AppPaths {
             config_dir: root.join("config"),
@@ -1356,9 +1354,8 @@ mod tests {
             .join("tests")
             .join("dash")
             .join(format!(
-                "startup-live-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
+                "startup-live-{}",
+                crate::test_support::unique_suffix()
             ));
         let p = AppPaths {
             config_dir: root.join("config"),
@@ -1397,11 +1394,7 @@ mod tests {
             .join(".rocm-work")
             .join("tests")
             .join("dash")
-            .join(format!(
-                "reread-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+            .join(format!("reread-{}", crate::test_support::unique_suffix()));
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1450,9 +1443,8 @@ mod tests {
             .join("tests")
             .join("dash")
             .join(format!(
-                "probe-instances-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
+                "probe-instances-{}",
+                crate::test_support::unique_suffix()
             ));
         let p = AppPaths {
             config_dir: root.join("config"),
@@ -1507,9 +1499,8 @@ mod tests {
             .join("tests")
             .join("dash")
             .join(format!(
-                "managed-ids-starting-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
+                "managed-ids-starting-{}",
+                crate::test_support::unique_suffix()
             ));
         let p = AppPaths {
             config_dir: root.join("config"),
@@ -1558,9 +1549,8 @@ mod tests {
             .join("tests")
             .join("dash")
             .join(format!(
-                "startup-live-ready-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
+                "startup-live-ready-{}",
+                crate::test_support::unique_suffix()
             ));
         let p = AppPaths {
             config_dir: root.join("config"),
@@ -1594,9 +1584,8 @@ mod tests {
             .join("tests")
             .join("dash")
             .join(format!(
-                "startup-live-noport-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
+                "startup-live-noport-{}",
+                crate::test_support::unique_suffix()
             ));
         let p = AppPaths {
             config_dir: root.join("config"),
@@ -1629,9 +1618,8 @@ mod tests {
             .join("tests")
             .join("dash")
             .join(format!(
-                "startup-live-none-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
+                "startup-live-none-{}",
+                crate::test_support::unique_suffix()
             ));
         let p = AppPaths {
             config_dir: root.join("config"),
@@ -1672,9 +1660,8 @@ mod tests {
             .join("tests")
             .join("dash")
             .join(format!(
-                "startup-live-phase-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
+                "startup-live-phase-{}",
+                crate::test_support::unique_suffix()
             ));
         let p = AppPaths {
             config_dir: root.join("config"),
@@ -1694,15 +1681,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A private scratch directory under `target/`, matching the convention the
-    /// bench-parent test below already uses (no `tempfile` dev-dependency in
-    /// this crate). Named per test so parallel tests cannot collide.
+    /// A scratch path under `target/`, where the bench-parent test below also
+    /// puts its root, named with `unique_suffix()` so parallel tests cannot
+    /// collide, even with one label. It only names the path; each test creates
+    /// what it needs under it.
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
-            .join(format!("{name}-{}", crate::test_support::unique_suffix()));
-        std::fs::remove_dir_all(&dir).ok();
-        dir
+            .join(format!("{name}-{}", crate::test_support::unique_suffix()))
     }
 
     #[test]
@@ -1914,9 +1900,8 @@ mod tests {
     #[test]
     fn demo_session_path_is_private_and_unique() {
         let root = std::env::temp_dir().join(format!(
-            "rocm-cli-demo-test-{}-{}",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-demo-test-{}",
+            crate::test_support::unique_suffix()
         ));
         let p = AppPaths {
             config_dir: root.join("cfg"),
@@ -2167,9 +2152,8 @@ mod tests {
     #[test]
     fn launcher_serving_instances_maps_ready_registry_record() {
         let root = std::env::temp_dir().join(format!(
-            "rocm-cli-launcher-serving-test-{}-{}",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-launcher-serving-test-{}",
+            crate::test_support::unique_suffix()
         ));
         let p = AppPaths {
             config_dir: root.join("cfg"),
@@ -2209,9 +2193,8 @@ mod tests {
     #[test]
     fn launcher_serving_instances_skips_unbound_record() {
         let root = std::env::temp_dir().join(format!(
-            "rocm-cli-launcher-serving-skip-test-{}-{}",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-launcher-serving-skip-test-{}",
+            crate::test_support::unique_suffix()
         ));
         let p = AppPaths {
             config_dir: root.join("cfg"),
@@ -2242,9 +2225,8 @@ mod tests {
     #[test]
     fn validate_replay_path_rejects_missing_file() {
         let missing = std::env::temp_dir().join(format!(
-            "rocm-cli-replay-missing-{}-{}.ndjson",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-replay-missing-{}.ndjson",
+            crate::test_support::unique_suffix()
         ));
         // Guard against a pre-existing file from a prior crashed run.
         let _ = std::fs::remove_file(&missing);
@@ -2262,9 +2244,8 @@ mod tests {
     #[test]
     fn validate_replay_path_rejects_directory() {
         let dir = std::env::temp_dir().join(format!(
-            "rocm-cli-replay-dir-{}-{}",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-replay-dir-{}",
+            crate::test_support::unique_suffix()
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -2295,9 +2276,8 @@ mod tests {
         }
 
         let file = std::env::temp_dir().join(format!(
-            "rocm-cli-replay-unreadable-{}-{}.ndjson",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-replay-unreadable-{}.ndjson",
+            crate::test_support::unique_suffix()
         ));
         std::fs::write(&file, "{}\n").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -2340,9 +2320,8 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let fifo = std::env::temp_dir().join(format!(
-            "rocm-cli-replay-fifo-{}-{}",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-replay-fifo-{}",
+            crate::test_support::unique_suffix()
         ));
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: `c_path` is a valid NUL-terminated C string that outlives the
@@ -2376,9 +2355,8 @@ mod tests {
     #[test]
     fn validate_replay_path_accepts_readable_file() {
         let file = std::env::temp_dir().join(format!(
-            "rocm-cli-replay-ok-{}-{}.ndjson",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-replay-ok-{}.ndjson",
+            crate::test_support::unique_suffix()
         ));
         std::fs::write(&file, "{}\n").unwrap();
 

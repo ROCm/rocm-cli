@@ -541,9 +541,8 @@ mod tests {
     #[test]
     fn stdio_protocol_routes_all_methods_without_side_effects() {
         let service_id = format!(
-            "missing-protocol-{}-{}",
-            std::process::id(),
-            crate::state::current_unix_millis()
+            "missing-protocol-{}",
+            rocm_core::test_scratch::unique_suffix()
         );
         let success_cases = [
             (EngineMethod::Detect, json!({})),

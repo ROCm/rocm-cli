@@ -1007,11 +1007,8 @@ mod tests {
         use crate::test_env::RestoredEnvVar;
 
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-host-root-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "rocm-core-host-root-{}",
+            crate::test_support::unique_suffix()
         ));
         let plant = |relative: &str, body: &str| {
             let path = root.join(relative);

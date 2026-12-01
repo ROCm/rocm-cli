@@ -757,19 +757,14 @@ fn remove_path_io(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TestDir(PathBuf);
 
     impl TestDir {
         fn new(name: &str) -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
             let root = std::env::temp_dir().join(format!(
-                "rocm-cli-comfyui-swap-{name}-{}-{nonce}",
-                std::process::id()
+                "rocm-cli-comfyui-swap-{name}-{}",
+                crate::test_support::unique_suffix()
             ));
             fs::create_dir_all(&root).expect("create test root");
             Self(root)
@@ -780,6 +775,13 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn test_dir_gives_each_call_its_own_root_even_for_one_name() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| {
+            TestDir::new("same-name").0.clone()
+        });
     }
 
     fn write(root: &Path, files: &[(&str, &str)]) {

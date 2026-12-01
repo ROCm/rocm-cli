@@ -974,9 +974,8 @@ mod tests {
         // Drive the real resolver rather than hand-setting rocm_path, so this
         // fails if versioned discovery regresses and not just if the check does.
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-diagnose-versioned-{}-{}",
-            std::process::id(),
-            crate::unix_time_millis()
+            "rocm-core-diagnose-versioned-{}",
+            crate::test_support::unique_suffix()
         ));
         let opt = root.join("opt");
         let install = opt.join("rocm-6.4.1");

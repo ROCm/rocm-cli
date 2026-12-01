@@ -335,9 +335,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let root = std::env::temp_dir().join(format!(
-            "rocm-cli-kept-torch-{}-{}",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-kept-torch-{}",
+            crate::test_support::unique_suffix()
         ));
         let dist_info = root.join("site").join("torch-2.9.0+gittest.dist-info");
         std::fs::create_dir_all(&dist_info).unwrap();

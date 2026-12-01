@@ -308,7 +308,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::process::Command;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// A fresh, empty git repository under `CARGO_MANIFEST_DIR/target`, with
     /// `HEAD` pointed at `refs/heads/main`. Under `CARGO_MANIFEST_DIR`, not
@@ -320,14 +319,7 @@ mod tests {
     /// ever passes an absolute cwd cannot catch a relative one leaking
     /// through into a real build's `rerun-if-changed`.
     fn init_test_repo(tag: &str) -> std::path::PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock before Unix epoch")
-            .as_nanos();
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let repo = manifest_dir
-            .join("target")
-            .join(format!("build-metadata-test-{tag}-{nonce}"));
+        let repo = test_repo_dir(tag);
         fs::create_dir_all(&repo).expect("create temporary repository directory");
         let status = Command::new("git")
             .env_remove("GIT_DIR")
@@ -346,6 +338,22 @@ mod tests {
             .expect("set initial branch");
         assert!(status.success(), "setting initial branch failed");
         repo
+    }
+
+    /// Where `init_test_repo(tag)` puts its repository: under
+    /// `CARGO_MANIFEST_DIR/target`, named per call. Not yet created.
+    fn test_repo_dir(tag: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "build-metadata-test-{tag}-{}",
+                rocm_core::test_scratch::unique_suffix()
+            ))
+    }
+
+    #[test]
+    fn test_repo_dir_gives_each_call_its_own_root_even_for_one_tag() {
+        rocm_core::test_scratch::assert_each_call_gets_its_own_root(|| test_repo_dir("same-tag"));
     }
 
     /// Commit in `repo` with a throwaway identity, so tests don't depend on

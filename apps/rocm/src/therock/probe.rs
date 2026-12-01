@@ -459,11 +459,8 @@ mod tests {
     fn the_device_probe_runs_with_the_amd_smi_link_on_its_loader_path() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!(
-            "rocm-probe-amd-smi-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
+            "rocm-probe-amd-smi-{}",
+            crate::test_support::unique_suffix()
         ));
         let bin = root.join("env").join("bin");
         let sdk_lib = root.join("sdk").join("lib");

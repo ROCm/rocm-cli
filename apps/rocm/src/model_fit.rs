@@ -712,12 +712,8 @@ mod tests {
     #[test]
     fn engine_ruled_out_by_platform_gates_aim_on_docker_reachability() {
         let dir = std::env::temp_dir().join(format!(
-            "rocm-aim-docker-unreachable-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "rocm-aim-docker-unreachable-{}",
+            crate::test_support::unique_suffix()
         ));
         let fake_bin = dir.join("bin");
         std::fs::create_dir_all(&fake_bin).unwrap();

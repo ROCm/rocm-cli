@@ -10,8 +10,6 @@ use crate::mcp_argv::{
 };
 use crate::persistence;
 use anyhow::{Context, Result, bail};
-#[cfg(test)]
-use rocm_core::unix_time_millis;
 use rocm_core::{
     AppPaths, AutomationRuntimeState, CommandCapture, ExamineSummary, RocmCliConfig,
     command_capture_text, load_recent_automation_events,
@@ -1088,9 +1086,8 @@ mod tests {
     #[test]
     fn read_tail_lines_returns_last_lines_only() -> Result<()> {
         let path = unique_test_path(&format!(
-            "rocmd-tail-test-{}-{}.log",
-            std::process::id(),
-            unix_time_millis()
+            "rocmd-tail-test-{}.log",
+            crate::test_support::unique_suffix()
         ));
         fs::write(&path, "line1\nline2\nline3\nline4\n")?;
         let tail = read_tail_lines(&path, 2)?;

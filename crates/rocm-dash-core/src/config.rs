@@ -395,15 +395,8 @@ mod tests {
     #[test]
     #[allow(clippy::float_cmp)]
     fn load_overrides_only_specified_fields() {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "rocm-dash-partial-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rocm-dash-partial.toml");
         std::fs::write(
             &p,
             r#"
@@ -425,23 +418,14 @@ theme = "default-dark"
         assert_eq!(c.daemon.token.as_deref(), Some("secret"));
         assert_eq!(c.daemon.gpu_tick.as_secs_f64(), 0.5);
         assert_eq!(c.daemon.discovery_tick.as_secs(), 10);
-        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
     fn load_bad_toml_is_error() {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "rocm-dash-bad-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rocm-dash-bad.toml");
         std::fs::write(&p, "this is = not = valid = toml").unwrap();
         assert!(Config::load(&p).is_err());
-        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

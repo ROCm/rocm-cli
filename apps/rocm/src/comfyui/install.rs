@@ -1017,7 +1017,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/archive.tar.gz");
         let root = std::env::temp_dir().join(format!(
             "rocm-cli-comfyui-download-progress-{}",
-            unix_time_millis()
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(&root)?;
         let destination = root.join("archive.tar.gz");

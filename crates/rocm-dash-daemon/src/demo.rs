@@ -819,12 +819,8 @@ mod tests {
 
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "rocm-dash-demo-test-{}-{}.ndjson",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "rocm-dash-demo-test-{}.ndjson",
+            rocm_core::test_scratch::unique_suffix()
         ));
         generate_file(&opts, &path).unwrap();
         let on_disk = std::fs::read(&path).unwrap();

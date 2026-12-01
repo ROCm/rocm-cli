@@ -715,9 +715,8 @@ mod tests {
     #[test]
     fn concurrent_cached_http_commits_publish_one_complete_generation() {
         let root = std::env::temp_dir().join(format!(
-            "rocm-cache-generation-collision-{}-{}",
-            std::process::id(),
-            unix_time_millis()
+            "rocm-cache-generation-collision-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(&root).unwrap();
         let destination = root.join("index.json");
@@ -772,9 +771,8 @@ mod tests {
     #[test]
     fn failed_cached_http_commit_preserves_previous_complete_generation() {
         let root = std::env::temp_dir().join(format!(
-            "rocm-cache-generation-failure-{}-{}",
-            std::process::id(),
-            unix_time_millis()
+            "rocm-cache-generation-failure-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(&root).unwrap();
         let destination = root.join("index.json");
@@ -1126,9 +1124,8 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/artifact.bin");
 
         let temp = workspace_test_artifact_dir().join(format!(
-            "native-http-{}-{}",
-            std::process::id(),
-            unix_time_millis()
+            "native-http-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(&temp)?;
         let destination = temp.join("artifact.bin");
@@ -1236,9 +1233,8 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/artifact.bin");
 
         let temp = workspace_test_artifact_dir().join(format!(
-            "download-progress-{}-{}",
-            std::process::id(),
-            unix_time_millis()
+            "download-progress-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(&temp)?;
         let destination = temp.join("artifact.bin");

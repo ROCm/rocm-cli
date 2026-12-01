@@ -804,9 +804,8 @@ mod tests {
     /// Writes `state` as the record's engine state file and runs the refresh.
     fn refresh_from_state(name: &str, state: &serde_json::Value) -> ManagedServiceRecord {
         let dir = std::env::temp_dir().join(format!(
-            "rocm-core-engine-state-{name}-{}-{}",
-            std::process::id(),
-            crate::unix_time_millis()
+            "rocm-core-engine-state-{name}-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(&dir).expect("create state dir");
         let mut record = probe_test_record(11437);
@@ -820,6 +819,20 @@ mod tests {
         record.refresh_from_engine_state().expect("refresh");
         let _ = fs::remove_dir_all(dir);
         record
+    }
+
+    /// Each call writes and removes its own state directory, which the returned
+    /// record's state path still names.
+    #[test]
+    fn refresh_from_state_gives_each_call_its_own_root_even_for_one_name() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| {
+            let record = refresh_from_state("same-name", &serde_json::json!({ "status": "ready" }));
+            record
+                .engine_state_path
+                .parent()
+                .expect("state file has a parent")
+                .to_path_buf()
+        });
     }
 
     /// The serving process publishes the Anthropic endpoint in the engine state;

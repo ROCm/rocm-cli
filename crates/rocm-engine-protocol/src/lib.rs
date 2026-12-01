@@ -1556,13 +1556,16 @@ mod tests {
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
         std::env::temp_dir().join(format!(
-            "rocm-engine-protocol-{label}-{}-{unique}",
-            std::process::id()
+            "rocm-engine-protocol-{label}-{}",
+            rocm_core::test_scratch::unique_suffix()
         ))
+    }
+
+    #[test]
+    fn unique_temp_dir_gives_each_call_its_own_root_even_for_one_label() {
+        rocm_core::test_scratch::assert_each_call_gets_its_own_root(|| {
+            unique_temp_dir("same-label")
+        });
     }
 }

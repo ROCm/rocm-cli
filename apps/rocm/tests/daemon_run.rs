@@ -26,12 +26,8 @@ use std::time::Duration;
 fn temp_state_dir() -> PathBuf {
     let mut dir = std::env::temp_dir();
     let unique = format!(
-        "rocm-daemon-run-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system time before unix epoch")
-            .as_nanos()
+        "rocm-daemon-run-test-{}",
+        rocm_core::test_scratch::unique_suffix()
     );
     dir.push(unique);
     std::fs::create_dir_all(&dir).expect("create temp state dir");

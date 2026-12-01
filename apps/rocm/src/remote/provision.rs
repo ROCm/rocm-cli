@@ -600,9 +600,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let root = std::env::temp_dir().join(format!(
-            "rocm-remote-staging-mode-{}-{}",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-remote-staging-mode-{}",
+            crate::test_support::unique_suffix()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let fresh = root.join("fresh/provision");

@@ -327,11 +327,8 @@ mod tests {
         use crate::test_env::RestoredEnvVar;
 
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-amdgpu-present-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "rocm-core-amdgpu-present-{}",
+            crate::test_support::unique_suffix()
         ));
         std::fs::create_dir_all(&root).expect("create root");
         let (neither, module_dir_only, planted) = {
@@ -414,11 +411,8 @@ mod tests {
         use crate::test_env::RestoredEnvVar;
 
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-probe-amdgpu-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "rocm-core-probe-amdgpu-{}",
+            crate::test_support::unique_suffix()
         ));
         std::fs::create_dir_all(root.join("sys/bus/pci/drivers/amdgpu")).expect("plant sysfs");
         let (amdgpu_loaded, amdkfd_loaded) = {
@@ -448,11 +442,8 @@ mod tests {
         use crate::test_env::RestoredEnvVar;
 
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-kfd-present-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "rocm-core-kfd-present-{}",
+            crate::test_support::unique_suffix()
         ));
         std::fs::create_dir_all(&root).expect("create root");
         let (neither, sysfs_only, dev_only) = {
@@ -483,11 +474,8 @@ mod tests {
         use crate::test_env::RestoredEnvVar;
 
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-kfd-implies-amdgpu-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "rocm-core-kfd-implies-amdgpu-{}",
+            crate::test_support::unique_suffix()
         ));
         std::fs::create_dir_all(&root).expect("create root");
         let (neither, sysfs_only, dev_only) = {
@@ -521,11 +509,8 @@ mod tests {
         use crate::test_env::RestoredEnvVar;
 
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-driver-states-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "rocm-core-driver-states-{}",
+            crate::test_support::unique_suffix()
         ));
         std::fs::create_dir_all(&root).expect("create root");
         let (neither, unread_neither, kfd_only, unread_kfd_only, pci_only, unread_pci_only) = {
@@ -590,11 +575,8 @@ mod tests {
         use crate::test_env::RestoredEnvVar;
 
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-probe-kfd-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "rocm-core-probe-kfd-{}",
+            crate::test_support::unique_suffix()
         ));
         std::fs::create_dir_all(root.join("dev")).expect("plant dev");
         std::fs::write(root.join("dev/kfd"), "").expect("plant /dev/kfd");

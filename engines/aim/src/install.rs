@@ -73,12 +73,8 @@ mod tests {
     #[test]
     fn install_response_bails_clearly_when_docker_is_unreachable() {
         let dir = std::env::temp_dir().join(format!(
-            "aim-install-docker-unreachable-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "aim-install-docker-unreachable-{}",
+            rocm_core::test_scratch::unique_suffix()
         ));
         let fake_bin = dir.join("bin");
         std::fs::create_dir_all(&fake_bin).unwrap();

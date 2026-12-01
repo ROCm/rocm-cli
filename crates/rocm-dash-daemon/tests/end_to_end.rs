@@ -65,12 +65,8 @@ async fn wait_for_first_snapshot(ring: &Mutex<SnapshotRing>) {
 async fn runner_broadcasts_snapshots_and_bench_rows() {
     let mut path = std::env::temp_dir();
     path.push(format!(
-        "rocm-dash-runner-test-{}-{}.csv",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        "rocm-dash-runner-test-{}.csv",
+        rocm_core::test_scratch::unique_suffix()
     ));
     std::fs::write(&path, HEADER).unwrap();
 
@@ -185,12 +181,8 @@ async fn bench_ring_accumulates_rows_for_replay() {
 
     let mut path = std::env::temp_dir();
     path.push(format!(
-        "rocm-dash-ring-test-{}-{}.csv",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        "rocm-dash-ring-test-{}.csv",
+        rocm_core::test_scratch::unique_suffix()
     ));
     std::fs::write(&path, HEADER).unwrap();
 

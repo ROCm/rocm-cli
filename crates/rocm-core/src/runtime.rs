@@ -1834,7 +1834,7 @@ mod tests {
     fn argv0_resolution_uses_path_by_default() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "rocm-current-exe-path-resolution-{}",
-            crate::unix_time_millis()
+            crate::test_support::unique_suffix()
         ));
         let current_dir = root.join("cwd");
         let path_dir = root.join("bin");
@@ -2049,9 +2049,8 @@ mod tests {
     #[test]
     fn create_marked_root_marks_only_what_it_creates_and_never_fails_on_the_marker() {
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-marked-root-{}-{}",
-            std::process::id(),
-            crate::unix_time_millis()
+            "rocm-core-marked-root-{}",
+            crate::test_support::unique_suffix()
         ));
         let theirs = root.join("theirs");
         std::fs::create_dir_all(&theirs).unwrap();

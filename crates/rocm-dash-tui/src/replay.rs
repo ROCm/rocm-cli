@@ -353,17 +353,15 @@ mod tests {
     use std::io::Write;
     use tokio::sync::mpsc::unbounded_channel;
 
-    fn tmp_file(label: &str) -> PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "rocm-dash-replay-test-{}-{}-{label}.ndjson",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        p
+    /// A path for a replay file named after `label`, not yet created, in a
+    /// fresh temporary directory of its own. Keep the returned directory alive
+    /// for as long as the path is used: dropping it removes the directory.
+    fn tmp_file(label: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(format!("rocm-dash-replay-test-{label}.ndjson"));
+        (dir, path)
     }
 
     fn write_lines(path: &Path, entries: &[PersistedEntry]) {
@@ -378,7 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn emits_events_and_then_disconnect() {
-        let path = tmp_file("flow");
+        let (_dir, path) = tmp_file("flow");
         let entries = vec![
             PersistedEntry {
                 ts_us: 0,
@@ -420,13 +418,11 @@ mod tests {
             rx.recv().await.unwrap(),
             ClientMsg::Disconnected { .. }
         ));
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
     async fn malformed_lines_are_skipped() {
-        let path = tmp_file("bad");
+        let (_dir, path) = tmp_file("bad");
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(b"this is not json\n").unwrap();
         let good = PersistedEntry {
@@ -447,12 +443,11 @@ mod tests {
             ClientMsg::Event(ev) => assert!(matches!(*ev, Event::Bye)),
             other => panic!("expected event, got {other:?}"),
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
     async fn missing_file_yields_disconnect_with_error() {
-        let path = tmp_file("does-not-exist");
+        let (_dir, path) = tmp_file("does-not-exist");
         let (tx, mut rx) = unbounded_channel::<ClientMsg>();
         let _ctl = spawn(path, tx);
         let _ = rx.recv().await.unwrap();
@@ -490,7 +485,7 @@ mod tests {
 
     #[tokio::test]
     async fn controller_pauses_and_resumes_emission() {
-        let path = tmp_file("scrub");
+        let (_dir, path) = tmp_file("scrub");
         let entries = vec![
             PersistedEntry {
                 ts_us: 0,
@@ -530,13 +525,12 @@ mod tests {
                 break;
             }
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
     async fn jump_backward_resets_and_replays() {
         // Three snapshots 1 second apart, then a Bye.
-        let path = tmp_file("jump-back");
+        let (_dir, path) = tmp_file("jump-back");
         let entries = vec![
             PersistedEntry {
                 ts_us: 0,
@@ -583,13 +577,11 @@ mod tests {
             }
         }
         assert!(saw_seek, "expected ReplaySeek after backward jump");
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
     async fn jump_forward_skips_events_without_seek() {
-        let path = tmp_file("jump-fwd");
+        let (_dir, path) = tmp_file("jump-fwd");
         let entries = vec![
             PersistedEntry {
                 ts_us: 0,
@@ -632,8 +624,6 @@ mod tests {
             }
         }
         assert!(!saw_seek, "forward jump must not emit ReplaySeek");
-
-        let _ = std::fs::remove_file(&path);
     }
 
     // ── EAI-7960: NDJSON backward-compat / round-trip tests ─────────────────
@@ -667,7 +657,7 @@ mod tests {
         // Write the hardcoded legacy line to a real file and run it through the
         // full spawn → read_entries → emit path so we exercise the production
         // code path, not just serde_json::from_str.
-        let path = tmp_file("legacy-ndjson");
+        let (_dir, path) = tmp_file("legacy-ndjson");
         {
             use std::io::Write;
             let mut f = std::fs::File::create(&path).unwrap();
@@ -709,7 +699,6 @@ mod tests {
             found_snapshot,
             "no Snapshot event received from legacy NDJSON replay"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -745,7 +734,7 @@ mod tests {
             event: Event::Snapshot(snap),
         }];
 
-        let path = tmp_file("held-ndjson");
+        let (_dir, path) = tmp_file("held-ndjson");
         write_lines(&path, &entries);
 
         // Verify the wire contains the observation field (non-None must appear).
@@ -795,7 +784,6 @@ mod tests {
             found,
             "no Snapshot event received from held-metadata NDJSON replay"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

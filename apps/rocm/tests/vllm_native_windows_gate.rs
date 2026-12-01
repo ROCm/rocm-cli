@@ -29,12 +29,8 @@ struct Scratch {
 impl Scratch {
     fn new(label: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
-            "rocm-vllm-windows-gate-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time before unix epoch")
-                .as_nanos()
+            "rocm-vllm-windows-gate-{label}-{}",
+            rocm_core::test_scratch::unique_suffix()
         ));
         std::fs::create_dir_all(&root).expect("create scratch root");
         Self { root }
@@ -131,6 +127,13 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn scratch_gives_each_call_its_own_root_even_for_one_label() {
+    rocm_core::test_scratch::assert_each_call_gets_its_own_root(|| {
+        Scratch::new("same-label").root.clone()
+    });
 }
 
 fn combined(output: &Output) -> String {

@@ -446,7 +446,6 @@ fn summarize_startup_log_tail(log_path: &Path, limit: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::current_unix_millis;
     use std::fmt::Write as _;
     use std::fs;
 
@@ -748,9 +747,8 @@ mod tests {
         // so the escapes removed from one had a clear path to the terminal via
         // the other.
         let path = std::env::temp_dir().join(format!(
-            "rocm-vllm-sanitize-{}-{}.log",
-            std::process::id(),
-            current_unix_millis()
+            "rocm-vllm-sanitize-{}.log",
+            rocm_core::test_scratch::unique_suffix()
         ));
         fs::write(
             &path,
@@ -798,9 +796,8 @@ mod tests {
         let exception = "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.";
         let welded = format!("Loading weights: 90%{exception}");
         let path = std::env::temp_dir().join(format!(
-            "rocm-vllm-weld-{}-{}.log",
-            std::process::id(),
-            current_unix_millis()
+            "rocm-vllm-weld-{}.log",
+            rocm_core::test_scratch::unique_suffix()
         ));
         fs::write(&path, format!("Loading weights: 90%\r{exception}\n"))?;
         let context = startup_log_context(Some(path.as_path()));
@@ -866,9 +863,8 @@ mod tests {
         let exception = "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.";
         let repaint = format!("Loading weights: 90%\u{1b}[2K{exception}");
         let path = std::env::temp_dir().join(format!(
-            "rocm-vllm-repaint-{}-{}.log",
-            std::process::id(),
-            current_unix_millis()
+            "rocm-vllm-repaint-{}.log",
+            rocm_core::test_scratch::unique_suffix()
         ));
         fs::write(&path, format!("{repaint}\n"))?;
         let context = startup_log_context(Some(path.as_path()));
@@ -931,9 +927,8 @@ mod tests {
         }
         writeln!(log, "{coloured}").expect("write to String");
         let path = std::env::temp_dir().join(format!(
-            "rocm-vllm-roundtrip-{}-{}.log",
-            std::process::id(),
-            current_unix_millis()
+            "rocm-vllm-roundtrip-{}.log",
+            rocm_core::test_scratch::unique_suffix()
         ));
         fs::write(&path, &log)?;
 
@@ -1061,9 +1056,8 @@ mod tests {
                 .expect("write to String");
         }
         let path = std::env::temp_dir().join(format!(
-            "rocm-vllm-window-{}-{}.log",
-            std::process::id(),
-            current_unix_millis()
+            "rocm-vllm-window-{}.log",
+            rocm_core::test_scratch::unique_suffix()
         ));
         fs::write(&path, &log)?;
 

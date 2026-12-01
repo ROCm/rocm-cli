@@ -219,9 +219,8 @@ mod tests {
     #[test]
     fn published_endpoint_is_read_from_state_and_absent_when_unpublished() {
         let dir = std::env::temp_dir().join(format!(
-            "rocm-core-anthropic-published-{}-{}",
-            std::process::id(),
-            crate::unix_time_millis()
+            "rocm-core-anthropic-published-{}",
+            crate::test_support::unique_suffix()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let state = dir.join("state.json");
@@ -362,11 +361,15 @@ mod tests {
     /// is keyed by path and lives for the whole test binary.
     fn unique_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "rocm-core-anthropic-{tag}-{}-{}",
-            std::process::id(),
-            crate::unix_time_millis()
+            "rocm-core-anthropic-{tag}-{}",
+            crate::test_support::unique_suffix()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn unique_dir_gives_each_call_its_own_root_even_for_one_tag() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| unique_dir("same-tag"));
     }
 }

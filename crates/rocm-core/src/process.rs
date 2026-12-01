@@ -1487,13 +1487,15 @@ mod tests {
     const HANDOFF_PORT_ENV: &str = "ROCM_CORE_TEST_HANDOFF_PORT";
 
     fn lock_test_dir(label: &str) -> PathBuf {
-        let dir = workspace_test_artifact_dir().join(format!(
-            "{label}-{}-{}",
-            std::process::id(),
-            crate::unix_time_millis()
-        ));
+        let dir = workspace_test_artifact_dir()
+            .join(format!("{label}-{}", crate::test_support::unique_suffix()));
         fs::create_dir_all(&dir).expect("create lock test dir");
         dir
+    }
+
+    #[test]
+    fn lock_test_dir_gives_each_call_its_own_root_even_for_one_label() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| lock_test_dir("same-label"));
     }
 
     /// Re-run this test binary, executing exactly one `#[ignore]`d helper test in

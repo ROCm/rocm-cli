@@ -803,9 +803,8 @@ mod tests {
     #[test]
     fn write_and_read_terminal_state_round_trips() {
         let dir = std::env::temp_dir().join(format!(
-            "rocm-aim-state-test-{}-{}",
-            std::process::id(),
-            current_unix_millis()
+            "rocm-aim-state-test-{}",
+            rocm_core::test_scratch::unique_suffix()
         ));
         let path = dir.join("svc.json");
         write_state(&path, &json!({"status": "running"})).unwrap();

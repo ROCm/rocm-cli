@@ -1359,12 +1359,8 @@ mod tests {
         // manifests that actually share `installed_at_unix_ms`.
         for (first_file_key, second_file_key) in [("aaa", "bbb"), ("bbb", "aaa")] {
             let registry = std::env::temp_dir().join(format!(
-                "rocm-engine-vllm-runtime-tie-{first_file_key}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                "rocm-engine-vllm-runtime-tie-{first_file_key}-{}",
+                rocm_core::test_scratch::unique_suffix()
             ));
             fs::create_dir_all(&registry)?;
 

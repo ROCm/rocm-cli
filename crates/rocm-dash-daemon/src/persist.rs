@@ -65,14 +65,15 @@ mod tests {
     fn tmp_dir(label: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!(
-            "rocm-dash-persist-test-{}-{}-{label}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "rocm-dash-persist-test-{}-{label}",
+            rocm_core::test_scratch::unique_suffix()
         ));
         p
+    }
+
+    #[test]
+    fn tmp_dir_gives_each_call_its_own_root_even_for_one_label() {
+        rocm_core::test_scratch::assert_each_call_gets_its_own_root(|| tmp_dir("same-label"));
     }
 
     #[test]

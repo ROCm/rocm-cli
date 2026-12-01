@@ -2771,9 +2771,8 @@ exit 1
         // interpreter, so a reinstall that now requires cp314 must not reuse a
         // stale cp312 venv left over from before this tag check existed.
         let root = std::env::temp_dir().join(format!(
-            "rocm-cli-ensure-uv-venv-{}-{}",
-            std::process::id(),
-            unix_time_millis()
+            "rocm-cli-ensure-uv-venv-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(root.join("data")).unwrap();
         fs::create_dir_all(root.join("cache")).unwrap();
@@ -3113,9 +3112,8 @@ exit 1
     #[cfg(unix)]
     fn a_created_install_root_is_marked_and_an_existing_one_is_not() {
         let root = std::env::temp_dir().join(format!(
-            "rocm-cli-marked-venv-{}-{}",
-            std::process::id(),
-            unix_time_millis()
+            "rocm-cli-marked-venv-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(root.join("data")).unwrap();
         fs::create_dir_all(root.join("cache")).unwrap();

@@ -532,11 +532,8 @@ mod tests {
     #[test]
     fn real_os_release_ignores_a_simulated_host_root() {
         let root = std::env::temp_dir().join(format!(
-            "rocm-os-release-host-root-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "rocm-os-release-host-root-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(root.join("etc")).expect("create planted /etc");
         fs::write(
@@ -657,11 +654,8 @@ mod tests {
     #[test]
     fn the_install_hints_read_the_real_host_and_ignore_a_simulated_root() {
         let root = std::env::temp_dir().join(format!(
-            "rocm-os-release-hint-root-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "rocm-os-release-hint-root-{}",
+            crate::test_support::unique_suffix()
         ));
         fs::create_dir_all(root.join("etc")).expect("create planted /etc");
         fs::write(root.join("etc/os-release"), "ID=planted-distro\n")

@@ -356,12 +356,8 @@ mod detect_tests {
     #[test]
     fn detect_response_echoes_runtime_id_as_env_id_when_docker_is_reachable() {
         let dir = std::env::temp_dir().join(format!(
-            "aim-detect-docker-reachable-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "aim-detect-docker-reachable-{}",
+            rocm_core::test_scratch::unique_suffix()
         ));
         let fake_bin = dir.join("bin");
         std::fs::create_dir_all(&fake_bin).unwrap();

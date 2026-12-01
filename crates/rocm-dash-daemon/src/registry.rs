@@ -614,10 +614,6 @@ mod tests {
     }
 
     fn test_dir(name: &str) -> PathBuf {
-        // The pid alone repeats for every test in one `cargo test` process, so
-        // two tests sharing a label would wipe each other's directory; the
-        // counter makes every call unique.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -625,25 +621,16 @@ mod tests {
             .join("tests")
             .join("daemon-registry")
             .join(format!(
-                "{name}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                "{name}-{}",
+                rocm_core::test_scratch::unique_suffix()
             ));
-        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     #[test]
     fn test_dir_gives_each_call_its_own_directory_even_for_one_label() {
-        let first = test_dir("same-label");
-        let second = test_dir("same-label");
-        let _ = fs::remove_dir_all(&first);
-        let _ = fs::remove_dir_all(&second);
-        assert_ne!(
-            first, second,
-            "two calls with one label must not share a root"
-        );
+        rocm_core::test_scratch::assert_each_call_gets_its_own_root(|| test_dir("same-label"));
     }
 
     /// A `ManagedServiceRecord`-shaped JSON object (extra rocm-cli fields the
@@ -677,8 +664,10 @@ mod tests {
 
     #[test]
     fn load_missing_services_dir_is_empty() {
-        let dir = test_dir("absent").join("nope");
+        let parent = test_dir("absent");
+        let dir = parent.join("nope");
         assert!(load_service_records(&dir).is_empty());
+        let _ = fs::remove_dir_all(&parent);
     }
 
     #[test]
@@ -708,10 +697,12 @@ mod tests {
 
     #[test]
     fn read_missing_dir_is_confirmed_empty() {
-        let dir = test_dir("read-absent").join("nope");
+        let parent = test_dir("read-absent");
+        let dir = parent.join("nope");
         let read = read_service_records(&dir).expect("an absent registry is confirmed empty");
         assert!(read.records.is_empty());
         assert!(read.malformed.is_empty());
+        let _ = fs::remove_dir_all(&parent);
     }
 
     #[test]

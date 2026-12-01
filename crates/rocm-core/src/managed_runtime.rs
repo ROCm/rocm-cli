@@ -769,7 +769,6 @@ mod tests {
     use super::*;
     use crate::runtime_python_executable_name;
     use crate::test_support::temp_app_paths;
-    use crate::unix_time_millis;
 
     #[test]
     fn managed_therock_family_uses_runtime_manifest_not_host_mapping() -> Result<()> {
@@ -1369,9 +1368,8 @@ mod tests {
         // in one of them.
         for (first_file_key, second_file_key) in [("aaa", "bbb"), ("bbb", "aaa")] {
             let temp_root = std::env::temp_dir().join(format!(
-                "rocm-cli-sdk-probe-tie-{first_file_key}-{}-{}",
-                std::process::id(),
-                unix_time_millis()
+                "rocm-cli-sdk-probe-tie-{first_file_key}-{}",
+                crate::test_support::unique_suffix()
             ));
             let registry_dir = temp_root.join("runtimes/registry");
             fs::create_dir_all(&registry_dir)?;

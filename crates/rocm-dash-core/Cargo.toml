@@ -21,3 +21,6 @@ tracing = "0.1"
 
 [dev-dependencies]
 serde_json = "1"
+# Scratch directories for the config-loading tests, which stay off rocm-core.
+# Already in the lockfile; test-only.
+tempfile = "3"

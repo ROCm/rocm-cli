@@ -582,7 +582,6 @@ fn amd_smi_json_with(
 mod tests {
     use super::*;
 
-    use crate::unix_time_millis;
     use anyhow::Result;
     use std::fs;
 
@@ -654,8 +653,10 @@ mod tests {
         }
         let _host_root = host_root_guard();
 
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-kfd-gate-{}", unix_time_millis()));
+        let temp_root = std::env::temp_dir().join(format!(
+            "rocm-cli-kfd-gate-{}",
+            crate::test_support::unique_suffix()
+        ));
         fs::create_dir_all(&temp_root)?;
         let marker = temp_root.join("amd-smi-ran");
         let fake_amd_smi = temp_root.join("amd-smi");
@@ -778,8 +779,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn the_kfd_gate_honours_a_simulated_root_but_keeps_the_real_device_veto() -> Result<()> {
         let _host_root = host_root_guard();
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-kfd-root-{}", unix_time_millis()));
+        let temp_root = std::env::temp_dir().join(format!(
+            "rocm-cli-kfd-root-{}",
+            crate::test_support::unique_suffix()
+        ));
         fs::create_dir_all(&temp_root)?;
         let present = temp_root.join("present-kfd");
         fs::write(&present, b"")?;
@@ -826,8 +829,10 @@ mod tests {
     fn the_kfd_probe_declines_a_device_whose_open_blocks_instead_of_hanging() -> Result<()> {
         static BUDGET: ProbeBudget = ProbeBudget::new(MAX_INFLIGHT_KFD_PROBES);
 
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-kfd-open-{}", unix_time_millis()));
+        let temp_root = std::env::temp_dir().join(format!(
+            "rocm-cli-kfd-open-{}",
+            crate::test_support::unique_suffix()
+        ));
         fs::create_dir_all(&temp_root)?;
         let Some(fifo) = make_fifo(&temp_root, "blocking-kfd") else {
             let _ = fs::remove_dir_all(&temp_root);
@@ -898,8 +903,10 @@ mod tests {
         static ONE_SLOT: ProbeBudget = ProbeBudget::new(1);
         static SPARE: ProbeBudget = ProbeBudget::new(1);
 
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-kfd-budget-{}", unix_time_millis()));
+        let temp_root = std::env::temp_dir().join(format!(
+            "rocm-cli-kfd-budget-{}",
+            crate::test_support::unique_suffix()
+        ));
         fs::create_dir_all(&temp_root)?;
         let Some(fifo) = make_fifo(&temp_root, "blocking-kfd") else {
             let _ = fs::remove_dir_all(&temp_root);
@@ -955,8 +962,10 @@ mod tests {
     fn a_completed_probe_frees_its_slot() -> Result<()> {
         static REUSED: ProbeBudget = ProbeBudget::new(1);
 
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-kfd-slot-{}", unix_time_millis()));
+        let temp_root = std::env::temp_dir().join(format!(
+            "rocm-cli-kfd-slot-{}",
+            crate::test_support::unique_suffix()
+        ));
         fs::create_dir_all(&temp_root)?;
         let readable = temp_root.join("readable");
         fs::write(&readable, b"")?;
@@ -1149,8 +1158,10 @@ mod tests {
 
         let _host_root = host_root_guard();
 
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-amd-smi-quote-{}", unix_time_millis()));
+        let temp_root = std::env::temp_dir().join(format!(
+            "rocm-cli-amd-smi-quote-{}",
+            crate::test_support::unique_suffix()
+        ));
         fs::create_dir_all(&temp_root)?;
         let fake_amd_smi = temp_root.join("amd-smi");
         // See the sibling gate test: planting an executable this process then
@@ -1190,8 +1201,10 @@ mod tests {
 
     #[test]
     fn resolve_amd_smi_binary_prefers_home_rocm_venv_path() -> Result<()> {
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-amd-smi-{}", unix_time_millis()));
+        let temp_root = std::env::temp_dir().join(format!(
+            "rocm-cli-amd-smi-{}",
+            crate::test_support::unique_suffix()
+        ));
         let bin_dir = temp_root.join("rocm_venvs").join("default").join("bin");
         fs::create_dir_all(&bin_dir)?;
         let amd_smi_path = bin_dir.join("amd-smi");
@@ -1208,8 +1221,10 @@ mod tests {
 
     #[test]
     fn resolve_amd_smi_binary_in_registry_uses_newest_runtime_sdk_bin() -> Result<()> {
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-amd-smi-registry-{}", unix_time_millis()));
+        let temp_root = std::env::temp_dir().join(format!(
+            "rocm-cli-amd-smi-registry-{}",
+            crate::test_support::unique_suffix()
+        ));
         let registry_dir = temp_root.join("runtimes/registry");
         fs::create_dir_all(&registry_dir)?;
 
@@ -1258,9 +1273,8 @@ mod tests {
         // name and runtime key, so a read-order pick is wrong in one of them.
         for (first_file_key, second_file_key) in [("aaa", "bbb"), ("bbb", "aaa")] {
             let temp_root = std::env::temp_dir().join(format!(
-                "rocm-cli-amd-smi-tie-{first_file_key}-{}-{}",
-                std::process::id(),
-                unix_time_millis()
+                "rocm-cli-amd-smi-tie-{first_file_key}-{}",
+                crate::test_support::unique_suffix()
             ));
             let registry_dir = temp_root.join("runtimes/registry");
             fs::create_dir_all(&registry_dir)?;

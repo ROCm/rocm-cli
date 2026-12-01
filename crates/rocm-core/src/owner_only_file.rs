@@ -486,19 +486,22 @@ pub(crate) mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::unix_time_millis;
     use std::io::Write as _;
     use std::path::PathBuf;
 
     fn scratch_dir(label: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "rocm-core-open-new-owner-only-{label}-{}-{}",
-            std::process::id(),
-            unix_time_millis()
+            "rocm-core-open-new-owner-only-{label}-{}",
+            crate::test_support::unique_suffix()
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn scratch_dir_gives_each_call_its_own_root_even_for_one_label() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| scratch_dir("same-label"));
     }
 
     #[test]

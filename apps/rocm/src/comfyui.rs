@@ -1171,7 +1171,6 @@ mod tests {
     use crate::chat;
     use rocm_core::{runtime_python_executable_in_env, runtime_rocm_library_filename};
     use std::net::TcpListener;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(super) fn unused_local_port() -> Result<u16> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -2446,16 +2445,26 @@ mod tests {
     }
 
     pub(super) fn test_paths(name: &str) -> AppPaths {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("rocm-cli-{name}-{nonce}"));
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-{name}-{}",
+            crate::test_support::unique_suffix()
+        ));
         AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
         }
+    }
+
+    #[test]
+    fn test_paths_gives_each_call_its_own_root_even_for_one_name() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| {
+            test_paths("same-name")
+                .config_dir
+                .parent()
+                .expect("config dir has a parent")
+                .to_path_buf()
+        });
     }
 
     /// User content an existing ComfyUI folder holds, keyed by path relative to
