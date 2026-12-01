@@ -30,7 +30,7 @@ const SECOND_KEY: &str = "release-tarball-gfx1100";
 /// The GPU families `FIRST_KEY` and `SECOND_KEY` are planted with; each family
 /// also names the runtime's install folder (see [`planted_install_root`]).
 const FIRST_FAMILY: &str = "gfx942";
-/// The version every planted runtime records: a dated nightly-style version, so
+/// The version a planted runtime records unless a scenario passes its own: a dated nightly-style version, so
 /// the JSON (which carries the version as recorded) and the text (which adds
 /// the build date) can be told apart.
 const PLANTED_VERSION: &str = "7.14.0a20260601";
@@ -67,8 +67,10 @@ const SERVICE_PORT: u16 = 58_921;
 
 /// Write a read-only `tarball` runtime manifest into the isolated registry and
 /// create its `install_root` (a dir with a payload file) so it validates as usable.
-/// Returns the install_root so a scenario can assert the folder's fate.
-fn plant_runtime(world: &E2eWorld, key: &str, family: &str) -> PathBuf {
+/// `version` is the SDK version the manifest records (`PLANTED_VERSION` unless a
+/// scenario is about one version). Returns the install_root so a scenario can
+/// assert the folder's fate.
+fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
     assert!(
         key.chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
@@ -81,7 +83,7 @@ fn plant_runtime(world: &E2eWorld, key: &str, family: &str) -> PathBuf {
 
     let registry = registry_dir(world);
     std::fs::create_dir_all(&registry).expect("failed to create registry dir");
-    let manifest = runtime_manifest_json(key, family, PLANTED_VERSION, &install_root);
+    let manifest = runtime_manifest_json(key, family, version, &install_root);
     std::fs::write(registry.join(format!("{key}.json")), manifest)
         .expect("failed to write runtime manifest");
     install_root
@@ -215,7 +217,7 @@ const ADOPTED_VERSION: &str = "7.13.0";
 /// planted rather than adopted because adopting needs a real ROCm SDK
 /// environment to probe.
 fn plant_adopted_runtime(world: &E2eWorld) {
-    let install_root = plant_runtime(world, ADOPTED_KEY, "gfx1100");
+    let install_root = plant_runtime(world, ADOPTED_KEY, "gfx1100", PLANTED_VERSION);
     let manifest_path = registry_dir(world).join(format!("{ADOPTED_KEY}.json"));
     let mut manifest: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(&manifest_path).expect("failed to read planted manifest"),
@@ -460,14 +462,14 @@ fn write_import_manifest(world: &E2eWorld) -> PathBuf {
 
 #[given("two registered runtimes and none active")]
 async fn two_runtimes(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
 }
 
 #[given("two registered runtimes with the second active after the first")]
 async fn two_runtimes_second_active(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
     // Activate first, then second, so `previous_runtime_key` records the first —
     // the state rollback must return to.
     crate::run_rocm_ok(world, &["runtimes", "activate", FIRST_KEY]);
@@ -537,8 +539,8 @@ async fn config_names_unregistered_runtime(world: &mut E2eWorld) {
 #[given("two registered runtimes whose keys differ only in letter case")]
 async fn two_case_twin_runtimes(world: &mut E2eWorld) {
     // Distinct families only so each twin gets its own install root.
-    plant_runtime(world, LOWER_TWIN_KEY, "gfx942");
-    plant_runtime(world, UPPER_TWIN_KEY, "gfx1100");
+    plant_runtime(world, LOWER_TWIN_KEY, "gfx942", PLANTED_VERSION);
+    plant_runtime(world, UPPER_TWIN_KEY, "gfx1100", PLANTED_VERSION);
 
     // The two keys are two registry files only on a case-sensitive filesystem.
     // `@requires-case-sensitive-fs` skips hosts whose temp root folds case, so
@@ -565,8 +567,8 @@ async fn two_case_twin_runtimes(world: &mut E2eWorld) {
 
 #[given("two registered runtimes and a local server recorded on the first")]
 async fn two_runtimes_and_service_on_first(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
     // Planted BEFORE either activation, so the same record covers both halves of
     // the scenario: while the first runtime is the one being activated the
     // server is on it (nothing left behind), and activating the second leaves it
@@ -576,8 +578,8 @@ async fn two_runtimes_and_service_on_first(world: &mut E2eWorld) {
 
 #[given("two registered runtimes and a publicly bound local server recorded on the first")]
 async fn two_runtimes_and_public_service_on_first(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
     // `0.0.0.0` with no endpoint key file planted is the whole setup. Restarting
     // a public bind that has no key is refused before the stop, so the
     // activation's restart fails while the server is left up on the first
@@ -587,8 +589,8 @@ async fn two_runtimes_and_public_service_on_first(world: &mut E2eWorld) {
 
 #[given("two registered runtimes and a local server recording no runtime")]
 async fn two_runtimes_and_service_without_runtime(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
     // `runtime_id: None` is the whole setup — a record that predates runtime
     // pinning and so says nothing about which runtime its server loaded.
     write_service_record_with(
@@ -645,7 +647,7 @@ async fn services_cannot_be_read(world: &mut E2eWorld) {
 
 #[given("a registered read-only runtime")]
 async fn one_readonly_runtime(world: &mut E2eWorld) {
-    let install_root = plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
+    let install_root = plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
     // Stash the install_root path so the uninstall scenario can assert it survives.
     world.model_name = Some(install_root.to_string_lossy().into_owned());
 }
@@ -662,7 +664,7 @@ async fn registered_nightly_exact_target_runtime(world: &mut E2eWorld) {
 /// the listing must not make.
 #[given("a registered runtime installed before its source layout and GPU target were recorded")]
 async fn registered_runtime_without_recorded_provenance(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, "gfx942");
+    plant_runtime(world, FIRST_KEY, "gfx942", PLANTED_VERSION);
 }
 
 #[given("a registered runtime adopted from an environment ROCm CLI did not install")]
@@ -754,24 +756,10 @@ async fn host_that_is_not_wsl2(world: &mut E2eWorld) {
     std::fs::create_dir_all(simulated_host_root(world)).expect("failed to create the host root");
 }
 
-fn plant_runtime_version(world: &E2eWorld, key: &str, family: &str, version: &str) {
-    let install_root = planted_install_root(world, family);
-    std::fs::create_dir_all(&install_root).expect("failed to create install root");
-    std::fs::write(install_root.join("payload.txt"), "payload")
-        .expect("failed to write runtime payload");
-    let registry = registry_dir(world);
-    std::fs::create_dir_all(&registry).expect("failed to create registry dir");
-    std::fs::write(
-        registry.join(format!("{key}.json")),
-        runtime_manifest_json(key, family, version, &install_root),
-    )
-    .expect("failed to write runtime manifest");
-}
-
 #[given("a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime")]
 async fn slow_and_good_sdk_runtimes(world: &mut E2eWorld) {
-    plant_runtime_version(world, SLOW_SDK_KEY, SLOW_SDK_FAMILY, SLOW_SDK_VERSION);
-    plant_runtime_version(world, GOOD_SDK_KEY, GOOD_SDK_FAMILY, GOOD_SDK_VERSION);
+    plant_runtime(world, SLOW_SDK_KEY, SLOW_SDK_FAMILY, SLOW_SDK_VERSION);
+    plant_runtime(world, GOOD_SDK_KEY, GOOD_SDK_FAMILY, GOOD_SDK_VERSION);
 }
 
 #[when("the user activates the ROCm SDK 10.2.0 runtime")]
