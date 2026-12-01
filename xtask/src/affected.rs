@@ -675,8 +675,10 @@ mod tests {
     /// A graph with the crates whose tests read docs and skills from outside
     /// their own directory, and a leaf that reads nothing. `rocm-core` is one of
     /// them, for `README.md` alone, and has to exist here: a declared reader the
-    /// graph does not know widens the selection to the whole workspace, which
-    /// would pass this test for the wrong reason.
+    /// graph does not know widens the selection to the whole workspace, so
+    /// leaving it out would fail these tests against `Selection::Workspace`
+    /// instead of the package set they name -- a confusing failure about this
+    /// fixture rather than about the behaviour under test.
     fn reader_graph() -> Graph {
         let crate_dirs = vec![
             ("rocm".to_string(), "apps/rocm".to_string()),

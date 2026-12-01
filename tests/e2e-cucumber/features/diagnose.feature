@@ -1511,10 +1511,10 @@ Feature: Diagnosing failures and listing fixes
     And the CLI offers a consistent pair sized to installed RAM, needing sudo and a reboot
     And the BIOS carve-out is given as advice rather than as a command to run
 
-  # The other direction, and the reason diagnose-94 means anything: the same
+  # The other direction, and the reason diagnose-95 means anything: the same
   # planted machine with a page limit that covers its aperture, and the same
   # clean kernel log, is correctly configured. An entry that fired on the mere
-  # presence of the parameters would pass diagnose-94 and fail here.
+  # presence of the parameters would pass diagnose-95 and fail here.
   @id:diagnose-apu-agreeing-limits-are-not-a-fault @requires-os:linux
   Scenario: diagnose-96 - An integrated GPU whose two limits agree is not told to change them
     Given an integrated-GPU machine whose GTT aperture and TTM page limit agree
@@ -1545,12 +1545,16 @@ Feature: Diagnosing failures and listing fixes
   # to require. Naming the repository now answers for every quantization in it.
   #
   # The projector is the control: a repository's mmproj file is a GGUF, is not a
-  # language model, and must neither be sized nor fetched. The weights assertion
-  # is the other one: the three files are declared at three sizes, so three rows
-  # carrying three different weight figures is what shows a header was read per
-  # file rather than one header's figures repeated -- which is the design
-  # decision behind the whole feature, and the one a shortcut would break
-  # invisibly.
+  # language model, and must neither be sized nor fetched. The request count is
+  # the other one, and it is what pins the design decision behind the whole
+  # feature: one header request per quantization, counted by the hub itself, is
+  # what shows a header was read per file rather than one header's figures
+  # repeated. The weights assertion beside it is a weaker claim deliberately --
+  # the hub serves one fixture for every range request, so all three headers are
+  # identical and each row's weights are its own declared length less that
+  # shared offset. Three different figures therefore follow from three declared
+  # sizes whether or not a header was fetched per file, which is exactly why the
+  # connection count and not the figures is the proof a shortcut would break.
   @id:diagnose-a-bare-repository-answers-for-every-quantization
   Scenario: diagnose-98 - A repository named without a quantization is answered for every quantization it publishes
     Given a Hugging Face repository publishing three quantizations and a multimodal projector

@@ -137,10 +137,12 @@ that were ignored.
   `quantization` (the label read off that name, null when the name carries
   none) and `size_bytes`. A row the command did not reach says so and is never
   filled in from another quantization's header, so treat a `not_estimated` row
-  as unknown rather than as one that does not fit. The rows carry each
-  quantization's total and not the parts behind it: asking about one by name
-  (`owner/repo:QUANT`) is what produces the full `estimate` for it, which is
-  what `model.fix` offers.
+  as unknown rather than as one that does not fit. An `estimated` row carries
+  the whole breakdown in `--json`, the same `estimate` fields a single named
+  file gets, so do not re-run the command for parts this answer already holds.
+  It is the *text* report that prints only each row's total; `model.fix` points
+  at `owner/repo:QUANT` for a reader of that table, not because the JSON is
+  missing anything.
 
 ### `rocm fix [<id>] [--yes] [--dry-run] [--device-index N] [--json]`
 

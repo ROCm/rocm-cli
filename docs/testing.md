@@ -1209,9 +1209,11 @@ file, the workspace root manifest, `clippy.toml`, CI config, or a doc an xtask t
 directory adds `xtask`, which holds the proptest seed guard and which no other
 crate depends on. The selection is then widened by the files tests read from outside their crate
 (`CROSS_CRATE_READS`, described under [Pre-push hook scope](#pre-push-hook-scope)):
-any Rust file adds `xtask`, and `README.md`, `docs/` and `skills/` add `rocm` and
-`xtask`, so a pull request that edits only a doc still runs the tests that read
-it. On `main` and in the merge queue the full workspace always runs.
+any Rust file adds `xtask`, `docs/` and `skills/` add `rocm` and `xtask`, and
+`README.md` adds `rocm`, `rocm-core` and `xtask` (`rocm-core` holds the
+quantization cap the README prints), so a pull request that edits only a doc
+still runs the tests that read it. On `main` and in the merge queue the full
+workspace always runs.
 
 Before any of that, the `changes` job decides which jobs run at all. It sorts
 the changed files into path categories (`rust`, `heavy`, `lint`, `tpn`, `docs`,
@@ -1244,9 +1246,12 @@ pushed (`PRE_COMMIT_FROM_REF..PRE_COMMIT_TO_REF`, the commits the remote does no
 
 The directory-based selection cannot see a crate's tests reading a file from outside the crate,
 so the selection is widened, in the hook and in CI's `test` job alike: any Rust file also selects
-`xtask` (its contract tests scan every source file), `README.md`, `docs/` and `skills/` also select
+`xtask` (its contract tests scan every source file), `docs/` and `skills/` also select
 `rocm` and `xtask` (the advised-commands test reads them and `rocm` compiles in the assistant
-skill), `skills/rocm-doctor/` also selects `e2e-cucumber` (its `skill_reference` test parses the
+skill), `README.md` also selects those two and `rocm-core`
+(`the_readme_spells_the_probe_cap_as_the_constant_sets_it` holds the README's
+quantization-cap figure to `MAX_PROBED_QUANTIZATIONS`),
+`skills/rocm-doctor/` also selects `e2e-cucumber` (its `skill_reference` test parses the
 skill's catalog table; CI runs that test in the `test` job's `cargo nextest` over the selection
 and in the `windows-debug` job's `cargo test --workspace --all-targets`, whose steps run when the
 `heavy` category matches, as every `skills/` change does, while the hook's `test`
@@ -7044,8 +7049,12 @@ Scenarios `diagnose-56` and `diagnose-98` to `diagnose-100` cover the repository
 answer, against a stand-in hub that serves a listing and range requests over the
 same tiny GGUF fixture and counts every connection: a bare `owner/repo` sized at
 the `--context-size` given (`diagnose-56`), one row per quantization smallest
-first with the projector left out and three different weight figures showing a
-header was read per file (`diagnose-98`), a repository of fifteen quantizations
+first with the projector left out, and one header request per quantization —
+the hub's own connection count, which is what shows a header was read per file
+rather than one header's figures repeated (`diagnose-98`); the three differing
+weight figures asserted alongside it show each row is sized from its own file's
+length, which a shared header would also satisfy, so they are not that proof.
+A repository of fifteen quantizations
 whose rows past the cap say why they were not read while the connection count
 shows the requests stopped (`diagnose-99`), and a repository holding only a
 projector, answered from the file list alone (`diagnose-100`).
@@ -7064,7 +7073,7 @@ reason `diagnose-81` is — the seam the card is planted through re-roots Linux
 paths only — and otherwise ungated, so the blocking mock lane runs it.
 
 ```bash
-cargo xtask e2e -- -n '(diagnose-49|diagnose-5[0-7]|diagnose-9[7-9]|diagnose-101)'
+cargo xtask e2e -- -n '(diagnose-49|diagnose-5[0-7]|diagnose-9[8-9]|diagnose-10[01])'
 ```
 
 ## Doctor Report Preflight
