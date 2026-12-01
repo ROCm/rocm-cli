@@ -17,7 +17,11 @@
 #   2. Otherwise, the FIRST matching condition below marks it expected-fail
 #      (xfail); a scenario that then PASSES is an XPASS — a stale entry to be
 #      removed, UNLESS the row is `flaky = true`, which tolerates either result
-#      while the bug stays open (see the grammar below).
+#      while the bug stays open (see the grammar below). One exception: a row
+#      keyed on `effective_engine` is passed over for a scenario that starts a
+#      model server without @requires-gpu on a host whose background model the
+#      mock backs (no usable GPU, or the lane's engine not applicable): the real
+#      engine never runs there, so the row could only go stale.
 #   3. No matching condition → expected-pass.
 #
 # Condition predicate grammar (deliberately tiny):
@@ -248,7 +252,8 @@ serve_timeout_secs = 600
 # `@requires-bare-metal` and `@requires-engine:lemonade`, so on Linux it only runs
 # where lemonade is the effective engine, as on the rows above. The cause is not
 # established; the failure now carries `lemonade backends`, the pin file, the
-# ROCm build version files and the install log (ROCMAI-1318). Not `flaky`: it is
+# ROCm build version files, the install log, the `bin/llamacpp` directory tree and
+# the engine's `.rocm-cli-*.json` records (ROCMAI-1318). Not `flaky`: it is
 # deterministic, so a pass is a stale row to delete.
 [["runtime-lemonade-backend-alignment-failure-remembered"]]
 when = { effective_engine = "lemonade", os = "linux" }
