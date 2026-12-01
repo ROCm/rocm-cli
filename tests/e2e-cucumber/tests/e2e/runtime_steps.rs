@@ -127,6 +127,13 @@ async fn setup_active_runtime(world: &mut E2eWorld) {
     if !e2e_cucumber::capability::host_capability().has_amd_gpu {
         return;
     }
+    // This branches on the GPU, not on `backs_background_model_with_mock`, on
+    // purpose: where the mock backs the model only because the engine is not
+    // applicable (`engine_not_applicable`), the host has a GPU and the shared
+    // tree already holds a runtime. That field is read from the marker
+    // `ensure_default_engine` (xtask/src/e2e_prewarm.rs) leaves in
+    // `E2E_SHARED_RUNTIMES_DIR`, and the pre-warm reaches it with the runtime
+    // installed or reused, so the `install sdk` branch below is not taken.
     // This precondition only needs *a* runtime present — it does not assert a
     // clean slate — so opt into the shared runtimes tree: the first scenario to
     // hit an empty shared tree installs once, and every later scenario finds the
@@ -181,23 +188,33 @@ async fn setup_runtime_with_engine(world: &mut E2eWorld) {
     assert_engine_ready(world);
 }
 
-/// Point a pre-warmed shared tree at its canonical runtime when nothing is
-/// active yet.
+/// Point this scenario at the runtime a pre-warmed shared tree pins when
+/// nothing is active yet.
 ///
 /// The pre-warm activates what it installs, but the marker lives in the shared
 /// tree while `active_runtime_key` is read per scenario, and a repaired tree
 /// holds a superseded runtime beside its replacement. Left unset, the CLI
 /// refuses to auto-select from more than one runtime and every serve behind this
 /// precondition fails for a reason that names none of this.
+///
+/// Which runtime is `runtime_key_when_unset`'s call: the one the tree's
+/// `active.json` marker pins while the registry still holds it, and only when the
+/// tree names none, the newest canonical wheel runtime in `rocm runtimes list`.
+/// The marker comes first because `rocm runtimes activate` rewrites the shared
+/// `active.json` (for a symlinked scenario that marker is the shared one, see the
+/// doc of `E2eWorld::activate_shared_runtime`), so activating the newest installed
+/// runtime would move a release `n-2` leg pinned to 7.14.1 onto a newer SDK for
+/// every scenario after it (rocm-cli#1131).
 fn activate_shared_runtime_if_unset(world: &mut E2eWorld, runtimes: &str) {
     if !runtimes.contains("active_runtime_key: <unset>") {
         return;
     }
-    let runtime_key = e2e_cucumber::capability::canonical_wheel_runtime_key(runtimes)
-        .unwrap_or_else(|| {
-            panic!("shared runtime tree has no canonical wheel runtime:\n{runtimes}")
-        })
-        .to_owned();
+    let shared = crate::shared_runtimes_dir();
+    let runtime_key =
+        e2e_cucumber::shared_runtime::runtime_key_when_unset(shared.as_deref(), runtimes)
+            .unwrap_or_else(|| {
+                panic!("shared runtime tree has no canonical wheel runtime:\n{runtimes}")
+            });
     crate::run_rocm_ok(world, &["runtimes", "activate", &runtime_key]);
 }
 
