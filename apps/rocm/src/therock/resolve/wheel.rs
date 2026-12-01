@@ -3144,9 +3144,9 @@ sdk install
         }
     }
 
-    /// The three failures a different release can clear are raised as the
-    /// marker, each recording the release it tried where there was one, and
-    /// each keeping its own message.
+    /// Every failure a different release can clear is raised as the marker,
+    /// recording the release it tried where there was one and keeping its own
+    /// message.
     #[test]
     fn the_version_clearable_failures_are_marked_and_the_rest_are_not() {
         // No torchaudio for this release on this platform.

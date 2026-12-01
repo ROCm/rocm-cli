@@ -1085,6 +1085,10 @@ mod tests {
             "legacy_rocm_status=not_detected",
             "[\"model\"]",
             "--build-date",
+            // Wording pin: a line pin selecting the newest stable release of
+            // its line is proven by `two_component_version_pin_routes_and_matches_its_release_line`
+            // in `therock/source.rs` and scenario therock-next-24.
+            "a release line such as 10.1 for its newest stable release",
             "always let the user choose the install folder",
             "--prefix",
             "do not invent a hidden default folder",

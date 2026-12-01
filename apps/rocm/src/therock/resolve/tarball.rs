@@ -8,10 +8,11 @@
 //! this request can install (`select_tarball_candidate`, `tarball_family_token`),
 //! and tying that to the resolved family and source (`resolve_tarball_artifact`).
 //!
-//! Builds on `fetch`, `family`, `source` and `version`. The one item it reads
-//! from `therock.rs` is the platform token it matches archive names against,
-//! `platform_tarball_token`, which stays there for good with the other keys and
-//! roots helpers.
+//! Builds on `fetch`, `family`, `source`, `version` and `next_hint`, whose hint
+//! `tarball_resolution_failure_context` appends when no archive matches. The
+//! one item it reads from `therock.rs` is the platform token it matches archive
+//! names against, `platform_tarball_token`, which stays there for good with the
+//! other keys and roots helpers.
 
 use super::super::family::{family_resolution_hint, resolve_family};
 use super::super::fetch::download_text_cached;

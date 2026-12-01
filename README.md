@@ -571,14 +571,13 @@ Without `--version`, `rocm install sdk` installs the newest stable release
 from `stable.repo.amd.com`, and `--channel nightly` installs the
 newest nightly build from `nightly.repo.amd.com`. Earlier releases stay
 installable by pinning them: `--version 7.14.1` installs the ROCm 7.14.1 release,
-`--version 7.14` the newest release in the 7.14 line,
 and `--channel nightly --build-date 2026-08-19` installs a nightly from before
 the nightly channel moved on 2026-08-23. If ROCm CLI can't tell which exact GPU
 architecture this computer has, or you want a different one, also add `--family` with the
 raw `gfx` code from `rocm examine`. For example: `--family gfx1200`.
-A `major.minor` pin such as `--version 10.1` selects the newest stable release in
-that line (for example `10.1.0`); a `major.minor.patch` pin such as
-`--version 10.1.0` stays exact.
+A `major.minor` pin such as `--version 7.14` or `--version 10.1` selects the
+newest stable release in that line (for example `10.1.0`); a `major.minor.patch`
+pin such as `--version 10.1.0` stays exact.
 
 On WSL, wheel runtime installs and updates (`rocm install sdk`,
 `rocm update --apply`) also link `librocdxg.so` to the runtime's own
@@ -1101,9 +1100,10 @@ interpreter of your own) and `ROCM_CLI_MANAGED_PYTHON_VERSION` (the version
 ROCm CLI prepares itself) must name a Python the install accepts.
 
 If you see Python 3.14 without asking for it, the install resolved to ROCm 10
-or newer. That happens with `--version 10.x.y`, and also with no `--version` at
-all, because the newest build of both channels is ROCm 10 or newer. The install
-prints which Python it chose, and `--dry-run` shows it without changing anything.
+or newer. That happens with `--version 10.x.y` or a release line such as
+`--version 10.1`, and also with no `--version` at all, because the newest build
+of both channels is ROCm 10 or newer. The install prints which Python it chose,
+and `--dry-run` shows it without changing anything.
 
 #### ROCm 10 and newer
 

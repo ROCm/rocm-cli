@@ -1649,7 +1649,8 @@ any (for a wheel, only those that publish torch, torchvision and torchaudio for
 this Python and platform), and suggests the newest of them, never the release that just failed and never
 `--channel nightly`. An install is told which `--version`/`--family` to re-run
 with. `rocm update`, which has neither flag, is given a whole
-`rocm install sdk` command with the runtime's `--format` and `--devel`. Any
+`rocm install sdk` command with the runtime's `--format` and, for a `--devel`
+runtime, `--devel`. Any
 other failure, such as an unknown device target, a `uv` that could not be
 fetched or an unreachable index, suggests no version, because no release can
 clear it. A nightly request that fails on the ROCm 10 layout gets no

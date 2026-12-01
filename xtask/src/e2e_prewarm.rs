@@ -657,8 +657,9 @@ fn key_contains_delimited_token(key: &str, token: &str) -> bool {
 /// Bring the shared pre-warm tree at `prewarm_dir` to the runtime state the
 /// `channel` requires, keeping `keep` recent installs per channel/format/family.
 ///
-/// `version`/`build_date` pin the SDK to an exact TheRock package instead of
-/// the channel's latest; the CLI's own `--version`/`--build-date` flags are
+/// `version`/`build_date` pin the SDK instead of tracking the channel's latest
+/// (`version` an exact release or a `major.minor` release line, as
+/// `rocm install sdk --version` reads it); the CLI's own `--version`/`--build-date` flags are
 /// mutually exclusive (enforced by clap at the `xtask` command layer), so at
 /// most one of these is ever `Some`.
 pub fn run(
