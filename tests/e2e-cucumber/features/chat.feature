@@ -372,6 +372,17 @@ Feature: Chat and endpoint detection
     And the CLI offers a chat command for that model without --tools and says why
     And the served model never received the prompt
 
+  # A `--model` no ready server serves used to read as a missing server too.
+  # The error now lists what is ready. Runs on mock (no GPU).
+  @id:chat-local-unserved-model-lists-ready-servers
+  Scenario: chat-29 - Naming a model no ready server serves lists the servers that are ready
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt through the CLI naming a model no server serves
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says no ready server serves that model and lists the ready one
+    And the served model never received the prompt
+
   # `--tools` uses the built-in assistant even when `--model` names a ready
   # server, so the request fails; the message must say so rather than tell a
   # user who passed `--model` that they passed none. Runs on mock (no GPU).
@@ -383,15 +394,4 @@ Feature: Chat and endpoint detection
     Then the CLI fails and nothing is printed to standard output
     And the CLI says --tools uses only the built-in assistant, not that no model was given
     And the CLI offers a chat command for that model without --tools and says why
-    And the served model never received the prompt
-
-  # A `--model` no ready server serves used to read as a missing server too.
-  # The error now lists what is ready. Runs on mock (no GPU).
-  @id:chat-local-unserved-model-lists-ready-servers
-  Scenario: chat-29 - Naming a model no ready server serves lists the servers that are ready
-    Given a model is being served
-    And the model is registered with the CLI
-    When the user sends a one-shot chat prompt through the CLI naming a model no server serves
-    Then the CLI fails and nothing is printed to standard output
-    And the CLI says no ready server serves that model and lists the ready one
     And the served model never received the prompt
