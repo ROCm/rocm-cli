@@ -61,6 +61,15 @@ filesystem: a bind mount is enough to trigger the fallback even when both paths
 resolve to one underlying filesystem. Making `--prefix` do this automatically is
 tracked separately.
 
+The Python interpreters `uv python install` fetches live at `<data-dir>\python`, so
+an isolated data dir is self-contained and deleting it removes them. An ambient
+`UV_PYTHON_INSTALL_DIR` is honoured instead. Nothing in `rocm uninstall` looks for
+it (unlike the `uv` and Hugging Face caches, which its review names), so that
+directory is removed, without a warning, only if it happens to sit inside a folder
+being removed.
+Interpreters installed before this change stay where they were and keep serving
+the installs that use them; they are not migrated or cleaned up.
+
 ## 1. First-Time Setup
 
 Start rocm-cli:
@@ -624,6 +633,33 @@ folder run `rocm engines install lemonade --yes`. Expected result:
   warns that only 2.0 GiB is free for a backend of up to about 4.4 GiB and
   carries on: Lemonade picks the backend after this point and a smaller one may
   fit. (Stop it before the download if you do not want one.)
+
+To check that Lemonade uses the active ROCm SDK instead of downloading a ROCm
+runtime of its own (a GPU host where Lemonade selects `llamacpp:rocm`, with a
+release SDK active that Lemonade's backend is built for, such as 10.1.x against
+the pin in `resources/backend_versions.json`), run
+`rocm engines install lemonade --yes` in a fresh data folder. Expected result:
+
+- The install notice has a line `The active ROCm SDK (<version>) is offered to
+  Lemonade as its ROCm runtime.`
+- Lemonade's backend install shows `[1/1]` with the llama.cpp archive only, no
+  `[2/2]` ROCm runtime step, and `<runtime>/bin` holds `llamacpp` and no
+  `therock` or `therock-wheels` folder.
+- On Linux, `<data>/engines/lemonade/sdk-root/<name>/lib/libamdhip64.so` links to
+  the SDK's `libamdhip64.so.<N>`, and `.info/version` holds the SDK's version.
+- `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` is ready on
+  the GPU, and `/proc/<llama-server pid>/maps` (Linux) names
+  `libamdhip64`, `libhipblas` and `librocblas` from the SDK, not from the
+  Lemonade tree. `Qwen3.5-0.8B-GGUF` serves through the router route the same way.
+- With an SDK of another `major.minor` version (for example 10.2.0 against a 10.1
+  pin that cannot be aligned), the notice says the same, but the backend install
+  shows a `[2/2] ROCm runtime` step: Lemonade downloaded its own.
+- On Windows, the same install shows `[1/1]`. The `lemond` that `rocm serve`
+  starts afterwards is deliberately not given `ROCM_PATH` or the SDK's `PATH`
+  entries (the Environment tab of Process Explorer's properties for
+  `lemond.exe` shows the parent's values, not the SDK's `_rocm_sdk_core`
+  folder), and `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` loads
+  the model.
 
 To check the refusal of a Linux or WSL host too old for the pinned Lemonade
 server (no download needed): the pinned build needs glibc 2.38 and OpenSSL 3
@@ -3016,3 +3052,24 @@ ROCM_CLI_CACHE_DIR=$SANDBOX/rocm-cache/ \
 
 Expected result: exit 0, `removed cache <sandbox>/rocm-cache`, the link is
 gone, and `real-cache/keep` is still there.
+
+## 22. vLLM SDK 10.1 Retained Stack
+
+On a Linux or WSL host with a supported AMD GPU and an installed ROCm 10.1
+wheel runtime, record that runtime's exact `torch`, `torchvision`, and
+`torchaudio` versions before reinstalling vLLM. Run
+`rocm engines install vllm --runtime-id <runtime_key> --yes --reinstall`.
+Verify the three versions remain unchanged, retain their `+rocm10.1` local
+tags, and are realigned from the wheel index recorded in the runtime manifest
+rather than rediscovered by series. The selection is implemented by
+`torch_stack_pins` and `torch_index_url_for` in
+[install.rs](../engines/vllm/src/install.rs).
+
+If the companion index resolves a wheel tagged for another ROCm line and
+serves the same release as a plain wheel, check that the recovery warning
+names the original pin and strict `===` replacement and the installed
+companion has the plain version. If the plain wheel is absent, expect refusal
+before package installation. Finally, serve a small model with vLLM on that
+runtime and confirm GPU inference succeeds. The offline checks are described
+in [testing.md](testing.md#offline-vllm-companion-recovery); they do not replace
+this live GPU acceptance check.
