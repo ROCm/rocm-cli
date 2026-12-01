@@ -849,6 +849,63 @@ async fn slow_sdk_is_active(world: &mut E2eWorld) {
     assert_eq!(active_runtime_key(world), SLOW_SDK_KEY);
 }
 
+#[given("the ROCm SDK 10.2.0 runtime is active")]
+async fn slow_sdk_is_made_active(world: &mut E2eWorld) {
+    crate::run_rocm_ok(world, &["runtimes", "activate", SLOW_SDK_KEY]);
+}
+
+/// `serving_steps.rs`'s "the user serves a model with Lemonade", on the simulated
+/// host: the same command, with the host root the advisory reads WSL2 from.
+#[when("the user serves a model with Lemonade on that host")]
+async fn serve_with_lemonade_on_simulated_host(world: &mut E2eWorld) {
+    push_simulated_host_root(world);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            "Qwen3-0.6B-GGUF",
+            "--engine",
+            "lemonade",
+            "--managed",
+        ],
+    );
+    record(world, stdout, stderr, rc);
+}
+
+#[then(
+    "the serve plan names the ROCm SDK 10.2.0 runtime and stderr warns that model loading can be slow on WSL2"
+)]
+async fn serve_warns_about_slow_sdk(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    // The scripted engine death is the way the serve ends; a serve that stopped
+    // earlier (no hooks build, a pre-flight) never reached the warning either.
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "the scripted engine death must fail the serve:\n{}",
+        combined(world)
+    );
+    assert!(
+        stdout.contains(&format!("runtime_id: {SLOW_SDK_KEY}")),
+        "the serve must have resolved the 10.2.0 runtime, got:\n{}",
+        combined(world)
+    );
+    let warning = stderr
+        .lines()
+        .find(|line| line.starts_with(SLOW_SDK_ADVISORY))
+        .unwrap_or_else(|| panic!("no slow-SDK warning on stderr:\n{}", combined(world)));
+    assert!(
+        warning.contains("rocm install sdk --version 10.1.0")
+            && warning.contains("rocm runtimes activate <runtime_key>"),
+        "the warning names the way out: {warning}"
+    );
+    assert!(
+        !stdout.contains(SLOW_SDK_ADVISORY),
+        "the warning belongs on stderr, not in the plan:\n{stdout}"
+    );
+}
+
 #[then("the activation succeeds without that warning")]
 async fn activation_has_no_slow_sdk_warning(world: &mut E2eWorld) {
     let out = ok_output(world);

@@ -1993,7 +1993,10 @@ server instead (an already-serving one is reported at once). Watch the download 
 `--no-smoke-test` skips the post-startup inference probe.
 A Lemonade `llama-server` started directly is stopped once it exits (reported at
 once), after 5 minutes without new log output, or after 30 minutes, and the
-failure quotes the end of its log.
+failure quotes the end of its log. A model Lemonade loads through its router (see
+[Choosing the model form](#choosing-the-model-form)) has no such stop in the
+engine; the interactive wait still gives up after 5 minutes of silence while
+loading, and leaves that server running.
 
 #### Choosing the model form
 

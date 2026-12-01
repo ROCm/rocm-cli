@@ -477,12 +477,12 @@ Feature: Runtime lifecycle state machine
   # test host root), so the scenario holds on a machine that is not WSL2 and on
   # one that is. The same warning is printed by `rocm runtimes rollback`
   # (runtime-lifecycle-35 below), `rocm update --apply --activate`,
-  # `rocm install sdk` and a Lemonade `rocm serve`. The last three cannot run on the
-  # mock lane without a download or a GPU, so their wiring is covered by unit tests
-  # (the planted-manifest lookup in apps/rocm/src/runtime_advisory.rs, the
-  # activation step of the update in apps/rocm/src/update_cmd.rs and the finalized
-  # install report in apps/rocm/src/runtime_install_finalize.rs); the
-  # `rocm serve` call site itself is one line with no scenario or unit test of its own.
+  # `rocm install sdk` and a Lemonade `rocm serve` (runtime-lifecycle-36 below).
+  # The update and the install cannot run on the mock lane without a download, so
+  # their wiring is covered by unit tests (the planted-manifest lookup in
+  # apps/rocm/src/runtime_advisory.rs, the activation step of the update in
+  # apps/rocm/src/update_cmd.rs and the finalized install report in
+  # apps/rocm/src/runtime_install_finalize.rs).
   @id:runtime-lifecycle-activate-warns-about-slow-sdk-on-wsl @requires-os:linux
   Scenario: runtime-lifecycle-33 - Activating ROCm SDK 10.2.0 on WSL2 warns that loading a model can be slow, and activating 10.1.0 ends the warning
     Given a WSL2 host
@@ -513,3 +513,17 @@ Feature: Runtime lifecycle state machine
     When the user rolls back on that host
     Then the rollback succeeds and warns that model loading can be slow on WSL2 and names ROCm SDK 10.1.0
     And the ROCm SDK 10.2.0 runtime is the active runtime
+
+  # The serve is the command a user is staring at while a slow load runs, so it
+  # warns too. The mock lane cannot load a model, but it can reach the engine
+  # launch: the engine is scripted to die at startup, and the warning is printed
+  # before that launch. The warning has to be about the runtime the serve resolved
+  # (the plan names it) and has to go to stderr, which leaves stdout the plan.
+  @id:runtime-lifecycle-serve-warns-about-slow-sdk-on-wsl @requires-os:linux
+  Scenario: runtime-lifecycle-36 - Serving with Lemonade on ROCm SDK 10.2.0 on WSL2 warns on stderr that loading a model can be slow
+    Given a WSL2 host
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    And the ROCm SDK 10.2.0 runtime is active
+    And the managed engine dies during startup
+    When the user serves a model with Lemonade on that host
+    Then the serve plan names the ROCm SDK 10.2.0 runtime and stderr warns that model loading can be slow on WSL2

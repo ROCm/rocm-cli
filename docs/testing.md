@@ -2317,22 +2317,36 @@ same activation on a host that is not WSL2 and expects none;
 `@id:runtime-lifecycle-rollback-warns-about-slow-sdk-on-wsl` (`runtime-lifecycle-35`)
 activates the 10.2.0 runtime and then the 10.1.0 one, runs `rocm runtimes rollback`
 on the simulated WSL2 host, expects the warning, and expects the 10.2.0 runtime to
-be the active one again. `rocm update --apply --activate`, `rocm install sdk` and
-`rocm serve` cannot run on the mock lane (the first two install from a download,
-which no scenario here can stand in for, and every update scenario is a
-`--dry-run`), so the advisory's text and the versions, hosts and serve engines it
+be the active one again;
+`@id:runtime-lifecycle-serve-warns-about-slow-sdk-on-wsl` (`runtime-lifecycle-36`)
+runs `rocm serve --engine lemonade` on that host with the 10.2.0 runtime active and
+the managed engine scripted to die at startup (the mock lane has no GPU), expects
+the serve plan on stdout to name the 10.2.0 runtime, and expects the warning on
+stderr and not in the plan. The warning is printed before the engine launches, so
+the scripted death does not hide it. `rocm update --apply --activate` and
+`rocm install sdk` cannot run on the mock lane (they install from a download, which
+no scenario here can stand in for, and every update scenario here stops short of a
+real `--apply`), so the advisory's text and the versions, hosts and serve engines it
 applies to are pinned by
 [runtime_advisory.rs](../apps/rocm/src/runtime_advisory.rs)'s unit tests (including
-the lookup from a planted manifest), the update's activation step by
+the lookup from a planted manifest and `advise_serve`'s own output for the runtime
+the serve resolved), the update's activation step by
 `an_update_activation_carries_the_slow_sdk_advisory_on_wsl_only` in
 [update_cmd.rs](../apps/rocm/src/update_cmd.rs) (the advisory is asserted together
 with the runtime that became active), and the install report by
 `a_finalized_slow_sdk_install_report_carries_the_warning_on_wsl` in
-[runtime_install_finalize.rs](../apps/rocm/src/runtime_install_finalize.rs). The
-single `rocm serve` call site is not covered by a test:
+[runtime_install_finalize.rs](../apps/rocm/src/runtime_install_finalize.rs).
+The warning says only that a Lemonade server started directly is stopped on silence,
+because the warning is printed before the serve route is known and the router route
+has no such stop;
+`the_advisory_scopes_the_silence_stop_to_a_directly_started_server` pins that text.
+`runtime-lifecycle-36` is the only test that reaches `serve_cmd.rs`'s call to
+`advise_serve`: deleting that call turns it red, whereas the unit tests drive
+`advise_serve` itself and would stay green. The scenario resolves the runtime
+through the active-runtime marker only:
 
 ```bash
-cargo xtask e2e -- -n 'runtime-lifecycle-3[345] '
+cargo xtask e2e -- -n 'runtime-lifecycle-3[3456] '
 cargo test -p rocm --bin rocm -- runtime_advisory slow_sdk
 ```
 

@@ -747,16 +747,23 @@ fn wait_for_openai_models_ready(
 const READY_FAILURE_LOG_LINE_CHARS: usize = 300;
 
 /// The server log's tail for a readiness failure. The log is untrusted (a server
-/// prints model-file metadata at load), so control characters are dropped and each
-/// line is capped before it reaches a terminal or the service log. Credential
-/// redaction (`redact_log_line` in `apps/rocm/src/serve_progress.rs`) is done where
-/// the CLI shows a log, not here.
+/// prints model-file metadata at load), so each line is reduced to its last
+/// non-blank `\r`-delimited frame (a progress bar redraws one line that way),
+/// stripped of whole terminal escape sequences by
+/// `rocm_core::terminal::strip_terminal_control_sequences`, and capped, before it
+/// reaches a terminal or the service log. Credential redaction (`redact_log_line`
+/// in `apps/rocm/src/serve_progress.rs`) is done where the CLI shows a log, not
+/// here.
 fn quoted_log_tail(log_path: Option<&Path>) -> String {
     summarize_startup_log_tail(log_path, READY_FAILURE_LOG_TAIL_LINES)
         .lines()
         .map(|line| {
-            line.chars()
-                .filter(|c| !c.is_control())
+            let frame = line
+                .rsplit('\r')
+                .find(|part| !part.trim().is_empty())
+                .unwrap_or(line);
+            rocm_core::terminal::strip_terminal_control_sequences(frame)
+                .chars()
                 .take(READY_FAILURE_LOG_LINE_CHARS)
                 .collect::<String>()
         })
@@ -3141,27 +3148,35 @@ mod tests {
         );
     }
 
-    /// A log is untrusted text: control sequences and very long lines do not reach
-    /// the failure message.
+    /// A log is untrusted text: whole escape sequences (not just their control
+    /// byte), earlier `\r` progress frames and very long lines do not reach the
+    /// failure message. The cleaned text is asserted exactly: the old per-character
+    /// filter left `[2J` and `]0;title` behind and kept every progress frame.
     #[test]
     fn a_readiness_failure_quotes_the_log_without_control_sequences() {
         let dir = scratch_dir("direct-quote");
         let log_path = dir.join("serve.log");
         let long = "x".repeat(READY_FAILURE_LOG_LINE_CHARS * 3);
-        fs::write(&log_path, format!("\x1b[2Jevil\x1b]0;title\x07\n{long}\n")).unwrap();
+        fs::write(
+            &log_path,
+            format!(
+                "\x1b[2Jevil\x1b]0;title\x07\nDownloading: 10%\rDownloading: 55%\r\x1b[32mDownloading: 100%\x1b[0m\n{long}\n"
+            ),
+        )
+        .unwrap();
         let quoted = quoted_log_tail(Some(&log_path));
-        assert!(
-            !quoted.contains('\x1b') && !quoted.contains('\x07'),
-            "{quoted:?}"
-        );
-        assert!(quoted.contains("evil"), "{quoted:?}");
-        // The overlong line is cut to exactly the cap and no line is longer.
+        let lines: Vec<&str> = quoted.lines().collect();
+        // The first line is the summary's own header, naming the log's path.
+        assert!(lines[0].contains("serve.log"), "{quoted:?}");
         assert_eq!(
-            quoted.lines().map(|l| l.chars().count()).max(),
-            Some(READY_FAILURE_LOG_LINE_CHARS),
+            lines[1..],
+            [
+                "evil",
+                "Downloading: 100%",
+                &long[..READY_FAILURE_LOG_LINE_CHARS]
+            ],
             "{quoted:?}"
         );
-        assert!(!quoted.contains(&long), "{quoted:?}");
         fs::remove_dir_all(dir).unwrap();
     }
 
