@@ -753,14 +753,30 @@ closing line names the first cause listed.
   different units - `gttsize` counts MiB, `pages_limit` counts 4 KiB pages - so
   a `pages_limit` below `gttsize` x 256 caps the aperture however large
   `gttsize` reads. `rocm diagnose` names that smaller ceiling specifically and
-  offers both parameters sized to installed RAM; the carve-out is a firmware
-  setting, so it is given as advice rather than as a command to run.
+  offers both parameters sized to usable RAM (`MemTotal`, which is already net
+  of the carve-out, and is the same figure the kernel derives its own
+  host-memory ceiling from); the carve-out is a firmware setting, so it is
+  given as advice rather than as a command to run. Below about 8 GiB of usable
+  RAM no pair is offered at all, and the plan says which of two reasons
+  applies: below about 6.4 GiB the refusal is forced, because three quarters of
+  that much RAM is arithmetically above the kernel's own ceiling and would be
+  refused; between 6.4 and 8 GiB the share does fit, but by a fraction of a
+  GiB against a ceiling the kernel recomputes from whatever the carve-out and
+  everything else running leave, so declining is a margin judgement and is
+  described as one. The usable-RAM figure is printed to one decimal, because
+  an 8 GiB board commonly reports something like 7.6 GiB after the firmware
+  carve-out and rounding that to "8" would contradict the 8 GiB floor named in
+  the same sentence.
   `rocm examine --json` shows the values it read as `amdgpu_gttsize_mib`,
   `ttm_pages_limit` and `system_ram_gib`. The same entry reports the kernel's
   own `SVM mapping failed, exceeds resident system memory limit` line when it
   is in the recent kernel log; only a bounded window of that log is read, so
   its absence is reported as "not in the log that was read", never as "this
-  machine has never failed".
+  machine has never failed". It also keys on the driver's other SVM line,
+  `already allocated by SVM`, but weights it lower and words it differently:
+  that one is an address collision with an existing SVM range rather than a
+  refused reservation, so on its own it is corroboration and does not carry
+  the entry to a verdict.
 - `--top` caps how many matches are shown in the human-readable output
   (default 5). `--json` always emits the full, untruncated report.
 - `--distro` diagnoses a WSL distribution from the Windows host instead of

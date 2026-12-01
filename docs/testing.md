@@ -6999,21 +6999,50 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   is obtained by running a command, not by reading a file, so the host-root seam
   cannot supply it. `diagnose-95` plants a `ttm.pages_limit` a third of what
   `amdgpu.gttsize` asks for and requires the smaller ceiling to be named, a
-  consistent pair sized to installed RAM to be offered, and the BIOS carve-out
+  consistent pair sized to usable RAM to be offered, and the BIOS carve-out
   to stay in the notes rather than appear among the commands. `diagnose-96` is
   the negative: the same host with a page limit that covers its aperture gets no
   finding, which is what stops the entry firing on the mere presence of the
   parameters. `diagnose-97` plants the driver's own
   `SVM mapping failed, exceeds resident system memory limit` line, requires it
   to be reported as a cause, then removes it and requires the report to say the
-  recent log was read rather than that the machine never failed. The `kvm_amd`
-  boot lines that also contain "SVM" are in every one of those planted logs, so
-  a detector widened to match the bare word fails
-  `an_svm_mapping_failure_is_kept_and_the_virtualisation_lines_are_not` in
-  [examine/host_env.rs](../crates/rocm-core/src/examine/host_env.rs) and
-  `diagnose-96` here. **No APU runs this entry on real hardware**: no CI lane
-  and no development machine has one whose `gttsize` and `pages_limit` are set,
-  so every check of it is simulated.
+  recent log was read rather than that the machine never failed.
+
+  The `kvm_amd` boot lines that also contain "SVM" are in every one of those
+  planted logs. What they hold is the **line filter** in
+  [examine/host_env.rs](../crates/rocm-core/src/examine/host_env.rs), not the
+  SVM detector: `amdgpu_log_hits` keeps a kernel-log line only when it contains
+  `amdgpu` or `amdkfd`, and that is what excludes `kvm_amd`'s messages about
+  the virtualisation extension. The detector downstream matches the phrase
+  `svm mapping failed`, which those lines never contain, so widening *it*
+  would not admit them; widening the line filter to a bare `svm` would.
+
+  What that widening costs is narrower than it looks, and is worth stating
+  exactly rather than overclaiming. `kvm_amd`'s boot lines would land in
+  `dmesg_amdgpu_tail`, which `rocm examine --json` prints and a problem report
+  carries, so a healthy host's report would carry boot noise. The *verdict*
+  is unaffected: nothing in the SVM phrase list matches those lines, so
+  `an_svm_mapping_failure_is_kept_and_the_virtualisation_lines_are_not` and
+  `diagnose-96` both still pass under that mutation. They pin the phrase gate,
+  not the line filter. An earlier revision of this paragraph said they fail on
+  it; they do not, and a reviewer running the mutation found so.
+
+  `an_svm_failure_survives_a_later_flood_of_unrelated_amdgpu_lines`, alongside
+  it, pins the other half of that selection: the window keeps at most
+  `DMESG_HITS_KEPT` lines, and SVM matches draw on a reserved share of it, so a
+  burst of `ring`/`psp` chatter from a GPU reset cannot evict an older SVM
+  failure and leave the check reporting a clean log.
+
+  **No APU runs this entry on real hardware**: no CI lane and no development
+  machine has one whose `gttsize` and `pages_limit` are set, so every check of
+  it is simulated. In particular the floor below which no aperture is
+  recommended, and the consistent-but-small pair the entry deliberately does
+  not score, are covered only by the unit tests in
+  [diagnose/linux.rs](../crates/rocm-core/src/diagnose/linux.rs)
+  (`a_host_too_small_to_tune_is_told_so_rather_than_given_a_figure` and
+  `a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so`); the
+  planted e2e host has 128 GiB and an inconsistent pair, so it exercises
+  neither.
 
 Scenario `diagnose-51` points `HF_ENDPOINT` at a loopback stand-in that counts
 requests, and shows that `rocm diagnose --report --model owner/repo:QUANT` makes

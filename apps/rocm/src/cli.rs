@@ -115,7 +115,9 @@ pub(crate) enum Command {
     /// is that smaller ceiling the report names. It also reads the amdkfd
     /// `SVM mapping failed` line out of the recent kernel log; only a bounded
     /// window of that log is read, so its absence is reported as such rather
-    /// than as "this machine has never failed".
+    /// than as "this machine has never failed". The driver's other SVM line,
+    /// `already allocated by SVM`, is read too but scored lower and reported
+    /// as the address collision it is rather than as a refused reservation.
     Diagnose {
         /// Raw error text from the user; sharpens keyword scoring. A few failure
         /// modes show only in such text (a vLLM out-of-memory error, for one).

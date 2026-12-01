@@ -40,6 +40,26 @@ pub(crate) const COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED: &str = "Neither opti
 /// for the user to read. The `\$` keeps the anchor literal in sh, bash and fish.
 pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "^($(stat -c %G /dev/kfd 2>/dev/null)|render|video)\$" && ls -l /dev/kfd && rocminfo | head -n 5"#;
 
+/// fix-24's verify line, shared verbatim by this recipe and the `Fix` that
+/// `diagnose/linux.rs`'s `check_24_apu_unified_memory` builds, for the reason
+/// [`RENDER_GROUP_VERIFY`] is: the two copies must not tell the user to check
+/// two different things. `fix-24` is print-only, so the automated same-plan
+/// gate never looks at it, and its `commands` legitimately differ by host RAM
+/// -- sharing this constant is what keeps the one host-independent part of the
+/// plan equal, and nothing else would.
+///
+/// What its exit status checks: that **both** parameters are on the booted
+/// kernel's command line. Two greps joined by `&&`, deliberately not one
+/// `grep -o` with a `\|` alternation -- that form exits 0 when either one is
+/// present, so a GRUB edit that landed only `amdgpu.gttsize` passed a check
+/// whose whole purpose is to prove the pair took. The plan sets both together,
+/// and `check_24_apu_unified_memory` reports "only one of them set" as a fault
+/// of its own, so this has to mean both. `-o` is kept on each so the figures
+/// are printed for the user to read back against what they set.
+/// `\(amd\)\?` covers the `amdttm.pages_limit` spelling the out-of-tree
+/// amdgpu-dkms packages use.
+pub(crate) const APU_UNIFIED_MEMORY_VERIFY: &str = r"grep -o 'amdgpu\.gttsize=[0-9]*' /proc/cmdline && grep -o '\(amd\)\?ttm\.pages_limit=[0-9]*' /proc/cmdline";
+
 /// The placeholder fix-9's lines carry for the discrete GPU's index, which only
 /// the user can name (`--device-index`).
 pub(crate) const DGPU_INDEX: &str = "<dGPU-index>";
@@ -1054,19 +1074,20 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     // The generic plan below is what `rocm fix` prints when asked for this id
     // directly, with no host to size it against. `check_24_apu_unified_memory`
     // in diagnose/linux.rs builds its own copy with the figures filled in from
-    // the examined machine's installed RAM, the way fix-7 and fix-12 build
+    // the examined machine's usable RAM, the way fix-7 and fix-12 build
     // theirs per package-manager family, so the two are deliberately not
     // byte-identical and this id is not in
     // `diagnosis_remediation_matches_the_fix_catalog_for_shared_fix_ids`.
     FixRecipe {
         fix_id: crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID,
-        title: "Size the GTT aperture and the TTM page limit to installed RAM",
+        title: "Size the GTT aperture and the TTM page limit to usable RAM",
         rationale: "An integrated GPU has no VRAM of its own: it allocates from system memory through a GTT aperture whose ceiling is set by amdgpu.gttsize, by ttm.pages_limit and by the BIOS carve-out. The two kernel parameters are in different units -- gttsize counts MiB, pages_limit counts 4 KiB pages -- so a pages_limit below gttsize x 256 silently caps the aperture however large gttsize is, and a model that should fit fails to load.",
         commands: &[
             "cat /proc/cmdline",
-            "free -g                                # installed RAM, to size the pair against",
+            "free -g                                # usable RAM, to size the pair against",
             "# Edit /etc/default/grub and put BOTH parameters on GRUB_CMDLINE_LINUX_DEFAULT,",
-            "# sized to about three quarters of installed RAM and consistent with each other:",
+            "# sized to about three quarters of usable RAM and consistent with each other:",
+            "# (usable RAM, not the RAM on the board: MemTotal is already net of the carve-out.)",
             "#   amdgpu.gttsize=<MiB> ttm.pages_limit=<MiB x 256>",
             "sudo $EDITOR /etc/default/grub",
             "sudo update-grub                       # Debian/Ubuntu",
@@ -1077,12 +1098,13 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         needs_reboot: true,
         needs_relogin: false,
         // Reads the parameters back off the live command line: only a kernel
-        // booted with them proves the edit took.
-        verify: r"grep -o 'amdgpu\.gttsize=[0-9]*\|\(amd\)\?ttm\.pages_limit=[0-9]*' /proc/cmdline",
+        // booted with BOTH of them proves the edit took. Shared with the
+        // diagnose-side copy; see `APU_UNIFIED_MEMORY_VERIFY`.
+        verify: APU_UNIFIED_MEMORY_VERIFY,
         verify_linux: None,
         notes: &[
             "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. Do not simply give it the largest value on offer. The carve-out is taken from the operating system's RAM for as long as the machine is on, and the host-memory ceiling an SVM reservation is checked against is worked out from the RAM that is left -- so raising it can cause the very failure this entry reports. The GTT aperture the commands above set is memory on top of the carve-out, handed out only as it is used, and it is the figure to raise for a larger model. Leave the carve-out at the smallest value the board will boot and drive the display with, commonly 512 MiB to 4 GiB. The carve-out is what the GPU reports as its own VRAM.",
-            "An SVM mapping failure in the kernel log is a reservation refused against the host-memory ceiling, which is worked out from installed RAM. Raising the aperture does not move that ceiling, so if the failure persists after this change look at what else draws on host memory: a model loaded by mmap, another process still holding KFD memory, or a BIOS carve-out large enough to shrink the RAM the ceiling is derived from.",
+            "An SVM mapping failure in the kernel log is a reservation refused against the host-memory ceiling, which the kernel works out from MemTotal -- the RAM it reports as usable, already net of the BIOS carve-out -- and not from the RAM installed on the board. Raising the aperture does not move that ceiling, so if the failure persists after this change look at what else draws on host memory: a model loaded by mmap, another process still holding KFD memory, or a BIOS carve-out large enough to shrink the RAM the ceiling is derived from.",
             "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms packages are installed, because they ship their own copy of TTM. Set the name your own driver uses; setting the other one has no effect.",
         ],
         doc_url: None,
