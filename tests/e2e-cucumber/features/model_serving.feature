@@ -62,6 +62,7 @@ Feature: Model serving
     When the user sends a chat completion request
     Then the response contains a model reply
     And the response identifies the correct model
+    And the services list reports the engine's actual backend device
 
   # Large-model coverage (dogfooding W9): serve a representative large model for
   # each GPU platform end-to-end at least once. The model follows the lane's serve
@@ -81,6 +82,14 @@ Feature: Model serving
   # Lemonade serve + inference (GGUF model). Engine coverage: Lemonade. The
   # lemonade per-PR canary: one real lemonade serve runs on every PR (the
   # counterpart to the vLLM canary above).
+  #
+  # ROCMAI-550's device-reporting Then is listed here for the lanes that run it,
+  # but it is NOT coverage on lemonade+linux: the whole scenario is xfail'd there
+  # (EAI-7423 -- the managed serve reaches ready then shuts down ~0.08s later),
+  # so no step of it is a live assertion on that lane. Moving the Then earlier
+  # would not change that: the service is gone before a healthcheck could report
+  # a device. The vLLM canary (serve-05) is what actually exercises device
+  # reporting on every PR today.
   @id:serve-lemonade-inference @requires-gpu @requires-engine:lemonade
   Scenario: serve-07 - A model served on lemonade responds to inference requests
     Given a managed runtime is active
@@ -88,6 +97,7 @@ Feature: Model serving
     When the user sends a chat completion request
     Then the response contains a model reply
     And the response identifies the correct model
+    And the services list reports the engine's actual backend device
 
   # Explicit HF-checkpoint canary: `owner/repo:variant` runs the selected GPU
   # llama-server directly and fails if that backend binary is missing. Named
@@ -266,6 +276,17 @@ Feature: Model serving
   # from serving) and EAI-7194 does not change it. Sibling scenario serve-19 uses
   # a `HIP_VISIBLE_DEVICES` mask naming a device that DOES exist, so its visible
   # set resolves on one GPU too and it stays ungated.
+  #
+  # KNOWN GAP — lanes whose job reaches one GPU: `@requires-multi-gpu` (the
+  # gate in `resolve`, tests/e2e-cucumber/src/expectation.rs) counts with
+  # `probe_amd_gpu_count` (tests/e2e-cucumber/src/capability.rs) the GPUs the
+  # kernel exposes to the job (its KFD GPU nodes) rather than the cards on the
+  # bus, so this skips on a lane whose job reaches a single GPU even when the
+  # host has several. Where KFD lists no GPU node or cannot be read, the count
+  # falls back to the amdgpu DRM cards, which can describe the whole host.
+  # No lane is documented to run it: docs/ci-hardware-testing.md ("GPU
+  # visibility on the hardware pool") records a job seeing one KFD GPU node on
+  # the MI300X, MI350P and R9700 lanes, and no per-job count for the others.
   @id:serve-rocr-reindexed-gpu-index-rejected @requires-gpu @requires-multi-gpu @requires-os:linux
   Scenario: serve-20 - Serving pinned past the ROCR-reindexed visible set is refused
     When the user serves a model pinned past the ROCR-reindexed visible set
@@ -914,6 +935,7 @@ Feature: Model serving
     And the user is told the model needs an explicit GGUF variant
     And no quantization is suggested for a repo the CLI has not inspected
     And no local server was recorded
+
   # The pinned Lemonade catalog's smallest vision GGUF needs its mmproj file.
   # Serving its registered name must retain the router, not flatten the entry
   # into a single-checkpoint direct serve. Use a scenario-owned port and service;
@@ -921,9 +943,15 @@ Feature: Model serving
   # Linux only: registered names take the router on Windows both with and
   # without the direct llama-server route, so a Windows run cannot tell the
   # two behaviours apart.
-  # No expectations row is added for this scenario. The flaky Linux rows cover
-  # the direct llama-server route, and this scenario takes the router route, so
-  # those rows' failure mode does not describe it. It is nightly-only.
+  # No expectations row is added for this scenario. Its 11.5.1 catalog entry
+  # carries an mmproj file (as `COMPLEX_REGISTERED_MODEL` in serving_steps.rs
+  # records; not checked against the pinned catalog), and #1150, which sent
+  # simple `chat`-labelled registered GGUFs down the direct route, still sends
+  # such an entry to the router. So the lane evidence for deleting the
+  # ROCMAI-898 rows (see expectations.toml) does not cover it. It has failed in
+  # Strix Halo Ubuntu jobs of the Nightly workflow both before and after #1150;
+  # those failures were not diagnosed when the ROCMAI-898 rows were deleted, so
+  # whether it needs a row is not settled. It is nightly-only.
   @id:serve-lemonade-complex-registered-inference @requires-gpu @requires-os:linux @requires-engine:lemonade @nightly
   Scenario: serve-57 - A registered vision GGUF retains the Lemonade router and managed lifecycle
     Given a managed runtime is active
@@ -1112,3 +1140,107 @@ Feature: Model serving
     When the user serves a model on that launch
     Then the startup failure names the vLLM compiled extension that did not load
     And the startup failure points at a diagnose command that reports a cause
+
+  # ROCMAI-541 regression coverage. `--verbose` streams the real detached child's
+  # log in this terminal (`run_attached_service`), and a managed engine that dies
+  # well after its early-startup window must fail that attach loudly — never the
+  # pre-fix "server process exited" / exit 0, which left a crash indistinguishable
+  # from a clean stop. Needs a real spawned `__engine-serve-http` child that
+  # survives both platforms' early-startup liveness checks before dying, which the
+  # scripted-engine E2E hook (`ROCM_E2E_SCRIPTED_ENGINE`, gated by the
+  # `e2e-test-hooks` feature — see `run_scripted_e2e_engine_serve_http` in
+  # `apps/rocm/src/engine_ipc.rs`) provides without any GPU: it stands in for the
+  # real Lemonade/vLLM dispatch entirely, and `serve_cmd.rs`'s
+  # `scripted_engine_death` bypasses the no-GPU pre-flight and the
+  # self-managed-engine install that would otherwise refuse this on the no-GPU
+  # lane. Piped (non-TTY) stdio, so this exercises `stream_attached_logs_no_tty`
+  # specifically — the only possible outcome of a scripted/CI `--verbose`
+  # session, per that function's own doc comment.
+  @id:serve-scripted-death-after-startup @requires-no-gpu
+  Scenario: serve-67 - A managed engine that dies after startup fails loudly
+    Given the scripted engine is armed to die shortly after startup
+    When the user serves a model expecting the engine to crash after startup
+    Then serving fails with a non-zero exit and names the crash
+    And the service record and its engine state both read failed
+
+  # The companion regression, proving the other half of the same fix: an
+  # externally triggered stop in the same post-startup window must NOT be
+  # treated as the crash above. `rocm services stop` run from a second
+  # invocation kills the pid the attached `--verbose` session is watching,
+  # landing in the identical `AttachOutcome::ServerExited` arm serve-67
+  # exercises — never `AttachOutcome::Stop`, which only ever fires from this
+  # attached session's own keystroke reader (and piped stdio has none at all).
+  # Before ROCMAI-541 this made a clean, intentional, externally-triggered
+  # stop fail exactly like serve-67's crash.
+  @id:serve-scripted-external-stop-while-attached @requires-no-gpu
+  Scenario: serve-68 - An externally stopped attached serve exits cleanly, not as a crash
+    Given the scripted engine is armed to run until stopped
+    When the user attaches to the scripted serve in the background
+    And another shell stops that service while it is attached
+    Then the attached serve exits zero and reports a stop, not a crash
+    And the service record does not read failed
+
+  # A managed engine is spawned detached, so if it dies on the way up there is no
+  # terminal for it to report to: the child's own service log is the only account
+  # of why. The launch fails naming that log, and leaves its record `stopped`
+  # (not `failed`, which `rocmd`'s recovery would respawn) without naming the
+  # dead child: its pid is free, and a later stop or cleanup must not signal
+  # whatever process reuses it (on Windows no start-time token was captured for
+  # the dead engine that could tell the two apart). Serving the same model
+  # again then reaches the engine launch again. The engine is scripted to
+  # die at startup in test builds (`rocm/e2e-test-hooks`), which also waives the
+  # no-GPU pre-flight and engine preparation so this reaches a real spawn without
+  # GPU hardware or a runtime download — the death itself is real, only its
+  # trigger is scripted.
+  #
+  # Carries no host tag on purpose, so it runs on every lane built with the
+  # hooks, the self-hosted Windows lane among them: `@requires-no-gpu` would skip
+  # it on any host that HAS a GPU, and the premise is a dead engine, not an
+  # absent GPU. The required `windows-build-and-test` lane does not build the
+  # hooks, so it cannot run this; the Windows watch itself is covered there by
+  # `rocm-core`'s `watched_detached_spawn_*` unit tests.
+  @id:serve-managed-engine-dies-at-startup
+  Scenario: serve-69 - An engine that dies at startup fails the serve and names its log
+    Given the managed engine dies during startup
+    When the user serves a model with Lemonade
+    Then serving fails and names the engine's own log
+    When the user serves the same model again
+    Then that serve reaches the engine launch again and fails the same way
+
+  # ROCMAI-550, and the evidence that the Vulkan remediation is not a dead end.
+  # `rocm install sdk` on a gfx90c APU refuses and tells the user to run `rocm
+  # serve <model> --engine lemonade`; AGENTS.md section 3 only allows that if
+  # serve's no-usable-GPU pre-flight accepts the very host the refusal was
+  # printed on. That host is a Renoir/Cezanne laptop: the iGPU is on the bus and
+  # bound to amdgpu, but the kernel's KFD topology lists no compute node for it,
+  # so the target can only have come from the DRM ip-discovery read.
+  #
+  # The assertion is positive rather than "the GPU refusal is absent": an
+  # out-of-range `--gpu` is validated AFTER the pre-flight and prints the usable
+  # ordinals it found, so the refusal text here can only be produced by a
+  # pre-flight that resolved exactly one usable GPU on this host. Take away
+  # `combine_amd_gpu_counts`'s zero-KFD fallback to DRM and this turns into "no
+  # usable AMD GPU detected", which is what the step rejects by name.
+  #
+  # Linux only, and needs no AMD hardware: the host is planted under
+  # ROCM_CLI_TEST_HOST_ROOT (an `e2e-test-hooks` build), so the GPU-less mock
+  # lane is where this runs.
+  @id:serve-accepts-an-apu-the-kernel-gives-no-compute-node @requires-os:linux
+  Scenario: serve-70 - Serving is not refused on a Vulkan-only APU the kernel gives no compute node
+    Given a host whose only GPU is a gfx90c Vega iGPU the kernel reports no compute node for
+    When the user is told to serve on Lemonade because this GPU has no ROCm build
+    Then serving got past the no-GPU pre-flight and reported this host's usable GPU
+
+  # `serve` advertises a set of device policies, and the list the user is offered
+  # has to be the list the command accepts. Runs on the no-GPU lane, where a
+  # refusal that names the policy itself is cleanly distinguishable from the
+  # ordinary "this machine has no GPU" refusal every policy gets there.
+  #
+  # `--device` used to be a free-form string whose advertised list was written by
+  # hand; #304 made it a clap `ValueEnum` (`DevicePolicyArg` in
+  # `apps/rocm/src/cli_args.rs`), so the advertised and the accepted list now come
+  # from one enum. This guards that.
+  @id:serve-rejects-no-advertised-device-policy @requires-no-gpu
+  Scenario: serve-71 - Every device policy the serve command offers is one it accepts
+    When the user serves a model under each device policy the command offers
+    Then no policy is refused for being that policy

@@ -46,16 +46,41 @@ been removed from `nightly.yml`: they never got a runner. The queue (below) is
 the scheduled run of R9700 (`r9700s`), MI350P (`mi350p`) and W7900
 (`w7900-dual`). The decommissioning of the runners themselves is separate.
 
-A pull request now runs on one Linux GPU silicon and one Windows GPU pool.
-The Linux silicon is MI300X, checked twice:
+A pull request now runs on one Linux GPU target (gfx942) and one Windows GPU pool.
+The Linux target is checked twice, on two different parts:
 
 - `e2e-gpu-queue`, the primary, dispatches `queue-pr-run.yml` on the shared GPU
-  queue and publishes the queue run's release report as the `e2e-gpu-report`
-  cell.
+  queue, where the run is on an MI325X (the same gfx942 target as the MI300X),
+  and publishes the queue run's release report as the
+  `e2e-gpu-report` cell. The report labels that cell MI300X: an MI325X lane
+  probes as `mi300x`, and the nightly's self-hosted MI300X lane shares the name.
 - `e2e-gpu`, the second, runs on the self-hosted MI300X runner and reports as
   `e2e-gpu-selfhosted-report`.
 
-vLLM is the effective engine on both; MI300X is the only silicon where it is.
+Either lane satisfies the gfx942 requirement of a pull request, and the queue is
+the one to count on: the self-hosted runners can sit at zero replicas. The
+`E2E consolidated report (self-hosted)` job decides it
+([`mi300x-gate.sh`](../.github/scripts/mi300x-gate.sh), named from when the queue
+lane was an MI300X too): gfx942 counts as passed
+only when at least one lane passed **with an exported report**; a self-hosted
+lane that was cancelled, skipped or never got a runner counts as absent, not
+failed; a lane that ran and failed still fails the check; and when neither lane
+produced a passing report the check fails. A skipped lane, or one that exported
+no report, is never a pass. The report does not wait on `e2e-gpu` directly: a job
+queued for a runner cannot be timed out, so `e2e-gpu-settled` gives up on it after
+30 minutes in the queue, and `cancel-abandoned-mi300x-lane` then ends the run with a
+force-cancel (a plain cancel leaves the queued job alive: its `if` is `always()`).
+The force-cancel ends that job's own run, so the canceller shows as cancelled
+too. On a push, a release push, a
+dispatch, or a fork or dependabot pull request, which have no queue lane and
+no other gfx942 signal, the queue deadline is 4 hours, not 30 minutes, and a lane
+that ran without a report, one that never got a runner, or an unreadable result
+(the settle job failed) fails there. A re-run of only the failed jobs does
+not refresh the report after a self-hosted failure, as `e2e-gpu-settled` has
+already succeeded: re-run all jobs for that.
+
+vLLM is the effective engine on both; gfx942 (MI300X and MI325X) is the only target
+of a pull request that runs it.
 The Windows pool is the Strix Halo pool (`e2e-gpu-strix-windows` and
 `e2e-wsl`). The Strix Halo
 Ubuntu lane (`e2e-gpu-strix-ubuntu`) no longer starts on `pull_request` or in
@@ -177,7 +202,7 @@ On `pull_request` and `merge_group`, `e2e-gpu-strix-ubuntu` is skipped; it still
 runs on `push` and dispatch. Over 7 days 35% of its merge-queue jobs (98 of 281)
 were cancelled at the 45 min cap; the check is not required and the queue does
 not wait for it. On a
-PR the other lanes above run: MI300X (`e2e-gpu`, beside the queue gate
+PR the other lanes above run: MI300X (`e2e-gpu`, beside the MI325X queue gate
 `e2e-gpu-queue` described earlier) and the Windows Strix Halo pool.
 
 The last column is the lane's declaration of whether it has a GPU. On a lane
@@ -256,7 +281,8 @@ cancel, while a fork PR (an external contributor, whose hardware lanes are held
 for approval where the repository setting requires it, with a read-only token) just has `e2e-gpu`
 skip its steps and the rest of its run continue. A failed cancel is tolerated.
 The consolidated report does not count a lane that skipped itself as a missing
-report, and says so in its summary. `e2e-report` is gated on `always()`, so it
+report: the lane uploads an `mi300x-stale-run` marker, which the gfx942 check reads
+as an absent lane. `e2e-report` is gated on `always()`, so it
 still runs after the cancel, but its missing-report check is gated on
 `!cancelled()` and is skipped in a cancelled run. The exemption is therefore for
 runs that are not cancelled: a fork PR (no cancel is sent), or a cancel that
@@ -344,9 +370,19 @@ without the passthrough runs the non-GPU suite and reports the GPU scenarios as
 not applicable, instead of failing them on a premise the host cannot meet.
 
 Each workflow has its own consolidated report job. `ci.yml`'s `e2e-report`
-covers the mock platform;
+covers the mock platform and is a required check, so it also carries a verdict:
+its last step fails unless the `E2E tests` job concluded `success`. That is the
+24.04 leg of the `e2e` matrix and the one required check; the step reads it from
+the run's job list, not from `needs.e2e.result`, which aggregates both legs and
+would make the non-required 26.04 leg block merges through this check. The step
+fails closed when the job list cannot be read or no single job has that name,
+and the job is produced whenever `e2e` is: when the lane's gate decides not to
+run (a pull request matching no heavy path, a `clippy` that did not succeed,
+or a `build-and-test` that reached no verdict) `E2E tests` runs no scenario and
+concludes `success`, so this check reports
+success and gates nothing beyond what `E2E tests` does;
 `e2e-selfhosted.yml`'s `e2e-report` covers its self-hosted GPU platforms (a
-pull request runs only the MI300X (queue and self-hosted) and Windows Strix Halo pool lanes among them);
+pull request runs only the gfx942 (MI325X queue and MI300X self-hosted) and Windows Strix Halo pool lanes among them);
 `nightly.yml`'s `e2e-report-nightly` covers a strict superset of those
 platforms (it adds MI300X's `e2e-gpu-nightly` and the Strix Halo Ubuntu,
 Windows and WSL2 nightly lanes) with the `@nightly` scenarios included. The
@@ -452,6 +488,59 @@ guessed platform on Linux, which would report a Windows lane as Linux;
 `xtask`'s `every_uploaded_e2e_artifact_has_a_name_the_report_can_label` guards
 against it.
 
+## GPU visibility on the hardware pool
+
+A hardware job does not necessarily get every GPU its host has. On the
+self-hosted pool, and on the shared GPU queue's Linux pods
+([nightly-on-the-queue.md](nightly-on-the-queue.md)), the PCI bus listing
+(`lspci`, `/sys/bus/pci`, and possibly `/sys/class/drm`) describes the whole
+host. What the job can use can be narrower, and shows in what it can read
+through the kernel's compute topology (`/sys/class/kfd/kfd/topology/nodes`)
+and the render nodes (`/dev/dri/renderD*`). On the MI300X lane a job has
+seen eight AMD GPUs on the bus but one kernel GPU node and one render
+device; on the MI350P and Radeon R9700 lanes, one kernel GPU node with
+several AMD GPUs on the bus (their exact bus and render-device counts were
+not recorded). What restricts a job is set outside this repository, by the
+runner's or the queue's own isolation, which this repository cannot verify
+([nightly-on-the-queue.md](nightly-on-the-queue.md#why-it-works-this-way)).
+How many a job gets is a property of the runner, not of the change under
+test, and can differ between lanes and over time.
+
+Write a GPU-count assertion against what the job can reach, never against
+the bus:
+
+- compare against the KFD GPU nodes (nodes reporting a nonzero
+  `gfx_target_version`: read from the node's `properties` file, or from a
+  standalone `gfx_target_version` file where `properties` states none, as the
+  product does), or against the AMD entries in
+  `rocm examine --json`'s `gpus[]`, which is that set whenever KFD reports at
+  least one GPU node: `examine` matches the kernel's GPU nodes to the PCI scan
+  by address;
+- do not assert that the bus count equals the reachable count, in either
+  direction: when KFD reports at least one GPU node, AMD devices on the bus
+  that the kernel does not expose appear only in a `notes` entry, not in
+  `gpus[]`, and a partitioned Instinct shows
+  several GPU nodes for one PCI address;
+- derive the expected number from the host at run time rather than
+  hard-coding it, and gate a premise of more than one GPU with
+  `@requires-multi-gpu`, which counts those same KFD GPU nodes. It falls
+  back to the amdgpu DRM cards where KFD lists no GPU node or `/dev/kfd`
+  exists but its topology cannot be read, a hedge rather than a description
+  of known hardware; on that fallback the count can describe the whole host
+  rather than this job.
+
+examine-17 (`@id:examine-lists-every-gpu-with-its-address-and-target` in
+[examine.feature](../tests/e2e-cucumber/features/examine.feature), step
+`assert_gpus_match_kfd_nodes` in
+[examine_steps.rs](../tests/e2e-cucumber/tests/e2e/examine_steps.rs)) is the
+worked example of comparing `gpus[]` with the KFD GPU nodes, though its step
+reads `gfx_target_version` from `properties` only, without the standalone-file
+fallback the first bullet describes. The product side is
+`apply_kernel_gpu_membership` in
+[linux_gpus.rs](../crates/rocm-core/src/examine/linux_gpus.rs). A red lane
+where the bus and the kernel disagree is the environment, not a regression:
+re-express the assertion, do not tag it out or weaken it.
+
 ## Engine is not an independently selectable axis
 
 None of the tables above vary the serve engine as a matrix dimension, because
@@ -487,9 +576,9 @@ otherwise `vllm` is only preferred for the `*-dcgpu` families and
 - Strix Halo is `gfx1151` on every OS, so all three Strix lanes
   (Ubuntu, Windows, WSL2) and their nightly counterparts are lemonade-only —
   no matrix value turns a Strix lane into a vLLM lane.
-- MI300X is the only silicon where vLLM is the effective engine, so the
-  per-PR vLLM lanes are the two MI300X checks: `e2e-gpu-queue` (on the queue)
-  and `e2e-gpu` (self-hosted).
+- gfx942 is the only per-PR target where vLLM is the effective engine, so the
+  per-PR vLLM lanes are the two gfx942 checks: `e2e-gpu-queue` (an MI325X on the
+  queue) and `e2e-gpu` (a self-hosted MI300X).
 - Adding a vLLM lane to the default-engine lanes above means adding hardware
   from a vLLM-eligible family, not adding an `engine:` value to a workflow
   matrix. A scenario that needs a specific engine regardless of host pins it
@@ -504,11 +593,14 @@ The GPU jobs (in `e2e-selfhosted.yml`) run automatically on `push`,
 are not required for merging and so are skipped in the merge queue rather
 than left queued on limited runner capacity or hung at their cap after its PR
 has merged) when the workflow's own `changes` job's
-`serve` path filter is `true`. A new push to a pull request
+`serve` path filter is `true`. That job classifies paths
+through the [classify-changes](../.github/actions/classify-changes/action.yml)
+action that `ci.yml`'s `changes` job uses too, so both workflows read one
+definition of each category. A new push to a pull request
 cancels that PR's older run; push, `merge_group` and manual runs each get a
 group of their own, so none is cancelled or replaced by another. The heavy
-`@merge-queue` serves therefore no longer run on MI300X, the only per-PR vLLM
-silicon (`e2e-gpu-queue` and `e2e-gpu`): they run only on the Windows Strix Halo and WSL2 lanes (both set
+`@merge-queue` serves therefore no longer run on gfx942, the only per-PR vLLM
+target (`e2e-gpu-queue` and `e2e-gpu`): they run only on the Windows Strix Halo and WSL2 lanes (both set
 `E2E_MERGE_QUEUE` for `merge_group`), and the only vLLM serve
 before a change lands is the per-PR canary (`serve-05`), which runs when the
 `serve` filter matches. **The merge queue has no native Linux GPU lane**: MI300X
@@ -559,7 +651,10 @@ that cannot affect serving — e.g. a dashboard-only or unrelated-crate PR — s
 the heavy GPU matrix, while compile coverage for every crate still runs on
 `ci.yml`'s always-on build/test lanes. Off `pull_request` (push/merge_group) the
 filter is forced `true`, so the full matrix (minus MI300X and Strix Ubuntu
-in the merge queue) always runs there. Unlike the
+in the merge queue) always runs there. It is also forced `true` on a pull
+request that changes a file that neither a category of the action nor its
+`inert` list (files no gated job reads, such as the issue templates) names, so
+a new kind of file runs the matrix until it is classified. Unlike the
 pre-split layout the GPU jobs do **not** gate on the hosted `build-and-test` job
 — cross-workflow `needs` is not possible, so each GPU job builds the `rocm`
 binary itself as its first real step (a broken build fails that job fast and
@@ -650,8 +745,9 @@ from `main`, so a `skip_build` dispatch from `main` still updates the wiki.
 A lane added to `nightly.yml` must be added to the `LANES` list of
 `e2e-lanes-settled`;
 `nightly_report_reads_lanes_through_the_queue_deadline_job` fails until it is,
-and also fails if a job waits on a lane directly. The per-PR workflow
-does not use this mechanism.
+and also fails if a job waits on a lane directly. The per-PR workflow uses
+the same settle script for its MI300X self-hosted lane only (`e2e-gpu-settled`);
+its other lanes stay in the report's `needs`.
 
 ## The shared pre-warmed runtime
 
@@ -773,12 +869,16 @@ Two failures of the pre-warm's installs are not the lane's failure:
   first attempt.
 - **vLLM refusing an unpinned nightly SDK** (`has no static build pin`). The pre-warm
   records the reason in `e2e-engine-not-applicable.txt` in the runtimes directory,
-  and the suite reports the scenarios that serve with vLLM (serve, bench and chat scenarios, and any that pin the engine) as not applicable
-  instead of running each into the refusal. A pinned nightly, the release channel
-  and every other engine's failure stay fatal. This is temporary: remove it, the
-  marker and its reader in the harness once vLLM wheels for the 10.3 SDK exist and
-  the discover table in
-  [`discover_builds.rs`](../engines/vllm/src/discover_builds.rs) has a 10.3 row.
+  and the suite reports the `@requires-gpu` scenarios that serve with vLLM (serve, bench and chat scenarios, and any that pin the engine) as not applicable
+  instead of running each into the refusal; the chat scenarios without `@requires-gpu` (chat-06, chat-07) run against the mock server, and an expected-failure row keyed on the engine (chat-06's) is ignored for them. A pinned nightly, the release channel
+  and every other engine's failure stay fatal. This is temporary: once vLLM wheels
+  for the 10.3 SDK exist and the discover table in
+  [`discover_builds.rs`](../engines/vllm/src/discover_builds.rs) has a 10.3 row,
+  remove the marker file, `HostCapability::engine_not_applicable` and its two
+  clauses in the harness: the not-applicable skip in `resolve` and the
+  `engine_not_applicable` arm of `backs_background_model_with_mock`. That
+  function's `!has_amd_gpu` arm stays: backing the background model with the
+  mock on a host with no usable GPU is permanent, not part of this workaround.
 
 ## Blocking vs. non-blocking
 
@@ -791,7 +891,8 @@ regression shows red instead of always green. Their results also surface in
 the self-hosted consolidated report for visibility. A lane that ran but uploaded
 no report (it died before writing its results) fails the consolidated report
 job, naming the lane, rather than silently dropping out of the grid (a lane that
-skipped itself as stale is the exception); on a
+skipped itself as stale is the exception, and the two gfx942 lanes of a pull
+request are decided together by `mi300x-gate.sh`, see above); on a
 `continue-on-error: true` lane that is the only red signal for such a failure.
 The nightly report job applies the same check to every nightly lane.
 
@@ -830,8 +931,9 @@ check names these jobs always had, and three of those are required
 `remote control channel (containerised)` is not required on either image. The
 26.04 legs report with an `(ubuntu-26.04)` suffix, and none of those names is a
 required check yet (confirmed 2026-11-02), so a failure that occurs only on
-26.04 shows red but does not block a merge. Making 26.04 blocking takes an
-admin adding `build-and-test (ubuntu-26.04)`,
+26.04 shows red but does not block a merge. `E2E consolidated report` follows
+the 24.04 `E2E tests` job only, so a failure on 26.04 alone leaves it green.
+Making 26.04 blocking takes an admin adding `build-and-test (ubuntu-26.04)`,
 `Test (affected crates) (ubuntu-26.04)` and `E2E tests (ubuntu-26.04)` to the
 required list.
 

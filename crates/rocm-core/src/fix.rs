@@ -21,7 +21,9 @@
 //! `fix/consent.rs` holds the consent decision, the timeouts, the `fail!`
 //! helper, and the one way a runner runs a host command and reports how it
 //! ended (`run_step`, `Step`, `CheckIn`, `StepFailure`, `read_failure`). The
-//! runners, one per auto-applicable fix, are in `fix/runners.rs`. The closed
+//! runners, one per auto-applicable fix, are in `fix/runners.rs`, and the
+//! groups fix-4 names, decided for `rocm diagnose` and `rocm fix` alike, in
+//! `fix/render_group.rs`. The closed
 //! catalog (`RECIPES`, `FixRecipe`, the lookups by fix-id and the test-only
 //! oracles) is in `fix/catalog.rs`, its rendering in `fix/render.rs` and its
 //! published JSON contract in `fix/manifest.rs`. What stays here is the
@@ -32,6 +34,7 @@ mod consent;
 mod manifest;
 mod options;
 mod render;
+mod render_group;
 mod runners;
 
 use catalog::{FixRecipe, find_recipe};
@@ -42,23 +45,30 @@ use render::{
 use std::io::Write;
 
 pub(crate) use catalog::{
-    COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED, RENDER_GROUP_VERIFY, is_catalog_id,
+    COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED, IGPU_PIN_LINUX, IGPU_PIN_WINDOWS, IGPU_QUERY_LINUX,
+    IGPU_QUERY_WINDOWS, IGPU_VERIFY, RENDER_GROUP_VERIFY, is_catalog_id, path_export_line,
 };
 pub use catalog::{class_on, needs_on};
+pub use consent::{DRY_RUN_NOTICE, NON_INTERACTIVE_REFUSAL};
 pub use manifest::{
     CATALOG_CONTRACT_VERSION, CatalogManifest, ManifestEntry, ManifestPlatform, catalog_manifest,
     catalog_manifest_json,
 };
 pub use options::{FixClass, FixOptions, exit};
 pub(crate) use render::format_flags;
-pub use render::list_recipes;
+pub use render::{fix_plan_text, list_recipes};
+pub(crate) use render_group::{
+    DEVICE_STAT_FORMAT, PlanReader, getent_answered, getent_args, no_target_reason,
+    parse_device_stat, parse_getent_group, render_group_targets, usermod_args,
+};
+pub use runners::{FixPreview, fix_preview_text};
 // The catalog's test-only oracles, which the `diagnose` module holds its own copies of
 // a recipe to.
 #[cfg(test)]
 pub(crate) use catalog::{
-    OLDEST_ROCM_MAJOR_THE_CLI_INSTALLS, assert_engine_shell_boundary_is_labelled,
+    OLDEST_ROCM_MAJOR_THE_CLI_INSTALLS, acting_fix_ids, assert_engine_shell_boundary_is_labelled,
     assert_needs_reboot_matches_the_catalog, assert_plan_matches_the_catalog_copy,
-    fails_in_windows_powershell, recipe_applies_on, recipe_linux_verify,
+    fails_in_windows_powershell, recipe_applies_on, recipe_linux_verify, recipe_rationale,
     recipe_verify_notes_and_run_commands, torch_rocm_indexes_named_in,
 };
 #[cfg(all(test, windows))]
@@ -93,14 +103,17 @@ pub fn apply(fix_id: &str, opts: &FixOptions) -> i32 {
 /// [`Plan::Unfixable`] from [`Plan::PrintSteps`], and the difference matters —
 /// the second tells the user to copy commands, which an unfixable entry does not
 /// have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// No `PartialEq`: `Run` carries a function pointer, whose comparison is not
+// meaningful. Tests match on the variant instead.
+#[derive(Debug, Clone, Copy)]
 enum Plan {
     /// The entry does not apply on the running OS.
     WrongMachine,
     /// No reliable fix exists. Name the problem and change nothing.
     Unfixable,
-    /// Hand off to the recipe's runner.
-    Run,
+    /// Hand off to the recipe's runner, carried here so [`act_on`] cannot
+    /// reach this arm without one.
+    Run(fn(&FixOptions) -> i32),
     /// The catalog says the CLI carries this out, and nothing can.
     MissingRunner,
     /// Print the steps for the user to carry out.
@@ -120,8 +133,8 @@ fn plan_of(recipe: &FixRecipe) -> Plan {
     // real work to do there -- it reads the live value and scans five rc files
     // to name the ones that set it. Gating the runner on the class would throw
     // that away and print a generic "copy the commands above" in its place.
-    if recipe.runner.is_some() {
-        return Plan::Run;
+    if let Some(runner) = recipe.runner {
+        return Plan::Run(runner);
     }
     if platform.class.applies_itself() {
         return Plan::MissingRunner;
@@ -139,8 +152,8 @@ fn plan_of(recipe: &FixRecipe) -> Plan {
 /// branch before that, and still covers any class the catalog later empties.
 #[must_use]
 fn act_on(recipe: &FixRecipe, opts: &FixOptions) -> i32 {
+    // The plan and the blank line after it (`plan_preamble`).
     print_recipe(recipe);
-    println!();
 
     // Exhaustive on purpose. An arm removed here is a compile error rather than
     // a silent fall-through to the next branch, which is how a disabled guard
@@ -163,9 +176,7 @@ fn act_on(recipe: &FixRecipe, opts: &FixOptions) -> i32 {
             println!("The explanation above is the whole of what is known about it.");
             exit::OK
         }
-        Plan::Run => recipe
-            .runner
-            .expect("plan_of returns Run only when a runner is present")(opts),
+        Plan::Run(runner) => runner(opts),
         Plan::MissingRunner => {
             // A recipe the catalog says the CLI carries out, with nothing to
             // carry it out with -> INTERNAL, not FAILED (which is reserved for
@@ -244,15 +255,16 @@ mod tests {
         // an assertion on the code would survive the unfixable arm being
         // disabled, and the user would be told to copy commands that do not
         // exist. This is the part that only holds while the arm is reached.
-        assert_eq!(
-            plan_of(&unfixable_recipe(FixClass::DiagnoseOnly)),
-            Plan::Unfixable,
+        assert!(
+            matches!(
+                plan_of(&unfixable_recipe(FixClass::DiagnoseOnly)),
+                Plan::Unfixable
+            ),
             "DIAGNOSE-ONLY must not fall through to the print-the-steps path"
         );
         for actionable in [FixClass::Auto, FixClass::NeedsArgument, FixClass::PrintOnly] {
-            assert_ne!(
-                plan_of(&unfixable_recipe(actionable)),
-                Plan::Unfixable,
+            assert!(
+                !matches!(plan_of(&unfixable_recipe(actionable)), Plan::Unfixable),
                 "{actionable:?} has something to offer and must not be treated as unfixable"
             );
         }
@@ -297,7 +309,8 @@ mod tests {
         // (`FixClass::applies_itself`); a runner-less `NeedsArgument` entry only
         // prints steps, so it is not this path.
         let recipe = unfixable_recipe(FixClass::Auto);
-        assert_eq!(plan_of(&recipe), Plan::MissingRunner);
+        let plan = plan_of(&recipe);
+        assert!(matches!(plan, Plan::MissingRunner), "{plan:?}");
         assert_eq!(
             act_on(&recipe, &FixOptions::default()),
             exit::INTERNAL,
@@ -841,12 +854,13 @@ mod tests {
         // covers `fix.rs` and every file in `fix/`. The list below is held to
         // the directory, so a child added without being listed fails the test
         // rather than silently going unscanned.
-        let children: [(&str, &str); 6] = [
+        let children: [(&str, &str); 7] = [
             ("catalog.rs", include_str!("fix/catalog.rs")),
             ("consent.rs", include_str!("fix/consent.rs")),
             ("manifest.rs", include_str!("fix/manifest.rs")),
             ("options.rs", include_str!("fix/options.rs")),
             ("render.rs", include_str!("fix/render.rs")),
+            ("render_group.rs", include_str!("fix/render_group.rs")),
             ("runners.rs", include_str!("fix/runners.rs")),
         ];
         let mut on_disk: Vec<String> =

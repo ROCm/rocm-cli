@@ -74,9 +74,9 @@ pub use scrollbar::{FooterChip, ScrollDrag, ScrollbarHandle};
 #[cfg(test)]
 pub(crate) use terminal::restore_after_session;
 pub use types::{
-    ActiveTab, ChatConsent, ChatKeyCtx, ChatRole, ChatTurn, ConnState, Focus, MENU_ITEMS, MenuItem,
-    Modal, OPTIONS_TABS, PALETTE_DESTS, PaneFocus, PlannedAction, ReplayState, ResolvedArgs,
-    ScrollTarget, UpdateStatus, format_mmss,
+    ActiveTab, ChatConsent, ChatEndpointHealth, ChatKeyCtx, ChatRole, ChatTurn, ConnState, Focus,
+    MENU_ITEMS, MenuItem, Modal, OPTIONS_TABS, PALETTE_DESTS, PaneFocus, PlannedAction,
+    ReplayState, ResolvedArgs, ScrollTarget, UpdateStatus, format_mmss,
 };
 pub(crate) use types::{ChatProvider, PendingApproval, SlashOutcome, SlashToolRequest};
 
@@ -197,6 +197,19 @@ pub struct AppState {
     pub chat_llm: Option<crate::llm::LlmConfig>,
     /// One-time consent gate for using the detected endpoint.
     pub chat_consent: ChatConsent,
+    /// Whether a managed instance has ever been seen serving the chat
+    /// endpoint's loopback port.
+    ///
+    /// Stopping a service removes its record, so the instance does not turn
+    /// `Stopped` — it vanishes (`Event::InstanceGone`). An absent instance is
+    /// therefore ambiguous on its own: it means "stopped" only for an endpoint
+    /// we once saw registered, and "never ours to watch" for a local engine
+    /// started outside the dashboard. This remembers which.
+    ///
+    /// Deliberately a flag rather than a container id: a service restarted on
+    /// the same port gets a fresh id, and matching by port lets the endpoint
+    /// recover on its own instead of pinning a dead one.
+    pub(crate) chat_endpoint_managed: bool,
     /// A locally-detected chat endpoint awaiting the user's use/save/dismiss
     /// choice (the in-TUI "detect a local engine" flow). `None` normally.
     pub chat_detect_offer: Option<crate::llm::LlmConfig>,
@@ -330,6 +343,18 @@ pub struct AppState {
     /// `Some` ⇒ the confirm-before-quit prompt is open and owns keyboard
     /// focus, the same way `approval` does.
     pub(crate) quit_confirm: Option<crate::ui::approval::ApprovalChoice>,
+    /// Rows the quit-confirm body is scrolled down. A short terminal can leave
+    /// the prompt taller than the screen even after it claims every row it can
+    /// (`ui::approval`), and the remediation it hides is the command that stops
+    /// the model — so the body scrolls rather than being silently cut.
+    pub(crate) quit_confirm_scroll: u16,
+    /// Last-measured upper bound for `quit_confirm_scroll`, written back by the
+    /// renderer each frame — only the draw knows how many rows the body
+    /// actually needed. A [`Cell`] rather than a plain `u16` because the
+    /// launcher renders this same prompt from a `&AppState`
+    /// (`ui::launcher::draw`), the way `examine_manager` holds its own
+    /// approval's bound.
+    pub(crate) quit_confirm_max_scroll: std::cell::Cell<u16>,
     /// The chat LLM backend currently selected (Phase 8). Defaults to `Local`.
     pub(crate) active_provider: ChatProvider,
     /// Edge: a pending `/provider` switch. Raised by `handle_slash_command`,
@@ -408,6 +433,7 @@ impl AppState {
             chat_follow: true,
             chat_llm: None,
             chat_consent: ChatConsent::Unavailable,
+            chat_endpoint_managed: false,
             chat_detect_offer: None,
             chat_detecting: false,
             chat_detect_dispatch: false,
@@ -448,6 +474,8 @@ impl AppState {
             plan_request: None,
             approval: None,
             quit_confirm: None,
+            quit_confirm_scroll: 0,
+            quit_confirm_max_scroll: std::cell::Cell::new(0),
             active_provider: ChatProvider::default(),
             provider_switch: None,
             update_status: UpdateStatus::Unknown,
@@ -604,6 +632,7 @@ impl AppState {
             self.instances
                 .insert(inst.container_id.clone(), inst.clone());
         }
+        self.refresh_chat_endpoint_health();
         self.push_history_and_latest(snap);
     }
 
@@ -637,6 +666,7 @@ impl AppState {
             live.into_iter()
                 .map(|inst| (inst.container_id.clone(), inst)),
         );
+        self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }
 
@@ -656,6 +686,7 @@ impl AppState {
 
     fn upsert_instance(&mut self, inst: Instance) {
         self.instances.insert(inst.container_id.clone(), inst);
+        self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }
 

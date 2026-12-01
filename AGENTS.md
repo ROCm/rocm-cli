@@ -30,7 +30,7 @@ This workflow adds OSS safety and verification guardrails on top of normal dev f
 
 - Solve the reported problem, not an adjacent symptom.
 - Be explicit about what is verified versus assumed.
-- Never silently skip verification; if a check cannot run, state it clearly.
+- Never silently skip verification; if a check you are expected to run cannot run, state it clearly (§8 says which those are).
 - Surface options and tradeoffs when multiple approaches are valid.
 - Require explicit user approval for high-blast-radius actions:
   - force-pushes
@@ -165,6 +165,19 @@ a test per row. Every "pending" state needs an exit on every path that never del
 data. Fixing only the state a reviewer named invites the next round to name its sibling;
 when a finding is one instance of a class, fix the class and list the sibling cases in
 the reply.
+
+**A fix, guard or hardening applied at one place is checked against the other sites that
+share its defect.** Code that does the same thing elsewhere keeps the old behavior: a guard
+at one of several sites, or in a shared helper that a hand-rolled copy never calls, protects
+nothing the others reach. Search for the defect itself (an unguarded write, an unbounded
+read), not only for the symbol you changed, across the repository (scripts, workflows and
+`cfg(windows)` branches count). The PR text names the pattern or command searched and where
+it was run, and says for each other site found whether it was changed or left as it is,
+and why: a site that must differ keeps its reason, and a site left for a follow-up is named.
+A search that finds nothing is a complete answer once the PR text says how it was run. The
+state-matrix rule above governs a missing lifecycle state; for a code site a reviewer names,
+its disposition (changed, or left and why) goes in the reply to that thread as well as in
+the PR text.
 
 **Platform-gated code gets a test that runs on its gate.** When a `cfg(windows)` path
 cannot be driven by e2e, put its logic behind a pure helper or an injectable function
@@ -305,7 +318,7 @@ dash-TUI, in `crates/rocm-dash-tui/src/ui/`:
 - **[`spinner.rs`](crates/rocm-dash-tui/src/ui/spinner.rs)**'s `spinner_frame`/`parse_progress_pct` — the braille animation and percentage parsing `job_console.rs` renders with
 - **[`panel.rs`](crates/rocm-dash-tui/src/ui/panel.rs)**'s `bento`/`popup` — bordered, titled panels; prefer these over an inline `Block::default()`. Popup geometry and framing live here too: `centered_rect`/`centered_width` size and place a popup, `draw_popup_frame` clears and frames it, and `grey_overlay` dims the backdrop
 - **[`theme.rs`](crates/rocm-dash-tui/src/ui/theme.rs)**'s `StatusTone` and `Theme::tone_color` — the shared status→color mapping. A status enum gets one exhaustive `fn …_tone(status) -> StatusTone` beside them (`job_status_tone`, `instance_status_tone`) and a `Theme::…_color` wrapper (`job_status_color`, `instance_status_color`); screens call the wrapper (or `tone_color(…)` on a tone) instead of an inline `match … => theme.ok/warn/err`. To color a new status enum, add its tone function there rather than a bespoke match per screen
-- **[`widgets.rs`](crates/rocm-dash-tui/src/ui/widgets.rs)**'s `apply_char_key`/`apply_char_key_filtered` — the append-only text-field edit (`Char` appends, `Backspace` pops one char); call it from a form's key handler instead of writing another `push`/`pop` match arm. The `_filtered` form takes a predicate to refuse some chars (a digits-only port); there is no cursor or mid-string editing. The Chat tab's input is the one exception: its keys are first mapped to a `KeyAction` by the pure, separately tested table in [`actions.rs`](crates/rocm-dash-tui/src/app/actions.rs), which also applies them. `cargo test -p xtask dash_text_edit_contract` ([`dash_text_edit_contract.rs`](xtask/src/dash_text_edit_contract.rs)) fails on a hand-rolled `push`/`pop` text edit under `crates/rocm-dash-tui/src/` outside `widgets.rs`; a new exception is a reviewed entry in that test's `ALLOWED` list.
+- **[`widgets.rs`](crates/rocm-dash-tui/src/ui/widgets.rs)**'s `apply_char_key`/`apply_char_key_filtered` — the append-only text-field edit (`Char` appends, `Backspace` pops one char); call it from a form's key handler instead of writing another `push`/`pop` match arm. The `_filtered` form takes a predicate to refuse some chars (a digits-only port); there is no cursor or mid-string editing. The Chat tab's input is the one exception: its keys are first mapped to a `KeyAction` by the pure, separately tested table in [`actions.rs`](crates/rocm-dash-tui/src/app/actions.rs), which also applies them. `cargo test -p xtask dash_text_edit_contract` ([`dash_text_edit_contract.rs`](xtask/src/dash_text_edit_contract.rs)) fails on a hand-rolled `push`/`pop` text edit under `crates/rocm-dash-tui/src/` outside `widgets.rs`; a new exception is a reviewed entry in that test's `ALLOWED` list. The same file's `shortcut_key` folds a letter to lowercase: match letter shortcuts on `shortcut_key(key.code)` so they still fire with Caps Lock on (which Unix terminals report exactly like Shift), and never pass text-entry keys through it.
 - **[`scroll.rs`](crates/rocm-dash-tui/src/app/scroll.rs)**'s `ScrollState` (in `app/`, not `ui/`, beside the `AppState` scroll methods) — an offset plus its upper bound, whose `scroll_by(delta)` is the one "add a signed delta, clamp into `[0, max]`, saturate to `u16`" implementation. The job console (both axes), the LOGS dock and the instance Detail modal clamp through it; a new scrollable surface that keeps a `u16` offset with a known bound builds a `ScrollState` from them and stores `pos` back instead of repeating the `i32` clamp arithmetic. The chat transcript and the GPU list clamp with a `min()` against a measured bound (chat also follows the tail) and stay out of it
 
 **Two different components are both informally "the spinner"; they are not interchangeable.** The CLI's [`cli_progress.rs`](apps/rocm/src/cli_progress.rs) `Spinner`/`AnimatedSpinner` above is TTY/stderr-gated for a plain terminal and lives in `apps/rocm`. The dash-TUI's [`spinner.rs`](crates/rocm-dash-tui/src/ui/spinner.rs) above is a pure frame/percentage helper rendered through `job_console.rs` inside a ratatui frame loop, and lives in `crates/rocm-dash-tui`. A dash-TUI screen needs the latter.
@@ -383,15 +396,15 @@ on two counts, and both change how you edit it:
   the modules it declares, such as [catalog.rs](crates/rocm-core/src/diagnose/catalog.rs)
   (each mode's checker and OS scoping) — adding, renaming, or re-scoping a
   failure mode means changing the CLI **first**, then the two docs. That feature is what
-  catches you if you forget. Two sentences in
-  [SKILL.md](skills/rocm-doctor/SKILL.md) are fixtures too. One is the Phase 0
-  sentence "requires `contract_version` N or higher": scenario skill-07 parses
-  it and holds that number (the contract number) equal to what
-  `rocm fix --json` publishes. The other is the "The other N ... print-only"
-  sentence, whose number (the print-only count) is checked by
-  [skill_reference.rs](tests/e2e-cucumber/tests/skill_reference.rs) against the
-  catalog table. Keep both wordings when editing the skill.
-  Raise the contract number only after a release publishes that contract. The
+  catches you if you forget. Some sentences in
+  [SKILL.md](skills/rocm-doctor/SKILL.md) are fixtures too: tests find them by a
+  fixed phrase and read the number or list after it, so reword one only together
+  with the test that reads it. The module doc of
+  [skill_reference.rs](tests/e2e-cucumber/tests/skill_reference.rs) says which test
+  reads which; scenario skill-07 holds the `contract_version` N that Phase 0
+  requires equal to the one `rocm fix --json` publishes, and skill-08 holds the
+  apply replay in the skill's `evals/` equal to what `rocm fix` prints. Raise N
+  only after a release publishes that contract. The
   skill is federated from `main`, and the installer that Phase 0 offers installs
   the release channel, so an earlier raise would make the published skill stop
   on every released CLI.
@@ -430,24 +443,15 @@ that is kept current.
 verbatim into the chat system prompt with `include_str!`, so the YAML
 frontmatter a published skill needs would end up inside that prompt.
 
-## 8) Verification Matrix For This Repo
+## 8) Verification: Hooks And CI Gate
 
-Minimum quality gate before upstream-ready status:
+Gating is automated in two tiers, and the PR author is responsible for the checks passing. A check the tiers run is not listed here as a command to run by hand: a hand-kept list drifts from what they run.
 
-```bash
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p e2e-cucumber --test e2e -- -D warnings
-cargo test --workspace --all-targets
-prek run --all-files
-cargo xtask tpn --check
-cargo xtask e2e
-cargo xtask smoke
-```
+- Hooks run the fast checks at commit and the heavier Rust checks at push. Install them as [CONTRIBUTING.md](CONTRIBUTING.md) says, which owns how the hooks behave; [`.pre-commit-config.yaml`](.pre-commit-config.yaml) owns which hook runs at which stage and on which files. A hook that skipped is a check CI still runs, so it needs no disclosure: saying exactly what was not run applies to the by-hand checks below.
+- CI is the authority: the workflows under `.github/workflows/` (start at [`ci.yml`](.github/workflows/ci.yml)) own what runs where and when, [`docs/ci-hardware-testing.md`](docs/ci-hardware-testing.md) covers the lanes with GPUs, and §12 says to drive it to green.
+- `cargo test` does not run the e2e scenarios §3 requires: the `e2e` target of [`tests/e2e-cucumber`](tests/e2e-cucumber/Cargo.toml) sets `test = false`, and the same setting leaves the harness out of the workspace clippy run, which CI covers with a step of its own. `cargo xtask e2e` runs the scenarios (`cargo xtask e2e -- -n <regex>` selects some while you write them); CI runs them, and the path filters in `ci.yml` decide which pull requests. A green run does not show that a gated scenario ran: see §3 and [the e2e README](tests/e2e-cucumber/README.md).
 
-- `cargo test` skips the scenarios §3 requires: the `e2e` target of [`tests/e2e-cucumber`](tests/e2e-cucumber/Cargo.toml) sets `test = false`. The same setting leaves the harness out of the workspace clippy run, hence the separate `-p e2e-cucumber` line. CI runs both clippy invocations.
-- A green `cargo xtask e2e` does not show that a gated scenario ran (§3 says what to put in the PR text); after a plain run, `tests/e2e-cucumber/results/platform.json` (written from `PlatformManifest` in [`expectation.rs`](tests/e2e-cucumber/src/expectation.rs)) lists each skipped scenario with its reason. A filtered `-n` or `--tags` run is not the minimum quality gate, and neither is a run with `ROCM_CLI_BINARY` set, which tests that prebuilt binary instead of building the change (`e2e_binaries_from` in [`e2e.rs`](xtask/src/e2e.rs)).
-- `prek run --all-files` rewrites files in some hooks, so start from a clean working tree, read the diff it leaves, and re-run the lines above it if it rewrote anything. Some hooks need a tool installed locally (see [CONTRIBUTING.md](CONTRIBUTING.md)); a hook that skips, or fails for want of its tool, is a check that did not run, so say exactly what was not run (below). prek shows a skipped hook as passed unless the hook is `verbose` in [`.pre-commit-config.yaml`](.pre-commit-config.yaml): `powershell-script-analyzer` skips on a non-Windows host that way.
-- `cargo xtask tpn --check` is the `third-party-notices` CI job's command. It is a separate line because the `cargo-tpn` hook inside prek skips silently without the pinned `cargo-about`; run directly, the command fails loudly without it (`run` in [`tpn.rs`](xtask/src/tpn.rs)), which is a check that did not run (below).
+Beyond the hooks and CI, the by-hand checks you owe are the live acceptance runs and manual checks that [`docs/testing.md`](docs/testing.md) and [`docs/manual-testing.md`](docs/manual-testing.md) give for the area you touched, for example the live GPU run of [`vllm_therock_gpu_test.py`](scripts/vllm_therock_gpu_test.py) without `--self-test` (CI already runs its self-test). A GPU is optional but recommended for engine work; where you have one, those runs must pass, and otherwise they are expected to fail gracefully with clear messaging. If such a check could not run, say exactly what was not run and why in the PR text. A check you find yourself running by hand every time belongs in a hook or a CI job, so add it there instead of to this file.
 
 Deleting or weakening a test is a change in its own right: every crate has a committed
 coverage floor in `coverage-floors.toml`, and `cargo xtask coverage` fails when one drops
@@ -465,20 +469,6 @@ check still fails. A scenario that is the only pre-merge guard for a seam no uni
 reaches says so in a comment beside it, as
 `@id:therock-next-09-wheel-devel-adds-the-toolchain` does; when such a scenario slows or
 destabilizes a neighbor, fix the neighbor at its own layer instead of moving the guard.
-
-When relevant to touched behavior, also run targeted checks from `docs/testing.md`, such as:
-
-- focused Rust test groups for touched modules
-- engine-specific GPU self-tests (`--self-test`) or live GPU tests when hardware is available
-- release gate checks for release-path changes (`python scripts/release_readiness.py --self-test`,
-  and the install-lifecycle scenarios: `E2E_INCLUDE_LIFECYCLE=1 E2E_ONLY_LIFECYCLE=1 cargo xtask e2e`)
-
-**Execution environment expectations:**
-
-- By default, tests run on the developer's local machine (Linux or Windows, GPU optional but recommended for engine tests)
-- GPU tests must pass on hardware if available locally; otherwise, they are expected to fail gracefully with clear messaging
-- CI gates run on dedicated hardware and may have different results than local runs; use CI as the authoritative verification
-- If a required check cannot run locally (e.g., GPU not available), say exactly what was not run and why in PR description
 
 ## 9) Release Trust And Signing Requirements
 
@@ -513,6 +503,7 @@ If a vendored upstream tree is introduced in the future, apply the following rul
 - to check whether a review comment already has a reply, do not call `gh api repos/OWNER/REPO/pulls/comments/$id/replies` (GET); it 404s. Fetch the full list (`gh api repos/OWNER/REPO/pulls/{pr}/comments --paginate`) and cross-reference each comment's `in_reply_to_id` against other comments' `id`s
 - when reviewing a revision that answers review feedback, diff it whole against the revision you last reviewed, the same way the author does (**Review-fix commits** below), not only the lines your finding named: a remediation is written in a narrow window, gets the least scrutiny, and is where new defects arrive
 - when reviewing, treat a comment or doc line in the diff that states how the code behaves as a claim to check against that code (§3), not as context; one that is the reason for a decision (§3 says which) is checked before you approve, including that it names where the code makes it true
+- when reviewing, ask for the search and what became of each site when a PR fixes, guards or hardens one place (§3)
 - when reviewing, before marking an objection blocking because it rests on a timing, ordering, concurrency or "this cannot happen" argument, name the mechanism it assumes and where that is defined (file and symbol); an objection whose mechanism you cannot locate is posted as a question, not a blocking finding
 - when reviewing, read the commit messages as well as the diff: each lands in public history on `main`, in the squash commit's body or, under rebase-merge, as a commit of its own (§5)
 
@@ -542,9 +533,7 @@ Watch checks to completion and drive to all-green.
 
 A red check means "not ready" until resolved.
 
-After each review-fix commit, rerun the §8 gate locally and self-review against §3 to §6
-and §11's review-fix commit rules before pushing. Round-trips spent on a scenario number
-out of sequence or a clippy lint cost more than running them first.
+A review-fix commit is pushed like any other: run the §13 checklist before pushing it.
 
 ## 13) Upstream Pre-flight Checklist
 
@@ -555,7 +544,7 @@ Run this checklist before any upstream push, PR update, issue update, or public 
 3. Issue reproduced; fix validated against same repro plus boundaries — *§3*
 4. Regression test added and passing at the appropriate level — *§3*
 5. User-observable behavior covered by a scenario (or its absence justified) — *§3*
-6. Required local gates run (or explicitly documented gaps) — *§8*
+6. Hooks installed; any by-hand check that could not run named in the PR text — *§8*
 7. Leak scan completed across diff and non-diff text surfaces — *§2*
 8. Employer identity (if required), DCO sign-off, and commit-signing requirements preserved — *§2*
 9. Scope remains one logical change at correct layer — *§11*
@@ -570,6 +559,7 @@ Run this checklist before any upstream push, PR update, issue update, or public 
 18. Review-fix commits diffed whole against the reviewed head; no documented option widened inside one — *§11*
 19. Any existing scenario moved off the blocking mock `e2e` job justified as a deletion — *§8*
 20. Every commit message describes its own commit in words still true at the branch head — *§5*
+21. A fix, guard or hardening applied at one place checked against the other sites that share its defect — *§3*
 
 ## 14) Related Internal Workflows
 
@@ -581,7 +571,7 @@ This workflow is advisory and human-enforced. Violations are addressed through:
 
 - **Pre-push review**: Activate this workflow before pushing; review each step
 - **Code review**: Upstream maintainers may request alignment if issues are found
-- **CI gates**: Section 8 checks block CI; ensure all pass before opening PR
+- **CI gates**: required CI checks block merges; once the PR is open, drive every check to green (§12)
 - **Incident response**: If a leak or policy violation reaches upstream, document the root cause and adjust workflow
 
 This file defines OSS safety, verification, and publication guardrails for rocm-cli.

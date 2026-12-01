@@ -478,6 +478,96 @@ async fn running_managed_model(world: &mut E2eWorld) {
     setup_managed_model(world, ServiceRecordOptions::default(), false).await;
 }
 
+/// The figures the refused completion reports, and the way the Chat tab groups
+/// them for a reader. Held as both forms rather than derived: this crate does
+/// not depend on the TUI, so reimplementing the grouping here would only check
+/// the reimplementation. `assert_context_overflow_explained` ties the two
+/// together, so they cannot drift apart silently.
+const OVERFLOW_PROMPT_TOKENS: u64 = 53_820;
+const OVERFLOW_CONTEXT_TOKENS: u64 = 32_768;
+const OVERFLOW_COUNTS_AS_SHOWN: &str = "(53,820 of 32,768 tokens)";
+
+#[given("a running managed model that refuses a request larger than its context window")]
+async fn managed_model_refusing_context_overflow(world: &mut E2eWorld) {
+    let model = "TestModel/E2E-1B";
+    let mock = MockServer::start_refusing_as_context_overflow(
+        model,
+        OVERFLOW_PROMPT_TOKENS,
+        OVERFLOW_CONTEXT_TOKENS,
+    )
+    .await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+    // Planted with the "inference was verified" latch, as a scripted mock is:
+    // without it the CLI's readiness check sends its own `Say ok.` completion,
+    // which this server refuses too, so the model would be demoted before the
+    // user's own turn is ever sent and the scenario would be about discovery.
+    world.register_mock_service_with(ServiceRecordOptions {
+        inference_verified: true,
+        ..ServiceRecordOptions::default()
+    });
+}
+
+/// The id listed ahead of the served one. It sorts first, as the model that
+/// shadows the served one on a real host does.
+const UNSERVED_MODEL_LISTED_FIRST: &str = "AnotherModel/E2E-0.5B";
+
+#[given("a running managed model whose server lists another model first")]
+async fn managed_model_listing_another_first(world: &mut E2eWorld) {
+    let model = "TestModel/E2E-1B";
+    let mock =
+        MockServer::start_listing_other_models_first(model, &[UNSERVED_MODEL_LISTED_FIRST]).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+    // The service record is what names the served model, so the chat has
+    // something to prefer over the first id the listing offers.
+    world.register_mock_service_with(ServiceRecordOptions {
+        inference_verified: true,
+        ..ServiceRecordOptions::default()
+    });
+}
+
+#[then("the chat request names the model the service was launched with")]
+async fn chat_request_names_the_served_model(world: &mut E2eWorld) {
+    // Wait for the user's own turn, not merely for a request: the local-endpoint
+    // detection probe (`Say ok.`) is itself a chat request and lands first, so
+    // reading the newest body without matching races the TUI's async send and
+    // can assert against the probe instead.
+    let body = world
+        .mock
+        .as_ref()
+        .expect("no mock server running")
+        .wait_for_chat_request_where(default_timeout(), |body| {
+            body.get("messages")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|messages| {
+                    messages.iter().any(|m| {
+                        m.get("content")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|c| c.contains(MANAGED_MODEL_PROMPT))
+                    })
+                })
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the user's chat turn never reached the endpoint: {e}"));
+    let sent = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("chat request carried no model field:\n{body}"));
+    let served = world
+        .model_name
+        .as_deref()
+        .expect("the scenario recorded no served model");
+    assert_eq!(
+        sent, served,
+        "the chat asked for {sent:?}; the service was launched with {served:?}. Requesting a \
+         model the server merely lists makes Lemonade evict the served one and reload at its \
+         own default context window."
+    );
+}
+
 #[given(
     "a running managed model answers a request to start a server with a tool call carrying two sets of arguments"
 )]
@@ -1222,6 +1312,18 @@ async fn shrink_until_detail_overflows(world: &mut E2eWorld) {
     // actually gates on the post-resize render.
 }
 
+#[when("the user shrinks the terminal to a short window")]
+async fn shrink_to_a_short_window(world: &mut E2eWorld) {
+    // ROCMAI-1050: the same geometry `shrink_below_menu_logo_layout` uses, under
+    // a name that does not speak of the Esc menu — this is also the height at
+    // which the quit prompt cut the stop command off its own remediation
+    // bullet. Only resizes; the `Then` steps after it gate on a post-resize
+    // frame.
+    session(world)
+        .use_short_size()
+        .unwrap_or_else(|e| panic!("failed to shrink the dashboard: {e}"));
+}
+
 #[when("the user shrinks the terminal below the Esc menu's logo layout")]
 async fn shrink_below_menu_logo_layout(world: &mut E2eWorld) {
     // ROCMAI-1042: at this height the Esc menu's modal is too short for the
@@ -1287,6 +1389,15 @@ async fn open_services_manager(world: &mut E2eWorld) {
     // `should_pane_back_out`'s doc comment calls out as needing Esc to close it.
     session(world)
         .send("s")
+        .unwrap_or_else(|e| panic!("failed to open the services manager: {e}"));
+}
+
+#[when("the user opens the services manager with Caps Lock on")]
+async fn open_services_manager_caps_lock(world: &mut E2eWorld) {
+    // A PTY cannot toggle Caps Lock; `S` is the byte the terminal sends for
+    // `s` with it on.
+    session(world)
+        .send("S")
         .unwrap_or_else(|e| panic!("failed to open the services manager: {e}"));
 }
 
@@ -1787,6 +1898,18 @@ async fn quit_dashboard(world: &mut E2eWorld) {
     quit_tui(world, "the dashboard").await;
 }
 
+#[when("the user quits the dashboard with Caps Lock on")]
+async fn quit_dashboard_caps_lock(world: &mut E2eWorld) {
+    // Sent once, not resent like `quit_and_wait` does: the previous step waited
+    // for the idle Observe frame, so nothing transient can swallow the key.
+    // Demo data never serves a model (`AppState::has_live_instance`), so no
+    // quit-confirm prompt opens.
+    session(world)
+        .send_once_and_wait("Q", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the dashboard did not quit on Q: {e}"));
+}
+
 // ── Two dashboards at once (dash-56) ───────────────────────────────
 
 /// Wait until `tui`'s header says it is connected to a telemetry daemon.
@@ -1918,6 +2041,12 @@ async fn file_at_telemetry_socket_path(world: &mut E2eWorld) {
 /// screen rows, possibly at a space, so both sides of a match are squashed.
 fn squash(text: &str) -> String {
     text.split_whitespace().collect()
+}
+
+/// [`squash`] for text still inside a panel, where the border characters of
+/// each row would otherwise land in the middle of a wrapped sentence.
+fn squash_frame(screen: &str) -> String {
+    squash(&e2e_cucumber::dash_screen::strip_box_drawing(screen))
 }
 
 /// Read once the dashboard has exited: the report goes to the terminal the
@@ -2278,6 +2407,32 @@ async fn quit_confirm_shows_real_stop_command(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// ROCMAI-1050's overflow half: growing the popup cannot save every body, so a
+/// body that still does not fit has to advertise itself instead of being cut
+/// silently — which is the original defect, not a lesser version of it.
+///
+/// The notice and the key names are asserted together on purpose. A notice
+/// that named no keys would leave the user exactly as stuck as the silent cut,
+/// and the keys alone would not say there was anything below. Matched on the
+/// whitespace-collapsed screen because the row is padded out to the popup's
+/// width. It cannot wrap: the footer is an unwrapped `Paragraph` in a one-row
+/// constraint, so a row too long for the popup is clipped instead. At this
+/// geometry the tail is clipped, but "PgUp/PgDn" sits inside that boundary.
+#[then("the quit prompt says there is more to read and names the keys that scroll it")]
+async fn quit_confirm_announces_more_to_read(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the quit prompt says \"More to read\" and names PgUp/PgDn",
+            |screen| {
+                let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+                flat.contains("More to read") && flat.contains("PgUp/PgDn")
+            },
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// Issue #145's actual stop action, not just the warning: `s` on the
 /// dashboard's quit-confirm prompt is meant to close it and open the Services
 /// overlay instead of resolving an Approve/Deny/Cancel verdict
@@ -2519,6 +2674,66 @@ async fn open_dashboard_from_launcher(world: &mut E2eWorld) {
     tui.wait_for_screen("Updates", default_timeout())
         .await
         .unwrap_or_else(|e| panic!("the dashboard did not open from the launcher: {e}"));
+}
+
+/// The launcher's "Serve a model" row (`LauncherChoice::Serve`, index 1 of
+/// `ui::launcher::ROWS`, after "Set up this system"), which routes to
+/// `run_focused(Focus::Serve)` — a focused host, not the full dashboard.
+///
+/// The form's own panel title is also "Serve a model", the same words as the
+/// menu row that opens it, so the title cannot tell the two screens apart.
+/// `[ Launch ]` can: it is the form's launch button and the front door never
+/// draws it.
+#[when("the user chooses to serve a model from the launcher")]
+async fn open_serve_from_launcher(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Sync on the front door before sending keys, same rationale as
+    // `open_dashboard_from_launcher`.
+    tui.wait_for_screen("Set up this system", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the launcher front door never appeared: {e}"));
+    // Serve has no single-key shortcut like `d` (`OpenDashboard`'s): it is the
+    // 2nd row, one move down from the default (Set up) selection, then `Enter`
+    // (`choice_for(sel)`).
+    tui.send("j")
+        .unwrap_or_else(|e| panic!("failed to select Serve in the launcher: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to open the serve flow from the launcher: {e}"));
+    tui.wait_for_screen("[ Launch ]", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the serve form did not open from the launcher: {e}"));
+}
+
+/// The focused host is asserted by what only it draws: `ui::draw_focused`'s
+/// single footer hint, whose whole point is that this window returns to the
+/// launcher menu rather than to a tab shell. The full dashboard draws its tab
+/// legend there instead — so a regression that routed this row into the
+/// dashboard (or that opened the form over a tab shell) fails here rather than
+/// passing on the form alone, which both routes show.
+#[then("the serve form is shown in a window that offers the way back to the menu")]
+async fn focused_serve_window_displayed(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_for_screen("Esc  back to menu", default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the serve form did not open as a focused window — if the form is \
+                 showing but this footer is not, the launcher's Serve row stopped \
+                 routing to `run_focused`: {e}"
+            )
+        });
+    let screen = tui.screen_text();
+    assert!(
+        screen.contains("[ Launch ]"),
+        "the focused window is not showing the serve form:\n{screen}"
+    );
+    // "Updates" is the marker `open_dashboard_from_launcher` waits for to prove
+    // the FULL dashboard opened, so its absence is what distinguishes the two
+    // routes from the same menu.
+    assert!(
+        !screen.contains("Updates"),
+        "the Serve row opened the full dashboard instead of a focused window:\n{screen}"
+    );
 }
 
 #[when("the user quits back to the launcher")]
@@ -2939,6 +3154,85 @@ async fn managed_model_response_displayed(world: &mut E2eWorld) {
         .wait_for_screen("mock response for testing", default_timeout())
         .await
         .unwrap_or_else(|e| panic!("the managed model's response did not appear: {e}"));
+}
+
+/// The sentence the Chat tab shows in place of a provider's context-overflow
+/// body, copied from `context_overflow_message` in
+/// `crates/rocm-dash-tui/src/app/chat_runtime.rs` because this crate does not
+/// depend on the TUI. Change them together. Squashed before matching: it wraps
+/// across transcript rows, possibly at a space (see [`squash`]).
+const CONTEXT_OVERFLOW_SENTENCE: &str = "This request is larger than the model's context window";
+const CONTEXT_OVERFLOW_CAUSES: &str =
+    "The assistant's built-in instructions and any long ROCm check result both count toward it.";
+const CONTEXT_OVERFLOW_REMEDY: &str = "use a model served with a larger context";
+
+/// The provider's own wire detail, which the transcript used to show verbatim
+/// and must not show now. Deliberately not `400`, which a port or a byte count
+/// elsewhere on screen could supply.
+const PROVIDER_WIRE_DETAIL: [&str; 4] = [
+    "exceed_context_size_error",
+    "n_prompt_tokens",
+    "n_ctx",
+    "HttpError",
+];
+
+#[then(
+    "the user is told the request is larger than the model's context window and what counts toward it"
+)]
+async fn assert_context_overflow_explained(world: &mut E2eWorld) {
+    assert_eq!(
+        OVERFLOW_COUNTS_AS_SHOWN.replace(',', ""),
+        format!("({OVERFLOW_PROMPT_TOKENS} of {OVERFLOW_CONTEXT_TOKENS} tokens)"),
+        "the counts asserted on screen must be the ones the mock refuses with"
+    );
+    let markers = [
+        squash(CONTEXT_OVERFLOW_SENTENCE),
+        squash(OVERFLOW_COUNTS_AS_SHOWN),
+        squash(CONTEXT_OVERFLOW_CAUSES),
+        squash(CONTEXT_OVERFLOW_REMEDY),
+    ];
+    let tui = session(world);
+    wait_for_frame(tui, "the context-overflow explanation", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
+#[then("none of the provider's wire detail is shown")]
+async fn assert_no_provider_wire_detail(world: &mut E2eWorld) {
+    // Waits for the tail of the same explanation rather than reading the
+    // screen directly: a negative assertion is only as strong as the frame is
+    // complete, and the frame this returns is one the whole sentence -- which
+    // is where the wire detail used to sit -- was drawn into. See
+    // `wait_for_frame`. The wait itself is already satisfied by the step above.
+    let tui = session(world);
+    let frame = wait_for_frame(
+        tui,
+        "a complete frame carrying the context-overflow explanation",
+        |screen| {
+            let marker = squash(CONTEXT_OVERFLOW_REMEDY);
+            if squash_frame(screen).contains(&marker) {
+                Vec::new()
+            } else {
+                vec![format!("{marker:?}")]
+            }
+        },
+    )
+    .await;
+    // Squashed, so a token the panel wrapped across two rows is still caught:
+    // read raw, `n_prompt_tokens` broken over a border would pass this.
+    let squashed = squash_frame(&frame);
+    for noise in PROVIDER_WIRE_DETAIL {
+        assert!(
+            !squashed.contains(&squash(noise)),
+            "`{noise}` leaked into the transcript:\n{frame}"
+        );
+    }
 }
 
 #[then("the mock received the typed prompt")]

@@ -290,10 +290,11 @@ Feature: Diagnosing failures and listing fixes
   #
   # Unlike diagnose-14, this one IS OS-gated. `print_recipe` still runs before
   # the fix's own platform gate (see `apply` in fix.rs), but the Flags: line it
-  # prints comes from `class_here()`, which looks up the catalog entry for the
-  # *running* host's OS. "AUTO" only renders where `fix-4-render-group` is
+  # prints comes from the recipe's class on the *running* host's OS
+  # (`print_recipe` hands `current_os()` to the plan builder, which asks
+  # `FixRecipe::class_on_os`). "AUTO" only renders where `fix-4-render-group` is
   # actually `Auto` -- bare-metal Linux. Everywhere else (`applies_on` has no
-  # other member) `class_here()` falls back to PRINT-ONLY, the generic "this
+  # other member) that lookup falls back to PRINT-ONLY, the generic "this
   # fix does not apply here" answer diagnose-11 already covers -- not a second,
   # platform-specific behaviour worth asserting under this scenario's name.
   #
@@ -1184,3 +1185,303 @@ Feature: Diagnosing failures and listing fixes
     When the user asks the CLI to diagnose that symptom in machine-readable form
     Then the CLI reports the vLLM compiled-extension load failure as an established cause
     And the CLI can act on the fix named for the vLLM compiled-extension load failure
+
+  # ROCMAI-912. An APU has no private VRAM: every adapter query reports the
+  # fixed BIOS carve-out as the device's memory (512 MiB on a Ryzen 7 4700U,
+  # ~4 GiB on a Strix Halo) while the engine allocates out of system memory the
+  # GPU is given an aperture onto. Comparing a recipe's minimum against the
+  # carve-out refuses nearly every curated model on machines that serve them,
+  # which is why `--model` used to answer "could not determine" on every APU.
+  #
+  # The aperture IS readable -- `mem_info_gtt_total` beside the carve-out on
+  # Linux, `DXGI_ADAPTER_DESC1::SharedSystemMemory` on Windows -- so the figure
+  # the verdict is reached against is that one. The host is simulated, as in
+  # diagnose-40: a kernel topology naming a gfx1151 part and a DRM card
+  # carrying both counters, so the scenario describes the same machine on every
+  # lane rather than whatever GPU the runner has. Linux-gated because the
+  # simulation seam re-roots Linux paths only; the Windows source is covered by
+  # the unit tests in `host_gpu/unified_memory.rs`, which are the only coverage
+  # it can have: no CI lane runs a Windows APU.
+  @id:diagnose-model-an-apu-is-measured-on-its-shared-pool @requires-os:linux
+  Scenario: diagnose-81 - An integrated GPU is judged on the pool it allocates from, not its carve-out
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the memory the answer was reached against is the shared pool, not the carve-out
+    And the model is reported as degraded, because the pool is shared rather than set aside
+
+  # The other half: the pool is readable in general, not on every host. An
+  # older kernel exposes no `mem_info_gtt_total`, and a container may pass no
+  # DRM device through. That host must be told the figure could not be read --
+  # not handed installed system RAM, which over-estimates in the one direction
+  # that produces a confident wrong "it fits", and not the generic
+  # "could not measure the GPU" either, whose remedy is to run `amd-smi` again:
+  # `amd-smi` already answered here, with the wrong pool, and would answer
+  # identically forever.
+  @id:diagnose-model-an-unreadable-shared-pool-is-said-not-guessed @requires-os:linux
+  Scenario: diagnose-82 - An integrated GPU whose pool cannot be read is told so, not given a number
+    Given a machine whose only GPU shares system memory, with the pool it may use unreadable
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the CLI reports that it could not determine the answer
+    And the reason given is that the shared pool could not be read, and no memory figure is claimed
+
+  # The hazard the aperture read introduces. `mem_info_gtt_total` exists on a
+  # discrete card too, so the figure reaches the classification on every host.
+  # A discrete card must be judged on its own VRAM and nothing else: added to
+  # it, an 8 GiB card would answer as 68 GiB and every model would "fit";
+  # replacing it would judge the card on a pool it never allocates from. The
+  # planted machine carries a large aperture beside a small VRAM figure, so a
+  # verdict reached on either wrong number is visible in the report.
+  @id:diagnose-model-a-discrete-card-is-never-credited-with-the-aperture @requires-os:linux
+  Scenario: diagnose-83 - A discrete GPU is judged on its own VRAM, never on the system-memory aperture
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the memory the answer was reached against is the card's own VRAM alone
+
+  # The other half of the aperture's attribution problem, and the one a user can
+  # see. `mem_info_gtt_total` is per device; the verdict answers for one device.
+  # On a host showing two AMD DRM cards there is no way to tell from the file
+  # which figure belongs to the part the engine would allocate from, so neither
+  # is reported -- the user gets "could not determine" instead of a confident
+  # number that might describe the other card. `two_amd_cards_leave_the_gtt_aperture_unattributable`
+  # proves the reader does that; this proves the CLI does.
+  #
+  # The machine is an APU beside a second AMD card that ROCm does not enumerate
+  # as a compute device, which is the shape where this rule is the one that
+  # decides. On a two-card host with no `amd-smi` at all, the sysfs VRAM
+  # fallback's own older ordinal-ambiguity guard (`read_drm_vram_usage`)
+  # withholds every row first, and the answer is "GPU memory unmeasured" before
+  # the aperture is ever consulted -- so the scenario plants a stub `amd-smi`
+  # reporting the one compute device, alongside the two cards in sysfs. The
+  # premise it rests on is diagnose-81: the same APU with the same readable
+  # 60 GiB aperture, alone, does get a figure.
+  @id:diagnose-model-two-amd-cards-leave-the-pool-unattributable @requires-os:linux
+  Scenario: diagnose-84 - An integrated GPU beside a second AMD card is credited with neither pool
+    Given a machine whose integrated GPU shares system memory beside a second AMD card
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the CLI reports that it could not determine the answer
+    And neither card's aperture is offered as the pool the model would use
+
+  # Who the shared-pool softening is allowed to speak about. It is the last
+  # thing the assessment does, and it used to fire on the host alone: every
+  # `Ready` verdict on an APU was downgraded, told "this host's integrated GPU
+  # has no dedicated VRAM" and handed a plan about closing programs and
+  # serving. For a `cpu_only` recipe that is advice about a device the model
+  # never touches -- the engine allocates from system memory, so what the
+  # accelerator's pool is shared with cannot make it worse, and the report
+  # volunteers GPU evidence no earlier branch put there.
+  #
+  # No shipped recipe is `cpu_only` today (all 49 are `gpu_required` or
+  # `gpu_preferred`), so the catalog is planted: a signed recipe index -- the
+  # only way the CLI loads one, as `model-catalog-03` does -- carrying the
+  # smallest curated recipe twice, once as shipped and once with its device
+  # policy and GPU minimum removed. Both halves are asked on the SAME host in
+  # the same scenario, because the first assertion alone would pass just as
+  # happily against a shared-pool check someone had deleted outright; the
+  # second is the premise that makes the first mean something.
+  @id:diagnose-model-a-cpu-only-recipe-is-not-softened-by-a-pool-it-never-uses @requires-os:linux
+  Scenario: diagnose-85 - A CPU-only recipe is not softened by a shared pool it never allocates from
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a recipe catalog offering the smallest curated model CPU-only beside a copy that needs the GPU
+    When the user asks the CLI whether the CPU-only recipe would run, in machine-readable form
+    Then the model is reported ready, with no GPU evidence and nothing to remediate
+    When the user asks the CLI whether the copy that needs the GPU would run, in machine-readable form
+    Then the model is reported as degraded, because the pool is shared rather than set aside
+
+  # The same distinction one layer down, for a model the catalog has no recipe
+  # for. A GGUF outside the catalog is answered with an estimate (diagnose-49),
+  # and that estimate prints the host's memory beside the model's parts with
+  # nothing to tell the two kinds of number apart. On an APU the figure is the
+  # ceiling on a pool the operating system draws on too, so a bare "fits"
+  # against it means "this machine would allow it at best", not "this much is
+  # waiting for it" -- and nothing in the estimate measured how much of the
+  # pool is free. The note is the only place a reader is told which kind of
+  # number they are looking at, and it reaches `--json` on the estimate itself.
+  #
+  # Same planted APU as diagnose-81, same tiny GGUF as diagnose-49. The
+  # aperture is asserted as the figure compared against, not merely that some
+  # note exists: a host that fell back to `cannot_estimate` would carry no
+  # figure at all and this scenario would be describing nothing.
+  @id:diagnose-model-a-gguf-estimate-says-its-pool-is-shared @requires-os:linux
+  Scenario: diagnose-86 - A GGUF estimate on an integrated GPU is told the figure is a shared ceiling, not free memory
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a user asking about a small GGUF file on this machine
+    When the user asks the CLI whether that file would run at 2048 tokens with a q8_0 KV cache, in machine-readable form
+    Then the estimate is compared against the shared pool's ceiling, and says the pool is shared
+
+  # The human-readable half of diagnose-86. The text report words the shared
+  # pool differently from a card's dedicated VRAM, and the label step of
+  # diagnose-50 used to recognise only the dedicated wording, so a correct
+  # ESTIMATED label on an integrated GPU (the Strix Halo lanes) failed it as
+  # "undetermined". Planting the APU puts that branch under every lane.
+  @id:diagnose-model-a-gguf-text-estimate-says-its-pool-is-shared @requires-os:linux
+  Scenario: diagnose-87 - The text report of a GGUF estimate on an integrated GPU is labelled and says the pool is shared
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a user asking about a small GGUF file on this machine
+    When the user asks the CLI whether that file would run at 2048 tokens with a q8_0 KV cache, in human-readable form
+    Then the text report compares the estimate with the shared pool's ceiling and says the pool is shared
+    And the report is labelled an estimate, or undetermined with the figures, and is never ready or blocked
+
+  # WSL2 mounts /dev/shm with no size limit of its own, so it gets the kernel's
+  # default of half the VM's memory -- not the 64 MB a container starts with.
+  # The CLI and the docs used to say WSL2 ships that container default, which
+  # sent a WSL user who read the fix looking for a shortage their machine did
+  # not have. The check itself always read the measured size. What this checks
+  # is that the diagnosis agrees with the machine in front of it, and that the
+  # reason the fix prints says only one thing about WSL2, the pinned sentence
+  # that it gives /dev/shm half the VM's memory -- a wording pin; the first
+  # step's measurement is what shows that sentence true of this machine. The
+  # fix is still offered on WSL2, because a container in the distro, a small
+  # VM or a remount can shrink the allowance; the unit test
+  # `on_wsl2_the_shm_finding_follows_the_measured_allowance_not_a_container_default`
+  # holds that a shrunk allowance there is still reported.
+  #
+  # @requires-wsl, not @requires-os:linux: the premise is WSL2's own default, and
+  # a bare-metal lane would be asserting something about a different platform.
+  # The first step measures the allowance and the VM's memory itself, and fails
+  # with both figures when the allowance is not about half the memory (a
+  # remount) or is under 1 GiB (a VM given about 2 GB or less), so such a lane
+  # says why.
+  @id:diagnose-wsl-usual-shared-memory-is-not-reported-short @requires-wsl
+  Scenario: diagnose-88 - A WSL machine with its usual shared memory is not told it is short, and the fix explains what WSL2 gives it
+    Given a WSL machine whose shared memory is the usual half of its memory
+    When the user asks for a diagnosis without pasting an error, in machine-readable form
+    Then the shared memory allowance is not reported as too small
+    When the user asks the CLI to apply the fix for a shared memory allowance that is too small
+    Then the CLI explains that it will not make the change itself
+    And nothing on the machine is changed
+    And this machine's shared memory allowance is what it was
+    And the reason the fix gives says WSL2 normally gives half the VM's memory
+
+  # `rocm diagnose --help` tells a user who has hit no failure that the command
+  # is for them too: with no `--symptom` it reports what it finds on the
+  # machine as it is, and a diagnosis applies no fix and installs nothing. The
+  # help line alone would only pin the wording, so the same scenario holds the
+  # command to both halves of it. The machine carries the unneeded GPU override
+  # diagnose-62 plants, a misconfiguration every lane reads from the
+  # environment, so a diagnosis with nothing pasted has something to find on
+  # Linux, Windows and WSL alike. "Installs nothing" is checked as what the CLI
+  # owns: its settings and data folders, where a saved setting or an installed
+  # runtime would land, are compared file by file before and after. The cache
+  # folder is left out, because CI shares it between scenarios running at once,
+  # and so is the CLI's own log, which every command opens.
+  # Changes outside the CLI's folders are not observed here. What keeps a
+  # diagnosis from applying a fix is that `rocm_core::apply_fix` has one
+  # caller, `fix` in apps/rocm/src/diagnose_cmd.rs, which only `rocm fix`
+  # dispatches to (diagnose-08 holds that a fix asks first).
+  @id:diagnose-runs-before-a-failure-and-installs-nothing
+  Scenario: diagnose-89 - A user who has hit no failure is told to diagnose anyway, and the diagnosis finds a misconfiguration and installs nothing
+    Given a machine with a known misconfiguration in its environment
+    When the user asks how to diagnose this machine
+    Then the help says the machine can be diagnosed before anything has failed, and that only a fix changes it
+    When the user diagnoses the machine without describing a failure
+    Then the misconfiguration on the machine is reported, with a fix to apply
+    And the CLI's own settings and installs are left as they were
+
+  # A container on WSL that was started without the GPU device cannot reach the
+  # GPU at all, and until that is put right nothing the report says about the
+  # workload can be tried. The pasted out-of-memory error scores far higher,
+  # though, and the report used to rank it first and close with "Next step:
+  # run `rocm fix fix-16-vllm-oom`", sending the user to tune memory on a GPU
+  # their container cannot see (ROCMAI-785).
+  #
+  # The machine is planted: a host root whose kernel string reads as WSL2, with
+  # a docker marker and no `/dev/dxg`, which every Linux lane can stand up.
+  # The report the ticket came from had a 64 MiB `/dev/shm` outranking the
+  # missing device instead, and that shape cannot be planted: `/dev/shm` is
+  # measured from this process's own mount, deliberately not through the host
+  # root (`hardware_root.rs`). The out-of-memory finding stands in for it as the
+  # higher-scoring finding, and being HIGH it also reaches the closing line's
+  # "Next step" branch, which the shared-memory one would not. The
+  # shared-memory host is pinned in rocm-core by
+  # `in_a_docker_container_on_wsl_without_a_gpu_the_missing_device_ranks_first`.
+  @id:diagnose-a-gpu-the-program-cannot-reach-is-ranked-first @requires-os:linux
+  Scenario: diagnose-90 - A GPU the program cannot reach is ranked first and named as the next step
+    Given a container on a WSL machine that was started without the GPU
+    And a user whose vLLM server ran out of GPU memory
+    When the user asks the CLI to diagnose that symptom on that machine
+    Then the cause ranked first is that the GPU is not exposed to the container, above the out-of-memory finding that scores higher
+    And the closing advice names that cause, and the CLI accepts the fix it names on that machine
+
+  # The host the pool read exists for, and the one none of diagnose-81 to
+  # diagnose-87 describes: a machine where nothing reports the GPU's memory at
+  # all. That is a Windows laptop whose integrated GPU has no ROCm build --
+  # `amd-smi` ships inside the SDK, so an unsupported part has no telemetry to
+  # read a carve-out from. Such a host used to be told "the GPU memory on this
+  # host could not be read", with a plan whose one step was to run the telemetry
+  # it does not have; every one of those machines got the same dead end.
+  #
+  # The pool the GPU shares is a different counter and is readable without any
+  # of that, and the kernel topology still names the part, which is what says
+  # the pool belongs to a GPU that allocates from it rather than to a discrete
+  # card beside it. So the answer is a verdict against the pool, as on any other
+  # integrated GPU.
+  #
+  # Simulated as the same APU and the same 60 GiB pool diagnose-81 plants, with
+  # every VRAM counter taken away: that is the Linux spelling of the shape, so
+  # it runs on lanes that have no Windows APU. Linux-gated for the reason
+  # diagnose-81 is -- the simulation seam re-roots Linux paths only.
+  @id:diagnose-model-an-apu-with-no-memory-telemetry-is-still-measured @requires-os:linux
+  Scenario: diagnose-91 - An integrated GPU whose memory nothing reports is still judged on the pool it shares
+    Given a machine whose only GPU shares system memory and reports no memory telemetry
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the memory the answer was reached against is the pool the GPU shares
+    And the model is reported as degraded, because the pool is shared rather than set aside
+
+  # A device the user can already read and write is not a group-membership
+  # problem, whatever groups the user is in. The render-group cause only ever
+  # added score for missing groups, so it was offered here, with a closing
+  # "run `rocm fix fix-4-render-group`" directive asking for sudo and a
+  # re-login. A pasted permission error on the device still raises it; that
+  # half is unit tested (`a_kfd_permission_symptom_still_raises_it_on_a_writable_device`
+  # in crates/rocm-core/src/diagnose/linux.rs).
+  #
+  # The host is simulated like diagnose-40's: a `/dev/kfd` planted under the
+  # scenario's own root, and stand-in `stat`, `id` and `getent` ahead of the
+  # real ones, so the device's mode and owner, the user's groups and the groups
+  # the host has are the scenario's on every lane. The Then step first checks
+  # that the CLI's own inspection sees the device as writable by a user in no
+  # GPU group, the state that used to raise the cause. Not `@requires-bare-metal`:
+  # with the planted root a WSL2 lane examines the simulated machine, as it
+  # does in diagnose-40.
+  @id:diagnose-render-group-not-offered-for-a-writable-device @requires-os:linux
+  Scenario: diagnose-92 - A GPU device the user can already open is not diagnosed as a group-membership problem
+    Given a machine whose GPU compute device every user can read and write, with the user in no GPU group
+    When the user asks the CLI to diagnose the machine, in machine-readable form
+    Then adding the user to a GPU group is not offered as a cause
+
+  # `rocm diagnose` printed a `usermod` line built from the device's owning
+  # group (`video,video` here) while `rocm fix fix-4-render-group` ran its own
+  # hard-coded `render,video`, so the user approved one command and got another.
+  # Both now come from one resolver, which names only groups the host has. The
+  # device belongs to `video`, not the usual `render`, which is where the two
+  # used to differ. Simulated as in diagnose-92; the preview runs nothing, and
+  # the stand-in `sudo` and `usermod` would only record and fail if it did.
+  @id:diagnose-and-fix-propose-the-same-groups @requires-os:linux
+  Scenario: diagnose-93 - The diagnosis and the fix it names propose adding the user to the same groups
+    Given a machine whose GPU compute device belongs to the video group, which the user is not in
+    When the user compares the diagnosis with a preview of the fix it names
+    Then both propose adding the user to the device's own group, once, in the same command
+
+  # A proposed remedy has to name a group that exists on the machine. When the
+  # device belongs to a group the local group database does not name, `stat`
+  # answers the literal `UNKNOWN`, and the diagnosis used to print that lookup
+  # failure as a group the user could join. Fixed by #302 (EAI-8240): the
+  # lookup failure now falls back to `render`. This guards the fix.
+  #
+  # The device is a plain file under a simulated host root and a stand-in `stat`
+  # answers for it, and a stand-in `getent` holds the machine's group database
+  # (`render` and `video`), so neither the lane's own groups nor its GPU matter:
+  # this runs on every Linux lane, GPU or not -- WSL2
+  # included, as `@requires-os:linux` matches a host whose `os_family` is
+  # `linux` and WSL2's is. Every `rocm` call in the scenario carries the planted
+  # host root.
+  @id:diagnose-commands-name-a-real-group @requires-os:linux
+  Scenario: diagnose-94 - Every group named in a diagnosis is one the machine recognises
+    Given a machine whose GPU device belongs to a group the machine cannot name
+    When the user diagnoses a device-permission failure on that machine
+    Then every group named in the remedy exists on the machine
