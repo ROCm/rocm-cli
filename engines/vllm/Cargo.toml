@@ -29,3 +29,6 @@ tempfile = "3"
 [dev-dependencies]
 # The shared engine protocol contract check (`engine_contract`).
 rocm-engine-protocol = { path = "../../crates/rocm-engine-protocol", features = ["test-support"] }
+# The shared scratch-name suffix and its uniqueness check
+# (`rocm_core::test_scratch`). Test-only.
+rocm-core = { path = "../../crates/rocm-core", features = ["test-support"] }

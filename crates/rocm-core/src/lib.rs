@@ -68,6 +68,8 @@ pub mod foreign_temp_probe;
 pub mod tensorizer_override;
 #[cfg(test)]
 mod test_env;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_scratch;
 #[cfg(test)]
 mod test_support;
 pub mod uv;

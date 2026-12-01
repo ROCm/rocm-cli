@@ -7,15 +7,18 @@
 //! `automation.rs`'s tests drive. `jsonl_store.rs`'s tests use only the
 //! throwaway directory: the engine is generic, so they carry their own record.
 //!
-//! Used from every module split out of this crate's former `lib.rs` god file
-//! so the naming/uniqueness scheme for test artifact directories stays in one
-//! place rather than drifting across copies.
+//! Used from every module split out of this crate's former `lib.rs` god file.
+//! The uniqueness scheme for test artifact names lives in
+//! [`crate::test_scratch`], which other crates' tests reach through the
+//! `test-support` feature; it is re-exported here so this crate's
+//! tests reach it the same way they reach the rest of these fixtures.
 
-use crate::{AppPaths, AuditEventRecord, ManagedServiceRecord, unix_time_millis};
+use crate::{AppPaths, AuditEventRecord, ManagedServiceRecord};
 use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) use crate::test_scratch::{assert_each_call_gets_its_own_root, unique_suffix};
 
 /// The volume serial number paired with the 64-bit file index: this
 /// platform's file identity, the way an inode is on Unix. Shared by every
@@ -65,24 +68,6 @@ pub(crate) fn temp_app_paths(name: &str) -> (PathBuf, AppPaths) {
     (root, paths)
 }
 
-/// A name suffix no other call in this test process returns.
-///
-/// The pid separates processes and the timestamp keeps names readable across
-/// runs, but neither separates two tests in one process: `cargo test` runs
-/// them on parallel threads, and two that start in the same millisecond with
-/// the same label got the same root, so one test's cleanup deleted the other's
-/// files. The counter is per-process and monotonic, so no two calls here can
-/// agree.
-pub(crate) fn unique_suffix() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{}-{}-{}",
-        std::process::id(),
-        unix_time_millis(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
 pub(crate) fn workspace_test_artifact_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -113,41 +98,6 @@ pub(crate) fn probe_test_record(port: u16) -> ManagedServiceRecord {
         None,
         None,
     )
-}
-
-/// Call `make_root` from many threads at once, remove what it made, and
-/// assert no two calls returned the same root.
-///
-/// Concurrent rather than sequential, because that is how tests call these
-/// helpers: a run of calls made one after another can let the clock tick
-/// between them and pass by luck, while threads released together all read the
-/// same millisecond, so a root keyed on pid and time alone repeats.
-pub(crate) fn assert_each_call_gets_its_own_root(make_root: impl Fn() -> PathBuf + Sync) {
-    const CALLERS: usize = 16;
-    let start = std::sync::Barrier::new(CALLERS);
-    let roots: Vec<PathBuf> = std::thread::scope(|scope| {
-        let callers: Vec<_> = (0..CALLERS)
-            .map(|_| {
-                scope.spawn(|| {
-                    start.wait();
-                    make_root()
-                })
-            })
-            .collect();
-        callers
-            .into_iter()
-            .map(|caller| caller.join().expect("a caller panicked"))
-            .collect()
-    });
-    for root in &roots {
-        let _ = std::fs::remove_dir_all(root);
-    }
-    let distinct: std::collections::HashSet<_> = roots.iter().collect();
-    assert_eq!(
-        distinct.len(),
-        CALLERS,
-        "two calls with one label must not share a root"
-    );
 }
 
 pub(crate) fn audit_record(tag: &str) -> AuditEventRecord {

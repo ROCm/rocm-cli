@@ -388,50 +388,16 @@ mod tests {
         (port, handle)
     }
     fn probe_state_path(tag: &str) -> PathBuf {
-        // pid + time alone repeat when two threads of one test process ask for
-        // the same label in the same tick; the counter makes every call unique.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         std::env::temp_dir().join(format!(
-            "rocm-vllm-probe-{tag}-{}-{}-{}.json",
-            std::process::id(),
-            current_unix_millis(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            "rocm-vllm-probe-{tag}-{}.json",
+            rocm_core::test_scratch::unique_suffix()
         ))
-    }
-    /// Call `make_path` from many threads at once and assert no two calls
-    /// returned the same path.
-    ///
-    /// Concurrent rather than sequential, because that is how tests call these
-    /// helpers: calls made one after another let the clock tick between them
-    /// and can pass by luck, while threads released together all read the same
-    /// millisecond, so a name keyed on pid and time alone repeats.
-    fn assert_each_call_gets_its_own_path(make_path: impl Fn() -> PathBuf + Sync) {
-        const CALLERS: usize = 16;
-        let start = std::sync::Barrier::new(CALLERS);
-        let paths: Vec<PathBuf> = std::thread::scope(|scope| {
-            let callers: Vec<_> = (0..CALLERS)
-                .map(|_| {
-                    scope.spawn(|| {
-                        start.wait();
-                        make_path()
-                    })
-                })
-                .collect();
-            callers
-                .into_iter()
-                .map(|caller| caller.join().expect("a caller panicked"))
-                .collect()
-        });
-        let distinct: std::collections::HashSet<_> = paths.iter().collect();
-        assert_eq!(
-            distinct.len(),
-            CALLERS,
-            "two calls with one tag must not share a path"
-        );
     }
     #[test]
     fn probe_state_path_gives_each_call_its_own_file_even_for_one_tag() {
-        assert_each_call_gets_its_own_path(|| probe_state_path("same-tag"));
+        rocm_core::test_scratch::assert_each_call_gets_its_own_root(|| {
+            probe_state_path("same-tag")
+        });
     }
     #[test]
     fn inference_verification_latches_into_the_state_file() -> Result<()> {

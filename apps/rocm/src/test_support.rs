@@ -6,7 +6,6 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use rocm_core::{AppPaths, AutomationRuntimeState};
@@ -32,23 +31,9 @@ use crate::therock;
 /// `therock` tests by it.
 pub(crate) static PROCESS_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A name suffix no other call in this test process returns.
-///
-/// Test scratch roots are named `<label>-<suffix>`. The pid separates
-/// processes and the timestamp keeps names readable across runs, but neither
-/// separates two tests in one process: `cargo test` runs them on parallel
-/// threads, and two that start in the same millisecond with the same label got
-/// the same root, so one test's cleanup deleted the other's files. The counter
-/// is per-process and monotonic, so no two calls here can agree.
-pub(crate) fn unique_suffix() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{}-{}-{}",
-        std::process::id(),
-        rocm_core::unix_time_millis(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
+// How scratch paths are named so no two calls collide, and the check that a
+// path helper keeps to it; shared from `rocm-core` rather than copied here.
+pub(crate) use rocm_core::test_scratch::{assert_each_call_gets_its_own_root, unique_suffix};
 
 // The case-count rule for property tests that set their own count, shared with
 // `rocm-core`, its integration tests and the Lemonade engine rather than copied.
@@ -73,41 +58,6 @@ pub(crate) fn split_at_offsets<'a>(bytes: &'a [u8], offsets: &[usize]) -> Vec<&'
     }
     pieces.push(&bytes[start..]);
     pieces
-}
-
-/// Call `make_root` from many threads at once, remove what it made, and
-/// assert no two calls returned the same root.
-///
-/// Concurrent rather than sequential, because that is how tests call these
-/// helpers: a run of calls made one after another can let the clock tick
-/// between them and pass by luck, while threads released together all read the
-/// same millisecond, so a root keyed on pid and time alone repeats.
-pub(crate) fn assert_each_call_gets_its_own_root(make_root: impl Fn() -> PathBuf + Sync) {
-    const CALLERS: usize = 16;
-    let start = std::sync::Barrier::new(CALLERS);
-    let roots: Vec<PathBuf> = std::thread::scope(|scope| {
-        let callers: Vec<_> = (0..CALLERS)
-            .map(|_| {
-                scope.spawn(|| {
-                    start.wait();
-                    make_root()
-                })
-            })
-            .collect();
-        callers
-            .into_iter()
-            .map(|caller| caller.join().expect("a caller panicked"))
-            .collect()
-    });
-    for root in &roots {
-        let _ = std::fs::remove_dir_all(root);
-    }
-    let distinct: std::collections::HashSet<_> = roots.iter().collect();
-    assert_eq!(
-        distinct.len(),
-        CALLERS,
-        "two calls with one label must not share a root"
-    );
 }
 
 /// Write a fake `release-pip` runtime install (manifest, registry entry, and
@@ -439,17 +389,6 @@ pub(crate) fn runtime_registry_entry_names(paths: &AppPaths) -> Vec<String> {
         .collect();
     names.sort();
     names
-}
-
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unique_suffix_never_repeats_within_a_process() {
-        let suffixes: std::collections::HashSet<String> =
-            (0..64).map(|_| unique_suffix()).collect();
-        assert_eq!(suffixes.len(), 64, "two calls must never share a suffix");
-    }
 }
 
 /// Plant an extracted Lemonade tree under `tree_root` the way an install leaves
