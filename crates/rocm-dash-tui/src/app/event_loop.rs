@@ -273,6 +273,9 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
     state.active_tab = args.initial_tab;
     // Serve-wizard recipe picker source (Phase 3 Wave 1), adapted by the bin.
     state.model_recipes = args.model_recipes.clone();
+    // Which engines this host has no adapter for, decided by the bin from the
+    // platform gate `rocm serve` enforces.
+    state.unavailable_engines = args.unavailable_engines.clone();
     // Runtime manager source (Phase 3 Wave 2), adapted by the bin.
     state.runtimes = args.runtimes.clone();
     // Automations manager source (Phase 3 Wave 3), adapted by the bin.
