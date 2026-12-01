@@ -1013,7 +1013,11 @@ impl PipeReader {
 /// then left detached until the pipe closes, and the bytes it had read are
 /// used as they are. A leaked thread per stuck probe is accepted in a test
 /// harness that runs a handful of probes, each once, and exits.
-fn output_within(
+///
+/// Public because `serve_log::probe_text` runs the `ss`/`fuser` holder probes
+/// through it: those need the stderr (`fuser -v` prints there) and the exit
+/// status that `device_memory::bounded_stdout` discards.
+pub fn output_within(
     mut command: std::process::Command,
     timeout: std::time::Duration,
     grace: std::time::Duration,

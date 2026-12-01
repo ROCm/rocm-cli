@@ -373,16 +373,41 @@ pub fn port_is_bindable(port: u16) -> std::io::Result<()> {
     std::net::TcpListener::bind(("127.0.0.1", port)).map(drop)
 }
 
+/// How long each holder probe (`ss`, `fuser`) runs before it is killed.
+///
+/// Both answer in milliseconds on a healthy host; `fuser` walks every process's
+/// `/proc/<pid>/fd` and can stall on a descriptor that points at a hung mount,
+/// so the listing cannot be left unbounded: it is built on the branch that
+/// reports a timeout.
+const HOLDER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a finished or killed holder probe gets for its output pipes to close
+/// ([`crate::capability::output_within`]'s `grace`).
+const HOLDER_PROBE_DRAIN_GRACE: Duration = Duration::from_secs(1);
+
 /// Text naming whatever holds loopback TCP `port`, for a failure message.
 ///
 /// Runs `ss` (every socket state, so a bound-but-not-listening or lingering
 /// socket shows too) and `fuser -v`, and reports each tool's output or why it
-/// could not run. Best-effort and Linux-only; elsewhere it says so.
+/// could not run. Best-effort and Linux-only; elsewhere it says so. Each tool
+/// is killed after [`HOLDER_PROBE_TIMEOUT`], so this returns within a few
+/// seconds, but it still blocks its thread for that long: async callers use
+/// [`port_holders_async`].
 pub fn port_holders(port: u16) -> String {
     #[cfg(target_os = "linux")]
     {
-        let ss = run_probe("ss", &["-tanp", &format!("sport = :{port}")]);
-        let fuser = run_probe("fuser", &["-v", &format!("{port}/tcp")]);
+        let ss = probe_text(
+            "ss",
+            &["-tanp", &format!("sport = :{port}")],
+            HOLDER_PROBE_TIMEOUT,
+            HOLDER_PROBE_DRAIN_GRACE,
+        );
+        let fuser = probe_text(
+            "fuser",
+            &["-v", &format!("{port}/tcp")],
+            HOLDER_PROBE_TIMEOUT,
+            HOLDER_PROBE_DRAIN_GRACE,
+        );
         format!("ss -tanp 'sport = :{port}':\n{ss}\nfuser -v {port}/tcp:\n{fuser}")
     }
     #[cfg(not(target_os = "linux"))]
@@ -391,21 +416,63 @@ pub fn port_holders(port: u16) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn run_probe(program: &str, args: &[&str]) -> String {
-    match std::process::Command::new(program).args(args).output() {
-        Ok(out) => {
-            // `fuser -v` prints its table on stderr, `ss` on stdout.
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
+/// [`port_holders`] off the async worker.
+///
+/// The probes block their thread while they wait, so they run under
+/// `spawn_blocking`. The deadline inside
+/// [`probe_text`] is what ends a stalled probe; `spawn_blocking` alone would only
+/// drop the join handle and leave it running.
+pub async fn port_holders_async(port: u16) -> String {
+    match tokio::task::spawn_blocking(move || port_holders(port)).await {
+        Ok(text) => text,
+        Err(error) => format!("(the holder listing for port {port} did not complete: {error})"),
+    }
+}
+
+/// Run `program args` for at most `timeout` and describe how it went.
+///
+/// The text is its output (stdout then stderr, because `fuser -v` prints its
+/// table on stderr and `ss` on stdout), or why there is none. A program still
+/// running at the deadline is killed and reaped by
+/// [`crate::capability::output_within`].
+pub fn probe_text(program: &str, args: &[&str], timeout: Duration, grace: Duration) -> String {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    describe_probe(
+        program,
+        crate::capability::output_within(command, timeout, grace),
+        timeout,
+    )
+}
+
+fn describe_probe(
+    program: &str,
+    result: std::io::Result<crate::capability::Finished>,
+    timeout: Duration,
+) -> String {
+    use crate::capability::Finished;
+    match result {
+        Err(e) => format!("(could not run {program}: {e})"),
+        Ok(Finished::WaitFailed(e)) => format!("({program} could not be waited on: {e})"),
+        Ok(Finished::TimedOut { stderr }) => {
+            let stderr = String::from_utf8_lossy(&stderr);
+            let stderr = stderr.trim_end();
+            if stderr.is_empty() {
+                format!("({program} did not exit within {timeout:?} and was killed)")
+            } else {
+                format!("({program} did not exit within {timeout:?} and was killed)\n{stderr}")
+            }
+        }
+        Ok(Finished::Exited { output, .. }) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
             let text = text.trim_end();
             if text.is_empty() {
-                format!("(no output, {})", out.status)
+                format!("(no output, {})", output.status)
             } else {
                 text.to_string()
             }
         }
-        Err(e) => format!("(could not run {program}: {e})"),
     }
 }
 
@@ -438,7 +505,7 @@ where
         if tokio::time::Instant::now() >= deadline {
             return Some(format!(
                 "port {port} still unavailable after {budget:?} (connect refused: {refused}, bind: {bindable:?})\n{}",
-                port_holders(port)
+                port_holders_async(port).await
             ));
         }
         retry();
@@ -571,13 +638,13 @@ mod tests {
     use super::{
         MAX_ARCHIVED_LOG_BYTES, SERVE_CLI_MARGIN_SECS, ServeAttempt, archive_service_log,
         chat_failure_evidence, engine_from_serve_args, health_report, parse_log_path,
-        port_is_bindable, read_clamped, read_clamped_file, reported_engine, serve_attempt_report,
-        serve_cli_budget, service_log_for_endpoint, service_log_tail, slugify, tail_lines,
-        wait_for_port_usable,
+        port_is_bindable, probe_text, read_clamped, read_clamped_file, reported_engine,
+        serve_attempt_report, serve_cli_budget, service_log_for_endpoint, service_log_tail,
+        slugify, tail_lines, wait_for_port_usable,
     };
-    // Only the Linux-gated test below calls it; the listing is Linux-only.
+    // Only the Linux-gated tests below call these; the listing is Linux-only.
     #[cfg(target_os = "linux")]
-    use super::port_holders;
+    use super::{port_holders, port_holders_async};
 
     #[test]
     fn cli_budget_outlasts_the_readiness_timeout_by_a_bounded_margin() {
@@ -951,7 +1018,7 @@ managed service launched
         assert!(ss_section.contains(&format!("127.0.0.1:{port}")), "{text}");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn wait_for_port_usable_waits_out_a_bound_but_refused_port() {
         let polls = std::cell::Cell::new(0u32);
         let retries = std::cell::Cell::new(0u32);
@@ -976,7 +1043,7 @@ managed service launched
         assert_eq!((polls.get(), retries.get()), (4, 3));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn wait_for_port_usable_reports_the_port_when_the_budget_runs_out() {
         let note = wait_for_port_usable(
             1,
@@ -994,6 +1061,81 @@ managed service launched
         .expect("a port that never frees must produce a note");
         assert!(note.contains("port 1 still unavailable"), "{note}");
         assert!(note.contains("AddrInUse"), "{note}");
+    }
+
+    /// A stand-in for `fuser` stuck on a hung mount: a program that does not exit
+    /// by itself within the test.
+    #[cfg(unix)]
+    fn never_exits() -> (&'static str, &'static [&'static str]) {
+        ("sleep", &["30"])
+    }
+
+    #[cfg(windows)]
+    fn never_exits() -> (&'static str, &'static [&'static str]) {
+        ("ping.exe", &["-n", "30", "127.0.0.1"])
+    }
+
+    /// The deadline is what bounds a stalled holder probe: it returns at the
+    /// deadline with the text saying so, rather than at the program's own end.
+    /// Delete the deadline (pass a timeout longer than the program runs) and the
+    /// elapsed assertion fails after the stand-in exits on its own.
+    #[test]
+    fn a_probe_that_never_exits_is_killed_at_its_deadline() {
+        let (program, args) = never_exits();
+        let started = std::time::Instant::now();
+        let text = probe_text(
+            program,
+            args,
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "returned after {elapsed:?}, far past the 300ms deadline"
+        );
+        assert!(
+            text.contains("did not exit within 300ms and was killed"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_probe_that_is_not_installed_says_so() {
+        let text = probe_text(
+            "rocm-cli-test-no-such-holder-tool",
+            &[],
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        );
+        assert!(
+            text.starts_with("(could not run rocm-cli-test-no-such-holder-tool: "),
+            "{text}"
+        );
+    }
+
+    /// A tool that fails still gets its stderr into the listing, which is where
+    /// `fuser -v` prints. Unix only: it needs `sh`.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_writes_stderr_and_fails_keeps_both_streams() {
+        let text = probe_text(
+            "sh",
+            &["-c", "echo on-stdout; echo on-stderr >&2; exit 1"],
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+        );
+        assert_eq!(text, "on-stdout\non-stderr");
+    }
+
+    /// The async listing runs the probes off the worker and still returns the
+    /// same shape: both tools named, each followed by its output or why not.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_async_holder_listing_names_both_tools() {
+        let text = port_holders_async(1).await;
+        assert!(text.contains("ss -tanp 'sport = :1':"), "{text}");
+        assert!(text.contains("fuser -v 1/tcp:"), "{text}");
     }
 
     /// A scenario's services directory as `rocm serve --managed` leaves it: a
