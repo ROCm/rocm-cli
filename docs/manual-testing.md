@@ -2798,12 +2798,14 @@ planted host — a simulated APU's sysfs under `ROCM_CLI_TEST_HOST_ROOT`.
 
 Do not read the self-hosted `e2e-gpu-strix-ubuntu` lane as covering the APU
 case. It is where these scenarios *would* run on real gfx1151 hardware, but it
-is not a required check and is skipped whenever the pool has no runner — it was
-skipped on the change that wrote this section. Even when it does run it proves
-less than it looks: the planted root answers every probe there too, so the CLI
-is reading the fixture rather than the machine under it. This section is the
-only check of the listing against an APU's *own* readings, and nothing in CI
-substitutes for it.
+is not a required check and it never starts on a pull request at all: its `if:`
+in `.github/workflows/e2e-selfhosted.yml` excludes `pull_request` and
+`merge_group` outright, leaving `push` to `main`/`release/**`, dispatch and
+nightly. So it did not run on the change that wrote this section, and a free
+runner would not have changed that. Even when it does run it proves less than it
+looks: the planted root answers every probe there too, so the CLI is reading the
+fixture rather than the machine under it. This section is the only check of the
+listing against an APU's *own* readings, and nothing in CI substitutes for it.
 
 The APU case is the one this section was waiting on. `rocm` now reads an
 integrated part's shared pool through `Unified { gtt_total_gib }` (`rocmai-912`
