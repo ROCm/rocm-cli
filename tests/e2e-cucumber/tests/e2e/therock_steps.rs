@@ -38,7 +38,7 @@ use crate::e2e::tui_driver::TuiSession;
 /// The exact GFX arch the next layout needs. Not a group label: the aggregate
 /// source publishes one `rocm-sdk-device-<arch>` payload per arch, and
 /// `device-gfx120X-all` is not an extra it declares at all.
-const RAW_ARCH: &str = "gfx1200";
+pub(super) const RAW_ARCH: &str = "gfx1200";
 /// The family label `RAW_ARCH` normalizes to, used for the tarball file names
 /// and the canonical (non-next) resolution.
 const GROUP_FAMILY: &str = "gfx120X-all";
@@ -83,7 +83,7 @@ const NEXT_TORCHAUDIO_FOREIGN_WHEEL_VERSION: &str = "2.9.1.3+rocm10.0.0";
 const ANY_WHEEL_TAG: &str = "py3-none-any";
 const FOREIGN_WHEEL_TAG: &str = "cp39-cp39-macosx_11_0_arm64";
 
-const CURRENT_ROCM_VERSION: &str = "7.10.0";
+pub(super) const CURRENT_ROCM_VERSION: &str = "7.10.0";
 const CURRENT_TORCH_VERSION: &str = "2.9.0+rocm7.10.0";
 const CURRENT_TORCHVISION_VERSION: &str = "0.24.0+rocm7.10.0";
 const CURRENT_TORCHAUDIO_VERSION: &str = "2.9.0+rocm7.10.0";
@@ -271,7 +271,7 @@ async fn canonical_pip_index_fixture(world: &mut E2eWorld) {
 }
 
 /// File the recording `uv` appends to, one line per invocation.
-const UV_INVOCATION_LOG: &str = "uv-invocations.log";
+pub(super) const UV_INVOCATION_LOG: &str = "uv-invocations.log";
 
 /// The per-scenario cache folder, under the scenario root.
 const SCRATCH_CACHE_DIR: &str = "scratch-cache";
