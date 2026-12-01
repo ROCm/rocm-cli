@@ -355,15 +355,19 @@ fn launch_ended_cause_on_disk(
 }
 
 /// Settle a launch whose server ended before it became ready, record it in
-/// the audit log (`why` says how it ended), and return `message` with the
-/// memory guidance a plain `serve` would print for it.
+/// the audit log (`why` says how it ended), and return `message` with the note
+/// a plain `serve` would print for the cause its log names: the memory
+/// guidance for a vLLM launch that ran out of VRAM, or the fatal-error note
+/// for one whose engine logged a fatal error ([`EndedLaunchCause`]).
 ///
-/// Shared by a `--wait` that saw the server exit and the interactive wait's
-/// engine-failed or process-exited stop: the record is settled by
+/// For the interactive wait's engine-failed or process-exited stop, which is a
+/// launch this invocation made (`reused` is `false`): the record is settled by
 /// [`settle_exited_service`] (`stopped`, or the engine's own `failed`, never
-/// over a stop already recorded), and a vLLM launch that ran out of VRAM gets
-/// the same note either way. "starting" is the status the note keys on for
-/// "never became ready", whatever the settled record now says.
+/// over a stop already recorded). A `--wait` that saw the server exit reaches
+/// the same [`report_ended_launch`] through [`died_during_wait`], which settles
+/// the record itself because it needs the verdict to choose its message.
+/// "starting" is the status the note keys on for "never became ready",
+/// whatever the settled record now says.
 pub(super) fn settle_ended_launch(
     paths: &AppPaths,
     service_id: &str,
@@ -2613,6 +2617,9 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    // A non-regression pin, not a new-behaviour test: the code before the fatal
+    // note gave this output too. It fails if the fatal-error branch were to
+    // start displacing the memory note for a log that also carries the wrapper.
     #[test]
     fn died_during_wait_keeps_the_timeout_wording_for_an_oom_death_that_logs_the_wrapper() {
         let (root, paths) = test_paths("wait-died-oom-wrapper");
@@ -2748,6 +2755,9 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    // A non-regression pin, like the `died_during_wait` one above: the code
+    // before the fatal note gave this output too, and it fails if the fatal
+    // note starts displacing the memory one on the interactive path.
     #[test]
     fn settle_ended_launch_gives_an_out_of_memory_death_the_memory_note_alone() {
         // The class's other member: an OOM log carries the engine-core wrapper

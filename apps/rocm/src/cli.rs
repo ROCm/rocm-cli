@@ -577,9 +577,16 @@ rocm model --verbose"
     /// piped or redirected run prints the plain machine-readable form, which carries no
     /// post-launch notes (it still prints the pre-launch planning ones), and --verbose
     /// streams the traceback itself. It is never shown for a healthy or
-    /// still-loading server, for a non-memory failure, or for a run that reused an
-    /// already-running server rather than launching one; read that server's own log with
-    /// `rocm services logs <service-id>`.
+    /// still-loading server, for a failure whose log shows no out-of-memory signature, or for
+    /// a run that reused an already-running server rather than launching one; read that
+    /// server's own log with `rocm services logs <service-id>`.
+    ///
+    /// A failure whose log shows a fatal engine error instead (the engine core giving up,
+    /// or a GPU fault; the log lines are listed in docs/vllm.md) gets a different note in
+    /// the same place: it quotes that line, says the server cannot recover, and the summary
+    /// reads `failed to start` rather than `not ready yet`. The memory note wins when the
+    /// log carries both, and the conditions above (the interactive summary, a launch this
+    /// command made, a server that failed to become ready) apply to it too.
     #[command(after_help = "EXAMPLES:\n  \
 rocm serve qwen\n  \
 rocm serve qwen --engine vllm --port 8000\n  \

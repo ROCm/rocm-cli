@@ -30,7 +30,7 @@ pub const VLLM_FATAL_STARTUP_DETECTED_PREFIX: &str = "Detected a fatal engine er
 /// be something a server that is still coming up never prints. The first entry
 /// is the generic wrapper ([`ENGINE_CORE_WRAPPER_MARKER`]); the others name a
 /// specific cause. `docs/vllm.md`, under "Fatal engine errors during startup",
-/// is the one place the user-facing docs list them, and it links here.
+/// is the one place the user-facing docs list them, and it names this constant.
 const FATAL_STARTUP_MARKERS: [&str; 5] = [
     ENGINE_CORE_WRAPPER_MARKER,
     "hsa_status_error_",

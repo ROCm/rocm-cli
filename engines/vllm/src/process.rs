@@ -1465,7 +1465,9 @@ mod tests {
     }
 
     /// The same child with no fatal line is still waited on: the early exit is
-    /// driven by the line, not by the log having content.
+    /// driven by the line, not by the log having content. A non-regression pin
+    /// (the wait ran to its timeout before the log was followed at all): it
+    /// fails if following the log ever ends the wait on a healthy one.
     #[cfg(unix)]
     #[test]
     fn a_healthy_log_does_not_end_the_readiness_wait() {
