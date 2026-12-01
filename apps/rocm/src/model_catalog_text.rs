@@ -60,7 +60,8 @@ const MODEL_CATALOG_VERBOSE_HEADER: &str = "model recipes";
 ///
 /// It does not say the GPU "has no dedicated VRAM". Such a part usually does
 /// report some: the BIOS carve-out, which the simulated hosts behind
-/// `model-catalog-10` and `-13` plant as a VRAM counter and which the docs call
+/// `model-catalog-10`, `-11` and `-13` plant as a VRAM counter -- all three
+/// through the one `plant_integrated_gpu` helper -- and which the docs call
 /// a carve-out. (`model-catalog-12` plants none, which is the other shape this
 /// wording has to stay true on.) The claim that is true, and the one that
 /// matters to a reader
@@ -956,12 +957,14 @@ fn append_model_fit_lines(
     paths: Option<&AppPaths>,
 ) {
     let gpu_memory_gib = gpu_memory.map(|gpu| gpu.total_gib);
-    // Name what the figure *is*, not only how large it is. An integrated GPU
-    // has no VRAM, so calling its pool that asserts memory private to the card
+    // Name what the figure *is*, not only how large it is. An integrated GPU's
+    // pool is not VRAM, so calling it that asserts memory private to the card
     // -- the claim `assess_model_readiness` refuses for this very host, forcing
-    // `Degraded` rather than `Ready`. Before this change an APU reached here
-    // with no figure and took the `unknown` arm; saying the wrong thing is
-    // worse than saying nothing, so the figure arrives labelled.
+    // `Degraded` rather than `Ready`. (The part may well report a VRAM counter;
+    // it is the BIOS carve-out, and it is not the figure weighed here.) Before
+    // this change an APU reached here with no figure and took the `unknown`
+    // arm; saying the wrong thing is worse than saying nothing, so the figure
+    // arrives labelled.
     let memory_label = if gpu_memory.is_some_and(|gpu| gpu.is_shared_pool) {
         "shared GPU memory pool"
     } else {
@@ -1583,8 +1586,8 @@ mod tests {
         assert_eq!(
             model_recipe_gpu_fit_label(declared, required / 2.0, true),
             Some("larger than this shared pool"),
-            "there is no larger card to fit on a machine whose graphics have no memory of \
-             their own"
+            "there is no larger card to fit on a machine whose graphics allocate from a pool \
+             they share with the operating system"
         );
     }
 
@@ -1620,7 +1623,8 @@ mod tests {
         );
         assert!(
             shared.contains("shared GPU memory pool") && !shared.contains("aggregate GPU VRAM"),
-            "an integrated GPU has no VRAM, so no row may call its pool that: {shared}"
+            "this figure is a shared pool, not memory set aside for the card, so no row may \
+             call it VRAM: {shared}"
         );
 
         let dedicated = render_model_registry_verbose_text_with_context_and_host(

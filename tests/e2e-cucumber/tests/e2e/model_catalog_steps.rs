@@ -476,7 +476,8 @@ async fn assert_verbose_names_the_shared_pool(world: &mut E2eWorld) {
     );
     assert!(
         !output.contains("aggregate GPU VRAM"),
-        "an integrated GPU has no VRAM, so no row may call its pool that:\n{output}"
+        "this figure is a shared pool, not memory set aside for the card, so no row may call \
+         it VRAM:\n{output}"
     );
     // The fitting rows are the ones a user acts on, and this renderer has no
     // closing note to carry the qualification the curated listing ends with.
@@ -504,8 +505,8 @@ async fn assert_remedy_is_actionable(world: &mut E2eWorld) {
     );
     assert!(
         !output.contains("or use a GPU with at least"),
-        "there is no larger card to fit on a machine whose graphics have no memory of \
-         their own:\n{output}"
+        "there is no larger card to fit on a machine whose graphics allocate from a pool they \
+         share with the operating system:\n{output}"
     );
 }
 

@@ -2867,8 +2867,8 @@ async fn assert_unmeasured_machine_is_told_why(world: &mut E2eWorld) {
             "unified_memory_unreadable" => {
                 assert!(
                     evidence.contains("shares with the operating system"),
-                    "the APU reason has to name the missing dedicated-VRAM pool, or the user \
-                     reads it as a fact about the model: {model:#}"
+                    "the APU reason has to say the pool is shared with the operating system, \
+                     or the user reads it as a fact about the model: {model:#}"
                 );
                 assert!(
                     model_field(&model, "fix").is_null(),
