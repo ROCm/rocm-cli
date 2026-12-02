@@ -7,7 +7,9 @@
 //! A fresh install is a multi-gigabyte download and a tree several times that
 //! size: on a Windows gfx1151 host, Lemonade's `llamacpp:rocm` backend fetched
 //! 4.7 GB (Lemonade's own `Total:` line) and the finished tree measured 24.3 GiB,
-//! almost all of it the ROCm runtime Lemonade bundles with the backend. Before
+//! almost all of it the ROCm runtime Lemonade bundles with the backend (which it
+//! does not, when the active ROCm SDK is offered to it and matches; see
+//! [`crate::sdk_root`]). Before
 //! this module the only thing a user saw was a one-line "Preparing..." and then,
 //! from `rocm serve`, up to ten silent minutes. [`plan_install_preflight`] decides
 //! whether an install is about to write a new tree, and [`InstallPreflight`]
@@ -28,8 +30,9 @@ use rocm_core::{
 
 use crate::install::{
     installed_runtime_version, lemonade_root, lemond_path_in, manifest_path, needs_extraction,
-    runtime_dir_in,
+    previous_dir_for, runtime_dir_in, staging_dir_for,
 };
+use crate::sdk_root::SdkOfferStatus;
 
 /// Download size of an install that fetches the llama.cpp ROCm backend: the
 /// embeddable archive plus the backend. Lemonade printed `Total: 4.7 GB`
@@ -71,13 +74,26 @@ pub(crate) struct InstallPreflight {
     /// ROCm installs; a recorded install anywhere else is announced but not
     /// listed, and a pointer to it would be false.
     pub(crate) other_install_listed: bool,
-    /// Bytes the install deletes before it extracts: the existing runtime
-    /// folder when this install replaces it (`--reinstall`, a new Lemonade
-    /// version, or a missing server binary), whose space is free by the time
-    /// the download starts. Zero when the tree is kept.
+    /// Bytes of the existing runtime folder when this install replaces it
+    /// (`--reinstall`, a new Lemonade version, or a missing server binary),
+    /// whose space is normally free by the time the backend download starts:
+    /// `swap_in_runtime` removes the folder once the new embeddable tree is in
+    /// place, which `lib.rs`'s `install_and_record` completes before it prepares
+    /// the backend. That removal is best effort: when it fails the install still
+    /// succeeds with a warning and the old tree keeps its space, so the figure
+    /// can overstate the room the backend download has. The old folder is also
+    /// still on the drive while the new tree is extracted. Zero when the tree
+    /// is kept.
     pub(crate) replaced_bytes: u64,
     /// Free bytes on the drive holding `target_root`, when known.
     pub(crate) available: Option<u64>,
+    /// What offering the active managed ROCm SDK to Lemonade as its ROCm runtime
+    /// came to ([`crate::sdk_root`]): offered, or could not be (the root could
+    /// not be staged, so Lemonade gets the SDK root as it is, which it does not
+    /// accept on Linux), or nothing to say. Set by the caller from the same
+    /// process environment the install then runs with, so the notice says what
+    /// the install does.
+    pub(crate) sdk_offer: SdkOfferStatus,
 }
 
 /// Outcome of comparing the preflight's free space with the install's size.
@@ -117,9 +133,9 @@ pub(crate) fn plan_install_preflight(
     let other_install_listed = other_install
         .as_deref()
         .is_some_and(|other| storage_lists(paths, other));
-    // `prepare_embeddable` removes the whole runtime folder, backends included,
-    // before it extracts whenever `needs_extraction` says so, so that is the
-    // space the install frees first.
+    // `prepare_embeddable` replaces the whole runtime folder, backends
+    // included, whenever `needs_extraction` says so, so that is the space the
+    // install normally frees before the backend is prepared.
     let replaced_bytes = if extraction && runtime_dir.exists() {
         directory_bytes(&runtime_dir)
     } else {
@@ -132,6 +148,7 @@ pub(crate) fn plan_install_preflight(
         other_install_listed,
         replaced_bytes,
         available,
+        sdk_offer: SdkOfferStatus::NotOffered,
     })
 }
 
@@ -171,7 +188,7 @@ pub(crate) fn host_refusal_outcome(installed_tree: Option<&Path>) -> String {
 
 /// Total size of the files under `dir`, best effort: symlinks are not followed
 /// and anything unreadable counts as zero, because this only sizes the space an
-/// install is about to free.
+/// install is about to replace, and normally frees.
 fn directory_bytes(dir: &Path) -> u64 {
     let mut total = 0_u64;
     let mut stack = vec![dir.to_path_buf()];
@@ -214,9 +231,30 @@ impl InstallPreflight {
                 disk_text(),
             ),
         ];
+        match &self.sdk_offer {
+            SdkOfferStatus::Offered(sdk) => {
+                // The figures above are what a fresh ROCm runtime costs, which is
+                // what is downloaded when the SDK's version is not the one the
+                // backend is built for. The line says both, so neither is a surprise.
+                lines.push(match sdk.version.as_deref() {
+                    Some(version) => format!(
+                        "  The active ROCm SDK ({version}) is offered to Lemonade as its ROCm runtime. When its ROCm version matches the one the backend is built for, only the llama.cpp backend is downloaded and those sizes do not apply; when it does not, Lemonade downloads a ROCm runtime of its own."
+                    ),
+                    // A root with no version file is taken whatever its version, so
+                    // there is no mismatch for Lemonade to answer with a download.
+                    None => "  The active ROCm SDK is offered to Lemonade as its ROCm runtime. Its version could not be read, so Lemonade takes it as it is: only the llama.cpp backend is downloaded and those sizes do not apply.".to_owned(),
+                });
+            }
+            SdkOfferStatus::Failed(failure) => lines.push(format!(
+                "  Lemonade will not reuse the active ROCm SDK ({failure}), so it downloads a ROCm runtime of its own."
+            )),
+            // No SDK, or one `offer_sdk` leaves unclaimed (see its silent
+            // outcomes): nothing is said about an SDK either way.
+            SdkOfferStatus::NotOffered => {}
+        }
         if self.replaced_bytes > 0 {
             lines.push(format!(
-                "  The existing Lemonade install here ({}) is replaced first, and that space is counted as free.",
+                "  The existing Lemonade install here ({}) is replaced once the new one is extracted beside it, and that space is counted as free for the backend.",
                 format_bytes(self.replaced_bytes)
             ));
         }
@@ -234,6 +272,17 @@ impl InstallPreflight {
         lines
     }
 
+    /// What the low-space warnings add when the active ROCm SDK is offered: their
+    /// figures include the ROCm runtime Lemonade would otherwise download, which
+    /// an SDK of the matching version spares it.
+    const fn reuse_caveat(&self) -> &'static str {
+        if matches!(self.sdk_offer, SdkOfferStatus::Offered(_)) {
+            " Those sizes include a ROCm runtime that the active ROCm SDK may spare Lemonade."
+        } else {
+            ""
+        }
+    }
+
     /// Whether the drive can hold the install.
     ///
     /// Refuses only below [`MIN_INSTALL_BYTES`], the one figure that holds for
@@ -247,9 +296,11 @@ impl InstallPreflight {
         let Some(free_now) = self.available else {
             return SpaceVerdict::Fits;
         };
-        // The install deletes the existing runtime folder before it downloads,
-        // so its space counts. The warnings say so, so the figure shown is the
-        // one compared.
+        // The existing runtime folder is normally deleted before the backend
+        // downloads, so its space counts for the backend warnings, which say so, so the
+        // figure shown is the one compared. The minimum below does not count
+        // it: the old folder is still on the drive while the new embeddable
+        // tree is extracted beside it.
         let available = free_now.saturating_add(self.replaced_bytes);
         let room = if self.replaced_bytes > 0 {
             format!(
@@ -265,10 +316,10 @@ impl InstallPreflight {
             )
         };
         let minimum = rocm_core::with_margin(MIN_INSTALL_BYTES);
-        if available < minimum {
+        if free_now < minimum {
             return SpaceVerdict::Refuse(format!(
                 "{} Nothing was downloaded.",
-                insufficient_space_message(OPERATION, &self.target_root, minimum, available)
+                insufficient_space_message(OPERATION, &self.target_root, minimum, free_now)
             ));
         }
         // The margin is working room for the comparison only. What is printed is
@@ -276,14 +327,16 @@ impl InstallPreflight {
         // for the same download.
         if available < rocm_core::with_margin(FRESH_INSTALL_DOWNLOAD_BYTES) {
             return SpaceVerdict::Tight(format!(
-                "Warning: {room}, and Lemonade's llama.cpp ROCm backend alone is a download of up to about {} (plus room to unpack it). The install will continue: if Lemonade picks a smaller backend for this GPU it may fit, otherwise it will fail partway through.",
-                download_text()
+                "Warning: {room}, and Lemonade's llama.cpp ROCm backend alone is a download of up to about {} (plus room to unpack it). The install will continue: if Lemonade picks a smaller backend for this GPU it may fit, otherwise it will fail partway through.{}",
+                download_text(),
+                self.reuse_caveat()
             ));
         }
         if available < rocm_core::with_margin(FRESH_INSTALL_DISK_BYTES) {
             return SpaceVerdict::Tight(format!(
-                "Warning: free disk space may be insufficient to install Lemonade's llama.cpp ROCm backend: up to about {} needed (plus room to work in), and {room}. The install will continue, but may fail partway through.",
-                disk_text()
+                "Warning: free disk space may be insufficient to install Lemonade's llama.cpp ROCm backend: up to about {} needed (plus room to work in), and {room}. The install will continue, but may fail partway through.{}",
+                disk_text(),
+                self.reuse_caveat()
             ));
         }
         SpaceVerdict::Fits
@@ -326,12 +379,17 @@ pub fn install_tree_root(paths: &AppPaths, env_root: Option<&Path>) -> PathBuf {
 /// The parts of a Lemonade tree that make up the install itself.
 ///
 /// That is the extracted runtime with its backends, the cached archive, and
-/// leftover extraction scratch. Deliberately not the whole folder: under
+/// leftover scratch: the extraction folder and the `runtime.staging` and
+/// `runtime.previous` folders an interrupted reinstall can leave beside the
+/// runtime. Deliberately not the whole folder: under
 /// `<data>/engines/lemonade` the same folder also holds the install record, logs
 /// and server state.
-pub fn install_tree_dirs(tree_root: &Path) -> [PathBuf; 3] {
+pub fn install_tree_dirs(tree_root: &Path) -> [PathBuf; 5] {
+    let runtime_dir = runtime_dir_in(tree_root);
     [
-        runtime_dir_in(tree_root),
+        staging_dir_for(&runtime_dir),
+        previous_dir_for(&runtime_dir),
+        runtime_dir,
         tree_root.join("downloads"),
         tree_root.join("extract"),
     ]
@@ -488,6 +546,7 @@ fn forget_install_record_inside_with(
 mod tests {
     use super::*;
     use crate::install::{LemonadeInstallManifest, write_manifest};
+    use crate::sdk_root::OfferedSdk;
 
     fn paths_in(root: &Path) -> AppPaths {
         AppPaths {
@@ -689,6 +748,107 @@ mod tests {
             other_install_listed: false,
             replaced_bytes,
             available,
+            sdk_offer: SdkOfferStatus::NotOffered,
+        }
+    }
+
+    /// With an SDK offered the notice says so, with its version, and says what
+    /// happens when its version is not the backend's: the sizes it still
+    /// prints are those of Lemonade's own ROCm runtime, and that is what is
+    /// downloaded then. Without one, nothing is said about an SDK.
+    #[test]
+    fn the_notice_says_when_the_active_sdk_is_offered_to_lemonade() {
+        let without = preflight_with(Some(100 * GIB), 0).notice_lines().join("\n");
+        assert!(!without.contains("ROCm SDK"), "{without}");
+
+        let mut preflight = preflight_with(Some(100 * GIB), 0);
+        preflight.sdk_offer = SdkOfferStatus::Offered(OfferedSdk {
+            version: Some("10.1.0".to_owned()),
+        });
+        let notice = preflight.notice_lines().join("\n");
+        assert!(
+            notice.contains(
+                "The active ROCm SDK (10.1.0) is offered to Lemonade as its ROCm runtime."
+            ),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("only the llama.cpp backend is downloaded"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("Lemonade downloads a ROCm runtime of its own"),
+            "{notice}"
+        );
+        // The sizes line is still there, ahead of the line that qualifies it.
+        let sizes = notice
+            .find("a download of up to about")
+            .expect("sizes line");
+        let offered = notice.find("is offered to Lemonade").expect("offer line");
+        assert!(sizes < offered, "{notice}");
+
+        // A root accepted without a version file is offered without one, and
+        // Lemonade takes such a root whatever its version: the line does not
+        // threaten a download.
+        preflight.sdk_offer = SdkOfferStatus::Offered(OfferedSdk { version: None });
+        let notice = preflight.notice_lines().join("\n");
+        assert!(
+            notice.contains("The active ROCm SDK is offered to Lemonade"),
+            "{notice}"
+        );
+        assert!(notice.contains("Lemonade takes it as it is"), "{notice}");
+        assert!(
+            !notice.contains("downloads a ROCm runtime of its own"),
+            "{notice}"
+        );
+    }
+
+    /// An SDK that could not be offered is said not to be reused, with the reason,
+    /// and not said to be offered. This test checks the text the install prints.
+    /// That the state it reports is recorded when staging fails is checked where
+    /// the failure is produced, by
+    /// `a_root_that_cannot_be_staged_leaves_rocm_path_at_the_sdk` in `process.rs`,
+    /// which asserts the state and prints nothing.
+    #[test]
+    fn the_notice_says_when_the_active_sdk_could_not_be_offered() {
+        let mut preflight = preflight_with(Some(100 * GIB), 0);
+        preflight.sdk_offer = SdkOfferStatus::Failed("no room to stage".to_owned());
+        let notice = preflight.notice_lines().join("\n");
+        assert!(
+            notice.contains(
+                "Lemonade will not reuse the active ROCm SDK (no room to stage), so it downloads a ROCm runtime of its own."
+            ),
+            "{notice}"
+        );
+        assert!(!notice.contains("is offered to Lemonade"), "{notice}");
+    }
+
+    /// The low-space warnings quote what a fresh ROCm runtime costs, so with an
+    /// SDK offered they say it may be spared; without one they do not.
+    #[test]
+    fn the_low_space_warnings_say_the_active_sdk_may_spare_the_runtime() {
+        let warning_for = |offered: bool, available: u64| {
+            let mut preflight = preflight_with(Some(available), 0);
+            if offered {
+                preflight.sdk_offer = SdkOfferStatus::Offered(OfferedSdk {
+                    version: Some("10.1.0".to_owned()),
+                });
+            }
+            let SpaceVerdict::Tight(warning) = preflight.space_verdict() else {
+                panic!("{available} bytes is below the sizes quoted");
+            };
+            warning
+        };
+        // Below the download, and between the download and the finished tree.
+        for available in [2 * GIB, 10 * GIB] {
+            assert!(
+                warning_for(true, available).ends_with("may spare Lemonade."),
+                "{available}"
+            );
+            assert!(
+                !warning_for(false, available).contains("may spare Lemonade"),
+                "{available}"
+            );
         }
     }
 
@@ -707,6 +867,12 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("Nothing was downloaded."), "{message}");
+        // The old folder is still on the drive while the new tree is extracted
+        // beside it, so its space does not lift the refusal.
+        assert!(matches!(
+            preflight_with(Some(2 * MIB), 30 * GIB).space_verdict(),
+            SpaceVerdict::Refuse(_)
+        ));
 
         // Room for Lemonade itself but not for the ROCm backend download: warned
         // and allowed, because a smaller backend may still fit.
@@ -782,10 +948,12 @@ mod tests {
         assert_eq!((download.as_str(), disk.as_str()), ("4.4 GiB", "25.0 GiB"));
     }
 
-    /// An install that replaces the existing runtime folder deletes it before
-    /// downloading (`prepare_embeddable` removes the whole folder, backends
-    /// included), so its space is free by then. The preflight sizes that folder,
-    /// counts it, and says so; an install that keeps the tree frees nothing.
+    /// An install that replaces the existing runtime folder removes it once the
+    /// new embeddable tree is swapped in (`swap_in_runtime`), before the backend
+    /// downloads (`prepare_embeddable` removes the whole folder, backends
+    /// included), so its space is normally free by then. The preflight sizes that folder,
+    /// counts it for the backend warnings, and says so; an install that keeps
+    /// the tree frees nothing.
     #[test]
     fn a_reinstall_counts_the_space_of_the_install_it_replaces() {
         let temp = tempfile::tempdir().unwrap();
@@ -807,7 +975,7 @@ mod tests {
         let notice = reinstall.notice_lines().join("\n");
         assert!(
             notice.contains(&format!(
-                "The existing Lemonade install here ({}) is replaced first, and that space is counted as free.",
+                "The existing Lemonade install here ({}) is replaced once the new one is extracted beside it, and that space is counted as free for the backend.",
                 format_bytes(reinstall.replaced_bytes)
             )),
             "{notice}"
@@ -817,7 +985,12 @@ mod tests {
         fs::remove_dir_all(runtime_dir_in(&tree).join("bin")).unwrap();
         let kept = plan_install_preflight(&paths, None, false, |_| Some(2 * GIB)).unwrap();
         assert_eq!(kept.replaced_bytes, 0);
-        assert!(!kept.notice_lines().join("\n").contains("replaced first"));
+        assert!(
+            !kept
+                .notice_lines()
+                .join("\n")
+                .contains("The existing Lemonade install here")
+        );
 
         // The verdict counts it: 2 GiB free warns for the ROCm backend, but the
         // same drive with a 24 GiB install about to be deleted does not.
