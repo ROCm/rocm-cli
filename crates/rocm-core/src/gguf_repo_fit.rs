@@ -111,7 +111,7 @@ impl QuantFit {
     /// to the cap, so it reads the header this run skipped. The counterpart on
     /// the repository, [`RepositoryFit::skipped`], counts these.
     #[must_use]
-    pub fn skipped(&self) -> bool {
+    pub const fn skipped(&self) -> bool {
         matches!(
             self.outcome,
             QuantFitOutcome::NotEstimated {
