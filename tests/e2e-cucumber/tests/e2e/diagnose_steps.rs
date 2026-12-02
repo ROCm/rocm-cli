@@ -5629,6 +5629,27 @@ async fn a_hub_repository_with_only_a_projector(world: &mut E2eWorld) {
     );
 }
 
+/// A repository with nothing a GGUF reader would look at: the files an
+/// ordinary Hugging Face model repository carries.
+///
+/// `serve_files` is `false` because nothing here may be fetched, and a hub that
+/// cannot serve a file body is the strongest way to say so -- if the CLI ever
+/// did ask for one, the scenario fails rather than quietly passing on a
+/// connection count the assertion also checks.
+#[given("a Hugging Face repository that publishes no GGUF file at all")]
+async fn a_hub_repository_with_no_gguf_file(world: &mut E2eWorld) {
+    start_stand_in_hub(
+        world,
+        Some(repository_listing(&[
+            ("README.md", 4_096),
+            ("config.json", 1_024),
+            ("tokenizer.json", 2_200_000),
+            ("model.safetensors", 4_000_000_000),
+        ])),
+        false,
+    );
+}
+
 #[when("the user asks the CLI whether that repository would run, in machine-readable form")]
 async fn user_asks_about_a_bare_repository(world: &mut E2eWorld) {
     run_model_question(
@@ -5850,6 +5871,36 @@ async fn assert_a_projector_only_repository_has_nothing_to_size(world: &mut E2eW
         world,
         1,
         "only the file list may be asked for when there is no language model to size",
+    );
+}
+
+#[then("the CLI says the repository holds no GGUF file, and no header was read")]
+async fn assert_a_repository_with_no_gguf_has_nothing_to_size(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "{:?}", world.cli_stderr);
+    let model = model_section(world);
+    let evidence = evidence_text(&model);
+    assert!(
+        evidence.contains(&format!(
+            "`{UNCURATED_MODEL_REF}` holds no GGUF file, so there is nothing to size"
+        )),
+        "{model:#}"
+    );
+    // The sibling branch's sentence, asserted absent: the two arms differ by
+    // one predicate, and a report that named projectors here would send the
+    // reader looking for a language-model build of files that are not GGUF at
+    // all.
+    assert!(
+        !evidence.contains("multimodal projector (mmproj)"),
+        "there is no projector in this repository, so it may not be named: {model:#}"
+    );
+    assert!(
+        quantization_rows(&model).is_empty(),
+        "a non-GGUF file was offered as a quantization: {model:#}"
+    );
+    assert_hub_connections(
+        world,
+        1,
+        "only the file list may be asked for when the repository holds no GGUF",
     );
 }
 

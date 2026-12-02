@@ -1603,6 +1603,16 @@ Feature: Diagnosing failures and listing fixes
   #
   # The request count is the assertion that matters: the wording can be printed
   # by a build that went on fetching regardless.
+  #
+  # This is the only one of the three "not estimated" reasons covered end to
+  # end, and the carve-out is deliberate rather than an omission. The budget
+  # running out and a header the hub refuses both need one file's request to
+  # fail or stall while its siblings succeed, and the stand-in hub serves every
+  # file from a single fixture with no way to single one out; adding that is a
+  # hub extension this change does not make. Both are covered by unit tests in
+  # `crates/rocm-core/src/gguf_source.rs`, including the classifier that tells
+  # the hub's own refusal from the clock. Said here so that comparing the three
+  # reasons against this file does not read as two of them being forgotten.
   @id:diagnose-a-repository-past-the-probe-cap-says-which-were-not-read
   Scenario: diagnose-102 - A repository with more quantizations than one command reads stops asking and says which it did not read
     Given a Hugging Face repository publishing fifteen quantizations
@@ -1650,3 +1660,18 @@ Feature: Diagnosing failures and listing fixes
     When the user asks the CLI whether that repository would run, and reads the report
     Then the heading counts the quantizations that were compared, not every row of the table
     And the plan offers the largest quantization it read that fits, and says that is what it is
+
+  # The other kind of nothing, and the likeliest one to meet a real user: an
+  # ordinary repository that publishes no GGUF at all, named with
+  # `--model owner/repo` by someone who assumed it held one. diagnose-103 is
+  # its sibling and covers the projectors-only half of the same branch; this is
+  # the half that says "no GGUF file" instead, and the two send a reader
+  # somewhere different -- "convert or find a GGUF build" against "this one has
+  # no language model in it".
+  #
+  # It reads no header either, for the same reason: the file list settles it.
+  @id:diagnose-a-repository-with-no-gguf-file-has-nothing-to-size
+  Scenario: diagnose-105 - A repository that publishes no GGUF file at all is told so, rather than told it holds only projectors
+    Given a Hugging Face repository that publishes no GGUF file at all
+    When the user asks the CLI whether that repository would run, in machine-readable form
+    Then the CLI says the repository holds no GGUF file, and no header was read

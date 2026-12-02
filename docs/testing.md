@@ -7441,9 +7441,26 @@ length, which a shared header would also satisfy, so they are not that proof.
 A repository of fifteen quantizations
 whose rows past the cap say why they were not read while the connection count
 shows the requests stopped (`diagnose-102`), and a repository holding only a
-projector, answered from the file list alone (`diagnose-103`).
+projector, answered from the file list alone (`diagnose-103`). `diagnose-105`
+is that last one's sibling and the likelier case in practice: an ordinary
+repository publishing no GGUF at all, which has to say "no GGUF file" rather
+than name projectors it does not have, and likewise reads no header. Its hub is
+started without a file body to serve, so a build that did fetch one fails the
+scenario rather than passing on the connection count alone.
 
-Those four ask in `--json`, and plant no GPU, so on a hosted runner nothing is
+Two of the three reasons a row carries no figures are deliberately not covered
+end to end. `TooManyQuantizations` is (`diagnose-102`); `BudgetSpent` and
+`HeaderUnreadable` are not, because the stand-in hub serves every file from one
+fixture and has no way to fail or stall one file's header while its siblings
+succeed — injecting that per file is a hub extension this change does not make.
+Both are covered by unit tests in
+[gguf_source.rs](../crates/rocm-core/src/gguf_source.rs), including the
+classifier that tells a hub's own refusal from the budget running out. This is
+a disclosed limitation, not an oversight: a reader comparing the three reasons
+against the feature file would otherwise find two of them missing with nothing
+saying why.
+
+Those five ask in `--json`, and plant no GPU, so on a hosted runner nothing is
 measured, every row of the table reads "not compared", and the two sentences
 only the text report carries — the heading above the table and the plan under
 it — take their other branch. `diagnose-104` is what reaches them.
@@ -7457,7 +7474,7 @@ reason `diagnose-81` is — the seam the card is planted through re-roots Linux
 paths only — and otherwise ungated, so the blocking mock lane runs it.
 
 ```bash
-cargo xtask e2e -- -n '(diagnose-49|diagnose-5[0-7]|diagnose-9[8-9]|diagnose-10[01])'
+cargo xtask e2e -- -n '(diagnose-49|diagnose-5[0-7]|diagnose-10[1-5])'
 ```
 
 ## Doctor Report Preflight
