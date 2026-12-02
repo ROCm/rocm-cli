@@ -7356,7 +7356,7 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   carries, so a healthy host's report would carry boot noise. The *verdict*
   is unaffected: nothing in the SVM phrase list matches those lines, so
   `an_svm_mapping_failure_is_kept_and_the_virtualisation_lines_are_not` and
-  `diagnose-99` both still pass under that mutation. They pin the phrase gate,
+  `diagnose-100` both still pass under that mutation. They pin the phrase gate,
   not the line filter. An earlier revision of this paragraph said they fail on
   it; they do not, and a reviewer running the mutation found so.
 
