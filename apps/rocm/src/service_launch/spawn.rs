@@ -572,7 +572,7 @@ fn simulated_startup_exit_spawner(log_path: &Path) -> Box<SpawnOverride<'static>
         let log = fs::OpenOptions::new().append(true).open(&log_path)?;
         let stderr = log.try_clone()?;
         ProcessCommand::new("sh")
-            .args(["-c", super::readiness::SIMULATED_STARTUP_EXIT_SCRIPT])
+            .args(["-c", super::readiness::simulated_startup_exit_script()])
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(stderr)

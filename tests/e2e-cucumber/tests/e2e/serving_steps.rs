@@ -3781,6 +3781,317 @@ async fn assert_oom_launch_quotes_the_real_line(world: &mut E2eWorld) {
     );
 }
 
+#[given("a managed vLLM launch whose engine will hit a GPU fault during startup")]
+async fn plant_gpu_fault_launch(world: &mut E2eWorld) {
+    // The `gpu-fault` mode of the hook `@id:serve-oom-launch-memory-guidance`
+    // arms. It fabricates only what a GPU-less lane cannot produce: a launch that
+    // never became ready and the raw log a GPU fault leaves. The sentence the
+    // `Then` below asserts is composed by `fatal_startup_note` in
+    // `apps/rocm/src/serve_summary.rs` from the engine's own line.
+    //
+    // Consumed by `e2e_simulate_oom_launch` in
+    // `apps/rocm/src/service_launch/readiness.rs`; spelled out on both sides
+    // because the shipped binary's crate must not depend on this harness.
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_OOM_LAUNCH", "gpu-fault".into()));
+}
+
+#[then("the deployment summary names the engine's fatal startup error")]
+#[then("the serve failure names the engine's fatal startup error")]
+async fn assert_gpu_fault_named(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    // Whitespace-insensitive: the note is long and the 80-column PTY wraps it.
+    let flattened = screen_without_whitespace(&screen);
+    assert!(
+        flattened.contains("theenginereportedafatalerrorduringstartup"),
+        "the screen must say the engine hit a fatal error:\n{screen}"
+    );
+    // The engine's own line is what names the cause. The planted log carries it
+    // twice, once as the engine wrote it and once quoted by the supervisor's
+    // bail, which a real launch writes after it. The first specific-marker line wins, so
+    // this passes whether or not the bail is skipped; the skip itself is pinned
+    // by `the_engines_own_bail_is_not_read_back_as_a_second_failure` in
+    // `crates/rocm-core/src/vllm_fatal.rs`. What is asserted here is that the
+    // note shows the engine's line, which starts with the fault and not with
+    // rocm-cli's own prefix.
+    assert!(
+        flattened
+            .contains("HSA_STATUS_ERROR_EXCEPTION:AnHSAILoperationresultedinahardwareexception"),
+        "the screen must quote the engine's own fault line:\n{screen}"
+    );
+    assert!(
+        !flattened.contains(&screen_without_whitespace(
+            rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
+        )),
+        "the screen must not quote the supervisor's own bail back:\n{screen}"
+    );
+}
+
+#[then("the deployment summary does not blame GPU memory")]
+#[then("the serve failure does not blame GPU memory")]
+async fn assert_gpu_fault_is_not_blamed_on_memory(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    assert!(
+        !flattened.contains("ranoutofGPUmemory") && !flattened.contains("--gpu-memory-utilization"),
+        "a GPU fault is not an out-of-memory failure:\n{screen}"
+    );
+}
+
+#[then("the deployment summary reports the launch as failed to start")]
+async fn assert_summary_reports_failed_to_start(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    // The three places the summary says what state the launch is in. The note
+    // is asserted by the step beside this one; here are the heading and the
+    // status row, which `render_summary` derives from the same cause value as
+    // the note (`EndedLaunchCause::status_label`) and which used to read
+    // "not ready yet" and `starting` next to a note saying the server cannot
+    // recover.
+    assert!(
+        flattened.contains("Deploymentsummary(failedtostart)"),
+        "the heading must say the launch failed to start:\n{screen}"
+    );
+    assert!(
+        flattened.contains("statusfailedtostart"),
+        "the status row must say the launch failed to start:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("notreadyyet") && !flattened.contains("statusstarting"),
+        "a launch known to have failed must not be shown as still starting:\n{screen}"
+    );
+}
+
+#[given("a managed vLLM engine will die of a GPU fault while it starts")]
+async fn arm_gpu_fault_startup_exit_stand_in(world: &mut E2eWorld) {
+    // The `gpu-fault` value of the stand-in `a managed engine will exit while it
+    // starts` arms with `1`; consumed by `e2e_simulate_startup_exit` and
+    // `simulated_startup_exit_script` in
+    // `apps/rocm/src/service_launch/readiness.rs`, spelled out on both sides for
+    // the same reason. Unlike `ROCM_E2E_SIMULATE_OOM_LAUNCH`, this runs a real
+    // child through the production launch, so the process death, the record
+    // settling and the `--wait` failure are all the shipped code. What is
+    // planted is the log the engine core leaves when a GPU fault kills it.
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_STARTUP_EXIT", "gpu-fault".into()));
+}
+
+#[when("the user serves a model with --wait on that engine")]
+async fn serve_wait_on_gpu_fault_stand_in(world: &mut E2eWorld) {
+    // Not `run_rocm_bounded`, which hands the child no `command_env`: the
+    // scenario-env runners do, and this one waits on a blocking thread so the
+    // seconds the `--wait` takes do not stall the scenarios running beside it.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &[
+            "serve",
+            OOM_LAUNCH_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-wait-gpu-fault",
+            "--wait",
+        ],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the --wait failure names the engine's fatal startup error")]
+async fn wait_failure_names_gpu_fault(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no serve rc recorded");
+    let output = serve_output(world);
+    assert!(
+        rc != 0,
+        "a --wait whose server died must fail (exit {rc}):\n{output}"
+    );
+    assert!(
+        output.contains("the server exited before it became ready"),
+        "the failure must say the server exited:\n{output}"
+    );
+    assert!(
+        output.contains(
+            "HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception"
+        ),
+        "the failure must quote the engine's own fault line:\n{output}"
+    );
+    assert!(
+        output.contains("the engine reported a fatal error during startup"),
+        "the failure must carry the fatal-error note:\n{output}"
+    );
+}
+
+#[then("the --wait failure does not advise a longer readiness timeout")]
+async fn wait_failure_offers_no_longer_timeout(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert!(
+        !output.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS") && !output.contains("allow longer"),
+        "waiting longer would not have helped a launch that died of a fault:\n{output}"
+    );
+    assert!(
+        !output.contains("ran out of GPU memory") && !output.contains("--gpu-memory-utilization"),
+        "a GPU fault is not an out-of-memory failure:\n{output}"
+    );
+}
+
+/// How long the process planted for a reused server stays alive. The serve under
+/// test must find it live when it starts (it decides whether to reuse), and it
+/// must be gone by the time the `--wait` pass it is in ends (45 s, `READINESS_WAIT`
+/// in `apps/rocm/src/service_launch/readiness.rs`), which is when the death is
+/// noticed. 20 s leaves room on a loaded host at either end.
+const REUSED_SERVER_LIFETIME_SECS: u32 = 20;
+
+/// Start `sleep` detached from this test process and return its pid.
+///
+/// Started through a shell that exits at once, so the `sleep` is reparented and
+/// reaped by init: no zombie of ours, and nothing for scenario teardown to wait
+/// for. Its output is redirected, because `Command::output` would otherwise
+/// block until the `sleep` closed the inherited pipe.
+fn spawn_detached_sleeper(secs: u32) -> u32 {
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            &format!("sleep {secs} </dev/null >/dev/null 2>&1 & echo $!"),
+        ])
+        .output()
+        .expect("failed to start the stand-in server process");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("the shell did not report the stand-in server's pid")
+}
+
+#[given("a live managed vLLM serve is already running and its engine will die of a GPU fault")]
+async fn plant_live_serve_that_dies_of_a_gpu_fault(world: &mut E2eWorld) {
+    // The premise of `a live managed vLLM serve is already running`, with a real
+    // process behind the record so the death can happen during the `--wait`, and
+    // the log the earlier launch left: the engine core's GPU fault and its
+    // giving up, the lines `ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` writes for
+    // a launch this invocation makes. `starting` plus a live pid keeps the record
+    // live for the reuse decision, as for the other reuse scenarios.
+    let root = world.isolated_root.as_ref().expect("no isolated root");
+    let services = root.path().join("data").join("services");
+    let pid = spawn_detached_sleeper(REUSED_SERVER_LIFETIME_SECS);
+    write_service_record_with(
+        &services,
+        LIVE_REUSE_MODEL,
+        65_534,
+        ServiceRecordOptions {
+            status: "starting",
+            startup_phase: Some("initializing"),
+            supervisor_pid: pid,
+            engine_pid: Some(pid),
+            ..ServiceRecordOptions::default()
+        },
+    );
+    std::fs::write(
+        services.join("e2e-mock.log"),
+        "loading model weights\n\
+         (EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception\n\
+         (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+    )
+    .expect("failed to write the earlier launch's log");
+}
+
+#[when("the user serves that same model with --wait on the running server")]
+async fn serve_wait_on_the_running_server(world: &mut E2eWorld) {
+    // The same arguments as the reuse scenarios, plus `--wait`. The planted
+    // service is reused rather than launched, so the GPU-required pre-flight is
+    // bypassed and the run reaches `wait_on_existing_service`. Off the executor
+    // for the same reason as `serve_wait_on_gpu_fault_stand_in`: the wait takes
+    // most of a readiness pass.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &[
+            "serve",
+            LIVE_REUSE_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-reuse",
+            "--wait",
+        ],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the --wait failure says the server exited and offers the longer readiness timeout")]
+async fn wait_failure_keeps_the_timeout_advice(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no serve rc recorded");
+    let output = serve_output(world);
+    assert!(
+        rc != 0,
+        "a --wait whose server died must fail (exit {rc}):\n{output}"
+    );
+    assert!(
+        output.contains("the server exited before it became ready"),
+        "the failure must say the server exited:\n{output}"
+    );
+    assert!(
+        output.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS") && output.contains("allow longer"),
+        "a death with no known cause keeps the readiness-timeout advice:\n{output}"
+    );
+}
+
+#[then("the --wait failure names no fatal startup error from the earlier launch's log")]
+async fn wait_failure_names_no_cause_for_a_reused_server(world: &mut E2eWorld) {
+    // Asserted together with the outcome above: the exit and the unchanged
+    // timeout wording show the failure was produced, and these show what it
+    // withheld. The log does carry a fatal line, so a failure that read it would
+    // quote it and print the note (serve-73's assertions, inverted).
+    let output = serve_output(world);
+    assert!(
+        !output.contains("HSA_STATUS_ERROR_EXCEPTION")
+            && !output.contains("the engine reported a fatal error during startup"),
+        "a server this invocation did not launch must not be blamed from its log:\n{output}"
+    );
+    assert!(
+        !output.contains("failed to start") && !output.contains("The server cannot recover"),
+        "no launch of this invocation failed to start:\n{output}"
+    );
+}
+
+#[then("the deployment summary does not say the server may still be loading")]
+async fn assert_failed_launch_is_not_still_loading(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    // The launch is known to have ended, and the note says the server cannot
+    // recover, so the generic not-ready explanation (which tells the user the
+    // server may recover) must not sit next to it. The note is asserted by
+    // `assert_gpu_fault_named`; this is the other half of the same screen.
+    assert!(
+        !flattened.contains("maystillbeloading"),
+        "a launch whose log names its fatal error must not also be called still loading:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("didnotreportreadybeforethestartuptimeout"),
+        "the generic startup-timeout explanation contradicts the fatal-error note:\n{screen}"
+    );
+}
+
 #[given("a managed vLLM launch whose compiled extension will fail to load")]
 async fn plant_extension_load_launch(world: &mut E2eWorld) {
     // The `extension-load` mode of the same hook `@id:serve-oom-launch-memory-guidance`

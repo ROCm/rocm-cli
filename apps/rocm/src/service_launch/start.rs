@@ -180,6 +180,7 @@ pub(crate) fn start_managed_service(
         service_id,
         wait_until_ready,
         readiness,
+        false,
         service_pid_is_alive,
     ) {
         return Err(error);

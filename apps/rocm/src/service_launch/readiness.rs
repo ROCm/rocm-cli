@@ -24,6 +24,7 @@ use crate::device_policy_name;
 use crate::endpoint_keys;
 use crate::engine_runtime_select::wait_for_service_http_ready_with_progress;
 use crate::serve_progress;
+use crate::serve_summary::EndedLaunchCause;
 use crate::service_hints;
 use crate::services_text::read_optional_tail_lines;
 use crate::status_for_readiness;
@@ -270,11 +271,18 @@ fn settle_exited_service(
 /// The failure a `--wait` ends with when the server died before it became
 /// ready, after recording the death in the manifest. `None` while the wait did
 /// not apply, the endpoint is serving, or the server is still alive.
+///
+/// `reused` says the server is one an earlier invocation launched and this one
+/// only waited on (`wait_on_existing_service`); it is handed to
+/// [`launch_ended_cause_on_disk`] as the attribution rule
+/// `serve_summary::launch_ended_cause` documents, so such a death names no cause
+/// and keeps the readiness-timeout wording.
 pub(super) fn died_during_wait(
     paths: &AppPaths,
     service_id: &str,
     wait_until_ready: bool,
     readiness: EndpointReadiness,
+    reused: bool,
     pid_alive: impl Fn(u32) -> bool,
 ) -> Option<anyhow::Error> {
     if !wait_until_ready
@@ -293,32 +301,73 @@ pub(super) fn died_during_wait(
             "the server for service `{service_id}` was stopped before it became ready"
         ));
     }
-    let message = format!(
-        "the server exited before it became ready (vLLM and AIM give up after 5 minutes by default; `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS` allow longer); see `{}` for its output",
-        crate::service_hints::service_logs_hint(service_id)
-    );
+    // Read once: the message below and the note `report_ended_launch` appends
+    // are both derived from this one value, so a log that grows between two
+    // reads cannot give the message one reading and the note another.
+    let cause = launch_ended_cause_on_disk(paths, service_id, reused);
+    // The timeout advice is for a server that ran out its readiness budget. One
+    // that stopped on a fatal engine error did not, and a longer timeout would
+    // not have changed it, so it is not offered there; the note
+    // `report_ended_launch` appends names the error instead.
+    let message = if matches!(cause, Some(EndedLaunchCause::FatalEngineError(_))) {
+        format!(
+            "the server exited before it became ready; see `{}` for its output",
+            crate::service_hints::service_logs_hint(service_id)
+        )
+    } else {
+        format!(
+            "the server exited before it became ready (vLLM and AIM give up after 5 minutes by default; `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS` allow longer); see `{}` for its output",
+            crate::service_hints::service_logs_hint(service_id)
+        )
+    };
     // The record is already settled above — the verdict it returned is what
-    // chose the message — so only the audit line and the memory guidance are
+    // chose the message — so only the audit line and the cause's note are
     // left. Settling a second time would re-stamp a record that a concurrent
     // writer may have moved on since.
     Some(anyhow!(report_ended_launch(
         paths,
         service_id,
         "exited during --wait",
-        message
+        message,
+        cause.as_ref(),
     )))
 }
 
+/// What the service's own log says a launch that never became ready died of,
+/// read from the manifest's log path ([`ManagedServiceRecord::read_manifest`])
+/// and classified by [`crate::serve_summary::launch_ended_cause`]. "starting" is
+/// the status that function keys on for "never became ready", whatever the
+/// settled record now says. `reused` is its `already_running`. `None` when the
+/// manifest cannot be read.
+fn launch_ended_cause_on_disk(
+    paths: &AppPaths,
+    service_id: &str,
+    reused: bool,
+) -> Option<EndedLaunchCause> {
+    let record = ManagedServiceRecord::read_manifest(paths, service_id).ok()?;
+    crate::serve_summary::launch_ended_cause(
+        &[],
+        &record.engine,
+        reused,
+        "starting",
+        Some(&record.log_path),
+    )
+}
+
 /// Settle a launch whose server ended before it became ready, record it in
-/// the audit log (`why` says how it ended), and return `message` with the
-/// memory guidance a plain `serve` would print for it.
+/// the audit log (`why` says how it ended), and return `message` with the note
+/// a plain `serve` would print for the cause its log names: the memory
+/// guidance for a vLLM launch that ran out of VRAM, or the fatal-error note
+/// for one whose engine logged a fatal error ([`EndedLaunchCause`]).
 ///
-/// Shared by a `--wait` that saw the server exit and the interactive wait's
-/// engine-failed or process-exited stop: the record is settled by
+/// For the interactive wait's engine-failed or process-exited stop, which is a
+/// launch this invocation made (`reused` is `false`): the record is settled by
 /// [`settle_exited_service`] (`stopped`, or the engine's own `failed`, never
-/// over a stop already recorded), and a vLLM launch that ran out of VRAM gets
-/// the same note either way. "starting" is the status the note keys on for
-/// "never became ready", whatever the settled record now says.
+/// over a stop already recorded). A `--wait` that saw the server exit reaches
+/// the same [`report_ended_launch`] through [`died_during_wait`], which settles
+/// the record itself because it needs the verdict to choose its message.
+/// "starting" is the status the note keys on for "never became ready",
+/// whatever the settled record now says.
 pub(super) fn settle_ended_launch(
     paths: &AppPaths,
     service_id: &str,
@@ -332,17 +381,23 @@ pub(super) fn settle_ended_launch(
         pid_alive,
         UnexplainedDeath::IsRecordedAsStopped,
     );
-    report_ended_launch(paths, service_id, why, message)
+    let cause = launch_ended_cause_on_disk(paths, service_id, false);
+    report_ended_launch(paths, service_id, why, message, cause.as_ref())
 }
 
 /// The reporting half of [`settle_ended_launch`], for a caller that settled the
 /// record itself because it needed [`settle_exited_service`]'s verdict —
 /// whether the death was asked for — to choose `message` in the first place.
+///
+/// `cause` is the one reading the caller took of the log
+/// ([`launch_ended_cause_on_disk`]); this function appends its note and reads no
+/// log of its own.
 fn report_ended_launch(
     paths: &AppPaths,
     service_id: &str,
     why: &str,
     mut message: String,
+    cause: Option<&EndedLaunchCause>,
 ) -> String {
     crate::record_cli_audit_event(
         paths,
@@ -352,16 +407,8 @@ fn report_ended_launch(
         format!("managed service ended before it became ready: {why}"),
         Some(service_id),
     );
-    if let Ok(record) = ManagedServiceRecord::read_manifest(paths, service_id) {
-        for note in crate::serve_summary::append_oom_serve_note(
-            Vec::new(),
-            &record.engine,
-            false,
-            "starting",
-            Some(&record.log_path),
-        ) {
-            let _ = write!(message, "\n  note: {note}");
-        }
+    if let Some(cause) = cause {
+        let _ = write!(message, "\n  note: {}", cause.note());
     }
     message
 }
@@ -480,6 +527,9 @@ pub(super) fn record_wait_outcome(
 ///   ready (nothing to blame on memory), so a scenario can point its port at a
 ///   mock engine and watch what the summary does when the post-launch smoke test
 ///   then fails.
+/// - `gpu-fault`: the launch failed the way [`e2e_simulate_oom_launch`]'s default
+///   one does (`starting`, an owned log) but its log carries a GPU fault instead
+///   of an allocator failure; see [`gpu_fault_startup_log`].
 /// - `extension-load`: the launch died the way a vLLM compiled extension that
 ///   failed to load kills it, and the fabrication stops at the log. What the
 ///   user then sees is built by the engine's own
@@ -488,8 +538,9 @@ pub(super) fn record_wait_outcome(
 ///   [`simulate_extension_load_launch_failure`].
 #[cfg(feature = "e2e-oom-fault-injection")]
 pub(crate) fn e2e_simulate_oom_launch() -> bool {
-    std::env::var_os("ROCM_E2E_SIMULATE_OOM_LAUNCH")
-        .is_some_and(|value| value == "1" || value == "ready" || value == "extension-load")
+    std::env::var_os("ROCM_E2E_SIMULATE_OOM_LAUNCH").is_some_and(|value| {
+        value == "1" || value == "ready" || value == "extension-load" || value == "gpu-fault"
+    })
 }
 
 /// Whether the armed hook is in its `ready` mode (see [`e2e_simulate_oom_launch`]).
@@ -503,6 +554,41 @@ fn e2e_simulate_ready_launch() -> bool {
 #[cfg(feature = "e2e-oom-fault-injection")]
 fn e2e_simulate_extension_load_failure() -> bool {
     std::env::var_os("ROCM_E2E_SIMULATE_OOM_LAUNCH").is_some_and(|value| value == "extension-load")
+}
+
+/// Whether the armed hook is in its `gpu-fault` mode (see
+/// [`e2e_simulate_oom_launch`]).
+#[cfg(feature = "e2e-oom-fault-injection")]
+fn e2e_simulate_gpu_fault_launch() -> bool {
+    std::env::var_os("ROCM_E2E_SIMULATE_OOM_LAUNCH").is_some_and(|value| value == "gpu-fault")
+}
+
+/// Test-only (see [`e2e_simulate_oom_launch`]): the startup log a vLLM launch
+/// leaves behind when its engine core died on a GPU fault, with the API server
+/// still up, followed by the bail the engine's readiness wait writes back into
+/// the shared log when it stops on that line.
+///
+/// Only the engine's own lines and the shared prefix of that bail are planted.
+/// The sentence the scenario asserts is composed by
+/// [`crate::serve_summary::fatal_startup_note`] from the engine's line. The bail
+/// is in the log because the supervisor writes it there on a real launch, after
+/// the engine's line, as here. The first specific-marker line wins, so the engine's line
+/// is what the note quotes whether or not the bail is skipped: that the bail is
+/// never read as a failure of its own is pinned by `rocm-core`'s
+/// `the_engines_own_bail_is_not_read_back_as_a_second_failure`, not by the
+/// scenario.
+#[cfg(feature = "e2e-oom-fault-injection")]
+fn gpu_fault_startup_log() -> String {
+    let fault = "(EngineCore pid=7) ERROR 11-16 11:48:44 [core.py:700] HSA_STATUS_ERROR_EXCEPTION: \
+                 An HSAIL operation resulted in a hardware exception";
+    format!(
+        "(APIServer pid=6) INFO 11-16 11:48:20 [utils.py:253] non-default args\n\
+         (EngineCore pid=7) INFO 11-16 11:48:40 [core.py:98] Initializing engine\n\
+         {fault}\n\
+         (EngineCore pid=7) ERROR 11-16 11:48:44 [core.py:701] EngineCore failed to start.\n\
+         Error: {}{fault}) in the startup log; the server will not become ready\n",
+        rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
+    )
 }
 
 /// Test-only (see [`e2e_simulate_oom_launch`]): the startup log a vLLM launch
@@ -576,13 +662,16 @@ pub(crate) const fn e2e_simulate_oom_launch() -> bool {
 
 /// Test-only switch for the mock lane, compiled in only with
 /// `e2e-oom-fault-injection` and read only on Linux: a managed launch spawns a
-/// stand-in engine that writes one log line and exits during startup, in place
-/// of the real `rocm` serve child, so the interactive startup wait's
-/// process-exited path runs end to end on a host with no GPU. Everything else
-/// about the launch (record, log, wait, settling) is the production path.
+/// stand-in engine that writes its log and exits during startup, in place
+/// of the real `rocm` serve child, so the startup wait's process-exited path
+/// runs end to end on a host with no GPU. `1` is the plain stand-in;
+/// [`SIMULATE_STARTUP_EXIT_GPU_FAULT`] is one whose log ends in a GPU fault.
+/// Everything else about the launch (record, log, wait, settling) is the
+/// production path.
 #[cfg(all(feature = "e2e-oom-fault-injection", target_os = "linux"))]
 pub(crate) fn e2e_simulate_startup_exit() -> bool {
-    std::env::var_os(SIMULATE_STARTUP_EXIT_ENV).is_some_and(|value| value == "1")
+    std::env::var_os(SIMULATE_STARTUP_EXIT_ENV)
+        .is_some_and(|value| value == "1" || value == SIMULATE_STARTUP_EXIT_GPU_FAULT)
 }
 
 /// Release builds, and hosts other than Linux, carry no such switch.
@@ -596,12 +685,29 @@ pub(crate) const fn e2e_simulate_startup_exit() -> bool {
 #[cfg(all(feature = "e2e-oom-fault-injection", target_os = "linux"))]
 const SIMULATE_STARTUP_EXIT_ENV: &str = "ROCM_E2E_SIMULATE_STARTUP_EXIT";
 
+/// The [`SIMULATE_STARTUP_EXIT_ENV`] value whose stand-in engine logs a GPU fault
+/// and the engine core giving up before it exits.
+#[cfg(all(feature = "e2e-oom-fault-injection", target_os = "linux"))]
+const SIMULATE_STARTUP_EXIT_GPU_FAULT: &str = "gpu-fault";
+
 /// What the stand-in engine runs: one meaningful log line, then an exit after
 /// the spawn's immediate-exit check, so the launch is published and the
-/// startup wait (not the spawn) is what sees the process end.
+/// startup wait (not the spawn) is what sees the process end. In the
+/// [`SIMULATE_STARTUP_EXIT_GPU_FAULT`] mode the last lines are the ones a vLLM
+/// engine core that died on a GPU fault leaves.
 #[cfg(all(feature = "e2e-oom-fault-injection", target_os = "linux"))]
-pub(super) const SIMULATED_STARTUP_EXIT_SCRIPT: &str = "echo 'e2e stand-in engine: loading model weights'; sleep 2; \
-     echo 'e2e stand-in engine: exiting during startup'; exit 1";
+pub(super) fn simulated_startup_exit_script() -> &'static str {
+    if std::env::var_os(SIMULATE_STARTUP_EXIT_ENV)
+        .is_some_and(|value| value == SIMULATE_STARTUP_EXIT_GPU_FAULT)
+    {
+        "echo 'e2e stand-in engine: loading model weights'; sleep 2; \
+         echo '(EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception'; \
+         echo '(EngineCore pid=7) ERROR EngineCore failed to start.'; exit 1"
+    } else {
+        "echo 'e2e stand-in engine: loading model weights'; sleep 2; \
+         echo 'e2e stand-in engine: exiting during startup'; exit 1"
+    }
+}
 
 /// Test-only (see [`e2e_simulate_oom_launch`]): fabricate the on-disk state of a
 /// managed vLLM launch, then return the launch report the summary path would see
@@ -611,8 +717,10 @@ pub(super) const SIMULATED_STARTUP_EXIT_SCRIPT: &str = "echo 'e2e stand-in engin
 /// - Default mode (`ROCM_E2E_SIMULATE_OOM_LAUNCH=1`): the launch OOM'd and never
 ///   became ready — `status: "starting"` and a `log_path` whose contents carry a
 ///   real allocator OOM signature.
-///   [`crate::serve_summary::append_oom_serve_note`] then renders the memory-knob
-///   guidance.
+///   [`crate::serve_summary::launch_ended_cause`] then reads a cause that the
+///   summary renders as the memory-knob guidance.
+/// - `gpu-fault` mode: the same, with a log that carries a GPU fault instead;
+///   the note then names that fault. See [`gpu_fault_startup_log`].
 /// - `ready` mode: the launch became ready — `status: "ready"`, the record marked
 ///   inference-verified, and `log_path: None` (nothing failed to start), so the
 ///   caller's smoke test runs against whatever answers on `host:port`.
@@ -692,8 +800,9 @@ pub(super) fn simulate_oom_managed_launch(
     // only the raw OOM line can never see the newest-first scan land on
     // rocm-cli's own sentence instead of the user's error.
     let real_line = "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.";
-    std::fs::write(
-        &record.log_path,
+    let log_text = if e2e_simulate_gpu_fault_launch() {
+        gpu_fault_startup_log()
+    } else {
         format!(
             "{real_line}\n\
              Error: vLLM server process exited before becoming ready (status: exit status: 1)\n\
@@ -707,9 +816,10 @@ pub(super) fn simulate_oom_managed_launch(
             rocm_core::VLLM_OOM_DETECTED_PREFIX,
             rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT,
             rocm_core::VLLM_OOM_DIAGNOSE_COMMAND,
-        ),
-    )
-    .with_context(|| format!("failed to write {}", record.log_path.display()))?;
+        )
+    };
+    std::fs::write(&record.log_path, log_text)
+        .with_context(|| format!("failed to write {}", record.log_path.display()))?;
     Ok(ManagedLaunchReport {
         service_id: service_id.to_owned(),
         endpoint_url: format!("{}/v1", format_http_base_url(host, port)),
@@ -801,7 +911,7 @@ pub(super) fn wait_for_launch_startup(
 /// serving, report it as is; otherwise wait for it like a fresh launch would.
 pub(super) fn wait_on_existing_service(
     paths: &AppPaths,
-    mut report: ManagedLaunchReport,
+    report: ManagedLaunchReport,
     wait_until_ready: bool,
     on_wait_begin: &mut dyn FnMut(&str, u16),
     on_wait_tick: &mut dyn FnMut(Duration),
@@ -819,19 +929,32 @@ pub(super) fn wait_on_existing_service(
     // existing service answers to its own.
     let stored_key = endpoint_keys::endpoint_api_key(paths, &report.service_id);
     let readiness = wait_for_record_ready(paths, &record, stored_key.as_deref(), on_wait_tick);
-    if let Some(error) = died_during_wait(
-        paths,
-        &report.service_id,
-        true,
-        readiness,
-        service_pid_is_alive,
-    ) {
+    finish_wait_on_existing_service(paths, report, &mut record, readiness, service_pid_is_alive)
+}
+
+/// What [`wait_on_existing_service`] does once the wait on the existing server has
+/// returned `readiness`: fail if the server died meanwhile, otherwise record the
+/// outcome. Split out so a test can drive the death without a probe that blocks
+/// for the readiness budget.
+///
+/// The server is one an earlier invocation launched, so a death is handed to
+/// [`died_during_wait`] as `reused: true` and names no cause from its log.
+fn finish_wait_on_existing_service(
+    paths: &AppPaths,
+    mut report: ManagedLaunchReport,
+    record: &mut ManagedServiceRecord,
+    readiness: EndpointReadiness,
+    pid_alive: impl Fn(u32) -> bool,
+) -> Result<ManagedLaunchReport> {
+    if let Some(error) =
+        died_during_wait(paths, &report.service_id, true, readiness, true, pid_alive)
+    {
         return Err(error);
     }
     report.status = status_for_readiness(readiness).to_owned();
     record_wait_outcome(
         paths,
-        &mut record,
+        record,
         &report.status,
         readiness == EndpointReadiness::Serving,
     )?;
@@ -2333,16 +2456,19 @@ mod tests {
 
         // Not waiting, already serving, or still alive: no failure, no change.
         let pending = EndpointReadiness::Unreachable;
-        assert!(died_during_wait(&paths, &id, false, pending, |_| false).is_none());
+        assert!(died_during_wait(&paths, &id, false, pending, false, |_| false).is_none());
         assert!(
-            died_during_wait(&paths, &id, true, EndpointReadiness::Serving, |_| false).is_none()
+            died_during_wait(&paths, &id, true, EndpointReadiness::Serving, false, |_| {
+                false
+            })
+            .is_none()
         );
-        assert!(died_during_wait(&paths, &id, true, pending, |_| true).is_none());
+        assert!(died_during_wait(&paths, &id, true, pending, false, |_| true).is_none());
         assert_eq!(status(), "starting");
         assert!(launch_errors().is_empty(), "{:?}", launch_errors());
 
         // Dead server: the error names the logs command and the record is settled.
-        let error = died_during_wait(&paths, &id, true, pending, |_| false).expect("died");
+        let error = died_during_wait(&paths, &id, true, pending, false, |_| false).expect("died");
         let message = error.to_string();
         assert!(
             message.contains("exited before it became ready"),
@@ -2387,8 +2513,8 @@ mod tests {
         // the state assertion below would fail on fixture carry-over rather
         // than on the behaviour. Found by adding that assertion.
         let _ = fs::remove_file(&stopped.engine_state_path);
-        let error =
-            died_during_wait(&paths, &id, true, pending, |_| false).expect("the wait still ends");
+        let error = died_during_wait(&paths, &id, true, pending, false, |_| false)
+            .expect("the wait still ends");
         let message = error.to_string();
         assert!(
             message.contains("was stopped before it became ready"),
@@ -2417,6 +2543,50 @@ mod tests {
     }
 
     #[test]
+    fn died_during_wait_names_a_fatal_engine_error_and_drops_the_timeout_advice() {
+        let (root, paths) = test_paths("wait-died-fatal");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, std::process::id(), "starting");
+        record.engine = "vllm".to_owned();
+        record.write().expect("write");
+        fs::write(
+            &record.log_path,
+            "INFO loading weights\n\
+             (EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+        )
+        .expect("log");
+        let id = record.service_id;
+        let pending = EndpointReadiness::Unreachable;
+        let message = died_during_wait(&paths, &id, true, pending, false, |_| false)
+            .expect("died")
+            .to_string();
+        assert!(
+            message.contains("HSA_STATUS_ERROR_EXCEPTION: hardware exception"),
+            "the cause is named: {message}"
+        );
+        assert!(
+            !message.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS"),
+            "a longer timeout would not have helped: {message}"
+        );
+
+        // Same log, another engine: its log is not read for a vLLM fault.
+        let mut record = ManagedServiceRecord::read_manifest(&paths, &id).unwrap();
+        record.engine = "lemonade".to_owned();
+        "starting".clone_into(&mut record.status);
+        record.write().expect("write");
+        let message = died_during_wait(&paths, &id, true, pending, false, |_| false)
+            .expect("died")
+            .to_string();
+        assert!(!message.contains("HSA_STATUS_ERROR"), "{message}");
+        assert!(
+            message.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS"),
+            "{message}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn died_during_wait_adds_the_oom_guidance_for_a_vllm_launch_only() {
         let (root, paths) = test_paths("wait-died-oom");
         paths.ensure().expect("paths");
@@ -2430,7 +2600,7 @@ mod tests {
         .expect("log");
         let id = record.service_id;
         let pending = EndpointReadiness::Unreachable;
-        let message = died_during_wait(&paths, &id, true, pending, |_| false)
+        let message = died_during_wait(&paths, &id, true, pending, false, |_| false)
             .expect("died")
             .to_string();
         assert!(message.contains("--gpu-memory-utilization"), "{message}");
@@ -2440,10 +2610,219 @@ mod tests {
         record.engine = "lemonade".to_owned();
         "starting".clone_into(&mut record.status);
         record.write().expect("write");
-        let message = died_during_wait(&paths, &id, true, pending, |_| false)
+        let message = died_during_wait(&paths, &id, true, pending, false, |_| false)
             .expect("died")
             .to_string();
         assert!(!message.contains("--gpu-memory-utilization"), "{message}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // A non-regression pin, not a new-behaviour test: the code before the fatal
+    // note gave this output too. It fails if the fatal-error branch were to
+    // start displacing the memory note for a log that also carries the wrapper.
+    #[test]
+    fn died_during_wait_keeps_the_timeout_wording_for_an_oom_death_that_logs_the_wrapper() {
+        let (root, paths) = test_paths("wait-died-oom-wrapper");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, std::process::id(), "starting");
+        record.engine = "vllm".to_owned();
+        record.write().expect("write");
+        // A real out-of-memory death: the allocator error, then the engine core
+        // giving up, which is also one of the fatal markers.
+        fs::write(
+            &record.log_path,
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+        )
+        .expect("log");
+        let id = record.service_id;
+        let message = died_during_wait(
+            &paths,
+            &id,
+            true,
+            EndpointReadiness::Unreachable,
+            false,
+            |_| false,
+        )
+        .expect("died")
+        .to_string();
+
+        // The memory note is the one printed, and the message is the one an
+        // out-of-memory death gets without the wrapper line: not the
+        // fatal-engine-error wording, which names no timeout.
+        assert!(message.contains("ran out of GPU memory"), "{message}");
+        assert!(!message.contains("fatal error during startup"), "{message}");
+        assert!(
+            message.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS"),
+            "{message}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log() {
+        // Driven through `finish_wait_on_existing_service`, the half of
+        // `wait_on_existing_service` after the probe: the server was launched by
+        // an earlier invocation, and `serve_summary::launch_ended_cause` names no
+        // cause for a reused service even when its log carries one. Without the
+        // flag threaded through, the death below would be reported as this
+        // launch's own fatal error with the timeout advice dropped.
+        let (root, paths) = test_paths("wait-died-reused");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, std::process::id(), "starting");
+        record.engine = "vllm".to_owned();
+        record.write().expect("write");
+        fs::write(
+            &record.log_path,
+            "(EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+        )
+        .expect("log");
+        let report = ManagedLaunchReport {
+            service_id: record.service_id.clone(),
+            endpoint_url: record.endpoint_url.clone(),
+            status: "starting".to_owned(),
+            already_running: true,
+            child_pid: None,
+            log_path: None,
+            manifest_path: None,
+        };
+        let Err(error) = finish_wait_on_existing_service(
+            &paths,
+            report,
+            &mut record,
+            EndpointReadiness::Unreachable,
+            |_| false,
+        ) else {
+            panic!("the server died, so the wait must fail");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("exited before it became ready"),
+            "{message}"
+        );
+        assert!(!message.contains("HSA_STATUS_ERROR"), "{message}");
+        assert!(!message.contains("note:"), "{message}");
+        assert!(
+            message.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS"),
+            "{message}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The ordinary terminal path: the interactive startup wait ended because the
+    /// server process exited, and `settle_ended_launch` (the one call
+    /// `launch_managed_service` makes for it) reads the cause from the service's
+    /// own log. Asserted with the state it settles, so a note cannot be named
+    /// for a launch that was not recorded as ended.
+    #[test]
+    fn settle_ended_launch_names_a_fatal_engine_error_and_records_the_stop() {
+        let (root, paths) = test_paths("settle-ended-fatal");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, std::process::id(), "starting");
+        record.engine = "vllm".to_owned();
+        record.write().expect("write");
+        fs::write(
+            &record.log_path,
+            "INFO loading weights\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n\
+             Traceback (most recent call last):\n\
+             RuntimeError: HIP error: hipErrorIllegalAddress\n",
+        )
+        .expect("log");
+
+        let message = settle_ended_launch(
+            &paths,
+            &record.service_id,
+            "ProcessExited",
+            "model on vllm failed: the server process exited".to_owned(),
+            &|_| false,
+        );
+
+        assert!(
+            message.starts_with("model on vllm failed: the server process exited\n  note: "),
+            "{message}"
+        );
+        assert!(
+            message.contains("the engine reported a fatal error during startup")
+                && message.contains("`RuntimeError: HIP error: hipErrorIllegalAddress`"),
+            "the note names the cause under the wrapper: {message}"
+        );
+        assert!(!message.contains("ran out of GPU memory"), "{message}");
+        let settled = ManagedServiceRecord::read_manifest(&paths, &record.service_id)
+            .expect("the manifest is still there");
+        assert_eq!(settled.status, "stopped", "the launch is recorded as ended");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // A non-regression pin, like the `died_during_wait` one above: the code
+    // before the fatal note gave this output too, and it fails if the fatal
+    // note starts displacing the memory one on the interactive path.
+    #[test]
+    fn settle_ended_launch_gives_an_out_of_memory_death_the_memory_note_alone() {
+        // The class's other member: an OOM log carries the engine-core wrapper
+        // too, and the one note it gets is the memory one.
+        let (root, paths) = test_paths("settle-ended-oom");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, std::process::id(), "starting");
+        record.engine = "vllm".to_owned();
+        record.write().expect("write");
+        fs::write(
+            &record.log_path,
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+        )
+        .expect("log");
+
+        let message = settle_ended_launch(
+            &paths,
+            &record.service_id,
+            "ProcessExited",
+            "headline".to_owned(),
+            &|_| false,
+        );
+
+        assert!(message.contains("ran out of GPU memory"), "{message}");
+        assert!(!message.contains("fatal error during startup"), "{message}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn report_ended_launch_appends_the_cause_it_is_given_and_reads_no_log_of_its_own() {
+        // The caller took its one reading of the log; the log changing after
+        // that must not change the note. This log says out of memory, the cause
+        // passed in says a fatal engine error, and the message carries the
+        // cause that was passed.
+        let (root, paths) = test_paths("report-ended-given-cause");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, 1, "starting");
+        record.engine = "vllm".to_owned();
+        record.write().expect("write");
+        fs::write(
+            &record.log_path,
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n",
+        )
+        .expect("log");
+        let given = EndedLaunchCause::FatalEngineError("the given fatal note".to_owned());
+        let message = report_ended_launch(
+            &paths,
+            &record.service_id,
+            "test",
+            "headline".to_owned(),
+            Some(&given),
+        );
+        assert_eq!(message, "headline\n  note: the given fatal note");
+        let none = report_ended_launch(
+            &paths,
+            &record.service_id,
+            "test",
+            "headline".to_owned(),
+            None,
+        );
+        assert_eq!(
+            none, "headline",
+            "no cause given, no note read from the log"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

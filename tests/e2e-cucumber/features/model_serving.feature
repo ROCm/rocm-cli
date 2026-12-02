@@ -733,6 +733,7 @@ Feature: Model serving
     Then the deployment summary blames this launch for GPU memory
     And the deployment summary names the GPU memory knobs
     And the deployment summary quotes the engine's own failing line
+    And the deployment summary reports the launch as failed to start
     # The fabricated launch has no process behind it, so `rocm serve` must not
     # start the background automation daemon to supervise one. Without this the
     # suppression was untested: deleting the guard left the scenario green and a
@@ -1244,3 +1245,86 @@ Feature: Model serving
   Scenario: serve-71 - Every device policy the serve command offers is one it accepts
     When the user serves a model under each device policy the command offers
     Then no policy is refused for being that policy
+
+  # vllm-fatal-startup (issue 1134): when the engine core dies during startup the
+  # API server stays up and silent, so the failure used to surface only after the
+  # readiness timeout and say nothing of the cause. The readiness wait now stops
+  # on the fatal line in the engine log, and the failed launch's summary names it.
+  # The timing half (the wait ends within seconds of the line, not at the timeout)
+  # is `a_fatal_engine_error_ends_the_readiness_wait_at_once` in
+  # `engines/vllm/src/process.rs`: a scenario would need a real engine and a GPU
+  # that faults. This scenario covers what the user reads afterwards.
+  #
+  # Same test-only hook as @id:serve-oom-launch-memory-guidance, in its
+  # `gpu-fault` mode, so @requires-oom-fault-injection skips this on the
+  # self-hosted lanes (prebuilt release binary) and it runs on the mock lane.
+  @id:serve-vllm-fatal-startup-error-named @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-72 - A launch whose engine hit a GPU fault during startup names the fault instead of blaming memory
+    Given a managed vLLM launch whose engine will hit a GPU fault during startup
+    When the user opens the interactive serve summary for that launch
+    Then the deployment summary names the engine's fatal startup error
+    And the deployment summary does not blame GPU memory
+    And the deployment summary does not say the server may still be loading
+    And the deployment summary reports the launch as failed to start
+
+  # The `--wait` half of serve-72. A `--wait` ends in the failure `died_during_wait`
+  # builds (`apps/rocm/src/service_launch/readiness.rs`), not in the summary, and
+  # the wording it drops for a fatal death (the readiness-timeout advice) is the
+  # content a user reads. Unlike serve-72 this runs the production launch with a
+  # real child: the build with `e2e-oom-fault-injection` swaps the managed engine
+  # for a stand-in that logs a GPU fault and the engine core giving up, then
+  # exits (`ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault`, the mode of the stand-in
+  # serve-65 arms with `1`). Only the log is planted; the wait, the settling and
+  # the sentence are the shipped code. The hook is absent from shipped binaries,
+  # so @requires-oom-fault-injection keeps this off the self-hosted lanes.
+  @id:serve-wait-fatal-startup-error-named @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-73 - A --wait whose engine died of a GPU fault during startup names the fault and does not advise a longer timeout
+    Given a managed vLLM engine will die of a GPU fault while it starts
+    When the user serves a model with --wait on that engine
+    Then the --wait failure names the engine's fatal startup error
+    And the --wait failure does not advise a longer readiness timeout
+
+  # The interactive half of serve-73: a launch without --wait that ends because
+  # the server process exited is settled by `settle_ended_launch`
+  # (`apps/rocm/src/service_launch/readiness.rs`), which reads the cause from the
+  # service's own log and appends the note to the failure. Neither serve-72 (a
+  # fabricated launch that skips the startup wait) nor serve-73 (--wait) reaches
+  # it. Same stand-in engine as serve-65 and serve-73
+  # (`ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault`), so the process death, the
+  # settling and the sentence are the shipped code; @requires-oom-fault-injection
+  # keeps it off the self-hosted lanes. The record is checked too, so the note
+  # cannot name a fault for a launch that was not settled.
+  @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
+    Given a managed vLLM engine will die of a GPU fault while it starts
+    When the user serves a model with that engine under a real terminal
+    Then the serve fails saying the server process exited
+    And the serve failure names the engine's fatal startup error
+    And the serve failure does not blame GPU memory
+    And the failed launch is recorded as stopped
+    And no background automation daemon was left behind
+
+  # The reused-server half of serve-73. A `--wait` that attaches to a server an
+  # earlier `rocm serve` launched (the service is reused, nothing is spawned)
+  # reaches the same `died_during_wait` (`apps/rocm/src/service_launch/readiness.rs`)
+  # when that server dies, but the log it would read belongs to a launch this
+  # invocation did not make, so the failure must name no cause from it: it keeps
+  # the readiness-timeout wording and carries no fatal-error note. serve-73 cannot
+  # see this, because there the invocation launched the engine itself. The
+  # attribution rule is `already_running` in `launch_ended_cause`
+  # (`apps/rocm/src/serve_summary.rs`), which `finish_wait_on_existing_service`
+  # reaches with `reused: true`; without it this serve would read like serve-73.
+  #
+  # Unlike serve-73 this needs no `e2e-oom-fault-injection` stand-in: nothing is
+  # spawned, so what is planted is the record of the earlier launch (live process,
+  # still `starting`) and the log that launch left. The planted process is a real
+  # `sleep` that ends while the wait is still probing, so the death, the settling
+  # and the failure text are the shipped code. A `--wait` notices the end only
+  # when the pass it is in finishes (one 45 s readiness budget,
+  # `READINESS_WAIT` in the same file), so this takes about that long.
+  @id:serve-wait-on-reused-server-names-no-cause @requires-no-gpu @requires-os:linux
+  Scenario: serve-75 - A --wait on an already-running server that dies of a GPU fault names no cause and keeps the timeout advice
+    Given a live managed vLLM serve is already running and its engine will die of a GPU fault
+    When the user serves that same model with --wait on the running server
+    Then the --wait failure says the server exited and offers the longer readiness timeout
+    And the --wait failure names no fatal startup error from the earlier launch's log
