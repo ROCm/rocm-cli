@@ -721,7 +721,7 @@ pub(super) fn check_12_repo_native_broken(e: &Examination, symptom: &str) -> Dia
 
 /// The stable handle for the unified-memory entry, shared with its recipe in
 /// [`crate::fix`].
-pub const APU_UNIFIED_MEMORY_FIX_ID: &str = "fix-24-apu-unified-memory";
+pub const APU_UNIFIED_MEMORY_FIX_ID: &str = "fix-25-apu-unified-memory";
 
 /// What a paste has to name before the two bare parameter-name keywords in
 /// [`KEYWORDS_APU_UNIFIED_MEMORY`](super::scoring::KEYWORDS_APU_UNIFIED_MEMORY)
@@ -1006,7 +1006,7 @@ fn svm_evidence(e: &Examination) -> (i32, String) {
     }
 }
 
-pub(super) fn check_24_apu_unified_memory(e: &Examination, symptom: &str) -> Diagnosis {
+pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Diagnosis {
     const TITLE: &str = "Unified memory GTT/TTM limits on an integrated GPU";
 
     let gttsize = e.amdgpu_gttsize_mib;
@@ -2634,7 +2634,7 @@ mod tests {
         let mut e = apu_host();
         e.amdgpu_gttsize_mib = Some(98_304);
         e.ttm_pages_limit = Some(8_388_608);
-        let finding = check_24_apu_unified_memory(&e, "");
+        let finding = check_25_apu_unified_memory(&e, "");
         assert!(
             finding.score >= MIN_SCORE_FOR_MATCH,
             "an inconsistent pair must match on host state alone: {finding:?}"
@@ -2654,7 +2654,7 @@ mod tests {
         let mut consistent = apu_host();
         consistent.amdgpu_gttsize_mib = Some(98_304);
         consistent.ttm_pages_limit = Some(98_304 * TTM_PAGES_PER_MIB);
-        let ok = check_24_apu_unified_memory(&consistent, "");
+        let ok = check_25_apu_unified_memory(&consistent, "");
         assert_eq!(
             ok.score, 0,
             "a consistent pair with a clean log is not a finding: {ok:?}"
@@ -2668,7 +2668,7 @@ mod tests {
         let mut e = apu_host();
         e.amdgpu_gttsize_mib = Some(98_304);
         e.ttm_pages_limit = Some(8_388_608);
-        let fix = check_24_apu_unified_memory(&e, "")
+        let fix = check_25_apu_unified_memory(&e, "")
             .fix
             .expect("a matched finding carries a fix");
         // Three quarters of 128 GiB is 96 GiB = 98304 MiB = 25165824 pages.
@@ -2707,7 +2707,7 @@ mod tests {
         // rather than given a figure derived from nothing.
         let mut unknown_ram = e;
         unknown_ram.system_ram_gib = None;
-        let fix = check_24_apu_unified_memory(&unknown_ram, "")
+        let fix = check_25_apu_unified_memory(&unknown_ram, "")
             .fix
             .expect("a matched finding carries a fix");
         assert!(
@@ -2777,7 +2777,7 @@ mod tests {
                 "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
                     .to_owned(),
             ];
-            let finding = check_24_apu_unified_memory(&e, "");
+            let finding = check_25_apu_unified_memory(&e, "");
             assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
             finding
                 .fix
@@ -2857,7 +2857,7 @@ mod tests {
         // having set neither parameter (15). 30 + 15 is under the threshold.
         let mut e = apu_host();
         e.dmesg_amdgpu_tail = vec![COLLISION.to_owned()];
-        let collision_only = check_24_apu_unified_memory(&e, "");
+        let collision_only = check_25_apu_unified_memory(&e, "");
         assert!(
             collision_only.score < MIN_SCORE_FOR_MATCH,
             "an address collision is corroboration, not a verdict: {collision_only:?}"
@@ -2874,7 +2874,7 @@ mod tests {
 
         // The refusal line on the identical host does convict, and says why.
         e.dmesg_amdgpu_tail = vec![REFUSAL.to_owned()];
-        let refusal = check_24_apu_unified_memory(&e, "");
+        let refusal = check_25_apu_unified_memory(&e, "");
         assert!(
             refusal.score >= MIN_SCORE_FOR_MATCH,
             "the driver's own refusal is a cause: {refusal:?}"
@@ -2897,7 +2897,7 @@ mod tests {
         // A log holding both reports the stronger one rather than whichever
         // the probe happened to keep first.
         e.dmesg_amdgpu_tail = vec![COLLISION.to_owned(), REFUSAL.to_owned()];
-        let both = check_24_apu_unified_memory(&e, "");
+        let both = check_25_apu_unified_memory(&e, "");
         assert_eq!(
             both.score, refusal.score,
             "with both lines present the refusal governs: {both:?}"
@@ -2970,7 +2970,7 @@ mod tests {
             "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
                 .to_owned(),
         ];
-        let finding = check_24_apu_unified_memory(&e, "");
+        let finding = check_25_apu_unified_memory(&e, "");
         assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
         let fix = finding.fix.expect("a matched finding carries a fix");
 
@@ -3046,7 +3046,7 @@ mod tests {
                 "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
                     .to_owned(),
             ];
-            let finding = check_24_apu_unified_memory(&e, "");
+            let finding = check_25_apu_unified_memory(&e, "");
             assert!(
                 finding.score >= MIN_SCORE_FOR_MATCH,
                 "{ram_gib}: {finding:?}"
@@ -3176,16 +3176,16 @@ mod tests {
     fn the_apu_unified_memory_verify_matches_the_catalog_copy() {
         let (catalog_verify, _, _) =
             crate::fix::recipe_verify_notes_and_run_commands(APU_UNIFIED_MEMORY_FIX_ID)
-                .expect("fix-24-apu-unified-memory is in the recipe catalog");
+                .expect("fix-25-apu-unified-memory is in the recipe catalog");
         let mut e = apu_host();
         e.amdgpu_gttsize_mib = Some(98_304);
         e.ttm_pages_limit = Some(8_388_608);
-        let fix = check_24_apu_unified_memory(&e, "")
+        let fix = check_25_apu_unified_memory(&e, "")
             .fix
             .expect("an inconsistent pair builds a Fix");
         assert_eq!(
             fix.verify, catalog_verify,
-            "the verify line for fix-24-apu-unified-memory diverged between `diagnose` and \
+            "the verify line for fix-25-apu-unified-memory diverged between `diagnose` and \
              `rocm fix`"
         );
     }
@@ -3210,7 +3210,7 @@ mod tests {
         // advice, or a forum post, naming both parameters and no failure.
         let names_only = "I read that I should set amdgpu.gttsize and ttm.pages_limit -- \
                           is that right for this box?";
-        let finding = check_24_apu_unified_memory(&untuned, names_only);
+        let finding = check_25_apu_unified_memory(&untuned, names_only);
         // The literal is the `(None, None)` arm's own weight, written out
         // rather than read back from the arm, so that moving either the arm or
         // the keyword weights has to fail here instead of staying in sync with
@@ -3229,7 +3229,7 @@ mod tests {
         let mut one_set = apu_host();
         one_set.amdgpu_gttsize_mib = Some(24_576);
         assert!(
-            check_24_apu_unified_memory(&one_set, names_only).score < MIN_SCORE_FOR_MATCH,
+            check_25_apu_unified_memory(&one_set, names_only).score < MIN_SCORE_FOR_MATCH,
             "25 + 40 cleared the threshold on a host whose paste reports no failure either"
         );
 
@@ -3239,7 +3239,7 @@ mod tests {
         // two hits, so a paste naming both refusal lines would fill both slots
         // itself and prove nothing about the parameter names.
         let with_failure = format!("{names_only}\namdgpu: SVM mapping failed");
-        let matched = check_24_apu_unified_memory(&untuned, &with_failure);
+        let matched = check_25_apu_unified_memory(&untuned, &with_failure);
         assert!(
             matched.score >= MIN_SCORE_FOR_MATCH,
             "a real refusal still matches: {matched:?}"
@@ -3258,7 +3258,7 @@ mod tests {
         // more points would make it proof after all.
         let collision = format!("{names_only}\namdgpu: Address: 0x7f00 already allocated by SVM");
         assert!(
-            check_24_apu_unified_memory(&untuned, &collision).score < MIN_SCORE_FOR_MATCH,
+            check_25_apu_unified_memory(&untuned, &collision).score < MIN_SCORE_FOR_MATCH,
             "an address collision plus the parameter names is not a refused reservation"
         );
     }
@@ -3278,7 +3278,7 @@ mod tests {
         let mut e = apu_host();
         e.amdgpu_gttsize_mib = Some(2048);
         e.ttm_pages_limit = Some(2048 * TTM_PAGES_PER_MIB);
-        let quiet = check_24_apu_unified_memory(&e, "");
+        let quiet = check_25_apu_unified_memory(&e, "");
         assert_eq!(
             quiet.score, 0,
             "a self-consistent pair must not fire on its own: {quiet:?}"
@@ -3290,7 +3290,7 @@ mod tests {
             "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
                 .to_owned(),
         ];
-        let finding = check_24_apu_unified_memory(&e, "");
+        let finding = check_25_apu_unified_memory(&e, "");
         assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
         let agreed = finding
             .evidence
@@ -3316,7 +3316,7 @@ mod tests {
             "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
                 .to_owned(),
         ];
-        let finding = check_24_apu_unified_memory(&e, "");
+        let finding = check_25_apu_unified_memory(&e, "");
         assert!(
             finding.score >= MIN_SCORE_FOR_MATCH,
             "the kernel's own SVM failure is enough on its own: {finding:?}"
@@ -3365,7 +3365,7 @@ mod tests {
         let mut clean = apu_host();
         clean.amdgpu_gttsize_mib = Some(98_304);
         clean.ttm_pages_limit = Some(8_388_608);
-        let qualified = check_24_apu_unified_memory(&clean, "");
+        let qualified = check_25_apu_unified_memory(&clean, "");
         let window = qualified
             .evidence
             .iter()
@@ -3387,7 +3387,7 @@ mod tests {
         let mut e = linux_base();
         e.has_discrete_amd = true;
         e.system_ram_gib = Some(64.0);
-        assert_eq!(check_24_apu_unified_memory(&e, "").score, 0);
+        assert_eq!(check_25_apu_unified_memory(&e, "").score, 0);
 
         let report = diagnose(&e, "");
         assert!(
@@ -3440,7 +3440,7 @@ mod tests {
         healthy.ttm_pages_limit = Some(25_165_824);
         let cmdline = "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 ro quiet splash \
                        amdgpu.gttsize=98304 ttm.pages_limit=25165824";
-        let finding = check_24_apu_unified_memory(&healthy, cmdline);
+        let finding = check_25_apu_unified_memory(&healthy, cmdline);
         assert!(
             finding.score < MIN_SCORE_FOR_MATCH,
             "a cmdline paste from a healthy machine must not reach a verdict: {finding:?}"
@@ -3451,7 +3451,7 @@ mod tests {
              system memory limit"
         );
         assert!(
-            check_24_apu_unified_memory(&healthy, &with_failure).score >= MIN_SCORE_FOR_MATCH,
+            check_25_apu_unified_memory(&healthy, &with_failure).score >= MIN_SCORE_FOR_MATCH,
             "the parameters must still add to a real failure report"
         );
     }
@@ -3469,7 +3469,7 @@ mod tests {
         // 128 GiB installed, so TTM's default is about 64 GiB; this asks for 32.
         let mut gttsize_only = apu_host();
         gttsize_only.amdgpu_gttsize_mib = Some(32_768);
-        let finding = check_24_apu_unified_memory(&gttsize_only, "");
+        let finding = check_25_apu_unified_memory(&gttsize_only, "");
         assert_eq!(finding.score, 25, "{finding:?}");
         let evidence = finding
             .evidence
@@ -3484,7 +3484,7 @@ mod tests {
 
         let mut pages_only = apu_host();
         pages_only.ttm_pages_limit = Some(8_388_608);
-        let finding = check_24_apu_unified_memory(&pages_only, "");
+        let finding = check_25_apu_unified_memory(&pages_only, "");
         assert_eq!(finding.score, 25, "{finding:?}");
         assert!(
             finding
@@ -3530,7 +3530,7 @@ mod tests {
             (None, Some(1_048_576)),
         ] {
             let e = discrete(gttsize, pages_limit);
-            let diagnosis = check_24_apu_unified_memory(&e, "");
+            let diagnosis = check_25_apu_unified_memory(&e, "");
             assert_eq!(
                 diagnosis.score, 0,
                 "{gttsize:?}/{pages_limit:?}: {diagnosis:?}"
@@ -3551,7 +3551,7 @@ mod tests {
         apu.has_apu = true;
         apu.has_discrete_amd = false;
         assert!(
-            check_24_apu_unified_memory(&apu, "").score > 0,
+            check_25_apu_unified_memory(&apu, "").score > 0,
             "the gate must not silence the host this entry is for"
         );
     }
@@ -3561,13 +3561,13 @@ mod tests {
     /// aperture is a tuning opportunity, not a fault.
     #[test]
     fn an_untuned_apu_is_advised_without_being_told_it_is_broken() {
-        let finding = check_24_apu_unified_memory(&apu_host(), "");
+        let finding = check_25_apu_unified_memory(&apu_host(), "");
         assert!(
             finding.score > 0 && finding.score < MIN_SCORE_FOR_MATCH,
             "an untuned APU is advice, not a diagnosis: {finding:?}"
         );
         // The user's own paste of the kernel line is what turns it into one.
-        let matched = check_24_apu_unified_memory(
+        let matched = check_25_apu_unified_memory(
             &apu_host(),
             "amdgpu: SVM mapping failed, exceeds resident system memory limit",
         );

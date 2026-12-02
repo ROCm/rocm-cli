@@ -41,7 +41,7 @@ pub(crate) const COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED: &str = "Neither opti
 pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "^($(stat -c %G /dev/kfd 2>/dev/null)|render|video)\$" && ls -l /dev/kfd && rocminfo | head -n 5"#;
 
 /// fix-24's verify line, shared verbatim by this recipe and the `Fix` that
-/// `diagnose/linux.rs`'s `check_24_apu_unified_memory` builds, for the reason
+/// `diagnose/linux.rs`'s `check_25_apu_unified_memory` builds, for the reason
 /// [`RENDER_GROUP_VERIFY`] is: the two copies must not tell the user to check
 /// two different things. `fix-24` is print-only, so the automated same-plan
 /// gate never looks at it, and its `commands` legitimately differ by host RAM
@@ -53,7 +53,7 @@ pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "
 /// `grep -o` with a `\|` alternation -- that form exits 0 when either one is
 /// present, so a GRUB edit that landed only `amdgpu.gttsize` passed a check
 /// whose whole purpose is to prove the pair took. The plan sets both together,
-/// and `check_24_apu_unified_memory` reports "only one of them set" as a fault
+/// and `check_25_apu_unified_memory` reports "only one of them set" as a fault
 /// of its own, so this has to mean both. `-o` is kept on each so the figures
 /// are printed for the user to read back against what they set.
 /// `\(amd\)\?` covers the `amdttm.pages_limit` spelling the out-of-tree
@@ -1068,11 +1068,35 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         applies_on: PRINT_ON_LINUX_AND_WSL,
         runner: None,
     },
+    // Print-only: `rocm serve` already takes the flag, and whether to trade a
+    // smaller KV cache for a launch that survives is the user's call.
+    FixRecipe {
+        fix_id: "fix-24-vllm-gpu-memory-fault",
+        title: "Work around a GPU memory fault while vLLM initialises its KV cache",
+        rationale: "vLLM faulted on the GPU (`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`, `possible device memory fault` or `illegal memory access`) while filling its KV cache. On a unified-memory GPU the default reservation is a large share of the machine's memory, and a smaller one has avoided the fault. That is a workaround: the fault itself is below vLLM, in the GPU runtime, driver stack or torch build.",
+        commands: &[
+            "# Reserve a smaller share of GPU memory for the KV cache:",
+            "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3",
+        ],
+        needs_sudo: false,
+        needs_reboot: false,
+        needs_relogin: false,
+        verify: "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3   # re-run and watch for a clean startup",
+        verify_linux: None,
+        notes: &[
+            "This lowers how much memory vLLM asks for; it does not repair the fault. If it still fails at a small value, or you need the larger cache, the fault is in the GPU runtime or driver stack underneath vLLM (on WSL2, ROCDXG and the host driver), so report it with the runtime version and the full log.",
+            "This entry is keyword-matched from the error text alone; it does not look at this machine's GPU or memory, so pass the failure with --symptom and include the lines around it that name vLLM.",
+        ],
+        doc_url: None,
+        // Matches `check_24_vllm_gpu_memory_fault`'s `["linux", "wsl"]`.
+        applies_on: PRINT_ON_LINUX_AND_WSL,
+        runner: None,
+    },
     // Print-only: the change is a kernel command line and a firmware setting,
     // and neither is something the CLI edits for the user.
     //
     // The generic plan below is what `rocm fix` prints when asked for this id
-    // directly, with no host to size it against. `check_24_apu_unified_memory`
+    // directly, with no host to size it against. `check_25_apu_unified_memory`
     // in diagnose/linux.rs builds its own copy with the figures filled in from
     // the examined machine's usable RAM, the way fix-7 and fix-12 build
     // theirs per package-manager family, so the two are deliberately not
@@ -1108,7 +1132,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
             "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms packages are installed, because they ship their own copy of TTM. Set the name your own driver uses; setting the other one has no effect.",
         ],
         doc_url: None,
-        // Matches `check_24_apu_unified_memory`'s `["linux"]`.
+        // Matches `check_25_apu_unified_memory`'s `["linux"]`.
         applies_on: PRINT_ON_LINUX,
         runner: None,
     },
@@ -1784,13 +1808,14 @@ mod tests {
         let count = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), count, "duplicate fix-id in RECIPES");
-        // 24 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
+        // 25 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
         // fix-18-comgr-conflict, fix-19-shm-too-small,
         // fix-21-msvc-redist-outdated, fix-22-display-driver-old,
-        // fix-23-vllm-extension-load, fix-24-apu-unified-memory and the
+        // fix-23-vllm-extension-load, fix-24-vllm-gpu-memory-fault,
+        // fix-25-apu-unified-memory and the
         // informational info-20-gpu-no-rocm-support among them) plus the 7 WSL
         // ones.
-        assert_eq!(count, 31, "expected 31 catalog entries");
+        assert_eq!(count, 32, "expected 32 catalog entries");
     }
 
     #[test]
@@ -1807,6 +1832,23 @@ mod tests {
                 recipe.platform(os).map(|p| p.class),
                 Some(FixClass::PrintOnly),
                 "{os}: fix-23 must stay print-only"
+            );
+        }
+    }
+
+    #[test]
+    fn the_gpu_memory_fault_recipe_is_print_only_on_the_engine_hosts() {
+        // Lowering the reservation is a flag on a command the user runs; the CLI
+        // has no business relaunching their server for them.
+        let recipe = find_recipe("fix-24-vllm-gpu-memory-fault")
+            .expect("fix-24-vllm-gpu-memory-fault must be in the catalog");
+        assert!(recipe.runner.is_none());
+        assert_eq!(recipe.os_scope(), vec!["linux", "wsl"]);
+        for os in recipe.os_scope() {
+            assert_eq!(
+                recipe.platform(os).map(|p| p.class),
+                Some(FixClass::PrintOnly),
+                "{os}: fix-24 must stay print-only"
             );
         }
     }

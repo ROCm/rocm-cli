@@ -850,7 +850,7 @@ mod tests {
             "cpu_model",
             // CLI addition beyond examine.py, added deliberately: installed
             // RAM, which is the pool an integrated GPU allocates from and so
-            // what `fix-24-apu-unified-memory`'s advice is sized against.
+            // what `fix-25-apu-unified-memory`'s advice is sized against.
             "system_ram_gib",
             "gpus",
             "has_amd_gpu",

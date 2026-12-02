@@ -70,6 +70,7 @@ pub(super) fn args_with_anthropic_key(key: Option<&str>) -> ResolvedArgs {
         chat_auto_consent: false,
         chat_mock: false,
         model_recipes: Vec::new(),
+        unavailable_engines: Vec::new(),
         runtimes: Vec::new(),
         automations: Vec::new(),
         chat_system_prompt: None,

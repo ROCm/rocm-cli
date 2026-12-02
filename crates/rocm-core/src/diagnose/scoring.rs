@@ -236,7 +236,7 @@ pub(super) const KEYWORDS_IOMMU_HANG: KeywordTable = &[
 ];
 
 /// What an exhausted unified-memory pool leaves in a paste, for
-/// [`check_24_apu_unified_memory`](super::linux::check_24_apu_unified_memory).
+/// [`check_25_apu_unified_memory`](super::linux::check_25_apu_unified_memory).
 ///
 /// The first entry is the amdkfd driver's own line
 /// (`crate::examine::SVM_MAPPING_FAILED`), which clears
@@ -507,6 +507,46 @@ pub(super) const KEYWORDS_VLLM_EXTENSION_LOAD: KeywordTable = &[
         r"glibc_2\.\d+'? not found",
         30,
         "the host's glibc is older than the one the extension was built against",
+    ),
+];
+
+/// A GPU memory fault while vLLM initialises its KV cache, as reported for
+/// the ~98 GiB cache fill on a unified-memory APU under WSL2 (ROCm/rocm-cli
+/// issue 1132).
+///
+/// The signature is a cluster, not one line: the HSA runtime reports
+/// `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`, the stall watchdog says
+/// `possible device memory fault`, and torch surfaces `illegal memory access`
+/// from `create_kv_cache_views`. The aperture violation clears
+/// [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH) on its own; the other
+/// three are sub-threshold alone (any CUDA/HIP program can print
+/// `illegal memory access`) and count together, because [`keyword_score`] sums
+/// the top two.
+///
+/// Apart from `create_kv_cache_views`, none of these tokens names vLLM, so
+/// `check_24_vllm_gpu_memory_fault` scores nothing unless the paste identifies
+/// vLLM (`VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN`, which includes that function)
+/// or the user named vLLM with `rocm diagnose --engine`.
+pub(super) const KEYWORDS_VLLM_GPU_MEMORY_FAULT: KeywordTable = &[
+    (
+        "memory_aperture_violation",
+        50,
+        "the HSA runtime reported MEMORY_APERTURE_VIOLATION",
+    ),
+    (
+        "possible device memory fault",
+        40,
+        "the GPU stall watchdog reported a possible device memory fault",
+    ),
+    (
+        "illegal memory access",
+        30,
+        "error mentions an illegal memory access",
+    ),
+    (
+        "create_kv_cache_views",
+        30,
+        "error comes from vLLM's KV-cache initialisation (create_kv_cache_views)",
     ),
 ];
 

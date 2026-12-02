@@ -1486,6 +1486,39 @@ Feature: Diagnosing failures and listing fixes
     When the user diagnoses a device-permission failure on that machine
     Then every group named in the remedy exists on the machine
 
+  # A GPU memory fault while vLLM fills its KV cache (ROCm/rocm-cli issue 1132).
+  # Before fix-24 the catalog had nothing for these lines and the report said no
+  # known misconfiguration matched. The symptom is the real shape of the log: the
+  # HSA error on one line and vLLM's identity on its neighbours, as in a pasted
+  # log. Like diagnose-80, @requires-os:linux and not @requires-bare-metal: the
+  # checker is registered for linux and wsl and reads only the symptom text.
+  @id:diagnose-recognises-a-vllm-gpu-memory-fault @requires-os:linux
+  Scenario: diagnose-95 - A GPU memory fault during the vLLM KV-cache fill is recognised from its log text
+    Given a user who hit a vLLM GPU memory fault while the KV cache was filled
+    When the user asks the CLI to diagnose that symptom in machine-readable form
+    Then the CLI reports the vLLM GPU memory fault as an established cause
+    And the CLI can act on the fix named for the vLLM GPU memory fault
+
+  # The other half. The HSA error is what any ROCm program prints when it
+  # faults, and the remedy here is a vLLM flag, so the same fault with no sign of
+  # vLLM in the text must not be blamed on it.
+  @id:diagnose-does-not-blame-vllm-for-another-programs-gpu-fault @requires-os:linux
+  Scenario: diagnose-96 - A GPU memory fault with nothing identifying vLLM is not attributed to it
+    Given a user who hit a GPU memory fault in a program that is not vLLM
+    When the user asks the CLI to diagnose that symptom in machine-readable form
+    Then no vLLM GPU memory fault is reported
+
+  # The fault line carries no sign of vLLM, which is why diagnose-96 does not
+  # blame it. A user who says the paste came from vLLM has supplied what the text
+  # lacks (as with the out-of-memory entry, diagnose-71), so it is recognised
+  # without anyone editing the paste. Same text as diagnose-96, so the two
+  # scenarios differ only in the engine being named.
+  @id:diagnose-named-engine-claims-a-bare-gpu-memory-fault @requires-os:linux
+  Scenario: diagnose-97 - A GPU memory fault is recognised as vLLM's when the user names the engine
+    Given a user who pasted a GPU memory fault that does not name vLLM
+    When the user asks the CLI to diagnose that symptom, naming vLLM as the engine it came from
+    Then the CLI reports the vLLM GPU memory fault as an established cause
+
   # ROCMAI-912. An integrated GPU has no VRAM of its own: what it may allocate
   # is capped by `amdgpu.gttsize` (MiB), by `ttm.pages_limit` (4 KiB pages) and
   # by the BIOS carve-out. The two kernel parameters are in different units, so
@@ -1503,19 +1536,19 @@ Feature: Diagnosing failures and listing fixes
   # not have. @requires-os:linux because these are Linux kernel parameters;
   # the catalog scopes the entry to bare-metal Linux for the same reason.
   @id:diagnose-apu-page-limit-caps-the-aperture @requires-os:linux
-  Scenario: diagnose-95 - An integrated GPU whose page limit undercuts its aperture is told which one decides
+  Scenario: diagnose-98 - An integrated GPU whose page limit undercuts its aperture is told which one decides
     Given an integrated-GPU machine whose GTT aperture and TTM page limit disagree with each other
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI names the page limit as the ceiling that really applies
     And the CLI offers a consistent pair sized to usable RAM, needing sudo and a reboot
     And the BIOS carve-out is given as advice rather than as a command to run
 
-  # The other direction, and the reason diagnose-89 means anything: the same
+  # The other direction, and the reason diagnose-98 means anything: the same
   # planted machine with a page limit that covers its aperture, and the same
   # clean kernel log, is correctly configured. An entry that fired on the mere
-  # presence of the parameters would pass diagnose-89 and fail here.
+  # presence of the parameters would pass diagnose-98 and fail here.
   @id:diagnose-apu-agreeing-limits-are-not-a-fault @requires-os:linux
-  Scenario: diagnose-96 - An integrated GPU whose two limits agree is not told to change them
+  Scenario: diagnose-99 - An integrated GPU whose two limits agree is not told to change them
     Given an integrated-GPU machine whose GTT aperture and TTM page limit agree
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then no unified-memory cause is reported for that machine
@@ -1531,7 +1564,7 @@ Feature: Diagnosing failures and listing fixes
   # failure from an earlier run is not there to find. The report must say the
   # recent log was read rather than that the machine never failed.
   @id:diagnose-apu-svm-mapping-failure-is-detected @requires-os:linux
-  Scenario: diagnose-97 - An SVM mapping failure in the kernel log is reported, and its absence is not over-claimed
+  Scenario: diagnose-100 - An SVM mapping failure in the kernel log is reported, and its absence is not over-claimed
     Given an integrated-GPU machine whose kernel log reports an SVM mapping failure
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI reports the kernel's own SVM mapping failure as the cause

@@ -337,7 +337,7 @@ pub(super) fn probe_container(e: &mut Examination) {
 /// evidence goes: an amdgpu failure older than this window is simply not in
 /// `dmesg_amdgpu_tail`, and a check that said "no such failure" without saying
 /// where it looked would be reporting the window as the machine's history.
-/// `check_24_apu_unified_memory` in `diagnose/linux.rs` states both figures in
+/// `check_25_apu_unified_memory` in `diagnose/linux.rs` states both figures in
 /// its evidence from these constants.
 pub(crate) const DMESG_LINES_SCANNED: usize = 400;
 
@@ -358,7 +358,7 @@ pub(crate) const DMESG_HITS_KEPT: usize = 15;
 /// `pr_info("SVM mapping failed, exceeds resident system memory limit\n")` in
 /// `drivers/gpu/drm/amd/amdkfd/kfd_svm.c`'s `svm_range_new` (v6.12, line 339),
 /// reached when `amdgpu_amdkfd_reserve_mem_limit` refuses the registration. The
-/// line is carried through to the user by `check_24_apu_unified_memory`, so the
+/// line is carried through to the user by `check_25_apu_unified_memory`, so the
 /// probe's keyword list and the check's detector read the same constant.
 pub(crate) const SVM_MAPPING_FAILED: &str = "svm mapping failed";
 
@@ -380,7 +380,7 @@ pub(crate) const SVM_ALREADY_ALLOCATED: &str = "already allocated by svm";
 ///
 /// The two are kept apart rather than collapsed into one "SVM failure",
 /// because they are different faults with different fixes -- see the variants
-/// and the constants they name. `check_24_apu_unified_memory` scores and words
+/// and the constants they name. `check_25_apu_unified_memory` scores and words
 /// them separately, mirroring the split the paste table
 /// `KEYWORDS_APU_UNIFIED_MEMORY` in `diagnose/scoring.rs` already makes for
 /// the same two strings typed by a user.
@@ -419,7 +419,7 @@ pub(crate) fn svm_log_kind(line: &str) -> Option<SvmLogKind> {
 ///
 /// One predicate, shared by [`amdgpu_log_hits`] -- which gives these lines a
 /// bucket of their own so unrelated amdgpu chatter cannot evict them -- and by
-/// `check_24_apu_unified_memory`, which reads them back out of
+/// `check_25_apu_unified_memory`, which reads them back out of
 /// `dmesg_amdgpu_tail`. Were the two to drift apart, the probe would be
 /// reserving space for lines the check does not recognise while dropping the
 /// ones it does, and the reserved bucket would protect nothing.
@@ -630,7 +630,7 @@ mod tests {
     ///
     /// A GPU reset or a firmware load prints `ring` and `psp` lines by the
     /// dozen. Against one newest-wins list those would evict an older
-    /// `SVM mapping failed`, and `check_24_apu_unified_memory` would then tell
+    /// `SVM mapping failed`, and `check_25_apu_unified_memory` would then tell
     /// a user whose kernel log holds a real failure that the recent log holds
     /// none -- the one answer this evidence must never give wrongly. The
     /// reserved bucket in [`amdgpu_log_hits`] is what prevents it.

@@ -21,7 +21,7 @@ use crate::e2e::tui_driver::{TuiSession, default_timeout};
 
 const USER_FILE: &str = "keep.txt";
 
-fn root(world: &E2eWorld) -> &Path {
+pub(super) fn root(world: &E2eWorld) -> &Path {
     world
         .isolated_root
         .as_ref()
@@ -53,7 +53,7 @@ fn config_dir_at(root: &Path) -> PathBuf {
 
 /// The scenario's data folder, where [`isolated_env`] points it: inside the
 /// scenario home, like the config folder.
-fn data_dir(world: &E2eWorld) -> PathBuf {
+pub(super) fn data_dir(world: &E2eWorld) -> PathBuf {
     home(world).join(".rocm").join("data")
 }
 
@@ -70,7 +70,7 @@ fn home_at(root: &Path) -> PathBuf {
 }
 
 /// The scenario's own HOME.
-fn home(world: &E2eWorld) -> PathBuf {
+pub(super) fn home(world: &E2eWorld) -> PathBuf {
     // One level down, so the scenario's config/data/cache folders are not
     // siblings of HOME (which `rocm uninstall` treats as other users' homes).
     root(world).join("users").join("home")
@@ -141,7 +141,7 @@ fn isolated_env_text(world: &E2eWorld) -> Vec<(&'static str, String)> {
 }
 
 /// Run `rocm uninstall --keep-binaries <flags>` confined to the scenario root.
-fn run_uninstall(world: &mut E2eWorld, flags: &[&str]) {
+pub(super) fn run_uninstall(world: &mut E2eWorld, flags: &[&str]) {
     run_uninstall_in(world, flags, None);
 }
 
@@ -154,10 +154,15 @@ fn run_uninstall_in(world: &mut E2eWorld, flags: &[&str], cwd: Option<&Path>) {
 }
 
 /// Run `rocm <args>` confined to the scenario root (see [`isolated_env`]).
-fn run_command_in(world: &mut E2eWorld, args: &[&str], cwd: Option<&Path>) {
+pub(super) fn run_command_in(world: &mut E2eWorld, args: &[&str], cwd: Option<&Path>) {
+    run_binary_in(world, &crate::rocm_binary(), args, cwd);
+}
+
+/// [`run_command_in`] for a `rocm` other than the one under test: a copy of it
+/// somewhere else, whose own folder is what `rocm uninstall` judges.
+pub(super) fn run_binary_in(world: &mut E2eWorld, binary: &str, args: &[&str], cwd: Option<&Path>) {
     let env = isolated_env(world);
-    let binary = crate::rocm_binary();
-    let mut cmd = std::process::Command::new(&binary);
+    let mut cmd = std::process::Command::new(binary);
     cmd.args(args);
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
@@ -637,14 +642,14 @@ async fn still_no_folders(world: &mut E2eWorld) {
 
 // ── Then ───────────────────────────────────────────────────────────
 
-fn output(world: &E2eWorld) -> &str {
+pub(super) fn output(world: &E2eWorld) -> &str {
     world
         .cli_output
         .as_deref()
         .expect("no CLI output captured - did the When step run?")
 }
 
-fn stderr(world: &E2eWorld) -> &str {
+pub(super) fn stderr(world: &E2eWorld) -> &str {
     world.cli_stderr.as_deref().unwrap_or("")
 }
 

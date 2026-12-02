@@ -54,7 +54,7 @@ Feature: Model serving
   # vLLM per-PR canary: one real vLLM serve runs on every PR so a broken serve is
   # caught before merge, while the heavier `@merge-queue` serves
   # (`serve-default-engine-working-endpoint`, `serve-default-engine-inference`,
-  # and `serve-readiness-contract`) run only in the merge queue (not on MI300X).
+  # and `serve-readiness-contract`) run only in the merge queue (not on gfx942).
   @id:serve-vllm-inference @requires-gpu @requires-engine:vllm
   Scenario: serve-05 - A served model responds to inference requests on vLLM
     Given a managed runtime is active
@@ -83,13 +83,12 @@ Feature: Model serving
   # lemonade per-PR canary: one real lemonade serve runs on every PR (the
   # counterpart to the vLLM canary above).
   #
-  # ROCMAI-550's device-reporting Then is listed here for the lanes that run it,
-  # but it is NOT coverage on lemonade+linux: the whole scenario is xfail'd there
-  # (EAI-7423 -- the managed serve reaches ready then shuts down ~0.08s later),
-  # so no step of it is a live assertion on that lane. Moving the Then earlier
-  # would not change that: the service is gone before a healthcheck could report
-  # a device. The vLLM canary (serve-05) is what actually exercises device
-  # reporting on every PR today.
+  # ROCMAI-550's device-reporting Then is a live assertion on every lane that
+  # runs this scenario, lemonade+linux included: the ROCMAI-898 row that
+  # expected the whole scenario to fail there was deleted (#1185), so it is
+  # expected to pass, and expectations.toml's header gives the evidence. The
+  # device it checks is the one `reported_device` in
+  # engines/lemonade/src/device_policy.rs puts in the service's health report.
   @id:serve-lemonade-inference @requires-gpu @requires-engine:lemonade
   Scenario: serve-07 - A model served on lemonade responds to inference requests
     Given a managed runtime is active
@@ -144,7 +143,7 @@ Feature: Model serving
   # Readiness contract: when the CLI reports a service ready, inference must work.
   # Engine-agnostic — the served model+engine follow the host (see
   # `a model is being served on GPU`), so this holds the contract on every GPU
-  # platform that runs it (the merge queue skips MI300X). Readiness is gated on a real inference probe, which is what makes
+  # platform that runs it (the merge queue skips gfx942). Readiness is gated on a real inference probe, which is what makes
   # this contract hold rather than race the model load.
   @id:serve-readiness-contract @requires-gpu @merge-queue
   Scenario: serve-12 - A service reported ready can immediately serve inference
@@ -285,8 +284,9 @@ Feature: Model serving
   # host has several. Where KFD lists no GPU node or cannot be read, the count
   # falls back to the amdgpu DRM cards, which can describe the whole host.
   # No lane is documented to run it: docs/ci-hardware-testing.md ("GPU
-  # visibility on the hardware pool") records a job seeing one KFD GPU node on
-  # the MI300X, MI350P and R9700 lanes, and no per-job count for the others.
+  # visibility on the hardware pool") records a job that saw one KFD GPU node on
+  # the retired self-hosted MI300X lane and on the MI350P and R9700 lanes, and no
+  # per-job count for the others.
   @id:serve-rocr-reindexed-gpu-index-rejected @requires-gpu @requires-multi-gpu @requires-os:linux
   Scenario: serve-20 - Serving pinned past the ROCR-reindexed visible set is refused
     When the user serves a model pinned past the ROCR-reindexed visible set
@@ -733,6 +733,7 @@ Feature: Model serving
     Then the deployment summary blames this launch for GPU memory
     And the deployment summary names the GPU memory knobs
     And the deployment summary quotes the engine's own failing line
+    And the deployment summary reports the launch as failed to start
     # The fabricated launch has no process behind it, so `rocm serve` must not
     # start the background automation daemon to supervise one. Without this the
     # suppression was untested: deleting the guard left the scenario green and a
@@ -1030,10 +1031,10 @@ Feature: Model serving
   # where both engines take it from); this proves it is actually wired into a
   # real vLLM server. A full extra vLLM
   # serve, so `@nightly` rather than per-PR: it runs after merge in the nightly
-  # runs on Instinct GPUs, which serve with vLLM: the MI300X job in
-  # `nightly.yml` and the shared GPU queue's Instinct lanes (MI350P among them).
+  # runs on Instinct GPUs, which serve with vLLM: the shared GPU queue's Instinct
+  # lanes (MI300X and MI350P among them).
   # Not `@merge-queue`: the merge queue runs no lane where vLLM is the engine
-  # (the MI300X lane does not run on `merge_group`), so under that tag it
+  # (the gfx942 queue lane does not run on `merge_group`), so under that tag it
   # skipped everywhere.
   @id:serve-vllm-key-guards-every-route @requires-gpu @requires-engine:vllm @nightly
   Scenario: serve-61 - A key-protected vLLM endpoint refuses keyless requests outside the OpenAI API
@@ -1244,3 +1245,86 @@ Feature: Model serving
   Scenario: serve-71 - Every device policy the serve command offers is one it accepts
     When the user serves a model under each device policy the command offers
     Then no policy is refused for being that policy
+
+  # vllm-fatal-startup (issue 1134): when the engine core dies during startup the
+  # API server stays up and silent, so the failure used to surface only after the
+  # readiness timeout and say nothing of the cause. The readiness wait now stops
+  # on the fatal line in the engine log, and the failed launch's summary names it.
+  # The timing half (the wait ends within seconds of the line, not at the timeout)
+  # is `a_fatal_engine_error_ends_the_readiness_wait_at_once` in
+  # `engines/vllm/src/process.rs`: a scenario would need a real engine and a GPU
+  # that faults. This scenario covers what the user reads afterwards.
+  #
+  # Same test-only hook as @id:serve-oom-launch-memory-guidance, in its
+  # `gpu-fault` mode, so @requires-oom-fault-injection skips this on the
+  # self-hosted lanes (prebuilt release binary) and it runs on the mock lane.
+  @id:serve-vllm-fatal-startup-error-named @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-72 - A launch whose engine hit a GPU fault during startup names the fault instead of blaming memory
+    Given a managed vLLM launch whose engine will hit a GPU fault during startup
+    When the user opens the interactive serve summary for that launch
+    Then the deployment summary names the engine's fatal startup error
+    And the deployment summary does not blame GPU memory
+    And the deployment summary does not say the server may still be loading
+    And the deployment summary reports the launch as failed to start
+
+  # The `--wait` half of serve-72. A `--wait` ends in the failure `died_during_wait`
+  # builds (`apps/rocm/src/service_launch/readiness.rs`), not in the summary, and
+  # the wording it drops for a fatal death (the readiness-timeout advice) is the
+  # content a user reads. Unlike serve-72 this runs the production launch with a
+  # real child: the build with `e2e-oom-fault-injection` swaps the managed engine
+  # for a stand-in that logs a GPU fault and the engine core giving up, then
+  # exits (`ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault`, the mode of the stand-in
+  # serve-65 arms with `1`). Only the log is planted; the wait, the settling and
+  # the sentence are the shipped code. The hook is absent from shipped binaries,
+  # so @requires-oom-fault-injection keeps this off the self-hosted lanes.
+  @id:serve-wait-fatal-startup-error-named @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-73 - A --wait whose engine died of a GPU fault during startup names the fault and does not advise a longer timeout
+    Given a managed vLLM engine will die of a GPU fault while it starts
+    When the user serves a model with --wait on that engine
+    Then the --wait failure names the engine's fatal startup error
+    And the --wait failure does not advise a longer readiness timeout
+
+  # The interactive half of serve-73: a launch without --wait that ends because
+  # the server process exited is settled by `settle_ended_launch`
+  # (`apps/rocm/src/service_launch/readiness.rs`), which reads the cause from the
+  # service's own log and appends the note to the failure. Neither serve-72 (a
+  # fabricated launch that skips the startup wait) nor serve-73 (--wait) reaches
+  # it. Same stand-in engine as serve-65 and serve-73
+  # (`ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault`), so the process death, the
+  # settling and the sentence are the shipped code; @requires-oom-fault-injection
+  # keeps it off the self-hosted lanes. The record is checked too, so the note
+  # cannot name a fault for a launch that was not settled.
+  @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
+    Given a managed vLLM engine will die of a GPU fault while it starts
+    When the user serves a model with that engine under a real terminal
+    Then the serve fails saying the server process exited
+    And the serve failure names the engine's fatal startup error
+    And the serve failure does not blame GPU memory
+    And the failed launch is recorded as stopped
+    And no background automation daemon was left behind
+
+  # The reused-server half of serve-73. A `--wait` that attaches to a server an
+  # earlier `rocm serve` launched (the service is reused, nothing is spawned)
+  # reaches the same `died_during_wait` (`apps/rocm/src/service_launch/readiness.rs`)
+  # when that server dies, but the log it would read belongs to a launch this
+  # invocation did not make, so the failure must name no cause from it: it keeps
+  # the readiness-timeout wording and carries no fatal-error note. serve-73 cannot
+  # see this, because there the invocation launched the engine itself. The
+  # attribution rule is `already_running` in `launch_ended_cause`
+  # (`apps/rocm/src/serve_summary.rs`), which `finish_wait_on_existing_service`
+  # reaches with `reused: true`; without it this serve would read like serve-73.
+  #
+  # Unlike serve-73 this needs no `e2e-oom-fault-injection` stand-in: nothing is
+  # spawned, so what is planted is the record of the earlier launch (live process,
+  # still `starting`) and the log that launch left. The planted process is a real
+  # `sleep` that ends while the wait is still probing, so the death, the settling
+  # and the failure text are the shipped code. A `--wait` notices the end only
+  # when the pass it is in finishes (one 45 s readiness budget,
+  # `READINESS_WAIT` in the same file), so this takes about that long.
+  @id:serve-wait-on-reused-server-names-no-cause @requires-no-gpu @requires-os:linux
+  Scenario: serve-75 - A --wait on an already-running server that dies of a GPU fault names no cause and keeps the timeout advice
+    Given a live managed vLLM serve is already running and its engine will die of a GPU fault
+    When the user serves that same model with --wait on the running server
+    Then the --wait failure says the server exited and offers the longer readiness timeout
+    And the --wait failure names no fatal startup error from the earlier launch's log
