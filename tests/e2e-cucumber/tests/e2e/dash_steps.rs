@@ -3226,17 +3226,36 @@ async fn managed_model_response_displayed(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("the managed model's response did not appear: {e}"));
 }
 
+/// The transcript panel's title prefix, copied from `TITLE_PREFIX` and the
+/// separator in `transcript_title` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs` because this crate does not
+/// depend on the TUI. Change them together. The separator is an em dash (U+2014)
+/// with a space either side, as the panel renders it.
+const CHAT_TITLE_NAMING: &str = "Chat — ";
+
 #[then("the chat names the model that is answering")]
 async fn chat_names_the_answering_model(world: &mut E2eWorld) {
     let model = world
         .model_name
         .clone()
         .expect("the scenario's Given must record which model is served");
-    session(world)
-        .wait_for_screen(&model, default_timeout())
+    let tui = session(world);
+    // The pre-accept consent gate already prints the bare model id (it echoes
+    // `{base_url}  (model: {model})`), so waiting on the id alone would be
+    // satisfied by a frame drawn *before* the title this scenario is about —
+    // exactly the failure `wait_for_screen`'s own doc comment warns of, since
+    // `accept_local_endpoint` returns without waiting for the gate to go.
+    // So wait the gate out first, then assert on the rendered title, whose
+    // `"Chat — <model>"` shape the gate never produces (its own title is
+    // `"Chat — use this endpoint?"`).
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    let title = format!("{CHAT_TITLE_NAMING}{model}");
+    tui.wait_for_screen(&title, default_timeout())
         .await
         .unwrap_or_else(|e| {
-            panic!("the chat never named the model it is connected to ({model}): {e}")
+            panic!("the chat never named the model it is connected to ({title:?}): {e}")
         });
 }
 
