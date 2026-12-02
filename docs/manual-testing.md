@@ -619,7 +619,9 @@ then `rocm engines install lemonade`. Expected result:
   in [backend_alignment.rs](../engines/lemonade/src/backend_alignment.rs).
 
 To check what a Lemonade install says about its size (no download needed for
-the refusal): with a debug build, set
+the refusal): with a build made with
+`cargo build -p rocm --features rocm/e2e-test-hooks` (without that feature the
+variable is ignored and the install really runs), set
 `ROCM_E2E_LEMONADE_FREE_SPACE_BYTES=1048576` (1 MiB free), then in a fresh data
 folder run `rocm engines install lemonade --yes`. Expected result:
 
@@ -633,6 +635,20 @@ folder run `rocm engines install lemonade --yes`. Expected result:
   warns that only 2.0 GiB is free for a backend of up to about 4.4 GiB and
   carries on: Lemonade picks the backend after this point and a smaller one may
   fit. (Stop it before the download if you do not want one.)
+
+To check that a reinstall keeps the installed Lemonade when it cannot finish:
+with the Lemonade installed in the data folder, run
+`rocm engines install lemonade --reinstall --yes` with
+`ROCM_E2E_LEMONADE_FREE_SPACE_BYTES=1048576` on a build made with
+`cargo build -p rocm --features rocm/e2e-test-hooks` (without that feature the
+variable is ignored and the reinstall really runs). Expected result: the
+same refusal as above, and the `runtime` folder is exactly as it was, with no
+`runtime.staging` or `runtime.previous` beside it. Interrupting a real
+reinstall during extraction (Ctrl+C) must likewise leave `runtime` working. It
+can leave an `extract/<number>` folder, and `runtime.staging` if it was
+interrupted while copying; only a later install that extracts again
+(`--reinstall`, a new Lemonade version, or a missing server binary) clears
+`runtime.staging`, and `rocm storage` counts both.
 
 To check that Lemonade uses the active ROCm SDK instead of downloading a ROCm
 runtime of its own (a GPU host where Lemonade selects `llamacpp:rocm`, with a
