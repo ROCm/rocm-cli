@@ -7,7 +7,7 @@
 //! gather what the verdict needs (the examination, system RAM, the model
 //! catalog, the saved config and the host GPU summary) and hand it to
 //! `assess_model_for_host`, which picks the engine through
-//! `serve_cmd::select_serve_engine` and asks `rocm_core`'s readiness check for
+//! `serve_engine_select::select_serve_engine` and asks `rocm_core`'s readiness check for
 //! the verdict. `host_accelerator_memory`, `classify_accelerator_memory` and
 //! `examination_reports_amd_gpu` turn the examination and per-GPU VRAM
 //! readings into the accelerator-memory fact, and `PlatformRuleOut`,
@@ -24,14 +24,16 @@
 //! `PlatformRuleOut` and `engine_ruled_out_by_platform`) and
 //! `model_catalog_text.rs` (which reads `PlatformRuleOut` and
 //! `engine_ruled_out_by_platform_with`) do not have to depend on a command
-//! module. Its own dependencies are `serve_cmd.rs` and `gpu_policy.rs`;
+//! module. Its own dependencies are `serve_engine_select.rs` and `gpu_policy.rs`;
 //! neither depends on this module. `assess_model_on_this_host`
 //! (called from `diagnose()` in `diagnose_cmd.rs`), `PlatformRuleOut` and
 //! `engine_ruled_out_by_platform` are `pub(crate)`; `main.rs` re-imports the
 //! last two so `examine_report_text.rs` keeps reaching them as
 //! `crate::<name>`; `model_catalog_text.rs` reaches `PlatformRuleOut` and
-//! `engine_ruled_out_by_platform_with` the same way. Every other item has no
-//! caller outside this module and stays private.
+//! `engine_ruled_out_by_platform_with` the same way. `dash.rs` reaches
+//! `engine_ruled_out_by_platform_on` and `unsupported_here_for` to decide which
+//! recipes and engines the serve wizard may offer on this host. Every other
+//! item has no caller outside this module and stays private.
 //!
 //! The cluster's regression tests live in this module's own `mod tests`.
 //! `engine_ruled_out_by_platform_gates_aim_on_docker_reachability` re-runs the
@@ -50,7 +52,7 @@ use rocm_core::{
 
 use crate::diagnose_model;
 use crate::gpu_policy::{GpuVramUsage, gpu_vram_usage, vram_capacity_is_meaningful};
-use crate::serve_cmd::select_serve_engine;
+use crate::serve_engine_select::select_serve_engine;
 
 /// Answer `--model` for the machine running the command.
 ///
@@ -472,9 +474,24 @@ pub(crate) fn engine_ruled_out_by_platform_with(
     engine: &str,
     docker_reachable: impl FnOnce() -> bool,
 ) -> PlatformRuleOut {
-    if rocm_core::runtime_is_windows() && engine.eq_ignore_ascii_case("vllm") {
+    engine_ruled_out_by_platform_on(engine, rocm_core::runtime_is_windows(), docker_reachable)
+}
+
+/// [`engine_ruled_out_by_platform_with`] with the host's OS injected too.
+///
+/// `runtime_is_windows` is a `const fn` over the compile target, so a caller
+/// that reads it directly can only ever be tested on one branch — and a
+/// `cfg(windows)` test does not run in this repo's Linux CI at all. Taking
+/// `windows` as a parameter is what lets both branches be asserted from
+/// anywhere.
+pub(crate) fn engine_ruled_out_by_platform_on(
+    engine: &str,
+    windows: bool,
+    docker_reachable: impl FnOnce() -> bool,
+) -> PlatformRuleOut {
+    if windows && engine.eq_ignore_ascii_case("vllm") {
         PlatformRuleOut::NativeWindowsVllm
-    } else if rocm_core::runtime_is_windows() && engine.eq_ignore_ascii_case("aim") {
+    } else if windows && engine.eq_ignore_ascii_case("aim") {
         PlatformRuleOut::NativeWindowsAim
     } else if engine.eq_ignore_ascii_case("aim") && !docker_reachable() {
         PlatformRuleOut::AimDockerUnavailable
@@ -492,7 +509,7 @@ pub(crate) fn engine_ruled_out_by_platform_with(
 /// passed in rather than re-derived from `engine` here, so a test can
 /// exercise the "ruled out" branch on Linux CI and the "allowed" branch on a
 /// Windows runner without either one being unreachable.
-fn unsupported_here_for(engine: &str, ruled_out: PlatformRuleOut) -> Option<String> {
+pub(crate) fn unsupported_here_for(engine: &str, ruled_out: PlatformRuleOut) -> Option<String> {
     match ruled_out {
         PlatformRuleOut::Allowed => None,
         PlatformRuleOut::AimDockerUnavailable => Some(format!(

@@ -49,6 +49,46 @@ fn data_folder_tree(world: &E2eWorld) -> PathBuf {
     data_dir(world).join("engines").join("lemonade")
 }
 
+/// Where `rocm engines install lemonade` writes in this scenario: under the
+/// planted runtime when exactly one runtime is registered (the engine takes the
+/// sole ready runtime as its install root when none is active or default, see
+/// `env_root_for_self_managed_engine` in `apps/rocm/src/engine_install_env.rs`),
+/// and in the data folder's own tree when none is.
+///
+/// Asserting that "nothing was downloaded" against the data folder's tree while a
+/// runtime is registered checks a directory the install never touches, so a
+/// download into the runtime's tree would pass. The target is also read back from
+/// the notice the install prints ([`assert_notice_names_target`]), so a rule that
+/// drifted from the engine's fails there instead of silently checking the wrong
+/// folder.
+fn install_target(world: &E2eWorld) -> PathBuf {
+    let registered = std::fs::read_dir(data_dir(world).join("runtimes").join("registry"))
+        .map_or(0, |entries| entries.flatten().count());
+    if registered == 1 {
+        runtime_tree(world)
+    } else {
+        data_folder_tree(world)
+    }
+}
+
+/// The install notice's first line names the folder the install writes into
+/// (`Installing Lemonade <version> into <folder>`); it has to be the one
+/// [`install_target`] says, or the assertions that follow look in the wrong place.
+fn assert_notice_names_target(world: &E2eWorld, target: &std::path::Path, output: &str) {
+    let expected = format!(" into {}", target.display());
+    assert!(
+        output
+            .lines()
+            .any(|line| line.starts_with("Installing Lemonade ") && line.ends_with(&expected)),
+        "the install notice does not name `{}` as where it writes, so the check that \
+         nothing was downloaded there would look in the wrong folder (runtime tree: `{}`, \
+         data folder tree: `{}`):\n{output}",
+        target.display(),
+        runtime_tree(world).display(),
+        data_folder_tree(world).display()
+    );
+}
+
 fn runtime_install_root(world: &E2eWorld) -> PathBuf {
     data_dir(world)
         .join("runtimes")
@@ -118,6 +158,17 @@ async fn user_installs_lemonade(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
+#[when("the user reinstalls the Lemonade engine")]
+async fn user_reinstalls_lemonade(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &["engines", "install", "lemonade", "--reinstall", "--yes"],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
 #[then("the Lemonade install is refused before anything is downloaded")]
 async fn assert_lemonade_install_refused(world: &mut E2eWorld) {
     let output = combined_output(world);
@@ -133,9 +184,11 @@ async fn assert_lemonade_install_refused(world: &mut E2eWorld) {
         Some(0),
         "the install must fail when the drive cannot hold it:\n{output}"
     );
-    let tree = data_folder_tree(world);
-    // The claim "Nothing was downloaded" is checked against the disk: no
-    // archive cache and no extracted runtime.
+    // The claim "Nothing was downloaded" is checked against the disk, in the
+    // folder the install announces it writes into: no archive cache and no
+    // extracted runtime.
+    let tree = install_target(world);
+    assert_notice_names_target(world, &tree, &output);
     assert!(
         !tree.join("downloads").exists(),
         "an archive was downloaded despite the refusal:\n{output}"
@@ -196,6 +249,8 @@ async fn assert_lemonade_install_refused_for_host_libraries(world: &mut E2eWorld
             "missing `{expected}`:\n{output}"
         );
     }
+    // This refusal comes before the install notice is printed, and no runtime is
+    // planted in this scenario, so the install's target is the data folder's tree.
     let tree = data_folder_tree(world);
     assert!(
         !tree.join("downloads").exists(),
@@ -299,6 +354,56 @@ async fn plant_pinned_lemonade_install(world: &mut E2eWorld) {
     world.planted_tree_snapshot = Some(tree_files(&tree));
 }
 
+/// Grows the planted tree past the refusal threshold (`MIN_INSTALL_BYTES` plus
+/// its margin, about 48 MiB), so a
+/// reinstall that counted the old tree's space as free would pass it with the
+/// 1 MiB the drive reports. The new tree is extracted beside the old one, so
+/// that space is not free for the extraction: the reinstall must be refused.
+#[given("the installed Lemonade is larger than the free space an install needs")]
+async fn grow_planted_lemonade_install(world: &mut E2eWorld) {
+    let tree = data_folder_tree(world);
+    let backend = tree
+        .join("runtime")
+        .join("bin")
+        .join("llamacpp")
+        .join("rocm-stable");
+    std::fs::write(backend.join("payload.bin"), vec![0_u8; 64 * 1024 * 1024])
+        .expect("failed to grow the backend payload");
+    world.planted_tree_snapshot = Some(tree_files(&tree));
+}
+
+#[then("the Lemonade reinstall is refused and the installed copy is left as it is")]
+async fn assert_reinstall_refused_and_installed_copy_kept(world: &mut E2eWorld) {
+    let output = combined_output(world);
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "the reinstall must fail when the drive cannot hold the new copy beside the old:\n{output}"
+    );
+    assert!(
+        output.contains("Installing Lemonade"),
+        "no install notice: the binary under test was probably built without the \
+         `rocm/e2e-test-hooks` feature, which `cargo xtask e2e` enables:\n{output}"
+    );
+    assert!(
+        output.contains("not enough free disk space to install Lemonade:"),
+        "missing the space refusal:\n{output}"
+    );
+    let tree = data_folder_tree(world);
+    let before = world
+        .planted_tree_snapshot
+        .as_ref()
+        .expect("no planted tree snapshot - did the Given run?");
+    assert!(
+        &tree_files(&tree) == before,
+        "the installed tree changed despite the refusal:\n{output}"
+    );
+    assert!(
+        !tree.join("runtime.staging").exists() && !tree.join("runtime.previous").exists(),
+        "a refused reinstall left scratch folders beside the runtime:\n{output}"
+    );
+}
+
 #[then(
     "the Lemonade install is refused for the host's libraries and the installed copy is left as it is"
 )]
@@ -363,6 +468,12 @@ async fn assert_lemonade_install_notice(world: &mut E2eWorld) {
 /// deleting the folder), or, with `read_only`, an external one that uninstall
 /// only unregisters.
 fn plant_runtime(world: &E2eWorld, read_only: bool) {
+    plant_runtime_as(world, read_only, "tarball");
+}
+
+/// [`plant_runtime`] with the registry entry's `format` given: a wheel install
+/// is recorded as `wheel`, not `tarball`.
+fn plant_runtime_as(world: &E2eWorld, read_only: bool, format: &str) {
     let install_root = runtime_install_root(world);
     std::fs::create_dir_all(&install_root).expect("failed to create runtime root");
     std::fs::write(install_root.join("payload.txt"), "payload")
@@ -371,12 +482,16 @@ fn plant_runtime(world: &E2eWorld, read_only: bool) {
         "runtime_key": RUNTIME_KEY,
         "runtime_id": "therock-release:gfx1151",
         "channel": "release",
-        "format": "tarball",
+        "format": format,
         "family": "gfx1151",
         "family_source": "manual",
         "version": "1.0.0",
         "install_root": install_root,
-        "selected_artifact_url": format!("https://example.invalid/{RUNTIME_KEY}.tar.gz"),
+        "selected_artifact_url": if format == "tarball" {
+            format!("https://example.invalid/{RUNTIME_KEY}.tar.gz")
+        } else {
+            "https://example.invalid/rocm".to_owned()
+        },
         "read_only": read_only,
         "installed_at_unix_ms": 1_700_000_000_000u64,
     }))
@@ -412,6 +527,173 @@ fn record_install_at(world: &E2eWorld, runtime_dir: &std::path::Path) {
         .expect("failed to serialize install record"),
     )
     .expect("failed to write install record");
+}
+
+/// The version the planted SDK records, as an SDK's own version file does.
+const SDK_VERSION: &str = "10.1.0";
+
+/// Plant a managed ROCm SDK whose HIP runtime is `hip_library` (a path under the
+/// SDK root), with the registry entry of a wheel install.
+fn plant_wheel_sdk(world: &E2eWorld, hip_library: &std::path::Path, version_file: bool) {
+    // Recorded as `wheel`, as the install of a wheel-layout SDK is.
+    plant_runtime_as(world, false, "wheel");
+    let root = runtime_install_root(world);
+    let hip_library = root.join(hip_library);
+    std::fs::create_dir_all(hip_library.parent().expect("the library has a folder"))
+        .expect("failed to create the SDK's library folder");
+    std::fs::write(&hip_library, b"hip").expect("failed to write the HIP library");
+    if version_file {
+        std::fs::create_dir_all(root.join(".info")).expect("failed to create .info");
+        std::fs::write(
+            root.join(".info").join("version"),
+            format!("{SDK_VERSION}\n"),
+        )
+        .expect("failed to write the SDK's version");
+    }
+    // The registry entry of a wheel install that imports. A wheel runtime is
+    // taken as active only when its interpreter exists and its probe recorded
+    // that the SDK imports and resolved the HIP and hipBLAS libraries
+    // (`validate_wheel_runtime_manifest` and `validate_rocm_sdk_runtime_probe`
+    // in `apps/rocm/src/runtime_registry.rs`); the engine reads the SDK's root
+    // from the same probe. The interpreter is never run, so a stub file will do.
+    let python = root.join("python-stub");
+    std::fs::write(&python, b"").expect("failed to write the interpreter stub");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).expect("failed to create the SDK's bin");
+    let hipblas = hip_library
+        .parent()
+        .expect("the library has a folder")
+        .join("hipblas-stub");
+    std::fs::write(&hipblas, b"hipblas").expect("failed to write the hipBLAS stub");
+    let registry_entry = data_dir(world)
+        .join("runtimes")
+        .join("registry")
+        .join(format!("{RUNTIME_KEY}.json"));
+    let mut entry: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&registry_entry).expect("failed to read the registry entry"),
+    )
+    .expect("failed to parse the registry entry");
+    entry["python_executable"] = serde_json::json!(python);
+    entry["rocm_sdk"] = serde_json::json!({
+        "import_ok": true,
+        "rocm_sdk_version": SDK_VERSION,
+        "root_path": root,
+        "bin_path": bin,
+        "resolved_libraries": [
+            { "shortname": "amdhip64", "paths": [hip_library] },
+            { "shortname": "hipblas", "paths": [hipblas] },
+        ],
+        "library_paths": [hip_library.parent().expect("the library has a folder")],
+    });
+    std::fs::write(
+        &registry_entry,
+        serde_json::to_string_pretty(&entry).expect("failed to serialize the registry entry"),
+    )
+    .expect("failed to write the registry entry");
+}
+
+/// A managed ROCm SDK in the layout a Linux wheel install has: the HIP runtime
+/// under its versioned name only, so Lemonade's probe (which looks for
+/// `libamdhip64.so`) does not accept it as it is.
+fn plant_linux_wheel_sdk(world: &E2eWorld, version_file: bool) {
+    plant_wheel_sdk(
+        world,
+        &std::path::Path::new("lib").join("libamdhip64.so.7"),
+        version_file,
+    );
+}
+
+#[given("a ROCm SDK is active that has the Linux wheel layout and a version file")]
+async fn plant_active_sdk_with_version(world: &mut E2eWorld) {
+    plant_linux_wheel_sdk(world, true);
+}
+
+#[given("a ROCm SDK is active that has the Linux wheel layout and no version file")]
+async fn plant_active_sdk_without_version(world: &mut E2eWorld) {
+    plant_linux_wheel_sdk(world, false);
+}
+
+/// A managed ROCm SDK in the layout a Windows wheel install has: `bin\amdhip64_7.dll`,
+/// a name Lemonade's Windows probe accepts as it is.
+#[given("a ROCm SDK is active that has the Windows wheel layout and a version file")]
+async fn plant_active_windows_sdk_with_version(world: &mut E2eWorld) {
+    plant_wheel_sdk(
+        world,
+        &std::path::Path::new("bin").join("amdhip64_7.dll"),
+        true,
+    );
+}
+
+/// The roots staged for Lemonade: the folders under `<data>/engines/lemonade/sdk-root`.
+fn staged_roots(world: &E2eWorld) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(data_folder_tree(world).join("sdk-root")) else {
+        return Vec::new();
+    };
+    entries.flatten().map(|entry| entry.path()).collect()
+}
+
+#[then("the user is told the active ROCm SDK is offered to Lemonade as its ROCm runtime")]
+async fn assert_sdk_offered_notice(world: &mut E2eWorld) {
+    let output = combined_output(world);
+    let expected =
+        format!("The active ROCm SDK ({SDK_VERSION}) is offered to Lemonade as its ROCm runtime.");
+    assert!(
+        output.contains(&expected),
+        "missing `{expected}` (without the `rocm/e2e-test-hooks` build the install \
+         is a real one):\n{output}"
+    );
+}
+
+#[then("the root staged for that SDK links to the SDK's HIP library and carries its version")]
+async fn assert_staged_root(world: &mut E2eWorld) {
+    let roots = staged_roots(world);
+    assert_eq!(roots.len(), 1, "one staged root expected: {roots:?}");
+    let root = &roots[0];
+    // The two things Lemonade's probe and version check read, nothing else.
+    assert_eq!(
+        std::fs::read_link(root.join("lib").join("libamdhip64.so"))
+            .expect("lib/libamdhip64.so is not a link"),
+        runtime_install_root(world)
+            .join("lib")
+            .join("libamdhip64.so.7")
+    );
+    assert!(
+        root.join("lib").join("libamdhip64.so").exists(),
+        "the link must resolve to the SDK's library"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".info").join("version"))
+            .expect("the staged root has no version file"),
+        format!("{SDK_VERSION}\n")
+    );
+}
+
+#[then("no root is staged for that SDK")]
+async fn assert_no_root_staged(world: &mut E2eWorld) {
+    assert!(
+        staged_roots(world).is_empty(),
+        "a root was staged for an SDK Lemonade accepts as it is: {:?}",
+        staged_roots(world)
+    );
+}
+
+#[then("the user is not told an ROCm SDK is offered to Lemonade and no root is staged")]
+async fn assert_sdk_not_offered(world: &mut E2eWorld) {
+    let output = combined_output(world);
+    assert!(
+        output.contains("Installing Lemonade"),
+        "no install notice (see the other scenarios' note on the \
+         `rocm/e2e-test-hooks` build):\n{output}"
+    );
+    assert!(
+        !output.contains("is offered to Lemonade"),
+        "the SDK is claimed as offered though no root was staged for it:\n{output}"
+    );
+    assert!(
+        staged_roots(world).is_empty(),
+        "a root was staged for an SDK with no readable version: {:?}",
+        staged_roots(world)
+    );
 }
 
 #[given("Lemonade was installed in the data folder and again inside a ROCm install")]

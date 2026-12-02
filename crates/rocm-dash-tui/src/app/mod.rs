@@ -341,6 +341,9 @@ pub struct AppState {
     /// Built-in model recipes for the serve wizard's picker. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub model_recipes: Vec<crate::ui::model_picker::ModelRecipeSummary>,
+    /// Serve engines this host has no adapter for, as `(engine, reason)`. Set
+    /// from `ResolvedArgs` in the event loop; empty by default.
+    pub unavailable_engines: Vec<(String, String)>,
     /// Registered ROCm runtimes for the runtime manager. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub runtimes: Vec<crate::ui::runtime_manager::RuntimeSummary>,
@@ -502,6 +505,7 @@ impl AppState {
             config_manager: None,
             bench_run: None,
             model_recipes: Vec::new(),
+            unavailable_engines: Vec::new(),
             runtimes: Vec::new(),
             automations: Vec::new(),
             tool_executor: None,
