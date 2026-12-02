@@ -371,6 +371,10 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         run: python scripts/release_readiness.py --self-test
 
+      - name: Wheel builder self-test
+        if: needs.changes.outputs.heavy == 'true'
+        run: python scripts/build_wheel.py --self-test
+
       - name: Nightly canary self-test
         if: needs.changes.outputs.heavy == 'true'
         run: python scripts/nightly_canary.py --self-test
@@ -855,6 +859,11 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
         run: python .\scripts\release_readiness.py --self-test
+
+      - name: Wheel builder self-test
+        if: needs.changes.outputs.heavy == 'true'
+        shell: pwsh
+        run: python .\scripts\build_wheel.py --self-test
 
       - name: Pinned key consistency check
         if: needs.changes.outputs.heavy == 'true'
@@ -1778,8 +1787,8 @@ jobs:
         run: cargo xtask verify-commits --base "$BASE" --require-verified
 
   # Hardware (real AMD GPU) smoke tests run on dedicated self-hosted runners in a
-  # SEPARATE workflow, e2e-selfhosted.yml (jobs e2e-gpu, e2e-gpu-strix-ubuntu,
-  # e2e-gpu-strix-windows). They live there — not here — so a job queued on an
+  # SEPARATE workflow, e2e-selfhosted.yml (jobs e2e-gpu-strix-ubuntu,
+  # e2e-gpu-strix-windows, e2e-wsl). They live there — not here — so a job queued on an
   # offline self-hosted runner (which GitHub cannot cancel) can never hold this
   # workflow's concurrency group and stall its merge-required checks (EAI-7548).
   # They are non-blocking (none is a required check) and fork-restricted: GitHub does

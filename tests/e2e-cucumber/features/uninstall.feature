@@ -330,3 +330,60 @@ Feature: Uninstall
     And the refusal says nothing was removed
     And the config folder is still there
     And the link in the home folder is still there
+
+  # `pip install rocm-cli` puts the real `rocm` and `rocmd` in the Python
+  # environment's script folder and records them in the wheel's RECORD. Removing
+  # them behind pip's back leaves pip reporting a package it can no longer
+  # remove, so a binary run from such an environment is left to its package
+  # manager; the same binary in an ordinary install folder is still removed. Both
+  # are dry runs from a copy of the binary under test, so nothing is removed and
+  # the copy is checked to still be there. Windows `pipx` and `uv tool` copy the
+  # launcher into a folder with no Python environment around it, which this
+  # cannot tell from an ordinary install; docs/release-trust.md says so.
+  @id:uninstall-leaves-python-installed-binaries-to-pip
+  Scenario: uninstall-26 - A binary inside a Python environment is left to its package manager
+    Given a copy of the CLI inside a Python virtual environment
+    When the user dry-runs an uninstall from the copy in the Python environment
+    Then the uninstall leaves the binaries to the package manager and names its commands
+    And the copy in the Python environment is still there
+
+  @id:uninstall-still-plans-an-ordinary-install-for-removal
+  Scenario: uninstall-27 - A binary in an ordinary install folder is still planned for removal
+    Given a copy of the CLI in a plain install folder with no Python environment around it
+    When the user dry-runs an uninstall from the copy in the plain install folder
+    Then the uninstall plans to remove the binary
+    And the copy in the plain install folder is still there
+
+  # The Python `uv` installs for an SDK install lives in the data folder, in
+  # `python`, not in uv's own default folder under the home folder. It once went
+  # to the home folder, so deleting an isolated data folder, or running
+  # `rocm uninstall`, left an interpreter of several hundred megabytes behind that
+  # nothing named. The promise is the placement and what uninstall does with it,
+  # held together: a real `rocm install sdk` has `uv` put its interpreter inside
+  # the data folder, `--keep-data` leaves it and a full uninstall removes it.
+  #
+  # Technical details: `fake-uv` makes the interpreter folder where the CLI says
+  # (`UV_PYTHON_INSTALL_DIR`) and, were the CLI to say nothing, in uv's default
+  # folder inside the scenario's home. It cannot supply a usable interpreter, so the
+  # install stops once `uv python find` names none; that is after the Python step,
+  # which is all this scenario needs of it. Linux only, for the same empty-`PATH`
+  # host as runtime-23. Runs on the mock `e2e` job. The environment the CLI gives
+  # `uv` is also unit-tested on every platform, including the launcher and registry
+  # switches (`python_install_env_turns_launchers_and_registry_off_on_every_platform`
+  # in `apps/rocm/src/therock/python.rs`): that proves the switches are handed to
+  # `uv`, not that a real `uv` honours them, which `fake-uv` does not read.
+  @id:uninstall-managed-python-lives-in-the-data-folder @requires-os:linux
+  Scenario: uninstall-28 - The Python uv installs goes into the data folder, which --keep-data keeps and a full uninstall removes
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv puts an interpreter where the CLI tells it to
+    When the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release
+    Then the install fails
+    And uv was asked to install a managed Python
+    And the interpreter uv installed is inside the data folder and not in uv's own default folder
+    When the user uninstalls keeping the data folder
+    Then the uninstall succeeds
+    And the interpreter uv installed is still there
+    When the user uninstalls
+    Then the uninstall succeeds
+    And the interpreter uv installed is gone

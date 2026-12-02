@@ -463,7 +463,24 @@
       "needs_relogin": false
     },
     {
-      "id": "fix-24-apu-unified-memory",
+      "id": "fix-24-vllm-gpu-memory-fault",
+      "title": "Work around a GPU memory fault while vLLM initialises its KV cache",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-25-apu-unified-memory",
       "title": "Size the GTT aperture and the TTM page limit to usable RAM",
       "platforms": [
         {

@@ -10,7 +10,7 @@ use std::path::Path;
 ///
 /// Derived from [`DEFAULT_LOG_TAIL_LINES`] rather than spelled as its own
 /// literal so this surface and the CLI's serve summary — which reads the same
-/// protocol constant in `append_oom_serve_note` — cannot drift on what counts as
+/// protocol constant in `launch_ended_cause` — cannot drift on what counts as
 /// "the tail" of a failed launch. A change to the protocol budget moves both.
 const STARTUP_FAILURE_LOG_TAIL_LINES: usize = DEFAULT_LOG_TAIL_LINES;
 
@@ -100,6 +100,122 @@ pub(crate) fn exited_before_ready_message(status: &str, log_path: Option<&Path>)
         "vLLM server process exited before becoming ready (status: {status}){}",
         startup_log_context(log_path)
     )
+}
+
+/// The message the readiness wait fails with when it stops on a fatal line in
+/// the startup log instead of running out its timeout: the line that decided it,
+/// then [`startup_log_context`] for the log around it.
+///
+/// Opens with [`rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX`], which is how the
+/// line it quotes is told apart from the engine's own output once the supervisor
+/// writes this message back into the same log.
+pub(crate) fn fatal_startup_message(fatal_line: &str, log_path: Option<&Path>) -> String {
+    format!(
+        "{}{fatal_line}) in the startup log; the server will not become ready, so the wait \
+         stopped instead of running out its readiness timeout{}",
+        rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX,
+        startup_log_context(log_path)
+    )
+}
+
+/// The most [`FatalLogWatch::poll`] reads from the log in one call. A log that
+/// grew by more than this between two polls is read over several of them.
+const FATAL_WATCH_MAX_READ: u64 = 4 * 1024 * 1024;
+
+/// Follows the startup log between readiness polls and reports the first fatal
+/// line (see [`rocm_core::vllm_fatal_startup_finding`]) that appears in it.
+///
+/// vLLM's API-server process stays alive and silent after its engine core dies,
+/// so the child exiting is not a signal the wait can rely on; the log is. Each
+/// [`poll`](Self::poll) reads only the bytes added since the last one, at most
+/// [`FATAL_WATCH_MAX_READ`] of them, so the cost of watching grows with what the
+/// log gained between polls, not with the log. The one case that reads more than
+/// the new bytes is an unterminated line: it is left unconsumed and read again
+/// from its start on the next poll until its newline arrives, so a line that is
+/// repainted without one (a `\r` progress bar) costs up to the read budget on
+/// every poll. The log is created afresh for each launch, so reading from the
+/// start sees only this launch.
+pub(crate) struct FatalLogWatch {
+    path: Option<std::path::PathBuf>,
+    offset: u64,
+    /// The engine core's generic wrapper line, found with no cause beside it and
+    /// held back for one poll (see [`poll`](Self::poll)).
+    held_wrapper: Option<String>,
+}
+
+impl FatalLogWatch {
+    pub(crate) fn new(log_path: Option<&Path>) -> Self {
+        Self {
+            path: log_path.map(Path::to_path_buf),
+            offset: 0,
+            held_wrapper: None,
+        }
+    }
+
+    /// The first fatal line in what the log gained since the previous call.
+    ///
+    /// A line with a specific marker is reported at once. The engine core's
+    /// generic wrapper (`EngineCore failed to start`) is not: vLLM logs it before
+    /// the traceback that names the cause
+    /// ([`rocm_core::FatalStartupFinding::wrapper_only`]), and that traceback may
+    /// land in a later read than the wrapper. A wrapper with no cause beside it
+    /// is therefore held for one call, and reported by the next one unless that
+    /// read finds a specific marker, which is reported instead. A wrapper costs
+    /// one poll interval, and a child that exits within it is reported by the
+    /// wait's own exit check without a line; the failure that launch prints
+    /// afterwards names the cause from the whole log.
+    ///
+    /// A missing or unreadable log reports nothing: the watch is a shortcut past
+    /// the readiness timeout, not a requirement of it. An unterminated last line
+    /// is neither scanned nor consumed and is left to the next call, so a marker
+    /// the engine is still writing is neither split across two reads nor
+    /// reported cut short. The one exception is an unbroken run as long as the
+    /// read budget ([`FATAL_WATCH_MAX_READ`]), which is scanned and consumed so
+    /// the watch cannot stand still on it. A log that shrank (replaced
+    /// or truncated) is read again from its start.
+    pub(crate) fn poll(&mut self) -> Option<String> {
+        let finding = self.scan_new_bytes();
+        if let Some(specific) = finding.as_ref().filter(|finding| !finding.wrapper_only) {
+            self.held_wrapper = None;
+            return Some(specific.line.clone());
+        }
+        if let Some(held) = self.held_wrapper.take() {
+            return Some(held);
+        }
+        self.held_wrapper = finding.map(|finding| finding.line);
+        None
+    }
+
+    /// The finding in the complete lines the log gained since the last read.
+    fn scan_new_bytes(&mut self) -> Option<rocm_core::FatalStartupFinding> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut file = std::fs::File::open(self.path.as_deref()?).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len < self.offset {
+            self.offset = 0;
+        }
+        if len == self.offset {
+            return None;
+        }
+        file.seek(SeekFrom::Start(self.offset)).ok()?;
+        let mut chunk = Vec::new();
+        file.take(FATAL_WATCH_MAX_READ)
+            .read_to_end(&mut chunk)
+            .ok()?;
+        let consumed = match chunk.iter().rposition(|byte| *byte == b'\n') {
+            Some(newline) => newline + 1,
+            // One unbroken run as long as the read budget: take it, or the
+            // watch would stand still on it forever.
+            None if chunk.len() as u64 >= FATAL_WATCH_MAX_READ => chunk.len(),
+            None => 0,
+        };
+        // Only what is consumed is scanned: a line still being written is not
+        // read at all, so a bail never quotes it cut short, and the next call
+        // scans it whole.
+        self.offset += consumed as u64;
+        rocm_core::vllm_fatal_startup_finding(&String::from_utf8_lossy(&chunk[..consumed]))
+    }
 }
 
 /// Appends [`rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT`] when the startup-log
@@ -978,7 +1094,7 @@ mod tests {
         assert!(
             rocm_core::vllm_oom_diagnose_symptom(&tail).is_none(),
             "this test pins the known window gap; if the CLI now finds the OOM the gap is \
-             closed — update the test, `append_oom_serve_note`'s comment and the README's \
+             closed — update the test, `launch_ended_cause`'s comment and the README's \
              \"absence is not evidence\" list together: {tail:?}"
         );
         Ok(())
@@ -1382,5 +1498,252 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
             !context.contains("Detected an engine import failure"),
             "fix-17's hint must not fire on a vllm extension: {context}"
         );
+    }
+
+    fn watched_log() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let path = dir.path().join("vllm.log");
+        fs::write(&path, "").expect("create log");
+        (dir, path)
+    }
+
+    fn append(path: &Path, text: &str) {
+        use std::io::Write as _;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .and_then(|mut log| log.write_all(text.as_bytes()))
+            .expect("append to log");
+    }
+
+    #[test]
+    fn the_watch_reports_a_fatal_line_only_once_it_is_written() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        assert_eq!(watch.poll(), None, "an empty log has nothing to report");
+
+        append(&path, "INFO Loading weights: 40%\n");
+        assert_eq!(watch.poll(), None, "a healthy line is not a fatal one");
+
+        append(
+            &path,
+            "ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception\n",
+        );
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception")
+        );
+    }
+
+    #[test]
+    fn the_watch_reads_each_byte_once() {
+        // A line already read and found healthy is not read again, so a fatal
+        // marker is attributed to the poll that saw it, and a poll reads what the
+        // log gained since the last one (up to `FATAL_WATCH_MAX_READ`), not the
+        // log from its start.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        // The write ends mid-line, so consuming the whole chunk (rather than
+        // stopping at the last newline) would put the offset past the finished
+        // lines.
+        append(&path, "INFO one\nINFO two\nINFO thr");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.offset,
+            "INFO one\nINFO two\n".len() as u64,
+            "complete lines are consumed, the unfinished one is not"
+        );
+        append(&path, "ee\n");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.offset,
+            "INFO one\nINFO two\nINFO three\n".len() as u64,
+            "the finished line is consumed once, by the poll that completes it"
+        );
+    }
+
+    #[test]
+    fn a_marker_split_across_two_writes_is_still_found() {
+        // The engine may be mid-line when the poll lands. The unterminated tail is
+        // left for the next poll, so the marker is whole when it is read.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(&path, "INFO ok\nGPU stall det");
+        assert_eq!(watch.poll(), None);
+        append(&path, "ected on queue 3\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
+    }
+
+    #[test]
+    fn a_marker_still_being_written_is_not_reported_cut_short() {
+        // The poll lands in the middle of the marker's own line. The text so far
+        // already contains a marker (`HSA_STATUS_ERROR_`), but the line is not
+        // finished, so it is neither reported nor consumed: the bail would
+        // otherwise quote a truncated line and stop the engine on its strength.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(&path, "INFO ok\nERROR HSA_STATUS_ERROR_");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.offset,
+            "INFO ok\n".len() as u64,
+            "the unterminated line stays unconsumed"
+        );
+        append(&path, "EXCEPTION: hardware exception\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception")
+        );
+    }
+
+    #[test]
+    fn a_poll_that_lands_mid_line_leaves_the_whole_line_for_the_next_one() {
+        // The common case: the chunk holds no newline at all, because the poll
+        // landed inside the first line written since the last one. Nothing is
+        // consumed, so the next poll reads the line from its start.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(&path, "GPU stall det");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(watch.offset, 0, "an unterminated chunk is not consumed");
+        append(&path, "ected on queue 3\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
+    }
+
+    #[test]
+    fn an_unbroken_run_as_long_as_the_read_budget_does_not_stall_the_watch() {
+        // A run with no newline that fills the whole read budget is taken, or
+        // the watch would read the same bytes on every poll and never reach what
+        // follows them. One byte short of the budget is still an unfinished line.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        let budget = usize::try_from(FATAL_WATCH_MAX_READ).expect("budget fits in usize");
+        append(&path, &"x".repeat(budget - 1));
+        assert_eq!(watch.poll(), None);
+        assert_eq!(watch.offset, 0, "a run under the budget is left unconsumed");
+        append(&path, "x");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.offset, FATAL_WATCH_MAX_READ,
+            "a run that fills the budget is consumed"
+        );
+        append(&path, "\nGPU stall detected on queue 3\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
+    }
+
+    #[test]
+    fn a_log_that_shrank_is_read_again_from_its_start() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(
+            &path,
+            "INFO a long healthy line that moves the offset forward\n",
+        );
+        assert_eq!(watch.poll(), None);
+
+        fs::write(&path, "GPU stall detected on queue 3\n").expect("replace the log");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
+    }
+
+    #[test]
+    fn the_wrapper_is_held_for_the_traceback_that_names_the_cause() {
+        // `logger.exception("EngineCore failed to start.")` writes the wrapper and
+        // then the traceback; a poll that lands between the two must not name the
+        // wrapper when the next one will have the cause.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(
+            &path,
+            "(EngineCore pid=7) ERROR core.py:1510 EngineCore failed to start.\n",
+        );
+        assert_eq!(
+            watch.poll(),
+            None,
+            "the wrapper alone is held, not reported"
+        );
+        append(
+            &path,
+            "Traceback (most recent call last):\n\
+             RuntimeError: HIP error: hipErrorIllegalAddress\n",
+        );
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("RuntimeError: HIP error: hipErrorIllegalAddress")
+        );
+        assert_eq!(watch.poll(), None, "the held wrapper was dropped, not kept");
+    }
+
+    #[test]
+    fn a_wrapper_with_no_cause_after_it_is_reported_by_the_next_poll() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(
+            &path,
+            "(EngineCore pid=7) ERROR core.py:1510 EngineCore failed to start.\n",
+        );
+        assert_eq!(watch.poll(), None);
+        // Whatever the next read gains, if it names no cause, the wrapper is what
+        // there is to report.
+        append(&path, "INFO shutting down\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("(EngineCore pid=7) ERROR core.py:1510 EngineCore failed to start.")
+        );
+        assert_eq!(watch.poll(), None, "it is reported once");
+    }
+
+    #[test]
+    fn a_wrapper_is_reported_by_the_next_poll_when_the_log_has_not_grown() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(&path, "EngineCore failed to start.\n");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("EngineCore failed to start."),
+            "a log that went quiet must not keep the wrapper held forever"
+        );
+    }
+
+    #[test]
+    fn a_missing_log_reports_nothing() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let mut watch = FatalLogWatch::new(Some(&dir.path().join("absent.log")));
+        assert_eq!(watch.poll(), None);
+        assert_eq!(FatalLogWatch::new(None).poll(), None);
+    }
+
+    #[test]
+    fn the_fatal_message_names_the_line_and_carries_the_log_tail() {
+        let (_dir, path) = watched_log();
+        append(
+            &path,
+            "INFO starting\nERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception\n",
+        );
+        let message = fatal_startup_message(
+            "ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception",
+            Some(&path),
+        );
+        assert!(
+            message.starts_with(&format!(
+                "{}ERROR HSA_STATUS_ERROR_EXCEPTION",
+                rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
+            )),
+            "{message}"
+        );
+        assert!(message.contains("Startup log, last"), "{message}");
+        assert!(message.contains("INFO starting"), "{message}");
     }
 }

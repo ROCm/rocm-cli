@@ -46,6 +46,28 @@ const EXTENSION_LOAD_SYMPTOM: &str = "(EngineCore pid=629513) ERROR 11-16 11:48:
 /// The catalog entry [`EXTENSION_LOAD_SYMPTOM`] must reach.
 const EXTENSION_LOAD_FIX_ID: &str = "fix-23-vllm-extension-load";
 
+/// The lines a vLLM engine writes when it faults on the GPU while filling its KV
+/// cache, from the report behind ROCm/rocm-cli issue 1132 with the timestamps
+/// dropped: vLLM's identity is on the neighbouring lines, as in a pasted log.
+const GPU_MEMORY_FAULT_SYMPTOM: &str = "(EngineCore pid=4242) INFO GPU KV cache size: 916,000 \
+     tokens\n(EngineCore pid=4242) WARNING GPU stall detected after 30 s, possible device \
+     memory fault\n:0:rocdevice.cpp:3000: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in \
+     at::native::FillFunctor<signed char>";
+
+/// The same fault from a program that is not vLLM.
+const OTHER_PROGRAM_GPU_FAULT_SYMPTOM: &str = ":0:rocdevice.cpp:3000: \
+     HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>";
+
+/// The catalog entry [`GPU_MEMORY_FAULT_SYMPTOM`] must reach.
+const GPU_MEMORY_FAULT_FIX_ID: &str = "fix-24-vllm-gpu-memory-fault";
+
+/// The command fix-24 tells the user to run, value included. Typed out rather
+/// than read from the CLI so that changing the recommended reservation is a
+/// deliberate edit here too (see `check_24_vllm_gpu_memory_fault` in
+/// crates/rocm-core/src/diagnose/engine.rs).
+const GPU_MEMORY_FAULT_PLAN_COMMAND: &str =
+    "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3";
+
 /// A print-only recipe (no runner, applies on linux+windows) whose `--dry-run`
 /// is deterministic across environments — used for the preview scenario. Other
 /// recipes gate on host state (e.g. `$USER`) and return non-zero even for a
@@ -154,7 +176,8 @@ const CATALOG_FIX_IDS: &[&str] = &[
     // nothing. Leaving it out here would let the two published forms drift.
     "info-20-gpu-no-rocm-support",
     "fix-23-vllm-extension-load",
-    "fix-24-apu-unified-memory",
+    "fix-24-vllm-gpu-memory-fault",
+    "fix-25-apu-unified-memory",
 ];
 
 /// The fixes the CLI carries out itself **on the host running the suite**.
@@ -238,7 +261,7 @@ const BARE_METAL_ONLY_FIX_IDS: &[&str] = &[
     // on the distro's own kernel command line, which governs nothing under
     // WSL2: there the GPU is reached through /dev/dxg and the Windows host
     // driver.
-    "fix-24-apu-unified-memory",
+    "fix-25-apu-unified-memory",
 ];
 
 /// A catalog entry that cannot apply on the host running the suite, whichever
@@ -486,6 +509,21 @@ async fn user_hit_engine_import_failure(world: &mut E2eWorld) {
 #[given("a user who hit a vLLM compiled-extension load failure")]
 async fn user_hit_extension_load_failure(world: &mut E2eWorld) {
     world.model_name = Some(EXTENSION_LOAD_SYMPTOM.to_string());
+}
+
+#[given("a user who hit a vLLM GPU memory fault while the KV cache was filled")]
+async fn user_hit_gpu_memory_fault(world: &mut E2eWorld) {
+    world.model_name = Some(GPU_MEMORY_FAULT_SYMPTOM.to_string());
+}
+
+#[given("a user who hit a GPU memory fault in a program that is not vLLM")]
+async fn user_hit_other_programs_gpu_fault(world: &mut E2eWorld) {
+    world.model_name = Some(OTHER_PROGRAM_GPU_FAULT_SYMPTOM.to_string());
+}
+
+#[given("a user who pasted a GPU memory fault that does not name vLLM")]
+async fn user_pasted_unnamed_gpu_memory_fault(world: &mut E2eWorld) {
+    world.model_name = Some(OTHER_PROGRAM_GPU_FAULT_SYMPTOM.to_string());
 }
 
 #[given("a user who has chosen the fix for the engine-startup import failure")]
@@ -975,8 +1013,8 @@ async fn assert_text_says_matched_as_vllm(world: &mut E2eWorld) {
     assert_eq!(
         named.lines().next(),
         Some(
-            "Engine: vllm (named with --engine; every non-blank line of the symptom was \
-             read as vllm's)."
+            "Engine: vllm (named with --engine; the entries that read it took the symptom \
+             as vllm's without looking for vllm in it)."
         ),
         "the text report must open by naming the engine it took the symptom as:\n{named}"
     );
@@ -999,8 +1037,8 @@ async fn assert_text_says_read_as_vllm_without_a_match(world: &mut E2eWorld) {
     assert_eq!(
         named.lines().next(),
         Some(
-            "Engine: vllm (named with --engine; every non-blank line of the symptom was \
-             read as vllm's)."
+            "Engine: vllm (named with --engine; the entries that read it took the symptom \
+             as vllm's without looking for vllm in it)."
         ),
         "the text report must open by saying how it read the symptom:\n{named}"
     );
@@ -1365,6 +1403,13 @@ fn find_matched<'a>(
 
 #[then("no vLLM startup OOM is reported")]
 async fn assert_no_vllm_oom_reported(world: &mut E2eWorld) {
+    assert_no_cause_reported(world, "fix-16-vllm-oom", "another engine's OOM");
+}
+
+/// Asserts that diagnose exited 0 and that `fix_id` is not among the causes it
+/// matched. `what` names the other failure the scenario feeds in, which must not
+/// be attributed to vLLM. The counterpart of [`assert_established_cause`].
+fn assert_no_cause_reported(world: &E2eWorld, fix_id: &str, what: &str) {
     assert_eq!(
         world.cli_rc,
         Some(0),
@@ -1376,10 +1421,10 @@ async fn assert_no_vllm_oom_reported(world: &mut E2eWorld) {
         .and_then(serde_json::Value::as_array)
         .unwrap_or_else(|| panic!("report must carry a `matched` array:\n{output}"));
     assert!(
-        !matched.iter().any(|diagnosis| {
-            diagnosis.get("id").and_then(serde_json::Value::as_str) == Some("fix-16-vllm-oom")
-        }),
-        "another engine's OOM must not be attributed to vLLM:\n{output}"
+        !matched
+            .iter()
+            .any(|d| d.get("id").and_then(serde_json::Value::as_str) == Some(fix_id)),
+        "{what} must not be attributed to vLLM ({fix_id}):\n{output}"
     );
 }
 
@@ -1489,9 +1534,9 @@ async fn assert_import_failure_fix_is_runnable_here(world: &mut E2eWorld) {
 }
 
 /// Runs `rocm fix <fix_id>` and checks that it prints its advisory plan rather
-/// than refusing on this platform. Shared by the steps that follow a diagnosis
-/// to the fix it named.
-fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) {
+/// than refusing on this platform, and returns what it printed. Shared by the
+/// steps that follow a diagnosis to the fix it named.
+fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) -> String {
     let (fix_output, fix_stderr, rc) = crate::run_rocm(world, &["fix", fix_id]);
     assert_eq!(
         rc,
@@ -1503,6 +1548,7 @@ fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) {
         fix_output.to_lowercase().contains("print-only"),
         "{fix_id} is advisory, so it must say it only printed a plan:\n{fix_output}"
     );
+    fix_output
 }
 
 #[then("the OOM remedy distinguishes a busy GPU from a model that does not fit")]
@@ -1542,6 +1588,61 @@ async fn assert_extension_load_failure_established(world: &mut E2eWorld) {
         world,
         EXTENSION_LOAD_FIX_ID,
         "vLLM compiled-extension load failure",
+    );
+}
+
+#[then("the CLI reports the vLLM GPU memory fault as an established cause")]
+async fn assert_gpu_memory_fault_established(world: &mut E2eWorld) {
+    assert_established_cause(world, GPU_MEMORY_FAULT_FIX_ID, "vLLM GPU memory fault");
+}
+
+#[then("the CLI can act on the fix named for the vLLM GPU memory fault")]
+async fn assert_gpu_memory_fault_fix_is_printable_here(world: &mut E2eWorld) {
+    let (report, output) = parsed_diagnosis(world);
+    let fix = find_matched(&report, GPU_MEMORY_FAULT_FIX_ID, &output)
+        .get("fix")
+        .unwrap_or_else(|| panic!("the matched cause must carry a fix:\n{output}"));
+    let fix_id = fix
+        .get("fix_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("the matched cause must name a fix id:\n{output}"))
+        .to_owned();
+    // The diagnosis says the remedy is a smaller reservation, so the plan it
+    // hands over has to be the `rocm serve` command that does that, with the
+    // value that makes it small. The literal is deliberate: the CLI carries the
+    // plan twice (`check_24_vllm_gpu_memory_fault` in
+    // crates/rocm-core/src/diagnose/engine.rs and the fix-24 `FixRecipe` in
+    // crates/rocm-core/src/fix/catalog.rs), and a value read back from either
+    // copy would pass whatever number both were changed to.
+    // In the `commands` array, not anywhere in the fix: the same line also
+    // sits in `verify`, and a plan whose actionable list lost it would still
+    // contain it there.
+    let commands = fix
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("the fix must carry a `commands` array:\n{output}"));
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.as_str() == Some(GPU_MEMORY_FAULT_PLAN_COMMAND)),
+        "the diagnosis must hand over `{GPU_MEMORY_FAULT_PLAN_COMMAND}` among its commands:\n{output}"
+    );
+    // And the plan `rocm fix` then prints, which is the one the user is told to
+    // apply with, must carry the same command under `Commands:`, the block
+    // `assert_plan_says_which_shell_each_step_runs_in` reads the same way.
+    let fix_output = assert_fix_is_printable_here(world, &fix_id);
+    assert!(
+        printed_commands(&fix_output).contains(&GPU_MEMORY_FAULT_PLAN_COMMAND),
+        "`rocm fix {fix_id}` must print `{GPU_MEMORY_FAULT_PLAN_COMMAND}` under `Commands:`:\n{fix_output}"
+    );
+}
+
+#[then("no vLLM GPU memory fault is reported")]
+async fn assert_no_gpu_memory_fault_reported(world: &mut E2eWorld) {
+    assert_no_cause_reported(
+        world,
+        GPU_MEMORY_FAULT_FIX_ID,
+        "another program's GPU fault",
     );
 }
 
@@ -1591,18 +1692,24 @@ fn assert_established_cause(world: &E2eWorld, fix_id: &str, what: &str) {
     );
 }
 
-#[then("the printed plan says which shell each step runs in")]
-async fn assert_plan_says_which_shell_each_step_runs_in(world: &mut E2eWorld) {
-    let output = world.cli_output.as_ref().expect("no fix preview output");
-    // The rendered block is a `Commands:` header followed by one `  $ <line>`
-    // per entry; `map_while` stops at the first line that is not one of those,
-    // which is the `Flags:` row underneath.
-    let commands: Vec<&str> = output
+/// The command lines of the `Commands:` block of a printed plan.
+///
+/// The rendered block is a `Commands:` header followed by one `  $ <line>` per
+/// entry; `map_while` stops at the first line that is not one of those, which is
+/// the `Flags:` row underneath, so a line under `Verify:` is never returned.
+fn printed_commands(output: &str) -> Vec<&str> {
+    output
         .lines()
         .skip_while(|line| !line.starts_with("Commands:"))
         .skip(1)
         .map_while(|line| line.strip_prefix("  $ "))
-        .collect();
+        .collect()
+}
+
+#[then("the printed plan says which shell each step runs in")]
+async fn assert_plan_says_which_shell_each_step_runs_in(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no fix preview output");
+    let commands = printed_commands(output);
     assert!(
         !commands.is_empty(),
         "the preview printed no command block at all:\n{output}"
@@ -4968,7 +5075,7 @@ async fn assert_gguf_text_report_is_labelled(world: &mut E2eWorld) {
     // ESTIMATED with the outcome its own figures imply, and one that was not,
     // UNDETERMINED -- so the label is checked on whichever lane runs this, not
     // only accepted. A GPU-less hosted runner takes the second branch; a lane
-    // that measures dedicated VRAM (the MI300X self-hosted lane) or a shared
+    // that measures dedicated VRAM (an Instinct lane of the shared GPU queue) or a shared
     // pool (the Linux Strix Halo lanes, and the planted APU of diagnose-87 on any
     // Linux lane, which only ever reaches the "fits" label) takes the first.
     //
@@ -7062,9 +7169,10 @@ fn plant_fake_journalctl(world: &E2eWorld, kernel_log: &str) {
 /// `run_rocm_with_scenario_env` takes `command_env` rather than borrowing it, so
 /// a scenario that runs the CLI twice gets the real host on the second run
 /// unless it re-states the fixture. That is not a detail worth discovering from
-/// a mysterious result: without this, the second run of diagnose-97 described
-/// the runner instead of the planted APU. diagnose-97 is the only scenario that
-/// runs the CLI twice against one planted machine, and so the only caller here.
+/// a mysterious result: without this, the second run of diagnose-100 described
+/// the runner instead of the planted APU. diagnose-100 is the only scenario
+/// that runs the CLI twice against one planted machine, and so the only caller
+/// here.
 fn restate_planted_machine_env(world: &mut E2eWorld) {
     world.command_env.push((
         "ROCM_CLI_TEST_HOST_ROOT",
@@ -7086,7 +7194,7 @@ fn unified_memory_cmdline(pages: u64) -> String {
     )
 }
 
-/// The `fix-24-apu-unified-memory` entry of the JSON report, or a panic naming
+/// The `fix-25-apu-unified-memory` entry of the JSON report, or a panic naming
 /// what was reported instead.
 fn unified_memory_finding(world: &E2eWorld) -> serde_json::Value {
     assert_eq!(world.cli_rc, Some(0), "diagnose is a query and exits 0");
@@ -7097,7 +7205,7 @@ fn unified_memory_finding(world: &E2eWorld) -> serde_json::Value {
         .as_array()
         .unwrap_or_else(|| panic!("the report carries no matched array:\n{output}"))
         .iter()
-        .find(|entry| entry["id"] == "fix-24-apu-unified-memory")
+        .find(|entry| entry["id"] == "fix-25-apu-unified-memory")
         .cloned()
         .unwrap_or_else(|| {
             panic!(
@@ -7398,7 +7506,7 @@ async fn assert_no_unified_memory_cause(world: &mut E2eWorld) {
     assert!(
         matched
             .iter()
-            .all(|entry| entry["id"] != "fix-24-apu-unified-memory"),
+            .all(|entry| entry["id"] != "fix-25-apu-unified-memory"),
         "a machine whose two limits agree, with nothing in its kernel log, is correctly \
          configured and must not be told otherwise:\n{output}"
     );

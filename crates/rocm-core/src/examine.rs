@@ -42,7 +42,9 @@ use framework::probe_framework;
 // `is_svm_log_line` stays private to `host_env`: it is the bucket predicate,
 // and a reader outside wanting to know *which* line it has must ask
 // `svm_log_kind`, which is the question that has two different answers.
-pub(crate) use host_env::{DMESG_HITS_KEPT, DMESG_LINES_SCANNED, SvmLogKind, svm_log_kind};
+pub(crate) use host_env::{
+    DMESG_HITS_KEPT, DMESG_LINES_SCANNED, KERNEL_LOG_UNREADABLE, SvmLogKind, svm_log_kind,
+};
 use host_env::{
     probe_container, probe_cpu_linux, probe_cpu_windows, probe_dmesg_amdgpu, probe_env, probe_os,
     probe_shared_memory,
@@ -850,7 +852,7 @@ mod tests {
             "cpu_model",
             // CLI addition beyond examine.py, added deliberately: installed
             // RAM, which is the pool an integrated GPU allocates from and so
-            // what `fix-24-apu-unified-memory`'s advice is sized against.
+            // what `fix-25-apu-unified-memory`'s advice is sized against.
             "system_ram_gib",
             "gpus",
             "has_amd_gpu",

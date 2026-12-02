@@ -7,7 +7,7 @@
 
 use super::engine::{
     check_16_vllm_oom, check_17_torch_dlpack_cuda_variant, check_18_comgr_conflict,
-    check_19_shm_too_small, check_23_vllm_extension_load,
+    check_19_shm_too_small, check_23_vllm_extension_load, check_24_vllm_gpu_memory_fault,
 };
 use super::host::{
     check_1_arch_not_in_wheel, check_2_hsa_override_unneeded, check_6_path_missing,
@@ -16,7 +16,7 @@ use super::host::{
 use super::linux::{
     check_3_rocm_kernel_unsupported, check_4_render_group, check_5_amdgpu_blacklisted,
     check_7_stale_repos, check_10_container_devices, check_11_iommu_hang,
-    check_12_repo_native_broken, check_24_apu_unified_memory,
+    check_12_repo_native_broken, check_25_apu_unified_memory,
 };
 use super::windows::{
     check_13_hip_sdk_missing, check_14_adrenalin_too_old, check_15_msvc_redist,
@@ -256,6 +256,13 @@ const CHECKERS: &[Checker] = &[
         &["linux", "wsl"],
         OTHER,
     ),
+    // Linux and WSL2, like the other vLLM entries. The fault was reported on
+    // WSL2, and a unified-memory APU on bare Linux sizes the same reservation.
+    (
+        Check::WithEngine(SymptomEngine::Vllm, check_24_vllm_gpu_memory_fault),
+        &["linux", "wsl"],
+        OTHER,
+    ),
     // Linux only: `amdgpu.gttsize` and `ttm.pages_limit` are amdgpu/TTM kernel
     // module parameters read off `/proc/cmdline`. Windows has no equivalent --
     // the WDDM shared budget is the driver's own policy and is not set from a
@@ -267,7 +274,7 @@ const CHECKERS: &[Checker] = &[
     // what the GPU can be asked to hold, not about whether the process can
     // reach it at all. The GPU is working here, so this must not outrank a
     // finding that says it is unreachable.
-    (Check::Text(check_24_apu_unified_memory), &["linux"], OTHER),
+    (Check::Text(check_25_apu_unified_memory), &["linux"], OTHER),
 ];
 
 const WSL_ONLY: &[&str] = &["wsl"];
@@ -535,13 +542,14 @@ mod tests {
     /// from that declaration alone, so a declaration that disagreed with the
     /// checker would make the line lie. For every such entry, on every
     /// platform family it applies to, and for every engine variant: a paste
-    /// that only the declared engine can claim (a torch out-of-memory error
-    /// naming no engine) must change the entry's verdict when exactly the
-    /// declared engine is named, and must not change it for any other.
+    /// that only the declared engine can claim (a torch out-of-memory error and
+    /// a GPU memory fault, neither naming an engine) must change the entry's
+    /// verdict when exactly the declared engine is named, and must not change it
+    /// for any other. Each entry reads one of the two lines.
     #[test]
     fn every_engine_reading_entry_reads_the_engine_it_declares() {
-        const NEEDS_THE_ENGINE: &str =
-            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 2.00 GiB";
+        const NEEDS_THE_ENGINE: &str = "torch.OutOfMemoryError: HIP out of memory. Tried to \
+             allocate 2.00 GiB\n:0:rocdevice.cpp:3000: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION";
         let mut checked = 0;
         for (check, applicable, _) in CHECKERS {
             let Check::WithEngine(declared, _) = check else {
@@ -1072,6 +1080,7 @@ mod tests {
         "fix-14-adrenalin-too-old",
         crate::windows_driver::DISPLAY_DRIVER_OLD_FIX_ID,
         "fix-23-vllm-extension-load",
+        "fix-24-vllm-gpu-memory-fault",
     ];
 
     /// The entries whose plan depends on the host, so their diagnosis cannot
@@ -1129,7 +1138,7 @@ mod tests {
 
     #[test]
     fn diagnosis_remediation_matches_the_fix_catalog_for_shared_fix_ids() {
-        // fix-13, fix-14, fix-15, fix-16, fix-21, info-20, fix-22 and fix-23 live in two places: the `rocm fix`
+        // fix-13, fix-14, fix-15, fix-16, fix-21, info-20, fix-22, fix-23 and fix-24 live in two places: the `rocm fix`
         // catalog (crate::fix::RECIPES) and the Fix these checks embed in a
         // Diagnosis. The prose *framing* legitimately differs by surface (a
         // catalog rationale vs a diagnosis summary), but the actionable
@@ -1210,6 +1219,14 @@ mod tests {
             },
             crate::diagnose::VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM,
         );
+        let gpu_memory_fault = check_24_vllm_gpu_memory_fault(
+            &Examination {
+                os_family: "linux".to_owned(),
+                ..Examination::default()
+            },
+            "vllm: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION",
+            None,
+        );
         let diagnoses = [
             vllm_oom,
             msvc,
@@ -1219,6 +1236,7 @@ mod tests {
             adrenalin_old,
             display_driver_old,
             extension_load,
+            gpu_memory_fault,
         ];
         assert_eq!(
             diagnoses.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),

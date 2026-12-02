@@ -509,6 +509,65 @@ async fn managed_model_refusing_context_overflow(world: &mut E2eWorld) {
     });
 }
 
+/// The id listed ahead of the served one. It sorts first, as the model that
+/// shadows the served one on a real host does.
+const UNSERVED_MODEL_LISTED_FIRST: &str = "AnotherModel/E2E-0.5B";
+
+#[given("a running managed model whose server lists another model first")]
+async fn managed_model_listing_another_first(world: &mut E2eWorld) {
+    let model = "TestModel/E2E-1B";
+    let mock =
+        MockServer::start_listing_other_models_first(model, &[UNSERVED_MODEL_LISTED_FIRST]).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+    // The service record is what names the served model, so the chat has
+    // something to prefer over the first id the listing offers.
+    world.register_mock_service_with(ServiceRecordOptions {
+        inference_verified: true,
+        ..ServiceRecordOptions::default()
+    });
+}
+
+#[then("the chat request names the model the service was launched with")]
+async fn chat_request_names_the_served_model(world: &mut E2eWorld) {
+    // Wait for the user's own turn, not merely for a request: the local-endpoint
+    // detection probe (`Say ok.`) is itself a chat request and lands first, so
+    // reading the newest body without matching races the TUI's async send and
+    // can assert against the probe instead.
+    let body = world
+        .mock
+        .as_ref()
+        .expect("no mock server running")
+        .wait_for_chat_request_where(default_timeout(), |body| {
+            body.get("messages")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|messages| {
+                    messages.iter().any(|m| {
+                        m.get("content")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|c| c.contains(MANAGED_MODEL_PROMPT))
+                    })
+                })
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the user's chat turn never reached the endpoint: {e}"));
+    let sent = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("chat request carried no model field:\n{body}"));
+    let served = world
+        .model_name
+        .as_deref()
+        .expect("the scenario recorded no served model");
+    assert_eq!(
+        sent, served,
+        "the chat asked for {sent:?}; the service was launched with {served:?}. Requesting a \
+         model the server merely lists makes Lemonade evict the served one and reload at its \
+         own default context window."
+    );
+}
+
 #[given(
     "a running managed model answers a request to start a server with a tool call carrying two sets of arguments"
 )]
@@ -1511,6 +1570,53 @@ async fn press_enter_in_serve_wizard(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to press Enter in the serve wizard: {e}"));
 }
 
+#[when(expr = "the user presses Right {int} times in the serve wizard")]
+async fn press_right_in_serve_wizard(world: &mut E2eWorld, times: u32) {
+    for _ in 0..times {
+        session(world)
+            .send("\x1b[C")
+            .unwrap_or_else(|e| panic!("failed to cycle right in the serve wizard: {e}"));
+    }
+}
+
+// Enter on the Model field (where the wizard opens focused) is what opens the
+// recipe picker, so this step deliberately does no navigation first.
+#[when("the user opens the model list")]
+async fn open_model_list(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to open the model list: {e}"));
+    tui.wait_for_screen("Pick a model recipe", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the model list did not open: {e}"));
+}
+
+#[then(expr = "the model list offers {string} normally")]
+async fn model_list_offers_normally(world: &mut E2eWorld, model: String) {
+    let tui = session(world);
+    tui.wait_for_screen(&model, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("{model} is not listed: {e}"));
+    let screen = tui.screen_text();
+    let row = screen
+        .lines()
+        .find(|line| line.contains(&model))
+        .unwrap_or_else(|| panic!("no row for {model}:\n{screen}"));
+    assert!(
+        !row.contains("unavailable:"),
+        "{model} is wrongly marked unavailable:\n{row}"
+    );
+}
+
+#[then("the model list marks nothing as unavailable")]
+async fn model_list_marks_nothing(world: &mut E2eWorld) {
+    let screen = session(world).screen_text();
+    assert!(
+        !screen.contains("unavailable:"),
+        "a host that can serve every engine marked something:\n{screen}"
+    );
+}
+
 // The approval card is what the user is asked to approve, so the staged
 // command line is asserted there: an automatic form stages a bare
 // `serve <model>`, with no engine or port flag the CLI should be choosing.
@@ -1527,6 +1633,29 @@ async fn serve_wizard_asks_to_approve_automatic(world: &mut E2eWorld, command: S
     assert!(
         screen.contains(&command) && !screen.contains("--engine") && !screen.contains("--port"),
         "expected a bare `{command}` with no engine or port flag:\n{screen}"
+    );
+}
+
+/// The approval card is up AND carries `--engine <engine>`.
+///
+/// Pins the key arithmetic the Windows-only engine-gate scenarios depend on:
+/// if cycling or the walk to Launch were off by one, Enter would do something
+/// else and no approval would be staged — which on the Windows lane would look
+/// identical to the refusal those scenarios are asserting.
+#[then(expr = "the serve wizard stages a launch on {string}")]
+async fn serve_wizard_stages_launch_on(world: &mut E2eWorld, engine: String) {
+    let tui = session(world);
+    tui.wait_for_screen(
+        "Port: automatic; endpoint shown after launch",
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the serve wizard did not stage an approval: {e}"));
+    let screen = tui.screen_text();
+    let flag = format!("--engine {engine}");
+    assert!(
+        screen.contains(&flag),
+        "expected the staged command to carry `{flag}`:\n{screen}"
     );
 }
 
@@ -4618,4 +4747,176 @@ async fn close_diagnose_screen(world: &mut E2eWorld) {
     tui.wait_until_gone(DIAGNOSE_SCREEN_TITLE, default_timeout())
         .await
         .unwrap_or_else(|e| panic!("the Diagnose screen is still open after Escape: {e}"));
+}
+
+// ---------------------------------------------------------------------------
+// ROCMAI-1476 — a streaming dialog follows its job's newest output.
+// ---------------------------------------------------------------------------
+
+/// The Logs dialog's search-box footer, on screen exactly while the dialog is
+/// still asking for a search term. Its disappearance is what says the job
+/// console has replaced it — a marker that holds whether or not the job is
+/// still running, unlike the console's own footer, which rewords the moment
+/// `rocm logs` exits.
+const LOGS_SEARCH_FOOTER: &str = "type to search · Enter view · Esc close";
+
+/// The first thing `rocm logs` prints after its title. A dialog showing it is a
+/// dialog sitting at the start of the output; a dialog that followed its job to
+/// the newest line has scrolled it off the top.
+///
+/// Chosen over naming a planted log line because the tail of `rocm logs` is
+/// assembled from several sources whose order is the command's business, while
+/// this block is unconditionally first.
+const LOGS_OUTPUT_HEAD: &str = "File locations:";
+
+/// Pages of scrolling sent by the two scroll steps. A page is ten lines
+/// (`console_scroll_delta`), so this clears any `rocm logs` output the dialog
+/// can hold in either direction, and paging past either end is a no-op — so
+/// overshooting is safe and the steps need no assertion of their own.
+const SCROLL_PAGES: usize = 15;
+
+/// Planted lines. `rocm logs` reads only the last twelve of any one command
+/// log and then pages the result, so most of these never reach the screen —
+/// the overflow the scenario needs comes from the command's own header block
+/// plus that page, not from this count. It is set well above twelve so the
+/// tail the dialog *does* show is unambiguously ours.
+const PLANTED_LOG_LINES: usize = 40;
+
+/// A line from the matching-lines block `rocm logs` prints last. On screen
+/// only once the output has arrived *and* the dialog is showing its end, which
+/// is what makes it a positive anchor rather than an absence that is also true
+/// of a console that has not printed anything yet.
+///
+/// Deliberately the entry's source prefix rather than the planted text after
+/// it: the console pans horizontally instead of wrapping, so at this width
+/// every entry is cut off long before its line number. The header block names
+/// the same file as `cli/e2e-dialog-scroll.log`, a different string, so this
+/// cannot match up there.
+const LOGS_OUTPUT_TAIL: &str = "command log e2e-dialog-scroll.log:";
+
+#[given("recorded command logs with more output than a dialog window can show")]
+async fn plant_logs_longer_than_a_dialog(world: &mut E2eWorld) {
+    use std::fmt::Write as _;
+
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root for the planted logs");
+    let cli_logs = root.path().join("data").join("logs").join("cli");
+    std::fs::create_dir_all(&cli_logs).expect("failed to create the cli logs dir");
+    let mut body = String::new();
+    for i in 1..=PLANTED_LOG_LINES {
+        let _ = writeln!(body, "2026-01-01T00:00:00 planted dialog log line {i:03}");
+    }
+    std::fs::write(cli_logs.join("e2e-dialog-scroll.log"), body)
+        .expect("failed to write the planted log file");
+}
+
+#[when("the user shrinks the terminal so the dialog cannot show everything")]
+async fn shrink_for_the_dialog(world: &mut E2eWorld) {
+    // Deliberately after the dialog is already streaming, not before: a
+    // resize is followed by a redraw the harness cannot gate on, so a bare
+    // keystroke sent immediately after one can be swallowed. Resizing here
+    // leaves only a polling `Then` behind it, and it exercises the more
+    // interesting path anyway — the console has to re-measure its viewport
+    // and re-pin to the tail at the new geometry.
+    session(world)
+        .use_overflow_size()
+        .unwrap_or_else(|e| panic!("failed to shrink the terminal: {e}"));
+}
+
+#[when("the user opens the logs dialog")]
+async fn open_logs_dialog(world: &mut E2eWorld) {
+    let tui = session(world);
+    // `l` opens the Logs dialog, but only from the Observe tab, so the step
+    // before this one is load-bearing. Idempotent while the search box has
+    // focus — a printable key there only appends to the search term, and `l`
+    // appended twice still runs `rocm logs --search ll`, so this is sent once
+    // and waited on rather than resent.
+    tui.send("l")
+        .unwrap_or_else(|e| panic!("failed to send the logs dialog key: {e}"));
+    tui.wait_for_screen(LOGS_SEARCH_FOOTER, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the logs dialog did not open: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to run the logs search: {e}"));
+    tui.wait_until_gone(LOGS_SEARCH_FOOTER, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the logs console never replaced the search box: {e}"));
+}
+
+#[then("the dialog is showing the end of the output rather than its beginning")]
+async fn dialog_shows_the_end_of_the_output(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Anchored on a positive marker before the negative one, because an
+    // absence is trivially true of a marker that never appeared — and there
+    // is a real window where that holds: the Logs dialog sets its `active_job`
+    // in the same tick as `StartJob`, so the console renders an empty ring
+    // before the subprocess writes a line, and "the head is not on screen" is
+    // satisfied by a console showing nothing at all. The driver's own
+    // `wait_until_gone` carries the same warning.
+    //
+    // `LOGS_OUTPUT_TAIL` is the last line `rocm logs` prints here, so it is on
+    // screen only once the output has arrived AND the view is at its end. The
+    // absence below then says the view is not *also* showing the start, which
+    // is what distinguishes a followed console from a short one.
+    tui.wait_for_screen_where(
+        "the dialog shows the last line of its job's output",
+        |screen| screen.contains(LOGS_OUTPUT_TAIL),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "the dialog never showed the end of its job's output, so it is \
+             still parked where it opened: {e}"
+        )
+    });
+    let screen = tui.screen_text();
+    assert!(
+        !screen.contains(LOGS_OUTPUT_HEAD),
+        "the dialog is showing the start of the output as well as the end, so \
+         it has not moved:\n{screen}"
+    );
+}
+
+#[when("the user scrolls the dialog back to the beginning")]
+async fn scroll_the_dialog_back(world: &mut E2eWorld) {
+    // A fixed burst of PgUp, with no assertion in it. `send_until` is the
+    // obvious tool and is wrong here: it returns only once its marker is on
+    // screen, so driving on the marker the following `Then` reads makes that
+    // assertion true by construction — `tui_driver`'s own docs call a step
+    // that re-waits on an already-awaited marker "a silent no-op, not a
+    // barrier". Leaving the waiting to the `Then` is what lets it fail.
+    let tui = session(world);
+    for _ in 0..SCROLL_PAGES {
+        tui.send("\x1b[5~")
+            .unwrap_or_else(|e| panic!("failed to scroll the dialog back: {e}"));
+    }
+}
+
+#[then("the dialog is showing the beginning of the output")]
+async fn dialog_shows_the_beginning_of_the_output(world: &mut E2eWorld) {
+    // Polls rather than reading once, symmetric with its sibling below: the
+    // keystrokes before it are raw writes that confirm nothing, so a single
+    // synchronous read races the redraw they provoke. The failure that would
+    // cause is a false alarm rather than a false pass, but a scenario that
+    // goes red on a loaded runner is one people learn to re-run.
+    session(world)
+        .wait_for_screen(LOGS_OUTPUT_HEAD, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the dialog should have stayed where the reader scrolled it: {e}")
+        });
+}
+
+#[when("the user scrolls the dialog to the end")]
+async fn scroll_the_dialog_to_the_end(world: &mut E2eWorld) {
+    // A fixed burst of PgDn, with no assertion in the loop condition, for the
+    // same reason as the scroll-back step above.
+    let tui = session(world);
+    for _ in 0..SCROLL_PAGES {
+        tui.send("\x1b[6~")
+            .unwrap_or_else(|e| panic!("failed to scroll the dialog down: {e}"));
+    }
 }
