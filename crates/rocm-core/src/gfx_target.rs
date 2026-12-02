@@ -265,8 +265,7 @@ pub(crate) fn gfx_target_from_amd_pci_device_id(device_id: &str) -> Option<&'sta
 /// probes and `examine`'s GPU probes both answer from it, so a name resolves to
 /// the same target whichever command reads it.
 pub(crate) fn gfx_target_from_amd_marketing_name(name: &str) -> Option<&'static str> {
-    let lower = name.to_ascii_lowercase();
-    let normalized = normalize_marketing_name_for_match(&lower);
+    let normalized = normalize_marketing_name_for_match(name);
     for entry in AMD_MARKETING_GFX_TARGETS {
         if marketing_name_contains(&normalized, entry.pattern) {
             return Some(entry.gfx_target);
@@ -597,7 +596,6 @@ fn normalize_marketing_name_for_match(value: &str) -> String {
         .chars()
         .map(|ch| match ch {
             'a'..='z' | '0'..='9' => ch,
-            'A'..='Z' => ch.to_ascii_lowercase(),
             _ => ' ',
         })
         .collect::<String>()
