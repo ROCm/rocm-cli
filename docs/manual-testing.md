@@ -2012,6 +2012,30 @@ Expected result:
   the loader's own `ImportError` for the extension that failed.
 - A serve that fails for any other reason does not print the paragraph.
 
+### 6c-bis. A GPU memory fault during the KV-cache fill
+
+Needs no GPU: the symptom text alone drives the match. The behaviour is described
+in [GPU memory faults while the KV cache is filled](vllm.md#gpu-memory-faults-while-the-kv-cache-is-filled).
+
+```bash
+rocm diagnose --symptom 'vllm: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>'
+rocm diagnose --symptom 'HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>'
+rocm diagnose --symptom 'HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>' --engine vllm
+rocm fix fix-24-vllm-gpu-memory-fault
+```
+
+Expected result (Linux or WSL2):
+
+- The first command reports `fix-24-vllm-gpu-memory-fault` as a cause that
+  cleared the match threshold.
+- The second, which never names vLLM, does not report it.
+- The third is the same text with `--engine vllm`, which says it is vLLM's, and
+  reports it as the first does.
+- The fourth prints the plan, whose `Commands:` block is a comment line
+  (`$ # Reserve a smaller share of GPU memory for the KV cache:`) followed by
+  `$ rocm serve <model> --engine vllm --gpu-memory-utilization 0.3`, and exits 0
+  without changing anything or starting a server.
+
 ### 6d. The tensorizer upgrade on Python 3.14
 
 Needs a Linux or WSL host with a ROCm 10.1.0 runtime on Python 3.14 (the only
@@ -2092,8 +2116,8 @@ rocm diagnose --symptom '<the line, unedited>' --engine vllm
 ```
 
 Expected result: the first line names the engine. On Linux and WSL it reads
-`Engine: vllm (named with --engine; every non-blank line of the symptom was
-read as vllm's).` and the vLLM out-of-memory cause follows. The line says how
+`Engine: vllm (named with --engine; the entries that read it took the symptom
+as vllm's without looking for vllm in it).` and the vLLM out-of-memory cause follows. The line says how
 the symptom was read, not that anything matched: with an unrelated paste (a
 plain Python traceback) it is the same line and no vLLM cause follows. On native
 Windows it reads `Engine: vllm (named with --engine; no entry for vllm exists

@@ -758,11 +758,15 @@ closing line names the first cause listed.
 - `--engine` names the engine the symptom came from (only `vllm` is
   accepted; it needs `--symptom` or `--symptom-file`). An engine's own error
   is often a line any program could print, such as a PyTorch out-of-memory
-  error, and the vLLM entry claims only lines that name vLLM. With
-  `--engine vllm`, every non-blank line of the symptom is taken as vLLM's, so
-  the error is matched without editing it. The text report opens with a line
-  naming the engine; where no entry on this OS reads it (native Windows has
-  no vLLM entry), that line says the flag changed nothing. The `--json`
+  error, so the vLLM entries do not claim a bare one: the out-of-memory entry
+  (`fix-16-vllm-oom`) claims only lines that name vLLM, and the GPU memory
+  fault entry (`fix-24-vllm-gpu-memory-fault`) needs the paste to name vLLM
+  somewhere. With `--engine vllm`, the out-of-memory entry takes every
+  non-blank line of the symptom as vLLM's and the GPU memory fault entry stops
+  needing the paste to name vLLM, so the error is matched without editing it.
+  The text report opens with a line naming the engine; where no entry on this
+  OS reads it (native Windows has no vLLM entry), that line says the flag
+  changed nothing. The `--json`
   diagnosis records the engine and the symptom, exactly as given once the
   JSON is decoded (for `--symptom-file`, the text read, minus the one
   trailing line break), under `provenance`. On the wire `--json` is ASCII:

@@ -278,12 +278,12 @@ before any other finding, including one that scores higher, such as
 `fix-19-shm-too-small` in a container started without `/dev/dxg`, and the
 closing line names the first one listed.
 
-Nine entries that are not WSL-specific also run on WSL: `fix-1-arch`,
+Ten entries that are not WSL-specific also run on WSL: `fix-1-arch`,
 `fix-2-unset-override`, `fix-6-path`, `fix-8-wheel-rocm`, `fix-16-vllm-oom`,
-`fix-17-torch-dlpack`, `fix-18-comgr-conflict`, `fix-19-shm-too-small`, and
-`fix-23-vllm-extension-load`.
-`fix-16-vllm-oom`, `fix-17-torch-dlpack` and `fix-23-vllm-extension-load` are
-driven by the error text you pass with `--symptom` (or `--symptom-file`) and
+`fix-17-torch-dlpack`, `fix-18-comgr-conflict`, `fix-19-shm-too-small`,
+`fix-23-vllm-extension-load`, and `fix-24-vllm-gpu-memory-fault`.
+`fix-16-vllm-oom`, `fix-17-torch-dlpack`, `fix-23-vllm-extension-load` and
+`fix-24-vllm-gpu-memory-fault` are driven by the error text you pass with `--symptom` (or `--symptom-file`) and
 read nothing from the environment or the ROCm install. `fix-18-comgr-conflict` and
 `fix-19-shm-too-small` apply when you run `rocm diagnose` inside the distro. A
 `--distro` run skips both (see
