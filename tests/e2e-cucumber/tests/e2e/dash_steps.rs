@@ -1193,6 +1193,8 @@ async fn external_lifecycle_keys_do_nothing(world: &mut E2eWorld) {
     // One Escape closes the list only if neither key staged an approval or a
     // lifecycle console. In either modal, it dismisses that modal instead and
     // leaves the Services overlay open, which the next step then catches.
+    // Ends on a bare ESC without waiting, so `tests/escape_steps.rs` holds the
+    // step after it to the same rule as after `press_escape`.
     tui.send("\u{1b}").expect("close Services list");
 }
 
@@ -1401,6 +1403,13 @@ async fn open_services_manager_caps_lock(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to open the services manager: {e}"));
 }
 
+/// Sends one bare ESC and does not wait. The step after it must wait for the
+/// screen to show the Escape took effect before any further key is sent: an
+/// ESC that reaches the dashboard in the same read as the next key is decoded
+/// together with it (ESC ESC as one Esc, ESC `q` as Alt+`q`), so a key sent
+/// straight after this one can swallow it. `tests/escape_steps.rs` names the
+/// crossterm code that does this, and fails unless the next step in a feature
+/// file is one of the `Then` steps in its `WAITING_THENS` list.
 #[when("the user presses Escape")]
 async fn press_escape(world: &mut E2eWorld) {
     session(world)
@@ -1689,6 +1698,29 @@ async fn serve_wizard_refuses_to_launch(world: &mut E2eWorld, message: String) {
         screen.contains("Serve a model") && !screen.contains("Port: automatic;"),
         "a refused launch must leave the form open and stage nothing:\n{screen}"
     );
+}
+
+#[then("the model list closes and the serve wizard stays open")]
+async fn model_list_closes_wizard_stays(world: &mut E2eWorld) {
+    // Waiting for the list to clear between two Escapes keeps them from
+    // coalescing into one in the same PTY read, and shows the first one closed
+    // only the list. Both halves are read from the one frame that ended the
+    // wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its model list closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Pick a model recipe") {
+                missing.push("the model list closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
 }
 
 #[then("the serve wizard is closed")]
