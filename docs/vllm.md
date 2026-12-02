@@ -149,13 +149,14 @@ discover through *different* rows, each pinning its own vLLM minor. `10.0.0` rea
 vLLM from the production index; `10.1.0` and `10.2.0` read it from a separate
 staging host, where AMD stages their vLLM builds.
 
-The `10.0.0` and `10.1.0` rows take their torch stack from the stable `whl-next`
-index, which is also where `rocm install sdk` resolves those SDKs' own
-`+rocmX.Y` torch from. For those two rows vLLM's discovery is independent of the
-SDK install: it resolves its own torch, torchvision, and torchaudio pins fresh
-from the row's own static version prefixes, instead of reusing what the SDK
-install resolved. The SDK install might have resolved a different torch version
-than the row pins.
+The `10.0.0` row takes its torch stack from the stable `whl-next` index.
+
+The `10.1.0` row does not discover its torch stack by series anymore. It keeps
+the torch, torchvision and torchaudio the SDK install already resolved, checks
+them against the row's series and the SDK's ROCm line, and then realigns to
+those exact builds from the index the runtime manifest recorded. When no
+manifest for the SDK's interpreter recorded an index, it falls back to the
+row's stable `whl-next` index.
 
 The `10.2.0` row does not discover its torch stack. It keeps the torch,
 torchvision and torchaudio the SDK install already resolved (`torch 2.14.*`,
@@ -200,6 +201,12 @@ Every resolved pin that carries a `+rocmX.Y` local version is checked against
 the SDK's own major.minor before installing, so an index that happens to serve
 more than one ROCm line at once cannot silently install the wrong line's wheel
 onto this SDK.
+
+For `flash-attn` and `amd-aiter`, when discovery sees a pin whose
+`+rocmX.Y` local tag names another ROCm line but the same index also serves a
+plain wheel for that release, the installer retries that release as
+`pkg===<release>` (no local tag) from the same index and uses it if it matches.
+If that retry is unavailable, the original cross-line pin is still refused.
 
 If AMD's index has no compatible build for a package, the resolver fails and the
 install fails instead of falling back to an unpinned or CPU install.
@@ -609,6 +616,64 @@ On Linux and WSL that command matches `fix-23-vllm-extension-load`. The fix is
 print-only: `rocm fix` prints a plan that imports each extension inside
 `rocm engines shell vllm` to name the one that fails and why, and does not
 change anything.
+
+## Fatal engine errors during startup
+
+vLLM's API-server process stays alive and silent after its engine core dies, so
+a readiness wait that only watched the process would find out at its timeout.
+The engine's readiness wait follows the startup log too and stops at the first
+line that contains one of these, compared without regard to case (the list is
+`FATAL_STARTUP_MARKERS` in
+`crates/rocm-core/src/vllm_fatal.rs`; this is the one place
+the user-facing docs spell it out):
+
+- `EngineCore failed to start`, the wrapper vLLM logs when the engine core gives up
+- `HSA_STATUS_ERROR_`
+- `GPU stall detected`
+- `hipErrorIllegalAddress`
+- `illegal memory access`
+
+The line named is the first one that carries one of the four specific markers,
+wherever the wrapper is: vLLM logs the wrapper with `logger.exception`, which
+writes it before the traceback, so for a fault raised as a Python exception the
+cause (for example `RuntimeError: HIP error: hipErrorIllegalAddress`) comes after
+the wrapper, while a fault the GPU runtime aborts on is printed before it. The
+wrapper is named only when no other marker is in the log. The wait therefore
+holds a wrapper found with no cause beside it for one more poll, to give the
+traceback that follows it the chance to arrive, before it names the wrapper. A
+line longer than 300 characters is cut. The `Detected a fatal engine error (` message
+the wait fails with, which the supervisor writes back into the same log, is not
+read as a second failure.
+
+The line is matched as a substring with no log-level check, so a line that
+carries one of those strings from a launch that would have recovered also ends
+the wait. The wrapper marker covers any engine core death, not only a GPU fault.
+
+The engine's wait stops within its 500 ms poll of the line (a wrapper alone one
+poll later). `rocm serve --wait` does not see it that fast: it checks that the
+server is still running only between its 45-second readiness passes, so its
+failure can arrive up to about 45 seconds after the line.
+
+When the launch failed to become ready, `rocm serve` adds a note quoting that
+line, saying the server cannot recover so a longer wait or readiness timeout will
+not help, and pointing at `rocm examine` for the GPU and driver state. A
+`--wait` that ends on the server's death then omits the readiness-timeout advice
+it gives for other deaths. The note shares the memory note's gates (vLLM, this
+invocation launched the process, the line within the log tail it reads) and is
+printed instead of it: a log with an allocator failure (see
+[GPU memory](#gpu-memory)) gets the memory note, and its `--wait` failure keeps
+the readiness-timeout advice, even though the engine core also logs the wrapper
+after it. That advice is the wording every `--wait` death had before the fatal
+note existed; the memory note beside it names the fix for that death.
+
+The deployment summary that `rocm serve` prints for a launch that is not ready
+carries the note in place of its generic "may still be loading" explanation,
+which tells the user the server may recover: a launch whose log says what it died
+of is not still loading. Its heading and `status` row say so too, reading
+`Deployment summary (failed to start)` and `failed to start` rather than
+`not ready yet` and `starting`. This holds for the memory note too. A `--wait` on a
+server an earlier `rocm serve` launched names no cause when it dies, because the
+note is attributed only to the invocation that launched the process.
 
 ## Tool calling
 

@@ -2552,6 +2552,14 @@ Lemonade copies ROCm CLI keeps (ROCMAI-825), all on the mock lane:
   full, as `-10` does. It checks that the install says the active ROCm SDK is
   offered to Lemonade and that no root is staged, because Lemonade accepts that
   SDK root as it is. It runs only on the Windows lane; the Linux mock lane skips it.
+- `lemonade-installs-13` (Linux) plants a tree of the pinned Lemonade larger than the
+  refusal threshold in the data folder, reports a nearly full drive and
+  reinstalls. It checks the reinstall is refused (the old copy's space does not
+  count while the new one is extracted beside it) and that every file of the
+  planted tree is unchanged and no `runtime.staging` or `runtime.previous` was
+  left. That a failed extraction keeps the installed runtime is covered by the
+  unit tests in [install.rs](../engines/lemonade/src/install.rs), because the
+  archive's digest is pinned and no scenario can supply a corrupt one.
 - `lemonade-installs-03` plants a data-folder copy and a copy inside a runtime
   and checks `rocm storage report` lists both and flags the unused one.
 - `lemonade-installs-04` uninstalls that runtime and checks the install record
@@ -2931,6 +2939,35 @@ cargo xtask e2e -- -n "chat-24"
 cargo test -p rocm-dash-tui --lib chat_runtime
 ```
 
+`rocm chat --provider local` without `--model` answers only through the
+built-in assistant, so a ready server serving another model is named instead of
+reported as missing. `chat-26` (`chat-local-ready-other-server-is-named`),
+`chat-27` (`chat-local-no-server-fails`), `chat-28`
+(`chat-local-ready-other-server-with-tools`), `chat-29`
+(`chat-local-unserved-model-lists-ready-servers`) and `chat-30`
+(`chat-local-tools-ignores-a-ready-model`) drive the CLI against a planted
+non-assistant server, no server, the same server with `--tools`, a `--model`
+nothing serves, and `--tools` with `--model` naming the ready server. Each
+requires a non-zero exit with an empty standard
+output and the message on stderr (the ready server listed by its `--model`
+name with the command that uses it, `--tools` left out of that command with the
+reason, or "No local assistant is running yet."). `chat-30` also requires that
+the error says `--tools` uses only the built-in assistant and never says
+"Without --model". `chat-26`, `chat-28`, `chat-29` and `chat-30` also require
+that the served model never received the prompt (its readiness probe is not
+the prompt), and `chat-26` then runs the command it was shown, split as a shell
+would split it, and requires that the reply prints and the model receives the
+prompt, which holds a space and shell metacharacters:
+
+```bash
+cargo xtask e2e -- -n "chat-26"
+cargo xtask e2e -- -n "chat-27"
+cargo xtask e2e -- -n "chat-28"
+cargo xtask e2e -- -n "chat-29"
+cargo xtask e2e -- -n "chat-30"
+cargo test -p rocm --bin rocm chat::turn
+```
+
 Log browser smoke:
 
 ```bash
@@ -2945,7 +2982,13 @@ waiting, with no CLI-side stall limit or deadline (without `--wait`, piped outpu
 stops after 45 seconds and a terminal at a stall or after 30 minutes), until the
 server answers or its engine gives up
 (vLLM and AIM stop after 5 minutes by default, see `ROCM_CLI_VLLM_READY_TIMEOUT_SECS`
-and `ROCM_CLI_AIM_READY_TIMEOUT_SECS`); either way an exit fails the command. `--wait` with `--verbose` is refused (`serve-43`); `--foreground` is refused
+and `ROCM_CLI_AIM_READY_TIMEOUT_SECS`; a vLLM engine that logs a fatal error stops its own wait within a poll of the line, but `--wait` checks that
+the server is still running only between its 45-second readiness passes (`wait_past_readiness_budget` in
+[`apps/rocm/src/service_launch/readiness.rs`](../apps/rocm/src/service_launch/readiness.rs)), so the failure can reach the user up to about 45 seconds
+later; see `serve-72` (the summary), `serve-73` (the `--wait` failure), `serve-74` (the interactive failure) and `serve-75`
+(a `--wait` on a server an earlier launch started, which names no cause) for what
+the failure says and the unit test `a_fatal_engine_error_ends_the_readiness_wait_at_once` for the engine's timing);
+either way an exit fails the command. `--wait` with `--verbose` is refused (`serve-43`); `--foreground` is refused
 by the argument parser, covered by a unit test. Run the log follow above from a
 second terminal to watch the download.
 
@@ -5642,17 +5685,41 @@ cargo test -p rocm --bin rocm an_apostrophe_in_the_failing_line_cannot_break_out
 cargo test -p rocm --bin rocm control_bytes_from_the_log_never_reach_the_printed_command
 ```
 
-The gate that decides whether the note is appended at all:
+The gate that decides whether a cause (the memory note or the fatal-error note)
+is read from the log at all:
 
 ```bash
-cargo test -p rocm --bin rocm append_oom_serve_note_
+cargo test -p rocm --bin rocm launch_ended_cause_
 ```
 
-`append_oom_serve_note_ignores_an_already_running_services_log` is the only
-check that discriminates the `already_running` clause of that gate: it passes a
-log path that *does* contain an OOM signature together with
-`already_running: true`. No E2E scenario can, because the real reuse path
+Three unit tests discriminate the `already_running` clause of that gate, each by
+passing a log that *does* carry a cause together with `already_running: true`:
+`launch_ended_cause_ignores_an_already_running_services_log` (an OOM signature),
+the "a reused service" case of
+`the_fatal_note_applies_only_to_a_vllm_launch_that_failed_to_become_ready` (a
+fatal engine error) and
+`a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log` (the
+`--wait` path). No E2E scenario can for the reuse summary, because that path
 reports no log path at all and the note is withheld on that ground alone.
+
+The cause is read once and everything printed for the launch comes from that one
+value. The renderer prints its note in place of the generic "may still be
+loading" explanation (`a_launch_that_died_of_a_fatal_error_is_not_called_still_loading`,
+`a_launch_that_ran_out_of_memory_is_not_called_still_loading`, and the control
+`a_launch_whose_log_names_no_cause_keeps_the_still_loading_explanation`). Its heading
+and `status` row come from the same value: a launch with a cause reads
+`Deployment summary (failed to start)` and `failed to start`, the same for the memory and the
+fatal-error cause, and one without keeps `not ready yet` and `starting`
+(`assert_failed_to_start` in [`apps/rocm/src/serve_summary.rs`](../apps/rocm/src/serve_summary.rs) is what those three tests share). A `--wait`
+failure appends the cause it is given and reads no log of its own
+(`report_ended_launch_appends_the_cause_it_is_given_and_reads_no_log_of_its_own`),
+and a wait on a server an earlier invocation launched names none
+(`a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log`;
+`serve-75`, `@id:serve-wait-on-reused-server-names-no-cause`, is its end-to-end check).
+`serve-73` (`@id:serve-wait-fatal-startup-error-named`) is the end-to-end check of
+the `--wait` message, with a real child that logs a GPU fault and exits, and `serve-74`
+(`@id:serve-startup-exit-names-fatal-error`) is the same for a launch without `--wait`
+(`settle_ended_launch`), where the failure carries the note and the record is `stopped`.
 
 The fault-injection feature must never reach a shipped binary:
 
@@ -5694,8 +5761,9 @@ a **prebuilt** `ROCM_CLI_BINARY`: the hook is compiled out there, the
 `@requires-oom-fault-injection` skip no longer applies, and the scenario fails
 for the wrong reason instead of being reported as skipped. Do not select it by
 name on that route, nor any other `@requires-oom-fault-injection` scenario
-(`@id:serve-smoke-failure-summary` and `@id:serve-vllm-extension-load-hint` carry
-the same tag). Note also that `-n` matches the scenario *name*
+(`@id:serve-smoke-failure-summary`, `@id:serve-vllm-extension-load-hint`,
+`@id:serve-vllm-fatal-startup-error-named`, `@id:serve-wait-fatal-startup-error-named` and
+`@id:serve-startup-exit-names-fatal-error` carry the same tag). Note also that `-n` matches the scenario *name*
 (`serve-41 - A launch that runs out of GPU memory ...`), not the `@id:` tag, so
 passing an id to it selects nothing and the run fails with
 `0 scenarios executed` (see [E2E runs that test nothing fail](#e2e-runs-that-test-nothing-fail)).
@@ -5724,11 +5792,35 @@ command the scenario asserts are computed by `extension_load_failure_hint` in
 [`engines/vllm/src/startup_diagnostics.rs`](../engines/vllm/src/startup_diagnostics.rs).
 That is the half `@id:diagnose-recognises-a-vllm-extension-load-failure`
 (diagnose-80) cannot reach: it drives `rocm diagnose --symptom` directly and
-never `rocm serve`. No process is spawned, and
+never `rocm serve`. No process is spawned in any of these modes, and
 the seam compiles out entirely without the feature, so a build that does not
 enable it behaves exactly as the shipped binary does.
 
-Only `cargo xtask e2e` enables it, by building the binary under test with
+`@id:serve-vllm-fatal-startup-error-named` (serve-72) arms the hook with
+`ROCM_E2E_SIMULATE_OOM_LAUNCH=gpu-fault`, which plants a startup log whose engine core died
+on a GPU fault; the scenario asserts the summary names that line, does not blame memory, does not also say the
+server "may still be loading", and reads `failed to start` in its heading and `status` row (serve-41
+asserts the same for the memory cause). The other half, that the readiness wait
+stops on the line within a poll instead of at the timeout, is
+`a_fatal_engine_error_ends_the_readiness_wait_at_once` in
+[`engines/vllm/src/process.rs`](../engines/vllm/src/process.rs).
+`@id:serve-wait-fatal-startup-error-named` (serve-73) covers what a `--wait` then
+prints. It does not use this fabrication: the stand-in engine of
+`ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` (see serve-65 above for the plain one) is a real child whose
+log ends in a GPU fault and the engine core giving up, so the death, the settling and the
+failure sentence are the production path. `@id:serve-startup-exit-names-fatal-error`
+(serve-74) runs the same stand-in under a real terminal without `--wait`, which is the path
+`settle_ended_launch` serves: the failure must name the line, not blame memory, and leave the
+record `stopped`.
+`@id:serve-wait-on-reused-server-names-no-cause` (serve-75) is the `--wait` on a server an
+earlier `rocm serve` launched. It needs no hook, so it is not tagged `@requires-oom-fault-injection` and runs on
+every no-GPU Linux lane (the mock lane among them): the record it plants has a live `sleep` behind it that ends mid-wait and a log carrying a
+GPU fault, and the scenario asserts that the failure keeps the readiness-timeout advice and quotes
+neither the fault line nor the fatal-error note. A `--wait` notices the death only when its 45-second readiness
+pass ends, so the scenario takes about that long. Drop the `already_running` clause of `launch_ended_cause`
+([`apps/rocm/src/serve_summary.rs`](../apps/rocm/src/serve_summary.rs)), or pass `reused: false` from `finish_wait_on_existing_service`, and it goes red.
+
+Only `cargo xtask e2e` enables the hook, by building the binary under test with
 `--features "rocm/e2e-test-hooks rocm/e2e-oom-fault-injection"`, and it is the
 only producer of the `ROCM_E2E_OOM_FAULT_INJECTION=1` signal the harness reads.
 This is the one capability the harness **cannot probe for** — no product command
@@ -7655,3 +7747,32 @@ There is no Gherkin scenario: the timeout is a dashboard (TUI) behavior that no
 `rocm` command output exposes, and driving it end to end needs a model that
 answers slower than the wait. The manual check is in
 [manual-testing.md](manual-testing.md#4d-dashboard-chat-request-timeout).
+
+## Offline vLLM Companion Recovery
+
+[vllm_companion.feature](../tests/e2e-cucumber/features/vllm_companion.feature)
+covers three Linux scenarios without downloads or a GPU. `vllm-companion-01`
+(SDK 10.1) and `vllm-companion-02` (SDK 10.2) each check that the plain
+`flash-attn` and `amd-aiter` versions are installed with strict `===`
+requirements, the recovery warning is printed, and the SDK
+torch/torchvision/torchaudio stack is retained and realigned from its recorded
+index. `vllm-companion-03` checks that a cross-line companion with no plain
+wheel is refused before any package install.
+The [step definitions](../tests/e2e-cucumber/tests/e2e/vllm_companion_steps.rs)
+use shell stand-ins that record installed versions separately from command arguments.
+Unit tests in [install.rs](../engines/vllm/src/install.rs) cover the recovery and
+refusal decisions directly (`cargo test -p rocm-engine-vllm -- cross_line_recovery
+strict_no_local_requirement_for_cross_line`) and the SDK torch/torchvision/torchaudio
+stack retention and realignment
+(`cargo test -p rocm-engine-vllm -- installed_torch_stack_pins
+install_vllm_rocm10_discover_realigns_the_trio`).
+
+Run against a freshly built CLI:
+
+```bash
+cargo build -p rocm
+ROCM_CLI_BINARY=$PWD/target/debug/rocm cargo xtask e2e -- -n '^vllm-companion-'
+```
+
+The `-n` form selects by scenario name and bypasses the harness's own gating, so it
+needs a Linux host for these scenarios.

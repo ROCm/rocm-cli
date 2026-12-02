@@ -1420,7 +1420,9 @@ Lemonade installs into the active ROCm runtime's folder, a copy inside a ROCm
 install is reused as soon as that install becomes active, and is never marked
 reclaimable. Only the data folder's copy, which no ROCm install owns, is marked
 reclaimable. Nothing removes it automatically: delete its `runtime`,
-`downloads` and `extract` folders to free the space.
+`downloads` and `extract` folders, and the `runtime.staging` and
+`runtime.previous` folders if an interrupted reinstall left them, to free the
+space.
 
 A copy is only called unused when Lemonade's install record points at another
 copy that is really there. If the record names a folder with no install, or
@@ -1506,7 +1508,10 @@ install starts, and a smaller one needs less. So it stops before downloading
 only when the drive cannot hold Lemonade itself (about 16 MiB). With less room
 than the ROCm backend or the finished install, it warns and continues. An
 install that replaces the existing one (`--reinstall`, or a new Lemonade
-version) deletes it first, so its space counts as free and the notice says so.
+version) deletes it before the backend is downloaded, so its space counts as free
+for that download and the notice says so. The new Lemonade is extracted beside
+the old one and swapped in only once that succeeds, so a failed extraction leaves
+the existing install in place.
 On Windows the backend download's own progress appears in the console.
 
 `--yes` approves the system-package installs vLLM needs (OpenMPI, libatomic and
@@ -2001,7 +2006,15 @@ server exits first it ends non-zero rather than waiting forever, and says which
 of the two happened: a crash or a kill fails with an error pointing at the
 server's logs and leaves the record `failed`, while a deliberate `rocm services
 stop` reports that the server was stopped before it became ready and leaves it
-`stopped`. Ctrl-C ends the wait and leaves the server starting
+`stopped`. A vLLM engine that logs a fatal error while starting (the engine core
+failing to start, or a GPU fault: see
+[Fatal engine errors during startup](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#fatal-engine-errors-during-startup)
+for the lines that count) gives up within seconds of that line rather than at
+the timeout. `--wait` checks that the server is still running between its
+45-second readiness passes, so it can report that failure up to about 45
+seconds after the line, and the failure names the line. For a server an earlier
+`rocm serve` launched, which this invocation only waits on, it names no cause
+and keeps the readiness-timeout advice. Ctrl-C ends the wait and leaves the server starting
 in the background; a generated API key (public bind) is printed when the wait
 begins, so interrupting the wait does not lose it. It cannot be combined with `--foreground` or `--verbose`, and
 when the model is already being served and still starting, it waits on that
@@ -2225,6 +2238,24 @@ If the pre-launch low-VRAM warning already printed the
 `--gpu-memory-utilization` advice for the selected GPU, the OOM note drops that
 one sentence instead of repeating it. The rest of the note (the confirmation,
 the model-too-large caveat, and the `diagnose` command) still appears.
+
+A vLLM launch that fails to become ready with one of the fatal engine errors
+that end a `--wait` early (see above) in the tail of its log, and no allocator
+failure, gets a different note instead: it quotes the first such line, says the
+server cannot recover so waiting longer or raising the readiness timeout will not
+help, and points at `rocm examine` for the GPU and driver state. It is printed
+instead of the memory note, never next to it: a log that carries an allocator
+failure gets the memory note, even though the engine core also logs `EngineCore
+failed to start` after it. Apart from the allocator failure, the conditions
+above apply to it too, and a `--wait` that ends on the server's death appends it
+to its failure like the memory note, except when it was waiting on a server an
+earlier `rocm serve` launched: that death names no cause. A summary that carries
+this note, or the memory note, is headed `Deployment summary (failed to start)`
+with a `failed to start` status row instead of `not ready yet` and `starting`,
+and does not also say the server "may still be loading": a launch whose log says
+what it died of is not still loading. The
+[vLLM adapter page](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md)
+lists the lines.
 
 Manage background servers started with `--managed`:
 
@@ -2487,6 +2518,20 @@ request, such as `install therock into <folder>`, is shown as you typed it; a
 folder that reaches the CLI through the assistant's request is held to the
 rule, even if you named it first.
 See the LLM tool-use design notes in the documentation for the exact set.
+
+With `--provider local` and no `--model`, `--prompt` uses only the built-in
+assistant (`Qwen3-4B-Instruct-2507-GGUF`). When it is not running but another
+local server is ready, the command fails with an error on stderr that says a
+server is running, lists each ready server by the name `--model` accepts and
+prints the `rocm chat --provider local --model <name> --prompt …` command that
+uses it. `--tools` always uses the built-in assistant, even when `--model`
+names another model, so with `--tools` that command leaves `--tools` out and
+the error says why. A `--model` that no ready server serves
+gets the same list. When nothing can answer the prompt, the prompt is not sent
+and the exit code is non-zero. With no server at all the error on stderr says
+"No local assistant is running yet." and how to start one. With `--tools`, a
+read-only status question can still be answered from the CLI's own checks and
+exits 0.
 
 In the interactive chat session, if no local engine is reachable and no API
 key or URL is configured, chat falls back to the no-key ChatGPT OAuth sign-in.

@@ -19,7 +19,7 @@ use e2e_cucumber::device_memory::{
 };
 use e2e_cucumber::mock_server::{MockServer, ServiceRecordOptions, write_service_record_with};
 use e2e_cucumber::serve_log::{
-    ServeAttempt, archive_service_log, engine_from_serve_args, reported_engine,
+    ServeAttempt, archive_service_log, engine_from_serve_args, reported_endpoint, reported_engine,
     serve_attempt_report, service_log_tail,
 };
 use e2e_cucumber::serve_plan::{ServeRun, resolved_model};
@@ -139,14 +139,35 @@ static SERVE_BASE_URL: LazyLock<String> =
 static MODELS_URL: LazyLock<String> =
     LazyLock::new(|| format!("http://127.0.0.1:{SERVE_PORT}/v1/models"));
 
+/// The OpenAI-compatible base URL a serve printed for itself, in either
+/// rendering [`reported_endpoint`] reads, or [`SERVE_BASE_URL`] when nothing
+/// usable was printed.
+///
+/// That is the case for a launch that failed before reporting an endpoint, and
+/// for any output that carries no endpoint row at all. A caller that holds a
+/// serve's interactive summary screen does not take the fallback silently: see
+/// [`serve_exits_and_endpoint_lists_model`].
+fn served_base_url(output: &str) -> String {
+    reported_endpoint(output).map_or_else(|| SERVE_BASE_URL.to_string(), str::to_owned)
+}
+
+/// The model listing under [`served_base_url`].
+fn served_models_url(stdout: &str) -> String {
+    format!("{}/models", served_base_url(stdout))
+}
+
 /// The one-line verdict on a `--managed` serve that launched cleanly and then
 /// never produced a usable endpoint.
 ///
 /// Says "exited 0" out loud because that is the whole difficulty of this failure:
 /// nothing in the exit status, and nothing the CLI printed, distinguishes it from
 /// a healthy serve — the evidence sections below it are the only account there is.
-fn stall_headline(invocation: &str, ready_substr: &str, timeout_secs: u64) -> String {
-    let models_url = MODELS_URL.as_str();
+fn stall_headline(
+    invocation: &str,
+    models_url: &str,
+    ready_substr: &str,
+    timeout_secs: u64,
+) -> String {
     format!(
         "{invocation} exited 0, but {models_url} never served `{ready_substr}` within \
          {timeout_secs}s — the launch reported success and the engine then failed on its own"
@@ -269,17 +290,18 @@ async fn serve_and_wait_with_key(
         &envs,
         e2e_cucumber::serve_log::serve_cli_budget(timeout_secs),
     );
+    let models_url = served_models_url(&stdout);
     if rc == 0
-        && model_is_ready_with_key(&MODELS_URL, Some(ready_substr), timeout_secs, api_key).await
+        && model_is_ready_with_key(&models_url, Some(ready_substr), timeout_secs, api_key).await
     {
-        world.endpoint = Some(SERVE_BASE_URL.to_string());
+        world.endpoint = Some(served_base_url(&stdout));
         world.model_name = Some(model.to_string());
         world.serve_summary = Some(stdout.clone());
         return stdout;
     }
     let invocation = format!("`rocm {}`", args.join(" "));
     let headline = if rc == 0 {
-        stall_headline(&invocation, ready_substr, timeout_secs)
+        stall_headline(&invocation, &models_url, ready_substr, timeout_secs)
     } else {
         format!("{invocation} failed (rc={rc})")
     };
@@ -740,18 +762,30 @@ async fn named_log_command_runs(world: &mut E2eWorld) {
 async fn serve_exits_and_endpoint_lists_model(world: &mut E2eWorld) {
     let timeout = Duration::from_secs(serve_timeout_for(world));
     let (_, _, ready_substr) = host_serve_target();
-    world
-        .tui
-        .as_mut()
-        .expect("no pty session for `rocm serve`")
-        .assert_exits_cleanly("the interactive serve", timeout)
+    let tui = world.tui.as_mut().expect("no pty session for `rocm serve`");
+    tui.assert_exits_cleanly("the interactive serve", timeout)
         .await;
+    // The port may have moved off SERVE_PORT (#1130): read it from the summary
+    // table's `endpoint` row the serve left on screen (a terminal serve prints
+    // that table, not the piped `endpoint:` row; both are read by
+    // `reported_endpoint`). A summary on screen without a readable row means the
+    // table's format moved from the parser, so say so rather than probing the
+    // default port: the summary heading is above the endpoint row, so a screen
+    // that scrolled the row off has scrolled the heading off first.
+    let screen = tui.screen_text();
     assert!(
-        model_is_ready(&MODELS_URL, Some(ready_substr), 30).await,
-        "serve exited 0 but {} does not list {ready_substr}",
-        MODELS_URL.as_str()
+        reported_endpoint(&screen).is_some() || !screen.contains("Deployment summary"),
+        "the serve printed a deployment summary with no `endpoint` row \
+         `reported_endpoint` can read; update it to the table's format:\n{screen}"
     );
-    world.endpoint = Some(SERVE_BASE_URL.to_string());
+    let base_url = served_base_url(&screen);
+    let models_url = format!("{base_url}/models");
+    assert!(
+        model_is_ready(&models_url, Some(ready_substr), 30).await,
+        "serve exited 0 but {models_url} does not list {ready_substr}\n\
+         --- serve screen ---\n{screen}\n--- end screen ---"
+    );
+    world.endpoint = Some(base_url);
 }
 
 #[given("a managed engine will exit while it starts")]
@@ -927,7 +961,9 @@ async fn call_routes_outside_the_openai_api(world: &mut E2eWorld, api_key: Optio
         .timeout(Duration::from_mins(2))
         .build()
         .expect("http client");
-    let base = format!("http://127.0.0.1:{SERVE_PORT}");
+    // The root of the endpoint the serve reported, which may not be SERVE_PORT (#1130).
+    let endpoint = world.endpoint.clone().expect("no endpoint configured");
+    let base = endpoint.strip_suffix("/v1").unwrap_or(&endpoint).to_owned();
     world.route_statuses.clear();
     for (method, path, body) in routes_outside_the_openai_api(&model) {
         let mut request = client.request(method.clone(), format!("{base}{path}"));
@@ -1067,6 +1103,7 @@ async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
     // which an assert would have skipped.
     let attempts = if world.expect_xfail { 1 } else { 2 };
     let mut made = 0;
+    let mut models_url = MODELS_URL.to_string();
     for attempt in 1..=attempts {
         made = attempt;
         let device_state = ensure_serve_port_free().await;
@@ -1085,10 +1122,11 @@ async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
             &envs,
             e2e_cucumber::serve_log::serve_cli_budget(timeout_secs),
         );
+        models_url = served_models_url(&stdout);
         if rc == 0
-            && model_is_ready_with_key(&MODELS_URL, Some(ready_substr), timeout_secs, api_key).await
+            && model_is_ready_with_key(&models_url, Some(ready_substr), timeout_secs, api_key).await
         {
-            world.endpoint = Some(SERVE_BASE_URL.to_string());
+            world.endpoint = Some(served_base_url(&stdout));
             world.model_name = Some(model.to_string());
             world.serve_summary = Some(stdout);
             return;
@@ -1132,7 +1170,6 @@ async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
             break;
         }
     }
-    let models_url = MODELS_URL.as_str();
     panic!(
         "endpoint {models_url} did not serve model {ready_substr} after {made} attempt(s) of {timeout_secs}s each:\n{}",
         diagnostics.join("\n\n")
@@ -1764,7 +1801,8 @@ async fn user_serves_default_engine(world: &mut E2eWorld) {
     // resolved model on the shared port; fall back to the requested id.
     let served = resolved_model(&stdout).unwrap_or(model).to_string();
     let ready_substr = ready_substr_for(&served).to_string();
-    world.endpoint = Some(SERVE_BASE_URL.to_string());
+    let models_url = served_models_url(&stdout);
+    world.endpoint = Some(served_base_url(&stdout));
     world.model_name = Some(served);
     // Both streams and the rc are carried on the World so whichever Then step
     // fires can explain itself: the scenarios behind this step assert on the
@@ -1785,9 +1823,10 @@ async fn user_serves_default_engine(world: &mut E2eWorld) {
     // 11435 may still answer from a prior scenario's leaked serve, and a
     // model-agnostic wait would then proceed against the wrong server.
     let timeout_secs = serve_timeout_for(world);
-    if rc == 0 && !model_is_ready(&MODELS_URL, Some(&ready_substr), timeout_secs).await {
+    if rc == 0 && !model_is_ready(&models_url, Some(&ready_substr), timeout_secs).await {
         let headline = stall_headline(
             &format!("`rocm serve {model} --managed`"),
+            &models_url,
             &ready_substr,
             timeout_secs,
         );
@@ -3785,6 +3824,317 @@ async fn assert_oom_launch_quotes_the_real_line(world: &mut E2eWorld) {
         ),
         "the summary must print `rocm diagnose --symptom` quoting the engine's own failing \
          line, not rocm-cli's own hint and not the canonical fallback:\n{screen}"
+    );
+}
+
+#[given("a managed vLLM launch whose engine will hit a GPU fault during startup")]
+async fn plant_gpu_fault_launch(world: &mut E2eWorld) {
+    // The `gpu-fault` mode of the hook `@id:serve-oom-launch-memory-guidance`
+    // arms. It fabricates only what a GPU-less lane cannot produce: a launch that
+    // never became ready and the raw log a GPU fault leaves. The sentence the
+    // `Then` below asserts is composed by `fatal_startup_note` in
+    // `apps/rocm/src/serve_summary.rs` from the engine's own line.
+    //
+    // Consumed by `e2e_simulate_oom_launch` in
+    // `apps/rocm/src/service_launch/readiness.rs`; spelled out on both sides
+    // because the shipped binary's crate must not depend on this harness.
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_OOM_LAUNCH", "gpu-fault".into()));
+}
+
+#[then("the deployment summary names the engine's fatal startup error")]
+#[then("the serve failure names the engine's fatal startup error")]
+async fn assert_gpu_fault_named(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    // Whitespace-insensitive: the note is long and the 80-column PTY wraps it.
+    let flattened = screen_without_whitespace(&screen);
+    assert!(
+        flattened.contains("theenginereportedafatalerrorduringstartup"),
+        "the screen must say the engine hit a fatal error:\n{screen}"
+    );
+    // The engine's own line is what names the cause. The planted log carries it
+    // twice, once as the engine wrote it and once quoted by the supervisor's
+    // bail, which a real launch writes after it. The first specific-marker line wins, so
+    // this passes whether or not the bail is skipped; the skip itself is pinned
+    // by `the_engines_own_bail_is_not_read_back_as_a_second_failure` in
+    // `crates/rocm-core/src/vllm_fatal.rs`. What is asserted here is that the
+    // note shows the engine's line, which starts with the fault and not with
+    // rocm-cli's own prefix.
+    assert!(
+        flattened
+            .contains("HSA_STATUS_ERROR_EXCEPTION:AnHSAILoperationresultedinahardwareexception"),
+        "the screen must quote the engine's own fault line:\n{screen}"
+    );
+    assert!(
+        !flattened.contains(&screen_without_whitespace(
+            rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
+        )),
+        "the screen must not quote the supervisor's own bail back:\n{screen}"
+    );
+}
+
+#[then("the deployment summary does not blame GPU memory")]
+#[then("the serve failure does not blame GPU memory")]
+async fn assert_gpu_fault_is_not_blamed_on_memory(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    assert!(
+        !flattened.contains("ranoutofGPUmemory") && !flattened.contains("--gpu-memory-utilization"),
+        "a GPU fault is not an out-of-memory failure:\n{screen}"
+    );
+}
+
+#[then("the deployment summary reports the launch as failed to start")]
+async fn assert_summary_reports_failed_to_start(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    // The three places the summary says what state the launch is in. The note
+    // is asserted by the step beside this one; here are the heading and the
+    // status row, which `render_summary` derives from the same cause value as
+    // the note (`EndedLaunchCause::status_label`) and which used to read
+    // "not ready yet" and `starting` next to a note saying the server cannot
+    // recover.
+    assert!(
+        flattened.contains("Deploymentsummary(failedtostart)"),
+        "the heading must say the launch failed to start:\n{screen}"
+    );
+    assert!(
+        flattened.contains("statusfailedtostart"),
+        "the status row must say the launch failed to start:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("notreadyyet") && !flattened.contains("statusstarting"),
+        "a launch known to have failed must not be shown as still starting:\n{screen}"
+    );
+}
+
+#[given("a managed vLLM engine will die of a GPU fault while it starts")]
+async fn arm_gpu_fault_startup_exit_stand_in(world: &mut E2eWorld) {
+    // The `gpu-fault` value of the stand-in `a managed engine will exit while it
+    // starts` arms with `1`; consumed by `e2e_simulate_startup_exit` and
+    // `simulated_startup_exit_script` in
+    // `apps/rocm/src/service_launch/readiness.rs`, spelled out on both sides for
+    // the same reason. Unlike `ROCM_E2E_SIMULATE_OOM_LAUNCH`, this runs a real
+    // child through the production launch, so the process death, the record
+    // settling and the `--wait` failure are all the shipped code. What is
+    // planted is the log the engine core leaves when a GPU fault kills it.
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_STARTUP_EXIT", "gpu-fault".into()));
+}
+
+#[when("the user serves a model with --wait on that engine")]
+async fn serve_wait_on_gpu_fault_stand_in(world: &mut E2eWorld) {
+    // Not `run_rocm_bounded`, which hands the child no `command_env`: the
+    // scenario-env runners do, and this one waits on a blocking thread so the
+    // seconds the `--wait` takes do not stall the scenarios running beside it.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &[
+            "serve",
+            OOM_LAUNCH_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-wait-gpu-fault",
+            "--wait",
+        ],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the --wait failure names the engine's fatal startup error")]
+async fn wait_failure_names_gpu_fault(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no serve rc recorded");
+    let output = serve_output(world);
+    assert!(
+        rc != 0,
+        "a --wait whose server died must fail (exit {rc}):\n{output}"
+    );
+    assert!(
+        output.contains("the server exited before it became ready"),
+        "the failure must say the server exited:\n{output}"
+    );
+    assert!(
+        output.contains(
+            "HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception"
+        ),
+        "the failure must quote the engine's own fault line:\n{output}"
+    );
+    assert!(
+        output.contains("the engine reported a fatal error during startup"),
+        "the failure must carry the fatal-error note:\n{output}"
+    );
+}
+
+#[then("the --wait failure does not advise a longer readiness timeout")]
+async fn wait_failure_offers_no_longer_timeout(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert!(
+        !output.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS") && !output.contains("allow longer"),
+        "waiting longer would not have helped a launch that died of a fault:\n{output}"
+    );
+    assert!(
+        !output.contains("ran out of GPU memory") && !output.contains("--gpu-memory-utilization"),
+        "a GPU fault is not an out-of-memory failure:\n{output}"
+    );
+}
+
+/// How long the process planted for a reused server stays alive. The serve under
+/// test must find it live when it starts (it decides whether to reuse), and it
+/// must be gone by the time the `--wait` pass it is in ends (45 s, `READINESS_WAIT`
+/// in `apps/rocm/src/service_launch/readiness.rs`), which is when the death is
+/// noticed. 20 s leaves room on a loaded host at either end.
+const REUSED_SERVER_LIFETIME_SECS: u32 = 20;
+
+/// Start `sleep` detached from this test process and return its pid.
+///
+/// Started through a shell that exits at once, so the `sleep` is reparented and
+/// reaped by init: no zombie of ours, and nothing for scenario teardown to wait
+/// for. Its output is redirected, because `Command::output` would otherwise
+/// block until the `sleep` closed the inherited pipe.
+fn spawn_detached_sleeper(secs: u32) -> u32 {
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            &format!("sleep {secs} </dev/null >/dev/null 2>&1 & echo $!"),
+        ])
+        .output()
+        .expect("failed to start the stand-in server process");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("the shell did not report the stand-in server's pid")
+}
+
+#[given("a live managed vLLM serve is already running and its engine will die of a GPU fault")]
+async fn plant_live_serve_that_dies_of_a_gpu_fault(world: &mut E2eWorld) {
+    // The premise of `a live managed vLLM serve is already running`, with a real
+    // process behind the record so the death can happen during the `--wait`, and
+    // the log the earlier launch left: the engine core's GPU fault and its
+    // giving up, the lines `ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` writes for
+    // a launch this invocation makes. `starting` plus a live pid keeps the record
+    // live for the reuse decision, as for the other reuse scenarios.
+    let root = world.isolated_root.as_ref().expect("no isolated root");
+    let services = root.path().join("data").join("services");
+    let pid = spawn_detached_sleeper(REUSED_SERVER_LIFETIME_SECS);
+    write_service_record_with(
+        &services,
+        LIVE_REUSE_MODEL,
+        65_534,
+        ServiceRecordOptions {
+            status: "starting",
+            startup_phase: Some("initializing"),
+            supervisor_pid: pid,
+            engine_pid: Some(pid),
+            ..ServiceRecordOptions::default()
+        },
+    );
+    std::fs::write(
+        services.join("e2e-mock.log"),
+        "loading model weights\n\
+         (EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception\n\
+         (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+    )
+    .expect("failed to write the earlier launch's log");
+}
+
+#[when("the user serves that same model with --wait on the running server")]
+async fn serve_wait_on_the_running_server(world: &mut E2eWorld) {
+    // The same arguments as the reuse scenarios, plus `--wait`. The planted
+    // service is reused rather than launched, so the GPU-required pre-flight is
+    // bypassed and the run reaches `wait_on_existing_service`. Off the executor
+    // for the same reason as `serve_wait_on_gpu_fault_stand_in`: the wait takes
+    // most of a readiness pass.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &[
+            "serve",
+            LIVE_REUSE_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-reuse",
+            "--wait",
+        ],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the --wait failure says the server exited and offers the longer readiness timeout")]
+async fn wait_failure_keeps_the_timeout_advice(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no serve rc recorded");
+    let output = serve_output(world);
+    assert!(
+        rc != 0,
+        "a --wait whose server died must fail (exit {rc}):\n{output}"
+    );
+    assert!(
+        output.contains("the server exited before it became ready"),
+        "the failure must say the server exited:\n{output}"
+    );
+    assert!(
+        output.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS") && output.contains("allow longer"),
+        "a death with no known cause keeps the readiness-timeout advice:\n{output}"
+    );
+}
+
+#[then("the --wait failure names no fatal startup error from the earlier launch's log")]
+async fn wait_failure_names_no_cause_for_a_reused_server(world: &mut E2eWorld) {
+    // Asserted together with the outcome above: the exit and the unchanged
+    // timeout wording show the failure was produced, and these show what it
+    // withheld. The log does carry a fatal line, so a failure that read it would
+    // quote it and print the note (serve-73's assertions, inverted).
+    let output = serve_output(world);
+    assert!(
+        !output.contains("HSA_STATUS_ERROR_EXCEPTION")
+            && !output.contains("the engine reported a fatal error during startup"),
+        "a server this invocation did not launch must not be blamed from its log:\n{output}"
+    );
+    assert!(
+        !output.contains("failed to start") && !output.contains("The server cannot recover"),
+        "no launch of this invocation failed to start:\n{output}"
+    );
+}
+
+#[then("the deployment summary does not say the server may still be loading")]
+async fn assert_failed_launch_is_not_still_loading(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    // The launch is known to have ended, and the note says the server cannot
+    // recover, so the generic not-ready explanation (which tells the user the
+    // server may recover) must not sit next to it. The note is asserted by
+    // `assert_gpu_fault_named`; this is the other half of the same screen.
+    assert!(
+        !flattened.contains("maystillbeloading"),
+        "a launch whose log names its fatal error must not also be called still loading:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("didnotreportreadybeforethestartuptimeout"),
+        "the generic startup-timeout explanation contradicts the fatal-error note:\n{screen}"
     );
 }
 

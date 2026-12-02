@@ -619,7 +619,9 @@ then `rocm engines install lemonade`. Expected result:
   in [backend_alignment.rs](../engines/lemonade/src/backend_alignment.rs).
 
 To check what a Lemonade install says about its size (no download needed for
-the refusal): with a debug build, set
+the refusal): with a build made with
+`cargo build -p rocm --features rocm/e2e-test-hooks` (without that feature the
+variable is ignored and the install really runs), set
 `ROCM_E2E_LEMONADE_FREE_SPACE_BYTES=1048576` (1 MiB free), then in a fresh data
 folder run `rocm engines install lemonade --yes`. Expected result:
 
@@ -633,6 +635,20 @@ folder run `rocm engines install lemonade --yes`. Expected result:
   warns that only 2.0 GiB is free for a backend of up to about 4.4 GiB and
   carries on: Lemonade picks the backend after this point and a smaller one may
   fit. (Stop it before the download if you do not want one.)
+
+To check that a reinstall keeps the installed Lemonade when it cannot finish:
+with the Lemonade installed in the data folder, run
+`rocm engines install lemonade --reinstall --yes` with
+`ROCM_E2E_LEMONADE_FREE_SPACE_BYTES=1048576` on a build made with
+`cargo build -p rocm --features rocm/e2e-test-hooks` (without that feature the
+variable is ignored and the reinstall really runs). Expected result: the
+same refusal as above, and the `runtime` folder is exactly as it was, with no
+`runtime.staging` or `runtime.previous` beside it. Interrupting a real
+reinstall during extraction (Ctrl+C) must likewise leave `runtime` working. It
+can leave an `extract/<number>` folder, and `runtime.staging` if it was
+interrupted while copying; only a later install that extracts again
+(`--reinstall`, a new Lemonade version, or a missing server binary) clears
+`runtime.staging`, and `rocm storage` counts both.
 
 To check that Lemonade uses the active ROCm SDK instead of downloading a ROCm
 runtime of its own (a GPU host where Lemonade selects `llamacpp:rocm`, with a
@@ -969,7 +985,19 @@ Expected result:
   server answers or its engine gives up (vLLM and AIM: 5 minutes by default, override
   with `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`). If the server is killed or stopped meanwhile, it exits non-zero
   with `the server exited before it became ready` and a `rocm logs --service`
-  pointer, and the record shows `stopped`.
+  pointer, and the record shows `stopped`. A vLLM engine that logs a fatal error
+  during startup (the lines are listed in
+  [docs/vllm.md](vllm.md#fatal-engine-errors-during-startup)) gives up within seconds
+  of that line, not at the timeout, but `--wait` checks that the server is still
+  running only between its 45-second readiness passes, so the failure can arrive up
+  to about 45 seconds after the line. It names that log line instead of advising a
+  longer timeout.
+  A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies
+  and keeps the readiness-timeout advice.
+  When the deployment summary is printed for such a launch, its heading and `status` row
+  read `failed to start` instead of `not ready yet` and `starting`, it carries the same
+  note, and it does not also say the server "may still be loading". A launch that ran out
+  of GPU memory is framed the same way.
 - The logs command shows the exact service failure or startup output.
 - The log views tell an empty log from one they could not show, and each view
   reads its own files, so check each separately. In a Linux or WSL shell,
@@ -3040,3 +3068,50 @@ ROCM_CLI_CACHE_DIR=$SANDBOX/rocm-cache/ \
 
 Expected result: exit 0, `removed cache <sandbox>/rocm-cache`, the link is
 gone, and `real-cache/keep` is still there.
+
+## 22. vLLM SDK 10.1 Retained Stack
+
+On a Linux or WSL host with a supported AMD GPU and an installed ROCm 10.1
+wheel runtime, record that runtime's exact `torch`, `torchvision`, and
+`torchaudio` versions before reinstalling vLLM. Run
+`rocm engines install vllm --runtime-id <runtime_key> --yes --reinstall`.
+Verify the three versions remain unchanged, retain their `+rocm10.1` local
+tags, and are realigned from the wheel index recorded in the runtime manifest
+rather than rediscovered by series. The selection is implemented by
+`torch_stack_pins` and `torch_index_url_for` in
+[install.rs](../engines/vllm/src/install.rs).
+
+If the companion index resolves a wheel tagged for another ROCm line and
+serves the same release as a plain wheel, check that the recovery warning
+names the original pin and strict `===` replacement and the installed
+companion has the plain version. If the plain wheel is absent, expect refusal
+before package installation. Finally, serve a small model with vLLM on that
+runtime and confirm GPU inference succeeds. The offline checks are described
+in [testing.md](testing.md#offline-vllm-companion-recovery); they do not replace
+this live GPU acceptance check.
+
+## 23. One-Shot Local Chat With No Built-In Assistant Running
+
+The automated scenarios (`chat-26` to `chat-30`) cover these against a mock
+server; repeat them by hand with a real one. Start a server for any model that
+is not the built-in assistant, for example
+`rocm serve 'unsloth/Qwen3-0.6B-GGUF:Q4_K_M' --engine lemonade --wait`, and make
+sure the built-in assistant (`Qwen3-4B-Instruct-2507-GGUF`) is not running.
+
+```bash
+rocm chat --provider local --prompt "What is 17*23?"; echo "exit=$?"
+rocm chat --tools --provider local --prompt "What is 17*23?"; echo "exit=$?"
+rocm chat --provider local --model nobody/serves-this --prompt "Hello"; echo "exit=$?"
+rocm chat --tools --provider local --model '<name>' --prompt "What is 17*23?"; echo "exit=$?"
+```
+
+Expected result for each: nothing on standard output, exit non-zero, and an
+error on stderr that says a local server is running and lists it by the name
+`--model` takes. The first prints a `rocm chat --provider local --model <name>
+--prompt …` command, and running that command answers. The second prints the
+same command without `--tools` and says why it is left out. The third says no
+ready server serves `nobody/serves-this`. The fourth, with `<name>` the
+server's name from that list, says `--tools` uses only the built-in assistant
+even when `--model` names another model, and does not say "Without --model".
+With no server running at all, the first command prints `No local assistant is
+running yet.` on stderr and exits non-zero.
