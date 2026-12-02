@@ -811,11 +811,18 @@ closing line names the first cause listed.
   own `SVM mapping failed, exceeds resident system memory limit` line when it
   is in the recent kernel log; only a bounded window of that log is read, so
   its absence is reported as "not in the log that was read", never as "this
-  machine has never failed". It also keys on the driver's other SVM line,
-  `already allocated by SVM`, but weights it lower and words it differently:
-  that one is an address collision with an existing SVM range rather than a
-  refused reservation, so on its own it is corroboration and does not carry
-  the entry to a verdict.
+  machine has never failed". A log that could not be read at all is a third
+  answer and not the clean one: with `kernel.dmesg_restrict=1` (the default on
+  Debian, Ubuntu and Fedora) an unprivileged run is refused by both
+  `journalctl -k` and `dmesg`, and the report says the log was not read rather
+  than describing a window it never scanned. It also keys on the driver's
+  other SVM line, `already allocated by SVM`, but weights it lower and words
+  it differently: that one is an address collision with an existing SVM range
+  rather than a refused reservation, so on its own it is corroboration and
+  does not carry the entry to a verdict. On a machine with a discrete AMD GPU
+  alongside the integrated one the report says so: the two kernel parameters
+  are host-wide and the kernel log is matched by text, so nothing it reads can
+  say which GPU the complaint came from.
 - `--top` caps how many matches are shown in the human-readable output
   (default 5). `--json` always emits the full, untruncated report.
 - `--distro` diagnoses a WSL distribution from the Windows host instead of

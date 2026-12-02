@@ -115,9 +115,15 @@ pub(crate) enum Command {
     /// is that smaller ceiling the report names. It also reads the amdkfd
     /// `SVM mapping failed` line out of the recent kernel log; only a bounded
     /// window of that log is read, so its absence is reported as such rather
-    /// than as "this machine has never failed". The driver's other SVM line,
-    /// `already allocated by SVM`, is read too but scored lower and reported
-    /// as the address collision it is rather than as a refused reservation.
+    /// than as "this machine has never failed", and a log that could not be
+    /// read at all (`kernel.dmesg_restrict=1`, the usual default, without
+    /// `sudo`) is reported as unread rather than as clean. The driver's other
+    /// SVM line, `already allocated by SVM`, is read too but scored lower and
+    /// reported as the address collision it is rather than as a refused
+    /// reservation. On a machine carrying a discrete AMD GPU as well as an
+    /// integrated one the report says so: neither the kernel parameters nor
+    /// the log lines are attributed to a device, so the complaint may have
+    /// come from the discrete card.
     Diagnose {
         /// Raw error text from the user; sharpens keyword scoring. A few failure
         /// modes show only in such text (a vLLM out-of-memory error, for one).

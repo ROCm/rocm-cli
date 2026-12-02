@@ -40,10 +40,10 @@ pub(crate) const COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED: &str = "Neither opti
 /// for the user to read. The `\$` keeps the anchor literal in sh, bash and fish.
 pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "^($(stat -c %G /dev/kfd 2>/dev/null)|render|video)\$" && ls -l /dev/kfd && rocminfo | head -n 5"#;
 
-/// fix-24's verify line, shared verbatim by this recipe and the `Fix` that
+/// fix-25's verify line, shared verbatim by this recipe and the `Fix` that
 /// `diagnose/linux.rs`'s `check_25_apu_unified_memory` builds, for the reason
 /// [`RENDER_GROUP_VERIFY`] is: the two copies must not tell the user to check
-/// two different things. `fix-24` is print-only, so the automated same-plan
+/// two different things. `fix-25` is print-only, so the automated same-plan
 /// gate never looks at it, and its `commands` legitimately differ by host RAM
 /// -- sharing this constant is what keeps the one host-independent part of the
 /// plan equal, and nothing else would.
@@ -59,6 +59,30 @@ pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "
 /// `\(amd\)\?` covers the `amdttm.pages_limit` spelling the out-of-tree
 /// amdgpu-dkms packages use.
 pub(crate) const APU_UNIFIED_MEMORY_VERIFY: &str = r"grep -o 'amdgpu\.gttsize=[0-9]*' /proc/cmdline && grep -o '\(amd\)\?ttm\.pages_limit=[0-9]*' /proc/cmdline";
+
+/// fix-25's three explanatory notes, shared verbatim by this recipe and the
+/// GRUB-editing plan `check_25_apu_unified_memory` builds, for the same reason
+/// [`APU_UNIFIED_MEMORY_VERIFY`] is shared.
+///
+/// Why these three and not the rest of the plan: `summary` and `commands` are
+/// sized against the examined host's usable RAM, so the two copies are
+/// *supposed* to differ there and byte-equality would be the wrong gate for
+/// them. These three carry no host-specific figure -- they explain the BIOS
+/// carve-out, what the kernel's host-memory ceiling is derived from, and the
+/// `amdttm` spelling -- so there is no reason for them to differ and every
+/// reason for a correction to one to reach both. Left as two literals they were
+/// already byte-identical, with nothing in the suite that would have noticed an
+/// edit to one that did not reach the other.
+///
+/// The no-recommendation plan deliberately does **not** read these: a host too
+/// small to be given a figure gets two notes written for a machine with nothing
+/// to set, and those genuinely say something different. They stay literals
+/// there because they have one call site.
+pub(crate) const APU_UNIFIED_MEMORY_NOTES: &[&str] = &[
+    "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. Do not simply give it the largest value on offer. The carve-out is taken from the operating system's RAM for as long as the machine is on, and the host-memory ceiling an SVM reservation is checked against is worked out from the RAM that is left -- so raising it can cause the very failure this entry reports. The GTT aperture the commands above set is memory on top of the carve-out, handed out only as it is used, and it is the figure to raise for a larger model. Leave the carve-out at the smallest value the board will boot and drive the display with, commonly 512 MiB to 4 GiB. The carve-out is what the GPU reports as its own VRAM.",
+    "An SVM mapping failure in the kernel log is a reservation refused against the host-memory ceiling, which the kernel works out from MemTotal -- the RAM it reports as usable, already net of the BIOS carve-out -- and not from the RAM installed on the board. Raising the aperture does not move that ceiling, so if the failure persists after this change look at what else draws on host memory: a model loaded by mmap, another process still holding KFD memory, or a BIOS carve-out large enough to shrink the RAM the ceiling is derived from.",
+    "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms packages are installed, because they ship their own copy of TTM. Set the name your own driver uses; setting the other one has no effect.",
+];
 
 /// The placeholder fix-9's lines carry for the discrete GPU's index, which only
 /// the user can name (`--device-index`).
@@ -1126,11 +1150,8 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         // diagnose-side copy; see `APU_UNIFIED_MEMORY_VERIFY`.
         verify: APU_UNIFIED_MEMORY_VERIFY,
         verify_linux: None,
-        notes: &[
-            "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. Do not simply give it the largest value on offer. The carve-out is taken from the operating system's RAM for as long as the machine is on, and the host-memory ceiling an SVM reservation is checked against is worked out from the RAM that is left -- so raising it can cause the very failure this entry reports. The GTT aperture the commands above set is memory on top of the carve-out, handed out only as it is used, and it is the figure to raise for a larger model. Leave the carve-out at the smallest value the board will boot and drive the display with, commonly 512 MiB to 4 GiB. The carve-out is what the GPU reports as its own VRAM.",
-            "An SVM mapping failure in the kernel log is a reservation refused against the host-memory ceiling, which the kernel works out from MemTotal -- the RAM it reports as usable, already net of the BIOS carve-out -- and not from the RAM installed on the board. Raising the aperture does not move that ceiling, so if the failure persists after this change look at what else draws on host memory: a model loaded by mmap, another process still holding KFD memory, or a BIOS carve-out large enough to shrink the RAM the ceiling is derived from.",
-            "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms packages are installed, because they ship their own copy of TTM. Set the name your own driver uses; setting the other one has no effect.",
-        ],
+        // One list, not a second copy; see `APU_UNIFIED_MEMORY_NOTES`.
+        notes: APU_UNIFIED_MEMORY_NOTES,
         doc_url: None,
         // Matches `check_25_apu_unified_memory`'s `["linux"]`.
         applies_on: PRINT_ON_LINUX,

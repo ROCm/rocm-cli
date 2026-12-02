@@ -935,13 +935,20 @@ const SVM_ALREADY_ALLOCATED_LOG_SCORE: i32 = 30;
 /// causal sentence -- "a reservation was refused against this host's memory
 /// ceiling" -- is true only of `SVM mapping failed` and is said only there.
 ///
-/// Both answers are stated, and neither is "this machine has never failed".
+/// Every answer is stated, and none of them is "this machine has never failed".
 /// The probe reads the last [`DMESG_LINES_SCANNED`](crate::examine::DMESG_LINES_SCANNED)
 /// lines of the kernel log and keeps at most
 /// [`DMESG_HITS_KEPT`](crate::examine::DMESG_HITS_KEPT) amdgpu matches out of
 /// them, so a failure from an earlier run is simply not in the evidence this
 /// check can see. Saying so is the difference between "it did not happen" and
 /// "it is not in the window that was read".
+///
+/// The third answer is that there was no window: `probe_dmesg_amdgpu` records
+/// [`KERNEL_LOG_UNREADABLE`](crate::examine::KERNEL_LOG_UNREADABLE) when neither
+/// reader would answer, and a host whose log nobody could open must not be told
+/// what a scan of it found. That one scores nothing, like the clean log, and
+/// differs only in what it says -- which is the point, because the claim being
+/// corrected is a claim about what was looked at.
 fn svm_evidence(e: &Examination) -> (i32, String) {
     // The same classifier the probe reserves a bucket of the window for, so a
     // line kept because it is an SVM line is a line this reader recognises --
@@ -994,6 +1001,25 @@ fn svm_evidence(e: &Examination) -> (i32, String) {
                  `SVM mapping failed` line as well before treating the aperture as the problem"
             ),
         ),
+        // Nothing matched. Which of the two reasons for that it was decides the
+        // sentence: a log that was read and held no failure is evidence, while a
+        // log that could not be read at all is the absence of evidence. Both
+        // score nothing, so this changes no verdict -- it changes what the user
+        // is told was looked at, which is the whole of this entry's claim about
+        // absence. `kernel.dmesg_restrict=1` is the Debian/Ubuntu/Fedora
+        // default, so the unreadable case is the common one for an unprivileged
+        // run, not an edge.
+        None if e
+            .probe_failures
+            .iter()
+            .any(|failure| failure == crate::examine::KERNEL_LOG_UNREADABLE) => (
+            0,
+            "the recent kernel log could not be read, so whether this machine has reported an SVM \
+             mapping failure is not known: neither `journalctl -k` nor `dmesg` would answer, which \
+             is what an unprivileged user gets on a host with kernel.dmesg_restrict=1. Re-run with \
+             sudo to let this check read the log"
+                .to_owned(),
+        ),
         None => (
             0,
             format!(
@@ -1034,6 +1060,34 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
     let (svm_score, svm_line) = svm_evidence(e);
     score += svm_score;
     evidence.push(svm_line);
+
+    // `has_apu` and `has_discrete_amd` are independent scans, not a choice
+    // between two kinds of host: a machine can pair an integrated GPU with a
+    // discrete card and set both, as `examine/linux_gpus.rs`'s own doc comment
+    // warns. Everything this entry reads is host-wide -- the two kernel
+    // parameters come off `/proc/cmdline`, and `dmesg_amdgpu_tail` is a grep of
+    // the kernel log with no device attributed to any line -- so on such a host
+    // the evidence cannot say which GPU the complaint came from.
+    //
+    // Said rather than suppressed. Gating the entry off entirely on
+    // `has_discrete_amd` would silence it on every mixed machine, including the
+    // ones where the APU's aperture really is the problem; and the remedy would
+    // still have been the right one, because `amdgpu.gttsize` and
+    // `ttm.pages_limit` are module parameters that size one host-wide pool
+    // rather than per-device settings. What is genuinely unsafe is letting the
+    // report *read* as a verdict about the integrated GPU when the host has
+    // another AMD GPU that could have produced the same line, so the ambiguity
+    // is disclosed where the user reads the evidence.
+    if e.has_discrete_amd {
+        evidence.push(
+            "this machine has a discrete AMD GPU as well as an integrated one, and nothing read \
+             here is attributed to a device: the two kernel parameters are host-wide, and the \
+             kernel log is matched by text. So a failure above may have come from the discrete \
+             card, which allocates from its own VRAM and is not sized by these parameters -- \
+             check which GPU the workload was running on before acting on this"
+                .to_owned(),
+        );
+    }
 
     match (gttsize, pages_limit) {
         (Some(mib), Some(pages)) => {
@@ -1244,35 +1298,19 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
             // both. `&&` is this project's convention for a multi-condition
             // verify (`RENDER_GROUP_VERIFY`, fix-12).
             //
-            // One constant, not a second copy: `fix-24` is print-only, so the
+            // One constant, not a second copy: `fix-25` is print-only, so the
             // automated "the two plans agree" gate skips it, and a fix applied
             // to one copy only would pass the whole suite.
             crate::fix::APU_UNIFIED_MEMORY_VERIFY.to_owned(),
-            vec![
-                "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look \
-                 for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. Do not simply \
-                 give it the largest value on offer. The carve-out is taken from the operating \
-                 system's RAM for as long as the machine is on, and the host-memory ceiling an \
-                 SVM reservation is checked against is worked out from the RAM that is left -- so \
-                 raising it can cause the very failure this entry reports. The GTT aperture the \
-                 commands above set is memory on top of the carve-out, handed out only as it is \
-                 used, and it is the figure to raise for a larger model. Leave the carve-out at \
-                 the smallest value the board will boot and drive the display with, commonly 512 \
-                 MiB to 4 GiB. The carve-out is what the GPU reports as its own VRAM."
-                    .to_owned(),
-                "An SVM mapping failure in the kernel log is a reservation refused against the \
-                 host-memory ceiling, which the kernel works out from MemTotal -- the RAM it \
-                 reports as usable, already net of the BIOS carve-out -- and not from the RAM \
-                 installed on the board. Raising the aperture does not move that ceiling, so if \
-                 the failure persists after this change look at what else draws on host memory: a \
-                 model loaded by mmap, another process still holding KFD memory, or a BIOS \
-                 carve-out large enough to shrink the RAM the ceiling is derived from."
-                    .to_owned(),
-                "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms \
-                 packages are installed, because they ship their own copy of TTM. Set the name \
-                 your own driver uses; setting the other one has no effect."
-                    .to_owned(),
-            ],
+            // One list, not a second copy. These three notes carry no figure
+            // sized to this host, so there is no reason for the catalog recipe
+            // and this plan to word them differently -- and while they were two
+            // literals, nothing in the suite would have caught a correction
+            // that reached only one of them. See `APU_UNIFIED_MEMORY_NOTES`.
+            crate::fix::APU_UNIFIED_MEMORY_NOTES
+                .iter()
+                .map(|note| (*note).to_owned())
+                .collect(),
         )
     } else {
         (
@@ -2606,7 +2644,7 @@ mod tests {
         assert!(!fix.verify.contains("| head"), "{}", fix.verify);
     }
 
-    // ── fix-24: unified memory GTT/TTM limits ──────────────────────
+    // ── fix-25: unified memory GTT/TTM limits ──────────────────────
 
     /// A Strix Halo-class APU with 128 GiB of RAM and nothing set.
     fn apu_host() -> Examination {
@@ -3100,7 +3138,7 @@ mod tests {
         );
     }
 
-    /// fix-24's verify line must mean BOTH parameters, run in `/bin/sh`
+    /// fix-25's verify line must mean BOTH parameters, run in `/bin/sh`
     /// against a planted command line.
     ///
     /// It was one `grep -o` with a `\|` alternation, which exits 0 when
@@ -3166,7 +3204,7 @@ mod tests {
 
     /// The diagnose-side plan and the `rocm fix` recipe check the same thing.
     ///
-    /// `fix-24` is print-only, so `acting_fix_ids()` does not see it and the
+    /// `fix-25` is print-only, so `acting_fix_ids()` does not see it and the
     /// automated "two copies must agree" gate never looks at it; its
     /// `commands` legitimately differ by host RAM, so it is correctly absent
     /// from `SAME_PLAN_IDS` too. `verify` is the one part of the plan that is
@@ -3574,6 +3612,133 @@ mod tests {
         assert!(
             matched.score >= MIN_SCORE_FOR_MATCH,
             "the pasted kernel line must carry it over the threshold: {matched:?}"
+        );
+    }
+
+    /// A kernel log nobody could read must not be reported as a kernel log that
+    /// was read and held no failure.
+    ///
+    /// `kernel.dmesg_restrict=1` is the Debian/Ubuntu/Fedora default, so an
+    /// unprivileged run meets this constantly: both readers refuse, the probe
+    /// records `KERNEL_LOG_UNREADABLE`, and `dmesg_amdgpu_tail` is empty --
+    /// exactly as it is on a healthy host whose log was read. Told apart by the
+    /// probe failure, which is the only thing that distinguishes them.
+    ///
+    /// The literals are the point. Both sentences are spelled out here rather
+    /// than built from the constants they come from, because a test that
+    /// formats its expectation out of the thing it is pinning passes for every
+    /// wording of it, including one that quietly goes back to claiming the
+    /// window was scanned.
+    #[test]
+    fn an_unreadable_kernel_log_is_not_reported_as_a_log_with_no_failure() {
+        let scanned = check_25_apu_unified_memory(&apu_host(), "");
+        let scanned_evidence = scanned.evidence.join("\n");
+        assert!(
+            scanned_evidence.contains("no SVM mapping failure in the recent kernel log"),
+            "a log that was read and held nothing says so: {scanned_evidence}"
+        );
+
+        let mut restricted = apu_host();
+        restricted
+            .probe_failures
+            .push(crate::examine::KERNEL_LOG_UNREADABLE.to_owned());
+        let unread = check_25_apu_unified_memory(&restricted, "");
+        let unread_evidence = unread.evidence.join("\n");
+        assert!(
+            unread_evidence.contains("the recent kernel log could not be read"),
+            "an unreadable log must say so: {unread_evidence}"
+        );
+        assert!(
+            unread_evidence.contains("kernel.dmesg_restrict=1"),
+            "and must name the usual reason, so the user can act on it: {unread_evidence}"
+        );
+        assert!(
+            !unread_evidence.contains("no SVM mapping failure in the recent kernel log"),
+            "it must not ALSO claim the window was scanned: {unread_evidence}"
+        );
+        // Evidence only: an unread log is the absence of evidence, so it must
+        // not move the verdict in either direction.
+        assert_eq!(
+            unread.score, scanned.score,
+            "an unreadable log scores the same as a clean one; only the wording differs"
+        );
+    }
+
+    /// A machine that pairs an integrated GPU with a discrete AMD card is told
+    /// that nothing read here is attributed to a device.
+    ///
+    /// `has_apu` and `has_discrete_amd` are independent scans, so both are true
+    /// on such a host; the cmdline parameters are host-wide and the kernel log
+    /// is matched by text, so the same `SVM mapping failed` line could have come
+    /// from the discrete card. The entry still runs -- suppressing it would
+    /// silence the machines where the APU's aperture really is the problem --
+    /// but it must disclose that it cannot tell the two apart.
+    #[test]
+    fn a_host_with_both_an_apu_and_a_discrete_card_is_told_the_evidence_is_not_per_device() {
+        let mut mixed = apu_host();
+        mixed.has_discrete_amd = true;
+        mixed.gpus.push(Gpu {
+            gfx_target: "gfx1100".to_owned(),
+            is_amd: true,
+            is_apu: Some(false),
+            ..Gpu::default()
+        });
+        mixed.dmesg_amdgpu_tail =
+            vec!["amdgpu: SVM mapping failed, exceeds resident system memory limit".to_owned()];
+        let finding = check_25_apu_unified_memory(&mixed, "");
+        let evidence = finding.evidence.join("\n");
+        assert!(
+            evidence.contains("discrete AMD GPU as well as an integrated one"),
+            "a mixed host must be told the evidence is not per-device: {evidence}"
+        );
+        assert!(
+            evidence.contains("may have come from the discrete card"),
+            "and what that means for this finding: {evidence}"
+        );
+
+        // The disclosure is for mixed hosts only: an APU-only host has nothing
+        // to disambiguate and must not be handed a caveat about a card it does
+        // not have.
+        let alone = check_25_apu_unified_memory(&apu_host(), "");
+        assert!(
+            !alone
+                .evidence
+                .join("\n")
+                .contains("discrete AMD GPU as well"),
+            "an APU-only host gets no discrete-card caveat: {:?}",
+            alone.evidence
+        );
+    }
+
+    /// The three host-independent notes are one list, read by both the plan this
+    /// module builds and the `rocm fix` recipe.
+    ///
+    /// Not an `assert_eq!` between two literals: the two call sites now read the
+    /// same constant, so the equality is structural. What this pins is that they
+    /// still do -- that neither side has been re-inlined, which is the only way
+    /// they could drift again.
+    #[test]
+    fn the_apu_unified_memory_notes_are_shared_with_the_catalog_copy() {
+        let mut e = apu_host();
+        e.amdgpu_gttsize_mib = Some(98_304);
+        e.ttm_pages_limit = Some(8_388_608);
+        let fix = check_25_apu_unified_memory(&e, "")
+            .fix
+            .expect("an inconsistent pair produces a plan");
+        assert_eq!(
+            fix.notes,
+            crate::fix::APU_UNIFIED_MEMORY_NOTES
+                .iter()
+                .map(|note| (*note).to_owned())
+                .collect::<Vec<_>>(),
+            "the GRUB plan's notes must be the shared list, not a second copy"
+        );
+        let catalog = crate::fix::recipe_verify_notes_and_run_commands(APU_UNIFIED_MEMORY_FIX_ID)
+            .expect("fix-25-apu-unified-memory is in the recipe catalog");
+        assert_eq!(
+            catalog.1,
+            crate::fix::APU_UNIFIED_MEMORY_NOTES,
+            "the catalog recipe reads the same list as the diagnose-side plan"
         );
     }
 }
