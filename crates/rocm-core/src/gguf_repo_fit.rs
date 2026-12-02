@@ -103,6 +103,24 @@ impl QuantFit {
             .filter(|estimate| estimate.total_bytes.is_some())
     }
 
+    /// Whether this row was never fetched because the command stopped first:
+    /// past the probe cap, or past the shared budget.
+    ///
+    /// The one state with no figures where naming the row is still a remedy: a
+    /// run asking for one quantization gets a fresh budget and is not subject
+    /// to the cap, so it reads the header this run skipped. The counterpart on
+    /// the repository, [`RepositoryFit::skipped`], counts these.
+    #[must_use]
+    pub fn skipped(&self) -> bool {
+        matches!(
+            self.outcome,
+            QuantFitOutcome::NotEstimated {
+                reason: NotEstimatedReason::BudgetSpent | NotEstimatedReason::TooManyQuantizations,
+                ..
+            }
+        )
+    }
+
     /// Whether this row's figures were put beside a figure for this host's
     /// memory, whichever way the comparison then came out -- including a row
     /// that was given no verdict because the formula does not measure its
@@ -152,10 +170,18 @@ impl RepositoryFit {
     ///
     /// Apart from [`Self::estimated`], which counts rows that reached figures.
     /// A header can be read and still yield none -- one shard of a split model
-    /// carries the metadata but not the weights, and a projector is not a
-    /// language model -- so reporting `estimated` as the number of headers read
-    /// called those rows unread, and offered the remedy for a row nobody had
-    /// looked at.
+    /// carries the metadata but not the weights -- so reporting `estimated` as
+    /// the number of headers read called those rows unread, and offered the
+    /// remedy for a row nobody had looked at.
+    ///
+    /// A projector is the other way a GGUF yields no language-model figures,
+    /// and it is deliberately not one of these: `repository_quantizations` in
+    /// [`crate::gguf_source`] drops every projector before the candidate list
+    /// is built, so none ever becomes a row here, and [`Self::projectors`]
+    /// above counts them instead. Said because naming a projector file
+    /// directly *is* a real read-and-unsizeable case on the single-file path,
+    /// and carrying that reasoning across to this type would describe a row
+    /// this one cannot hold.
     #[must_use]
     pub fn read(&self) -> usize {
         self.quantizations
@@ -217,16 +243,7 @@ impl RepositoryFit {
     pub fn skipped(&self) -> usize {
         self.quantizations
             .iter()
-            .filter(|quant| {
-                matches!(
-                    quant.outcome,
-                    QuantFitOutcome::NotEstimated {
-                        reason: NotEstimatedReason::BudgetSpent
-                            | NotEstimatedReason::TooManyQuantizations,
-                        ..
-                    }
-                )
-            })
+            .filter(|quant| quant.skipped())
             .count()
     }
 
@@ -501,42 +518,88 @@ fn apply_repository_fit(readiness: &mut ModelReadiness, fit: RepositoryFit) {
             tokens(fit.context_size)
         ));
     }
+    // Gated on there being figures to caveat, not on a verdict having been
+    // reached. `model_readiness.rs` gates its serve notes on the verdict
+    // because it is choosing between `SERVE_CONTEXT_NOTE` and
+    // `SERVE_OPTIONS_NOTE`, and the suggestions the second points at exist only
+    // once a comparison produced them. There is no such choice here: both
+    // sentences are claims about the figures rather than about the comparison,
+    // so they are true of a host whose memory could not be read -- and that
+    // host still gets a full table. Written down because the asymmetry reads
+    // like an oversight and has been raised as one.
     if estimated > 0 {
         readiness.warnings.push(ESTIMATE_CAVEAT.to_owned());
         readiness.warnings.push(SERVE_CONTEXT_NOTE.to_owned());
     }
-    // The plan is the quantization to look at next: the largest that fits, so
-    // the user keeps the most quality their host can hold, or the smallest of
-    // all when none does. Asking about it by name is what produces the full
-    // breakdown -- the per-quantization rows carry a total, not the parts.
-    if let Some(next) = fit
+    // The quantization to look at next -- and only where asking by name can
+    // actually answer, which is what picks the row rather than its position.
+    //
+    // The largest that fits, so the user keeps the most quality their host can
+    // hold. Failing that, the smallest row that carries a total: naming it
+    // produces the parts behind that total, which the per-quantization rows do
+    // not carry. Failing that, the smallest row this command never read, where
+    // naming it is what gets the header read at all -- on a fresh budget and
+    // outside the cap.
+    //
+    // And where the repository has none of those, no step at all. What is left
+    // are exactly the rows the evidence above has just finished saying not to
+    // ask about again: a quantization the hub refused answers the identical
+    // request identically, and one that was read and still could not be sized
+    // is not a file this estimate can size however often it is named. Taking
+    // the first row regardless -- which is what this did -- put a command under
+    // an evidence line predicting that that command fails.
+    let next = fit
         .quantizations
         .iter()
         .rev()
         .find(|quant| quant.fits())
-        .or_else(|| fit.quantizations.first())
+        .or_else(|| {
+            fit.quantizations
+                .iter()
+                .find(|quant| quant.sized().is_some())
+        })
+        .or_else(|| fit.quantizations.iter().find(|quant| quant.skipped()));
+    if let Some(next) = next
         && let Some(reference) = quantization_reference(&fit.repository, next)
     {
-        // "The largest that fits" is only true of the rows that were read: a
-        // row the cap or the budget cut off was never compared, and a larger
-        // one among them could fit too. Where one went unread the claim is
-        // narrowed to what was actually looked at, rather than promising a
-        // maximum over files this command never saw.
-        let largest = if fit.quantizations.len() > fit.estimated() {
-            "the largest of those read that fits"
-        } else {
-            "the largest that fits"
-        };
-        readiness.fix = Some(Fix {
-            summary: format!(
+        let summary = if next.fits() {
+            // "The largest that fits" is only true of the rows that were read:
+            // a row the cap or the budget cut off was never compared, and a
+            // larger one among them could fit too. Where one went unread the
+            // claim is narrowed to what was actually looked at, rather than
+            // promising a maximum over files this command never saw.
+            let largest = if fit.quantizations.len() > fit.estimated() {
+                "the largest of those read that fits"
+            } else {
+                "the largest that fits"
+            };
+            format!(
                 "ask about one quantization by name for the parts behind its total ({} is {})",
                 next.label(),
-                if next.fits() {
-                    largest
-                } else {
-                    "the smallest in the repository"
-                }
-            ),
+                largest
+            )
+        } else if next.sized().is_some() {
+            // Not "the smallest in the repository": where the smallest file is
+            // one the hub refused, the smallest *sized* row is not the first
+            // one, and saying otherwise would misname the row the command
+            // underneath actually asks about.
+            format!(
+                "ask about one quantization by name for the parts behind its total ({} is the \
+                 smallest this command could size)",
+                next.label()
+            )
+        } else {
+            // A skipped row has no total yet, so there are no "parts behind"
+            // one to ask for: what naming it buys is the header this run never
+            // fetched.
+            format!(
+                "ask about one quantization by name to have its header read and sized ({} is the \
+                 smallest this command did not read)",
+                next.label()
+            )
+        };
+        readiness.fix = Some(Fix {
+            summary,
             verify: format!("rocm diagnose --model {reference}"),
             ..Fix::default()
         });
@@ -1051,6 +1114,87 @@ mod tests {
         assert!(readiness.fix.is_none(), "{:?}", readiness.fix);
     }
 
+    /// The sibling of the case above, and the likelier one in practice: an
+    /// ordinary Hugging Face repository that publishes no GGUF at all, named
+    /// with `--model owner/repo` by someone who expected it to hold one.
+    ///
+    /// Zero quantizations *and* zero projectors takes the other arm of the same
+    /// branch, and it has to say which kind of nothing it found -- "no GGUF
+    /// file" and "only projectors" send the user somewhere different. Asserts
+    /// the projector sentence is absent as well as the right one present,
+    /// because the two arms differ by one predicate and a mix-up passes any
+    /// test that checks only for a non-empty answer.
+    #[test]
+    fn a_repository_with_no_gguf_file_at_all_says_that_rather_than_naming_projectors() {
+        let fit = repository_fit(
+            "o/r",
+            RepositoryProbe {
+                quants: Vec::new(),
+                projectors: 0,
+            },
+            &request(),
+            &host(24.0),
+        );
+        let mut readiness = not_curated("o/r");
+        apply_repository_fit(&mut readiness, fit);
+        let evidence = readiness.evidence.join("\n");
+        assert!(
+            evidence.contains("`o/r` holds no GGUF file, so there is nothing to size"),
+            "a repository with no GGUF has to say so in as many words: {evidence}"
+        );
+        assert!(
+            !evidence.contains("multimodal projector (mmproj)"),
+            "there is no projector here, so the projector sentence may not be the one given: \
+             {evidence}"
+        );
+        assert!(
+            readiness.fix.is_none(),
+            "there is no quantization to name, so no step may be offered: {:?}",
+            readiness.fix
+        );
+    }
+
+    /// A repository answer's caveats are labelled `note:`, never `recipe
+    /// note:`, for the same reason a single estimate's are: no recipe was read.
+    ///
+    /// The label is chosen by `estimate.is_some() || quantizations.is_some()`
+    /// in `render_model_readiness_text`, and only the first half had an
+    /// assertion. A repository answer leaves `estimate` as `None` -- the
+    /// figures are on the rows -- so it is exactly the case the second half was
+    /// added for, and the case that would silently start crediting a recipe
+    /// that was never consulted if that half were dropped.
+    #[test]
+    fn a_repository_answers_caveats_are_labelled_as_the_figures_not_as_a_recipes() {
+        let mut readiness = not_curated("o/r");
+        attach_repository_fit(
+            &mut readiness,
+            &ContextRequest::default(),
+            &host(24.0),
+            &FakeRepository::new(RepositoryProbe {
+                quants: vec![read("m-Q4_K_M.gguf", 4 << 30)],
+                projectors: 0,
+            }),
+        );
+        assert!(
+            readiness.estimate.is_none() && readiness.quantizations.is_some(),
+            "premise: a repository answer carries rows and no single-file estimate"
+        );
+        assert!(
+            !readiness.warnings.is_empty(),
+            "premise: there has to be a warning for the label to be put on"
+        );
+        let text = crate::model_readiness::render_model_readiness_text(&readiness);
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("   note: these are estimates")),
+            "a repository's caveat is about its figures: {text}"
+        );
+        assert!(
+            !text.contains("recipe note"),
+            "no recipe was read for a bare repository, so none may be credited: {text}"
+        );
+    }
+
     /// A host that can hold none of them is told so in as many words: a table
     /// of "does not fit" rows with no summary reads like a list to pick from.
     #[test]
@@ -1357,6 +1501,172 @@ mod tests {
         assert!(
             evidence.contains("`o/r:QUANT` reads and sizes it on its own"),
             "and it is the row that keeps the remedy: {evidence}"
+        );
+    }
+
+    /// The same distinction as the test above, one level up: in the *plan*.
+    ///
+    /// The evidence tells a refused row and a read-but-unsizeable row apart
+    /// from a skipped one and says not to name either of the first two again.
+    /// The next step underneath used to take `quantizations.first()` whenever
+    /// nothing fit, which checks only that the row has a nameable reference --
+    /// so a repository whose smallest file is gated got the sentence "naming
+    /// one asks for the same file again and gives the same answer" and then a
+    /// command naming exactly that file.
+    ///
+    /// Both fixtures are built so the row that must not be named is the
+    /// smallest, which is the only position the old fallback ever chose, and so
+    /// that nothing fits -- the only branch that fallback was reached from.
+    #[test]
+    fn a_next_step_never_names_a_row_whose_own_evidence_says_not_to_ask_again() {
+        // (a) The smallest row is one the hub refused outright.
+        let mut refused = not_curated("o/r");
+        attach_repository_fit(
+            &mut refused,
+            &ContextRequest::default(),
+            &host(24.0),
+            &FakeRepository::new(RepositoryProbe {
+                quants: vec![
+                    unread("m-Q2_K.gguf", 1 << 30, NotProbed::Unreadable),
+                    // 40 GiB of weights against a 24 GiB card, so it is sized
+                    // and does not fit: the fallback is reached, not skipped.
+                    read("m-Q8_0.gguf", 40 << 30),
+                ],
+                projectors: 0,
+            }),
+        );
+        let fit = refused.quantizations.as_ref().expect("a repository fit");
+        assert_eq!(
+            (fit.fitting(), fit.unreadable(), fit.skipped()),
+            (0, 1, 0),
+            "premise: nothing fits, and the smallest row was reached and refused: {fit:?}"
+        );
+        let fix = refused.fix.as_ref().expect("a next step");
+        assert_eq!(
+            fix.verify, "rocm diagnose --model o/r:Q8_0",
+            "the step has to name the sized row, not the refused one the evidence just said \
+             answers identically"
+        );
+        assert!(
+            fix.summary
+                .contains("Q8_0 is the smallest this command could size"),
+            "and it may not call it the smallest in the repository, which the gated row is: {}",
+            fix.summary
+        );
+
+        // (b) The smallest row was read and still cannot be sized: one shard of
+        // a split model. Same conclusion, different reason, and the reason is
+        // the one `unreadable()` does not count -- so a fix that checked only
+        // for refusals would still name this row.
+        let mut shard_first = not_curated("o/r");
+        attach_repository_fit(
+            &mut shard_first,
+            &ContextRequest::default(),
+            &host(24.0),
+            &FakeRepository::new(RepositoryProbe {
+                quants: vec![
+                    read_shard("m-Q2_K.gguf", 1 << 30),
+                    read("m-Q8_0.gguf", 40 << 30),
+                ],
+                projectors: 0,
+            }),
+        );
+        let fit = shard_first
+            .quantizations
+            .as_ref()
+            .expect("a repository fit");
+        assert_eq!(
+            (fit.fitting(), fit.read(), fit.estimated(), fit.unreadable()),
+            (0, 2, 1, 0),
+            "premise: both rows were read, only one could be sized, and neither fits: {fit:?}"
+        );
+        let fix = shard_first.fix.as_ref().expect("a next step");
+        assert_eq!(
+            fix.verify, "rocm diagnose --model o/r:Q8_0",
+            "a shard is read and still unsizeable, so naming it repeats the same answer"
+        );
+    }
+
+    /// And where there is no row worth naming at all, there is no step at all.
+    ///
+    /// The counterpart to the test above: it proves the step moves to a better
+    /// row, this proves it is withheld rather than moved to a merely different
+    /// bad one. Every row here is one the evidence has told the user not to ask
+    /// about again, so any `Fix` naming any of them would be the same defect.
+    #[test]
+    fn a_repository_with_no_row_worth_naming_is_given_no_next_step() {
+        let mut readiness = not_curated("o/r");
+        attach_repository_fit(
+            &mut readiness,
+            &ContextRequest::default(),
+            &host(24.0),
+            &FakeRepository::new(RepositoryProbe {
+                quants: vec![
+                    unread("m-Q2_K.gguf", 1 << 30, NotProbed::Unreadable),
+                    read_shard("m-Q8_0.gguf", 40 << 30),
+                ],
+                projectors: 0,
+            }),
+        );
+        let fit = readiness.quantizations.as_ref().expect("a repository fit");
+        assert_eq!(
+            (fit.estimated(), fit.skipped()),
+            (0, 0),
+            "premise: nothing was sized and nothing was merely skipped: {fit:?}"
+        );
+        assert!(
+            readiness.fix.is_none(),
+            "neither row can be answered by naming it, so there is no honest step to give: {:?}",
+            readiness.fix
+        );
+        // The rows still carry their own reasons, so the answer is not empty --
+        // withholding the step is not withholding the diagnosis.
+        let evidence = readiness.evidence.join("\n");
+        assert!(
+            evidence.contains("1 of the 2 was reached and could not be read")
+                && evidence.contains("1 of the 2 was read but could not be sized"),
+            "each row's own reason is what is left to act on: {evidence}"
+        );
+    }
+
+    /// A row the command never read keeps the "name it" step, because that run
+    /// genuinely answers: a fresh budget, outside the cap.
+    ///
+    /// Without this the fix for the two tests above could be "never name an
+    /// unsized row", which would delete a step that works. The wording differs
+    /// too, and deliberately: there is no total yet, so there are no parts
+    /// behind one to ask for.
+    #[test]
+    fn a_repository_whose_only_unsized_row_was_skipped_still_names_it() {
+        let mut readiness = not_curated("o/r");
+        attach_repository_fit(
+            &mut readiness,
+            &ContextRequest::default(),
+            &host(24.0),
+            &FakeRepository::new(RepositoryProbe {
+                quants: vec![
+                    unread("m-Q2_K.gguf", 1 << 30, NotProbed::Unreadable),
+                    unread("m-Q6_K.gguf", 6 << 30, NotProbed::TooManyQuantizations),
+                ],
+                projectors: 0,
+            }),
+        );
+        let fit = readiness.quantizations.as_ref().expect("a repository fit");
+        assert_eq!(
+            (fit.estimated(), fit.unreadable(), fit.skipped()),
+            (0, 1, 1),
+            "premise: nothing sized, one refused, one skipped by the cap: {fit:?}"
+        );
+        let fix = readiness.fix.as_ref().expect("a next step");
+        assert_eq!(
+            fix.verify, "rocm diagnose --model o/r:Q6_K",
+            "the skipped row is the one a second run would actually read"
+        );
+        assert_eq!(
+            fix.summary,
+            "ask about one quantization by name to have its header read and sized (Q6_K is the \
+             smallest this command did not read)",
+            "a skipped row has no total, so the step may not offer the parts behind one"
         );
     }
 

@@ -3373,7 +3373,29 @@ mod tests {
             probe.quants
         );
         for quant in &probe.quants {
-            if !fetched.contains(&quant.file) {
+            if fetched.contains(&quant.file) {
+                // The other half, and the one that discriminates. This hub
+                // answers every request it is given -- slowly, never with a
+                // refusal -- so a row it did serve may not come back blaming
+                // the file. `Unreadable` here would mean the clock running out
+                // mid-request had been classified as the hub saying no, which
+                // is the misreading the row's whole purpose is to avoid: it
+                // sends the user to fix a file that is fine. A loop that
+                // checked only the unfetched rows never reached a row that had
+                // been through the classifier at all.
+                assert!(
+                    !matches!(
+                        quant.outcome,
+                        QuantProbeOutcome::NotRead {
+                            reason: NotProbed::Unreadable,
+                            ..
+                        }
+                    ),
+                    "`{}` was fetched from a hub that answers everything, so running out of \
+                     time may not be reported as the file being unreadable: {quant:?}",
+                    quant.file
+                );
+            } else {
                 assert!(
                     matches!(
                         quant.outcome,
