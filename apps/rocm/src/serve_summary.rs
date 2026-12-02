@@ -131,15 +131,16 @@ impl SmokeOutcome {
 const SMOKE_FAILURE_MAX_CHARS: usize = 200;
 
 /// Reduces an error message to one printable line. On the smoke-test path the
-/// engine-controlled text in it is the HTTP status line, reason phrase included
-/// (the local provider reports `local provider returned {status_line}`, not the
-/// response body), and the chunk-size line it quotes when a chunked body is
-/// malformed (`invalid local provider chunk size`), so it is untrusted. Terminal
-/// escape sequences and any control or Unicode format character (a bidi override,
-/// a zero-width mark) are dropped, line breaks and runs of whitespace become a
-/// single space, backticks become apostrophes (the note quotes its own command in
-/// backticks, and the reason must not add a second one), and the result is
-/// length-capped.
+/// engine-controlled text in it is the HTTP status line, reason phrase included,
+/// the refusal body the local provider now reports after it (`local provider
+/// returned {status_line}: {body}`, ROCMAI-1407), and the chunk-size line it
+/// quotes when a chunked body is malformed (`invalid local provider chunk
+/// size`), so it is untrusted. Terminal escape sequences and any control or
+/// Unicode format character (a bidi override, a zero-width mark) are dropped,
+/// line breaks and runs of whitespace become a single space, backticks become
+/// apostrophes (the note quotes its own command in backticks, and the reason
+/// must not add a second one), and the result is length-capped — which is what
+/// makes a refusal body read straight off the socket safe to show here.
 fn one_line_reason(raw: &str) -> String {
     // The escape scanner, not this function, decides where a line break falls:
     // turning breaks into spaces first would let a cut-off escape sequence take

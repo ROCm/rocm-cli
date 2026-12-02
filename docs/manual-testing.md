@@ -2610,6 +2610,19 @@ Expected result:
   — and `rocm-cli.log` should still carry the provider's own body with
   `exceed_context_size_error` in it.
 
+- The one-shot CLI reads the same way against the same endpoint:
+
+  ```bash
+  rocm chat --prompt "which LLMs can this machine support"
+  ```
+
+  `Error:` should be followed by that same sentence and nothing else — not
+  `local provider returned HTTP/1.1 400 Bad Request`, and not the engine's JSON
+  body. A refusal with no actionable cause is left as the engine wrote it and
+  reads as `local provider returned <status line>: <the engine's body>`; the
+  body is the part that used to be dropped, so whatever an endpoint refuses
+  with here, the status line must never be the whole message.
+
 - To see the context chosen on an integrated GPU (a Ryzen 4000/5000 laptop on
   Windows, whose Vega iGPU has no ROCm build, is the case it was written for),
   serve the built-in assistant (`rocm serve Qwen3-4B-Instruct-2507-GGUF`) and
