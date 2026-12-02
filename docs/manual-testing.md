@@ -1956,8 +1956,10 @@ Expected result (Linux or WSL2):
 - The second, which never names vLLM, does not report it.
 - The third is the same text with `--engine vllm`, which says it is vLLM's, and
   reports it as the first does.
-- The fourth prints the plan, which is one `rocm serve ... --gpu-memory-utilization 0.3`
-  line, and exits 0 without changing anything or starting a server.
+- The fourth prints the plan, whose `Commands:` block is a comment line
+  (`$ # Reserve a smaller share of GPU memory for the KV cache:`) followed by
+  `$ rocm serve <model> --engine vllm --gpu-memory-utilization 0.3`, and exits 0
+  without changing anything or starting a server.
 
 ### 6d. The tensorizer upgrade on Python 3.14
 
