@@ -335,12 +335,55 @@ const SERVE_PORT: u16 = 11435;
 /// too before serving.
 const ASSISTANT_PORT: u16 = 8001;
 
+/// Wait for loopback `port` to be both unanswered and bindable, killing the
+/// listeners on `kill_ports` between polls. `None` once it is usable, else a note
+/// naming what was wrong and who holds the port.
+///
+/// Waits longer than Linux's 60 s TIME_WAIT. Observed locally with `lemond`
+/// 2026.44.1 and 2026.45.3: after a request it closed first and a SIGKILL,
+/// `ss -tan` showed a TIME-WAIT socket on the port with no process behind
+/// it, connects were refused (so a connect-only check called the port
+/// free), `bind` failed with EADDRINUSE even with SO_REUSEADDR, and
+/// `fuser`/`lsof` listed nothing. The likely mechanism, not checked in
+/// `lemond` itself, is that the TIME_WAIT bucket inherits the dead
+/// listener's lack of SO_REUSEADDR. A refused connect alone proves only that
+/// nothing listens, so require a successful bind as well.
+async fn wait_for_port_usable_killing(port: u16, kill_ports: &[u16]) -> Option<String> {
+    e2e_cucumber::serve_log::wait_for_port_usable(
+        port,
+        Duration::from_secs(90),
+        Duration::from_secs(2),
+        || async {
+            // TcpStream connect succeeds only while something listens.
+            let refused = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err();
+            (refused, e2e_cucumber::serve_log::port_is_bindable(port))
+        },
+        || kill_listeners(kill_ports),
+    )
+    .await
+}
+
+/// Kill the listeners on each of `ports` (bounded and off the async worker, see
+/// [`e2e_cucumber::serve_log::kill_listeners_on_port_async`]), printing a note
+/// for any kill that could not run or had to be cut off.
+async fn kill_listeners(ports: &[u16]) {
+    for &port in ports {
+        if let Some(note) = e2e_cucumber::serve_log::kill_listeners_on_port_async(port).await {
+            eprintln!("listener kill for port {port}: {note}");
+        }
+    }
+}
+
 /// Best-effort: ensure the shared serve port is free before starting a new
 /// serve, so a leaked server from a prior scenario can't linger on the GPU.
-/// Polls until nothing answers on the port (bounded), killing any listener.
+/// Polls until nothing answers on the port and a loopback `bind` on it succeeds
+/// (bounded), killing any listener.
 ///
 /// Returns a one-line description of the device state the next serve starts on
-/// (see [`wait_for_free_vram`]). Callers that only need the reset can ignore it;
+/// (see [`wait_for_free_vram`]), followed by a note naming the port's holder when
+/// the port never became usable. Callers that only need the reset can ignore it;
 /// a serve that then fails to become ready reports it, because "the previous
 /// engine had not released the GPU yet" is otherwise invisible in the log.
 async fn ensure_serve_port_free() -> String {
@@ -354,20 +397,10 @@ async fn ensure_serve_port_free() -> String {
     // server too. Best-effort; then wait for the socket to actually close.
     // Also kill the CLI's auto-started lemonade assistant — it hogs a GPU core on
     // Vulkan (EAI-7052) and starves the vLLM serve under test; no scenario needs it.
-    kill_listeners_on_port(SERVE_PORT);
-    kill_listeners_on_port(ASSISTANT_PORT);
-    let deadline = Instant::now() + Duration::from_mins(1);
-    loop {
-        // TcpStream connect succeeds only while something holds the port.
-        let free = tokio::net::TcpStream::connect(("127.0.0.1", SERVE_PORT))
-            .await
-            .is_err();
-        if free || Instant::now() >= deadline {
-            break;
-        }
-        kill_listeners_on_port(SERVE_PORT);
-        kill_listeners_on_port(ASSISTANT_PORT);
-        tokio::time::sleep(Duration::from_secs(2)).await;
+    kill_listeners(&[SERVE_PORT, ASSISTANT_PORT]).await;
+    let port_note = wait_for_port_usable_killing(SERVE_PORT, &[SERVE_PORT, ASSISTANT_PORT]).await;
+    if let Some(note) = &port_note {
+        eprintln!("{note}");
     }
     // The port closing does NOT mean the prior serve's VRAM is back: a killed
     // vLLM releases ~tens of GiB of device memory only as the process fully
@@ -378,7 +411,11 @@ async fn ensure_serve_port_free() -> String {
     // request, so the next serve dies with "Free memory ... less than desired GPU
     // memory utilization" (engine core init failed). Wait for the device to
     // actually drain before returning.
-    wait_for_free_vram().await
+    let device_state = wait_for_free_vram().await;
+    match port_note {
+        None => device_state,
+        Some(note) => format!("{device_state}\n{note}"),
+    }
 }
 
 /// How long to wait for a stopped engine to hand its device memory back.
@@ -488,37 +525,6 @@ fn vram_pool(deadline: Instant) -> Probe<Pool> {
     amd_smi().or_else(rocm_smi)
 }
 
-/// Kill whatever process is listening on `port`. Best-effort and
-/// platform-specific; failures are ignored (the caller only needs the port
-/// eventually free, verified by polling).
-fn kill_listeners_on_port(port: u16) {
-    use std::process::Command;
-    #[cfg(unix)]
-    {
-        // `fuser -k <port>/tcp` kills listeners; fall back to lsof→kill if absent.
-        let _ = Command::new("bash")
-            .arg("-c")
-            .arg(format!(
-                "fuser -k {port}/tcp 2>/dev/null || \
-                 (for p in $(lsof -t -iTCP:{port} -sTCP:LISTEN 2>/dev/null); do kill -9 \"$p\"; done)"
-            ))
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Get-NetTCPConnection -LocalPort {port} -State Listen -EA SilentlyContinue | \
-                     ForEach-Object {{ Stop-Process -Id $_.OwningProcess -Force -EA SilentlyContinue }}"
-                ),
-            ])
-            .status();
-    }
-}
-
 // ── Given ──────────────────────────────────────────────────────────
 
 #[given("a model is being served on the default port")]
@@ -542,12 +548,13 @@ async fn occupy_default_serve_port(world: &mut E2eWorld) {
     let _ = ensure_serve_port_free().await;
     // A stale listener from a prior scenario (not just an unrelated process)
     // is the realistic way this probe finds the next port taken; clear it the
-    // same way `ensure_serve_port_free` clears the default port instead of
-    // panicking the whole run over leftover state.
-    kill_listeners_on_port(SERVE_PORT + 1);
-    let next = std::net::TcpListener::bind(("127.0.0.1", SERVE_PORT + 1))
-        .expect("the next automatic port must be free before this scenario starts");
-    drop(next);
+    // same way `ensure_serve_port_free` clears the default port (kill, then wait
+    // for a successful bind, which also rides out a lingering TIME_WAIT socket)
+    // instead of panicking the whole run over leftover state.
+    kill_listeners(&[SERVE_PORT + 1]).await;
+    if let Some(note) = wait_for_port_usable_killing(SERVE_PORT + 1, &[SERVE_PORT + 1]).await {
+        panic!("the next automatic port must be free before this scenario starts: {note}");
+    }
     world.automatic_port_guard = Some(
         std::net::TcpListener::bind(("127.0.0.1", SERVE_PORT))
             .expect("failed to occupy the default serve port"),
