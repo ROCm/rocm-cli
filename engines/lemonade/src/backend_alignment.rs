@@ -839,7 +839,34 @@ fn release_ships_asset(releases: &Value, tag: &str, asset: &str) -> Option<bool>
 /// have a matching-ROCm-version asset, which is the whole reason Tier 2 exists),
 /// and whether `pinned_tag` itself does.
 fn llamacpp_builds_for(rocm_version: &str, pinned_tag: Option<&str>) -> Result<LlamacppBuilds> {
-    llamacpp_builds_via(rocm_version, pinned_tag, fetch_github_json)
+    llamacpp_builds_unless_hooked(
+        rocm_version,
+        pinned_tag,
+        alignment_target_is_hooked(),
+        fetch_github_json,
+    )
+}
+
+/// [`llamacpp_builds_for`] with the GitHub fetch injected and the e2e target hook
+/// resolved by the caller, so a test reaches both without the network or the
+/// process environment.
+///
+/// When `hooked`, the lookup reports that it cannot vouch, which is what it does for
+/// a rate limit or an offline host: [`align_llamacpp_backend_to_version`] then
+/// attempts its tiers as it did before the lookup existed. A black-box scenario that
+/// names a ROCm version no build ships (`runtime-33`) needs that attempt to fail so
+/// the failure is recorded; an honest lookup shows that no build ships the version,
+/// so alignment is skipped with no attempt, no revert and no record.
+fn llamacpp_builds_unless_hooked(
+    rocm_version: &str,
+    pinned_tag: Option<&str>,
+    hooked: bool,
+    fetch: impl FnMut(&str) -> Result<Option<Value>>,
+) -> Result<LlamacppBuilds> {
+    if hooked {
+        anyhow::bail!("skipped, because the e2e test hook that names the alignment target is set");
+    }
+    llamacpp_builds_via(rocm_version, pinned_tag, fetch)
 }
 
 /// GET `url` from the GitHub API and parse the body as JSON; `None` for a 404.
@@ -978,9 +1005,23 @@ fn active_rocm_sdk_version_for_alignment(paths: &AppPaths) -> Result<Option<Stri
 }
 
 /// Test-only override of the ROCm version [`active_rocm_sdk_version_for_alignment`]
-/// reports.
+/// reports. Setting it also stops the release lookup from answering; see
+/// [`alignment_target_is_hooked`].
 #[cfg(feature = "e2e-test-hooks")]
 const ALIGNMENT_TARGET_TEST_ENV: &str = "ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION";
+
+/// Whether the e2e target override is set, which also stops the release lookup
+/// from vouching that no build ships the target; see [`llamacpp_builds_unless_hooked`].
+/// Always `false` in a build without `rocm/e2e-test-hooks`.
+#[cfg(feature = "e2e-test-hooks")]
+fn alignment_target_is_hooked() -> bool {
+    std::env::var_os(ALIGNMENT_TARGET_TEST_ENV).is_some()
+}
+
+#[cfg(not(feature = "e2e-test-hooks"))]
+const fn alignment_target_is_hooked() -> bool {
+    false
+}
 
 /// Whether `version` is a plain `major.minor.patch` string with no build/date suffix
 /// (e.g. `10.0.0`, not `7.14.0a20260601`).
@@ -2922,6 +2963,100 @@ mod tests {
 
             assert_eq!(result.unwrap(), Some("10.2.0".to_owned()));
             assert_eq!(labels, ["its pinned llama.cpp build"]);
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// The GitHub answers for a ROCm version no build ships: the listing carries no
+    /// archive for it, and the pinned build's release lacks it too (404 by tag).
+    fn github_with_no_build_for_the_target(url: &str) -> Result<Option<Value>> {
+        if url.contains("/releases/tags/") {
+            Ok(None)
+        } else {
+            Ok(Some(llamacpp_releases_fixture()))
+        }
+    }
+
+    #[test]
+    fn the_e2e_target_hook_makes_the_lookup_decline_without_asking_github() {
+        let error = llamacpp_builds_unless_hooked("7.99.0", Some("b11580"), true, |url| {
+            panic!("the hooked lookup asked GitHub for {url}")
+        })
+        .err()
+        .expect("a hooked lookup must not vouch for anything");
+
+        assert!(
+            format!("{error:#}").contains("e2e test hook"),
+            "the warning alignment prints must name why the lookup was skipped: {error:#}"
+        );
+    }
+
+    #[test]
+    fn without_the_hook_the_lookup_still_reads_the_listing() {
+        let builds = llamacpp_builds_unless_hooked(
+            "7.99.0",
+            Some("b11580"),
+            false,
+            github_with_no_build_for_the_target,
+        )
+        .expect("an unhooked lookup reads the listing");
+
+        assert!(builds.newest_with_asset.is_err(), "no build ships 7.99.0");
+        assert_eq!(builds.pinned_build_ships_asset, Some(false));
+    }
+
+    #[test]
+    fn a_version_no_build_ships_fails_and_is_recorded_only_when_the_lookup_is_hooked() {
+        // runtime-33 names ROCm 7.99.0 and needs the alignment to fail so the next
+        // install has a failure to remember. Once the lookup could tell that no
+        // build ships a version (issue 1158), the unhooked path skips the alignment
+        // without an attempt, a revert or a record, and the scenario's first install
+        // no longer printed "could not align". The hook has to keep that lookup
+        // from vouching.
+        for (hooked, attempts, installs, recorded) in
+            [(false, 0, vec![false], false), (true, 1, vec![true], true)]
+        {
+            let dir = scratch_dir("align-hooked-target");
+            let path = dir.join("backend_versions.json");
+            write_backend_versions_fixture(&path, "10.1.0", "b11580");
+            let mut manifest = test_manifest(dir.clone());
+            let mut attempted = 0;
+            let mut fallback_installs = Vec::new();
+
+            let result = align_llamacpp_backend_to_version(
+                &mut manifest,
+                &path,
+                "7.99.0",
+                "10.1.0",
+                false,
+                |_manifest, _target, _force_reinstall, _label| {
+                    attempted += 1;
+                    false
+                },
+                |_manifest, force_reinstall| {
+                    fallback_installs.push(force_reinstall);
+                    Ok(())
+                },
+                |target, pinned| {
+                    llamacpp_builds_unless_hooked(
+                        target,
+                        pinned,
+                        hooked,
+                        github_with_no_build_for_the_target,
+                    )
+                },
+                || SystemTime::UNIX_EPOCH,
+                &mut |_| {},
+            );
+
+            assert_eq!(result.unwrap(), None, "hooked: {hooked}");
+            assert_eq!(attempted, attempts, "alignment attempts, hooked: {hooked}");
+            assert_eq!(fallback_installs, installs, "installs, hooked: {hooked}");
+            assert_eq!(
+                crate::alignment_record::alignment_failure_path(&dir).is_file(),
+                recorded,
+                "the failure record, hooked: {hooked}"
+            );
             fs::remove_dir_all(&dir).ok();
         }
     }

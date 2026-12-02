@@ -597,7 +597,10 @@ Linux with a GPU Lemonade runs its ROCm backend on, and an active managed ROCm
 SDK): build with `cargo build -p rocm --features rocm/e2e-test-hooks`, set
 `ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION=7.99.0` (a ROCm version Lemonade
 publishes no backend for), and run `rocm engines install lemonade --reinstall`,
-then `rocm engines install lemonade`. Expected result:
+then `rocm engines install lemonade`. The variable also stops the release lookup
+from answering, so the first install attempts the alignment instead of skipping it
+as it does for a version the lookup shows no build ships; it prints a `Warning:
+could not look up a llama.cpp build` line first. Expected result:
 
 - The first install prints `Warning: could not align Lemonade's ROCm backend to
   7.99.0; reverting to the default pinned version.`, exits 0, and leaves

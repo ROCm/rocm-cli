@@ -3492,7 +3492,13 @@ steps' copy of the record's file name, so the two cannot drift. The scenario
 runs the two installs for real on the `@nightly @requires-gpu` Lemonade lanes
 (not under WSL2); it targets ROCm 7.99.0 through
 `ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION`, compiled only into the
-`rocm/e2e-test-hooks` build.
+`rocm/e2e-test-hooks` build. The same variable also makes the release lookup
+decline to answer, as it does when GitHub cannot be reached: an honest lookup
+finds that no build ships 7.99.0 and skips the alignment with no attempt and no
+record, so the scenario would have no failure to remember
+(`a_version_no_build_ships_fails_and_is_recorded_only_when_the_lookup_is_hooked`
+in [backend_alignment.rs](../engines/lemonade/src/backend_alignment.rs) pins
+both outcomes).
 
 vLLM endpoint-key coverage: `VLLM_API_KEY` on its own makes vLLM check the key
 only under a fixed set of path prefixes (`/v1` and a few others), while the
@@ -3570,6 +3576,9 @@ cargo test -p rocm-engine-lemonade llamacpp_backend::tests::a_field_wider
 cargo test -p rocm-engine-lemonade backend_alignment::tests::tier2
 cargo test -p rocm-engine-lemonade backend_alignment::tests::align_falls_through_to_tier2
 cargo test -p rocm-engine-lemonade backend_alignment::tests::align_downloads_nothing
+cargo test -p rocm-engine-lemonade backend_alignment::tests::the_e2e_target_hook
+cargo test -p rocm-engine-lemonade backend_alignment::tests::without_the_hook
+cargo test -p rocm-engine-lemonade backend_alignment::tests::a_version_no_build_ships
 cargo test -p rocm-engine-lemonade backend_alignment::tests::align_goes_straight_to_tier2
 cargo test -p rocm-engine-lemonade backend_alignment::tests::release_ships_asset
 cargo test -p rocm-engine-lemonade backend_alignment::tests::llamacpp_asset_name

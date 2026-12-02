@@ -744,7 +744,10 @@ Feature: Runtime configuration
   # Technical details: the version the alignment targets is overridden to
   # 7.99.0 through the `rocm/e2e-test-hooks` variable
   # ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION, so every tier fails on every lane
-  # without planting a runtime in the shared runtime tree. The Given's reinstall
+  # without planting a runtime in the shared runtime tree. The same variable stops
+  # the engine's lookup of which llama.cpp builds ship an archive from answering:
+  # an honest lookup finds that none ships 7.99.0 and skips the alignment, so no
+  # tier would fail and nothing would be recorded. The Given's reinstall
   # starts from a clean runtime tree; that `--reinstall` removes the record, as
   # the notice says, is unit-tested by
   # `reinstall_removes_the_record_of_a_failed_alignment` in
