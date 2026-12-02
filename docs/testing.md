@@ -2889,11 +2889,34 @@ with an `exceed_context_size_error` body, and requires the transcript to name
 the window and what counts toward it while showing none of the provider's wire
 detail. The unit tests beside the message fabricate that body, so nothing
 otherwise held the tab to reaching the rewrite against an endpoint that
-returns one:
+returns one.
+
+The one-shot CLI reaches the same rewrite through `explain_chat_error` in
+[providers.rs](../apps/rocm/src/providers.rs), and before that the local
+transport has to carry the engine's body at all:
+`a_local_context_overflow_is_explained_in_plain_language_not_as_a_status_line`
+drives `provider_chat` against a loopback server that refuses with that same
+body and pins the whole error to the sentence, and
+`a_local_refusal_that_is_not_a_context_overflow_still_shows_the_engines_own_words`
+pins the other half, that an unrewritten refusal keeps the status line *and*
+the body. Both of those drive the buffered `provider_chat`;
+`a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained`
+drives `provider_stream_chat_with_callback`, which reads its refusal body off
+the socket through a separate reader
+([local_http.rs](../apps/rocm/src/providers/local_http.rs)) and so can regress
+on its own — it is what `rocm chat` without `--prompt` and the serve summary's
+smoke test both use. Its third case refuses with whitespace only, pinning the
+bare status line against a trailing `:` that would read as a reason cut off.
+The rewrite itself lives in
+[chat_error.rs](../crates/rocm-dash-core/src/chat_error.rs), one copy for both
+front ends:
 
 ```bash
 cargo xtask e2e -- -n "chat-24"
 cargo test -p rocm-dash-tui --lib chat_runtime
+cargo test -p rocm-dash-core --lib chat_error
+cargo test -p rocm --bin rocm providers::tests::a_local_
+cargo test -p rocm --bin rocm providers::tests::a_streamed_refusal
 ```
 
 Log browser smoke:

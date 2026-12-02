@@ -163,7 +163,9 @@ pub(crate) fn provider_chat(
     request: &ChatRequest,
 ) -> Result<ChatResponse> {
     ensure_provider_prompt_enabled(paths, provider)?;
-    let response = provider_adapter(paths, provider)?.chat(request)?;
+    let response = provider_adapter(paths, provider)?
+        .chat(request)
+        .map_err(explain_chat_error)?;
     append_provider_audit_event(
         paths,
         provider,
@@ -198,8 +200,9 @@ pub(crate) fn provider_stream_chat_with_callback(
     on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<()>,
 ) -> Result<()> {
     ensure_provider_prompt_enabled(paths, provider)?;
-    let summary =
-        provider_adapter(paths, provider)?.stream_chat_with_callback(request, on_event)?;
+    let summary = provider_adapter(paths, provider)?
+        .stream_chat_with_callback(request, on_event)
+        .map_err(explain_chat_error)?;
     append_provider_audit_event(
         paths,
         provider,
@@ -210,6 +213,30 @@ pub(crate) fn provider_stream_chat_with_callback(
             request.messages.len()
         ),
     )
+}
+
+/// Rewrite a provider's context-overflow refusal into plain language, and
+/// leave every other error exactly as the transport reported it.
+///
+/// The rewrite belongs here, not in the transport: `local_http.rs` and
+/// `post_json_with_headers` report what the server said, the way
+/// `rocm-core`'s `net.rs` states as its policy for `http_post_json_with_auth`,
+/// and these two funnels are the one seam every CLI chat caller passes through
+/// (`chat/turn.rs`, `serve_summary.rs`, `freeform_planner.rs`). One rewrite
+/// here therefore covers them all, and covers the remote providers for free,
+/// since `post_json_with_headers` already includes the body (ROCMAI-1407).
+///
+/// The `warn!` mirrors `chat_error_message` in the dashboard's
+/// `app/chat_runtime.rs`, so on both front ends the raw body still reaches
+/// `rocm-cli.log` even though the user no longer sees it.
+fn explain_chat_error(error: anyhow::Error) -> anyhow::Error {
+    match rocm_dash_core::chat_error::context_overflow_message(&error.to_string()) {
+        Some(message) => {
+            tracing::warn!(error = %error, "chat request exceeded the model's context");
+            anyhow::anyhow!("{message}")
+        }
+        None => error,
+    }
 }
 
 fn ensure_provider_prompt_enabled(paths: &AppPaths, provider: &str) -> Result<()> {
@@ -989,6 +1016,261 @@ mod tests {
         assert_eq!(audit.category, "provider");
         assert_eq!(audit.actor, "provider:local");
         assert_eq!(audit.action, "chat");
+        Ok(())
+    }
+
+    /// The refusal a llama.cpp-backed server sends when a request does not fit
+    /// the window it was served with. Three copies of this body exist and must
+    /// stay in step: this one, the mock's
+    /// `start_refusing_as_context_overflow` in
+    /// `tests/e2e-cucumber/src/mock_server.rs`, and the `CONTEXT_OVERFLOW_ERROR`
+    /// the unit tests fabricate in `crates/rocm-dash-core/src/chat_error.rs`
+    /// and `crates/rocm-dash-tui/src/app/chat_runtime.rs`.
+    const LOCAL_CONTEXT_OVERFLOW_BODY: &str = r#"{"error":{"code":400,"message":"request (53820 tokens) exceeds the available context size (32768 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":53820,"n_ctx":32768}}"#;
+
+    /// A refusal the user can act on reaches the one-shot CLI as a sentence,
+    /// not as the status line the transport saw. `rocm chat --prompt` used to
+    /// print `local provider returned HTTP/1.1 400 Bad Request` and drop the
+    /// body that said why, while the dashboard's Chat tab explained the same
+    /// refusal properly (ROCMAI-1407).
+    #[test]
+    fn a_local_context_overflow_is_explained_in_plain_language_not_as_a_status_line() -> Result<()>
+    {
+        let (root, paths) = temp_app_paths("local-provider-context-overflow");
+        paths.ensure()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let server = spawn_local_provider_test_server(
+            listener,
+            "Qwen/Qwen3.5",
+            move |stream, _request| {
+                let body = LOCAL_CONTEXT_OVERFLOW_BODY;
+                write!(
+                    stream,
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )?;
+                Ok(())
+            },
+        );
+
+        let mut ready = ManagedServiceRecord::new(
+            &paths,
+            "svc-ready",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            port,
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        ready.status = "ready".to_owned();
+        // Without the latch the readiness check sends its own completion,
+        // which this stub would answer with the refusal meant for the turn.
+        ready.inference_verified_at_unix_ms = Some(1);
+        ready.write()?;
+
+        let error = provider_chat(
+            &paths,
+            "local",
+            &ChatRequest {
+                model: Some("Qwen/Qwen3.5".to_owned()),
+                messages: vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hello".to_owned(),
+                }],
+                max_tokens: Some(16),
+                rocm_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("a 400 must fail the turn");
+        server.join().expect("server thread should not panic")?;
+        fs::remove_dir_all(root).ok();
+
+        // The whole error, not a prefix of it: the plain-language sentence is
+        // all the user gets, so anything else here would be a second copy of
+        // the wire detail the rewrite exists to remove.
+        assert_eq!(
+            error.to_string(),
+            "This request is larger than the model's context window (53,820 of 32,768 tokens). \
+             The assistant's built-in instructions and any long ROCm check result both count \
+             toward it. Try a more specific question, or use a model served with a larger context."
+        );
+        for noise in ["HTTP/1.1", "400", "exceed_context_size_error", "n_ctx"] {
+            assert!(
+                !error.to_string().contains(noise),
+                "`{noise}` leaked: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The generic half of the same contract: a refusal with no cause the user
+    /// can act on is not rewritten, and the engine's own words now travel with
+    /// the status line instead of being discarded (ROCMAI-1407).
+    #[test]
+    fn a_local_refusal_that_is_not_a_context_overflow_still_shows_the_engines_own_words()
+    -> Result<()> {
+        let (root, paths) = temp_app_paths("local-provider-plain-refusal");
+        paths.ensure()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let server = spawn_local_provider_test_server(
+            listener,
+            "Qwen/Qwen3.5",
+            move |stream, _request| {
+                let body = r#"{"error":{"message":"model not loaded"}}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )?;
+                Ok(())
+            },
+        );
+
+        let mut ready = ManagedServiceRecord::new(
+            &paths,
+            "svc-ready",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            port,
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        ready.status = "ready".to_owned();
+        ready.inference_verified_at_unix_ms = Some(1);
+        ready.write()?;
+
+        let error = provider_chat(
+            &paths,
+            "local",
+            &ChatRequest {
+                model: Some("Qwen/Qwen3.5".to_owned()),
+                messages: vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hello".to_owned(),
+                }],
+                max_tokens: Some(16),
+                rocm_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("a 400 must fail the turn");
+        server.join().expect("server thread should not panic")?;
+        fs::remove_dir_all(root).ok();
+
+        let error = error.to_string();
+        assert!(
+            error.contains("local provider returned HTTP/1.1 400 Bad Request"),
+            "the status line must survive: {error}"
+        );
+        assert!(
+            error.contains("model not loaded"),
+            "the engine's own body must survive: {error}"
+        );
+        Ok(())
+    }
+
+    /// The streamed path (`rocm chat` without `--prompt`, the serve summary's
+    /// smoke test) reads its refusal body off the socket itself, apart from the
+    /// buffered path above. A refusal there must carry the same words: the
+    /// overflow is explained, any other refusal keeps the engine's own body
+    /// (ROCMAI-1407). An engine that refuses with a body of only whitespace has
+    /// said nothing, so the refusal is the bare status line: a trailing `:` or
+    /// space would read as though a reason had been cut off.
+    #[test]
+    fn a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained() -> Result<()> {
+        let streamed_refusal = |reply_body: &'static str| -> Result<String> {
+            let (root, paths) = temp_app_paths("local-provider-streamed-refusal");
+            paths.ensure()?;
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let server = spawn_local_provider_test_server(
+                listener,
+                "Qwen/Qwen3.5",
+                move |stream, _request| {
+                    write!(
+                        stream,
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply_body.len(),
+                        reply_body
+                    )?;
+                    Ok(())
+                },
+            );
+            let mut ready = ManagedServiceRecord::new(
+                &paths,
+                "svc-ready",
+                "vllm",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            ready.status = "ready".to_owned();
+            ready.inference_verified_at_unix_ms = Some(1);
+            ready.write()?;
+
+            let error = provider_stream_chat_with_callback(
+                &paths,
+                "local",
+                &ChatRequest {
+                    model: Some("Qwen/Qwen3.5".to_owned()),
+                    messages: vec![ChatMessage {
+                        role: "user".to_owned(),
+                        content: "hello".to_owned(),
+                    }],
+                    max_tokens: Some(16),
+                    rocm_tools: false,
+                    ..Default::default()
+                },
+                &mut |_event| Ok(()),
+            )
+            .expect_err("a 400 must fail the turn");
+            server.join().expect("server thread should not panic")?;
+            fs::remove_dir_all(root).ok();
+            Ok(error.to_string())
+        };
+
+        let overflow = streamed_refusal(LOCAL_CONTEXT_OVERFLOW_BODY)?;
+        assert!(
+            overflow.starts_with("This request is larger than the model's context window"),
+            "an overflow must be explained, not reported as a status line: {overflow}"
+        );
+        for noise in ["HTTP/1.1", "400", "exceed_context_size_error", "n_ctx"] {
+            assert!(!overflow.contains(noise), "`{noise}` leaked: {overflow}");
+        }
+
+        let plain = streamed_refusal(r#"{"error":{"message":"model not loaded"}}"#)?;
+        assert!(
+            plain.contains("local provider returned HTTP/1.1 400 Bad Request"),
+            "the status line must survive: {plain}"
+        );
+        assert!(
+            plain.contains("model not loaded"),
+            "the engine's own body must survive: {plain}"
+        );
+
+        let blank = streamed_refusal("  \n")?;
+        assert_eq!(blank, "local provider returned HTTP/1.1 400 Bad Request");
         Ok(())
     }
 
