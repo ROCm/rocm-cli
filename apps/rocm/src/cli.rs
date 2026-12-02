@@ -155,8 +155,11 @@ pub(crate) enum Command {
         /// Some failure modes belong to one engine, and the error it prints
         /// (a PyTorch out-of-memory error, for one) is the same text any other
         /// program could print. Without this, such an entry matches only a
-        /// line that names the engine itself. With it, every non-blank line of
-        /// the symptom is taken as that engine's, the symptom is used exactly
+        /// line that names the engine itself. With it, the entries that read
+        /// the engine stop looking for its name in the symptom: the
+        /// out-of-memory entry takes every non-blank line as that engine's,
+        /// and the GPU memory fault entry drops its requirement that the text
+        /// name vLLM. The symptom is used exactly
         /// as given (from a file, as read: one trailing line break removed),
         /// and the JSON diagnosis records both under `provenance` (exactly,
         /// once the JSON is decoded: on the wire `--json` is ASCII, with any

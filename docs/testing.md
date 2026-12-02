@@ -6258,6 +6258,22 @@ either is ignored. It carries only `@requires-os:linux`:
 cargo xtask e2e -- -n "dash-66"
 ```
 
+## Diagnose: vLLM GPU Memory Fault
+
+`fix-24-vllm-gpu-memory-fault` recognises the fault reported for the KV-cache
+fill on a unified-memory GPU under WSL2 (ROCm/rocm-cli issue 1132). It is
+keyword-only, so the scenarios drive `rocm diagnose --symptom` directly and need
+no GPU. `@id:diagnose-recognises-a-vllm-gpu-memory-fault` (diagnose-95) pastes
+the fault with vLLM's identity on neighbouring lines and asserts the entry clears
+the report's own threshold and that `rocm fix` prints its plan.
+`@id:diagnose-does-not-blame-vllm-for-another-programs-gpu-fault` (diagnose-96)
+pastes the same HSA error with no sign of vLLM and asserts it is not attributed
+to vLLM. `@id:diagnose-named-engine-claims-a-bare-gpu-memory-fault` (diagnose-97)
+pastes that same text and names vLLM with `--engine`, and asserts it is then
+recognised. Run them with
+`cargo xtask e2e -- -n 'diagnose-(95|96|97)'`. The by-hand check is
+[manual-testing.md](manual-testing.md#6c-bis-a-gpu-memory-fault-during-the-kv-cache-fill).
+
 ## The Serve Wizard Offers Only What This Host Can Serve
 
 The dash serve wizard used to list every catalogued model and every engine on
@@ -6319,7 +6335,9 @@ writing `vllm: ` into the user's text. The vLLM out-of-memory
 entry (`fix-16-vllm-oom`) only scores lines that name vLLM; with the engine
 named, every non-blank line of the symptom counts as vLLM's, as if `vllm` were
 written on each of them (a blank line is dropped, where a prefix would keep it;
-it scores nothing either way). No other entry reads the engine. The JSON
+it scores nothing either way). `fix-24-vllm-gpu-memory-fault` reads it too: naming
+vLLM stands in for the vLLM text that entry otherwise requires, so a bare GPU
+memory fault is recognised (diagnose-97). No other entry reads the engine. The JSON
 diagnosis records the engine and the symptom, verbatim once decoded, under
 `provenance`; without `--engine` the field is absent. The output is otherwise
 unchanged, except that non-ASCII text in `--json` is now written as `\uXXXX`
@@ -6347,13 +6365,14 @@ test runs `diagnose_with_engine` with an accented path, a box-drawing
 character and an emoji, and fails if the escaping is dropped.
 
 The text report (not `--json`) opens with a line naming the engine. Where an
-entry on the examined platform reads it, the line says every non-blank line of
-the symptom was read as that engine's; that is how it was read, not a claim
-that anything matched, so an unrelated or empty paste gets the same line and no
-vLLM cause. Where no entry on the examined platform reads that engine, the line
-says the flag
-changed nothing; that is native Windows today, and a platform the catalog does
-not cover. The answer comes from `reads_engine_here` in
+entry on the examined platform reads it, the line says the entries that read
+it took the symptom as that engine's without looking for the engine in it
+(`fix-16-vllm-oom` counts every non-blank line as vLLM's, and
+`fix-24-vllm-gpu-memory-fault` drops its requirement that the text name vLLM);
+that is how it was read, not a claim that anything matched, so an unrelated or
+empty paste gets the same line and no vLLM cause. Where no entry on the examined
+platform reads that engine, the line says the flag changed nothing; that is
+native Windows today, and a platform the catalog does not cover. The answer comes from `reads_engine_here` in
 [catalog.rs](../crates/rocm-core/src/diagnose/catalog.rs), which reads the same
 `CHECKERS` table and platform family the checks run from, so the line follows
 the catalog rather than a list of operating systems. The answer is not
