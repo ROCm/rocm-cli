@@ -1060,9 +1060,17 @@ fn append_model_fit_lines(
             }
             None => {
                 let _ = writeln!(output, "      gpu_fit: unknown");
+                // Pool-neutral on purpose, unlike the two branches above, which
+                // each have a measured figure in hand and so can say which kind
+                // it is. Reaching here means nothing was measured at all, so the
+                // renderer does not know whether this host has a card or an
+                // integrated GPU drawing on a pool it shares with the operating
+                // system. "aggregate GPU VRAM" named the dedicated shape of the
+                // very thing that could not be read -- the same claim-by-default
+                // the sibling branches were reworded to stop making.
                 let _ = writeln!(
                     output,
-                    "      reason: current telemetry has no aggregate GPU VRAM reading"
+                    "      reason: current telemetry has no GPU memory reading for this host"
                 );
                 // Not `/examine`: an `Examination` is a static host snapshot and
                 // carries no VRAM figure at all, so sending the user there for a
@@ -1732,10 +1740,28 @@ mod tests {
             None,
             "a model with no declared minimum must not be labelled against a host's memory"
         );
+        // Kept on purpose, and not branch coverage. `model_recipe_gpu_fit_label`
+        // reaches `recipe.min_gpu_mem_gb?` before it reads `is_shared_pool`, so
+        // against today's implementation this call cannot fail for a shared-pool
+        // reason and reads like a redundant repeat of the assertion above it.
+        // What it pins is the contract -- "no declared minimum claims no fit"
+        // has to hold whichever kind of figure the host offers -- and nothing
+        // else in the tree holds that. Measured, rather than argued: inserting
+        //
+        //     if recipe.min_gpu_mem_gb.is_none() && is_shared_pool {
+        //         return Some("fits this shared pool");
+        //     }
+        //
+        // above that `?` passes the whole `rocm` suite (2358 tests) with this
+        // assertion deleted, and fails here with it. The sibling test
+        // `a_row_says_whether_it_was_weighed_against_a_card_or_a_shared_pool`
+        // is not a substitute: every call in it uses a recipe that *does*
+        // declare a minimum, so it never reaches this case.
         assert_eq!(
             model_recipe_gpu_fit_label(undeclared, 0.25, true),
             None,
-            "nor against a shared pool, which is a figure in exactly the same way"
+            "nor against a shared pool: a recipe with no declared minimum has nothing to \
+             weigh, whichever kind of figure the host offers"
         );
     }
 
@@ -2038,6 +2064,20 @@ mod tests {
         assert!(rendered.contains("recommended_system_ram: 16 GiB"));
         assert!(rendered.contains("system_ram_fit: unknown"));
         assert!(rendered.contains("gpu_fit: unknown"));
+        // The unmeasured branch holds no figure, so it cannot know whether this
+        // host has a card or an integrated GPU drawing on a shared pool, and
+        // must not name either. Written as a literal rather than built from the
+        // production string, so rewording one side without the other fails here
+        // instead of silently agreeing with itself.
+        assert!(
+            rendered.contains("reason: current telemetry has no GPU memory reading for this host"),
+            "{rendered}"
+        );
+        // The retired claim, asserted absent beside it: `memory_label`'s
+        // "aggregate GPU VRAM" is reachable only from the two arms that do hold
+        // a figure, so on this host the phrase can only come back by way of this
+        // branch naming VRAM again.
+        assert!(!rendered.contains("aggregate GPU VRAM"), "{rendered}");
         // This branch is what a host whose VRAM could not be read reaches, and
         // its remediation must name a command that explains the gap rather than
         // the raw measurement this path already tried and got nothing from.
