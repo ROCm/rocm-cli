@@ -714,8 +714,9 @@ proptest! {
     ///
     /// This holds the matcher's normalization, not any table row: it compares
     /// two readings of one name, so it passes whether or not the name
-    /// resolves. The rows are held to
-    /// ground truth by `apu_answers_match_ground_truth` and the sweeps below.
+    /// resolves. The marketing-name rows are held to ground truth by
+    /// `examine_never_calls_a_known_apu_discrete` and
+    /// `every_known_apu_is_classified_as_an_apu`.
     #[test]
     fn classification_is_spelling_invariant((name, truth) in marketing_name_spelled_differently()) {
         let canonical = classify_amd_marketing_name(truth.0);

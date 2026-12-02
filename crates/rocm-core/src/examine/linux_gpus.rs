@@ -304,7 +304,7 @@ pub const TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_NOTHING: &str = "0000:c3:0
 ///
 /// | Path | Situation | `is_apu` |
 /// |---|---|---|
-/// | `lspci` scan | AMD row | from the name: `true` for an APU name or codename, else `false` |
+/// | `lspci` scan | AMD row | from the target the scan resolves, by device id when the device-id table knows it, else by name: `true` when that target is in an APU family, else `false` |
 /// | `lspci` scan | NVIDIA row | `false` |
 /// | KFD membership | node target replaces a non-empty scan guess | `gfx_is_apu_family(node)`: the scan derived its verdict together with the guess, so the correction replaces both |
 /// | KFD membership | node target fills an empty row target | this function |
@@ -2070,6 +2070,34 @@ mod tests {
                 assert_eq!(apu_verdict_from_target(current, other), current, "{other}");
             }
         }
+    }
+
+    /// A line cut off anywhere -- inside the vendor tag, after one to four of
+    /// the device id's digits, or before its closing bracket -- reads as no
+    /// device id and never panics.
+    ///
+    /// The truncation mutators in `classifiers_never_panic_on_a_mutated_lspci_line`
+    /// cut at two fixed fractions of the line, so they almost never land inside
+    /// the four digits; this walks every cut point instead. It is what fails if
+    /// the closing-bracket check slices past the digits before the length check
+    /// has ruled a short id out.
+    #[test]
+    fn a_line_cut_short_inside_the_device_id_reads_as_no_device_id() {
+        let line = "0000:c5:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. \
+                    [AMD/ATI] Krackan Point [Radeon 860M] [1002:1114] (rev c1)";
+        let close = line.rfind(']').expect("the vendor tag's closing bracket");
+        for cut in 0..=close {
+            let truncated = &line[..cut];
+            assert_eq!(
+                extract_lspci_device_id(truncated),
+                None,
+                "{truncated:?} has no complete [1002:xxxx] tag"
+            );
+        }
+        assert_eq!(
+            extract_lspci_device_id(&line[..=close]).as_deref(),
+            Some("1114")
+        );
     }
 
     /// The `lspci -nn` device id comes from AMD's vendor tag and nowhere else.

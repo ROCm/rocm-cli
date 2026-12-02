@@ -155,9 +155,10 @@ pub(super) fn probe_hip_sdk_windows(e: &mut Examination) {
 /// prints a block for a card the PCI-id table resolved, but that card is no
 /// longer an empty slot, so a naive "first empty slot" walk hands *its*
 /// architecture to the next card along. The concrete case: a Radeon 680M
-/// (resolved to `gfx1035` from its device id) beside a discrete RX 6800M whose
-/// row neither table resolved. `hipInfo` prints gfx1035 then gfx1031; the first
-/// line finds the 6800M as the only empty slot and makes it a `gfx1035` APU.
+/// (resolved to `gfx1035` from its device id) beside a discrete RX 5700 XT,
+/// whose name and device id are in neither table. `hipInfo` prints gfx1035 then
+/// gfx1010; the first line finds the 5700 XT as the only empty slot and makes it
+/// a `gfx1035` APU.
 /// That inverts both `has_apu` and `has_discrete_amd`, which gate
 /// `fix-9-igpu-dgpu`, and the second line is then dropped — the discrete card
 /// ends up described as the integrated one.
@@ -435,8 +436,8 @@ mod tests {
     /// identify.
     ///
     /// Concretely: a Radeon 680M resolved to gfx1035 from its device id, beside
-    /// an RX 6800M the probe left unidentified. `hipInfo` prints gfx1035 then
-    /// gfx1031. Unguarded, the 6800M becomes a gfx1035 APU, `has_discrete_amd`
+    /// an RX 5700 XT the probe left unidentified. `hipInfo` prints gfx1035 then
+    /// gfx1010. Unguarded, the 5700 XT becomes a gfx1035 APU, `has_discrete_amd`
     /// goes false, `has_apu` is the only flag left, and `fix-9-igpu-dgpu` is
     /// suppressed on the one host shape it exists for.
     #[test]
@@ -449,17 +450,21 @@ mod tests {
                 is_apu: Some(true),
                 ..Gpu::default()
             },
-            // Unidentified on arrival: the probe resolved no target for this
-            // row, so it carries the "not an APU" default. (The name table does
-            // know "RX 6800M"; the row stands for any card whose name and
-            // device id both miss.)
+            // Unidentified on arrival: neither table knows this card (pinned
+            // below), so the probe resolved no target for it and it carries
+            // the "not an APU" default.
             Gpu {
-                name: "AMD Radeon RX 6800M".to_owned(),
+                name: "AMD Radeon RX 5700 XT".to_owned(),
                 is_amd: true,
                 is_apu: Some(false),
                 ..Gpu::default()
             },
         ];
+        assert_eq!(
+            crate::gfx_target::gfx_target_from_amd_marketing_name(&gpus[1].name),
+            None,
+            "the second row must be a card the name table cannot identify"
+        );
         fill_unidentified_gpus_from_hipinfo(
             &mut gpus,
             "--------------------------------------------------------------------------------\n\
@@ -467,8 +472,8 @@ mod tests {
              Name:                             AMD Radeon(TM) Graphics\n\
              gcnArchName:                      gfx1035\n\
              device#                           1\n\
-             Name:                             AMD Radeon RX 6800M\n\
-             gcnArchName:                      gfx1031\n",
+             Name:                             AMD Radeon RX 5700 XT\n\
+             gcnArchName:                      gfx1010\n",
         );
         assert_eq!(
             gpus[0].gfx_target, "gfx1035",
@@ -476,7 +481,7 @@ mod tests {
             gpus[0]
         );
         assert_eq!(
-            gpus[1].gfx_target, "gfx1031",
+            gpus[1].gfx_target, "gfx1010",
             "the discrete card must get its OWN architecture line, not the one \
              already spoken for by the iGPU: {:?}",
             gpus[1]
