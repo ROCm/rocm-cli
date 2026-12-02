@@ -583,9 +583,16 @@ rocm model --verbose"
     /// piped or redirected run prints the plain machine-readable form, which carries no
     /// post-launch notes (it still prints the pre-launch planning ones), and --verbose
     /// streams the traceback itself. It is never shown for a healthy or
-    /// still-loading server, for a non-memory failure, or for a run that reused an
-    /// already-running server rather than launching one; read that server's own log with
-    /// `rocm services logs <service-id>`.
+    /// still-loading server, for a failure whose log shows no out-of-memory signature, or for
+    /// a run that reused an already-running server rather than launching one; read that
+    /// server's own log with `rocm services logs <service-id>`.
+    ///
+    /// A failure whose log shows a fatal engine error instead (the engine core giving up,
+    /// or a GPU fault; the log lines are listed in docs/vllm.md) gets a different note in
+    /// the same place: it quotes that line, says the server cannot recover, and the summary
+    /// reads `failed to start` rather than `not ready yet`. The memory note wins when the
+    /// log carries both, and the conditions above (the interactive summary, a launch this
+    /// command made, a server that failed to become ready) apply to it too.
     #[command(after_help = "EXAMPLES:\n  \
 rocm serve qwen\n  \
 rocm serve qwen --engine vllm --port 8000\n  \
@@ -637,7 +644,13 @@ rocm serve qwen --verbose --device gpu_required")]
         managed: bool,
         /// Keep waiting until the server answers requests or its engine gives up
         /// (vLLM and AIM after 5 minutes by default, raised with
-        /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`),
+        /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`;
+        /// a vLLM engine that logs a fatal error while starting gives up within
+        /// seconds of that line instead, but this wait checks that the server is
+        /// still running only between its 45-second readiness passes, so the
+        /// failure can arrive up to about 45 seconds later; it names that line,
+        /// except for a server an earlier `rocm serve` launched, which it names
+        /// no cause for),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
         /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits

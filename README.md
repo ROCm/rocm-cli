@@ -2006,7 +2006,15 @@ server exits first it ends non-zero rather than waiting forever, and says which
 of the two happened: a crash or a kill fails with an error pointing at the
 server's logs and leaves the record `failed`, while a deliberate `rocm services
 stop` reports that the server was stopped before it became ready and leaves it
-`stopped`. Ctrl-C ends the wait and leaves the server starting
+`stopped`. A vLLM engine that logs a fatal error while starting (the engine core
+failing to start, or a GPU fault: see
+[Fatal engine errors during startup](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#fatal-engine-errors-during-startup)
+for the lines that count) gives up within seconds of that line rather than at
+the timeout. `--wait` checks that the server is still running between its
+45-second readiness passes, so it can report that failure up to about 45
+seconds after the line, and the failure names the line. For a server an earlier
+`rocm serve` launched, which this invocation only waits on, it names no cause
+and keeps the readiness-timeout advice. Ctrl-C ends the wait and leaves the server starting
 in the background; a generated API key (public bind) is printed when the wait
 begins, so interrupting the wait does not lose it. It cannot be combined with `--foreground` or `--verbose`, and
 when the model is already being served and still starting, it waits on that
@@ -2230,6 +2238,24 @@ If the pre-launch low-VRAM warning already printed the
 `--gpu-memory-utilization` advice for the selected GPU, the OOM note drops that
 one sentence instead of repeating it. The rest of the note (the confirmation,
 the model-too-large caveat, and the `diagnose` command) still appears.
+
+A vLLM launch that fails to become ready with one of the fatal engine errors
+that end a `--wait` early (see above) in the tail of its log, and no allocator
+failure, gets a different note instead: it quotes the first such line, says the
+server cannot recover so waiting longer or raising the readiness timeout will not
+help, and points at `rocm examine` for the GPU and driver state. It is printed
+instead of the memory note, never next to it: a log that carries an allocator
+failure gets the memory note, even though the engine core also logs `EngineCore
+failed to start` after it. Apart from the allocator failure, the conditions
+above apply to it too, and a `--wait` that ends on the server's death appends it
+to its failure like the memory note, except when it was waiting on a server an
+earlier `rocm serve` launched: that death names no cause. A summary that carries
+this note, or the memory note, is headed `Deployment summary (failed to start)`
+with a `failed to start` status row instead of `not ready yet` and `starting`,
+and does not also say the server "may still be loading": a launch whose log says
+what it died of is not still loading. The
+[vLLM adapter page](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md)
+lists the lines.
 
 Manage background servers started with `--managed`:
 
