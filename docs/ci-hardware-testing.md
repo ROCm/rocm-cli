@@ -301,13 +301,12 @@ a note saying so rather than failing, and the rest of the suite still runs. If
 the probe finds a usable GPU anyway, the harness notes that the declaration is
 stale and runs the GPU scenarios. Scenarios the product deliberately routes around on WSL carry
 `@requires-bare-metal`;
-scenarios whose premise *is* a WSL host carry `@requires-wsl`, and this is the
-only lane that runs them.
+scenarios whose premise *is* a WSL host carry `@requires-wsl`.
 
 `rocm diagnose` is no longer one of the things routed around: it carries a WSL
-catalog of its own, so the `@requires-wsl` diagnose scenarios — that a WSL host
-is never given a bare-metal cause, and that a WSL remedy is explained rather
-than carried out — are proven here and nowhere else.
+catalog of its own, which the `@requires-wsl` diagnose scenarios prove — that a
+WSL host is never given a bare-metal cause, and that a WSL remedy is explained
+rather than carried out.
 
 ### What the WSL distro needs
 
@@ -322,9 +321,7 @@ What the lane deliberately does *not* provision is ROCm's WSL driver bridge.
 Installing ROCDXG is `rocm install driver`'s own job, and the `@requires-wsl`
 driver scenarios assert on the plan that command produces — a lane that
 pre-installed it would hand those scenarios a host already in the state the
-command under test exists to reach. That costs no coverage today, because
-`rocm-smi` is absent too, so `@requires-gpu` scenarios resolve to skip either
-way (see `e2e-wsl`'s own step comments in `e2e-selfhosted.yml`). This is why
+command under test exists to reach. This is why
 the lane declares `E2E_EXPECT_GPU=0`; a lane that provisions the bridge
 declares `1` instead.
 
