@@ -507,6 +507,7 @@ pub(in crate::ui) mod tests {
             chat_active_model: None,
             chat_model_is_placeholder: false,
             chat_endpoint_managed: false,
+            chat_endpoint_instance_present: false,
             chat_probe: crate::app::ChatProbe::Unknown,
             chat_probing: false,
             chat_probe_dispatch: false,

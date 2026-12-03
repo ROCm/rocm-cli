@@ -361,6 +361,13 @@ impl ChatRuntime {
                         // label).
                         state.active_provider = previous;
                         state.forget_chat_probe();
+                        if previous == ChatProvider::Local {
+                            // The revert lands back on the local endpoint with
+                            // no verdict, and the user never left the Chat tab,
+                            // so nothing else would ask — same gap the slash
+                            // handler closes for a deliberate switch back.
+                            state.on_local_provider_restored();
+                        }
                         let hint = if target == ChatProvider::Anthropic {
                             "anthropic requires ANTHROPIC_API_KEY in env or secure store"
                         } else {
@@ -675,6 +682,49 @@ mod tests {
             last_turn(&s).content,
             "could not switch to openai: openai requires OPENAI_API_KEY in the environment"
         );
+    }
+
+    /// A failed switch reverts to the provider that was active before it, and
+    /// where that is `Local` the revert lands back on the local endpoint with
+    /// the verdict already discarded. Nothing else asks while the user stays on
+    /// the Chat tab, so without a fresh question the registry-only fallback
+    /// reports an endpoint it never tracked as serving.
+    #[test]
+    fn a_failed_switch_back_to_local_asks_the_endpoint_again() {
+        let (tx, _rx) = channel();
+        let local = mock("local");
+        let mut rt = ChatRuntime {
+            agent: Some(local.clone()),
+            local_agent: Some(local),
+        };
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        // The slash handler optimistically set Anthropic; Local was active.
+        s.active_provider = ChatProvider::Anthropic;
+        s.provider_switch = Some(ProviderSwitch {
+            previous: ChatProvider::Local,
+            target: ChatProvider::Anthropic,
+        });
+        s.chat_probe_dispatch = false;
+        s.chat_probing = false;
+
+        rt.drain_provider_switch(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(s.active_provider, ChatProvider::Local, "precondition");
+        assert!(
+            s.chat_probe_dispatch,
+            "the revert must ask the local endpoint afresh"
+        );
+        assert!(s.chat_probing);
     }
 
     /// The stand-in travels as a flag on the config, not as a recognisable

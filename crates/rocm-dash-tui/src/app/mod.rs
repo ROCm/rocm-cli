@@ -242,17 +242,28 @@ pub struct AppState {
     /// the same port gets a fresh id, and matching by port lets the endpoint
     /// recover on its own instead of pinning a dead one.
     pub(crate) chat_endpoint_managed: bool,
+    /// Whether a managed instance was on the chat endpoint's port at the last
+    /// `refresh_chat_endpoint_health`.
+    ///
+    /// The sibling of `chat_endpoint_managed` that tracks the instance *both*
+    /// ways, so the absent→present edge can be told from an instance that has
+    /// simply stayed put. Only the edge is the registry contradicting a silent
+    /// verdict; re-asking on mere presence would re-probe on every snapshot.
+    pub(crate) chat_endpoint_instance_present: bool,
     /// What asking the chat endpoint for its served models last established.
     ///
     /// Covers the endpoints `chat_endpoint_managed` cannot: one restored from
     /// config, or an engine started outside the dashboard. Reset to `Unknown`
-    /// wherever `chat_llm` changes, so a verdict never outlives the endpoint it
-    /// was about.
+    /// by `forget_chat_probe` — wherever `chat_llm` changes, and on every
+    /// `/provider` switch, which deliberately leaves `chat_llm` alone — so a
+    /// verdict never outlives the endpoint or the provider it was about.
     pub(crate) chat_probe: ChatProbe,
     /// True while a liveness request to the chat endpoint is in flight.
     pub(crate) chat_probing: bool,
-    /// Edge flag: set by `on_chat_tab_entered`, consumed once by `event_loop`
-    /// to ask the endpoint for its models off the reducer. Keeps `apply_action`
+    /// Edge flag: set wherever the endpoint is asked — `on_chat_tab_entered`,
+    /// `on_local_provider_restored`, `recheck_stopped_chat_endpoint` and
+    /// `refresh_chat_endpoint_health` — and consumed once by `event_loop` to
+    /// ask the endpoint for its models off the reducer. Keeps `apply_action`
     /// I/O-free (it only mutates).
     pub(crate) chat_probe_dispatch: bool,
     /// Which question an in-flight liveness answer belongs to.
@@ -495,6 +506,7 @@ impl AppState {
             chat_model_is_placeholder: false,
             chat_consent: ChatConsent::Unavailable,
             chat_endpoint_managed: false,
+            chat_endpoint_instance_present: false,
             chat_probe: ChatProbe::default(),
             chat_probing: false,
             chat_probe_dispatch: false,
@@ -772,6 +784,10 @@ impl AppState {
 
     fn remove_instance(&mut self, id: &str) {
         self.instances.remove(id);
+        // Not for the `chat_endpoint_managed` latch, which deliberately never
+        // clears — for `chat_endpoint_instance_present`, which has to see the
+        // instance leave or the restart that follows is not an arrival.
+        self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }
 

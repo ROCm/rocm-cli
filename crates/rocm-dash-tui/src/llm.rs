@@ -204,6 +204,23 @@ pub(crate) fn is_http_endpoint(base_url: &str) -> bool {
     scheme_is_http && parse_host_port(trimmed).is_some()
 }
 
+/// Whether `base_url` names an HTTP endpoint served by this machine.
+///
+/// [`is_http_endpoint`] plus [`is_loopback_host`]: the liveness check sends no
+/// credential, so it is scoped to an endpoint the dashboard can ask without
+/// putting unsolicited, unauthenticated traffic on somebody else's server. A
+/// remote gateway configured under the `Local` provider slot is a supported
+/// setup, and it is deliberately *not* asked.
+///
+/// Pure — no DNS, so a hostname that happens to resolve to a loopback address
+/// does not count. That is the conservative direction: it withholds the check
+/// from an endpoint rather than probing one it should not.
+pub(crate) fn is_local_http_endpoint(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    is_http_endpoint(trimmed)
+        && parse_host_port(trimmed).is_some_and(|(host, _)| is_loopback_host(&host))
+}
+
 /// Best-effort TCP liveness probe for a candidate endpoint.
 ///
 /// Returns `true` only if a connection to the parsed host:port succeeds within `timeout`.
@@ -365,6 +382,39 @@ mod tests {
     fn a_url_with_no_host_is_not_an_http_endpoint() {
         assert!(!is_http_endpoint("http://"));
         assert!(!is_http_endpoint(""));
+    }
+
+    /// Every loopback spelling the dashboard may be handed, including the
+    /// bracketed IPv6 and scheme-less forms `parse_host_port` normalises.
+    #[test]
+    fn loopback_http_urls_are_local_endpoints() {
+        assert!(is_local_http_endpoint("http://127.0.0.1:8000/v1"));
+        assert!(is_local_http_endpoint("http://127.1.2.3:8000/v1"));
+        assert!(is_local_http_endpoint("http://[::1]:8000/v1"));
+        assert!(is_local_http_endpoint("http://LocalHost:11434/v1"));
+        assert!(is_local_http_endpoint("  localhost:13305/api/v1  "));
+    }
+
+    /// The finding this gate answers: a remote gateway under the `Local`
+    /// provider slot must not be probed, credentialled or not. Hosts are
+    /// written as literals rather than derived from the gate, so changing the
+    /// gate moves the assertion rather than the expectation.
+    #[test]
+    fn a_remote_http_url_is_not_a_local_endpoint() {
+        assert!(is_http_endpoint("https://gw.example.com/openai"));
+        assert!(!is_local_http_endpoint("https://gw.example.com/openai"));
+        assert!(!is_local_http_endpoint("http://10.0.0.7:8000/v1"));
+        assert!(!is_local_http_endpoint("http://192.168.1.5:8000/v1"));
+        // Not 127.0.0.0/8 despite the leading digits.
+        assert!(!is_local_http_endpoint("http://1270.0.0.1:8000/v1"));
+    }
+
+    /// A loopback host behind a scheme nothing can send HTTP to is still not
+    /// askable, so the `is_http_endpoint` half of the gate has to survive.
+    #[test]
+    fn a_loopback_non_http_scheme_is_not_a_local_endpoint() {
+        assert!(!is_local_http_endpoint("ws://127.0.0.1:8000/v1"));
+        assert!(!is_local_http_endpoint("mock://offline-demo"));
     }
 
     #[test]

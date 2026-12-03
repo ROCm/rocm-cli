@@ -125,6 +125,17 @@ impl AppState {
     /// endpoint at all — the offline demo agent's `mock://offline-demo` — has
     /// no server to ask, so a request to it could only ever fail and be read
     /// as its model having stopped.
+    ///
+    /// And the endpoint has to be on this machine. The request carries no
+    /// credential — see [`set_chat_probe_result`](Self::set_chat_probe_result)
+    /// for why — so asking a remote gateway the user pointed the `Local` slot
+    /// at would send it unsolicited, unauthenticated traffic on every Chat-tab
+    /// arrival and every [`ENDPOINT_RECHECK`] while it read as silent. That is
+    /// somebody else's server, possibly metered or monitored, and widening the
+    /// dashboard's outbound reach is not something this check needs. A remote
+    /// endpoint is therefore left to the registry's account of it, exactly as
+    /// [`chat_endpoint_port`](Self::chat_endpoint_port) already scopes the
+    /// registry side to loopback.
     fn ask_whether_endpoint_serves(&mut self) {
         if self.chat_probing
             || self.active_provider != ChatProvider::Local
@@ -132,7 +143,7 @@ impl AppState {
             || !self
                 .chat_llm
                 .as_ref()
-                .is_some_and(|c| crate::llm::is_http_endpoint(&c.base_url))
+                .is_some_and(|c| crate::llm::is_local_http_endpoint(&c.base_url))
         {
             return;
         }
@@ -142,6 +153,23 @@ impl AppState {
 
     /// Ask on arrival at the Chat tab.
     pub fn on_chat_tab_entered(&mut self) {
+        self.ask_whether_endpoint_serves();
+    }
+
+    /// Ask again once a `/provider` switch has settled back on `Local`.
+    ///
+    /// The switch discards the verdict it was carrying
+    /// ([`forget_chat_probe`](Self::forget_chat_probe)), and nothing else asks
+    /// while the user stays on the Chat tab:
+    /// [`on_chat_tab_entered`](Self::on_chat_tab_entered) needs an arrival they
+    /// never make, and
+    /// [`recheck_stopped_chat_endpoint`](Self::recheck_stopped_chat_endpoint)
+    /// only fires while the verdict is already `Down`. Left unasked the verdict
+    /// stays `Unknown`, [`chat_endpoint_health`](Self::chat_endpoint_health)
+    /// falls through to a registry that reports `Serving` for any endpoint it
+    /// never tracked, and a message to a dead local engine is dispatched for
+    /// real — the raw transport error the liveness check exists to replace.
+    pub(crate) fn on_local_provider_restored(&mut self) {
         self.ask_whether_endpoint_serves();
     }
 
@@ -254,16 +282,29 @@ impl AppState {
     /// silent verdict, so the verdict is dropped and the endpoint asked again.
     /// Without this a restarted service stays reported stopped: the registry
     /// says serving, the stale answer says silent, and the stale answer wins.
+    ///
+    /// Only the arrival is that evidence, which is why presence is tracked both
+    /// ways in `chat_endpoint_instance_present` rather than read off the
+    /// permanently-latching `chat_endpoint_managed`. This runs on every daemon
+    /// snapshot, a couple of seconds apart, so re-asking merely because an
+    /// instance is *still* there would ask a registered-but-hung endpoint far
+    /// faster than [`ENDPOINT_RECHECK`] allows — and, because the re-ask drops
+    /// the verdict before asking, every repeat failure would reach
+    /// [`set_chat_probe_result`](Self::set_chat_probe_result) looking like the
+    /// first one and set the local-engine search off again.
     pub(crate) fn refresh_chat_endpoint_health(&mut self) {
-        let Some(port) = self.chat_endpoint_port() else {
+        let present = self
+            .chat_endpoint_port()
+            .is_some_and(|port| self.instances.values().any(|i| i.port == Some(port)));
+        let arrived = present && !self.chat_endpoint_instance_present;
+        self.chat_endpoint_instance_present = present;
+        if !present {
             return;
-        };
-        if self.instances.values().any(|i| i.port == Some(port)) {
-            self.chat_endpoint_managed = true;
-            if self.chat_probe == ChatProbe::Down {
-                self.forget_chat_probe();
-                self.ask_whether_endpoint_serves();
-            }
+        }
+        self.chat_endpoint_managed = true;
+        if arrived && self.chat_probe == ChatProbe::Down {
+            self.forget_chat_probe();
+            self.ask_whether_endpoint_serves();
         }
     }
 
@@ -1206,6 +1247,106 @@ mod tests {
         assert!(
             s.chat.is_empty(),
             "and the empty-chat surface is what the tab shows"
+        );
+    }
+
+    /// A remote gateway configured under the `Local` slot is a supported setup
+    /// (`a_credentialled_endpoint_is_reported_stopped_but_never_swapped`), and
+    /// the liveness request carries no credential. Asking it would put
+    /// unsolicited, unauthenticated traffic on somebody else's server on every
+    /// tab arrival and every recheck.
+    #[test]
+    fn a_remote_endpoint_is_never_asked() {
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "https://gateway.example/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: Some("k".into()),
+                auth_header: None,
+            }),
+            true,
+        );
+        assert_eq!(s.active_provider, ChatProvider::Local, "precondition");
+        assert_eq!(s.chat_consent, ChatConsent::Accepted, "precondition");
+
+        s.enter_tab(crate::app::ActiveTab::Chat);
+
+        assert!(
+            !s.chat_probe_dispatch && !s.chat_probing,
+            "the dashboard does not probe a server that is not this machine's"
+        );
+    }
+
+    /// The same, for an uncredentialled remote host: the scope is "on this
+    /// machine", not "unprotected", so a key being absent does not license the
+    /// request either.
+    #[test]
+    fn a_remote_endpoint_without_a_credential_is_never_asked_either() {
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://10.0.0.7:8000/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+
+        s.enter_tab(crate::app::ActiveTab::Chat);
+
+        assert!(!s.chat_probe_dispatch && !s.chat_probing);
+    }
+
+    /// A hung service stays registered, so the registry keeps saying "serving"
+    /// on every snapshot while the endpoint answers nothing. Re-asking on each
+    /// of those would ask far faster than `ENDPOINT_RECHECK` allows. Only the
+    /// instance *arriving* is new evidence.
+    #[test]
+    fn an_instance_that_stays_registered_is_not_asked_again_on_every_snapshot() {
+        let mut s = chatting_with_a_served_model();
+        answer_probe(&mut s, false);
+        s.chat_probe_dispatch = false;
+
+        // A later snapshot carrying the very same instance: the registry has
+        // said nothing it did not already say.
+        s.apply_event(Event::InstanceDiscovered(served_instance()));
+
+        assert_eq!(
+            s.chat_probe,
+            ChatProbe::Down,
+            "the verdict stands until something actually asks again"
+        );
+        assert!(
+            !s.chat_probe_dispatch,
+            "and no question is raised outside the recheck cadence"
+        );
+    }
+
+    /// The re-ask discards the verdict before asking, so an ungated one makes
+    /// every repeat failure of a still-registered endpoint reach
+    /// `set_chat_probe_result` looking like the first — re-running the
+    /// local-engine search the `was_down` guard exists to suppress.
+    #[test]
+    fn a_registered_endpoint_that_keeps_failing_is_searched_only_once() {
+        let mut s = chatting_with_a_served_model();
+        answer_probe(&mut s, false);
+        assert!(s.chat_detect_dispatch, "precondition: the first search ran");
+        s.chat_detect_dispatch = false; // event_loop consumed the edge
+        s.set_detect_result(None); // nothing found; clears chat_detecting
+
+        for _ in 0..2 {
+            s.apply_event(Event::InstanceDiscovered(served_instance()));
+            answer_probe(&mut s, false);
+        }
+
+        assert!(
+            !s.chat_detect_dispatch,
+            "an endpoint already known silent must not be searched again merely \
+             because its instance is still registered"
         );
     }
 

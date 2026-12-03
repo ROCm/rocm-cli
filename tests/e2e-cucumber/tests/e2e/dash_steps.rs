@@ -3342,11 +3342,16 @@ async fn leave_and_return_to_chat(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to return to the Chat tab: {e}"));
 }
 
-/// The input row titles itself for the stopped endpoint and the hint names the
-/// way back, so the user learns the model is gone on arrival rather than from a
-/// failed message.
-#[then("the Chat view reports that the model is no longer served")]
-async fn assert_chat_reports_model_stopped(world: &mut E2eWorld) {
+/// Wait until the liveness verdict has actually reached the screen.
+///
+/// The question is asked on arrival and answered off the reducer, so the tab
+/// round-trip returning — which only waits for the `● Chat` marker — does not
+/// mean the endpoint has been found silent yet. Everything that acts on the
+/// verdict waits here first: asserting it, and sending a message that has to
+/// be refused. Without the wait the keystrokes can land while the answer is
+/// still in flight, the send dispatches for real, and the scenario fails on a
+/// timeout that says nothing about the behaviour under test.
+async fn await_stopped_model_notice(world: &mut E2eWorld) {
     let markers = [squash("Message (model stopped)")];
     let tui = session(world);
     wait_for_frame(tui, "the stopped-model notice", move |screen| {
@@ -3360,6 +3365,14 @@ async fn assert_chat_reports_model_stopped(world: &mut E2eWorld) {
     .await;
 }
 
+/// The input row titles itself for the stopped endpoint and the hint names the
+/// way back, so the user learns the model is gone on arrival rather than from a
+/// failed message.
+#[then("the Chat view reports that the model is no longer served")]
+async fn assert_chat_reports_model_stopped(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
+}
+
 /// Type and submit a message after the round trip away from the tab.
 ///
 /// Differs from `send_managed_model_message` twice over. It does not wait for
@@ -3369,6 +3382,9 @@ async fn assert_chat_reports_model_stopped(world: &mut E2eWorld) {
 /// insert mode first, so the input is no longer focused.
 #[when("the user sends a message to the stopped model")]
 async fn send_message_to_stopped_model(world: &mut E2eWorld) {
+    // The verdict is answered asynchronously; sending before it lands would
+    // dispatch the message for real.
+    await_stopped_model_notice(world).await;
     let tui = session(world);
     // A single `i`, not `send_until`: once the endpoint is known down the panel
     // title is "Message (model stopped)" whether or not the input has focus, so
@@ -3390,6 +3406,7 @@ async fn send_message_to_stopped_model(world: &mut E2eWorld) {
 /// test.
 #[when("the user sends a message to the stopped model with the /chat command")]
 async fn send_slash_chat_to_stopped_model(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
     let tui = session(world);
     tui.send("i")
         .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
