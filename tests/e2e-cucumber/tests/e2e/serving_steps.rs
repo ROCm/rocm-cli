@@ -3898,8 +3898,14 @@ async fn assert_gpu_fault_is_not_blamed_on_memory(world: &mut E2eWorld) {
         .expect("no interactive serve summary")
         .screen_text();
     let flattened = screen_without_whitespace(&screen);
+    // The out-of-memory guidance, not the bare flag name: on an APU host the
+    // default-reservation note legitimately names `--gpu-memory-utilization`
+    // (see serve-76), whatever way the launch ended.
     assert!(
-        !flattened.contains("ranoutofGPUmemory") && !flattened.contains("--gpu-memory-utilization"),
+        !flattened.contains("ranoutofGPUmemory")
+            && !flattened.contains(&screen_without_whitespace(
+                rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT
+            )),
         "a GPU fault is not an out-of-memory failure:\n{screen}"
     );
 }
@@ -4001,8 +4007,13 @@ async fn wait_failure_offers_no_longer_timeout(world: &mut E2eWorld) {
         !output.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS") && !output.contains("allow longer"),
         "waiting longer would not have helped a launch that died of a fault:\n{output}"
     );
+    // The out-of-memory guidance, not the bare flag name: an APU host's
+    // default-reservation note names `--gpu-memory-utilization` too (serve-76).
     assert!(
-        !output.contains("ran out of GPU memory") && !output.contains("--gpu-memory-utilization"),
+        !output.contains("ran out of GPU memory")
+            && !screen_without_whitespace(&output).contains(&screen_without_whitespace(
+                rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT
+            )),
         "a GPU fault is not an out-of-memory failure:\n{output}"
     );
 }

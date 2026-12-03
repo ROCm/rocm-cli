@@ -726,9 +726,13 @@ Feature: Model serving
   # self-hosted lanes (prebuilt release binary) and it runs on the mock lane,
   # where xtask builds the binary with the feature. @requires-no-gpu because the
   # fabricated launch stands in for the GPU the mock lane does not have.
+  # The planted discrete card keeps the result off the real host's class: on an
+  # APU the summary also carries the default-reservation note (serve-76), which
+  # pushes the heading off the 24-row screen this scenario reads it from.
   @id:serve-oom-launch-memory-guidance @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-41 - A launch that runs out of GPU memory names the memory knobs
-    Given a managed vLLM launch will run out of GPU memory
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a managed vLLM launch will run out of GPU memory
     When the user opens the interactive serve summary for that launch
     Then the deployment summary blames this launch for GPU memory
     And the deployment summary names the GPU memory knobs
