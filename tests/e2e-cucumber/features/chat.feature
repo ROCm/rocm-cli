@@ -58,8 +58,10 @@ Feature: Chat and endpoint detection
     When the user lists running services
     Then the served model endpoint is listed
 
-  # Runs on every lane: on a GPU host `a model is served in the background` does a
-  # real `rocm serve`, on the no-GPU mock lane it's backed by MockServer. The
+  # Runs on every lane: `a model is served in the background` does a real
+  # `rocm serve` on a GPU host, and is backed by MockServer where
+  # `HostCapability::backs_background_model_with_mock` holds (no GPU, or the
+  # lane's engine not applicable). The
   # assertion (a tools-bearing request is accepted) is engine-agnostic, so no GPU
   # is required — dropping @requires-gpu gives this per-PR mock-lane coverage.
   @id:chat-tool-definitions-accepted
@@ -69,8 +71,8 @@ Feature: Chat and endpoint detection
     When a chat request with tool definitions is sent
     Then the chat response is successful
 
-  # Runs on every lane (see chat-06): real serve on a GPU host, MockServer on
-  # the no-GPU mock lane. Asserts only that a served model returns a non-empty
+  # Runs on every lane (see chat-06): real serve on a GPU host, MockServer where
+  # the background model is mock-backed. Asserts only that a served model returns a non-empty
   # reply, which is engine-agnostic — real generation is covered by the
   # @requires-gpu serve-*-inference scenarios.
   @id:chat-end-to-end-local-model
@@ -330,6 +332,70 @@ Feature: Chat and endpoint detection
     When the user quits interactive chat
     Then interactive chat exits successfully
 
+  # `rocm chat --provider local` without `--model` answers only through the
+  # built-in assistant, so a ready server serving another model used to be
+  # reported as "no local assistant is running" and the command exited 0 with
+  # nothing sent. Now the CLI fails, says a server is running, lists each ready
+  # server by the name `--model` accepts and prints the command that uses it.
+  # The scenario asserts the message together with the state it describes: the
+  # served model received no request. Runs on mock (no GPU).
+  @id:chat-local-ready-other-server-is-named
+  Scenario: chat-26 - A ready server that is not the built-in assistant is named, with the command that uses it
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt through the CLI without naming a model
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says a local server is running and prints the chat command naming that model
+    And the served model never received the prompt
+    When the user runs the chat command the CLI printed
+    Then the CLI prints the assistant's reply
+    And the served model received the prompt
+
+  # With no server at all the guidance to start one stays, but the command now
+  # fails like any other that could not do what was asked, with the message on
+  # stderr. Runs on mock (no GPU).
+  @id:chat-local-no-server-fails
+  Scenario: chat-27 - With no local server running the chat CLI fails and says no local assistant is running
+    When the user sends a one-shot chat prompt through the CLI without naming a model
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says on stderr that no local assistant is running yet
+
+  # `--tools` always talks to the built-in assistant, so the command offered for
+  # the ready server cannot keep it; the message says why rather than dropping
+  # the flag silently. Runs on mock (no GPU).
+  @id:chat-local-ready-other-server-with-tools
+  Scenario: chat-28 - With ROCm tools and a ready server that is not the built-in assistant, the advice drops --tools and says why
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt with ROCm tools through the CLI without naming a model
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI offers a chat command for that model without --tools and says why
+    And the served model never received the prompt
+
+  # A `--model` no ready server serves used to read as a missing server too.
+  # The error now lists what is ready. Runs on mock (no GPU).
+  @id:chat-local-unserved-model-lists-ready-servers
+  Scenario: chat-29 - Naming a model no ready server serves lists the servers that are ready
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt through the CLI naming a model no server serves
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says no ready server serves that model and lists the ready one
+    And the served model never received the prompt
+
+  # `--tools` uses the built-in assistant even when `--model` names a ready
+  # server, so the request fails; the message must say so rather than tell a
+  # user who passed `--model` that they passed none. Runs on mock (no GPU).
+  @id:chat-local-tools-ignores-a-ready-model
+  Scenario: chat-30 - With ROCm tools and --model naming a ready server, the advice says --tools uses only the built-in assistant
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt with ROCm tools through the CLI naming the served model
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says --tools uses only the built-in assistant, not that no model was given
+    And the CLI offers a chat command for that model without --tools and says why
+    And the served model never received the prompt
+
   # The dashboard's own view of what is running comes from the managed-service
   # registry, which is blind to an endpoint it never registered — one restored
   # from config, or an engine started outside the CLI. For those the tab kept
@@ -338,7 +404,7 @@ Feature: Chat and endpoint detection
   # by stopping the server itself rather than by removing its record, so the
   # registry cannot be what notices.
   @id:chat-stopped-model-reported-on-return @requires-os:linux
-  Scenario: chat-26 - Returning to the Chat view reports a model that stopped while the user was away
+  Scenario: chat-31 - Returning to the Chat view reports a model that stopped while the user was away
     Given a running managed model is available locally
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
@@ -350,7 +416,7 @@ Feature: Chat and endpoint detection
     Then interactive chat exits successfully
 
   @id:chat-stopped-model-refuses-the-message @requires-os:linux
-  Scenario: chat-27 - A message to a stopped model is refused rather than failing against it
+  Scenario: chat-32 - A message to a stopped model is refused rather than failing against it
     Given a running managed model is available locally
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation

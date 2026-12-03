@@ -404,8 +404,13 @@ fn apply_runtime_update_with(
         // only fail after an activation that fully succeeded — sending the user
         // to re-run a command that already worked — or undo a change another
         // command saved since.
-        let activation = activate_runtime(paths, config, &installed.runtime_key)?;
-        append_update_activate_summary(&mut output, &activation);
+        activate_updated_runtime(
+            paths,
+            config,
+            &installed.runtime_key,
+            rocm_core::is_wsl_host(),
+            &mut output,
+        )?;
     } else {
         let _ = writeln!(
             output,
@@ -418,6 +423,28 @@ fn apply_runtime_update_with(
         let _ = writeln!(output, "    {line}");
     }
     Ok(output)
+}
+
+/// Activates the runtime an `update --apply --activate` just installed and
+/// appends the activation summary, then the host advisory for that runtime
+/// ([`crate::runtime_advisory`]), to `output`. `is_wsl` is the host's answer,
+/// passed in so a test can run both hosts: the install before this call needs a
+/// download, so no scenario reaches it on the mock lane.
+fn activate_updated_runtime(
+    paths: &AppPaths,
+    config: &mut RocmCliConfig,
+    runtime_key: &str,
+    is_wsl: bool,
+    output: &mut String,
+) -> Result<()> {
+    let activation = activate_runtime(paths, config, runtime_key)?;
+    append_update_activate_summary(output, &activation);
+    if let Some(advisory) =
+        crate::runtime_advisory::advisory_for_runtime_key_on(is_wsl, paths, &activation.runtime_key)
+    {
+        let _ = writeln!(output, "{advisory}");
+    }
+    Ok(())
 }
 
 /// Appends the `--activate` branch of the `update --apply` summary. The
@@ -711,7 +738,7 @@ mod tests {
             "a previous runtime is recorded, so rollback is a valid recovery path:\n{rendered}"
         );
         assert!(
-            rendered.contains("undoes only this one activation"),
+            rendered.contains("only one step back is remembered"),
             "the hint should state the single-step limit up front, not just in --help:\n{rendered}"
         );
 
@@ -729,5 +756,62 @@ mod tests {
             "no previous runtime is recorded, so `rocm runtimes rollback` would hard-error; \
              must not hint at a command that immediately fails:\n{rendered}"
         );
+    }
+
+    /// `update --apply --activate` ends its report with the slow-SDK advisory when
+    /// the runtime it activated is ROCm SDK 10.2.0 on a WSL2 host, and with nothing
+    /// extra on another host or for another version. The activation is asserted
+    /// alongside the message: the warning describes a runtime that is active.
+    /// The wording is pinned in `runtime_advisory.rs`; this is about the wiring,
+    /// which no scenario reaches because the install ahead of it needs a download.
+    #[test]
+    fn an_update_activation_carries_the_slow_sdk_advisory_on_wsl_only() -> Result<()> {
+        let (root, paths) = test_paths("update-activate-advisory");
+        write_test_pip_runtime(
+            &paths,
+            "slow-10-2-0",
+            "therock-release:gfx1151",
+            "10.2.0",
+            2,
+        )?;
+        write_test_pip_runtime(
+            &paths,
+            "fast-10-1-0",
+            "therock-release:gfx1151",
+            "10.1.0",
+            1,
+        )?;
+        let advisory = crate::runtime_advisory::advisory_for(true, "10.2.0")
+            .expect("10.2.0 on WSL2 is the advised case");
+
+        let activate = |is_wsl: bool, key: &str| -> Result<(String, Option<String>)> {
+            let mut config = RocmCliConfig::default();
+            let mut output = String::new();
+            activate_updated_runtime(&paths, &mut config, key, is_wsl, &mut output)?;
+            Ok((output, config.active_runtime_key))
+        };
+
+        let (output, active) = activate(true, "slow-10-2-0")?;
+        assert!(
+            output.contains("  activated_runtime_key: slow-10-2-0\n")
+                && output.lines().any(|line| line == advisory),
+            "the advisory follows the activation summary:\n{output}"
+        );
+        assert_eq!(active.as_deref(), Some("slow-10-2-0"));
+
+        let (output, _) = activate(false, "slow-10-2-0")?;
+        assert!(
+            output.contains("activated_runtime_key: slow-10-2-0")
+                && !output.contains("warning: ROCm SDK"),
+            "a host that is not WSL2 gets no advisory:\n{output}"
+        );
+        let (output, active) = activate(true, "fast-10-1-0")?;
+        assert!(
+            !output.contains("warning: ROCm SDK"),
+            "the known-good version gets no advisory:\n{output}"
+        );
+        assert_eq!(active.as_deref(), Some("fast-10-1-0"));
+        fs::remove_dir_all(root).ok();
+        Ok(())
     }
 }
