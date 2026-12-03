@@ -157,7 +157,7 @@ jobs:
           #
           # ROCM_CLI_RELEASE_REF is forwarded explicitly: see release.yml's
           # Linux build step for why (this container sees none of GitHub's own
-          # GITHUB_REF_* env, which apps/rocm/build.rs would otherwise fall
+          # GITHUB_REF_* env, which build-support/version.rs would otherwise fall
           # back to).
           docker run --rm \
             -u "$(id -u):$(id -g)" \
@@ -838,7 +838,7 @@ jobs:
       # than let that read as a product failure; a genuine hang still fails,
       # just later.
       E2E_TUI_TIMEOUT_SECS: "90"
-      # apps/rocm/build.rs falls back to GitHub's own GITHUB_HEAD_REF/
+      # build-support/version.rs falls back to GitHub's own GITHUB_HEAD_REF/
       # GITHUB_REF_NAME when this isn't set, but those never reach the WSL
       # guest's cargo build (wsl.exe doesn't share the calling process's
       # environment, and the guest's own checkout is a detached-HEAD clone by

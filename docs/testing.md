@@ -7452,7 +7452,7 @@ after it. A tag counts as a release only when its suffix uses letters,
 digits, `.`, `-` and `+` and its version is at most 64 characters, the same
 rule the report applies before publishing, so a release version is never
 published as `unknown`; `release_tag_grammar_is_the_same_everywhere` in
-[build.rs](../apps/rocm/build.rs) holds that rule equal in build.rs,
+[version.rs](../build-support/version.rs) holds that rule equal in version.rs,
 [release.yml](../.github/workflows/release.yml) and
 [smoke.rs](../xtask/src/smoke.rs) (`cargo xtask smoke`). Scenario
 `diagnose-58` in

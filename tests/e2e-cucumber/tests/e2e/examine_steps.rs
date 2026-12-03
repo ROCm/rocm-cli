@@ -113,6 +113,23 @@ async fn user_asks_version(world: &mut E2eWorld) {
     );
 }
 
+#[when("the user asks the CLI and the supervisor for their versions")]
+async fn user_asks_cli_and_supervisor_version(world: &mut E2eWorld) {
+    let cli = crate::run_rocm(world, &["--version"]).0;
+    let mut command = std::process::Command::new(crate::rocmd_binary());
+    command.arg("--version");
+    world.isolate_cmd(&mut command);
+    let supervisor = command.output().expect("failed to run rocmd --version");
+    assert!(
+        supervisor.status.success(),
+        "rocmd --version failed: {supervisor:?}"
+    );
+    world.cli_outputs = Some(vec![
+        cli,
+        String::from_utf8_lossy(&supervisor.stdout).into_owned(),
+    ]);
+}
+
 #[when("the user lists available engines")]
 async fn user_lists_engines(world: &mut E2eWorld) {
     let (stdout, _, _) = crate::run_rocm(world, &["engines", "list"]);
@@ -146,7 +163,7 @@ async fn user_previews_driver_install_plan(world: &mut E2eWorld) {
 /// The leading version `rocm version` must print for a resolved `reference`,
 /// derived here from the ref alone rather than read back from the binary, so a
 /// build that reports the wrong version for its ref fails instead of agreeing
-/// with itself. Mirrors `release_version` in `apps/rocm/build.rs`: an exact
+/// with itself. Mirrors `release_version` in `build-support/version.rs`: an exact
 /// `vX.Y.Z` tag, with an optional non-empty pre-release (`-rc.1`) or build
 /// (`+meta`) suffix of ASCII letters, digits, `.`, `-` and `+`, and at most 64
 /// characters after the `v` (`RELEASE_TAG_PATTERN` and
@@ -244,6 +261,23 @@ async fn assert_version_returned(world: &mut E2eWorld) {
             .lines()
             .any(|line| line.starts_with("GPU driver:")),
         "`rocm version` did not report the GPU driver line:\n{version_output}"
+    );
+}
+
+#[then("the supervisor reports the version string the CLI reports")]
+async fn assert_supervisor_version_matches_cli(world: &mut E2eWorld) {
+    let outputs = world.cli_outputs.as_ref().expect("no commands were run");
+    let [cli, supervisor] = outputs.as_slice() else {
+        panic!("expected the CLI and the supervisor outputs: {outputs:?}");
+    };
+    let cli_version = cli
+        .trim()
+        .strip_prefix("rocm-cli ")
+        .unwrap_or_else(|| panic!("unexpected `rocm --version` output: {cli}"));
+    assert_eq!(
+        supervisor.trim().strip_prefix("rocmd "),
+        Some(cli_version),
+        "rocmd --version does not report the CLI's version `{cli_version}`: {supervisor}"
     );
 }
 

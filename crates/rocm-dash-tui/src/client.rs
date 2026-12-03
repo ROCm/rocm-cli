@@ -176,7 +176,7 @@ async fn connect_and_run(connect: &str, tx: UnboundedSender<ClientMsg>) -> anyho
 
     let hello = Command::Hello {
         protocol_version: PROTOCOL_VERSION,
-        client: format!("rocmdash/{}", env!("CARGO_PKG_VERSION")),
+        client: format!("rocmdash/{}", env!("ROCM_CLI_VERSION_NUMBER")),
         token: None,
     };
     write_line(&mut wr, &hello).await?;
@@ -250,7 +250,7 @@ async fn connect_and_run(connect: &str, tx: UnboundedSender<ClientMsg>) -> anyho
     );
     let _ = tx.send(ClientMsg::Connected {
         host: "localhost".into(),
-        daemon_version: crate::app::ConnState::in_process_version(env!("CARGO_PKG_VERSION")),
+        daemon_version: crate::app::ConnState::in_process_version(env!("ROCM_CLI_VERSION_NUMBER")),
     });
 
     let mut host = HostCollector::new();

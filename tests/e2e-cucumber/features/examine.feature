@@ -1080,3 +1080,13 @@ Feature: GPU detection and system inspection
   Scenario: examine-70 - The help tells the two ways of opening a screen apart
     When the user asks for help
     Then running the CLI with no subcommand is not described as the dashboard command
+
+  # `rocmd` once printed the frozen workspace package version (0.1.0) while
+  # `rocm` printed its release tag, so one install reported two versions. Both
+  # binaries resolve the version in `build-support/version.rs`; this checks the
+  # supervisor prints the same string as the CLI. It needs the rocmd binary the
+  # `cargo xtask e2e` harness builds (ROCM_CLI_ROCMD_BINARY).
+  @id:examine-supervisor-reports-the-cli-version
+  Scenario: examine-71 - The supervisor reports the same version as the CLI
+    When the user asks the CLI and the supervisor for their versions
+    Then the supervisor reports the version string the CLI reports

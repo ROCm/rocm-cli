@@ -874,7 +874,7 @@ Feature: Diagnosing failures and listing fixes
   # frozen workspace version would fail too. A CI lane resolves a branch, never
   # a tag, so only the `0.0.0-dev` half runs here; the tag half is checked on the
   # release binaries by release.yml's "Check the release binary's version" steps
-  # and by the `format_cli_version_*` unit tests in apps/rocm/build.rs. The host
+  # and by the `format_cli_version_*` unit tests in build-support/version.rs. The host
   # is simulated as in diagnose-40, with a released GPU instead, so a report is
   # prepared on every Linux lane rather than only on one whose own GPU is on the
   # matrix.

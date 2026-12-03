@@ -102,7 +102,7 @@ jobs:
           # tag would ship binaries that call themselves 0.0.0-dev. Checked
           # here so it fails before the builds rather than after them. The
           # pattern and the length are RELEASE_TAG_PATTERN and
-          # RELEASE_VERSION_MAX_LEN (+1 for the v) in apps/rocm/build.rs, and
+          # RELEASE_VERSION_MAX_LEN (+1 for the v) in build-support/version.rs, and
           # its test `release_tag_grammar_is_the_same_everywhere` fails if
           # they differ.
           if ! [[ "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || [ "${#VERSION}" -gt 65 ]; then
@@ -137,7 +137,7 @@ jobs:
           # mount are owned by the runner, not root.
           #
           # ROCM_CLI_RELEASE_REF is forwarded explicitly: this container sees
-          # none of GitHub's own GITHUB_REF_* env, which `apps/rocm/build.rs`
+          # none of GitHub's own GITHUB_REF_* env, which `build-support/version.rs`
           # would otherwise fall back to (and which isn't set at all for a
           # workflow_dispatch release, since the tag is an input, not a ref).
           # The "Determine version" step above already resolved the one true
