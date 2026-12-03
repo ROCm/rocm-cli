@@ -372,12 +372,13 @@ fn expected_version(git_ref: &str) -> &str {
     }
 }
 
-/// Accept only the traceable build string `rocm-cli <version> (<ref>, <hash>)`,
-/// reject the placeholder `unknown` ref a build with no resolvable tag/branch
-/// emits, and require the version the ref calls for.
+/// Accept only the traceable build string
+/// `rocm-cli <version> (<kind> <ref>, commit <hash>)`, reject the placeholder
+/// `unknown` ref a build with no resolvable tag/branch emits, and require the
+/// version and the kind (`tag` or `branch`) the ref calls for.
 fn assert_version_string(text: &str, label: &str) -> Result<()> {
-    let Some((version, git_ref, _hash)) = parse_version_line(text) else {
-        bail!("{label} did not match 'rocm-cli <version> (<ref>, <hash>)':\n{text}");
+    let Some((version, kind, git_ref, _hash)) = parse_version_line(text) else {
+        bail!("{label} did not match 'rocm-cli <version> (<kind> <ref>, commit <hash>)':\n{text}");
     };
     if git_ref == "unknown" {
         // The ref comes from the build script's `git describe`/`rev-parse`, so a
@@ -390,6 +391,14 @@ fn assert_version_string(text: &str, label: &str) -> Result<()> {
              build from a branch or tag:\n{text}"
         );
     }
+    let expected_kind = if is_release_tag(git_ref) {
+        "tag"
+    } else {
+        "branch"
+    };
+    if kind != expected_kind {
+        bail!("{label} labels ref {git_ref:?} as a {kind:?}; expected {expected_kind:?}:\n{text}");
+    }
     let expected = expected_version(git_ref);
     if version != expected {
         bail!("{label} reported {version:?} for ref {git_ref:?}; expected {expected:?}:\n{text}");
@@ -397,13 +406,16 @@ fn assert_version_string(text: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pure parser behind [`assert_version_string`], mirroring the script's
-/// `rocm-cli (\S+) \((\S+), ([0-9a-f]+)\)` full match.
-fn parse_version_line(text: &str) -> Option<(&str, &str, &str)> {
+/// Pure parser behind [`assert_version_string`]: `(version, kind, ref, hash)`
+/// of `rocm-cli <version> (<kind> <ref>, commit <hash>)`, with `kind` one of
+/// `tag`, `branch` or `ref`.
+fn parse_version_line(text: &str) -> Option<(&str, &str, &str, &str)> {
     let rest = text.trim().strip_prefix("rocm-cli ")?;
     let (version, rest) = rest.split_once(' ')?;
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
-    let (git_ref, hash) = inner.split_once(", ")?;
+    let (labelled_ref, hash) = inner.split_once(", commit ")?;
+    let (kind, git_ref) = labelled_ref.split_once(' ')?;
+    let kind_is_known = matches!(kind, "tag" | "branch" | "ref");
     let fields_are_words = [version, git_ref]
         .iter()
         .all(|field| !field.is_empty() && !field.contains(char::is_whitespace));
@@ -411,7 +423,8 @@ fn parse_version_line(text: &str) -> Option<(&str, &str, &str)> {
         && hash
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    (fields_are_words && hash_is_lower_hex).then_some((version, git_ref, hash))
+    (kind_is_known && fields_are_words && hash_is_lower_hex)
+        .then_some((version, kind, git_ref, hash))
 }
 
 /// Python-style truthiness for a JSON field, so the sandbox/capability checks
@@ -1618,12 +1631,12 @@ mod tests {
     #[test]
     fn version_line_parses_a_traceable_build_string() {
         assert_eq!(
-            parse_version_line("rocm-cli 0.2.0 (main, a1b2c3d)"),
-            Some(("0.2.0", "main", "a1b2c3d"))
+            parse_version_line("rocm-cli 0.2.0 (branch main, commit a1b2c3d)"),
+            Some(("0.2.0", "branch", "main", "a1b2c3d"))
         );
         assert_eq!(
-            parse_version_line("  rocm-cli 1.0.0-rc.1 (v1.0.0, 0123456789abcdef)  "),
-            Some(("1.0.0-rc.1", "v1.0.0", "0123456789abcdef"))
+            parse_version_line("  rocm-cli 1.0.0-rc.1 (tag v1.0.0, commit 0123456789abcdef)  "),
+            Some(("1.0.0-rc.1", "tag", "v1.0.0", "0123456789abcdef"))
         );
     }
 
@@ -1631,12 +1644,15 @@ mod tests {
     fn version_line_rejects_malformed_and_uppercase_hashes() {
         for text in [
             "rocm-cli 0.2.0",
-            "rocm 0.2.0 (main, a1b2c3d)",
-            "rocm-cli 0.2.0 (main a1b2c3d)",
-            "rocm-cli 0.2.0 (main, A1B2C3D)",
-            "rocm-cli 0.2.0 (main, zzz)",
-            "rocm-cli 0.2.0 (main, )",
-            "rocm-cli  (main, a1b2c3d)",
+            "rocm 0.2.0 (branch main, commit a1b2c3d)",
+            "rocm-cli 0.2.0 (branch main commit a1b2c3d)",
+            "rocm-cli 0.2.0 (branch main, commit A1B2C3D)",
+            "rocm-cli 0.2.0 (branch main, commit zzz)",
+            "rocm-cli 0.2.0 (branch main, commit )",
+            "rocm-cli  (branch main, commit a1b2c3d)",
+            "rocm-cli 0.2.0 (main, a1b2c3d)",
+            "rocm-cli 0.2.0 (v0.2.0, commit a1b2c3d)",
+            "rocm-cli 0.2.0 (release v0.2.0, commit a1b2c3d)",
         ] {
             assert_eq!(parse_version_line(text), None, "{text} should not parse");
         }
@@ -1644,9 +1660,12 @@ mod tests {
 
     #[test]
     fn an_unresolved_ref_fails_even_though_it_parses() {
-        assert!(parse_version_line("rocm-cli 0.2.0 (unknown, a1b2c3d)").is_some());
-        let error = assert_version_string("rocm-cli 0.2.0 (unknown, a1b2c3d)", "rocm version")
-            .expect_err("an unknown ref is rejected");
+        assert!(parse_version_line("rocm-cli 0.2.0 (ref unknown, commit a1b2c3d)").is_some());
+        let error = assert_version_string(
+            "rocm-cli 0.2.0 (ref unknown, commit a1b2c3d)",
+            "rocm version",
+        )
+        .expect_err("an unknown ref is rejected");
         assert!(format!("{error}").contains("unresolved ref"), "{error}");
         assert!(
             format!("{error}").contains(
@@ -1655,8 +1674,11 @@ mod tests {
             ),
             "{error}"
         );
-        assert_version_string("rocm-cli 0.0.0-dev (main, a1b2c3d)", "rocm version")
-            .expect("a real ref");
+        assert_version_string(
+            "rocm-cli 0.0.0-dev (branch main, commit a1b2c3d)",
+            "rocm version",
+        )
+        .expect("a real ref");
     }
 
     /// The version must be the one the ref calls for: a release tag's own
@@ -1665,20 +1687,22 @@ mod tests {
     #[test]
     fn the_reported_version_must_be_the_one_the_ref_calls_for() {
         for ok in [
-            "rocm-cli 0.0.0-dev (main, a1b2c3d)",
-            "rocm-cli 0.0.0-dev (vllm, a1b2c3d)",
-            "rocm-cli 0.2.1 (v0.2.1, a1b2c3d)",
-            "rocm-cli 1.2.3-rc.1+build.5 (v1.2.3-rc.1+build.5, a1b2c3d)",
-            "rocm-cli 0.0.0-dev (v1.2.3-rc_1, a1b2c3d)",
+            "rocm-cli 0.0.0-dev (branch main, commit a1b2c3d)",
+            "rocm-cli 0.0.0-dev (branch vllm, commit a1b2c3d)",
+            "rocm-cli 0.2.1 (tag v0.2.1, commit a1b2c3d)",
+            "rocm-cli 1.2.3-rc.1+build.5 (tag v1.2.3-rc.1+build.5, commit a1b2c3d)",
+            "rocm-cli 0.0.0-dev (branch v1.2.3-rc_1, commit a1b2c3d)",
         ] {
             assert_version_string(ok, "rocm version")
                 .unwrap_or_else(|error| panic!("{ok}: {error}"));
         }
         for bad in [
-            "rocm-cli 0.1.0 (main, a1b2c3d)",
-            "rocm-cli 0.0.0-dev (v0.2.1, a1b2c3d)",
-            "rocm-cli v0.2.1 (v0.2.1, a1b2c3d)",
-            "rocm-cli 1.2.3-rc_1 (v1.2.3-rc_1, a1b2c3d)",
+            "rocm-cli 0.1.0 (branch main, commit a1b2c3d)",
+            "rocm-cli 0.0.0-dev (tag v0.2.1, commit a1b2c3d)",
+            "rocm-cli v0.2.1 (tag v0.2.1, commit a1b2c3d)",
+            "rocm-cli 1.2.3-rc_1 (tag v1.2.3-rc_1, commit a1b2c3d)",
+            "rocm-cli 0.2.1 (branch v0.2.1, commit a1b2c3d)",
+            "rocm-cli 0.0.0-dev (tag main, commit a1b2c3d)",
         ] {
             let error = assert_version_string(bad, "rocm version")
                 .expect_err(&format!("{bad} is rejected"));
@@ -2404,7 +2428,7 @@ mod tests {
         assert!(cache_dir.starts_with(root) && data_dir.starts_with(root));
     }
 
-    const FAKE_VERSION: &str = "rocm-cli 0.0.0-dev (main, a1b2c3d)";
+    const FAKE_VERSION: &str = "rocm-cli 0.0.0-dev (branch main, commit a1b2c3d)";
     const FAKE_PORT: &str = "45678";
 
     /// Output that satisfies a check's own expectations, built from the check —
@@ -2584,13 +2608,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let plan = fake_plan(dir.path());
 
-        let short = BTreeMap::from([("rocm -V", "rocm-cli 0.1.0 (main, fffffff)".to_string())]);
+        let short = BTreeMap::from([(
+            "rocm -V",
+            "rocm-cli 0.1.0 (branch main, commit fffffff)".to_string(),
+        )]);
         let (result, _) = execute_with(&plan, &short, &mut |_| {});
         assert!(format!("{}", result.expect_err("-V disagrees")).contains("version flag surfaces"),);
 
         let long = BTreeMap::from([(
             "rocm version",
-            "rocm-cli 0.1.0 (main, fffffff)\nROCm SDK: not detected\nGPU driver: not detected"
+            "rocm-cli 0.1.0 (branch main, commit fffffff)\nROCm SDK: not detected\nGPU driver: not detected"
                 .to_string(),
         )]);
         let (result, _) = execute_with(&plan, &long, &mut |_| {});
@@ -2605,7 +2632,7 @@ mod tests {
     /// earlier equality checks pass and only the assertion under test can fail.
     #[test]
     fn execute_checks_what_rocm_version_reports() {
-        let unknown = "rocm-cli 0.1.0 (unknown, a1b2c3d)";
+        let unknown = "rocm-cli 0.1.0 (ref unknown, commit a1b2c3d)";
         let cases = [
             (
                 unknown,

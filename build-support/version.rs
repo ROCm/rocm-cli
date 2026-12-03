@@ -12,11 +12,11 @@
 //!
 //! - exact tag `vX.Y.Z`, optionally with a `-pre` or `+build` suffix of
 //!   ASCII letters, digits, `.`, `-` and `+` ([`RELEASE_TAG_PATTERN`]) →
-//!   `X.Y.Z (vX.Y.Z, <hash>)`, with a single leading `v` removed
+//!   `X.Y.Z (tag vX.Y.Z, commit <hash>)`, with a single leading `v` removed
 //! - any other resolved ref, including `main` and feature branches →
-//!   `0.0.0-dev (<ref>, <hash>)`, which is not a release
+//!   `0.0.0-dev (branch <ref>, commit <hash>)`, which is not a release
 //! - unresolved ref (`unknown`: no tag, no branch, no git) →
-//!   `<CARGO_PKG_VERSION> (unknown, <hash>)`
+//!   `<CARGO_PKG_VERSION> (ref unknown, commit <hash>)`
 //!
 //! `ROCM_CLI_VERSION_NUMBER` is that leading version on its own, and
 //! `ROCM_CLI_VERSION_REF` and `ROCM_CLI_GIT_HASH` stay set to the inputs.
@@ -28,7 +28,7 @@
 //! per release, so it is the leading version only when the ref did not
 //! resolve. It still reads as a published version (`0.1.0` is also a release
 //! tag), so an unresolved build cannot be told apart from that release by its
-//! leading version alone; its `(unknown, <hash>)` suffix is what marks it.
+//! leading version alone; its `(ref unknown, commit <hash>)` suffix is what marks it.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -88,11 +88,25 @@ const NON_RELEASE_VERSION: &str = "0.0.0-dev";
 /// input is treated as `unknown` so the result is never an empty version.
 fn format_cli_version(version_ref: &str, git_hash: &str, cargo_pkg_version: &str) -> String {
     let version = cli_version_number(version_ref, cargo_pkg_version);
+    let reference = or_unknown(version_ref);
     format!(
-        "{version} ({}, {})",
-        or_unknown(version_ref),
+        "{version} ({} {reference}, commit {})",
+        ref_kind(reference),
         or_unknown(git_hash)
     )
+}
+
+/// What the ref in the version string is, so no number or name in it is bare:
+/// `tag` for a release tag, `ref` for one that did not resolve, `branch` for
+/// every other resolved ref (a branch name, or a tag that is not a release).
+fn ref_kind(version_ref: &str) -> &'static str {
+    if release_version(version_ref).is_some() {
+        "tag"
+    } else if version_ref == "unknown" {
+        "ref"
+    } else {
+        "branch"
+    }
 }
 
 /// The leading version of [`format_cli_version`]'s string, which that
@@ -486,16 +500,16 @@ mod tests {
     fn format_cli_version_reports_a_release_tag_without_its_leading_v() {
         assert_eq!(
             format_cli_version("v0.2.1", "1cde824", "0.1.0"),
-            "0.2.1 (v0.2.1, 1cde824)"
+            "0.2.1 (tag v0.2.1, commit 1cde824)"
         );
         // A pre-release or build suffix is still that release's version.
         assert_eq!(
             format_cli_version("v0.2.1-rc.1", "1cde824", "0.1.0"),
-            "0.2.1-rc.1 (v0.2.1-rc.1, 1cde824)"
+            "0.2.1-rc.1 (tag v0.2.1-rc.1, commit 1cde824)"
         );
         assert_eq!(
             format_cli_version("v0.2.1+build.1", "1cde824", "0.1.0"),
-            "0.2.1+build.1 (v0.2.1+build.1, 1cde824)"
+            "0.2.1+build.1 (tag v0.2.1+build.1, commit 1cde824)"
         );
     }
 
@@ -503,27 +517,27 @@ mod tests {
     fn format_cli_version_reports_main_as_a_dev_build() {
         assert_eq!(
             format_cli_version("main", "abcdef1", "0.1.0"),
-            "0.0.0-dev (main, abcdef1)"
+            "0.0.0-dev (branch main, commit abcdef1)"
         );
         // Same class as `main`: a feature branch, and a name that starts with
         // `v` but is not `vX.Y.Z`, are not releases either.
         assert_eq!(
             format_cli_version("fix/cli-version-string", "abcdef1", "0.1.0"),
-            "0.0.0-dev (fix/cli-version-string, abcdef1)"
+            "0.0.0-dev (branch fix/cli-version-string, commit abcdef1)"
         );
         assert_eq!(
             format_cli_version("vllm", "abcdef1", "0.1.0"),
-            "0.0.0-dev (vllm, abcdef1)"
+            "0.0.0-dev (branch vllm, commit abcdef1)"
         );
         // Not an exact `vX.Y.Z`: too few components, or a separator with no
         // pre-release or build suffix.
         assert_eq!(
             format_cli_version("v0.2", "abcdef1", "0.1.0"),
-            "0.0.0-dev (v0.2, abcdef1)"
+            "0.0.0-dev (branch v0.2, commit abcdef1)"
         );
         assert_eq!(
             format_cli_version("v1.2.3-", "abcdef1", "0.1.0"),
-            "0.0.0-dev (v1.2.3-, abcdef1)"
+            "0.0.0-dev (branch v1.2.3-, commit abcdef1)"
         );
     }
 
@@ -531,16 +545,19 @@ mod tests {
     fn format_cli_version_falls_back_to_the_package_version_only_when_the_ref_is_unknown() {
         assert_eq!(
             format_cli_version("unknown", "unknown", "0.1.0"),
-            "0.1.0 (unknown, unknown)"
+            "0.1.0 (ref unknown, commit unknown)"
         );
         // The hash can still resolve when the ref cannot (detached HEAD, no
         // exact tag). The package version is the fallback for that case only,
         // and an empty input does not produce an empty version.
         assert_eq!(
             format_cli_version("unknown", "abcdef1", "0.1.0"),
-            "0.1.0 (unknown, abcdef1)"
+            "0.1.0 (ref unknown, commit abcdef1)"
         );
-        assert_eq!(format_cli_version("", "", ""), "0.0.0 (unknown, unknown)");
+        assert_eq!(
+            format_cli_version("", "", ""),
+            "0.0.0 (ref unknown, commit unknown)"
+        );
     }
 
     #[test]
@@ -548,24 +565,24 @@ mod tests {
         // Too many components, as the parser's own comment says.
         assert_eq!(
             format_cli_version("v1.2.3.4", "abcdef1", "0.1.0"),
-            "0.0.0-dev (v1.2.3.4, abcdef1)"
+            "0.0.0-dev (branch v1.2.3.4, commit abcdef1)"
         );
         // A build separator with nothing after it, the `+` twin of `v1.2.3-`.
         assert_eq!(
             format_cli_version("v1.2.3+", "abcdef1", "0.1.0"),
-            "0.0.0-dev (v1.2.3+, abcdef1)"
+            "0.0.0-dev (branch v1.2.3+, commit abcdef1)"
         );
         // Three components, but one is not all digits or is empty.
         for near_miss in ["v1.x.3", "v1..3", "vfoo.bar.baz", "v1.2.3a"] {
             assert_eq!(
                 format_cli_version(near_miss, "abcdef1", "0.1.0"),
-                format!("0.0.0-dev ({near_miss}, abcdef1)")
+                format!("0.0.0-dev (branch {near_miss}, commit abcdef1)")
             );
         }
         // A pre-release and a build suffix together are still a release.
         assert_eq!(
             format_cli_version("v1.2.3-rc.1+build.5", "abcdef1", "0.1.0"),
-            "1.2.3-rc.1+build.5 (v1.2.3-rc.1+build.5, abcdef1)"
+            "1.2.3-rc.1+build.5 (tag v1.2.3-rc.1+build.5, commit abcdef1)"
         );
     }
 
