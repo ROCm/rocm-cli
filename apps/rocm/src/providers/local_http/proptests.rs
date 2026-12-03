@@ -139,8 +139,12 @@ impl Read for InterruptingReader {
 
 /// A reader that returns `bytes` and then fails every later read with
 /// `ErrorKind::TimedOut` — an engine that stalled mid-answer without closing the
-/// connection, as the socket's receive timeout reports it.
-struct StallsAfter(Cursor<Vec<u8>>);
+/// connection, as the socket's receive timeout reports it. The kind is this
+/// fixture's own choice — a real socket reports `WouldBlock` on Unix and
+/// `TimedOut` on Windows — which is why the unit tests in `local_http.rs`
+/// share this fixture for a refusal body that stops part-way instead of
+/// keeping a second one: the reader they drive discards the error.
+pub(super) struct StallsAfter(pub(super) Cursor<Vec<u8>>);
 
 impl Read for StallsAfter {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {

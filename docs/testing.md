@@ -2991,14 +2991,36 @@ drives `provider_chat` against a loopback server that refuses with that same
 body and pins the whole error to the sentence, and
 `a_local_refusal_that_is_not_a_context_overflow_still_shows_the_engines_own_words`
 pins the other half, that an unrewritten refusal keeps the status line *and*
-the body. Both of those drive the buffered `provider_chat`;
+the body. Both of those drive the buffered `provider_chat`, which is the
+funnel a `rocm chat` invocation reaches when it resolves a prompt — from
+`--prompt` or from piped stdin, both rendered through
+`chat::render_chat_prompt_text`. That is one of the three ways
+`run_chat_command` ([chat_cmd.rs](../apps/rocm/src/chat_cmd.rs)) can branch,
+and the other two reach neither funnel: with `--prompt` absent and stdin and
+stdout both terminals it hands off to the dashboard chat, which sends through
+a backend of its own and explains an overflow with its own
+`chat_error_message`; and where no prompt is resolved at all — stdin a
+terminal whose redirected stdout kept it out of the branch above, or a
+redirect carrying nothing but whitespace — it prints the status screen
+through `chat::render_chat_text`, which asks `providers::provider_status` and
+sends no chat request for an overflow to arise from. Outside `rocm chat` the
+freeform planner
+([freeform_planner.rs](../apps/rocm/src/freeform_planner.rs)) reaches the same
+buffered funnel, so the rewrite covers it too.
 `a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained`
 drives `provider_stream_chat_with_callback`, which reads its refusal body off
 the socket through a separate reader
 ([local_http.rs](../apps/rocm/src/providers/local_http.rs)) and so can regress
-on its own — it is what `rocm chat` without `--prompt` and the serve summary's
-smoke test both use. Its third case refuses with whitespace only, pinning the
-bare status line against a trailing `:` that would read as a reason cut off.
+on its own — `rocm serve`'s post-launch smoke test
+([serve_summary.rs](../apps/rocm/src/serve_summary.rs)) is its only caller
+outside tests. Its third case refuses with whitespace only, pinning the bare
+status line against a trailing `:` that would read as a reason cut off, and
+its fourth refuses with a body past the 4 KiB cap that bounds what the
+streamed reader takes back, pinning where that body is cut. That cap counts
+bytes, so the cut can land inside a multi-byte character;
+`a_refusal_body_is_cut_on_a_character_boundary`, beside the reader itself,
+pins that the cut moves back to a character boundary rather than reaching the
+user as a replacement character.
 The rewrite itself lives in
 [chat_error.rs](../crates/rocm-dash-core/src/chat_error.rs), one copy for both
 front ends:

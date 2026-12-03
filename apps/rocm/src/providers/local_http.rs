@@ -102,7 +102,7 @@ fn local_endpoint_refusal(status_line: &str, body: &str) -> String {
 const LOCAL_REFUSAL_BODY_CAP: u64 = 4096;
 
 /// Whatever of a streamed response's refusal body has already arrived, up to
-/// [`LOCAL_REFUSAL_BODY_CAP`] bytes.
+/// [`LOCAL_REFUSAL_BODY_CAP`] bytes, cut back to a character boundary.
 ///
 /// Best effort on purpose. Only the headers have been read at this point, and
 /// the request asked for `Connection: close`, so the body normally arrives
@@ -117,6 +117,18 @@ fn read_refusal_body<R: Read>(reader: R) -> String {
     // The error is deliberately dropped: `read_to_end` keeps the bytes it did
     // read, and a partial body is more use than none.
     let _ = limited.read_to_end(&mut buffer);
+    // The cap counts bytes, so it can fall inside a multi-byte character — as
+    // can an engine that stops sending part-way through one. Converting that
+    // half character lossily would end the refusal the user reads with a
+    // replacement character, so drop it instead. `error_len() == None` is
+    // std's own name for input that ran out mid-sequence, which is what tells
+    // a cut apart from bytes the engine sent that are malformed in their own
+    // right; those stay lossy, since nothing here can recover them.
+    if let Err(error) = std::str::from_utf8(&buffer)
+        && error.error_len().is_none()
+    {
+        buffer.truncate(error.valid_up_to());
+    }
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
@@ -334,7 +346,9 @@ mod proptests;
 
 #[cfg(test)]
 mod tests {
+    use super::proptests::StallsAfter;
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn local_provider_endpoint_parser_supports_ipv6_loopback() {
@@ -342,5 +356,71 @@ mod tests {
             parse_http_endpoint("http://[::1]:11435/v1"),
             Some(("::1".to_owned(), 11435))
         );
+    }
+
+    /// A refusal body that never finishes arriving still reports the refusal,
+    /// with whatever did arrive. The socket carries a read timeout, so an
+    /// engine that sends half a body and then stops fails the read rather than
+    /// ending it; returning that error instead would replace a clean 400 with
+    /// a transport error, and waiting for the rest would turn it into a hang.
+    /// Driving this over a real socket would cost the full 30-second timeout,
+    /// so the reader is given what a timed-out socket gives it — the property
+    /// tests' `StallsAfter`, which models that exact condition. Which error
+    /// kind a platform reports for it does not matter here: this reader
+    /// discards the error and keeps the bytes (ROCMAI-1407).
+    #[test]
+    fn a_refusal_body_that_stops_part_way_through_reports_what_arrived() {
+        let partial = read_refusal_body(StallsAfter(Cursor::new(
+            br#"{"error":{"message":"model not"#.to_vec(),
+        )));
+        assert_eq!(partial, r#"{"error":{"message":"model not"#);
+        assert_eq!(
+            local_endpoint_refusal("HTTP/1.1 400 Bad Request", &partial),
+            r#"local provider returned HTTP/1.1 400 Bad Request: {"error":{"message":"model not"#
+        );
+    }
+
+    /// The cap counts bytes, so it can fall inside a multi-byte character. The
+    /// body is cut back to a character boundary rather than converted lossily,
+    /// which would end the refusal the user reads with a replacement
+    /// character at exactly the boundary a non-ASCII engine error reaches
+    /// (ROCMAI-1407). The cap's own value is pinned by
+    /// `a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained`
+    /// in `providers.rs`; this reads the constant instead, so every way a
+    /// 4-byte character can straddle the cut stays covered wherever the cap
+    /// sits. A body that fits is not touched, so the trim cannot fire on one
+    /// the engine sent whole.
+    #[test]
+    fn a_refusal_body_is_cut_on_a_character_boundary() {
+        let whole = "{\"error\":{\"message\":\"caf\u{e9} \u{6f22}\u{5b57} \u{1f680}\"}}";
+        assert_eq!(
+            read_refusal_body(Cursor::new(whole.as_bytes().to_vec())),
+            whole
+        );
+
+        let cap = LOCAL_REFUSAL_BODY_CAP as usize;
+        for inside in 1..=4 {
+            // `\u{1f680}` is four bytes, `inside` of them before the cut.
+            let filler = "o".repeat(cap - inside);
+            let body = format!("{filler}\u{1f680} past the cap");
+            let kept = read_refusal_body(Cursor::new(body.into_bytes()));
+            assert!(
+                !kept.contains('\u{fffd}'),
+                "a character cut after {inside} of its four bytes reached the message as a \
+                 replacement character ({} bytes kept)",
+                kept.len()
+            );
+            let expected = if inside == 4 {
+                format!("{filler}\u{1f680}")
+            } else {
+                filler
+            };
+            assert_eq!(
+                kept.len(),
+                expected.len(),
+                "wrong cut with {inside} of four bytes inside the cap"
+            );
+            assert_eq!(kept, expected);
+        }
     }
 }

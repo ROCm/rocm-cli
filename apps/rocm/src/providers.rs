@@ -1232,16 +1232,19 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The streamed path (`rocm chat` without `--prompt`, the serve summary's
-    /// smoke test) reads its refusal body off the socket itself, apart from the
-    /// buffered path above. A refusal there must carry the same words: the
-    /// overflow is explained, any other refusal keeps the engine's own body
-    /// (ROCMAI-1407). An engine that refuses with a body of only whitespace has
-    /// said nothing, so the refusal is the bare status line: a trailing `:` or
-    /// space would read as though a reason had been cut off.
+    /// The streamed path (`rocm serve`'s post-launch smoke test, its only
+    /// caller outside tests — no `rocm chat` invocation reaches it) reads its
+    /// refusal body off the socket itself, apart from the buffered path above.
+    /// A refusal there must carry the same words: the overflow is explained,
+    /// any other refusal keeps the engine's own body (ROCMAI-1407). An engine
+    /// that refuses with a body of only whitespace has said nothing, so the
+    /// refusal is the bare status line: a trailing `:` or space would read as
+    /// though a reason had been cut off. A body larger than the cap the reader
+    /// bounds itself with is cut there, so a non-200 answered with an
+    /// unbounded body cannot hold the error open.
     #[test]
     fn a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained() -> Result<()> {
-        let streamed_refusal = |reply_body: &'static str| -> Result<String> {
+        let streamed_refusal = |reply_body: String| -> Result<String> {
             let (root, paths) = temp_app_paths("local-provider-streamed-refusal");
             paths.ensure()?;
             let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -1298,7 +1301,7 @@ pub(crate) mod tests {
             Ok(error.to_string())
         };
 
-        let overflow = streamed_refusal(LOCAL_CONTEXT_OVERFLOW_BODY)?;
+        let overflow = streamed_refusal(LOCAL_CONTEXT_OVERFLOW_BODY.to_owned())?;
         assert!(
             overflow.starts_with("This request is larger than the model's context window"),
             "an overflow must be explained, not reported as a status line: {overflow}"
@@ -1307,7 +1310,7 @@ pub(crate) mod tests {
             assert!(!overflow.contains(noise), "`{noise}` leaked: {overflow}");
         }
 
-        let plain = streamed_refusal(r#"{"error":{"message":"model not loaded"}}"#)?;
+        let plain = streamed_refusal(r#"{"error":{"message":"model not loaded"}}"#.to_owned())?;
         assert!(
             plain.contains("local provider returned HTTP/1.1 400 Bad Request"),
             "the status line must survive: {plain}"
@@ -1317,8 +1320,32 @@ pub(crate) mod tests {
             "the engine's own body must survive: {plain}"
         );
 
-        let blank = streamed_refusal("  \n")?;
+        let blank = streamed_refusal("  \n".to_owned())?;
         assert_eq!(blank, "local provider returned HTTP/1.1 400 Bad Request");
+
+        // 4096 bytes of body and not one more. The number is written out here
+        // rather than read from the constant so that widening the cap has to
+        // be a deliberate edit to this expectation too, and the marker sits
+        // past it so a reader that took the whole body would be caught by
+        // something other than the length.
+        let marker = "PAST-THE-CAP";
+        let oversized = streamed_refusal(format!(
+            r#"{{"error":{{"message":"{}{marker}"}}}}"#,
+            "o".repeat(5000)
+        ))?;
+        let capped_body = oversized
+            .strip_prefix("local provider returned HTTP/1.1 400 Bad Request: ")
+            .unwrap_or_else(|| panic!("the status line must introduce the body: {oversized}"));
+        assert_eq!(
+            capped_body.len(),
+            4096,
+            "an unbounded refusal body must be cut at the cap: {} bytes",
+            capped_body.len()
+        );
+        assert!(
+            !oversized.contains(marker),
+            "nothing past the cap may reach the message: {oversized}"
+        );
         Ok(())
     }
 
