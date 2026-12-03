@@ -478,6 +478,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -621,6 +622,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -646,6 +648,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{}/v1", SERVED_PORT + 7),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -697,6 +700,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -816,6 +820,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -855,6 +860,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -939,6 +945,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: "https://gateway.example/v1".into(),
                 model: "m".into(),
+                model_named: true,
                 api_key: Some("k".into()),
                 auth_header: None,
             }),
@@ -1040,6 +1047,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{}/v1", SERVED_PORT + 7),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -1118,6 +1126,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{}/v1", SERVED_PORT + 7),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -1174,6 +1183,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: "mock://offline-demo".into(),
                 model: "mock-agent".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -1208,6 +1218,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -1263,6 +1274,7 @@ mod tests {
         s.set_detect_result(Some(crate::llm::LlmConfig {
             base_url: format!("http://127.0.0.1:{}/v1", SERVED_PORT + 7),
             model: "m".into(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         }));
@@ -1282,6 +1294,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{}/v1", SERVED_PORT + 7),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),

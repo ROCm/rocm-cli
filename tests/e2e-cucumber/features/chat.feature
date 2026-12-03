@@ -396,6 +396,24 @@ Feature: Chat and endpoint detection
     And the CLI offers a chat command for that model without --tools and says why
     And the served model never received the prompt
 
+  # The model name was only ever on the consent gate, which is gone the moment
+  # the user accepts it — from then on the panel said just "Chat". With
+  # `/detect` and `/provider` both able to swap the backend mid-session, a user
+  # had no way to tell which model answered.
+  #
+  # The unit tests beside the title build its text directly, so nothing held the
+  # real TUI to putting that text on screen once a live backend was attached.
+  # This drives the real terminal and reads the name off the rendered panel.
+  @id:chat-names-the-connected-model @requires-os:linux
+  Scenario: chat-31 - The chat names the model it is connected to
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat names the model that is answering
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
   # The dashboard's own view of what is running comes from the managed-service
   # registry, which is blind to an endpoint it never registered — one restored
   # from config, or an engine started outside the CLI. For those the tab kept
@@ -404,7 +422,7 @@ Feature: Chat and endpoint detection
   # by stopping the server itself rather than by removing its record, so the
   # registry cannot be what notices.
   @id:chat-stopped-model-reported-on-return @requires-os:linux
-  Scenario: chat-31 - Returning to the Chat view reports a model that stopped while the user was away
+  Scenario: chat-32 - Returning to the Chat view reports a model that stopped while the user was away
     Given a running managed model is available locally
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
@@ -416,7 +434,7 @@ Feature: Chat and endpoint detection
     Then interactive chat exits successfully
 
   @id:chat-stopped-model-refuses-the-message @requires-os:linux
-  Scenario: chat-32 - A message to a stopped model is refused rather than failing against it
+  Scenario: chat-33 - A message to a stopped model is refused rather than failing against it
     Given a running managed model is available locally
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
@@ -432,10 +450,10 @@ Feature: Chat and endpoint detection
   # slash branch — which the refusal used to sit below, so this route reached
   # the dead endpoint and produced the raw transport error the scenario above
   # exists to prevent. A separate scenario rather than another send appended to
-  # chat-32: the refusal from that scenario's first message is still on screen,
+  # chat-33: the refusal from that scenario's first message is still on screen,
   # so asserting it again there would pass whatever this route did.
   @id:chat-stopped-model-refuses-the-slash-command @requires-os:linux
-  Scenario: chat-33 - A /chat command to a stopped model is refused like any other message
+  Scenario: chat-34 - A /chat command to a stopped model is refused like any other message
     Given a running managed model is available locally
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation

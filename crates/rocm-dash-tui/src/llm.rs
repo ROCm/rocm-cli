@@ -35,6 +35,17 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 pub struct LlmConfig {
     pub base_url: String,
     pub model: String,
+    /// Whether something actually named `model`.
+    ///
+    /// True when the user configured it or the endpoint reported it; false
+    /// when [`DEFAULT_CHAT_MODEL`] stands in for one nobody supplied.
+    ///
+    /// Carried rather than recovered by comparing `model` against the constant:
+    /// a server may legitimately serve a model called `local-model`, and the
+    /// comparison cannot tell that apart from the stand-in. The Chat tab
+    /// captions an unnamed model differently, so getting this wrong misreports
+    /// the session.
+    pub model_named: bool,
     pub api_key: Option<String>,
     /// Custom auth header NAME (e.g. `Ocp-Apim-Subscription-Key`). When set, the
     /// `api_key` value is sent in this header instead of `Authorization: Bearer`.
@@ -46,6 +57,7 @@ impl std::fmt::Debug for LlmConfig {
         f.debug_struct("LlmConfig")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("model_named", &self.model_named)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("auth_header", &self.auth_header)
             .finish()
@@ -80,9 +92,8 @@ pub fn resolve_llm_config(
         .or_else(|| probe_ok.then(|| DEFAULT_CHAT_BASE_URL.to_string()))?;
 
     // model precedence: CLI > config > built-in default.
-    let model = cli_model
-        .or(cfg_model)
-        .map_or_else(|| DEFAULT_CHAT_MODEL.to_string(), str::to_string);
+    let named = cli_model.or(cfg_model);
+    let model = named.map_or_else(|| DEFAULT_CHAT_MODEL.to_string(), str::to_string);
 
     // Loopback base_urls talk to a local server that needs no gateway auth;
     // never attach a cloud subscription-key header/api_key to them (prevents a
@@ -102,6 +113,7 @@ pub fn resolve_llm_config(
     Some(LlmConfig {
         base_url,
         model,
+        model_named: named.is_some(),
         api_key: if is_loopback {
             None
         } else {
@@ -306,10 +318,15 @@ pub fn pick_served_model(
 /// Build an [`LlmConfig`] for a locally-detected engine. Local OpenAI-compatible
 /// servers (Lemonade / vLLM) need no gateway auth, so `api_key`/`auth_header`
 /// are `None`. Pure.
-pub fn detected_llm_config(base_url: &str, model: &str) -> LlmConfig {
+///
+/// `model` is `None` where the endpoint did not say what it serves, which
+/// substitutes [`DEFAULT_CHAT_MODEL`] and records that nothing named it — an
+/// `&str` parameter would let a caller pass the stand-in as though it had.
+pub fn detected_llm_config(base_url: &str, model: Option<&str>) -> LlmConfig {
     LlmConfig {
         base_url: base_url.to_string(),
-        model: model.to_string(),
+        model: model.unwrap_or(DEFAULT_CHAT_MODEL).to_string(),
+        model_named: model.is_some(),
         api_key: None,
         auth_header: None,
     }
@@ -396,10 +413,25 @@ mod tests {
     }
 
     #[test]
+    fn detected_llm_config_records_whether_the_endpoint_named_the_model() {
+        // `None` is the endpoint declining to say: the stand-in goes on the
+        // wire, but it is not reported as an id anything named.
+        let silent = detected_llm_config("http://localhost:13305/v1", None);
+        assert_eq!(silent.model, DEFAULT_CHAT_MODEL);
+        assert!(!silent.model_named);
+        // A server that genuinely serves a model with the stand-in's name has
+        // named it, and the flag is what tells the two apart.
+        let same_name = detected_llm_config("http://localhost:13305/v1", Some(DEFAULT_CHAT_MODEL));
+        assert_eq!(same_name.model, DEFAULT_CHAT_MODEL);
+        assert!(same_name.model_named);
+    }
+
+    #[test]
     fn detected_llm_config_carries_no_auth() {
-        let c = detected_llm_config("http://localhost:13305/v1", "m");
+        let c = detected_llm_config("http://localhost:13305/v1", Some("m"));
         assert_eq!(c.base_url, "http://localhost:13305/v1");
         assert_eq!(c.model, "m");
+        assert!(c.model_named);
         assert_eq!(c.api_key, None);
         assert_eq!(c.auth_header, None);
     }
@@ -419,6 +451,7 @@ mod tests {
         .unwrap();
         assert_eq!(r.base_url, "http://cli:1");
         assert_eq!(r.model, "cli-model");
+        assert!(r.model_named, "a CLI model is one somebody named");
         assert_eq!(r.api_key.as_deref(), Some("k"));
         assert_eq!(r.auth_header.as_deref(), Some("Ocp-Apim-Subscription-Key"));
     }
@@ -438,6 +471,7 @@ mod tests {
         .unwrap();
         assert_eq!(r.base_url, "http://cfg:2");
         assert_eq!(r.model, "cfg-model");
+        assert!(r.model_named, "a configured model is one somebody named");
         assert_eq!(r.api_key, None);
     }
 
@@ -457,6 +491,10 @@ mod tests {
         assert_eq!(r.base_url, "http://env:3");
         // No model anywhere → built-in default.
         assert_eq!(r.model, DEFAULT_CHAT_MODEL);
+        assert!(
+            !r.model_named,
+            "nothing named a model, so the id is the stand-in"
+        );
         assert_eq!(r.api_key.as_deref(), Some("k"));
     }
 

@@ -144,6 +144,22 @@ pub trait AgentClient: Send + Sync {
         history: &[ChatTurn],
         snapshot: StateSnapshot,
     ) -> Result<String, AgentError>;
+
+    /// The model id this backend actually sends with each request.
+    ///
+    /// Lives on the seam rather than being read back off `LlmConfig` because a
+    /// backend may resolve its own default (the Anthropic client substitutes
+    /// one for an empty `model`), and because `chat_llm` keeps pointing at the
+    /// endpoint a `/provider` switch replaced.
+    fn model(&self) -> &str;
+
+    /// Whether [`model`](Self::model) is a stand-in for an id nobody supplied,
+    /// rather than one the user configured or the endpoint reported.
+    ///
+    /// No default: a backend that resolves its own model always knows which it
+    /// has, and a default would let a new one inherit the wrong answer in
+    /// silence.
+    fn model_is_placeholder(&self) -> bool;
 }
 
 /// Shared test fixture: a representative [`StateSnapshot`] used across

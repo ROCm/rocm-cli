@@ -933,6 +933,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: "http://127.0.0.1:18321/v1".into(),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
