@@ -544,7 +544,7 @@ fn amdgpu_log_hits(text: &str) -> Vec<String> {
 fn journalctl_answered(out: &str) -> bool {
     out.lines()
         .map(str::trim)
-        .any(|line| !line.is_empty() && !(line.starts_with("--") && line.ends_with("--")))
+        .any(|line| !line.is_empty() && (!line.starts_with("--") || !line.ends_with("--")))
 }
 
 /// What a check is told when neither reader would open the kernel log.
