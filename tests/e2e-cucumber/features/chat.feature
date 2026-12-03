@@ -413,3 +413,99 @@ Feature: Chat and endpoint detection
     Then the chat names the model that is answering
     When the user quits interactive chat
     Then interactive chat exits successfully
+
+  # `/provider openai|anthropic` can rename the tab the same way: the title
+  # follows whichever backend is actually answering, not the endpoint the
+  # user last accepted (chat-31's own point). That switch is deliberately NOT
+  # driven as a Gherkin scenario here — it is covered only by the unit test
+  # `the_rendered_name_follows_the_backend_not_the_configured_endpoint`
+  # (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`). Reaching that path for real
+  # means constructing a client against the real cloud provider's hardcoded
+  # base URL, which first needs a real credential — no lane this suite runs
+  # on holds one, and a test-only bypass on that one path would weaken the
+  # exact guarantee the hardcoding exists for: that `/provider openai` really
+  # does talk to the real cloud, never a local stand-in wearing its name.
+
+  # A local engine the user already accepted can be swapped out mid-session
+  # for a different one via `/detect`, and the tab has to follow it the same
+  # way it followed the first — this is the chat-31 guarantee under a second
+  # accept, not a new one. The unit tests beside the title build its text
+  # directly, so nothing holds the real `/detect accept` round trip to
+  # rebuilding the live backend and re-reading its name; this drives the real
+  # terminal through both accepts and reads the name off the panel each time.
+  #
+  # Technical Details: both engines are the usual `running managed model`
+  # mock (`MockServer::start`/`setup_managed_model` in `dash_steps.rs`), each
+  # on its own OS-assigned port, registered as a managed service. The second
+  # registration overwrites the first's record (`write_service_record_with`
+  # always writes the one file `e2e-mock.json`), which is what makes
+  # `/detect`'s registry-first lookup (`detect_managed_chat` in
+  # `crates/rocm-dash-tui/src/app/chat.rs`) find the second engine without
+  # ever TCP-probing a well-known port — a deliberate choice over binding a
+  # mock to one of those ports, which would risk colliding with whatever a
+  # real host already has listening there. `/detect` then `/detect accept`,
+  # typed through the pty as ordinary chat input, drive the same slash-command
+  # path a user would.
+  @id:chat-local-engine-switch-renames-the-tab @requires-os:linux
+  Scenario: chat-32 - Detecting and accepting a different local engine renames the tab to that engine's model
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat names the model that is answering
+    Given a different local engine is now available
+    When the user detects and accepts a local engine
+    Then the chat names the newly connected model
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # An endpoint can be reachable and able to answer chat without ever saying
+  # which model it is running — an empty `/v1/models` listing is not the same
+  # failure as `chat-26`'s "no server running". The caption this drives is the
+  # same one the unit tests
+  # `title_marks_the_placeholder_as_a_model_the_endpoint_never_named` and
+  # `a_narrowed_placeholder_title_never_strands_the_bare_placeholder` build
+  # directly, so nothing held the real TUI to actually reaching it against an
+  # endpoint that behaves this way end to end.
+  #
+  # Technical Details: `MockServer::start_reporting_no_model` serves chat
+  # normally but returns an empty `/v1/models` list. The endpoint is wired in
+  # through `dashboard.tui.chat_url` in the scenario's isolated config.json,
+  # not `OPENAI_BASE_URL` — the pty driver (`tui_driver.rs`) deliberately
+  # strips that and the other provider-credential env vars on every spawn, so
+  # these interactive journeys can never pick up a cloud backend by accident.
+  # No managed-service record is registered, so startup resolves through the
+  # *configured*-endpoint path (`chat_runtime.rs`'s
+  # `StartupChatOutcome::Configured`), not local managed-service discovery.
+  @id:chat-unreported-model-is-captioned-as-unresolved @requires-os:linux
+  Scenario: chat-33 - An endpoint that never reports a model is captioned as unreported
+    Given a local endpoint that never reports which model it is serving
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat captions the connection as a model the endpoint never named
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # A model id long enough to overrun the panel is shortened rather than left
+  # to blow out the frame or be silently dropped — the unit test
+  # `a_long_model_name_is_shortened_to_the_panel_width` builds the cut
+  # directly; this drives the real terminal to reach it with a real model name
+  # and confirms the dropped tail is actually gone from the screen, not merely
+  # from the string the title function returned.
+  #
+  # Technical Details: reuses `running managed model`'s setup
+  # (`setup_managed_model`'s shape in `dash_steps.rs`) with a model id long
+  # enough that even the pty's ordinary 80-column geometry (`tui_driver.rs`'s
+  # default `ROWS`/`COLS` — already the narrowest size this driver offers, so
+  # no resize is needed) overruns `transcript_title`'s budget (`chat.rs`'s
+  # `TITLE_FRAME_COST` subtracted from the panel width).
+  @id:chat-long-model-name-is-shortened-not-dropped @requires-os:linux
+  Scenario: chat-34 - A model name too long for the terminal is shortened rather than dropped
+    Given a running managed model whose name is longer than the chat panel is wide
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat names a shortened form of the model, not its full name
+    When the user quits interactive chat
+    Then interactive chat exits successfully

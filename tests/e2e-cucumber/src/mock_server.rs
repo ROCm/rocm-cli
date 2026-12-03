@@ -388,6 +388,11 @@ struct ServerState {
     /// after the request has been recorded, so the history still holds what the
     /// client sent.
     chat_refusal: Option<Arc<Value>>,
+    /// `true` only when started via [`MockServer::start_reporting_no_model`]:
+    /// `/v1/models` lists zero entries while every other route answers
+    /// normally, simulating an endpoint that is reachable and can serve chat
+    /// but never says which model it is running.
+    models_hidden: bool,
 }
 
 /// A tool call the mock model makes in reply to a user turn containing
@@ -553,6 +558,7 @@ impl MockServer {
             chat_script: None,
             tool_call: None,
             chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -600,6 +606,7 @@ impl MockServer {
             chat_script: None,
             tool_call: None,
             chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -718,6 +725,7 @@ impl MockServer {
             chat_script: None,
             tool_call,
             chat_refusal: None,
+            models_hidden: false,
         };
 
         let mut app = Router::new()
@@ -768,6 +776,7 @@ impl MockServer {
             chat_script: Some(Arc::new(script)),
             tool_call: None,
             chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -858,6 +867,7 @@ impl MockServer {
                     "n_ctx": context_tokens,
                 }
             }))),
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -896,6 +906,45 @@ impl MockServer {
             chat_paths: Arc::new(Mutex::new(Vec::new())),
             completion_requests: Arc::new(Mutex::new(Vec::new())),
             scripted: None,
+        }
+    }
+
+    /// Like [`Self::start`], but `/v1/models` lists zero entries while chat
+    /// completions still answer normally — an endpoint that is reachable and
+    /// can serve, but never says which model it is running (distinct from
+    /// [`Self::start_rejecting`], where nothing answers at all). `model_name`
+    /// is still what `/v1/chat/completions` echoes back as the `model` field
+    /// of its reply, so a scenario can tell the request landed even though the
+    /// listing stays empty.
+    pub async fn start_reporting_no_model(model_name: &str) -> Self {
+        let last_chat_request = Arc::new(Mutex::new(None));
+        let chat_paths = Arc::new(Mutex::new(Vec::new()));
+        let completion_requests = Arc::new(Mutex::new(Vec::new()));
+        let state = ServerState {
+            model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
+            metrics: None,
+            scripted_metrics: None,
+            last_chat_request: Arc::clone(&last_chat_request),
+            chat_paths: Arc::clone(&chat_paths),
+            completion_requests: Arc::clone(&completion_requests),
+            chat_script: None,
+            tool_call: None,
+            chat_refusal: None,
+            models_hidden: true,
+        };
+        let app = Router::new()
+            .route("/v1/models", get(handle_models))
+            .route("/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat))
+            .route("/chat/completions", post(handle_chat))
+            .with_state(state);
+        Self {
+            server: http_server::spawn(app).await,
+            scripted: None,
+            last_chat_request,
+            chat_paths,
+            completion_requests,
         }
     }
 
@@ -1121,6 +1170,12 @@ pub fn write_service_record_with(
 }
 
 async fn handle_models(State(state): State<ServerState>) -> Json<Value> {
+    // An endpoint started via `start_reporting_no_model` is reachable and can
+    // still serve chat completions, but never says which model it is running —
+    // the listing itself is the thing being withheld, not a failure response.
+    if state.models_hidden {
+        return Json(json!({"object": "list", "data": []}));
+    }
     let data = state
         .models_listed_before
         .iter()
