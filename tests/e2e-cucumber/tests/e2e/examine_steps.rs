@@ -224,11 +224,15 @@ async fn assert_version_returned(world: &mut E2eWorld) {
         .and_then(|value| value.strip_suffix(')'))
         .and_then(|value| value.split_once(" ("))
         .and_then(|(version, rest)| {
-            rest.split_once(", ")
-                .map(|(reference, hash)| (version, reference, hash))
+            rest.split_once(", commit ")
+                .and_then(|(labelled_ref, hash)| {
+                    labelled_ref
+                        .split_once(' ')
+                        .map(|(kind, reference)| (version, kind, reference, hash))
+                })
         });
-    let Some((version, reference, hash)) = parsed else {
-        panic!("expected 'rocm-cli <version> (<ref>, <hash>)': {output}");
+    let Some((version, kind, reference, hash)) = parsed else {
+        panic!("expected 'rocm-cli <version> (<kind> <ref>, commit <hash>)': {output}");
     };
     assert!(!version.is_empty(), "version is empty: {output}");
     assert!(!reference.is_empty(), "version ref is empty: {output}");
@@ -244,6 +248,17 @@ async fn assert_version_returned(world: &mut E2eWorld) {
         version,
         expected_leading_version(reference),
         "the leading version does not follow from the ref: {output}"
+    );
+    // Each name in the string is labelled with what it is: a release version
+    // reads `tag`, any other resolved ref `branch`.
+    let expected_kind = if expected_leading_version(reference) == "0.0.0-dev" {
+        "branch"
+    } else {
+        "tag"
+    };
+    assert_eq!(
+        kind, expected_kind,
+        "the ref {reference:?} is labelled {kind:?}: {output}"
     );
 
     // `rocm version`'s own two lines beyond the build string. Both are printed
