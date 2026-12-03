@@ -43,7 +43,8 @@ use framework::probe_framework;
 // and a reader outside wanting to know *which* line it has must ask
 // `svm_log_kind`, which is the question that has two different answers.
 pub(crate) use host_env::{
-    DMESG_HITS_KEPT, DMESG_LINES_SCANNED, KERNEL_LOG_UNREADABLE, SvmLogKind, svm_log_kind,
+    DMESG_HITS_KEPT, DMESG_LINES_SCANNED, KERNEL_LOG_UNREADABLE, SVM_ALREADY_ALLOCATED,
+    SVM_MAPPING_FAILED, SvmLogKind, svm_log_kind,
 };
 use host_env::{
     probe_container, probe_cpu_linux, probe_cpu_windows, probe_dmesg_amdgpu, probe_env, probe_os,

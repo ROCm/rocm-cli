@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 //! The checks that apply on Linux only: the kernel and the amdgpu module, device
-//! node access, the package repositories and the repo-native install, and the
-//! helpers that pick which package manager's commands to print.
+//! node access, the package repositories and the repo-native install, the
+//! GTT/TTM aperture an integrated GPU is given and the amdkfd SVM failures the
+//! kernel log reports against it, and the helpers that pick which package
+//! manager's commands to print.
 
 use super::scoring::{
     KEYWORDS_CONTAINER, KEYWORDS_DPKG_BROKEN, KEYWORDS_IOMMU_HANG, KEYWORDS_KFD_PERMISSION,

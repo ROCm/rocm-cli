@@ -7350,7 +7350,7 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   recent kernel log. `diagnose-98`, `diagnose-99` and `diagnose-100`
   (`@requires-os:linux`; these are Linux kernel parameters) extend the same
   planted gfx1151 host with a `/proc/cmdline`, a `/proc/meminfo` reporting
-  128 GiB, and a `journalctl` of their own on the CLI's `PATH` - the kernel log
+  128 GiB, and a `journalctl` of their own on the CLI's `PATH` — the kernel log
   is obtained by running a command, not by reading a file, so the host-root seam
   cannot supply it. `diagnose-98` plants a `ttm.pages_limit` a third of what
   `amdgpu.gttsize` asks for and requires the smaller ceiling to be named, a
@@ -7398,8 +7398,9 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   is unaffected: nothing in the SVM phrase list matches those lines, so
   `an_svm_mapping_failure_is_kept_and_the_virtualisation_lines_are_not` and
   `diagnose-100` both still pass under that mutation. They pin the phrase gate,
-  not the line filter. An earlier revision of this paragraph said they fail on
-  it; they do not, and a reviewer running the mutation found so.
+  not the line filter — so a mutation of the line filter alone is not one this
+  suite kills, and the cost of widening it is the boot noise above rather than
+  a failing test.
 
   `an_svm_failure_survives_a_later_flood_of_unrelated_amdgpu_lines`, alongside
   it, pins the other half of that selection: the window keeps at most

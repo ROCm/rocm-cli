@@ -6722,11 +6722,10 @@ const UNIFIED_MEMORY_CAPPED_PAGES: u64 = 32 * 1024 * PAGES_PER_MIB;
 /// `dmesg_amdgpu_tail` -- which `rocm examine --json` prints and a problem
 /// report carries.
 ///
-/// It would *not* change this scenario's verdict, and this comment used to
-/// claim it would: the SVM phrase list matches neither line, so the detector
-/// still reports no failure and the scenario still passes under that
-/// mutation. These lines hold the filter against a reader, not against the
-/// suite.
+/// It would *not* change this scenario's verdict: the SVM phrase list matches
+/// neither line, so the detector still reports no failure and the scenario
+/// still passes under that mutation. These lines hold the filter against a
+/// reader, not against the suite.
 const KERNEL_LOG_WITHOUT_SVM_FAILURE: &str = "\
 [    3.100000] kvm_amd: SVM: Virtual VMLOAD VMSAVE supported
 [    3.100001] kvm_amd: SVM: LBR virtualization supported
@@ -6963,6 +6962,7 @@ async fn user_diagnoses_unified_memory(world: &mut E2eWorld) {
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
 }
+
 // ── A device group the machine cannot name ─────────────────────────
 
 /// The remedy a device-permission failure is diagnosed with.
@@ -7313,6 +7313,7 @@ async fn assert_absent_svm_failure_is_qualified(world: &mut E2eWorld) {
          only the second one is true: {verdict}"
     );
 }
+
 #[then("every group named in the remedy exists on the machine")]
 async fn assert_named_groups_exist(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no diagnose output");

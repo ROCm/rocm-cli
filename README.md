@@ -789,7 +789,7 @@ closing line names the first cause listed.
   `amdgpu.gttsize` kernel parameter, the `ttm.pages_limit` kernel parameter
   (`amdttm.pages_limit` where the out-of-tree `amdgpu-dkms` packages are
   installed), and the BIOS carve-out. The two kernel parameters are in
-  different units - `gttsize` counts MiB, `pages_limit` counts 4 KiB pages - so
+  different units — `gttsize` counts MiB, `pages_limit` counts 4 KiB pages — so
   a `pages_limit` below `gttsize` x 256 caps the aperture however large
   `gttsize` reads. `rocm diagnose` names that smaller ceiling specifically and
   offers both parameters sized to usable RAM (`MemTotal`, which is already net
