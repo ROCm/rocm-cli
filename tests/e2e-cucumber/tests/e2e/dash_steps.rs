@@ -1550,17 +1550,26 @@ async fn type_into_serve_wizard(world: &mut E2eWorld, text: String) {
 
 #[then("the serve wizard is still open with the host unchanged")]
 async fn serve_wizard_still_open_host_unchanged(world: &mut E2eWorld) {
-    let tui = session(world);
-    tui.wait_until_gone("editing host", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("Host edit was not cancelled by Escape: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Serve a model")
-            && screen.contains("[127.0.0.1]")
-            && !screen.contains("editing host"),
-        "Escape did not cleanly cancel the Host edit:\n{screen}"
-    );
+    // Every part is read from the one frame that ended the wait rather than
+    // from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its Host edit cancelled",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("editing host") {
+                missing.push("the Host edit cancelled".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            if !screen.contains("[127.0.0.1]") {
+                missing.push("\"[127.0.0.1]\" (the host unchanged)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
 }
 
 #[when(expr = "the user presses Down {int} times in the serve wizard")]
@@ -1672,19 +1681,23 @@ async fn serve_wizard_stages_launch_on(world: &mut E2eWorld, engine: String) {
 async fn serve_wizard_approval_closes_wizard_stays(world: &mut E2eWorld) {
     // Waiting for the approval to clear between two Escapes keeps them from
     // coalescing into one in the same PTY read, and shows the first one closed
-    // only the approval.
-    let tui = session(world);
-    tui.wait_until_gone(
-        "Port: automatic; endpoint shown after launch",
-        default_timeout(),
+    // only the approval. Both halves are read from the one frame that ended
+    // the wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its approval closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Port: automatic; endpoint shown after launch") {
+                missing.push("the serve approval closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
     )
-    .await
-    .unwrap_or_else(|e| panic!("the serve approval did not close: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Serve a model"),
-        "Escape on the approval closed the whole wizard:\n{screen}"
-    );
+    .await;
 }
 
 #[then(expr = "the serve wizard refuses to launch and says {string}")]
