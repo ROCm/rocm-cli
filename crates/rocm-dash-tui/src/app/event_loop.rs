@@ -80,8 +80,18 @@ fn seed_registry_probe_and_hosting(
 /// `due` is the last time this fired and `now` the current instant, both passed
 /// in rather than read here, so the cadence and its tab gate are testable
 /// without the async terminal loop that owns the real clock.
+///
+/// Time spent on another tab does not accrue towards the interval: `due` is held
+/// at `now` while away, so arriving at Chat starts a fresh [`ENDPOINT_RECHECK`].
+/// Letting it go stale instead made the first tick after a long spell elsewhere
+/// already overdue, so a `Down` verdict from `enter_tab`'s arrival question was
+/// immediately followed by a second, redundant one.
 fn run_endpoint_recheck(state: &mut AppState, due: &mut Instant, now: Instant) {
-    if state.active_tab != ActiveTab::Chat || now.duration_since(*due) < ENDPOINT_RECHECK {
+    if state.active_tab != ActiveTab::Chat {
+        *due = now;
+        return;
+    }
+    if now.duration_since(*due) < ENDPOINT_RECHECK {
         return;
     }
     *due = now;
@@ -1009,7 +1019,56 @@ mod tests {
             !s.chat_probe_dispatch,
             "a tab that draws no chat must not drive the recheck"
         );
-        assert_eq!(due, start, "and the clock must not advance either");
+        assert_eq!(
+            due,
+            start + Duration::from_mins(1),
+            "and the interval is held at the present while away, so time spent \
+             on another tab does not count towards the next recheck"
+        );
+    }
+
+    /// Arriving at Chat after a long spell elsewhere must not fire the recheck
+    /// on the first tick. `enter_tab` already asks the endpoint on arrival, so
+    /// an interval that accrued while away turns that one question into two
+    /// back to back. The literal minute is far outside `ENDPOINT_RECHECK`, so
+    /// this is only green if time away genuinely does not accrue.
+    #[test]
+    fn arriving_at_chat_after_a_long_absence_starts_a_fresh_interval() {
+        let mut s = chatting_with_a_silent_endpoint();
+        s.enter_tab(ActiveTab::Observe);
+        let start = Instant::now();
+        let mut due = start;
+
+        // A minute elsewhere, ticking the loop as the dashboard really does.
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_mins(1));
+
+        // Then the user opens Chat and the arrival question is answered `Down`.
+        s.enter_tab(ActiveTab::Chat);
+        s.chat_probe_dispatch = false;
+        let epoch = s.chat_probe_epoch;
+        s.set_chat_probe_result("http://127.0.0.1:18321/v1", epoch, false);
+
+        run_endpoint_recheck(
+            &mut s,
+            &mut due,
+            start + Duration::from_mins(1) + Duration::from_secs(1),
+        );
+
+        assert!(
+            !s.chat_probe_dispatch,
+            "the arrival question just asked — the recheck must wait its interval"
+        );
+
+        // And the cadence still works from there: 5s after arrival it fires.
+        run_endpoint_recheck(
+            &mut s,
+            &mut due,
+            start + Duration::from_mins(1) + Duration::from_secs(5),
+        );
+        assert!(
+            s.chat_probe_dispatch,
+            "the interval still runs, it just restarted on arrival"
+        );
     }
 
     /// Every cell a `TestBackend` frame painted, trimmed — `""` for a frame the

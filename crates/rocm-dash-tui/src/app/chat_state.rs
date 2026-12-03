@@ -741,6 +741,54 @@ mod tests {
         assert_eq!(last.content, ENDPOINT_DOWN_MSG);
     }
 
+    /// `/chat <prompt>` is a passthrough that dispatches from inside the slash
+    /// branch, which `submit_chat`'s refusal sits *below* — so it has to carry
+    /// the same guard itself or it is a way around the whole feature. Driven
+    /// through `submit_chat` rather than `handle_slash_command` so it pins the
+    /// route a user actually types, including the ordering that caused the gap.
+    #[test]
+    fn a_silent_endpoint_refuses_a_slash_chat_passthrough_too() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        answer_probe(&mut s, false);
+
+        s.chat_input = "/chat are you there?".into();
+        s.submit_chat();
+
+        assert!(
+            !s.chat_dispatch,
+            "/chat must not smuggle a message past the refusal"
+        );
+        assert!(
+            !s.chat_sending,
+            "and must not leave the chat wedged in-flight waiting for a reply \
+             that was never requested"
+        );
+        let last = s.chat.last().expect("a turn explaining the refusal");
+        assert_eq!(last.role, ChatRole::Error);
+        assert_eq!(last.content, ENDPOINT_DOWN_MSG);
+    }
+
+    /// The guard must refuse only what is actually refused: a healthy endpoint
+    /// still dispatches through the same passthrough. Without this, returning
+    /// early for every `/chat <prompt>` would pass the test above.
+    #[test]
+    fn a_healthy_endpoint_still_dispatches_a_slash_chat_passthrough() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        answer_probe(&mut s, true);
+
+        s.chat_input = "/chat hello".into();
+        s.submit_chat();
+
+        assert!(
+            s.chat_dispatch,
+            "a live endpoint still takes the passthrough"
+        );
+        assert!(s.chat_sending);
+        let last = s.chat.last().expect("the user turn");
+        assert_eq!(last.role, ChatRole::User);
+        assert_eq!(last.content, "hello");
+    }
+
     /// An endpoint that answers must not be reported stopped, or the fix trades
     /// one wrong verdict for another.
     #[test]
