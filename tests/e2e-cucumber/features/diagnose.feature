@@ -1570,3 +1570,35 @@ Feature: Diagnosing failures and listing fixes
     Then the CLI reports the kernel's own SVM mapping failure as the cause
     When that machine's kernel log no longer carries the failure, and the CLI is asked again
     Then the report says only that the recent log was read, not that the machine never failed
+
+  # The floor. Everything above is planted at 128 GiB, so the outcome a small
+  # APU actually gets -- no figure at all -- was reachable only in unit tests
+  # until now, and it is the one a user on an 8 GiB handheld meets first.
+  #
+  # The planted host has 7 GiB: below the 8 GiB floor, but above the break-even
+  # where three quarters of RAM would still fit under the kernel's own ceiling.
+  # That band is the one worth running end to end, because the entry has a
+  # figure it could name and declines it on margin; a host below the break-even
+  # is refused by arithmetic and would pass even if the floor did not exist.
+  # Neither kernel parameter is set, which is the state such a machine ships in.
+  @id:diagnose-apu-too-small-for-an-aperture @requires-os:linux
+  Scenario: diagnose-101 - An integrated GPU with too little RAM is told so instead of being given a figure
+    Given an integrated-GPU machine with too little RAM to be given an aperture
+    When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
+    Then the CLI declines to name an aperture and says the machine is too small
+
+  # A mixed machine. `amdgpu.gttsize` and `ttm.pages_limit` are host-wide and
+  # the kernel log is matched by text, so on a host carrying a discrete AMD card
+  # beside the integrated one nothing the entry reads can say which GPU the
+  # complaint belongs to. The report has to disclose that rather than quietly
+  # attribute it to the APU -- the finding is still worth making, and the
+  # alternative of suppressing it on every mixed machine loses a real diagnosis.
+  #
+  # The parameters disagree exactly as in diagnose-98, so the only difference
+  # between the two scenarios is the second card and the sentence it buys.
+  @id:diagnose-apu-discrete-card-ambiguity-is-disclosed @requires-os:linux
+  Scenario: diagnose-102 - A discrete card beside the integrated one is disclosed as a possible owner of the fault
+    Given an integrated-GPU machine that also carries a discrete AMD card
+    When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
+    Then the CLI names the page limit as the ceiling that really applies
+    And the report says the discrete card may be the one that is complaining

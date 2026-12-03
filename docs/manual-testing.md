@@ -3185,7 +3185,7 @@ running yet.` on stderr and exits non-zero.
 
 Needs a machine whose only AMD GPU is integrated — a Strix Halo, Strix Point,
 Phoenix or Rembrandt part. Nothing in CI has one, and the e2e scenarios
-(`diagnose-98` to `diagnose-100`) plant a simulated one, so this is the only
+(`diagnose-98` to `diagnose-102`) plant a simulated one, so this is the only
 check of `fix-25-apu-unified-memory` against real firmware and a real driver.
 
 First, read what the machine has:

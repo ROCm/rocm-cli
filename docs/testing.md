@@ -7363,6 +7363,25 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   to be reported as a cause, then removes it and requires the report to say the
   recent log was read rather than that the machine never failed.
 
+  `diagnose-101` and `diagnose-102` cover the two outcomes the trio above
+  cannot, because both turn on a host it does not plant. `diagnose-101` plants
+  7 GiB of usable RAM and neither parameter, and requires the entry to decline
+  to name an aperture: the figure is quoted back to one decimal, no
+  `amdgpu.gttsize=` appears among the commands, and the plan needs no reboot
+  because it changes nothing. 7 GiB rather than a token small number — it sits
+  below the 8 GiB floor but **above** the break-even where three quarters of
+  RAM would still fit under the kernel's own ceiling, so the entry has a figure
+  it could name and declines it on margin. A host below the break-even is
+  refused by arithmetic and would pass the scenario even if the floor did not
+  exist. `diagnose-102` adds a second KFD node carrying a discrete target
+  (gfx1100; only gfx1103 and above in that family are APUs) beside
+  `diagnose-98`'s inconsistent pair, and requires the report to disclose that
+  the complaint may have come from the discrete card. A KFD node is all that
+  takes: `has_discrete_amd` is a scan of the GPU list, and this entry reads the
+  two parameters, usable RAM and the two topology flags rather than any memory
+  figure, so a second *card* would only trip the sysfs VRAM fallback's
+  ordinal-ambiguity guard without changing what the check sees.
+
   The `kvm_amd` boot lines that also contain "SVM" are in every one of those
   planted logs. What they hold is the **line filter** in
   [examine/host_env.rs](../crates/rocm-core/src/examine/host_env.rs), not the
@@ -7390,14 +7409,17 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
 
   **No APU runs this entry on real hardware**: no CI lane and no development
   machine has one whose `gttsize` and `pages_limit` are set, so every check of
-  it is simulated. In particular the floor below which no aperture is
-  recommended, and the consistent-but-small pair the entry deliberately does
-  not score, are covered only by the unit tests in
-  [diagnose/linux.rs](../crates/rocm-core/src/diagnose/linux.rs)
-  (`a_host_too_small_to_tune_is_told_so_rather_than_given_a_figure` and
-  `a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so`); the
-  planted e2e host has 128 GiB and an inconsistent pair, so it exercises
-  neither.
+  it is simulated. What remains unit-only is the consistent-but-small pair the
+  entry deliberately does not score, in
+  [diagnose/linux.rs](../crates/rocm-core/src/diagnose/linux.rs)'s
+  `a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so`: it is a
+  *negative* on a host shape no e2e fixture plants, and the e2e hosts carry
+  either 128 GiB or, in `diagnose-101`, no parameters at all. The floor itself
+  is no longer unit-only — `diagnose-101` runs it end to end, alongside
+  `a_host_too_small_to_tune_is_told_so_rather_than_given_a_figure`, and the two
+  bands under the floor stay split between them: the unit test pins both
+  wordings, the scenario pins the upper band, where the refusal is a margin
+  judgement rather than forced arithmetic.
 
 Scenario `diagnose-51` points `HF_ENDPOINT` at a loopback stand-in that counts
 requests, and shows that `rocm diagnose --report --model owner/repo:QUANT` makes
