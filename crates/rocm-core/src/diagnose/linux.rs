@@ -943,12 +943,14 @@ const SVM_ALREADY_ALLOCATED_LOG_SCORE: i32 = 30;
 /// check can see. Saying so is the difference between "it did not happen" and
 /// "it is not in the window that was read".
 ///
-/// The third answer is that there was no window: `probe_dmesg_amdgpu` records
-/// [`KERNEL_LOG_UNREADABLE`](crate::examine::KERNEL_LOG_UNREADABLE) when neither
-/// reader would answer, and a host whose log nobody could open must not be told
-/// what a scan of it found. That one scores nothing, like the clean log, and
-/// differs only in what it says -- which is the point, because the claim being
-/// corrected is a claim about what was looked at.
+/// The third answer is that there was no window: `probe_dmesg_amdgpu` sets
+/// `Examination::kernel_log_unreadable` when neither reader would answer, and a
+/// host whose log nobody could open must not be told what a scan of it found.
+/// That one scores nothing, like the clean log, and differs only in what it
+/// says -- which is the point, because the claim being corrected is a claim
+/// about what was looked at. The flag is read rather than `probe_failures`
+/// searched, so that recording it never re-grades `status` on the hosts this
+/// check does not speak for.
 fn svm_evidence(e: &Examination) -> (i32, String) {
     // The same classifier the probe reserves a bucket of the window for, so a
     // line kept because it is an SVM line is a line this reader recognises --
@@ -1009,16 +1011,13 @@ fn svm_evidence(e: &Examination) -> (i32, String) {
         // absence. `kernel.dmesg_restrict=1` is the Debian/Ubuntu/Fedora
         // default, so the unreadable case is the common one for an unprivileged
         // run, not an edge.
-        None if e
-            .probe_failures
-            .iter()
-            .any(|failure| failure == crate::examine::KERNEL_LOG_UNREADABLE) => (
+        None if e.kernel_log_unreadable => (
             0,
-            "the recent kernel log could not be read, so whether this machine has reported an SVM \
-             mapping failure is not known: neither `journalctl -k` nor `dmesg` would answer, which \
-             is what an unprivileged user gets on a host with kernel.dmesg_restrict=1. Re-run with \
-             sudo to let this check read the log"
-                .to_owned(),
+            format!(
+                "the recent kernel log could not be read, so whether this machine has reported an \
+                 SVM mapping failure is not known: {}",
+                crate::examine::KERNEL_LOG_UNREADABLE
+            ),
         ),
         None => (
             0,
@@ -3504,7 +3503,7 @@ mod tests {
     /// is `gttsize` itself.
     #[test]
     fn each_single_parameter_arm_is_pinned_on_the_apu_it_is_for() {
-        // 128 GiB installed, so TTM's default is about 64 GiB; this asks for 32.
+        // 128 GiB usable RAM, so TTM's default is about 64 GiB; this asks for 32.
         let mut gttsize_only = apu_host();
         gttsize_only.amdgpu_gttsize_mib = Some(32_768);
         let finding = check_25_apu_unified_memory(&gttsize_only, "");
@@ -3620,9 +3619,9 @@ mod tests {
     ///
     /// `kernel.dmesg_restrict=1` is the Debian/Ubuntu/Fedora default, so an
     /// unprivileged run meets this constantly: both readers refuse, the probe
-    /// records `KERNEL_LOG_UNREADABLE`, and `dmesg_amdgpu_tail` is empty --
-    /// exactly as it is on a healthy host whose log was read. Told apart by the
-    /// probe failure, which is the only thing that distinguishes them.
+    /// sets `kernel_log_unreadable`, and `dmesg_amdgpu_tail` is empty --
+    /// exactly as it is on a healthy host whose log was read. That flag is the
+    /// only thing that tells them apart.
     ///
     /// The literals are the point. Both sentences are spelled out here rather
     /// than built from the constants they come from, because a test that
@@ -3639,9 +3638,7 @@ mod tests {
         );
 
         let mut restricted = apu_host();
-        restricted
-            .probe_failures
-            .push(crate::examine::KERNEL_LOG_UNREADABLE.to_owned());
+        restricted.kernel_log_unreadable = true;
         let unread = check_25_apu_unified_memory(&restricted, "");
         let unread_evidence = unread.evidence.join("\n");
         assert!(
@@ -3651,6 +3648,11 @@ mod tests {
         assert!(
             unread_evidence.contains("kernel.dmesg_restrict=1"),
             "and must name the usual reason, so the user can act on it: {unread_evidence}"
+        );
+        assert!(
+            unread_evidence.contains("container"),
+            "a container is refused the log even as root, so sudo alone is wrong advice there: \
+             {unread_evidence}"
         );
         assert!(
             !unread_evidence.contains("no SVM mapping failure in the recent kernel log"),

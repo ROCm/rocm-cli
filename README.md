@@ -815,7 +815,13 @@ closing line names the first cause listed.
   answer and not the clean one: with `kernel.dmesg_restrict=1` (the default on
   Debian, Ubuntu and Fedora) an unprivileged run is refused by both
   `journalctl -k` and `dmesg`, and the report says the log was not read rather
-  than describing a window it never scanned. It also keys on the driver's
+  than describing a window it never scanned. It names both ways back in,
+  because `sudo` answers only one of them — a container is refused the host's
+  kernel log even when it runs as root, so there the advice is to read the log
+  on the host. Being unable to read it is recorded on its own
+  `kernel_log_unreadable` field rather than as a probe failure, so it never
+  turns `rocm examine`'s `status` to `degraded`: the probe runs on every Linux
+  host, while only this entry reads what it found. It also keys on the driver's
   other SVM line, `already allocated by SVM`, but weights it lower and words
   it differently: that one is an address collision with an existing SVM range
   rather than a refused reservation, so on its own it is corroboration and
