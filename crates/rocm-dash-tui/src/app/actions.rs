@@ -219,7 +219,10 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
         }
         KeyAction::OpenServeWizard => {
             state.close_overlays();
-            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState::default());
+            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState {
+                unavailable_engines: state.unavailable_engines.clone(),
+                ..Default::default()
+            });
         }
         KeyAction::OpenEngineManager => {
             state.close_overlays();
@@ -1988,6 +1991,7 @@ mod tests {
         let llm = crate::llm::LlmConfig {
             base_url: "http://127.0.0.1:8000".into(),
             model: "m".into(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
@@ -2015,6 +2019,7 @@ mod tests {
         let gw = crate::llm::LlmConfig {
             base_url: "https://gw/OpenAI".into(),
             model: "gpt-4o-mini".into(),
+            model_named: true,
             api_key: Some("k".into()),
             auth_header: Some("Ocp-Apim-Subscription-Key".into()),
         };
@@ -2029,7 +2034,8 @@ mod tests {
         assert!(s.chat_detecting && s.chat_detect_dispatch);
 
         // event_loop reports a detected local engine.
-        let local = crate::llm::detected_llm_config("http://localhost:13305/v1", "Llama-3.2-3B");
+        let local =
+            crate::llm::detected_llm_config("http://localhost:13305/v1", Some("Llama-3.2-3B"));
         s.set_detect_result(Some(local.clone()));
         assert!(!s.chat_detecting);
         assert_eq!(s.chat_detect_offer.as_ref(), Some(&local));
@@ -2053,13 +2059,14 @@ mod tests {
         let gw = crate::llm::LlmConfig {
             base_url: "https://gw/OpenAI".into(),
             model: "gpt-4o-mini".into(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
         s.set_chat_config(Some(gw.clone()), false);
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:8000/v1",
-            "x",
+            Some("x"),
         )));
         // Dismiss → offer gone, gateway config + Pending consent intact.
         apply_action(&mut s, KeyAction::ChatDetectDismiss);
@@ -2076,7 +2083,7 @@ mod tests {
         s.active_provider = ChatProvider::Openai;
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:13305/v1",
-            "Llama-3.2-3B",
+            Some("Llama-3.2-3B"),
         )));
         apply_action(&mut s, KeyAction::ChatDetectSave);
         assert_eq!(s.chat_consent, ChatConsent::Accepted);

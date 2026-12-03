@@ -212,6 +212,21 @@ pub struct AppState {
     /// Resolved chat endpoint (base_url + model + env api_key). `None` when no
     /// endpoint was detected. `api_key` is never rendered or logged.
     pub chat_llm: Option<crate::llm::LlmConfig>,
+    /// The model id the live chat backend actually sends, mirrored off the
+    /// agent whenever one is built or swapped. `None` when no backend is built.
+    ///
+    /// Not derived from `chat_llm` at render time: a `/provider` switch leaves
+    /// `chat_llm` on the endpoint it replaced, and a backend may resolve a
+    /// default model of its own that never reaches this struct.
+    pub chat_active_model: Option<String>,
+    /// Whether `chat_active_model` is the resolver's stand-in rather than an id
+    /// anything actually named.
+    ///
+    /// Carried rather than recovered by comparing the id against
+    /// `DEFAULT_CHAT_MODEL`: a user may legitimately configure a model whose
+    /// real name is that string, and the comparison alone cannot tell the two
+    /// apart.
+    pub chat_model_is_placeholder: bool,
     /// One-time consent gate for using the detected endpoint.
     pub chat_consent: ChatConsent,
     /// Whether a managed instance has ever been seen serving the chat
@@ -326,6 +341,9 @@ pub struct AppState {
     /// Built-in model recipes for the serve wizard's picker. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub model_recipes: Vec<crate::ui::model_picker::ModelRecipeSummary>,
+    /// Serve engines this host has no adapter for, as `(engine, reason)`. Set
+    /// from `ResolvedArgs` in the event loop; empty by default.
+    pub unavailable_engines: Vec<(String, String)>,
     /// Registered ROCm runtimes for the runtime manager. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub runtimes: Vec<crate::ui::runtime_manager::RuntimeSummary>,
@@ -452,6 +470,8 @@ impl AppState {
             chat_max_scroll: 0,
             chat_follow: true,
             chat_llm: None,
+            chat_active_model: None,
+            chat_model_is_placeholder: false,
             chat_consent: ChatConsent::Unavailable,
             chat_endpoint_managed: false,
             chat_detect_offer: None,
@@ -485,6 +505,7 @@ impl AppState {
             config_manager: None,
             bench_run: None,
             model_recipes: Vec::new(),
+            unavailable_engines: Vec::new(),
             runtimes: Vec::new(),
             automations: Vec::new(),
             tool_executor: None,

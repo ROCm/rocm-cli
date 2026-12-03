@@ -1260,3 +1260,48 @@ Feature: Interactive dashboard
     Then the dialog is showing the end of the output rather than its beginning
     When the user quits the dashboard
     Then the dashboard exits successfully
+
+  # ROCMAI-1546: the serve wizard offered every catalogued model and every
+  # engine on every host, so on native Windows it presented vLLM-only models
+  # and the vLLM/AIM engines that `rocm serve` then refused. The marking itself
+  # is only visible on a host missing an adapter, which no lane can run (see
+  # docs/testing.md), so what is checked here is the other direction: a gate
+  # that fired unconditionally would mark something on a host where every
+  # engine runs, and this catches that.
+  @id:dash-serve-wizard-marks-nothing-where-every-engine-runs @requires-os:linux
+  Scenario: dash-68 - Nothing is marked where every engine has an adapter
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user opens the model list
+    Then the model list marks nothing as unavailable
+    And the model list offers "Qwen/Qwen3.6-27B" normally
+    When the user presses Escape
+    Then the model list closes and the serve wizard stays open
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # Pins the key sequence the Engine field's gate depends on: cycling right
+  # twice lands on vLLM and five Downs reach Launch. On a host with every
+  # adapter that must stage the launch, so an off-by-one in either walk shows
+  # up here rather than being mistaken for a refusal on a host that gates vLLM.
+  @id:dash-serve-wizard-stages-a-launch-where-the-engine-runs @requires-os:linux
+  Scenario: dash-69 - The same keys stage a vLLM launch where vLLM has an adapter
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user types "demo-model" into the serve wizard
+    And the user expands the serve wizard's Advanced settings
+    And the user presses Down 1 times in the serve wizard
+    And the user presses Right 2 times in the serve wizard
+    And the user presses Down 5 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    Then the serve wizard stages a launch on "vllm"
+    When the user presses Escape
+    Then the serve wizard approval closes and the wizard stays open
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully

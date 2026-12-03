@@ -2832,8 +2832,9 @@ flaky = true
 
     /// The scan itself, split out so the refusals can be driven against a
     /// temporary tree; against the real `features/` they fire only if someone
-    /// breaks the repository. `feature_files_in` in `tests/feature_naming.rs` is
-    /// its twin and must keep the same shape: a `.feature` file with no stem has
+    /// breaks the repository. `feature_files_in` in `tests/feature_naming.rs` and
+    /// `scan_dir` in `tests/escape_steps.rs` are its twins and must keep the same
+    /// shape: a `.feature` file with no stem has
     /// no extension, so the `Path::extension` test below and a `.feature` suffix
     /// test would disagree about it.
     fn feature_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -2843,8 +2844,8 @@ flaky = true
             assert!(
                 !path.is_dir(),
                 "features/ has grown a subdirectory ({}), which this scan does not descend \
-                 into: make it recursive, here and in tests/feature_naming.rs, before moving \
-                 any .feature file into one",
+                 into: make it recursive, here and in tests/feature_naming.rs and \
+                 tests/escape_steps.rs, before moving any .feature file into one",
                 path.display()
             );
             if path.extension().is_some_and(|ext| ext == "feature") {

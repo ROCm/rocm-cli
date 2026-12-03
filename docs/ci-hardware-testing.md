@@ -515,7 +515,7 @@ re-express the assertion, do not tag it out or weaken it.
 None of the tables above vary the serve engine as a matrix dimension, because
 no workflow passes an explicit `--engine` or configures a `default_engine`,
 so hardware/OS is what drives the engine the E2E harness expects by default
-(`select_serve_engine` in [`serve_cmd.rs`](../apps/rocm/src/serve_cmd.rs)
+(`select_serve_engine` in [`serve_engine_select.rs`](../apps/rocm/src/serve_engine_select.rs)
 checks explicit/configured overrides first, then the GPU-family preference
 — but only if the model's recipe actually supports that engine — then the
 recipe's own first preferred engine, and finally the platform default).
