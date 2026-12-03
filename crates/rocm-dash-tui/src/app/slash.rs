@@ -588,6 +588,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: "http://localhost:8000/v1".into(),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -602,7 +603,8 @@ mod tests {
             "probing while accepted is echoed into the transcript"
         );
 
-        let local = crate::llm::detected_llm_config("http://localhost:13305/v1", "Llama-3.2-3B");
+        let local =
+            crate::llm::detected_llm_config("http://localhost:13305/v1", Some("Llama-3.2-3B"));
         s.set_detect_result(Some(local.clone()));
         assert_eq!(s.chat_detect_offer.as_ref(), Some(&local));
         // No gate UI once accepted (draw_consent only renders pre-accept) — the
@@ -621,13 +623,15 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: "http://localhost:8000/v1".into(),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
             true,
         );
         s.active_provider = ChatProvider::Openai; // observe the realignment to Local
-        let local = crate::llm::detected_llm_config("http://localhost:13305/v1", "Llama-3.2-3B");
+        let local =
+            crate::llm::detected_llm_config("http://localhost:13305/v1", Some("Llama-3.2-3B"));
         s.set_detect_result(Some(local.clone()));
 
         assert_eq!(
@@ -648,7 +652,7 @@ mod tests {
         let mut s = st();
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:8000/v1",
-            "m",
+            Some("m"),
         )));
         assert_eq!(
             s.handle_slash_command("/detect dismiss"),
@@ -670,7 +674,7 @@ mod tests {
         let mut s = st();
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:8000/v1",
-            "m",
+            Some("m"),
         )));
         // `DISMISS` (upper) must act exactly like `dismiss`.
         assert_eq!(
