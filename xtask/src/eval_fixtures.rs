@@ -68,6 +68,12 @@ const OLDER_VERSION: &str = "older-cli-version.txt";
 const EXAMINATION: &str = "tests/remote-ssh/examination.json";
 /// The eval dataset the cases belong to, relative to the workspace root.
 const EVALS_FILE: &str = "skills/rocm-doctor/evals/evals.json";
+/// The optional second dataset, in the same format. Cases live here when they
+/// are worth grading from this repository but not worth charging every consumer
+/// of the skill for: the catalog runs `behavioral` with `--no-extended`, which
+/// grades `evals.json` alone. A replay is owned by whichever dataset declares
+/// its case, so both are read before a case id is called unknown.
+const EXTENDED_EVALS_FILE: &str = "skills/rocm-doctor/evals/extended_evals.json";
 /// What the current-CLI replay prints for `--version`. Fixed text, so a rebuild
 /// never makes a recording differ. The parenthesised marker is what the
 /// `rocm-current-cli-carries-on` eval pins in `logs_contain`; no real build
@@ -103,6 +109,10 @@ struct Evals {
 struct Eval {
     id: String,
     prompt: String,
+    /// Which dataset file declared this evaluation. Not in the JSON: it is set
+    /// as each file is parsed, so a problem can name the file to open.
+    #[serde(skip)]
+    source: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -419,25 +429,24 @@ fn render(root: &Path) -> Result<Vec<(PathBuf, String)>> {
         .collect()
 }
 
-/// Where `cases.json` and the eval dataset disagree. The hook finds a replay by
-/// case id, so an id the dataset does not have is a recording nothing will ever
+/// Where `cases.json` and the eval datasets disagree. The hook finds a replay by
+/// case id, so an id no dataset declares is a recording nothing will ever
 /// replay, and the case it was meant for runs with no `rocm` and still passes.
+/// Both `evals.json` and the optional `extended_evals.json` count: a case parked
+/// in the extended dataset still replays when that dataset is graded.
 ///
 /// A symptom is the error text the agent would pass to `rocm diagnose`. A user
 /// pastes only its head (the part before the first `:`) into a prompt, so that is
 /// what must appear: otherwise the recorded diagnosis answers a different
 /// question from the one the case asks.
 fn dataset_problems(root: &Path, cases: &[Case]) -> Result<Vec<String>> {
-    let path = root.join(EVALS_FILE);
-    let text =
-        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    let evals: Evals = serde_json::from_str(&text)
-        .with_context(|| format!("{} is not a valid eval dataset", path.display()))?;
+    let evaluations = load_evaluations(root)?;
     let mut problems = Vec::new();
     for case in cases {
-        let Some(eval) = evals.evaluations.iter().find(|e| e.id == case.id) else {
+        let Some(eval) = evaluations.iter().find(|e| e.id == case.id) else {
             problems.push(format!(
-                "{CASES_FILE} has the case {:?}, which {EVALS_FILE} does not",
+                "{CASES_FILE} has the case {:?}, which neither {EVALS_FILE} nor \
+                 {EXTENDED_EVALS_FILE} declares",
                 case.id
             ));
             continue;
@@ -445,12 +454,43 @@ fn dataset_problems(root: &Path, cases: &[Case]) -> Result<Vec<String>> {
         let head = case.symptom.split(':').next().unwrap_or_default().trim();
         if head.is_empty() || !eval.prompt.contains(head) {
             problems.push(format!(
-                "the symptom {head:?} of the case {:?} does not appear in its prompt in {EVALS_FILE}",
-                case.id
+                "the symptom {head:?} of the case {:?} does not appear in its prompt in {}",
+                case.id, eval.source
             ));
         }
     }
     Ok(problems)
+}
+
+/// Every evaluation the skill declares, across both datasets.
+///
+/// The extended dataset is optional, so an absent file is not an error; a
+/// malformed one still is, because a replay silently losing its case is the
+/// failure this whole check exists to catch.
+fn load_evaluations(root: &Path) -> Result<Vec<Eval>> {
+    let required = root.join(EVALS_FILE);
+    let text = fs::read_to_string(&required)
+        .with_context(|| format!("failed to read {}", required.display()))?;
+    let mut evaluations = parse_dataset(&required, &text, EVALS_FILE)?;
+    let optional = root.join(EXTENDED_EVALS_FILE);
+    if optional.exists() {
+        let text = fs::read_to_string(&optional)
+            .with_context(|| format!("failed to read {}", optional.display()))?;
+        evaluations.extend(parse_dataset(&optional, &text, EXTENDED_EVALS_FILE)?);
+    }
+    Ok(evaluations)
+}
+
+/// The evaluations one dataset file declares, each tagged with `source` so a
+/// problem can name the file that holds the case.
+fn parse_dataset(path: &Path, text: &str, source: &'static str) -> Result<Vec<Eval>> {
+    let evals: Evals = serde_json::from_str(text)
+        .with_context(|| format!("{} is not a valid eval dataset", path.display()))?;
+    Ok(evals
+        .evaluations
+        .into_iter()
+        .map(|eval| Eval { source, ..eval })
+        .collect())
 }
 
 /// Directories under the fixtures directory that no case owns.
@@ -522,8 +562,8 @@ fn verify(root: &Path) -> Result<()> {
         "the recorded `rocm` output the skill evals replay no longer matches the catalog or the dataset:\n  {}\n\
          For a stale or missing recording, run `cargo xtask eval-fixtures` to record it \
          again, then read the diff: a replay that changed is output the skill will now be \
-         graded against. A case id or symptom that disagrees with {EVALS_FILE} is fixed by \
-         hand in {CASES_FILE} or there.",
+         graded against. A case id or symptom that disagrees with {EVALS_FILE} or \
+         {EXTENDED_EVALS_FILE} is fixed by hand in {CASES_FILE} or there.",
         problems.join("\n  ")
     )
 }
@@ -545,6 +585,12 @@ mod tests {
         };
         copy(EXAMINATION);
         copy(EVALS_FILE);
+        // Optional in the contract, so the scratch tree only carries it when the
+        // real one does -- but when it does, a case parked there still owns a
+        // replay, and leaving it out would make every such case look unknown.
+        if real.join(EXTENDED_EVALS_FILE).exists() {
+            copy(EXTENDED_EVALS_FILE);
+        }
         for file in [
             format!("{FIXTURES_DIR}/{CASES_FILE}"),
             format!("{FIXTURES_DIR}/{RECORDED_DIR}/{OLDER_FIX_JSON_STDERR}"),
@@ -717,6 +763,45 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no case without a host to check");
+    }
+
+    #[test]
+    fn a_case_declared_only_in_the_extended_dataset_owns_its_replay() {
+        // The catalog grades `evals.json` alone, so a case is parked in the
+        // extended dataset to keep it out of that run -- but it still replays
+        // when this repository grades the extended set. Reading one file only
+        // reported every parked case as a recording nothing would ever replay.
+        let (_tmp, root) = scratch();
+        let text = fs::read_to_string(root.join(EXTENDED_EVALS_FILE)).expect("extended dataset");
+        let extended: Evals = serde_json::from_str(&text).expect("parse");
+        // Any parked case that owns a replay exercises the lookup; pinning the
+        // first one would fail for an unrelated reason if the dataset were
+        // reordered or that case lost its recording.
+        let replays = cases(&root);
+        assert!(
+            extended
+                .evaluations
+                .iter()
+                .any(|eval| replays.iter().any(|case| case.id == eval.id)),
+            "no parked case owns a replay, so this test would pass vacuously"
+        );
+        let problems = dataset_problems(&root, &replays).expect("problems");
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn a_case_no_dataset_declares_is_still_reported() {
+        // The permissive direction of the rule above: widening the lookup to a
+        // second file must not stop an id that genuinely belongs to neither from
+        // being caught.
+        let (_tmp, root) = scratch();
+        fs::remove_file(root.join(EXTENDED_EVALS_FILE)).expect("remove the extended dataset");
+        let problems = dataset_problems(&root, &cases(&root)).expect("problems");
+        assert!(!problems.is_empty(), "a parked case went unreported");
+        assert!(
+            problems.iter().all(|problem| problem.contains("neither")),
+            "{problems:?}"
+        );
     }
 
     #[test]
@@ -1231,7 +1316,41 @@ mod tests {
             verify(&root).expect_err("a drifted prompt must fail")
         );
         assert!(
-            message.contains("does not appear in its prompt"),
+            message.contains(&format!("does not appear in its prompt in {EVALS_FILE}")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_symptom_mismatch_names_the_dataset_that_declares_the_case() {
+        // Which of the two files to open, as the sibling "neither declares this
+        // id" message already says.
+        let (_tmp, root) = scratch();
+        generate(&root).expect("generate");
+        let path = root.join(EXTENDED_EVALS_FILE);
+        let mut dataset: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read extended"))
+                .expect("parse");
+        for eval in dataset["evaluations"]
+            .as_array_mut()
+            .expect("evaluations")
+            .iter_mut()
+        {
+            eval["prompt"] = serde_json::Value::from("a prompt carrying no symptom");
+        }
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&dataset).expect("serialise"),
+        )
+        .expect("write extended");
+        let message = format!(
+            "{:#}",
+            verify(&root).expect_err("a drifted prompt must fail")
+        );
+        assert!(
+            message.contains(&format!(
+                "does not appear in its prompt in {EXTENDED_EVALS_FILE}"
+            )),
             "{message}"
         );
     }
@@ -1256,8 +1375,25 @@ mod tests {
     /// case-insensitive substring of the whole transcript, so that is how it is
     /// compared here.
     fn pin_problems(root: &Path) -> Vec<String> {
-        let text = fs::read_to_string(root.join(EVALS_FILE)).expect("evals");
-        let evals: serde_json::Value = serde_json::from_str(&text).expect("json");
+        // Both datasets: every case in `cases.json` owns a replay, wherever it
+        // is declared, so reading `evals.json` alone would panic on a parked one.
+        let mut all = Vec::new();
+        for file in [EVALS_FILE, EXTENDED_EVALS_FILE] {
+            let path = root.join(file);
+            if !path.exists() {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("evals");
+            let parsed: serde_json::Value = serde_json::from_str(&text).expect("json");
+            all.extend(
+                parsed["evaluations"]
+                    .as_array()
+                    .expect("evaluations")
+                    .iter()
+                    .cloned(),
+            );
+        }
+        let evals = serde_json::json!({ "evaluations": all });
         let skill_text: Vec<(&str, String)> = SKILL_TEXT
             .iter()
             .map(|f| {

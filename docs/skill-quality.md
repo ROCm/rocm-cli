@@ -35,6 +35,14 @@ vendors this skill and pays for the runs:
 So a figure exists for a given version of the skill when a bump pull request for it has
 been graded, and not otherwise.
 
+The skill ships a second dataset,
+[`extended_evals.json`](../skills/rocm-doctor/evals/extended_evals.json), beside
+`evals.json`. The catalog's `evals` workflow passes `extended: false`, so it grades
+`evals.json` alone: the rate below covers the **14 graded cases in `evals.json`**, not
+the **8 parked in `extended_evals.json`**, which nothing grades until a run asks for
+them with `--extended`. A figure is not a figure for the whole skill, only for the
+dataset the catalog runs.
+
 Running `routing` and `behavioral` from this repository's own `skill-evals` job as well,
 with the credential `amd/skills` uses, is not done yet. This page describes what runs
 today.
@@ -52,6 +60,8 @@ It is `amd/skills`' workflow and it can change; the files to re-read are
 
 - `cases` is every evaluation in `evals.json` that carries at least one of
   `expected_behavior`, `unexpected_behavior`, `logs_contain` or `files_exist`.
+  Evaluations in `extended_evals.json` are not included: the catalog does not grade
+  them.
 - A case passes only when the run did not error, it has at least one check, and every
   check holds.
 
