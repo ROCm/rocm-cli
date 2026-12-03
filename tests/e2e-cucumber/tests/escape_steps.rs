@@ -87,11 +87,16 @@ fn step_text(line: &str) -> Option<&str> {
 
 type Step<'a> = (usize, &'a str);
 
+/// The delimiters that open a doc string. Only the one that opened it closes
+/// it, so the other is content inside it, as in Gherkin.
+const DOC_STRING_DELIMITERS: &[&str] = &["\"\"\"", "```"];
+
 /// The runs of steps one feature file executes, one per scenario, each with
 /// the steps that run in the same process before it: the feature's
 /// `Background` and, inside a `Rule`, that rule's own. Lines inside doc strings
-/// are not steps.
-fn scenario_runs(text: &str) -> Vec<Vec<Step<'_>>> {
+/// are not steps. A doc string that is never closed is an error, as it would
+/// otherwise hide every step after it.
+fn scenario_runs(text: &str) -> Result<Vec<Vec<Step<'_>>>, String> {
     #[derive(PartialEq)]
     enum Section {
         FeatureBackground,
@@ -104,14 +109,18 @@ fn scenario_runs(text: &str) -> Vec<Vec<Step<'_>>> {
     let mut runs: Vec<Vec<Step<'_>>> = Vec::new();
     let mut into = Section::Other;
     let mut in_rule = false;
-    let mut in_doc_string = false;
+    // The opening delimiter and its line number, while inside a doc string.
+    let mut doc_string: Option<(&str, usize)> = None;
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
-        if line.starts_with("\"\"\"") || line.starts_with("```") {
-            in_doc_string = !in_doc_string;
+        if let Some((delimiter, _)) = doc_string {
+            if line.starts_with(delimiter) {
+                doc_string = None;
+            }
             continue;
         }
-        if in_doc_string {
+        if let Some(delimiter) = DOC_STRING_DELIMITERS.iter().find(|d| line.starts_with(**d)) {
+            doc_string = Some((delimiter, n + 1));
             continue;
         }
         if line.starts_with("Rule:") {
@@ -147,20 +156,25 @@ fn scenario_runs(text: &str) -> Vec<Vec<Step<'_>>> {
             }
         }
     }
-    runs
+    match doc_string {
+        Some((delimiter, line)) => Err(format!(
+            "the doc string opened by {delimiter} on line {line} is never closed"
+        )),
+        None => Ok(runs),
+    }
 }
 
 fn is_bare_escape(line: &str) -> bool {
     step_text(line).is_some_and(|s| BARE_ESCAPE_STEPS.contains(&s))
 }
 
-/// Each bare-Escape step in `text` whose next step in the same run is not a
+/// Each bare-Escape step in `runs` whose next step in the same run is not a
 /// `Then` in [`WAITING_THENS`], as `(line number, next step)`, deduplicated:
 /// a Background step is checked once per scenario it runs before. A bare
 /// Escape that ends its run has nothing after it to swallow it.
-fn offenders(text: &str) -> Vec<(usize, String)> {
+fn offenders(runs: &[Vec<Step<'_>>]) -> Vec<(usize, String)> {
     let mut found = BTreeSet::new();
-    for run in scenario_runs(text) {
+    for run in runs {
         for pair in run.windows(2) {
             let ((line, step), (_, next)) = (pair[0], pair[1]);
             let waits = next
@@ -174,10 +188,9 @@ fn offenders(text: &str) -> Vec<(usize, String)> {
     found.into_iter().collect()
 }
 
-/// The text of every step line in `text`, outside doc strings.
-fn step_texts(text: &str) -> BTreeSet<&str> {
-    scenario_runs(text)
-        .into_iter()
+/// The text of every step line in `runs`.
+fn step_texts<'a>(runs: &[Vec<Step<'a>>]) -> BTreeSet<&'a str> {
+    runs.iter()
         .flatten()
         .filter_map(|(_, line)| step_text(line))
         .collect()
@@ -206,9 +219,10 @@ fn scan_dir(dir: &Path) -> Vec<String> {
         }
         files += 1;
         let text = std::fs::read_to_string(&path).expect("feature file");
-        used.extend(step_texts(&text).into_iter().map(str::to_owned));
+        let runs = scenario_runs(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        used.extend(step_texts(&runs).into_iter().map(str::to_owned));
         found.extend(
-            offenders(&text)
+            offenders(&runs)
                 .into_iter()
                 .map(|(line, next)| format!("{}:{line}: followed by {next:?}", path.display())),
         );
@@ -253,20 +267,79 @@ const SENDS: &[&str] = &[
 const WAITS: &[&str] = &[".wait_", "wait_for_frame("];
 const BARE_ESCAPES: &[&str] = &[r#"send("\x1b")"#, r#"send("\u{1b}")"#];
 
-/// `line` without its `//` comment, if it has one outside a string literal.
-fn without_comment(line: &str) -> &str {
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, c) in line.char_indices() {
-        match c {
-            _ if escaped => escaped = false,
-            '\\' if in_string => escaped = true,
-            '"' => in_string = !in_string,
-            '/' if !in_string && line[i..].starts_with("//") => return &line[..i],
-            _ => {}
+/// `source` without its `//` and `/* */` comments, keeping their newlines.
+/// String, raw-string and char literals are copied whole, across lines too, so
+/// a `//` or a `"` inside one changes nothing. A `'` starts a char literal only
+/// where one closes it (`'x'`, `'"'`, `'\''`); otherwise it is a lifetime or a
+/// label and is copied as it is.
+fn without_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let at = |i: usize| chars.get(i).copied();
+    let is_ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while let Some(c) = at(i) {
+        // The end of a literal starting at `i`, or `None` where none starts.
+        let literal_end = match c {
+            '"' => {
+                let mut j = i + 1;
+                while at(j).is_some_and(|c| c != '"') {
+                    j += if at(j) == Some('\\') { 2 } else { 1 };
+                }
+                Some(j + 1)
+            }
+            'r' if !is_ident(at(i.wrapping_sub(1))) || at(i.wrapping_sub(1)) == Some('b') => {
+                let hashes = (i + 1..chars.len())
+                    .take_while(|&j| at(j) == Some('#'))
+                    .count();
+                (at(i + 1 + hashes) == Some('"')).then(|| {
+                    let closes = |j: usize| {
+                        at(j) == Some('"') && (1..=hashes).all(|k| at(j + k) == Some('#'))
+                    };
+                    let close =
+                        (i + 2 + hashes..=chars.len()).find(|&j| at(j).is_none() || closes(j));
+                    close.map_or(chars.len(), |j| j + 1 + hashes)
+                })
+            }
+            '\'' if at(i + 1) == Some('\\') => (i + 3..=chars.len())
+                .find(|&j| at(j).is_none_or(|c| c == '\''))
+                .map(|j| j + 1),
+            '\'' if at(i + 2) == Some('\'') => Some(i + 3),
+            _ => None,
+        };
+        if let Some(end) = literal_end {
+            let end = end.min(chars.len());
+            out.extend(&chars[i..end]);
+            i = end;
+        } else if c == '/' && at(i + 1) == Some('/') {
+            while at(i).is_some_and(|c| c != '\n') {
+                i += 1;
+            }
+        } else if c == '/' && at(i + 1) == Some('*') {
+            let mut depth = 0;
+            while let Some(c) = at(i) {
+                if c == '/' && at(i + 1) == Some('*') {
+                    depth += 1;
+                    i += 2;
+                } else if c == '*' && at(i + 1) == Some('/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    if c == '\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
         }
     }
-    line
+    out
 }
 
 /// Each step definition in `source` whose text shows a driver send straight
@@ -276,7 +349,7 @@ fn without_comment(line: &str) -> &str {
 /// comment naming a send or a wait cannot change the answer. The module doc
 /// lists what this text scan does not see.
 fn steps_after_a_bare_escape(source: &str) -> Vec<AfterEscape> {
-    let source = format!("\n{}", source.replace("\r\n", "\n"));
+    let source = without_comments(&format!("\n{}", source.replace("\r\n", "\n")));
     let mut found = Vec::new();
     let mut rest = source.as_str();
     while let Some(start) = ["\n#[given(", "\n#[when(", "\n#[then("]
@@ -290,12 +363,7 @@ fn steps_after_a_bare_escape(source: &str) -> Vec<AfterEscape> {
             .split('"')
             .nth(1)
             .expect("a step attribute names its step");
-        let body = after.split_once("\n}").map_or(after, |(body, _)| body);
-        let code: String = body
-            .lines()
-            .map(without_comment)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let code = after.split_once("\n}").map_or(after, |(body, _)| body);
         let mut escape_ends: Vec<usize> = BARE_ESCAPES
             .iter()
             .flat_map(|escape| code.match_indices(escape).map(|(at, m)| at + m.len()))
@@ -363,7 +431,7 @@ fn bare_escape_steps_are_the_ones_whose_source_ends_on_a_bare_escape() {
 
 #[test]
 fn the_source_scan_finds_a_trailing_bare_escape_and_nothing_else() {
-    let source = r#"
+    let source = r##"
 #[when("the user presses Escape")]
 async fn press_escape(world: &mut E2eWorld) {
     session(world).send("\x1b").unwrap();
@@ -431,7 +499,39 @@ async fn close_with_url(world: &mut E2eWorld) {
     // The `//` inside the string is not a comment, so the wait after it counts.
     tui.send("\x1b").unwrap(); let url = "http://example"; tui.wait_until_gone(url, t).await.unwrap();
 }
-"#;
+
+#[when("the user leaves and interrupts")]
+async fn leave_and_interrupt(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\x1b").unwrap();
+    tui.press_ctrl_c_and_wait(default_timeout()).await.unwrap();
+}
+
+#[when("the user closes the overlay and waits for a frame")]
+async fn close_overlay_and_wait_for_frame(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\x1b").unwrap();
+    wait_for_frame(tui, "the overlay closed", |_| Vec::new()).await;
+}
+
+#[when("the user leaves after a raw string")]
+async fn leave_after_raw_string(world: &mut E2eWorld) {
+    let tui = session(world);
+    // The second line of the raw string is not a comment, so its ESC counts,
+    // and the string ends at `"#` rather than at `\"`, so the `//` after it
+    // starts a comment.
+    let _frame = r#"one
+// two \"#; tui.send("\x1b").unwrap(); // tui.wait_until_gone("x")
+}
+
+#[when("the user leaves after a quote")]
+async fn leave_after_quote(world: &mut E2eWorld) {
+    let tui = session(world);
+    // A `"` in a char literal opens no string, so the comment after it is one.
+    tui.send("\x1b").unwrap(); let _quote = '"'; // tui.wait_until_gone("x")
+    /* tui.wait_until_gone("y") /* nested */ tui.wait_until_gone("z") */
+}
+"##;
     assert_eq!(
         steps_after_a_bare_escape(source),
         [
@@ -441,6 +541,9 @@ async fn close_with_url(world: &mut E2eWorld) {
             AfterEscape::SendsAKey("the user leaves, quits and waits".to_owned()),
             AfterEscape::SendsAKey("the user leaves and quits the dashboard".to_owned()),
             AfterEscape::SendsAKey("the user leaves and confirms".to_owned()),
+            AfterEscape::SendsAKey("the user leaves and interrupts".to_owned()),
+            AfterEscape::Ends("the user leaves after a raw string".to_owned()),
+            AfterEscape::Ends("the user leaves after a quote".to_owned()),
         ]
     );
 }
@@ -455,6 +558,10 @@ fn every_bare_escape_is_followed_by_a_then_that_waits() {
          swallow it:\n{}",
         found.join("\n")
     );
+}
+
+fn offenders_in(text: &str) -> Vec<(usize, String)> {
+    offenders(&scenario_runs(text).unwrap())
 }
 
 #[test]
@@ -472,7 +579,7 @@ fn a_key_or_a_non_waiting_step_after_a_bare_escape_is_reported() {
     And the serve wizard is closed
 ";
     assert_eq!(
-        offenders(text),
+        offenders_in(text),
         [
             (2, "And the user presses Escape".to_owned()),
             (5, "When the user quits the dashboard".to_owned()),
@@ -509,7 +616,7 @@ fn a_background_escape_is_checked_against_every_scenario_it_runs_before() {
     // followed by the rule's. Scenario five runs only the feature's: the first
     // rule's Escape is not carried into the second rule.
     assert_eq!(
-        offenders(text),
+        offenders_in(text),
         [
             (2, "When the user opens the serve wizard".to_owned()),
             (2, "When the user presses Escape".to_owned()),
@@ -532,7 +639,7 @@ fn an_outline_is_its_own_scenario_and_its_examples_are_not_steps() {
       | a |
       | 1 |
 ";
-    assert!(offenders(text).is_empty());
+    assert!(offenders_in(text).is_empty());
 }
 
 #[test]
@@ -551,7 +658,48 @@ fn a_bare_escape_followed_by_a_waiting_then_or_nothing_is_accepted() {
     When the user quits the dashboard
     \"\"\"
 ";
-    assert!(offenders(text).is_empty());
+    assert!(offenders_in(text).is_empty());
+}
+
+#[test]
+fn only_the_delimiter_that_opened_a_doc_string_closes_it() {
+    let text = "\
+  Scenario: one
+    When the user opens the dashboard with demo data
+    \"\"\"
+    ```
+    When the user presses Escape
+    When the user quits the dashboard
+    \"\"\"
+  Scenario: two
+    When the user opens the dashboard with demo data
+    ```
+    \"\"\"
+    ```
+    When the user presses Escape
+    When the user quits the dashboard
+";
+    // Neither doc string's lines are steps, and the lone ``` inside the first
+    // does not swallow scenario two.
+    assert_eq!(
+        offenders_in(text),
+        [(13, "When the user quits the dashboard".to_owned())]
+    );
+}
+
+#[test]
+fn a_doc_string_that_is_never_closed_is_refused() {
+    let text = "\
+  Scenario: one
+    \"\"\"
+    ```
+    When the user presses Escape
+    When the user quits the dashboard
+";
+    assert_eq!(
+        scenario_runs(text).unwrap_err(),
+        "the doc string opened by \"\"\" on line 2 is never closed"
+    );
 }
 
 /// A feature file whose steps use every listed entry except `left_out`,
