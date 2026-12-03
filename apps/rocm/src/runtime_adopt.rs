@@ -620,6 +620,32 @@ mod tests {
     use crate::test_support::write_test_pip_runtime;
     use crate::tests::test_paths;
 
+    /// The dashboard builds `rocm runtimes adopt --python <interpreter>` itself
+    /// because it cannot depend on `rocm-core`; the interpreter it names must be
+    /// the one `rocm-core` lays out inside an environment root. Only the running
+    /// host's layout is cross-checked here (both sides pick it with `cfg!`), and
+    /// the literal is asserted per host so changing both sides together is
+    /// caught.
+    #[test]
+    fn dash_adopt_python_is_the_path_rocm_core_lays_out() {
+        #[cfg(unix)]
+        const ROOT: &str = "/opt/rocm-env";
+        #[cfg(windows)]
+        const ROOT: &str = r"C:\rocm-env";
+        #[cfg(unix)]
+        const PYTHON: &str = "/opt/rocm-env/bin/python";
+        #[cfg(windows)]
+        const PYTHON: &str = r"C:\rocm-env\Scripts\python.exe";
+
+        let args = rocm_dash_tui::ui::exec::adopt_args(ROOT);
+        assert_eq!(args[..5], ["runtimes", "adopt", "--root", ROOT, "--python"]);
+        assert_eq!(args.len(), 6, "{args:?}");
+        let core_python = rocm_core::runtime_python_executable_in_env(Path::new(ROOT));
+        assert_eq!(Path::new(&args[5]), core_python);
+        assert_eq!(args[5], PYTHON);
+        assert_eq!(core_python, Path::new(PYTHON));
+    }
+
     #[test]
     fn runtime_import_refuses_to_overwrite_without_replace() -> Result<()> {
         let (root, paths) = test_paths("runtime-import-replace");

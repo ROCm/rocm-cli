@@ -395,3 +395,15 @@ Feature: Chat and endpoint detection
     And the CLI says --tools uses only the built-in assistant, not that no model was given
     And the CLI offers a chat command for that model without --tools and says why
     And the served model never received the prompt
+
+  # `rocm chat --provider` is not applied by the interactive chat, which
+  # chooses its own provider. The CLI says so on standard error before the chat
+  # takes over the terminal, and `chat_route` in chat_cmd.rs decides it; this
+  # drives the real terminal path, which a unit test cannot reach.
+  @id:chat-interactive-notes-unapplied-provider-flag @requires-os:linux
+  Scenario: chat-31 - Interactive chat says --provider is not applied and how to switch
+    Given interactive chat uses an offline assistant
+    When the user opens interactive chat naming the Anthropic provider
+    And the user quits interactive chat
+    Then interactive chat exits successfully
+    And the terminal shows that --provider was not applied and how to switch

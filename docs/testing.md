@@ -6326,6 +6326,57 @@ a parameter and were each mutation-checked, rather than on a scenario:
 cargo xtask e2e -- -n "dash-6[89]"
 ```
 
+## Values The Dashboard Copies From The CLI
+
+`crates/rocm-dash-tui` may not depend on `rocm-core`, so it spells some values
+itself. The `rocm` binary depends on both sides, so its tests can hold a copy to
+its original. A test that also asserts the literal value fails when a copy
+and its original are changed together, which an equality alone cannot see;
+changing the literal there is then a deliberate edit. The table names the tests
+for these values.
+
+| Test | What it pins |
+| --- | --- |
+| `dash_serve_endpoint_carries_the_cli_default_port` ([serve_port.rs](../apps/rocm/src/serve_port.rs)) | `ROCM_SERVE_ENDPOINT` in [llm.rs](../crates/rocm-dash-tui/src/llm.rs) against `DEFAULT_LOCAL_PORT`, and the literal |
+| `dash_serve_wizard_defaults_are_the_cli_defaults` ([serve_port.rs](../apps/rocm/src/serve_port.rs)) | the serve wizard's default host and custom port against `DEFAULT_LOCAL_HOST` and `DEFAULT_LOCAL_PORT`, and the literals |
+| `dash_engine_list_is_automatic_then_the_clis_supported_engines` ([cli.rs](../apps/rocm/src/cli.rs)) | the wizard's engine list against `SUPPORTED_ENGINES` in the CLI, and the literals |
+| `dash_adopt_python_is_the_path_rocm_core_lays_out` ([runtime_adopt.rs](../apps/rocm/src/runtime_adopt.rs)) | the interpreter path `adopt_args` builds against `runtime_python_executable_in_env`, and the literal, for the host the test runs on |
+| `cli_tool_catalogue_is_the_dash_read_set_minus_doctor` ([tool_schema.rs](../apps/rocm/src/providers/tool_schema.rs)) | the subset and no-overlap relation between the two tool-name lists, and the literal names; the test's comment says why it is not an equality |
+
+```bash
+cargo test -p rocm --bin rocm dash_serve_
+cargo test -p rocm --bin rocm dash_engine_list
+cargo test -p rocm --bin rocm dash_adopt_python
+cargo test -p rocm --bin rocm cli_tool_catalogue
+```
+
+## The Interactive Chat Notes A Dropped `--provider`
+
+An interactive `rocm chat` (a terminal, no `--prompt`) opens the dashboard
+chat, which chooses its own provider, so a `--provider` given with it is not
+applied. `chat_route` in [chat_cmd.rs](../apps/rocm/src/chat_cmd.rs) decides the
+route and `write_route_note` prints the one line on standard error.
+`chat_route_notes_the_provider_flag_only_where_the_dashboard_drops_it` asserts the
+note together with the route, `write_route_note_emits_the_dashboard_note_and_nothing_else`
+the exact line written, and
+`command_chat_wires_chat_route_and_its_note_from_the_real_invocation` that the
+handler routes on the real terminal, prompt and provider and prints through
+that helper.
+
+End to end, `chat-31`
+([chat.feature](../tests/e2e-cucumber/features/chat.feature), Linux, no GPU)
+opens `rocm chat --provider anthropic` with the offline assistant under a
+pseudo-terminal, quits the chat, and requires the note on the terminal. The
+note is written before the chat switches to its own full-screen buffer, so the
+driver, which reads the visible screen, sees it once the chat has closed.
+[manual-testing.md](manual-testing.md#24-interactive-chat-with-a---provider-flag)
+repeats it by hand.
+
+```bash
+cargo xtask e2e -- -n 'chat-31 '
+cargo test -p rocm --bin rocm chat_cmd
+```
+
 ## Diagnose Engine Provenance
 
 `rocm diagnose --engine vllm` (ROCMAI-955) says which engine a symptom came
