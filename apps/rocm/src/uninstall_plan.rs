@@ -226,6 +226,10 @@ pub(crate) struct UninstallPlan {
     /// The installer's record of its PATH change, removed once that change is
     /// undone.
     pub(crate) path_record: Option<PathBuf>,
+    /// The install folder whose marker each planned fish completion script or
+    /// manual page carried when it was planned, checked again just before the
+    /// file is removed.
+    pub(crate) installer_files_owner: Option<PathBuf>,
     /// The running executable, on Windows, which is deleted as the command exits.
     pub(crate) self_delete: Option<PathBuf>,
 }
@@ -652,9 +656,10 @@ pub(crate) fn build_uninstall_plan_with(
 
 /// Plan removing the installed binaries beside the running one, which
 /// `current_exe` names, undoing the installer's PATH change for their folder,
-/// and removing the fish completion script it recorded writing for them.
-/// `--keep-binaries` keeps all three, and so does a cargo build's folder or a
-/// Python environment a package manager may own (`python_install.rs`).
+/// and removing the fish completion script and manual page it recorded writing
+/// for them. `--keep-binaries` keeps all of them, and so does a cargo build's
+/// folder or a Python environment a package manager may own
+/// (`python_install.rs`).
 pub(crate) fn plan_installed_binaries(
     plan: &mut UninstallPlan,
     options: &UninstallOptions,
@@ -663,11 +668,11 @@ pub(crate) fn plan_installed_binaries(
     canonicalize: Canonicalize<'_>,
 ) -> Result<()> {
     if options.keep_binaries {
-        // The PATH change and the completions only serve the binaries, so
-        // they stay with them.
+        // The PATH change, the completions and the manual page only serve the
+        // binaries, so they stay with them.
         plan.skipped.push(
-            "binary removal disabled by --keep-binaries, so any PATH change and fish completions \
-             the installer made stay too"
+            "binary removal disabled by --keep-binaries, so any PATH change, fish completions \
+             and manual page the installer made stay too"
                 .to_owned(),
         );
         return Ok(());
