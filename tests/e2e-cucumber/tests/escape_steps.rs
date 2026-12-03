@@ -87,8 +87,10 @@ fn step_text(line: &str) -> Option<&str> {
 
 type Step<'a> = (usize, &'a str);
 
-/// The delimiters that open a doc string. Only the one that opened it closes
-/// it, so the other is content inside it, as in Gherkin.
+/// The delimiters that open a doc string, on the line straight after a step
+/// (blank and `#` comment lines aside). Only the one that opened it closes it,
+/// so the other is content inside it, and elsewhere either is description
+/// text, as in Gherkin.
 const DOC_STRING_DELIMITERS: &[&str] = &["\"\"\"", "```"];
 
 /// The runs of steps one feature file executes, one per scenario, each with
@@ -111,6 +113,7 @@ fn scenario_runs(text: &str) -> Result<Vec<Vec<Step<'_>>>, String> {
     let mut in_rule = false;
     // The opening delimiter and its line number, while inside a doc string.
     let mut doc_string: Option<(&str, usize)> = None;
+    let mut after_step = false;
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if let Some((delimiter, _)) = doc_string {
@@ -119,10 +122,16 @@ fn scenario_runs(text: &str) -> Result<Vec<Vec<Step<'_>>>, String> {
             }
             continue;
         }
-        if let Some(delimiter) = DOC_STRING_DELIMITERS.iter().find(|d| line.starts_with(**d)) {
-            doc_string = Some((delimiter, n + 1));
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let opens = DOC_STRING_DELIMITERS.iter().find(|d| line.starts_with(**d));
+        if let (true, Some(delimiter)) = (after_step, opens) {
+            doc_string = Some((delimiter, n + 1));
+            after_step = false;
+            continue;
+        }
+        after_step = step_text(line).is_some();
         if line.starts_with("Rule:") {
             in_rule = true;
             rule_background.clear();
@@ -531,6 +540,12 @@ async fn leave_after_quote(world: &mut E2eWorld) {
     tui.send("\x1b").unwrap(); let _quote = '"'; // tui.wait_until_gone("x")
     /* tui.wait_until_gone("y") /* nested */ tui.wait_until_gone("z") */
 }
+
+#[when("the user leaves after an escaped quote")]
+async fn leave_after_escaped_quote(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\x1b").unwrap(); let _quote = '\"'; // tui.wait_until_gone("x")
+}
 "##;
     assert_eq!(
         steps_after_a_bare_escape(source),
@@ -544,6 +559,7 @@ async fn leave_after_quote(world: &mut E2eWorld) {
             AfterEscape::SendsAKey("the user leaves and interrupts".to_owned()),
             AfterEscape::Ends("the user leaves after a raw string".to_owned()),
             AfterEscape::Ends("the user leaves after a quote".to_owned()),
+            AfterEscape::Ends("the user leaves after an escaped quote".to_owned()),
         ]
     );
 }
@@ -688,9 +704,30 @@ fn only_the_delimiter_that_opened_a_doc_string_closes_it() {
 }
 
 #[test]
+fn a_delimiter_that_follows_no_step_is_description_text() {
+    let text = "\
+  Scenario: one
+    A description quoting a fence:
+    ```
+    When the user presses Escape
+
+    # a comment between a step and its doc string
+    \"\"\"
+    When the user quits the dashboard
+    \"\"\"
+    When the user quits the dashboard
+";
+    assert_eq!(
+        offenders_in(text),
+        [(4, "When the user quits the dashboard".to_owned())]
+    );
+}
+
+#[test]
 fn a_doc_string_that_is_never_closed_is_refused() {
     let text = "\
   Scenario: one
+    When the user opens the dashboard with demo data
     \"\"\"
     ```
     When the user presses Escape
@@ -698,7 +735,7 @@ fn a_doc_string_that_is_never_closed_is_refused() {
 ";
     assert_eq!(
         scenario_runs(text).unwrap_err(),
-        "the doc string opened by \"\"\" on line 2 is never closed"
+        "the doc string opened by \"\"\" on line 3 is never closed"
     );
 }
 
