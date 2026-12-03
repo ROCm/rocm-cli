@@ -5883,7 +5883,12 @@ log ends in a GPU fault and the engine core giving up, so the death, the settlin
 failure sentence are the production path. `@id:serve-startup-exit-names-fatal-error`
 (serve-74) runs the same stand-in under a real terminal without `--wait`, which is the path
 `settle_ended_launch` serves: the failure must name the line, not blame memory, and leave the
-record `stopped`.
+record `stopped`. Its PTY is grown to 60 rows right after spawn, because the assertion reads
+the *last screen* and `vt100::Parser` keeps no scrollback: the failure plus `anyhow`'s
+`Stack backtrace:` lands within one row of the default 24, so a backtrace one frame longer —
+whether `rocm::run` is inlined into `rocm::main` is a codegen decision, and it flipped on an
+unrelated chat-provider change — scrolled `failed: the server process exited` off the top and
+failed the scenario on a message the CLI had printed correctly.
 `@id:serve-wait-on-reused-server-names-no-cause` (serve-75) is the `--wait` on a server an
 earlier `rocm serve` launched. It needs no hook, so it is not tagged `@requires-oom-fault-injection` and runs on
 every no-GPU Linux lane (the mock lane among them): the record it plants has a live `sleep` behind it that ends mid-wait and a log carrying a
