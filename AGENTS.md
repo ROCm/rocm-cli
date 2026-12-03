@@ -416,12 +416,12 @@ instead.
 
 Two checks gate it, and they cover different things:
 
-- **`skill-evals` (skillscope, advisory today)** — the frontmatter an agent
+- **`skill-evals` (skillgauge, advisory today)** — the frontmatter an agent
   runtime parses, the `evals/evals.json` coverage bar (at least 3 prompts that
   should trigger the skill and 2 near misses that should not), the
   `skill-card.md` sections, and every internal markdown link. It is not yet a
   required status check in branch protection: an admin must add its exact
-  context, `Skill checks (skillscope)` (the job's `name:`, not the
+  context, `Skill checks (skillgauge)` (the job's `name:`, not the
   `skill-evals` job id), before a red run actually blocks a merge. Reproduce
   it locally with
   `uv tool install git+https://github.com/amd/skillgauge@v0.1.0`, then
@@ -432,14 +432,14 @@ Two checks gate it, and they cover different things:
 - **`rocm_doctor_skill.feature` (e2e, blocking)** — whether the prose still
   describes the binary, as above.
 
-Neither grades whether the skill actually *fires*. That is skillscope's
+Neither grades whether the skill actually *fires*. That is skillgauge's
 `routing` and `behavioral`, which make paid model calls and need a credential
 this repo does not hold, so they do not run here. `amd/skills` grades the skill
 instead. What runs there today, what the figures mean and what they cannot tell
 you is in [docs/skill-quality.md](docs/skill-quality.md), which is the one place
 that is kept current.
 
-`skills/rocm-cli-assistant/` is **not** in scope for skillscope: it is embedded
+`skills/rocm-cli-assistant/` is **not** in scope for skillgauge: it is embedded
 verbatim into the chat system prompt with `include_str!`, so the YAML
 frontmatter a published skill needs would end up inside that prompt.
 

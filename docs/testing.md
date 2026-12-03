@@ -7427,7 +7427,7 @@ of commands, not from the refusals. It also refuses `diagnose` options the
 recording does not cover (`--report`, `--send`, `--distro`, `--model`), for fidelity
 only: the recorded answer belongs to one symptom, and replaying it for a variant
 would show the agent output the real CLI never prints. A case with no fixture
-directory runs as before, with no `rocm` on `PATH`. The hook assumes skillscope
+directory runs as before, with no `rocm` on `PATH`. The hook assumes skillgauge
 runs one case at a time in one process, which `skillscope/behavior.py` does: it
 puts the stub on the process-wide `PATH` because the agent inherits that, and
 refuses to start a second replay while one is active. `cargo test -p xtask` runs the

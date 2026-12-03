@@ -18,7 +18,7 @@ as an engagement figure.
 ## Where it is graded
 
 Not in this repository. The `skill-evals` job in [`ci.yml`](../.github/workflows/ci.yml)
-runs skillscope's `structural` check only: it makes no model calls and is advisory.
+runs skillgauge's `structural` check only: it makes no model calls and is advisory.
 `routing` and `behavioral` make paid model calls and need a credential this repository
 does not hold, so they run in [`amd/skills`](https://github.com/amd/skills), which
 vendors this skill and pays for the runs:
@@ -27,7 +27,7 @@ vendors this skill and pays for the runs:
 2. `amd/skills`' nightly `federate-skills` workflow notices that the folder's contents
    changed and opens a pull request titled "Bump `rocm-doctor` to `<commit>`". The
    vendored folder's `.federated.json` records the source commit and a content hash.
-3. Its `evals` workflow runs [skillscope](https://github.com/amd/skillgauge) on that
+3. Its `evals` workflow runs [skillgauge](https://github.com/amd/skillgauge) on that
    pull request: `behavioral` for the skill, on Linux and on Windows, and `routing`
    when the skill is in the workflow's `routing_room`.
 4. The result is the run's job summary.
