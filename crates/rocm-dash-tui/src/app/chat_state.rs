@@ -768,9 +768,12 @@ mod tests {
         assert_eq!(last.content, ENDPOINT_DOWN_MSG);
     }
 
-    /// The guard must refuse only what is actually refused: a healthy endpoint
-    /// still dispatches through the same passthrough. Without this, returning
-    /// early for every `/chat <prompt>` would pass the test above.
+    /// A guard against over-blocking rather than a pin on the guard itself: it
+    /// passes with the refusal reverted, and is here so a future `/chat` arm
+    /// that refused unconditionally could not go unnoticed. What it adds over
+    /// `slash::tests::slash_chat_passthrough_submits_prompt`, which already
+    /// covers the no-endpoint case, is the route through `submit_chat` with a
+    /// probe that answered `Alive`.
     #[test]
     fn a_healthy_endpoint_still_dispatches_a_slash_chat_passthrough() {
         let mut s = chatting_with_an_unregistered_endpoint();

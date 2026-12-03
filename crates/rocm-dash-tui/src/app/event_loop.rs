@@ -83,9 +83,13 @@ fn seed_registry_probe_and_hosting(
 ///
 /// Time spent on another tab does not accrue towards the interval: `due` is held
 /// at `now` while away, so arriving at Chat starts a fresh [`ENDPOINT_RECHECK`].
-/// Letting it go stale instead made the first tick after a long spell elsewhere
-/// already overdue, so a `Down` verdict from `enter_tab`'s arrival question was
-/// immediately followed by a second, redundant one.
+/// Without that hold, a *short* absence carried its spent interval across the
+/// trip — leave with 3s gone and come back 2s later, and the recheck fired 2s
+/// after `enter_tab`'s own arrival question, asking the same endpoint twice.
+///
+/// Only a short one: this runs on every loop iteration including the arrival,
+/// so a longer absence was already past the interval on that first tick and
+/// reset `due` there anyway.
 fn run_endpoint_recheck(state: &mut AppState, due: &mut Instant, now: Instant) {
     if state.active_tab != ActiveTab::Chat {
         *due = now;
@@ -1030,47 +1034,56 @@ mod tests {
         );
     }
 
-    /// Arriving at Chat after a long spell elsewhere must not fire the recheck
-    /// on the first tick. `enter_tab` already asks the endpoint on arrival, so
-    /// an interval that accrued while away turns that one question into two
-    /// back to back. The literal minute is far outside `ENDPOINT_RECHECK`, so
-    /// this is only green if time away genuinely does not accrue.
+    /// A *short* absence is the case this guards, and it has to be short to
+    /// bite. The loop runs `run_endpoint_recheck` on every iteration including
+    /// the one that arrives at Chat, so after a long spell away that arrival
+    /// tick is already past the interval and resets `due` by itself — nothing
+    /// redundant follows, and a test built on a long absence passes with the
+    /// guard reverted and so pins nothing.
+    ///
+    /// Leave with 3s of the interval already spent and return 2s later, and the
+    /// old code carried those 3s across: the arrival question went out, and 2s
+    /// after it the recheck asked the same endpoint all over again.
+    ///
+    /// Every instant is a literal offset from `start` rather than computed from
+    /// `ENDPOINT_RECHECK`, so the timings cannot drift with the constant.
     #[test]
-    fn arriving_at_chat_after_a_long_absence_starts_a_fresh_interval() {
+    fn a_short_absence_does_not_leave_the_recheck_overdue_on_arrival() {
         let mut s = chatting_with_a_silent_endpoint();
-        s.enter_tab(ActiveTab::Observe);
         let start = Instant::now();
+        // The last recheck fired at `start`, so by the time the user leaves at
+        // 3s, 3s of the interval is spent and 2s of it is left.
         let mut due = start;
 
-        // A minute elsewhere, ticking the loop as the dashboard really does.
-        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_mins(1));
+        // One second on another tab, ticking the loop as the dashboard does.
+        s.enter_tab(ActiveTab::Observe);
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(3));
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(4));
 
-        // Then the user opens Chat and the arrival question is answered `Down`.
+        // Back to Chat at 4s: the arrival question goes out, the loop ticks
+        // once more, and the answer comes back silent. Neither rule fires on
+        // that tick — 4s is inside the interval under both.
         s.enter_tab(ActiveTab::Chat);
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(4));
         s.chat_probe_dispatch = false;
         let epoch = s.chat_probe_epoch;
         s.set_chat_probe_result("http://127.0.0.1:18321/v1", epoch, false);
 
-        run_endpoint_recheck(
-            &mut s,
-            &mut due,
-            start + Duration::from_mins(1) + Duration::from_secs(1),
-        );
-
+        // 6s. Carrying the spent interval across the trip put the recheck past
+        // 5s here, 2s after the arrival question had already asked.
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(6));
         assert!(
             !s.chat_probe_dispatch,
-            "the arrival question just asked — the recheck must wait its interval"
+            "the arrival question was answered 2s ago — asking again now is the \
+             redundant probe this guards against"
         );
 
-        // And the cadence still works from there: 5s after arrival it fires.
-        run_endpoint_recheck(
-            &mut s,
-            &mut due,
-            start + Duration::from_mins(1) + Duration::from_secs(5),
-        );
+        // The cadence still runs, measured from arrival rather than from the
+        // recheck that fired before the user left.
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(9));
         assert!(
             s.chat_probe_dispatch,
-            "the interval still runs, it just restarted on arrival"
+            "5s after arrival the endpoint is asked again as usual"
         );
     }
 

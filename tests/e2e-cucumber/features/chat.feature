@@ -427,3 +427,22 @@ Feature: Chat and endpoint detection
     Then the user is told the model is no longer served and how to reconnect
     When the user quits interactive chat
     Then interactive chat exits successfully
+
+  # `/chat <prompt>` is a second way to send, and it dispatches from inside the
+  # slash branch — which the refusal used to sit below, so this route reached
+  # the dead endpoint and produced the raw transport error the scenario above
+  # exists to prevent. A separate scenario rather than another send appended to
+  # chat-32: the refusal from that scenario's first message is still on screen,
+  # so asserting it again there would pass whatever this route did.
+  @id:chat-stopped-model-refuses-the-slash-command @requires-os:linux
+  Scenario: chat-33 - A /chat command to a stopped model is refused like any other message
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the served model stops
+    And the user leaves the Chat view and returns to it
+    And the user sends a message to the stopped model with the /chat command
+    Then the user is told the model is no longer served and how to reconnect
+    When the user quits interactive chat
+    Then interactive chat exits successfully

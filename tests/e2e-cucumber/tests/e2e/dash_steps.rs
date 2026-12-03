@@ -3350,6 +3350,22 @@ async fn send_message_to_stopped_model(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to submit the chat message: {e}"));
 }
 
+/// The same send through `/chat <prompt>`, which is a separate dispatch site:
+/// the slash branch returns `Handled` before `submit_chat` reaches its refusal,
+/// so this route had to carry the guard itself. Identical to the step above
+/// except for the leading `/chat `, so the two differ only in the thing under
+/// test.
+#[when("the user sends a message to the stopped model with the /chat command")]
+async fn send_slash_chat_to_stopped_model(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("i")
+        .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
+    tui.send(&format!("/chat {MANAGED_MODEL_PROMPT}"))
+        .unwrap_or_else(|e| panic!("failed to type the /chat command: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the /chat command: {e}"));
+}
+
 /// The refusal replaces the raw transport error the send used to produce, so
 /// both halves matter: the plain-language explanation, and the command that
 /// picks up another engine.
