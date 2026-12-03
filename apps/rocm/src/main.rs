@@ -2657,26 +2657,14 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("main")
-            .join(format!(
-                "rocm-cli-main-test-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        let _ = fs::remove_dir_all(&root);
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    pub(crate) fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-main-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]
