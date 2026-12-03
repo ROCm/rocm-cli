@@ -700,6 +700,47 @@ impl E2eWorld {
         Ok(real)
     }
 
+    /// The `data/runtimes` folder this scenario's `rocm` commands read: a link to
+    /// the shared tree when [`Self::use_shared_runtimes`] made one, a plain
+    /// directory when it could not, and absent when the scenario never opted in.
+    /// `None` only when the scenario has no isolated root, which `Default::default` always sets;
+    /// the `Option` keeps a report from panicking over the evidence it is making.
+    pub fn scenario_runtimes_dir(&self) -> Option<PathBuf> {
+        self.isolated_root
+            .as_ref()
+            .map(|root| root.path().join("data").join("runtimes"))
+    }
+
+    /// The report of a `rocm runtimes activate <key>` that failed here: the CLI's
+    /// failure plus what this scenario's runtimes folder holds, with a fresh
+    /// `rocm runtimes list` taken after the failure (see
+    /// [`e2e_cucumber::shared_runtime::activation_failure_report`]). One place for
+    /// both activation sites, so each carries the same evidence.
+    pub fn activation_failure_report(
+        &self,
+        key: &str,
+        rc: i32,
+        stdout: &str,
+        stderr: &str,
+    ) -> String {
+        let (list_out, list_err, list_rc) = run_rocm(self, &["runtimes", "list"]);
+        // A poisoned registry entry can make the list itself fail, and its stderr
+        // is then the only account of why.
+        let inventory = if list_rc == 0 {
+            list_out
+        } else {
+            format!("`rocm runtimes list` failed (rc={list_rc})\n{list_out}\n{list_err}")
+        };
+        e2e_cucumber::shared_runtime::activation_failure_report(
+            self.scenario_runtimes_dir().as_deref(),
+            key,
+            rc,
+            stdout,
+            stderr,
+            &inventory,
+        )
+    }
+
     /// Point this scenario's config at a specific runtime in the shared tree.
     ///
     /// The shared tree is reached through a symlinked `data/runtimes`, but the
@@ -741,12 +782,7 @@ impl E2eWorld {
         if rc != 0 {
             eprintln!(
                 "shared runtime: {}",
-                e2e_cucumber::cli_failure_report(
-                    &["runtimes", "activate", &key],
-                    rc,
-                    &stdout,
-                    &stderr
-                )
+                self.activation_failure_report(&key, rc, &stdout, &stderr)
             );
         }
     }
