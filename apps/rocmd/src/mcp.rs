@@ -94,7 +94,7 @@ pub(crate) fn run_mcp_server(paths: &AppPaths) -> Result<()> {
                                 "serverInfo": {
                                     "name": "rocmd-mcp-server",
                                     "title": "ROCm AI Command Center",
-                                    "version": env!("CARGO_PKG_VERSION"),
+                                    "version": env!("ROCM_CLI_VERSION_NUMBER"),
                                 }
                             }
                         }),

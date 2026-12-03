@@ -339,7 +339,7 @@ fn assert_path_missing(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// A release tag as `apps/rocm/build.rs`'s `release_version` reads one: the
+/// A release tag as `build-support/version.rs`'s `release_version` reads one: the
 /// pattern and length are its `RELEASE_TAG_PATTERN` and
 /// `RELEASE_VERSION_MAX_LEN` (+1 for the `v`), and its test
 /// `release_tag_grammar_is_the_same_everywhere` fails if these differ.
@@ -359,7 +359,7 @@ fn is_release_tag(git_ref: &str) -> bool {
 }
 
 /// The version `rocm` must report for a build from `git_ref`, by the same
-/// contract as `format_cli_version` in `apps/rocm/build.rs`: an exact release
+/// contract as `format_cli_version` in `build-support/version.rs`: an exact release
 /// tag `vX.Y.Z` (see [`is_release_tag`]) is reported with that one leading `v`
 /// removed, and every other resolved ref, `main` included, as `0.0.0-dev`
 /// rather than the workspace package version. It is derived from the ref
@@ -1686,24 +1686,24 @@ mod tests {
         }
     }
 
-    /// The release-tag grammar here is a copy of `apps/rocm/build.rs`'s.
+    /// The release-tag grammar here is a copy of `build-support/version.rs`'s.
     /// `release_tag_grammar_is_the_same_everywhere` there holds the two equal,
     /// but it runs only when `rocm` is tested; this runs whenever `xtask` is,
     /// so changing the copy here alone is caught on the same run.
     #[test]
     fn the_release_tag_grammar_matches_build_rs() {
         let build_rs = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/rocm/build.rs"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../build-support/version.rs"),
         )
-        .expect("read apps/rocm/build.rs")
+        .expect("read build-support/version.rs")
         .replace("\r\n", "\n");
         let pattern = format!(r#"const RELEASE_TAG_PATTERN: &str = r"{RELEASE_TAG_PATTERN}";"#);
-        assert!(build_rs.contains(&pattern), "build.rs lacks `{pattern}`");
+        assert!(build_rs.contains(&pattern), "version.rs lacks `{pattern}`");
         let bound = format!(
             "const RELEASE_VERSION_MAX_LEN: usize = {};",
             RELEASE_TAG_MAX_LEN - 1
         );
-        assert!(build_rs.contains(&bound), "build.rs lacks `{bound}`");
+        assert!(build_rs.contains(&bound), "version.rs lacks `{bound}`");
     }
 
     /// `is_release_tag` compiles this pattern with `expect`; a bad edit to it

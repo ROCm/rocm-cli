@@ -1246,3 +1246,13 @@ Feature: GPU detection and system inspection
     When the user inspects the system both in full detail and for scripting
     Then the report names the machine's GPU target
     And the machine-readable form lists an AMD GPU with that same target
+
+  # `rocmd` once printed the frozen workspace package version (0.1.0) while
+  # `rocm` printed its release tag, so one install reported two versions. Both
+  # binaries resolve the version in `build-support/version.rs`; this checks the
+  # supervisor prints the same string as the CLI. It needs the rocmd binary the
+  # `cargo xtask e2e` harness builds (ROCM_CLI_ROCMD_BINARY).
+  @id:examine-supervisor-reports-the-cli-version
+  Scenario: examine-84 - The supervisor reports the same version as the CLI
+    When the user asks the CLI and the supervisor for their versions
+    Then the supervisor reports the version string the CLI reports
