@@ -18,6 +18,10 @@
 //! - unresolved ref (`unknown`: no tag, no branch, no git) →
 //!   `<CARGO_PKG_VERSION> (ref unknown, commit <hash>)`
 //!
+//! - a nightly (`ROCM_CLI_NIGHTLY_DATE=YYYYMMDD` set, ref not a release tag) →
+//!   `<X.(Y+1).0>-nightly.<date> (branch <ref>, commit <hash>)`, where `vX.Y.Z`
+//!   is the highest stable `v*` tag ([`nightly_version`])
+//!
 //! `ROCM_CLI_VERSION_NUMBER` is that leading version on its own, and
 //! `ROCM_CLI_VERSION_REF` and `ROCM_CLI_GIT_HASH` stay set to the inputs.
 //!
@@ -50,6 +54,7 @@ pub fn emit_version_env() {
     println!("cargo:rerun-if-env-changed=GITHUB_REF_TYPE");
     println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
     println!("cargo:rerun-if-env-changed=GITHUB_HEAD_REF");
+    println!("cargo:rerun-if-env-changed=ROCM_CLI_NIGHTLY_DATE");
 
     let version_ref = ref_descriptor();
     let git_hash =
@@ -57,14 +62,27 @@ pub fn emit_version_env() {
     // Cargo always sets this for the package whose build script is running.
     // An empty value is not a version; `format_cli_version` substitutes one.
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let nightly = nightly_date().map(|date| {
+        nightly_version(
+            run_git(&["tag", "--list", "v*", "--sort=-v:refname"])
+                .as_deref()
+                .and_then(latest_stable_tag),
+            &date,
+        )
+    });
 
     println!("cargo:rustc-env=ROCM_CLI_VERSION_REF={version_ref}");
+    // Set only for a nightly build, so the test that ties the exports to the
+    // formatter can pass the same input the build used.
+    if let Some(nightly) = &nightly {
+        println!("cargo:rustc-env=ROCM_CLI_VERSION_NIGHTLY={nightly}");
+    }
     println!("cargo:rustc-env=ROCM_CLI_GIT_HASH={git_hash}");
     // The only string `-V`/`--version` and `rocm version` print. Formatting
     // it here, once, is what keeps those surfaces from disagreeing.
     println!(
         "cargo:rustc-env=ROCM_CLI_VERSION={}",
-        format_cli_version(&version_ref, &git_hash, &pkg_version)
+        format_cli_version(&version_ref, &git_hash, &pkg_version, nightly.as_deref())
     );
     // Its leading version on its own, for one-token fields (`rocm update`'s
     // `cli: installed=`, a problem report's `cli_version`). Exported from the
@@ -72,7 +90,7 @@ pub fn emit_version_env() {
     // consumer depends on how that string is laid out.
     println!(
         "cargo:rustc-env=ROCM_CLI_VERSION_NUMBER={}",
-        cli_version_number(&version_ref, &pkg_version)
+        cli_version_number(&version_ref, &pkg_version, nightly.as_deref())
     );
 }
 
@@ -86,8 +104,13 @@ const NON_RELEASE_VERSION: &str = "0.0.0-dev";
 /// See the module docs for the tag, branch, and unknown shapes. `version_ref`
 /// and `git_hash` are the values this build script already resolves; an empty
 /// input is treated as `unknown` so the result is never an empty version.
-fn format_cli_version(version_ref: &str, git_hash: &str, cargo_pkg_version: &str) -> String {
-    let version = cli_version_number(version_ref, cargo_pkg_version);
+fn format_cli_version(
+    version_ref: &str,
+    git_hash: &str,
+    cargo_pkg_version: &str,
+    nightly: Option<&str>,
+) -> String {
+    let version = cli_version_number(version_ref, cargo_pkg_version, nightly);
     let reference = or_unknown(version_ref);
     format!(
         "{version} ({} {reference}, commit {})",
@@ -111,8 +134,8 @@ fn ref_kind(version_ref: &str) -> &'static str {
 
 /// The leading version of [`format_cli_version`]'s string, which that
 /// function is built from. An empty ref is `unknown`, as there.
-fn cli_version_number(version_ref: &str, cargo_pkg_version: &str) -> String {
-    displayed_version(or_unknown(version_ref), cargo_pkg_version)
+fn cli_version_number(version_ref: &str, cargo_pkg_version: &str, nightly: Option<&str>) -> String {
+    displayed_version(or_unknown(version_ref), cargo_pkg_version, nightly)
 }
 
 /// An empty ref or hash is reported as `unknown`, never as an empty field.
@@ -120,9 +143,15 @@ const fn or_unknown(value: &str) -> &str {
     if value.is_empty() { "unknown" } else { value }
 }
 
-fn displayed_version(version_ref: &str, cargo_pkg_version: &str) -> String {
+fn displayed_version(version_ref: &str, cargo_pkg_version: &str, nightly: Option<&str>) -> String {
     if let Some(release) = release_version(version_ref) {
         return release.to_owned();
+    }
+    // A nightly build names itself by its version, not by `NON_RELEASE_VERSION`.
+    // A release tag outranks it above: a tag build is a release even when a
+    // stray `ROCM_CLI_NIGHTLY_DATE` is set.
+    if let Some(nightly) = nightly {
+        return nightly.to_owned();
     }
     if version_ref == "unknown" {
         let package = if cargo_pkg_version.is_empty() {
@@ -133,6 +162,44 @@ fn displayed_version(version_ref: &str, cargo_pkg_version: &str) -> String {
         return package.to_owned();
     }
     NON_RELEASE_VERSION.to_owned()
+}
+
+/// The build date of a nightly (`YYYYMMDD`), from `ROCM_CLI_NIGHTLY_DATE`.
+/// Only the nightly workflow sets it, as the date its assets are named with.
+/// Anything but eight ASCII digits is ignored, so a typo cannot put free text
+/// into the version.
+fn nightly_date() -> Option<String> {
+    let date = env::var("ROCM_CLI_NIGHTLY_DATE").ok()?;
+    (date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())).then_some(date)
+}
+
+/// The highest stable release tag in `git tag --list 'v*' --sort=-v:refname`
+/// output, one tag per line: the first that is a release tag without a `-pre`
+/// or `+build` suffix. A pre-release is skipped because `v0.3.0-rc.1` is a
+/// step towards 0.3.0, so a nightly built after it must not jump to 0.4.0.
+fn latest_stable_tag(tags: &str) -> Option<&str> {
+    tags.lines()
+        .map(str::trim)
+        .find(|tag| release_version(tag).is_some_and(|v| !v.contains(['-', '+'])))
+}
+
+/// The version of a nightly build: the latest release tag with its minor
+/// number raised by one, `.0` as patch, and `-nightly.<date>` as suffix
+/// (`v0.1.3` gives `0.2.0-nightly.20261203`). [`latest_stable_tag`] picks the
+/// tag. The bump keeps a nightly ordered after the release it grew from and
+/// before the next one. With no usable tag (none fetched), the base is `0.0.0`.
+fn nightly_version(latest_tag: Option<&str>, date: &str) -> String {
+    let base = latest_tag
+        .and_then(release_version)
+        .and_then(|version| {
+            let core = version.split(['-', '+']).next()?;
+            let mut parts = core.split('.');
+            let major: u64 = parts.next()?.parse().ok()?;
+            let minor: u64 = parts.next()?.parse().ok()?;
+            Some(format!("{major}.{}.0", minor.checked_add(1)?))
+        })
+        .unwrap_or_else(|| "0.0.0".to_owned());
+    format!("{base}-nightly.{date}")
 }
 
 /// The release-tag grammar, as an anchored regular expression: `vX.Y.Z`
@@ -310,7 +377,7 @@ fn run_git_at(cwd: &Path, args: &[&str]) -> Option<String> {
 mod tests {
     use super::{
         RELEASE_TAG_PATTERN, RELEASE_VERSION_MAX_LEN, cli_version_number, format_cli_version,
-        git_watch_paths, release_version,
+        git_watch_paths, latest_stable_tag, nightly_version, release_version,
     };
     use std::fs;
     use std::path::Path;
@@ -499,16 +566,16 @@ mod tests {
     #[test]
     fn format_cli_version_reports_a_release_tag_without_its_leading_v() {
         assert_eq!(
-            format_cli_version("v0.2.1", "1cde824", "0.1.0"),
+            format_cli_version("v0.2.1", "1cde824", "0.1.0", None),
             "0.2.1 (tag v0.2.1, commit 1cde824)"
         );
         // A pre-release or build suffix is still that release's version.
         assert_eq!(
-            format_cli_version("v0.2.1-rc.1", "1cde824", "0.1.0"),
+            format_cli_version("v0.2.1-rc.1", "1cde824", "0.1.0", None),
             "0.2.1-rc.1 (tag v0.2.1-rc.1, commit 1cde824)"
         );
         assert_eq!(
-            format_cli_version("v0.2.1+build.1", "1cde824", "0.1.0"),
+            format_cli_version("v0.2.1+build.1", "1cde824", "0.1.0", None),
             "0.2.1+build.1 (tag v0.2.1+build.1, commit 1cde824)"
         );
     }
@@ -516,27 +583,27 @@ mod tests {
     #[test]
     fn format_cli_version_reports_main_as_a_dev_build() {
         assert_eq!(
-            format_cli_version("main", "abcdef1", "0.1.0"),
+            format_cli_version("main", "abcdef1", "0.1.0", None),
             "0.0.0-dev (branch main, commit abcdef1)"
         );
         // Same class as `main`: a feature branch, and a name that starts with
         // `v` but is not `vX.Y.Z`, are not releases either.
         assert_eq!(
-            format_cli_version("fix/cli-version-string", "abcdef1", "0.1.0"),
+            format_cli_version("fix/cli-version-string", "abcdef1", "0.1.0", None),
             "0.0.0-dev (branch fix/cli-version-string, commit abcdef1)"
         );
         assert_eq!(
-            format_cli_version("vllm", "abcdef1", "0.1.0"),
+            format_cli_version("vllm", "abcdef1", "0.1.0", None),
             "0.0.0-dev (branch vllm, commit abcdef1)"
         );
         // Not an exact `vX.Y.Z`: too few components, or a separator with no
         // pre-release or build suffix.
         assert_eq!(
-            format_cli_version("v0.2", "abcdef1", "0.1.0"),
+            format_cli_version("v0.2", "abcdef1", "0.1.0", None),
             "0.0.0-dev (branch v0.2, commit abcdef1)"
         );
         assert_eq!(
-            format_cli_version("v1.2.3-", "abcdef1", "0.1.0"),
+            format_cli_version("v1.2.3-", "abcdef1", "0.1.0", None),
             "0.0.0-dev (branch v1.2.3-, commit abcdef1)"
         );
     }
@@ -544,18 +611,18 @@ mod tests {
     #[test]
     fn format_cli_version_falls_back_to_the_package_version_only_when_the_ref_is_unknown() {
         assert_eq!(
-            format_cli_version("unknown", "unknown", "0.1.0"),
+            format_cli_version("unknown", "unknown", "0.1.0", None),
             "0.1.0 (ref unknown, commit unknown)"
         );
         // The hash can still resolve when the ref cannot (detached HEAD, no
         // exact tag). The package version is the fallback for that case only,
         // and an empty input does not produce an empty version.
         assert_eq!(
-            format_cli_version("unknown", "abcdef1", "0.1.0"),
+            format_cli_version("unknown", "abcdef1", "0.1.0", None),
             "0.1.0 (ref unknown, commit abcdef1)"
         );
         assert_eq!(
-            format_cli_version("", "", ""),
+            format_cli_version("", "", "", None),
             "0.0.0 (ref unknown, commit unknown)"
         );
     }
@@ -564,25 +631,63 @@ mod tests {
     fn format_cli_version_rejects_other_near_misses_of_a_release_tag() {
         // Too many components, as the parser's own comment says.
         assert_eq!(
-            format_cli_version("v1.2.3.4", "abcdef1", "0.1.0"),
+            format_cli_version("v1.2.3.4", "abcdef1", "0.1.0", None),
             "0.0.0-dev (branch v1.2.3.4, commit abcdef1)"
         );
         // A build separator with nothing after it, the `+` twin of `v1.2.3-`.
         assert_eq!(
-            format_cli_version("v1.2.3+", "abcdef1", "0.1.0"),
+            format_cli_version("v1.2.3+", "abcdef1", "0.1.0", None),
             "0.0.0-dev (branch v1.2.3+, commit abcdef1)"
         );
         // Three components, but one is not all digits or is empty.
         for near_miss in ["v1.x.3", "v1..3", "vfoo.bar.baz", "v1.2.3a"] {
             assert_eq!(
-                format_cli_version(near_miss, "abcdef1", "0.1.0"),
+                format_cli_version(near_miss, "abcdef1", "0.1.0", None),
                 format!("0.0.0-dev (branch {near_miss}, commit abcdef1)")
             );
         }
         // A pre-release and a build suffix together are still a release.
         assert_eq!(
-            format_cli_version("v1.2.3-rc.1+build.5", "abcdef1", "0.1.0"),
+            format_cli_version("v1.2.3-rc.1+build.5", "abcdef1", "0.1.0", None),
             "1.2.3-rc.1+build.5 (tag v1.2.3-rc.1+build.5, commit abcdef1)"
+        );
+    }
+
+    #[test]
+    fn nightly_version_is_the_latest_release_tag_with_one_minor_bump() {
+        for (tag, expected) in [
+            (Some("v0.1.3"), "0.2.0-nightly.20261203"),
+            (Some("v0.9.0"), "0.10.0-nightly.20261203"),
+            // No tag reached: a shallow clone, or no tags fetched.
+            (None, "0.0.0-nightly.20261203"),
+            (Some("vllm"), "0.0.0-nightly.20261203"),
+        ] {
+            assert_eq!(nightly_version(tag, "20261203"), expected, "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn latest_stable_tag_skips_pre_releases_and_non_release_tags() {
+        let tags = "v0.4.0-rc.1\nvllm-1\nv0.3.0+build.2\nv0.3.0\nv0.2.1\n";
+        assert_eq!(latest_stable_tag(tags), Some("v0.3.0"));
+        assert_eq!(latest_stable_tag("v1.0.0-rc.1\n"), None);
+        assert_eq!(latest_stable_tag(""), None);
+    }
+
+    #[test]
+    fn a_nightly_names_itself_by_its_version_and_a_release_tag_outranks_it() {
+        let nightly = Some("0.2.0-nightly.20261203");
+        assert_eq!(
+            format_cli_version("main", "abcdef1", "0.1.0", nightly),
+            "0.2.0-nightly.20261203 (branch main, commit abcdef1)"
+        );
+        assert_eq!(
+            cli_version_number("main", "0.1.0", nightly),
+            "0.2.0-nightly.20261203"
+        );
+        assert_eq!(
+            format_cli_version("v0.2.1", "abcdef1", "0.1.0", nightly),
+            "0.2.1 (tag v0.2.1, commit abcdef1)"
         );
     }
 
@@ -595,8 +700,8 @@ mod tests {
             ("unknown", "abcdef1", "0.1.0"),
             ("", "", ""),
         ] {
-            let number = cli_version_number(version_ref, package);
-            let full = format_cli_version(version_ref, hash, package);
+            let number = cli_version_number(version_ref, package, None);
+            let full = format_cli_version(version_ref, hash, package, None);
             assert!(
                 full.starts_with(&format!("{number} (")),
                 "{number:?} does not lead {full:?}"
@@ -614,11 +719,16 @@ mod tests {
                 env!("ROCM_CLI_VERSION_REF"),
                 env!("ROCM_CLI_GIT_HASH"),
                 env!("CARGO_PKG_VERSION"),
+                option_env!("ROCM_CLI_VERSION_NIGHTLY"),
             )
         );
         assert_eq!(
             env!("ROCM_CLI_VERSION_NUMBER"),
-            cli_version_number(env!("ROCM_CLI_VERSION_REF"), env!("CARGO_PKG_VERSION"))
+            cli_version_number(
+                env!("ROCM_CLI_VERSION_REF"),
+                env!("CARGO_PKG_VERSION"),
+                option_env!("ROCM_CLI_VERSION_NIGHTLY"),
+            )
         );
     }
 

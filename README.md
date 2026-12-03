@@ -255,7 +255,8 @@ version. A build from a release tag `vX.Y.Z` (optionally with a suffix such as
 `-rc.1`) leads with the tag without its `v`, such as
 `0.3.0 (tag v0.3.0, commit 07f72bb)`; a build from any other branch or ref,
 `main` and feature branches included, leads with `0.0.0-dev` and reads
-`(branch main, commit <hash>)`; a build whose ref cannot be determined shows
+`(branch main, commit <hash>)`; a nightly leads with the next minor version,
+such as `0.4.0-nightly.20261203`; a build whose ref cannot be determined shows
 `(ref unknown, commit <hash>)`. `rocmd --version` prints that same line, and the
 dashboard header shows its leading version. A successful install prints the CLI
 version line. The SDK and driver lines read `not detected` when none is found,
