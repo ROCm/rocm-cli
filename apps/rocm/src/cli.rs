@@ -336,7 +336,8 @@ pub(crate) enum Command {
     /// plus the ROCm SDK and GPU driver this machine would use.
     ///
     /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
-    /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`.
+    /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
+    /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {

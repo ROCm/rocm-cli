@@ -251,7 +251,7 @@ rocm version
 
 The output shows the ROCm CLI version with its release tag or branch and commit
 hash (a release build leads with its release version, such as
-`0.3.0 (tag v0.3.0, commit 07f72bb)`; a build from `main` leads with `0.0.0-dev` and reads `(branch main, commit <hash>)`). `rocmd --version` and the dashboard header report the same version, the ROCm
+`0.3.0 (tag v0.3.0, commit 07f72bb)`; a build from `main` leads with `0.0.0-dev` and reads `(branch main, commit <hash>)`; a nightly leads with the next minor version, such as `0.4.0-nightly.20261203`). `rocmd --version` and the dashboard header report the same version, the ROCm
 SDK that ROCm CLI would use on this computer, and the GPU driver version. A
 successful install prints the CLI version line. The SDK and driver lines read
 `not detected` when none is found, which is expected on a computer where you

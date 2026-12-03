@@ -419,7 +419,8 @@ fn parse_cli() -> Result<Cli> {
 /// exports it as `ROCM_CLI_VERSION`, so these surfaces cannot disagree.
 ///
 /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A branch,
-/// including `main`, is shown as `0.0.0-dev (branch <ref>, commit <hash>)`. Only an
+/// including `main`, is shown as `0.0.0-dev (branch <ref>, commit <hash>)`, and a nightly as
+/// `X.(Y+1).0-nightly.<date> (branch <ref>, commit <hash>)`. Only an
 /// unresolved ref falls back to the workspace package version, which is not
 /// bumped per release (see the module docs in `build.rs`).
 fn cli_version_string() -> String {
