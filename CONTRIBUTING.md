@@ -54,7 +54,7 @@ The pre-push hooks (`cargo clippy`, the e2e harness clippy, and `cargo test`) ch
 
 The hooks check the whole workspace when:
 
-- A change cannot be confined to specific crates (the lockfile, the root manifest, the toolchain file, `clippy.toml`, workflow files, a doc an xtask test reads, or a path no crate owns).
+- A change cannot be confined to specific crates (the lockfile, the root manifest, the toolchain file, `clippy.toml`, workflow files, a doc an xtask test reads, a file xtask compiles in by path, or a path no crate owns).
 - The affected crates cannot be determined at all, for example because the remote branch tip is not fetched locally or the pushed range lists no changed files.
 
 The hooks also add the crates whose tests read files from outside their own crate, as CI's selection does:
