@@ -617,7 +617,9 @@ Feature: Diagnosing failures and listing fixes
   # faking the read failing, so the abort this proves is a real one, not a
   # simulated one, and it never touches the real User PATH at all, so no
   # capture/restore is needed here. diagnose-69 and diagnose-70 hold fix-2 and
-  # fix-9 to the same rule.
+  # fix-9 to the same rule. The empty `PATH` denies PowerShell only: Rust's
+  # `Command` looks in System32 before `PATH`, so `setx.exe` is still found,
+  # while `powershell.exe`, in a System32 subdirectory, is not.
   @id:diagnose-fix-path-aborts-on-unreadable-user-path @requires-os:windows
   Scenario: diagnose-39 - A fix-6-path run that cannot read the real User PATH aborts instead of wiping it
     Given a Windows host with a HIP SDK install and no way to resolve PowerShell
@@ -1201,7 +1203,11 @@ Feature: Diagnosing failures and listing fixes
   # lane rather than whatever GPU the runner has. Linux-gated because the
   # simulation seam re-roots Linux paths only; the Windows source is covered by
   # the unit tests in `host_gpu/unified_memory.rs`, which are the only coverage
-  # it can have: no CI lane runs a Windows APU.
+  # it can have: no CI lane runs a Windows APU, and the DXGI FFI around those
+  # pure functions is exercised by no test. Because the planted root answers
+  # every probe, a self-hosted Strix Halo lane would read the same fixture and is
+  # not this group's gfx1151 coverage; the readings of a real APU are checked by
+  # hand in section 20 of docs/manual-testing.md.
   @id:diagnose-model-an-apu-is-measured-on-its-shared-pool @requires-os:linux
   Scenario: diagnose-81 - An integrated GPU is judged on the pool it allocates from, not its carve-out
     Given a machine whose only GPU shares system memory, with the pool it may use readable

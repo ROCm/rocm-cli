@@ -126,6 +126,12 @@ mod tests {
     /// present, because `ensure_uv_binary` does its own looking; a preview
     /// (`PresentOnly`) asks, and with none present stops. `Skip` therefore exists
     /// for exactly one row.
+    ///
+    /// No test reaches the real `uv` download a real install makes when none is
+    /// installed (a network call), and nothing but the types (those entry points
+    /// return a resolved plan and refuse the unresolved one) and the lanes that
+    /// install a ROCm 10 runtime for real holds that a real install and
+    /// `rocm update` pass `Acquire`.
     #[test]
     fn the_version_step_is_decided_by_layout_access_and_a_present_uv_alone() {
         use SourceLayout::{Canonical, Next};

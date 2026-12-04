@@ -1582,6 +1582,9 @@ pub fn needs_on(fix_id: &str, os: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    // The Windows `Verify` lines are run for real only by the `#[cfg(windows)]`
+    // tests below; on other hosts the text rule is all that checks them. No
+    // test runs fix-6's Windows PATH write, because it changes the user's PATH.
     use super::*;
 
     /// Every platform class a recipe carries, as `(fix-id, os, class)`.

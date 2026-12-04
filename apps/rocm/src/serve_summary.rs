@@ -1607,6 +1607,13 @@ mod tests {
         // launched must never blame *this* invocation for that other process's
         // failure — even when its log carries a real OOM signature and the
         // reused record's status is not yet "ready".
+        //
+        // No e2e scenario can check this for the reuse summary: that path
+        // reports no log path at all, and the note is withheld on that ground
+        // alone. This test, the "a reused service" case of
+        // `the_fatal_note_applies_only_to_a_vllm_launch_that_failed_to_become_ready`
+        // and `a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log`
+        // are what discriminate the `already_running` clause.
         let log_path = std::env::temp_dir().join(format!(
             "rocm-oom-note-{}-already-running.log",
             std::process::id()

@@ -1794,6 +1794,12 @@ mod tests {
     /// `prepare_llamacpp_backend_for_active_rocm_impl` with scripted install and
     /// restore steps, returning the result and the `force_reinstall` flag of every
     /// install attempt in order.
+    ///
+    /// The `equal_pin_*` and `a_failed_retry_*` tests are the only cover for the
+    /// restore: no scenario does it, since it needs a runtime tree that already
+    /// holds a stale pin and a live backend download. The Windows Strix Halo
+    /// lane's prewarm reaches it only on a runner whose shared tree still holds
+    /// a stale pin, so a green lane does not show that it works.
     fn prepare_with_equal_pin(
         mut installs: Vec<Result<()>>,
         restore: Result<bool>,

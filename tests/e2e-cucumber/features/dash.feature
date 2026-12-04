@@ -917,6 +917,12 @@ Feature: Interactive dashboard
     When the user quits the dashboard
     Then the dashboard exits successfully
 
+  # Real engine acceptance: the protocol fixtures of dash-53/54 prove neither
+  # GPU inference nor an engine install. It has no expectations row, so any
+  # failed check fails the Linux Lemonade lane that runs it. It does not gate
+  # the "Lemonade — managed runtime installed" wording; unit tests do
+  # (`managed_installed_verdict_follows_detect_result` in apps/rocm/src/dash.rs
+  # and the glyph and verdict tests in crates/rocm-dash-tui/src/ui/tabs/pane.rs).
   @id:dash-lemonade-managed-inference-journey @requires-os:linux @requires-gpu @requires-engine:lemonade
   Scenario: dash-52 - A real managed Lemonade GPU model responds to inference and appears in the dashboard
     Given a managed runtime is active
@@ -935,6 +941,12 @@ Feature: Interactive dashboard
     Then the dashboard exits successfully
     And the model responds to inference requests
 
+  # The external Lemonade server is an in-process fixture thread the dashboard
+  # cannot stop, so its request log (only a `GET` of health or stats allowed) is
+  # what catches a load, unload or stop sent to a server ROCm CLI does not own.
+  # These two scenarios turn Lemonade discovery on with their own host and port;
+  # every other dash scenario turns it off, and the unset-key default is left to
+  # a unit test in apps/rocm.
   @id:dash-lemonade-external-protocol-discovery @requires-os:linux
   Scenario: dash-53 - External Lemonade protocol discovery displays every loaded model without adopting the service
     Given an external Lemonade server has two models loaded
@@ -1264,8 +1276,14 @@ Feature: Interactive dashboard
   # ROCMAI-1546: the serve wizard offered every catalogued model and every
   # engine on every host, so on native Windows it presented vLLM-only models
   # and the vLLM/AIM engines that `rocm serve` then refused. The marking itself
-  # is only visible on a host missing an adapter, which no lane can run (see
-  # docs/testing.md), so what is checked here is the other direction: a gate
+  # is only visible on a host missing an adapter, which no lane can run: that
+  # is the Windows lane, where `rocm dash` does not start (the Observe tab never
+  # appears and the suite hangs until the job is killed; `@requires-os:windows`
+  # scenarios for this were run once in #1239 and removed). ROCMAI-949, the
+  # dash exiting silently on Windows, has to land before they can come back;
+  # until then the Windows behaviour rests on the host-parameterised unit tests
+  # in apps/rocm/src/dash.rs (`native_windows_marks_the_vllm_only_recipes_and_no_others`).
+  # So what is checked here is the other direction: a gate
   # that fired unconditionally would mark something on a host where every
   # engine runs, and this catches that.
   @id:dash-serve-wizard-marks-nothing-where-every-engine-runs @requires-os:linux
