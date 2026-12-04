@@ -434,7 +434,7 @@ Feature: Chat and endpoint detection
   # rebuilding the live backend and re-reading its name; this drives the real
   # terminal through both accepts and reads the name off the panel each time.
   #
-  # Technical Details: both engines are the usual `running managed model`
+  # Technical details: both engines are the usual `running managed model`
   # mock (`MockServer::start`/`setup_managed_model` in `dash_steps.rs`), each
   # on its own OS-assigned port, registered as a managed service. The second
   # registration overwrites the first's record (`write_service_record_with`
@@ -461,14 +461,18 @@ Feature: Chat and endpoint detection
 
   # An endpoint can be reachable and able to answer chat without ever saying
   # which model it is running — an empty `/v1/models` listing is not the same
-  # failure as `chat-26`'s "no server running". The caption this drives is the
-  # same one the unit tests
-  # `title_marks_the_placeholder_as_a_model_the_endpoint_never_named` and
-  # `a_narrowed_placeholder_title_never_strands_the_bare_placeholder` build
+  # failure as `chat-26`'s "no server running". The caption this first drives
+  # is the same one the unit test
+  # `title_marks_the_placeholder_as_a_model_the_endpoint_never_named` builds
   # directly, so nothing held the real TUI to actually reaching it against an
-  # endpoint that behaves this way end to end.
+  # endpoint that behaves this way end to end. Narrowing the terminal
+  # afterward reaches the other branch its sibling unit test,
+  # `a_narrowed_placeholder_title_never_strands_the_bare_placeholder`, checks:
+  # that the caption drops to its short "(model unknown)" stand-in — never a
+  # truncated placeholder id that would read as a real model name — once the
+  # panel is too narrow for the full caveat.
   #
-  # Technical Details: `MockServer::start_reporting_no_model` serves chat
+  # Technical details: `MockServer::start_reporting_no_model` serves chat
   # normally but returns an empty `/v1/models` list. The endpoint is wired in
   # through `dashboard.tui.chat_url` in the scenario's isolated config.json,
   # not `OPENAI_BASE_URL` — the pty driver (`tui_driver.rs`) deliberately
@@ -477,6 +481,11 @@ Feature: Chat and endpoint detection
   # No managed-service record is registered, so startup resolves through the
   # *configured*-endpoint path (`chat_runtime.rs`'s
   # `StartupChatOutcome::Configured`), not local managed-service discovery.
+  # The narrowing step resizes to the chat panel's own width-30 case
+  # (`tui_driver.rs`'s `use_narrow_chat_size`, matched to the unit test's own
+  # width-30 case), not the width-12 case that drops the caption to the bare
+  # "Chat" prefix — one narrowed branch is enough to prove the real TUI
+  # reaches `transcript_title`'s narrow-width code at all.
   @id:chat-unreported-model-is-captioned-as-unresolved @requires-os:linux
   Scenario: chat-33 - An endpoint that never reports a model is captioned as unreported
     Given a local endpoint that never reports which model it is serving
@@ -484,6 +493,8 @@ Feature: Chat and endpoint detection
     Then the local endpoint is shown for confirmation
     When the user accepts the local endpoint
     Then the chat captions the connection as a model the endpoint never named
+    When the user shrinks the terminal until the chat title narrows
+    Then the chat's caption narrows but still never names a model
     When the user quits interactive chat
     Then interactive chat exits successfully
 
@@ -494,12 +505,12 @@ Feature: Chat and endpoint detection
   # and confirms the dropped tail is actually gone from the screen, not merely
   # from the string the title function returned.
   #
-  # Technical Details: reuses `running managed model`'s setup
+  # Technical details: reuses `running managed model`'s setup
   # (`setup_managed_model`'s shape in `dash_steps.rs`) with a model id long
   # enough that even the pty's ordinary 80-column geometry (`tui_driver.rs`'s
-  # default `ROWS`/`COLS` — already the narrowest size this driver offers, so
-  # no resize is needed) overruns `transcript_title`'s budget (`chat.rs`'s
-  # `TITLE_FRAME_COST` subtracted from the panel width).
+  # default `ROWS`/`COLS`) already overruns `transcript_title`'s budget
+  # (`chat.rs`'s `TITLE_FRAME_COST` subtracted from the panel width), so no
+  # resize is needed for this scenario.
   @id:chat-long-model-name-is-shortened-not-dropped @requires-os:linux
   Scenario: chat-34 - A model name too long for the terminal is shortened rather than dropped
     Given a running managed model whose name is longer than the chat panel is wide

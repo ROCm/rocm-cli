@@ -913,9 +913,12 @@ impl MockServer {
     /// completions still answer normally — an endpoint that is reachable and
     /// can serve, but never says which model it is running (distinct from
     /// [`Self::start_rejecting`], where nothing answers at all). `model_name`
-    /// is still what `/v1/chat/completions` echoes back as the `model` field
-    /// of its reply, so a scenario can tell the request landed even though the
-    /// listing stays empty.
+    /// only labels the fixture for the caller; it never reaches a client over
+    /// HTTP through this constructor. `/v1/models` stays an empty list
+    /// unconditionally (`models_hidden`, `handle_models`), so the one place
+    /// `model_name` would otherwise appear in that listing is unreachable
+    /// here, and `/v1/chat/completions`'s reply echoes back whatever `model`
+    /// the client's own request body named (`handle_chat`), never this field.
     pub async fn start_reporting_no_model(model_name: &str) -> Self {
         let last_chat_request = Arc::new(Mutex::new(None));
         let chat_paths = Arc::new(Mutex::new(Vec::new()));
