@@ -3306,8 +3306,8 @@ async fn chat_names_the_answering_model(world: &mut E2eWorld) {
 
 /// The sentence the Chat tab shows in place of a provider's context-overflow
 /// body, copied from `context_overflow_message` in
-/// `crates/rocm-dash-tui/src/app/chat_runtime.rs` because this crate does not
-/// depend on the TUI. Change them together. Squashed before matching: it wraps
+/// `crates/rocm-dash-core/src/chat_error.rs` because this crate does not
+/// depend on it. Change them together. Squashed before matching: it wraps
 /// across transcript rows, possibly at a space (see [`squash`]).
 const CONTEXT_OVERFLOW_SENTENCE: &str = "This request is larger than the model's context window";
 const CONTEXT_OVERFLOW_CAUSES: &str =

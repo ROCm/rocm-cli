@@ -11,6 +11,11 @@
 //! The streamed path decodes into the OpenAI-format emitter, so this module
 //! reads `OpenAiSseEmitter`; that is the only edge back into `providers`
 //! besides its shared types.
+//!
+//! Both posts answer a non-200 with the engine's own body alongside the status
+//! line ([`local_endpoint_refusal`]). The transport does not interpret it: a
+//! context overflow and any other refusal leave here in the same shape, and
+//! `providers.rs` decides which of them is worth rewriting (ROCMAI-1407).
 
 use super::wire::OpenAiSseEmitter;
 use super::{ProviderStreamEvent, SseBytesEmitter};
@@ -71,9 +76,48 @@ fn post_json_to_local_endpoint_body(
         .context("local provider response was missing HTTP body")?;
     let status_line = headers.lines().next().unwrap_or_default();
     if !status_line.contains(" 200 ") {
-        bail!("local provider returned {status_line}");
+        let refusal = local_endpoint_refusal(status_line, body);
+        bail!("{refusal}");
     }
     Ok(body.to_owned())
+}
+
+/// What a local endpoint's refusal says, in the shape the remote provider path
+/// already uses (`providers.rs`): the status line, then the body the engine
+/// sent with it. Without the body a context overflow is indistinguishable from
+/// any other 400 (ROCMAI-1407).
+fn local_endpoint_refusal(status_line: &str, body: &str) -> String {
+    let body = body.trim();
+    if body.is_empty() {
+        format!("local provider returned {status_line}")
+    } else {
+        format!("local provider returned {status_line}: {body}")
+    }
+}
+
+/// How much of a refusal body the streamed path reads back. A JSON error from
+/// any of the engines is far smaller than this; the cap is what stops an
+/// endpoint that answers a non-200 with an unbounded body from holding the
+/// error open.
+const LOCAL_REFUSAL_BODY_CAP: u64 = 4096;
+
+/// Whatever of a streamed response's refusal body has already arrived, up to
+/// [`LOCAL_REFUSAL_BODY_CAP`] bytes.
+///
+/// Best effort on purpose. Only the headers have been read at this point, and
+/// the request asked for `Connection: close`, so the body normally arrives
+/// straight behind them and the close ends the read. Anything else — a read
+/// timeout (the socket carries one), a short read, an engine that keeps the
+/// connection open — just ends the body early and the status line still
+/// reports the refusal: a clean 400 must not become a hang or a different
+/// error because the engine framed its body in a way this does not follow.
+fn read_refusal_body<R: Read>(reader: R) -> String {
+    let mut buffer = Vec::new();
+    let mut limited = reader.take(LOCAL_REFUSAL_BODY_CAP);
+    // The error is deliberately dropped: `read_to_end` keeps the bytes it did
+    // read, and a partial body is more use than none.
+    let _ = limited.read_to_end(&mut buffer);
+    String::from_utf8_lossy(&buffer).into_owned()
 }
 
 pub(super) fn stream_json_from_local_endpoint(
@@ -115,7 +159,9 @@ pub(super) fn stream_json_from_local_endpoint(
     }
     let status_line = headers.lines().next().unwrap_or_default();
     if !status_line.contains(" 200 ") {
-        bail!("local provider returned {status_line}");
+        let body = read_refusal_body(&mut reader);
+        let refusal = local_endpoint_refusal(status_line, &body);
+        bail!("{refusal}");
     }
 
     let mut emitter = OpenAiSseEmitter::new(on_event);
