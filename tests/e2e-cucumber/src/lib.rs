@@ -247,6 +247,19 @@ pub fn join_stop_outcomes(outcomes: &[String]) -> String {
     outcomes.join("\n")
 }
 
+/// Whether a [`join_stop_outcomes`] status says every service stopped.
+///
+/// True only for a non-empty status in which every line ends with `: stopped`,
+/// the outcome `stop_managed_services` in `tests/e2e-cucumber/tests/e2e.rs`
+/// gives a stop that succeeded. Per line, not `contains`: a failed stop quotes
+/// raw stderr, and a failed service next to a stopped one would otherwise pass
+/// on the stopped one's line. Non-empty, because `"".lines().all(..)` is
+/// vacuously true and every outcome `stop_managed_services` returns is a
+/// non-empty line, so an empty status is a harness fault, not a clean stop.
+pub fn every_service_stopped(status: &str) -> bool {
+    !status.is_empty() && status.lines().all(|line| line.ends_with(": stopped"))
+}
+
 /// The most characters [`stop_failure_summary`] returns, before its ellipsis.
 pub const STOP_FAILURE_SUMMARY_MAX_CHARS: usize = 1500;
 
@@ -314,8 +327,8 @@ pub use e2e_report as report;
 mod tests {
     use super::{
         STOP_FAILURE_SUMMARY_MAX_CHARS, chat_response_is_successful, cli_failure_report,
-        join_stop_outcomes, lifecycle_binary_dir, number_after_phrase, stop_failure_summary,
-        user_path_write_region,
+        every_service_stopped, join_stop_outcomes, lifecycle_binary_dir, number_after_phrase,
+        stop_failure_summary, user_path_write_region,
     };
     use std::path::Path;
 
@@ -397,6 +410,48 @@ mod tests {
     }
 
     #[test]
+    fn every_service_stopped_rejects_a_failed_service_next_to_a_stopped_one() {
+        let failed = format!(
+            "aim-1: STOP FAILED (rc=1) {}",
+            stop_failure_summary(
+                "Error: Local server stop not confirmed\n  \
+                 not confirmed: the engine's own stop failed: docker stop timed out\n"
+            )
+        );
+        let stopped = "aim-2: stopped".to_owned();
+        let status = join_stop_outcomes(&[failed, stopped.clone()]);
+        assert!(
+            status.contains(": stopped"),
+            "the old `contains` check would have passed this: {status}"
+        );
+        assert!(!every_service_stopped(&status), "{status}");
+        // The same two in the other order: the failure is on the last line.
+        let failed_last = join_stop_outcomes(&[stopped, status.lines().next().unwrap().to_owned()]);
+        assert!(!every_service_stopped(&failed_last), "{failed_last}");
+    }
+
+    #[test]
+    fn every_service_stopped_accepts_only_a_non_empty_status_of_stopped_lines() {
+        assert!(every_service_stopped("aim-1: stopped"));
+        assert!(every_service_stopped(&join_stop_outcomes(&[
+            "aim-1: stopped".to_owned(),
+            "aim-2: stopped".to_owned()
+        ])));
+        assert!(
+            !every_service_stopped(""),
+            "an empty status is vacuously all-stopped, and is not a clean stop"
+        );
+        for status in [
+            "no service records: /x/data/services (No such file or directory)",
+            "no services recorded in /x/data/services",
+            "not attempted: scenario has no isolated root",
+            "aim-1: STOP NOT RUN (No such file or directory)",
+        ] {
+            assert!(!every_service_stopped(status), "{status}");
+        }
+    }
+
+    #[test]
     fn stop_failure_summary_counts_characters_not_bytes() {
         let exact = "é".repeat(STOP_FAILURE_SUMMARY_MAX_CHARS);
         assert_eq!(
@@ -423,6 +478,16 @@ mod tests {
             stop_failure_summary("a\nb\nError: x\nc\n"),
             "Error: x | a | b | c",
             "every line ahead of the header follows it, in its original order"
+        );
+        assert_eq!(
+            stop_failure_summary("Error: x\nnote\n"),
+            "Error: x | note",
+            "a header that is already first stays first, with the rest after it"
+        );
+        assert_eq!(
+            stop_failure_summary("Error: only\n"),
+            "Error: only",
+            "a header that is the only line is returned as it is"
         );
         assert_eq!(
             stop_failure_summary("note\n  Error: relayed under the report\n"),
