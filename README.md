@@ -761,11 +761,15 @@ closing line names the first cause listed.
 - `--engine` names the engine the symptom came from (only `vllm` is
   accepted; it needs `--symptom` or `--symptom-file`). An engine's own error
   is often a line any program could print, such as a PyTorch out-of-memory
-  error, and the vLLM entry claims only lines that name vLLM. With
-  `--engine vllm`, every non-blank line of the symptom is taken as vLLM's, so
-  the error is matched without editing it. The text report opens with a line
-  naming the engine; where no entry on this OS reads it (native Windows has
-  no vLLM entry), that line says the flag changed nothing. The `--json`
+  error, so the vLLM entries do not claim a bare one: the out-of-memory entry
+  (`fix-16-vllm-oom`) claims only lines that name vLLM, and the GPU memory
+  fault entry (`fix-24-vllm-gpu-memory-fault`) needs the paste to name vLLM
+  somewhere. With `--engine vllm`, the out-of-memory entry takes every
+  non-blank line of the symptom as vLLM's and the GPU memory fault entry stops
+  needing the paste to name vLLM, so the error is matched without editing it.
+  The text report opens with a line naming the engine; where no entry on this
+  OS reads it (native Windows has no vLLM entry), that line says the flag
+  changed nothing. The `--json`
   diagnosis records the engine and the symptom, exactly as given once the
   JSON is decoded (for `--symptom-file`, the text read, minus the one
   trailing line break), under `provenance`. On the wire `--json` is ASCII:
@@ -1339,6 +1343,13 @@ without taking `--restart-services` themselves, so the note names the
 `rocm runtimes activate` invocation that does, instead of a flag to add to
 whatever was just run.
 
+On a WSL2 host, `activate`, `rollback`, `rocm update --apply --activate`,
+`rocm install sdk` and a Lemonade `rocm serve` end with a one-line `warning:` (on
+stderr for `serve`) when the runtime is ROCm SDK 10.2.0, which loaded models far
+more slowly than 10.1.0 on the host it was measured on. It names
+`rocm install sdk --version 10.1.0` and `rocm runtimes activate <runtime-key>` as
+the way back; see [docs/wsl.md](https://github.com/ROCm/rocm-cli/blob/main/docs/wsl.md).
+
 The note's command re-activates the runtime that is already active, which moves
 the servers without moving the runtime. Re-activating the active runtime prints
 `changed_from_runtime_key: <unchanged>` and keeps the existing rollback target.
@@ -1428,7 +1439,9 @@ followed. The two archive rows the report prints are tagged
 The report also lists `Engine installs`: each Lemonade copy on disk and its
 size. Lemonade installs into the active ROCm runtime's own folder when one is
 active and into the data folder otherwise, so a machine that installed
-Lemonade before its first SDK can hold two full copies (about 25 GiB each).
+Lemonade before its first SDK can hold two full copies (about 25 GiB each when
+Lemonade downloaded a ROCm runtime of its own; see
+[Inference engines](#inference-engines)).
 
 The copy Lemonade runs from is `in use`. A copy it is not using right now is
 marked `not used right now`, which is not a promise it stays unused. Because
@@ -1436,7 +1449,9 @@ Lemonade installs into the active ROCm runtime's folder, a copy inside a ROCm
 install is reused as soon as that install becomes active, and is never marked
 reclaimable. Only the data folder's copy, which no ROCm install owns, is marked
 reclaimable. Nothing removes it automatically: delete its `runtime`,
-`downloads` and `extract` folders to free the space.
+`downloads` and `extract` folders, and the `runtime.staging` and
+`runtime.previous` folders if an interrupted reinstall left them, to free the
+space.
 
 A copy is only called unused when Lemonade's install record points at another
 copy that is really there. If the record names a folder with no install, or
@@ -1486,13 +1501,35 @@ record, so it tries the alignment again sooner. See
 [Lemonade backend alignment](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install) for the details and for
 `ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT`, which turns all of this off.
 
+Lemonade's ROCm backend also needs a ROCm runtime, and unless it is given one
+it downloads its own: several gigabytes, separate from the managed SDK. ROCm
+CLI offers it the active SDK instead, through `ROCM_PATH`, and Lemonade uses
+the SDK when its `major.minor` ROCm version matches the one the backend is
+built for (the pin above, which ROCm CLI sets to the SDK's version where it
+can). Then only the llama.cpp backend is downloaded; on a Linux gfx1151 host
+the whole Lemonade tree measured 1.4 GB, not the 25 GiB of one that carries its
+own ROCm runtime. On Linux the SDK's wheel layout has no
+unversioned `libamdhip64.so`, which is what Lemonade looks for, so ROCm CLI
+stages a small root of its own in `<data>/engines/lemonade/sdk-root` whose
+`lib/libamdhip64.so` links to the SDK's HIP library and whose `.info/version`
+copies the SDK's version; the libraries llama.cpp loads still come from the
+SDK. An SDK whose version differs, for example one newer than any Lemonade
+llama.cpp ROCm build, is not reused: Lemonade downloads its own ROCm runtime
+as it always did, and `rocm storage report` lists it with the rest of the
+Lemonade tree. The install notice below says whether the SDK is offered. On
+Windows only the install is given the SDK; the `lemond` that `rocm serve` starts
+is not (see
+[Lemonade and the active ROCm SDK](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-and-the-active-rocm-sdk)).
+
 Before Lemonade writes a new install, whether from
 `rocm engines install lemonade` or the first `rocm serve` that needs it, it
 prints:
 
 - The folder it is installing into
 - The download (up to about 4.4 GiB) and disk use (up to about 25 GiB) of its
-  llama.cpp ROCm backend
+  llama.cpp ROCm backend with a ROCm runtime of its own
+- Whether the active ROCm SDK is offered to Lemonade as its ROCm runtime, and
+  that the sizes above do not apply when Lemonade uses it
 - Any Lemonade install it is not reusing
 
 The backend figures are upper bounds: Lemonade picks the backend after the
@@ -1500,7 +1537,10 @@ install starts, and a smaller one needs less. So it stops before downloading
 only when the drive cannot hold Lemonade itself (about 16 MiB). With less room
 than the ROCm backend or the finished install, it warns and continues. An
 install that replaces the existing one (`--reinstall`, or a new Lemonade
-version) deletes it first, so its space counts as free and the notice says so.
+version) deletes it before the backend is downloaded, so its space counts as free
+for that download and the notice says so. The new Lemonade is extracted beside
+the old one and swapped in only once that succeeds, so a failed extraction leaves
+the existing install in place.
 On Windows the backend download's own progress appears in the console.
 
 `--yes` approves the system-package installs vLLM needs (OpenMPI, libatomic and
@@ -1696,6 +1736,15 @@ says how many further curated models also fit. Where none of them fit it says so
 rather than printing an empty list, and where this machine's GPU memory could not
 be read the list is not narrowed at all and says it is not host-specific — an
 unmeasured machine is never told its options are narrow.
+
+An integrated GPU allocates from a pool it shares with the operating system
+rather than from memory set aside for it, so that pool is the figure its list is
+narrowed against — not the smaller BIOS carve-out such a part usually also
+reports as VRAM — and the closing line says so: how much of that pool is free
+depends on what else is running. A machine whose shared pool cannot be read
+counts as unmeasured and is not narrowed: sharing memory and having a readable
+amount of it are different things. `--verbose` names the figure the same way, as
+a shared pool rather than as VRAM.
 
 Pass `--verbose` to list every recipe, including ones hidden from the default
 list and ones too large for this machine, with details such as aliases, data
@@ -1995,13 +2044,27 @@ server exits first it ends non-zero rather than waiting forever, and says which
 of the two happened: a crash or a kill fails with an error pointing at the
 server's logs and leaves the record `failed`, while a deliberate `rocm services
 stop` reports that the server was stopped before it became ready and leaves it
-`stopped`. Ctrl-C ends the wait and leaves the server starting
+`stopped`. A vLLM engine that logs a fatal error while starting (the engine core
+failing to start, or a GPU fault: see
+[Fatal engine errors during startup](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#fatal-engine-errors-during-startup)
+for the lines that count) gives up within seconds of that line rather than at
+the timeout. `--wait` checks that the server is still running between its
+45-second readiness passes, so it can report that failure up to about 45
+seconds after the line, and the failure names the line. For a server an earlier
+`rocm serve` launched, which this invocation only waits on, it names no cause
+and keeps the readiness-timeout advice. Ctrl-C ends the wait and leaves the server starting
 in the background; a generated API key (public bind) is printed when the wait
 begins, so interrupting the wait does not lose it. It cannot be combined with `--foreground` or `--verbose`, and
 when the model is already being served and still starting, it waits on that
 server instead (an already-serving one is reported at once). Watch the download with
 `rocm logs --service <id> --follow` from another terminal.
 `--no-smoke-test` skips the post-startup inference probe.
+A Lemonade `llama-server` started directly is stopped once it exits (reported at
+once), after 5 minutes without new log output, or after 30 minutes, and the
+failure quotes the end of its log. A model Lemonade loads through its router (see
+[Choosing the model form](#choosing-the-model-form)) has no such stop in the
+engine; the interactive wait still gives up after 5 minutes of silence while
+loading, and leaves that server running.
 
 #### Choosing the model form
 
@@ -2219,6 +2282,24 @@ If the pre-launch low-VRAM warning already printed the
 `--gpu-memory-utilization` advice for the selected GPU, the OOM note drops that
 one sentence instead of repeating it. The rest of the note (the confirmation,
 the model-too-large caveat, and the `diagnose` command) still appears.
+
+A vLLM launch that fails to become ready with one of the fatal engine errors
+that end a `--wait` early (see above) in the tail of its log, and no allocator
+failure, gets a different note instead: it quotes the first such line, says the
+server cannot recover so waiting longer or raising the readiness timeout will not
+help, and points at `rocm examine` for the GPU and driver state. It is printed
+instead of the memory note, never next to it: a log that carries an allocator
+failure gets the memory note, even though the engine core also logs `EngineCore
+failed to start` after it. Apart from the allocator failure, the conditions
+above apply to it too, and a `--wait` that ends on the server's death appends it
+to its failure like the memory note, except when it was waiting on a server an
+earlier `rocm serve` launched: that death names no cause. A summary that carries
+this note, or the memory note, is headed `Deployment summary (failed to start)`
+with a `failed to start` status row instead of `not ready yet` and `starting`,
+and does not also say the server "may still be loading": a launch whose log says
+what it died of is not still loading. The
+[vLLM adapter page](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md)
+lists the lines.
 
 Manage background servers started with `--managed`:
 
@@ -2451,6 +2532,9 @@ standard input, it sends one prompt and prints the reply.
   the default), `openai`, or `anthropic`. A cloud provider needs setup
   first: run `rocm config enable-provider <provider>` and
   `rocm config set-provider-key <provider>`. See [Configuration](#configuration).
+- Without `--model`, `local` uses only the built-in assistant model
+  (`Qwen3-4B-Instruct-2507-GGUF` on Lemonade) and fails if that model is not
+  being served. Any other model that `rocm serve` runs needs `--model`.
 - `--tools` lets an OpenAI-compatible provider request ROCm tool calls.
 - `--provider`, `--model`, and `--tools` apply to the one-prompt form. The
   dashboard chat ignores them.
@@ -2478,6 +2562,20 @@ request, such as `install therock into <folder>`, is shown as you typed it; a
 folder that reaches the CLI through the assistant's request is held to the
 rule, even if you named it first.
 See the LLM tool-use design notes in the documentation for the exact set.
+
+With `--provider local` and no `--model`, `--prompt` uses only the built-in
+assistant (`Qwen3-4B-Instruct-2507-GGUF`). When it is not running but another
+local server is ready, the command fails with an error on stderr that says a
+server is running, lists each ready server by the name `--model` accepts and
+prints the `rocm chat --provider local --model <name> --prompt …` command that
+uses it. `--tools` always uses the built-in assistant, even when `--model`
+names another model, so with `--tools` that command leaves `--tools` out and
+the error says why. A `--model` that no ready server serves
+gets the same list. When nothing can answer the prompt, the prompt is not sent
+and the exit code is non-zero. With no server at all the error on stderr says
+"No local assistant is running yet." and how to start one. With `--tools`, a
+read-only status question can still be answered from the CLI's own checks and
+exits 0.
 
 In the interactive chat session, if no local engine is reachable and no API
 key or URL is configured, chat falls back to the no-key ChatGPT OAuth sign-in.
@@ -2728,7 +2826,8 @@ Each `--keep-*` flag skips the removal of one category:
 - `--keep-binaries` keeps the installed ROCm CLI binaries.
 - `--keep-config` keeps your saved settings.
 - `--keep-data` keeps app data such as logs, services, engines, downloaded
-  models, the managed ROCm SDK installs, and the managed `uv` package cache.
+  models, the managed ROCm SDK installs, the managed Python interpreters
+  (`<data-dir>/python`), and the managed `uv` package cache.
 - `--keep-cache` keeps the caches under the cache directory. It doesn't cover
   the managed `uv` package cache, which `--keep-data` controls.
 
@@ -2797,6 +2896,16 @@ lives outside the folders being removed is left in place; delete it yourself if
 you no longer need it. If one sits inside a folder being removed (for example
 `ROCM_CLI_CACHE_DIR=~/.cache`), the review says it WILL BE DELETED before you
 confirm, and which `--keep-` flag keeps it.
+
+The Python interpreters rocm-cli provisions live in `<data-dir>/python` and go
+with the data folder, so `--keep-data` keeps them. Unlike the `uv` and model
+caches above, the interpreter folder is not named in the review. If
+`UV_PYTHON_INSTALL_DIR` is already set in the environment, rocm-cli does not set
+it and `uv` uses that folder instead of `<data-dir>/python`; `uninstall` has no
+check of its own for it, so it is deleted, without a warning, only when it
+happens to sit inside a config, data or cache folder being removed, and left
+alone otherwise. Interpreters installed before this change stay where they were:
+they are not migrated or cleaned up, and `uninstall` does not touch them.
 
 `rocm uninstall` removes a config, data, or cache folder inside your home
 folder as usual. It never removes:

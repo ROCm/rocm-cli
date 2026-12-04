@@ -3016,7 +3016,7 @@ sdk install
     /// The wording is produced by [`wheel_resolution_failure_context`], which
     /// `resolve_pip_runtime_plan` appends when resolution fails. The
     /// install that prints it, and the re-run that proves its suggestion
-    /// clears the failure, is `@id:therock-next-25-unsatisfied-line-pin-skips-nightly`.
+    /// clears the failure, is `@id:therock-next-26-unsatisfied-line-pin-skips-nightly`.
     #[test]
     fn unsatisfied_rocm_10_line_pin_does_not_suggest_nightly() {
         let line = RuntimeVersionSelector::version("10.1").unwrap();
@@ -3070,7 +3070,7 @@ sdk install
     /// re-run that meets the same error. `resolve_pip_runtime_plan` consults no
     /// listing for such a failure, so it passes [`ReleaseListing::NotConsulted`],
     /// and the context must not claim a listing was unreadable. The end-to-end
-    /// case, an update whose runtime records no exact arch, is therock-next-28.
+    /// case, an update whose runtime records no exact arch, is therock-next-29.
     #[test]
     fn a_next_layout_failure_no_version_can_clear_suggests_no_version() {
         let line = RuntimeVersionSelector::version("10.1").unwrap();

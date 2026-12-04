@@ -155,8 +155,11 @@ pub(crate) enum Command {
         /// Some failure modes belong to one engine, and the error it prints
         /// (a PyTorch out-of-memory error, for one) is the same text any other
         /// program could print. Without this, such an entry matches only a
-        /// line that names the engine itself. With it, every non-blank line of
-        /// the symptom is taken as that engine's, the symptom is used exactly
+        /// line that names the engine itself. With it, the entries that read
+        /// the engine stop looking for its name in the symptom: the
+        /// out-of-memory entry takes every non-blank line as that engine's,
+        /// and the GPU memory fault entry drops its requirement that the text
+        /// name vLLM. The symptom is used exactly
         /// as given (from a file, as read: one trailing line break removed),
         /// and the JSON diagnosis records both under `provenance` (exactly,
         /// once the JSON is decoded: on the wire `--json` is ASCII, with any
@@ -408,12 +411,18 @@ pub(crate) enum Command {
     /// In a terminal with no --prompt, opens the interactive chat (switch providers
     /// there with /provider; --provider, --model, and --tools don't apply). With
     /// --prompt, or a prompt piped on standard input, sends that one prompt and prints
-    /// the reply without terminal escape sequences. With --tools, an assistant-chosen
-    /// value a Windows shell reads as syntax (', &, %) is refused, not offered to
-    /// paste, unless it came from your own request (`install therock into <folder>`).
+    /// the reply without terminal escape sequences. With --provider local and no
+    /// ready server that answers the prompt, it exits non-zero with the reason on
+    /// stderr, naming any other ready server and the --model that uses it. With
+    /// --provider local, --tools always uses the built-in assistant and ignores
+    /// --model. With --tools, an assistant-chosen value a Windows shell reads as
+    /// syntax (', &, %) is refused, not offered to paste, unless it came from your
+    /// own request (`install therock into <folder>`).
     /// Use `rocm config enable-provider` and `rocm config set-provider-key` first to
-    /// configure a remote provider; the `local` provider talks to a running server. On
-    /// Linux/WSL the interactive chat shares the dashboard's telemetry daemon the way
+    /// configure a remote provider. The `local` provider talks to a model that `rocm serve`
+    /// runs on this machine: without --model it uses only the built-in assistant model
+    /// (Qwen3-4B-Instruct-2507-GGUF on Lemonade), and any other served model needs
+    /// --model. On Linux/WSL the interactive chat shares the dashboard's telemetry daemon the way
     /// `rocm dash` does, and, like it, prints why that daemon was failing after it
     /// closes, including when it is ended with Ctrl-C, SIGINT or SIGTERM.
     #[command(after_help = "EXAMPLES:\n  \
@@ -513,7 +522,9 @@ rocm update --json")]
     ///
     /// The default list is the curated recommendations, narrowed to the models this
     /// machine's GPU memory can hold and saying so; where that memory could not be read
-    /// it is not narrowed, and says that instead. The AMD Inference Microservices
+    /// it is not narrowed, and says that instead. On an integrated GPU the figure is the
+    /// pool it shares with the operating system, named as such rather than as VRAM, and
+    /// a shared pool that cannot be read counts as unmeasured. The AMD Inference Microservices
     /// (AIM) catalog of pre-built Docker images is not part of it: use --verbose to see
     /// every AIM image with the GPU families it supports, how many GPUs it needs, and
     /// whether it requires a Hugging Face token. Serve one with
@@ -577,9 +588,16 @@ rocm model --verbose"
     /// piped or redirected run prints the plain machine-readable form, which carries no
     /// post-launch notes (it still prints the pre-launch planning ones), and --verbose
     /// streams the traceback itself. It is never shown for a healthy or
-    /// still-loading server, for a non-memory failure, or for a run that reused an
-    /// already-running server rather than launching one; read that server's own log with
-    /// `rocm services logs <service-id>`.
+    /// still-loading server, for a failure whose log shows no out-of-memory signature, or for
+    /// a run that reused an already-running server rather than launching one; read that
+    /// server's own log with `rocm services logs <service-id>`.
+    ///
+    /// A failure whose log shows a fatal engine error instead (the engine core giving up,
+    /// or a GPU fault; the log lines are listed in docs/vllm.md) gets a different note in
+    /// the same place: it quotes that line, says the server cannot recover, and the summary
+    /// reads `failed to start` rather than `not ready yet`. The memory note wins when the
+    /// log carries both, and the conditions above (the interactive summary, a launch this
+    /// command made, a server that failed to become ready) apply to it too.
     #[command(after_help = "EXAMPLES:\n  \
 rocm serve qwen\n  \
 rocm serve qwen --engine vllm --port 8000\n  \
@@ -631,7 +649,13 @@ rocm serve qwen --verbose --device gpu_required")]
         managed: bool,
         /// Keep waiting until the server answers requests or its engine gives up
         /// (vLLM and AIM after 5 minutes by default, raised with
-        /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`),
+        /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`;
+        /// a vLLM engine that logs a fatal error while starting gives up within
+        /// seconds of that line instead, but this wait checks that the server is
+        /// still running only between its 45-second readiness passes, so the
+        /// failure can arrive up to about 45 seconds later; it names that line,
+        /// except for a server an earlier `rocm serve` launched, which it names
+        /// no cause for),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
         /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits
@@ -1083,7 +1107,7 @@ mod tests {
         // Wording pin: `--version 10.1` selecting the newest stable 10.1.x, and
         // `--version 10.1.0` staying exact, are proven by
         // `two_component_version_pin_routes_and_matches_its_release_line` in
-        // `therock/source.rs` and by scenarios therock-next-24 and -26. This
+        // `therock/source.rs` and by scenarios therock-next-25 and -27. This
         // only keeps the help that describes them from drifting back to
         // "exact version". It reads the `version` argument's own help, so the
         // sibling `--build-date` doc cannot satisfy it.
