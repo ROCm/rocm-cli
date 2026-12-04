@@ -109,6 +109,17 @@ def selected_version(output: str) -> str | None:
     return None
 
 
+def plan_is_complete(stdout: str) -> bool:
+    """Whether a failed dry run still printed a whole plan.
+
+    These probes run on hosts with no GPU, where ``rocm install sdk --dry-run``
+    prints the plan and then exits non-zero because a real install there would be
+    refused (``dry_run_refusal:`` line). The plan is what is checked here, so that
+    exit is expected; any other failure has no such line and still fails.
+    """
+    return any(line.startswith("  dry_run_refusal:") for line in stdout.splitlines())
+
+
 def probe(rocm: str, channel: str, family: str, routes: dict[str, set]) -> str | None:
     """Resolve one channel and family; return a missing-route finding, or ``None``.
 
@@ -136,7 +147,7 @@ def probe(rocm: str, channel: str, family: str, routes: dict[str, set]) -> str |
         raise CheckError(
             f"{label}: dry run did not finish in {DRY_RUN_TIMEOUT_SECS}s"
         ) from None
-    if result.returncode != 0:
+    if result.returncode != 0 and not plan_is_complete(result.stdout):
         tail = (result.stderr or result.stdout).strip().splitlines()[-3:]
         raise CheckError(
             f"{label}: dry run failed ({result.returncode}): {' | '.join(tail)}"
@@ -247,6 +258,9 @@ def self_test() -> None:
     assert selected_version(plan) == "10.3.0a20261101"
     assert selected_version("sdk install\n") is None
     probe_self_test(routes)
+    refused = "sdk install\n  mode: dry-run\n  dry_run_refusal: a real install would fail: x\n"
+    assert plan_is_complete(refused)
+    assert not plan_is_complete("Error: network unreachable\n")
     print("vllm route check self-test: ok")
 
 

@@ -1481,7 +1481,9 @@ rocm install sdk --channel release --format wheel < /dev/null   # expect the ref
 
 The preview path is unaffected: `--dry-run` returns before the gate is
 consulted, so `rocm install sdk --channel release --format wheel --dry-run`
-never prompts and never refuses, whatever the active default is.
+never prompts, whatever the active default is. It still reports what the install
+would refuse before that gate, such as a host with no detectable GPU target
+(next section).
 
 The preview also prepares no Python. On a host with no usable Python, a real
 install downloads a managed `uv`, has it install Python, and saves that Python's
@@ -1633,8 +1635,9 @@ Then it verifies:
   the toolchain is not planned for unless asked (pass the script `--devel` to
   check the opt-in path instead, which adds `devel` to the `rocm` extras)
 - on a host with no detectable AMD GPU the preview reports `device_target:
-  undetermined` and renders the device extra as a placeholder; a real install
-  refuses rather than falling back to every published device payload
+  undetermined` and renders the device extra as a placeholder, then adds a
+  `dry_run_refusal:` line and exits non-zero; a real install refuses rather than
+  falling back to every published device payload (scenario `runtime-34`)
 - package selection uses the newest exact ROCm build suffix common to the SDK
   package and the PyTorch stack for the current Python/platform wheel tags
 - `python -m rocm_sdk version`

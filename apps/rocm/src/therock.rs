@@ -123,6 +123,11 @@ fn render_canonical_provenance(
 pub(crate) struct SdkInstallResult {
     pub output: String,
     pub mutated: bool,
+    /// Set only on a dry run: why a real install of this same request would be
+    /// refused. The plan in `output` is still complete and already says so; the
+    /// caller turns this into a non-zero exit so a preview never succeeds where
+    /// the install fails.
+    pub would_refuse: Option<String>,
 }
 
 impl SdkInstallResult {
@@ -130,6 +135,16 @@ impl SdkInstallResult {
         Self {
             output,
             mutated: false,
+            would_refuse: None,
+        }
+    }
+
+    /// A preview of an install that the real run would refuse.
+    const fn refused_plan(output: String, reason: String) -> Self {
+        Self {
+            output,
+            mutated: false,
+            would_refuse: Some(reason),
         }
     }
 
@@ -137,6 +152,7 @@ impl SdkInstallResult {
         Self {
             output,
             mutated: true,
+            would_refuse: None,
         }
     }
 }
@@ -327,6 +343,19 @@ pub(crate) fn install_sdk_for_update(
         }
         other => bail!("unsupported install format: {other}"),
     }
+}
+
+/// Why an install without an exact GPU target is refused, shared by the real
+/// install and by the preview that reports it would be. It names only advice that
+/// clears the condition: `--dry-run` cannot, because the preview refuses the same
+/// way.
+fn undetermined_target_refusal(channel: TheRockChannel, reason: &str) -> String {
+    format!(
+        "cannot compose a canonical TheRock {} runtime: {reason}.\n\
+         The aggregate `rocm` distribution ships no GPU backend unless an exact `device-<target>` extra requests one, so this install would produce a runtime that cannot run a kernel.\n\
+         Re-run `rocm install sdk` on a host where the GPU is detected; `rocm examine` shows what this host reports.",
+        channel.as_str()
+    )
 }
 
 fn ensure_install_format_supported(format: &str) -> Result<()> {
@@ -531,6 +560,19 @@ fn install_wheel_runtime(
     write_wheel_plan(&mut output, &plan);
     if dry_run {
         write_dry_run_tail(&mut output, &plan);
+        // The same check the real install makes below, so a preview cannot succeed
+        // on a plan the install refuses. The plan above stays: it shows what was
+        // resolved, and its `device-<undetermined>` spec marks the gap.
+        if let Some(reason) = device_target.reason() {
+            let _ = writeln!(
+                output,
+                "  dry_run_refusal: a real install would fail: {reason}"
+            );
+            return Ok(SdkInstallResult::refused_plan(
+                output,
+                undetermined_target_refusal(channel, reason),
+            ));
+        }
         return Ok(SdkInstallResult::plan(output));
     }
 
@@ -573,10 +615,8 @@ fn install_wheel_runtime(
     // error instead.
     if let Some(reason) = device_target.reason() {
         bail!(
-            "cannot compose a canonical TheRock {} runtime: {reason}.\n\
-             The aggregate `rocm` distribution ships no GPU backend unless an exact `device-<target>` extra requests one, so this install would produce a runtime that cannot run a kernel.\n\
-             Re-run `rocm install sdk` on the target host, or preview the plan with `--dry-run`.\n\n{}",
-            channel.as_str(),
+            "{}\n\n{}",
+            undetermined_target_refusal(channel, reason),
             detect_host_gpu_diagnostics()
         );
     }
@@ -1238,6 +1278,28 @@ mod tests {
     /// `--format tarball` installs no Python, so a Python choice cannot be honoured
     /// and is refused before anything is resolved or downloaded. The refusal comes
     /// ahead of the platform's tarball check so it reads the same on every host.
+    /// The refusal a real install prints, and the one a preview reports it would
+    /// print, may not send the user to `--dry-run` (the preview refuses the same
+    /// way, so that advice is circular), and the command it does name must be one
+    /// the CLI has. Scenario `runtime-34` shows the preview side end to end.
+    #[test]
+    fn the_undetermined_target_refusal_offers_no_dead_end() {
+        use clap::CommandFactory;
+        let text = undetermined_target_refusal(
+            TheRockChannel::Release,
+            "no AMD GPU target was detected on this host",
+        );
+        assert!(text.contains("no AMD GPU target was detected on this host"));
+        assert!(!text.contains("--dry-run"), "{text}");
+        assert!(text.contains("`rocm examine`"), "{text}");
+        assert!(
+            crate::cli::Cli::command()
+                .find_subcommand("examine")
+                .is_some(),
+            "the refusal names `rocm examine`, which is not a command"
+        );
+    }
+
     #[test]
     fn python_version_is_refused_for_a_tarball_install() {
         let (_root, paths) = test_paths("tarball-python-version-refused");

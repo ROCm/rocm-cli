@@ -133,7 +133,9 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         /// `rocm runtimes list` shows which is which.
         #[arg(long)]
         devel: bool,
-        /// Resolve the install plan without changing files.
+        /// Resolve the install plan without changing files. If a real install
+        /// would be refused (for example, no GPU target is detected), the plan
+        /// prints, says so on a `dry_run_refusal:` line and the command exits 1.
         ///
         /// Downloads no uv and prepares no Python. For ROCm 10 and newer on a
         /// host with no uv installed, the plan marks the package versions it
