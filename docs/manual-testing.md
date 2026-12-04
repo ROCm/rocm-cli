@@ -285,6 +285,35 @@ Expected result:
   no pin, which now resolves to ROCm 10 or newer), `rocm engines install vllm` names
   the wheel tag it needs, and `rocm update` of that runtime builds the new one
   on Python 3.12 again.
+- Free space (wheel install only). The wheel sizes are not known before `uv`
+  resolves them, so the install compares the free space on each drive it writes
+  to (the runtime's folder, and `uv`'s download cache, which stays in the data
+  folder even with `--prefix`) with a fixed 8 GiB floor that is a low lower
+  bound, not a measurement. For each drive below it, a `Warning: only <free> is
+  free on the filesystem holding <folder> (the runtime's folder)` line (or
+  `(uv's download cache)`) names the folder, the free space and the 8.0 GiB
+  floor before `Creating Python environment at ...`, and the install goes on: it
+  never refuses for space. When the cache is on the runtime's mount there is one
+  line, for the runtime's folder. To see the warning without a small drive,
+  build with `cargo build -p rocm --features rocm/e2e-test-hooks` and set
+  `ROCM_E2E_WHEEL_INSTALL_FREE_SPACE_BYTES=1073741824` (1 GiB); without that
+  feature the variable is ignored. While `uv` installs the packages, one
+  spinner line (`Running uv to install TheRock SDK, ...`) replaces `uv`'s
+  per-file progress bars, and `uv`'s own messages print once it finishes.
+- A disk that fills up during the wheel install. Use a small loop-mounted ext4
+  drive for both places the install writes to, for example
+  `truncate -s 2G /var/tmp/small.img && mkfs.ext4 -q /var/tmp/small.img && sudo
+  mount -o loop /var/tmp/small.img /mnt/small && sudo chown $USER /mnt/small`,
+  then run with `ROCM_CLI_UV_CACHE_DIR=/mnt/small/uv-cache` and
+  `--prefix /mnt/small/sdk`. (Not `tmpfs`: the free-space reader does not list
+  `tmpfs` mounts, so the `(<free> free)` part and the low-space warning are
+  missing there.) `uv`'s `No space left on device` message is printed, and the
+  command fails with `... failed: ran out of disk space while writing to
+  <folder> (<free> free). Free up space on that filesystem and retry.` rather
+  than `uv exited with status ...`, and `rocm runtimes list` shows no new
+  runtime. With only the cache on the small drive (no `--prefix`), the message
+  names the cache folder instead of the runtime's. On Windows the same message replaces `uv`'s
+  `There is not enough space on the disk. (os error 112)`.
 - rocm-cli creates or reuses a rocm-cli managed Python venv.
 - pip installs pinned `rocm`, `torch`, and `torchvision` requirements with
   exactly one `device-<detected-gfx-target>` extra (`rocm` also requests

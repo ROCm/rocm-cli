@@ -2677,6 +2677,55 @@ state and the hide step, so a dropped or unconditional hide turns the test red.
 Whether the output actually reaches a real console is a manual check in
 [manual-testing.md](manual-testing.md).
 
+## Disk Space On A Wheel SDK Install
+
+[sdk_install_disk_space.feature](../tests/e2e-cucumber/features/sdk_install_disk_space.feature)
+covers what `rocm install sdk --format wheel` tells a user about free space
+(ROCMAI-686), all on the mock lane and Linux only. Each scenario runs a real,
+non-preview install against the canonical release pip index fixture with a
+stand-in Python (`fake-python`, through `ROCM_CLI_PYTHON`, reporting `cp312`), a
+stand-in `uv` (`fake-uv`, through `ROCM_CLI_UV_BINARY`, which plants that Python
+as the environment's interpreter on `uv venv` and fails `uv pip install` with the
+stderr and exit code the scenario sets) and a simulated host root whose KFD
+topology reports one gfx1200. Nothing is downloaded and no runtime is installed.
+
+- `sdk-install-disk-space-01` reports 1 GiB free through
+  `ROCM_E2E_WHEEL_INSTALL_FREE_SPACE_BYTES` (compiled only into the
+  `rocm/e2e-test-hooks` build `cargo xtask e2e` makes, and applied to every
+  path the install checks) and checks that the warning names the exact runtime
+  folder the install announces, the 8 GiB floor and the free space, comes
+  before the environment is created, and that the install still ran
+  `uv pip install`: the floor is unmeasured, so it warns and never refuses.
+  Each scenario puts `uv`'s cache inside its own folder
+  (`ROCM_CLI_UV_CACHE_DIR`), so it is on the runtime's mount and there is one
+  target.
+- `sdk-install-disk-space-02` reports 1 TiB free and fails `uv pip install` for
+  another reason: no warning, and the error keeps `uv exited with status`.
+- `sdk-install-disk-space-03` fails `uv pip install` with Linux's `No space left
+  on device (os error 28)`: the error says the install ran out of disk space and
+  names the exact runtime folder, `uv`'s own message is echoed, and no runtime
+  is registered.
+
+Which target a message names when `uv`'s cache is on another drive (each drive
+below the floor warns; a full disk names the folder with the least free space)
+is unit-tested in [process.rs](../apps/rocm/src/therock/process.rs), through
+the same functions the install calls with the free-space reader injected
+(`a_uv_cache_on_another_drive_below_the_floor_is_warned_about`,
+`a_full_uv_cache_drive_is_the_folder_the_error_names`) and on the helpers
+beneath them: the mock lane has one mount to offer. The cache is checked
+separately unless it is known to be on the runtime's mount, so two mounts of
+one pool (a bind mount) warn once for each folder.
+
+Windows' `os error 112` and the text matching are unit-tested in
+[disk_space.rs](../crates/rocm-core/src/disk_space.rs)
+(`full_disk_text_matches_enospc_and_windows_code_112_only`) and
+[process.rs](../apps/rocm/src/therock/process.rs)
+(`uv_failure_with_full_disk_stderr_is_reported_as_full_disk`), which run on the
+Windows job too. The spinner that replaces `uv`'s progress bars is not asserted
+by any scenario: it draws only on a terminal and the scenarios capture output.
+
+Run them alone with `cargo xtask e2e -- -n "sdk-install-disk-space-"`.
+
 ## Uninstall And Download Removal
 
 `rocm uninstall` and `rocm storage remove-downloads` both end in the same

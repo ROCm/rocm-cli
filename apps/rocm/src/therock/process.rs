@@ -314,20 +314,166 @@ pub(super) fn run_uv_progress_command(
     uv: &Path,
     args: &[&str],
     context_text: &str,
+    writes: &[&Path],
 ) -> Result<()> {
     let mut command = Command::new(uv);
     command.args(args);
     for (key, value) in &uv_command_env(paths) {
         command.env(key, value);
     }
-    let status = command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| "failed to launch uv".to_string())?;
-    if status.success() {
+    // uv's stderr is captured so a full disk can be told apart from any other
+    // failure. uv only draws its per-file progress bars on a terminal, so
+    // capturing removes them; the spinner stands in, and the captured text is
+    // echoed once the spinner is cleared so the two never interleave.
+    let stderr_reader = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            bytes
+        })
+    });
+    let spinner =
+        crate::cli_progress::AnimatedSpinner::start(format!("Running uv to {context_text}"));
+    let status = child
+        .wait()
+        .with_context(|| "failed to wait for uv".to_string());
+    let stderr = stderr_reader
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    drop(spinner);
+    let stderr = String::from_utf8_lossy(&stderr);
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), stderr.as_bytes());
+    let status = status?;
+    finish_uv_run(
+        (!status.success()).then(|| status.to_string()),
+        &stderr,
+        context_text,
+        writes,
+        wheel_install_available_space,
+    )
+}
+
+/// The warnings a wheel SDK install prints before `uv` runs: one for each
+/// place it writes to that has less than [`disk_space::WHEEL_INSTALL_FLOOR_BYTES`]
+/// free. It writes to two places, the runtime's folder and `uv`'s download
+/// cache, which does not follow `--prefix` (see [`rocm_core::uv_cache_source`]).
+/// The cache is checked separately unless it is known to be on the runtime's
+/// mount; two mounts drawing on one pool (a bind mount, a separately mounted
+/// subvolume) therefore warn once for each folder. Never a refusal: the floor is
+/// an unmeasured lower bound.
+pub(super) fn wheel_install_low_space_warnings(
+    install_root: &Path,
+    uv_cache: &Path,
+) -> Vec<String> {
+    low_space_warnings_with(
+        install_root,
+        uv_cache,
+        disk_space::on_same_mount(install_root, uv_cache),
+        wheel_install_available_space,
+    )
+}
+
+/// [`wheel_install_low_space_warnings`] with the mount comparison and the
+/// free-space reader supplied, so a test can put the cache on another drive.
+fn low_space_warnings_with(
+    install_root: &Path,
+    uv_cache: &Path,
+    same_mount: Option<bool>,
+    free_space: impl Fn(&Path) -> Option<u64>,
+) -> Vec<String> {
+    let mut targets = vec![(
+        install_root,
+        "the runtime's folder",
+        free_space(install_root),
+    )];
+    if same_mount != Some(true) {
+        targets.push((uv_cache, "uv's download cache", free_space(uv_cache)));
+    }
+    low_space_lines(&targets, disk_space::WHEEL_INSTALL_FLOOR_BYTES)
+}
+
+/// One warning per `(path, role, free)` target whose known free space is below
+/// `floor`. Unknown free space warns about nothing.
+fn low_space_lines(targets: &[(&Path, &str, Option<u64>)], floor: u64) -> Vec<String> {
+    targets
+        .iter()
+        .filter_map(|(path, role, free)| {
+            free.filter(|free| *free < floor).map(|free| {
+                format!(
+                    "Warning: only {} is free on the filesystem holding {} ({role}), below the {} \
+                     this install checks for. The wheel sizes are not known before uv runs, so \
+                     that is a rough lower bound, not a measurement. The install will continue, \
+                     but may fail partway through.",
+                    disk_space::format_bytes(free),
+                    path.display(),
+                    disk_space::format_bytes(floor),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Free space on the drive that will hold `path`. An `e2e-test-hooks` build
+/// reads [`WHEEL_FREE_SPACE_TEST_ENV`] first, for every path alike, so a
+/// black-box scenario can reach the warning without filling a real disk.
+fn wheel_install_available_space(path: &Path) -> Option<u64> {
+    #[cfg(feature = "e2e-test-hooks")]
+    if let Some(bytes) = std::env::var(WHEEL_FREE_SPACE_TEST_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Some(bytes);
+    }
+    disk_space::available_space_for_path(path)
+}
+
+/// Test-only override of the free space [`wheel_install_available_space`] reports.
+#[cfg(feature = "e2e-test-hooks")]
+const WHEEL_FREE_SPACE_TEST_ENV: &str = "ROCM_E2E_WHEEL_INSTALL_FREE_SPACE_BYTES";
+
+/// Of the places a run writes to, the one a full disk most likely filled: the
+/// one with the least known free space, or the first when none is lower.
+fn fullest_target<'a>(targets: &[(&'a Path, Option<u64>)]) -> Option<&'a Path> {
+    let (first, _) = targets.first()?;
+    let lowest = targets
+        .iter()
+        .filter_map(|(path, free)| free.map(|free| (*path, free)))
+        .min_by_key(|(_, free)| *free)
+        .map(|(path, _)| path);
+    Some(lowest.unwrap_or(first))
+}
+
+/// Turn a finished `uv` run into the command's result. `failure` is the exit
+/// status text, `None` on success. A full disk is reported as such, naming the
+/// one of `writes` with the least free space by `free_space`, which is read after
+/// `uv` exits and so is a best guess at which one filled; any other failure
+/// keeps the exit-status error.
+fn finish_uv_run(
+    failure: Option<String>,
+    stderr: &str,
+    context_text: &str,
+    writes: &[&Path],
+    free_space: impl Fn(&Path) -> Option<u64>,
+) -> Result<()> {
+    let Some(status) = failure else {
         return Ok(());
+    };
+    if disk_space::output_reports_full_disk(stderr) {
+        let targets: Vec<_> = writes
+            .iter()
+            .map(|path| (*path, free_space(path)))
+            .collect();
+        if let Some(error) = fullest_target(&targets)
+            .and_then(|target| disk_space::subprocess_full_disk_error(stderr, target))
+        {
+            return Err(error.context(format!("{context_text} failed")));
+        }
     }
     bail!("{context_text}: uv exited with status {status}");
 }
@@ -440,6 +586,137 @@ pub(super) fn extract_tarball_and_discard_archive(
 mod tests {
     use super::*;
     use crate::test_support::PROCESS_ENV_TEST_LOCK;
+
+    #[test]
+    fn uv_failure_with_full_disk_stderr_is_reported_as_full_disk() {
+        for stderr in [
+            "error: failed to write file\n  Caused by: No space left on device (os error 28)",
+            "error: failed to write file\n  Caused by: There is not enough space on the disk. (os error 112)",
+        ] {
+            let error = finish_uv_run(
+                Some("exit status: 2".into()),
+                stderr,
+                "install the SDK",
+                &[Path::new(".")],
+                |_| None,
+            )
+            .unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains("ran out of disk space"), "{text}");
+            assert!(!text.contains("exited with status"), "{text}");
+        }
+    }
+
+    #[test]
+    fn uv_other_failure_keeps_exit_status_error_and_success_is_ok() {
+        let writes = [Path::new(".")];
+        let error = finish_uv_run(
+            Some("exit status: 1".into()),
+            "error: no matching distribution",
+            "install the SDK",
+            &writes,
+            |_| None,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("uv exited with status exit status: 1"));
+        finish_uv_run(None, "No space left on device", "x", &writes, |_| None).unwrap();
+    }
+
+    #[test]
+    fn a_full_uv_cache_drive_is_the_folder_the_error_names() {
+        let root = Path::new("/runtimes/wheel/key");
+        let cache = Path::new("/other-drive/uv-cache");
+        let free = |path: &Path| Some(if path == cache { 0 } else { 500 * 1024 * 1024 });
+        let error = finish_uv_run(
+            Some("exit status: 2".into()),
+            "Caused by: No space left on device (os error 28)",
+            "install the SDK",
+            &[root, cache],
+            free,
+        )
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("while writing to /other-drive/uv-cache"),
+            "the cache's drive is the full one, so its folder must be named: {text}"
+        );
+    }
+
+    #[test]
+    fn a_uv_cache_on_another_drive_below_the_floor_is_warned_about() {
+        let root = Path::new("/runtimes/wheel/key");
+        let cache = Path::new("/other-drive/uv-cache");
+        let gib = 1024 * 1024 * 1024;
+        let free = |path: &Path| Some(if path == cache { gib } else { 100 * gib });
+        let lines = low_space_warnings_with(root, cache, Some(false), free);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("holding /other-drive/uv-cache (uv's download cache)"),
+            "{lines:?}"
+        );
+        // Unknown mounts are checked as if separate.
+        assert_eq!(low_space_warnings_with(root, cache, None, free).len(), 1);
+        // On the runtime's own mount the cache is not checked a second time.
+        assert!(low_space_warnings_with(root, cache, Some(true), free).is_empty());
+        // Both short on separate mounts: one warning each, the runtime's first.
+        let both = low_space_warnings_with(root, cache, Some(false), |_| Some(gib));
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both[0].contains("(the runtime's folder)"), "{both:?}");
+    }
+
+    #[test]
+    fn a_full_disk_names_the_write_target_with_the_least_free_space() {
+        let root = Path::new("/runtimes/wheel/key");
+        let cache = Path::new("/other-drive/uv-cache");
+        assert_eq!(
+            fullest_target(&[(root, Some(50)), (cache, Some(2))]),
+            Some(cache)
+        );
+        assert_eq!(
+            fullest_target(&[(root, Some(2)), (cache, Some(50))]),
+            Some(root)
+        );
+        // A tie, or nothing known, names the runtime's folder.
+        assert_eq!(
+            fullest_target(&[(root, Some(7)), (cache, Some(7))]),
+            Some(root)
+        );
+        assert_eq!(fullest_target(&[(root, None), (cache, None)]), Some(root));
+        assert_eq!(
+            fullest_target(&[(root, None), (cache, Some(9))]),
+            Some(cache)
+        );
+        assert_eq!(fullest_target(&[]), None);
+    }
+
+    #[test]
+    fn the_low_space_warning_names_each_short_target_and_calls_the_floor_unmeasured() {
+        let root = Path::new("/runtimes/wheel/key");
+        let cache = Path::new("/other-drive/uv-cache");
+        let floor = disk_space::WHEEL_INSTALL_FLOOR_BYTES;
+        let lines = low_space_lines(
+            &[
+                (root, "the runtime's folder", Some(floor)),
+                (cache, "uv's download cache", Some(1024 * 1024 * 1024)),
+            ],
+            floor,
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        for needle in [
+            "only 1.0 GiB is free on the filesystem holding /other-drive/uv-cache (uv's download cache)",
+            "below the 8.0 GiB this install checks for",
+            "not a measurement",
+            "The install will continue",
+        ] {
+            assert!(line.contains(needle), "{needle:?} missing from {line}");
+        }
+        assert!(!line.contains("estimated"), "{line}");
+        assert!(
+            low_space_lines(&[(root, "the runtime's folder", None)], floor).is_empty(),
+            "unknown free space must not warn"
+        );
+    }
 
     fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
         let root = crate::test_support::TestRoot::new(&format!("rocm-cli-process-test-{name}"));

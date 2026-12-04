@@ -61,6 +61,7 @@ mod e2e {
     pub mod update_steps;
     pub mod vllm_companion_steps;
     pub mod vllm_tensorizer_steps;
+    pub mod wheel_install_space_steps;
 }
 
 // ── World ──────────────────────────────────────────────────────────

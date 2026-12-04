@@ -61,6 +61,17 @@ pub const SPACE_MARGIN_DIVISOR: u64 = 20;
 /// under-estimating would let a doomed install start.
 pub const EXTRACTED_SIZE_MULTIPLIER: u64 = 4;
 
+/// Lower bound, in bytes, on the space a default `--format wheel` SDK install needs.
+///
+/// The wheel path has no `Content-Length` to read: `uv` resolves and downloads
+/// the ROCm, torch, torchvision and torchaudio wheels itself, so the size is not
+/// known before it starts. This floor is a deliberately low figure, **not a
+/// measurement**: the real footprint (wheel cache plus the unpacked venv) is
+/// expected to be larger, and a host under the floor is very likely to fail.
+/// Because it is a floor it is only ever used to warn, never to refuse an
+/// install; replace it with a measured figure when one exists.
+pub const WHEEL_INSTALL_FLOOR_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
 /// Outcome of comparing a space requirement against a filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpaceCheck {
@@ -433,6 +444,23 @@ pub fn output_reports_full_disk(text: &str) -> bool {
     text.contains("no space left on device")
         || text.contains("enospc")
         || text.contains("disk quota exceeded")
+        || text.contains("there is not enough space on the disk")
+        || reports_windows_disk_full_code(&text)
+}
+
+/// Whether `text` carries Rust's rendering of Windows `ERROR_DISK_FULL`
+/// (`os error 112`). `uv` prints the raw `std::io::Error`, so on Windows a full
+/// disk reaches us as that code rather than as `ENOSPC` text. Checked on every
+/// OS because it is plain text matching. A following digit is rejected so
+/// `os error 1120` does not match.
+fn reports_windows_disk_full_code(lowercase: &str) -> bool {
+    const NEEDLE: &str = "os error 112";
+    lowercase.match_indices(NEEDLE).any(|(at, _)| {
+        !lowercase[at + NEEDLE.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    })
 }
 
 /// Rewrite a subprocess failure as a full-disk message when that is the cause.
@@ -456,6 +484,21 @@ pub fn subprocess_full_disk_error(text: &str, path: &Path) -> Option<anyhow::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_disk_text_matches_enospc_and_windows_code_112_only() {
+        assert!(output_reports_full_disk(
+            "error: No space left on device (os error 28)"
+        ));
+        assert!(output_reports_full_disk("failed to write: (os error 112)"));
+        assert!(output_reports_full_disk("os error 112"));
+        // Windows' own wording, without the code, as a tool may print it.
+        assert!(output_reports_full_disk(
+            "error: There is not enough space on the disk."
+        ));
+        assert!(!output_reports_full_disk("failed: (os error 1120)"));
+        assert!(!output_reports_full_disk("failed: (os error 11)"));
+    }
 
     #[test]
     fn format_bytes_scales_units() {

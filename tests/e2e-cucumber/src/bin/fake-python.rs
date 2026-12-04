@@ -20,9 +20,13 @@
 //! genuine multi-line script, and Rust's CVE-2024-24576 mitigation rejects
 //! any newline-containing argument once the target resolves to a batch file.
 //!
-//! Only the two forms `probe_comfyui` and the torch-stack probe actually use
-//! are accepted; anything else fails loudly rather than guessing, the same
-//! rule `fake-tailscale` follows for an unexpected command.
+//! The SDK install scenarios also set `FAKE_PYTHON_WHEEL_TAG` (e.g. `cp312`):
+//! then the wheel-tag probe (`-c` with a script reading `sys.version_info`) prints
+//! that tag, and `-m venv <dir>` succeeds. Unset, the tag probe gets `{}` like
+//! any other `-c` script, which no install accepts.
+//!
+//! Only these forms are accepted; anything else fails loudly rather than
+//! guessing, the same rule `fake-tailscale` follows for an unexpected command.
 
 const GPU_PROBE_JSON: &str = r#"{"torch_version": "2.4.0", "torch_cuda_available": true, "device_count": 1, "devices": ["Fake GPU"]}"#;
 
@@ -32,9 +36,28 @@ const GPU_PROBE_JSON: &str = r#"{"torch_version": "2.4.0", "torch_cuda_available
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        // `python -c <script>` asking for the wheel tag, when a scenario names
+        // one: the SDK install's interpreter check.
+        Some("-c") if args.len() == 3 && args[2].contains("sys.version_info") => {
+            match std::env::var("FAKE_PYTHON_WHEEL_TAG") {
+                Ok(tag) => println!("{tag}"),
+                Err(_) => print!("{{}}"),
+            }
+        }
         // `python -c <script>`: the pre-install torch-stack version probe.
         Some("-c") if args.len() == 3 => {
             print!("{{}}");
+        }
+        // `python -m venv <dir>`: the SDK install's check that this interpreter
+        // can create an environment. Answered only when a wheel tag is named,
+        // so a scenario planting an unusable Python is still refused the same way.
+        Some("-m")
+            if args.len() == 4
+                && args[2] == "venv"
+                && std::env::var_os("FAKE_PYTHON_WHEEL_TAG").is_some() =>
+        {
+            std::fs::create_dir_all(&args[3])
+                .unwrap_or_else(|e| panic!("failed to create {}: {e}", args[3]));
         }
         // `python <probe.py> <result.json>`: the post-install GPU check.
         Some(script) if script.ends_with(".py") && args.len() == 3 => {

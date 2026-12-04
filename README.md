@@ -567,6 +567,14 @@ This downloads TheRock ROCm wheels and a matching PyTorch stack into a managed
 environment. Running `rocm install sdk` creates a managed runtime alongside any
 legacy install.
 
+The wheel sizes are not known before the download starts, so the install only
+warns when a drive it writes to (the runtime's folder, and `uv`'s download
+cache, which stays in the data folder even with `--prefix`) has less than a low
+fixed amount of free space (8 GiB); it never refuses. While `uv` downloads, a
+spinner replaces its per-file progress bars, and `uv`'s own messages print when
+it finishes. If the disk fills up anyway, the install stops with a message that
+names the folder on the fullest of those drives and says to free space there.
+
 Without `--version`, `rocm install sdk` installs the newest stable release
 from `stable.repo.amd.com`, and `--channel nightly` installs the
 newest nightly build from `nightly.repo.amd.com`. Earlier releases stay

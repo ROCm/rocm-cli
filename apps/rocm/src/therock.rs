@@ -635,6 +635,14 @@ fn install_wheel_runtime(
             .parent()
             .context("runtime install root has no parent directory")?,
     )?;
+    // Warn only, never refuse: the wheel sizes are not known before `uv` runs, so
+    // the floor is an unmeasured lower bound (see `WHEEL_INSTALL_FLOOR_BYTES`).
+    // `uv` writes to its cache as well as the runtime's folder, and the cache does
+    // not follow `--prefix`, so both are checked and both can be named on a full disk.
+    let uv_cache = rocm_core::uv_cache_source(paths).path().to_path_buf();
+    for warning in process::wheel_install_low_space_warnings(&install_root, &uv_cache) {
+        progress_line(warning);
+    }
     progress_line(format!(
         "Creating Python environment at {}.",
         install_root.display()
@@ -686,6 +694,7 @@ fn install_wheel_runtime(
         } else {
             "install TheRock SDK, torch stack, and resolved dependencies"
         },
+        &[&install_root, &uv_cache],
     )?;
 
     progress_line("Checking the installed ROCm SDK...");
