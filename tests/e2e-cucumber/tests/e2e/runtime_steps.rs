@@ -2114,3 +2114,61 @@ async fn assert_unsupported_family_points_at_examine(world: &mut E2eWorld) {
          which backend serving would use here:\n{output}"
     );
 }
+
+/// Install the SDK with no `--family`, so the refusal has to come from host
+/// detection, and keep all three streams: the message goes to stderr.
+///
+/// `--dry-run` keeps the run to the resolution step. The refusal comes before
+/// the preview is built, so it is the same refusal a real install prints.
+#[when("the user installs the SDK without naming a package family")]
+async fn user_installs_sdk_without_family(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["install", "sdk", "--dry-run"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the install is refused because no AMD GPU was detected")]
+async fn assert_install_refused_for_missing_gpu(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    assert!(
+        world.cli_rc != Some(0),
+        "the install should have been refused:\n{output}"
+    );
+    assert!(
+        output.contains("no AMD GPU was detected on this host"),
+        "the refusal should say that no GPU was detected:\n{output}"
+    );
+}
+
+/// The order is the claim: cause, then the command that finds it, then the
+/// family list. A message that listed families first would still contain all
+/// three strings.
+#[then("the refusal names the likely cause and `rocm diagnose` before any package family")]
+async fn assert_refusal_orders_cause_before_families(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    let position = |needle: &str| {
+        output
+            .find(needle)
+            .unwrap_or_else(|| panic!("the refusal lacks `{needle}`:\n{output}"))
+    };
+    let cause = position("Likely cause:");
+    let diagnose = position("`rocm diagnose`");
+    let families = position("Recognized families:");
+    assert!(
+        cause < diagnose && diagnose < families,
+        "the cause and `rocm diagnose` must come before the family list:\n{output}"
+    );
+}
+
+/// `rocm diagnose` is the command the refusal sends the user to, so it has to
+/// find what the refusal could only guess at.
+#[then("running `rocm diagnose` reports a ranked cause")]
+async fn assert_diagnose_reports_a_cause(world: &mut E2eWorld) {
+    let (stdout, stderr, _rc) = crate::run_rocm(world, &["diagnose"]);
+    assert!(
+        stdout.contains("#1 (fix-"),
+        "`rocm diagnose` named no cause on a host the install refused for having no GPU:\n\
+         {stdout}\n{stderr}"
+    );
+}
