@@ -12817,6 +12817,14 @@ permissions:
             gate.contains("if: failure() || cancelled()") && gate.contains("gh run cancel"),
             "the gate must cancel the queue step it started when it fails or is cancelled"
         );
+        // A push's run is never superseded, so its gates go one at a time per
+        // ref; a pull request's gate is in a group of its own run.
+        assert!(
+            gate.contains(
+                "    concurrency:\n      group: ${{ github.event_name == 'pull_request' && format('e2e-gpu-queue-run-{0}', github.run_id) || format('e2e-gpu-queue-{0}-{1}', github.event_name, github.ref) }}\n      cancel-in-progress: false\n"
+            ),
+            "the gate must run one at a time per pushed ref, never cancelling one going"
+        );
         // From main, never from the pull request's own copy of the workflow: the
         // runner runs only the file as it is on main.
         assert!(
@@ -12982,7 +12990,7 @@ permissions:
         /// completed with no conclusion yet; any other character, or past
         /// its end, answers as above.
         view_pattern: &'a str,
-        /// Calls of `gh run download` of a step that ended green that fail
+        /// Calls of `gh run download` of a step that left files that fail
         /// before one answers.
         download_fail: u32,
         /// What the start step left, `(path, content)`, and its conclusion.
@@ -13273,7 +13281,7 @@ run)
       fi ;;
     download)
       if [ "$4 $5" != "--name queue-pr-run-results" ]; then echo "downloaded another artifact: $4 $5" >&2; exit 1; fi
-      if [ "$(cat "$STATE/runs/$3/conclusion")" = success ] && [ "$(bump download-fail)" -le "$DOWNLOAD_FAIL" ]; then
+      if [ -n "$(ls -A "$STATE/runs/$3/files" 2>/dev/null)" ] && [ "$(bump download-fail)" -le "$DOWNLOAD_FAIL" ]; then
         echo "HTTP 502" >&2; exit 1
       fi
       if [ -n "$(ls -A "$STATE/runs/$3/files" 2>/dev/null)" ]; then
@@ -13834,6 +13842,22 @@ esac
         });
         assert_eq!(lost.code, 1, "{}", lost.log);
         assert!(lost.log.contains("left no request id"), "{}", lost.log);
+        // A refused start failed, and its refused.txt is the reason the gate
+        // shows: it is asked for as often as a green step's files.
+        let refused = run_gate_script(&Gate {
+            start_conclusion: "failure",
+            start: vec![("refused.txt", "busy: 3 pull request runs are going\n")],
+            download_fail: 4,
+            ..Gate::default()
+        });
+        assert_eq!(refused.code, 1, "{}", refused.log);
+        assert!(
+            refused
+                .summary
+                .contains("busy: 3 pull request runs are going"),
+            "{}",
+            refused.summary
+        );
     }
 
     /// A step that waits for a runner past 40 min (80 polls), longer than
@@ -13871,6 +13895,15 @@ esac
     #[test]
     #[cfg(unix)]
     fn queue_pr_step_script_passes_checked_inputs_and_keeps_the_status() {
+        // Each input reaches the script under its own name, and only through env.
+        assert_eq!(
+            yaml_block("queue-pr-step.yml", "        env:"),
+            "        env:\n\
+             \x20         STEP: ${{ inputs.step }}\n\
+             \x20         BRANCH: ${{ inputs.branch }}\n\
+             \x20         PR: ${{ inputs.pr }}\n\
+             \x20         REQUEST: ${{ inputs.request }}\n"
+        );
         let text = read_workflow("queue-pr-step.yml");
         let block = job_block(&text, "run");
         let script = dedent(&run_block(block).expect("the step has a `run: |` block"))
@@ -14269,6 +14302,12 @@ esac
         assert_eq!(never.code, 0, "{}", never.log);
         assert_eq!(never.calls_starting("run list"), 36, "{:?}", never.calls);
         assert_eq!(never.calls_starting("run cancel"), 0);
+        // The whole caller: 7-1-1 is not the neighbour's 7-1-100.
+        let prefix = cancel(Gate {
+            caller_file: Some("7-1-1"),
+            ..Gate::default()
+        });
+        assert_eq!(prefix.calls_starting("run cancel"), 0, "{:?}", prefix.calls);
         // No step going: nothing to look for, and nothing is asked.
         let none = cancel(Gate::default());
         assert_eq!(none.code, 0, "{}", none.log);
@@ -14320,9 +14359,10 @@ esac
         );
     }
 
-    /// The give-up counters count in a row: an answer that the step is going,
-    /// or that the finish is going, resets them, so a long wait spread between
-    /// such answers is not a give-up.
+    /// The give-up counters count what they name: polls while a step waits for
+    /// a runner (not while it runs), and answers in a row (a finish going
+    /// resets them), so a long wait spread between such answers is not a
+    /// give-up.
     #[test]
     #[cfg(unix)]
     fn queue_gate_script_counts_its_give_ups_in_a_row() {

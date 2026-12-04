@@ -119,10 +119,13 @@ the pull request's merge with its base. For a push or a dispatch the gate first
 reads the branch's tip and, when a newer commit has moved it since the run was
 started, skips with a note and dispatches nothing: the queue would test that newer
 commit (which has a run of its own where this is a push; a dispatch from a branch
-without one ends skipped). A tip it cannot read fails the job instead. The check
-guards the moment of the start only: two pushes to `main` in quick succession
-each start a run, and the older one's run tests whatever the branch held when
-it started.
+without one ends skipped). A tip it cannot read fails the job instead. A push's
+run carries no pull request number, so nothing supersedes it: the gate job runs
+one at a time per pushed branch (a job concurrency group), so pushes to `main`
+hold one place under the queue's pull request cap, not one each. A newer push's
+gate waits for the older one's, and GitHub cancels an older gate still waiting
+when a newer one joins (an advisory failure, since gfx942 is not required of a
+push).
 A pull request from a fork gets no queue run, since
 its token cannot dispatch, and neither does one from Dependabot, whose token is
 read-only whatever the workflow asks for (its gate is skipped) and the queue only checks out branches of this
@@ -147,7 +150,8 @@ required check.
 
 The steps need more of the queue side than `queue-pr-run.yml` did: the runner
 must allow `queue-pr-step.yml`, and its publish command must take `--detach`,
-`--status` and `--finish`. The switch cannot tell which queue side is live, so
+`--status` and `--finish`, and `--pr` with `--detach`. The switch cannot tell
+which queue side is live, so
 that queue side goes live before the gate's change to the steps reaches `main`;
 without it every pull request's start step is refused on the runner and its
 gate fails with "left no request id". To go back, revert the gate's change
@@ -474,7 +478,9 @@ own job, `queue-pr-step.yml`, has 40 min: a start's 1830 s and the upload.
   the queue side's publish command and read access to the queue side's results.
   A full run's job (`queue-run.yml`) and a `queue-pr-run.yml` job hold a runner
   for as long as their run lasts; a pull request's step holds one for its call,
-  up to 1830 s for a start queued behind other calls. A job beyond the runners
+  up to 1830 s for a start queued behind other calls. So there is at least one
+  runner more than the jobs that hold one for a whole run at once, or every
+  step waits until one ends. A job beyond the runners
   waits in GitHub's queue, outside the queue side's limits; the gate gives up on
   a step that has waited 40 min for a runner, and on one that has not appeared
   3 min after its dispatch, saying so

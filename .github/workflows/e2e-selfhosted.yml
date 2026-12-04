@@ -224,6 +224,16 @@ jobs:
     needs: [changes]
     permissions:
       actions: write
+    # One queue run at a time per pushed branch: a push's start carries no pull
+    # request number, so the queue side never supersedes its run, and each
+    # push to main would otherwise hold a place under the queue's pull request
+    # cap. A newer push's gate waits for the older one's; GitHub keeps one
+    # waiting per group, cancelling an older waiting gate (its commit's gfx942
+    # is not required). A pull request's gate is in a group of its own run: the
+    # workflow's own group supersedes an older push to it.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && format('e2e-gpu-queue-run-{0}', github.run_id) || format('e2e-gpu-queue-{0}-{1}', github.event_name, github.ref) }}
+      cancel-in-progress: false
     # Set when this job skipped itself on purpose (the lane is switched off, this
     # branch adds queue-pr-step.yml, or the branch moved on): a skip, not a
     # failure. On a pull request the gfx942 check in `e2e-report` still fails
@@ -374,11 +384,12 @@ jobs:
             # fails (a 502, a rate limit) or says completed with no conclusion
             # yet is asked again; 10 in a row (5 min: the run deleted, a token
             # problem) end the job, which its timeout would otherwise do. A step
-            # that waits 40 min (80 polls) for a runner, longer than another
-            # job's start may hold one (the queue side's bound on a start, 1830
-            # s, mirrored as STEP_START_SECS in xtask/src/workflow_contract.rs)
-            # and its upload, ends it too, saying so: every one of the queue's
-            # runners is held by other jobs.
+            # that waits 40 min (80 polls) for a runner ends it too, saying so:
+            # longer than another job's start may hold one (the queue side's
+            # bound on a start, 1830 s, mirrored as STEP_START_SECS in
+            # xtask/src/workflow_contract.rs) and its upload, so every runner is
+            # then held by a long job: queue-run.yml's full run, or a release
+            # branch's queue-pr-run.yml.
             failures=0
             waiting=0
             while true; do
@@ -390,9 +401,7 @@ jobs:
                   step_conclusion="${state#completed }"
                   break
                 fi
-                if [[ "$state" == "in_progress "* ]]; then
-                  waiting=0
-                else
+                if [[ "$state" != "in_progress "* ]]; then
                   waiting=$((waiting + 1))
                   if [ "$waiting" -ge 80 ]; then
                     echo "::error::the queue step has waited 40 min for one of the queue's runners: $(url "$step_run")"
