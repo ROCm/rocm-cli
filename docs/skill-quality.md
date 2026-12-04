@@ -18,7 +18,7 @@ as an engagement figure.
 ## Where it is graded
 
 Not in this repository. The `skill-evals` job in [`ci.yml`](../.github/workflows/ci.yml)
-runs skillscope's `structural` check only: it makes no model calls and is advisory.
+runs skillgauge's `structural` check only: it makes no model calls and is advisory.
 `routing` and `behavioral` make paid model calls and need a credential this repository
 does not hold, so they run in [`amd/skills`](https://github.com/amd/skills), which
 vendors this skill and pays for the runs:
@@ -27,7 +27,7 @@ vendors this skill and pays for the runs:
 2. `amd/skills`' nightly `federate-skills` workflow notices that the folder's contents
    changed and opens a pull request titled "Bump `rocm-doctor` to `<commit>`". The
    vendored folder's `.federated.json` records the source commit and a content hash.
-3. Its `evals` workflow runs [skillscope](https://github.com/amd/skillscope) on that
+3. Its `evals` workflow runs [skillgauge](https://github.com/amd/skillgauge) on that
    pull request: `behavioral` for the skill, on Linux and on Windows, and `routing`
    when the skill is in the workflow's `routing_room`.
 4. The result is the run's job summary.
@@ -100,7 +100,7 @@ A figure is only comparable with another when the same things were graded:
 | Pin | Where it is recorded |
 | --- | --- |
 | The skill | `.federated.json` in the vendored folder: source commit and a content hash of the folder. The dataset is part of the folder, so a changed dataset changes the hash. |
-| The harness | The ref on the `uses: amd/skillscope/...` line in `amd/skills`' `evals.yml`. Some routing cases ship inside the harness package, so changing the harness changes the denominator. |
+| The harness | The ref on the `uses: amd/skillgauge/...` line in `amd/skills`' `evals.yml`. Some routing cases ship inside the harness package, so changing the harness changes the denominator. |
 | The model and effort | The summary line (`on opus (effort high)`). CI forces the model, and the effort is `high`. |
 
 To read a run, open the bump pull request for the version of the skill you care about,

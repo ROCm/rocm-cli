@@ -1567,11 +1567,11 @@ jobs:
         if: needs.changes.outputs.lint == 'true'
         run: cargo xtask powershell-lint --shell powershell
 
-  # Grades the published Agent Skills under skills/ with AMD's skillscope
+  # Grades the published Agent Skills under skills/ with AMD's skillgauge
   # harness. Only the `structural` command runs: it needs no agent, no API key
   # and no network beyond the install, so a red run is never wrong for a
   # reason of its own. It is advisory today, not blocking: `Skill checks
-  # (skillscope)` (this job's `name:`, not the `skill-evals` job id) is not a
+  # (skillgauge)` (this job's `name:`, not the `skill-evals` job id) is not a
   # required status check in branch protection, so a failing run does not
   # stop a merge. An admin must add that exact context to make it blocking.
   # It checks the frontmatter an agent runtime
@@ -1592,7 +1592,7 @@ jobs:
   # frontmatter this check requires would inject that frontmatter into a live
   # prompt.
   skill-evals:
-    name: Skill checks (skillscope)
+    name: Skill checks (skillgauge)
     runs-on: ubuntu-24.04 # one LTS: lint/hygiene only, nothing here depends on the image
     timeout-minutes: 10
     needs: changes
@@ -1603,7 +1603,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The `skillscope` step below names skills/rocm-doctor explicitly, so a
+      # The `skillgauge` step below names skills/rocm-doctor explicitly, so a
       # third skills/<name>/ folder added later would pass this job green
       # while never being graded -- the same silent-non-grading failure this
       # job exists to catch, just one level deeper. Fail loudly instead: any
@@ -1626,7 +1626,7 @@ jobs:
             case " $known " in
               *" $name "*) ;;
               *)
-                echo "::error::skills/$name is neither graded by skill-evals nor excluded by design ($known). Add it to the skillscope step's 'skills:' input, or add it to this guard's exclusion list with the reason, before merging." >&2
+                echo "::error::skills/$name is neither graded by skill-evals nor excluded by design ($known). Add it to the skillgauge step's 'skills:' input, or add it to this guard's exclusion list with the reason, before merging." >&2
                 exit 1
                 ;;
             esac
@@ -1634,16 +1634,16 @@ jobs:
 
       # The action is only a launcher: it sets up Python and uv, resolves which
       # build of the harness to run, and execs it. It imports nothing from
-      # skillscope, so pinning it to a release SHA cannot break on a payload
+      # skillgauge, so pinning it to a release SHA cannot break on a payload
       # version it predates. What the pin does NOT cover: the composite's own
       # steps (setup-python, setup-uv, setup-node) are on their own moving
       # tags, and the harness itself is resolved at runtime via
-      # `uvx --from git+.../skillscope@<ref>` with no lockfile. Unlike this
+      # `uvx --from git+.../skillgauge@<ref>` with no lockfile. Unlike this
       # repo's usual SHA pin (AGENTS.md #6), this one does not reach the code
       # that actually runs. install-claude stays off; structural needs no
       # agent.
       - name: Check skill structure, dataset, and references
-        uses: amd/skillscope@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
+        uses: amd/skillgauge@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
         with:
           command: structural
           skills: skills/rocm-doctor

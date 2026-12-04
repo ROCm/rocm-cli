@@ -240,7 +240,7 @@ runs:
             - '.readthedocs.yaml'
             - '.github/workflows/**'
             - '.github/actions/**'
-          # Published Agent Skills, graded by skillscope. The dataset and the
+          # Published Agent Skills, graded by skillgauge. The dataset and the
           # skill's prose are one unit — a prompt can stop matching because the
           # description changed — so any edit under skills/ re-runs the check.
           skills:
