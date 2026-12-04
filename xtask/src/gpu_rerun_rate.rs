@@ -932,7 +932,8 @@ mod tests {
             "E2E consolidated report (self-hosted)",
             "success",
         ));
-        jobs.push(job(105, 2, "E2E tests (MI300X, current)", "skipped"));
+        // The queue lane skips every merge_group run.
+        jobs.push(job(105, 2, "E2E tests (MI325X, queue)", "skipped"));
         let summary = summarize("2026-10-28", &entries, &gpu, &jobs);
         assert_eq!(summary.entries_with_gpu_rerun, 0);
     }
@@ -1266,37 +1267,53 @@ mod tests {
         }
     }
 
+    /// The one GPU lane that runs on a GitHub-hosted runner: it hands the run
+    /// to the shared GPU queue (an MI325X) and waits for it, so its own
+    /// `runs-on:` names no self-hosted label.
+    const QUEUE_LANE: &str = "e2e-gpu-queue";
+
     /// The prefix is matched against job names in the workflow file, so tie it
     /// there: every job whose one-line `runs-on:` names a self-hosted runner
-    /// (the scan refuses any other form), and the queue lane that drives the
-    /// shared GPU queue, is named with it, and no other job is.
+    /// (the scan refuses any other form), and [`QUEUE_LANE`], is named with
+    /// it, and no other job is. The lane set is read from the file rather than
+    /// pinned, so a lane added or retired there needs no edit here.
     #[test]
     fn every_hardware_lane_is_named_with_the_gpu_lane_prefix() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../.github/workflows/e2e-selfhosted.yml"
         );
-        let lanes = jobs_of_workflow(&std::fs::read_to_string(path).unwrap());
-        let mut hardware_ids = Vec::new();
-        for (id, name, hardware) in &lanes {
+        let workflow = std::fs::read_to_string(path).unwrap();
+        let jobs = jobs_of_workflow(&workflow);
+        let mut lane_ids = Vec::new();
+        for (id, name, hardware) in &jobs {
             let name = name.as_deref().unwrap_or("");
-            let is_lane = *hardware || id == "e2e-gpu-queue";
+            let is_lane = *hardware || id == QUEUE_LANE;
             assert_eq!(
                 name.starts_with(GPU_LANE_PREFIX),
                 is_lane,
                 "job `{id}` (name `{name}`): a hardware lane must start with {GPU_LANE_PREFIX:?} and nothing else may"
             );
-            if *hardware {
-                hardware_ids.push(id.as_str());
+            if is_lane {
+                lane_ids.push(id.as_str());
             }
         }
-        // The scan found the lanes at all (a parse that sees no jobs passes
-        // the loop above vacuously).
-        for id in ["e2e-gpu", "e2e-gpu-strix-windows", "e2e-wsl"] {
-            assert!(
-                hardware_ids.contains(&id),
-                "{id} not found among {hardware_ids:?}"
-            );
-        }
+        // A scan that missed jobs would pass the loop above vacuously, so
+        // count the lane names in the raw text, independently of the scan.
+        let named = workflow
+            .lines()
+            .filter(|line| line.starts_with(&format!("    name: {GPU_LANE_PREFIX}")))
+            .count();
+        assert!(named > 0, "no job in {path} is named {GPU_LANE_PREFIX:?}");
+        assert_eq!(
+            lane_ids.len(),
+            named,
+            "the scan found lanes {lane_ids:?}, the file names {named}"
+        );
+        // The exception above names a job that still exists.
+        assert!(
+            jobs.iter().any(|(id, _, _)| id == QUEUE_LANE),
+            "{QUEUE_LANE} is gone from {path}: drop or rename its exception"
+        );
     }
 }
