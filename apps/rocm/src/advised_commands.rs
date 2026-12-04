@@ -33,10 +33,13 @@
 //! (`xtask/`, `crates/e2e-report/`, `tests/`) is not scanned: it is not shown to
 //! users of the CLI.
 //!
-//! When it fails, fix the advice (or the CLI). Add to [`NOT_INVOCATIONS`] only
-//! text that starts with `rocm` but is not advice to run anything (a log line,
-//! an error naming the command). `dump_advised_invocations` (ignored; run with
-//! `-- --ignored --nocapture`) prints every command found and its verdict.
+//! When it fails, fix the advice (or the CLI). Add to [`NOT_INVOCATIONS`],
+//! with its reason, only text that cannot be checked as written: text that is
+//! not advice to run anything (a log line, an error or a label naming the
+//! command), a line whose subcommand is a variable or a format argument, a
+//! prefix the code completes at run time, or a command a doc shows being
+//! refused. `dump_advised_invocations` (ignored; run
+//! with `-- --ignored --nocapture`) prints every command found and its verdict.
 //!
 //! Known gaps of the text scanner — advice written these ways is not checked,
 //! or not as written:
@@ -1152,8 +1155,9 @@ pub(crate) fn verdict(argv: &[String]) -> Verdict {
 // Exclusions and the contract
 // ---------------------------------------------------------------------------
 
-/// Extracted strings that start with `rocm ` / `rocmd ` but are not advice to
-/// run anything, keyed by `(file, exact extracted text)`. Each carries the
+/// Extracted strings that start with `rocm ` / `rocmd ` but cannot be checked
+/// as written (the module doc lists the kinds), keyed by
+/// `(file, exact extracted text)`. Each carries the
 /// reason. Keep it short: an entry is something the contract does not cover,
 /// and an entry whose text no longer occurs fails
 /// `exclusions_still_match_something`.
@@ -1569,8 +1573,9 @@ fn every_advised_command_parses() {
     assert!(
         found.is_empty(),
         "{} advised `rocm`/`rocmd` invocation(s) do not parse with the real CLI. \
-         Fix the advice (or the CLI), or — only for text that is not advice to run \
-         anything — add it to NOT_INVOCATIONS with a reason:\n{}",
+         Fix the advice (or the CLI), or — only for text that cannot be checked as \
+         written, the kinds the module doc of advised_commands.rs lists — add it to \
+         NOT_INVOCATIONS with a reason:\n{}",
         found.len(),
         render_findings(&found)
     );

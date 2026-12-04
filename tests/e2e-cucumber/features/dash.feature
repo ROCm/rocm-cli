@@ -919,10 +919,10 @@ Feature: Interactive dashboard
 
   # Real engine acceptance: the protocol fixtures of dash-53/54 prove neither
   # GPU inference nor an engine install. It has no expectations row, so any
-  # failed check fails the Linux Lemonade lane that runs it. It does not gate
-  # the "Lemonade — managed runtime installed" wording; unit tests do
-  # (`managed_installed_verdict_follows_detect_result` in apps/rocm/src/dash.rs
-  # and the glyph and verdict tests in crates/rocm-dash-tui/src/ui/tabs/pane.rs).
+  # failed check fails whichever Linux GPU lane runs it. The "managed runtime
+  # installed" wording is also pinned before merge by the unit tests in
+  # crates/rocm-dash-tui/src/ui/tabs/pane.rs that check that string, such as
+  # `lemonade_line_glyph_is_check_only_when_installed`.
   @id:dash-lemonade-managed-inference-journey @requires-os:linux @requires-gpu @requires-engine:lemonade
   Scenario: dash-52 - A real managed Lemonade GPU model responds to inference and appears in the dashboard
     Given a managed runtime is active
@@ -944,9 +944,12 @@ Feature: Interactive dashboard
   # The external Lemonade server is an in-process fixture thread the dashboard
   # cannot stop, so its request log (only a `GET` of health or stats allowed) is
   # what catches a load, unload or stop sent to a server ROCm CLI does not own.
-  # These two scenarios turn Lemonade discovery on with their own host and port;
-  # every other dash scenario turns it off, and the unset-key default is left to
-  # a unit test in apps/rocm.
+  # These two scenarios turn Lemonade discovery on with their own port
+  # (`configure_lemonade_discovery` in dash_steps.rs); every other dash scenario
+  # turns it off, and the unset-key default is left to
+  # `dashboard_daemon_defaults_enable_local_lemonade_discovery` in
+  # crates/rocm-core/src/config.rs (the serde default) and
+  # `lemonade_discovery_defaults_and_overrides_reach_daemon` in apps/rocm/src/dash.rs.
   @id:dash-lemonade-external-protocol-discovery @requires-os:linux
   Scenario: dash-53 - External Lemonade protocol discovery displays every loaded model without adopting the service
     Given an external Lemonade server has two models loaded

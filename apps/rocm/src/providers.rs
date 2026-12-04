@@ -909,9 +909,10 @@ pub(crate) mod tests {
     }
 
     // A cloud provider stays off until `rocm config enable-provider`, and a
-    // prompt to it fails before any API-key lookup or network access. Its
-    // requests are sent in this process (ureq), never through `curl`, so a key
-    // never appears in a child's command line.
+    // prompt to it fails before any API-key lookup or network access. Once on,
+    // its requests go through ureq in this process (`post_json_with_headers` and
+    // its streaming sibling), never through `curl`, so a key never appears in a
+    // child's command line; no test pins that.
     #[test]
     fn remote_provider_chat_requires_config_opt_in_before_env_or_network() {
         let (_root, paths) = temp_app_paths("remote-provider-chat-disabled");
@@ -2193,34 +2194,12 @@ pub(crate) mod tests {
     }
 
     // The `serve_smoke_test` tests below run the real smoke test against a
-    // local mock engine over a socket. Only the first renders the summary from
-    // the real outcome; the others assert on the outcome itself. What the smoke
-    // test detects and what it does not (README.md's model-serving section and
-    // docs/manual-testing.md section 17 point here):
-    //
-    // - Detected (`started, smoke test failed`, with the server's own message):
-    //   a transport error or timeout, a status other than 200, a parse error, a
-    //   chunked or `Content-Length` stream cut short, and an engine error sent as
-    //   a `data:` payload inside a `200` stream (vLLM's `{"error": ...}` or
-    //   `{"object": "error", ...}`), also after content tokens.
-    // - Not detected (reads `ready`): a `200` answer with no `data:` line (HTML,
-    //   plain JSON, an empty body); a close-delimited stream cut after a token
-    //   (its tokens are measured); and a complete stream with no `content`
-    //   token, which is deliberately not a failure, because a reasoning model
-    //   can spend its whole small budget first. Metric rows read `n/a` when no
-    //   content token arrived.
-    // - Known limitation: the reason shown is whatever the provider call
-    //   reported, and some of its errors are not the engine's (the `/v1/models`
-    //   re-list's "no ready managed service", an unreadable services-directory
-    //   entry, a rejected endpoint URL, the audit event written after the
-    //   stream). That is why the note says only that the smoke test could not
-    //   complete.
-    // - Known limitation: the request is routed by model name, not to the
-    //   launched service. If the new service fails the 2 s `/v1/models` probe
-    //   (killed just as it became ready), an older ready service with the same
-    //   model answers and the summary shows `ready` with its metrics: a false
-    //   pass on a dead launch. With no older service the reason is rocm's "no
-    //   ready managed service", not the engine's.
+    // local mock engine over a socket;
+    // `serve_smoke_test_fails_and_summary_says_so_when_engine_dies_mid_chunked_stream`
+    // also renders the summary from the outcome. What the smoke test detects
+    // and what it does not is stated in the docs of `run_smoke_test` and
+    // `SmokeOutcome` in serve_summary.rs, including the false pass that routing
+    // by model name allows.
 
     /// `rocm serve`'s post-launch smoke test is the CLI's streaming consumer. An
     /// engine that dies mid-answer must make the smoke test fail, and the

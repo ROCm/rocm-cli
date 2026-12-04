@@ -202,7 +202,9 @@ def main() -> int:
 
 def parse_args() -> argparse.Namespace:
     default_rocm = cargo_binary_path("debug", "rocm")
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--rocm", default=str(default_rocm))
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)

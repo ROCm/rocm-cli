@@ -1266,7 +1266,9 @@ mod tests {
     /// arguments and variables it builds, Linux), and the spawn by the
     /// Windows-only `a_logged_lemond_start_on_windows_receives_the_pinning_and_not_the_sdk`.
     /// The one line that hands the first to the second, in
-    /// `spawn_lemond_unchecked`, compiles only on Windows and has no test of its own.
+    /// `spawn_lemond_unchecked`, compiles only on Windows and has no test of its own;
+    /// the Lemonade serve scenarios on a Windows lane (`serve-07` and others) are
+    /// what exercise serving with that environment.
     #[test]
     fn every_variable_becomes_a_windows_override_with_its_value() {
         let vars = vec![
@@ -1354,11 +1356,6 @@ mod tests {
     /// The variables that name the managed SDK are dropped and every other one is
     /// kept, in order: the pinning and the key are what the start gains by being
     /// given an environment at all.
-    ///
-    /// The one line in `spawn_lemond_unchecked` that connects this to the spawn
-    /// compiles only on Windows and has no test of its own; the Windows
-    /// end-to-end job's Lemonade serve scenarios (`serve-07` and others) are what
-    /// exercise serving with that environment.
     #[test]
     fn the_logged_windows_start_withholds_only_the_sdk_variables() {
         let vars: EnvironmentVars = vec![

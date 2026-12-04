@@ -3,12 +3,17 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Run this before a build on a host without `libcap-dev` or `libssl-dev`. It
-# downloads the Ubuntu development packages into
-# `.rocm-work/tools/wsl-build-deps`, extracts only the headers, libraries and
-# pkg-config metadata there, and points `PKG_CONFIG_PATH` and
-# `PKG_CONFIG_SYSROOT_DIR` at that copy, with no sudo. `--self-test` checks the
-# sysroot normalization without apt, the network or a real package download.
+# Run this before a build on a host without `libcap-dev` or `libssl-dev`. With
+# no sudo, it downloads those Ubuntu packages with `apt-get download`, unpacks
+# them whole into `root` under `.rocm-work/tools/wsl-build-deps`, or under
+# `ROCM_CLI_PORTABLE_BUILD_DEPS_ROOT` when set (that folder is deleted whole and
+# made again unless it is already ready), links the multiarch library folder
+# where pkg-config expects it and OpenSSL's multiarch configuration headers
+# where the compiler looks for them, and prints the pkg-config directory list.
+# It sets no variable for the caller: point `PKG_CONFIG_PATH` (and
+# `PKG_CONFIG_SYSROOT_DIR`, at that `root`) at what it prints. `--self-test`
+# checks the link normalization on a fake sysroot without apt, the network or a
+# real package download.
 
 set -euo pipefail
 
