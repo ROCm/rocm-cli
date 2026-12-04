@@ -242,14 +242,18 @@ pub struct AppState {
     /// the same port gets a fresh id, and matching by port lets the endpoint
     /// recover on its own instead of pinning a dead one.
     pub(crate) chat_endpoint_managed: bool,
-    /// Whether a managed instance was on the chat endpoint's port at the last
-    /// `refresh_chat_endpoint_health`.
+    /// What the registry said about the chat endpoint's port at the last
+    /// `refresh_chat_endpoint_health`. `None` when no managed instance was on
+    /// that port at all.
     ///
-    /// The sibling of `chat_endpoint_managed` that tracks the instance *both*
-    /// ways, so the absent→present edge can be told from an instance that has
-    /// simply stayed put. Only the edge is the registry contradicting a silent
-    /// verdict; re-asking on mere presence would re-probe on every snapshot.
-    pub(crate) chat_endpoint_instance_present: bool,
+    /// The sibling of `chat_endpoint_managed` that tracks the registry's
+    /// opinion *both* ways, so a change in it can be told from an instance that
+    /// has simply stayed put reporting the same thing. Only a change is the
+    /// registry contradicting a silent verdict; re-asking on mere presence
+    /// would re-probe on every snapshot. Holding the whole opinion rather than
+    /// bare presence is what makes `Starting → Ready` — a model asked while it
+    /// was still loading, and silent for that reason — a contradiction too.
+    pub(crate) chat_endpoint_registered: Option<ChatEndpointHealth>,
     /// What asking the chat endpoint for its served models last established.
     ///
     /// Covers the endpoints `chat_endpoint_managed` cannot: one restored from
@@ -506,7 +510,7 @@ impl AppState {
             chat_model_is_placeholder: false,
             chat_consent: ChatConsent::Unavailable,
             chat_endpoint_managed: false,
-            chat_endpoint_instance_present: false,
+            chat_endpoint_registered: None,
             chat_probe: ChatProbe::default(),
             chat_probing: false,
             chat_probe_dispatch: false,
@@ -785,8 +789,8 @@ impl AppState {
     fn remove_instance(&mut self, id: &str) {
         self.instances.remove(id);
         // Not for the `chat_endpoint_managed` latch, which deliberately never
-        // clears — for `chat_endpoint_instance_present`, which has to see the
-        // instance leave or the restart that follows is not an arrival.
+        // clears — for `chat_endpoint_registered`, which has to see the
+        // instance leave or the restart that follows is not a change.
         self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }

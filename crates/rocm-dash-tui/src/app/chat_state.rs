@@ -60,24 +60,39 @@ impl AppState {
         crate::llm::is_loopback_host(&host).then_some(port)
     }
 
+    /// What the registry says about the managed instance on the chat
+    /// endpoint's port, or `None` when there is no such instance — or no port
+    /// worth watching.
+    ///
+    /// Split out of
+    /// [`registered_endpoint_health`](Self::registered_endpoint_health) because
+    /// the liveness bookkeeping has to tell "nothing there" from "there, and
+    /// reporting something", which that function's `chat_endpoint_managed`
+    /// latch deliberately collapses.
+    fn instance_health_on_chat_port(&self) -> Option<ChatEndpointHealth> {
+        let port = self.chat_endpoint_port()?;
+        let inst = self.instances.values().find(|i| i.port == Some(port))?;
+        Some(match inst.status {
+            InstanceStatus::Ready | InstanceStatus::Running | InstanceStatus::Unknown => {
+                ChatEndpointHealth::Serving
+            }
+            InstanceStatus::Starting { .. } => ChatEndpointHealth::Starting,
+            InstanceStatus::Stopped => ChatEndpointHealth::Stopped,
+            InstanceStatus::Error => ChatEndpointHealth::Failed,
+        })
+    }
+
     /// What the managed-instance registry says about the chat endpoint.
     ///
     /// Blind to any endpoint it never registered — see
     /// [`chat_endpoint_health`](Self::chat_endpoint_health), which folds in the
     /// liveness answer covering those.
     fn registered_endpoint_health(&self) -> ChatEndpointHealth {
-        let Some(port) = self.chat_endpoint_port() else {
+        if self.chat_endpoint_port().is_none() {
             return ChatEndpointHealth::Serving;
-        };
-        match self.instances.values().find(|i| i.port == Some(port)) {
-            Some(inst) => match inst.status {
-                InstanceStatus::Ready | InstanceStatus::Running | InstanceStatus::Unknown => {
-                    ChatEndpointHealth::Serving
-                }
-                InstanceStatus::Starting { .. } => ChatEndpointHealth::Starting,
-                InstanceStatus::Stopped => ChatEndpointHealth::Stopped,
-                InstanceStatus::Error => ChatEndpointHealth::Failed,
-            },
+        }
+        match self.instance_health_on_chat_port() {
+            Some(health) => health,
             // Nothing on that port. That is only a verdict for an endpoint we
             // once saw registered; otherwise it is an engine we never tracked.
             None if self.chat_endpoint_managed => ChatEndpointHealth::Stopped,
@@ -278,13 +293,14 @@ impl AppState {
     /// instance both ways: the absence this exists to interpret is exactly the
     /// state that would otherwise clear it.
     ///
-    /// An instance *arriving* on that port is also the registry contradicting a
-    /// silent verdict, so the verdict is dropped and the endpoint asked again.
-    /// Without this a restarted service stays reported stopped: the registry
-    /// says serving, the stale answer says silent, and the stale answer wins.
+    /// The registry *changing its mind* about that port is also the registry
+    /// contradicting a silent verdict, so the verdict is dropped and the
+    /// endpoint asked again. Without this a restarted service stays reported
+    /// stopped: the registry says serving, the stale answer says silent, and
+    /// the stale answer wins.
     ///
-    /// Only the arrival is that evidence, which is why presence is tracked both
-    /// ways in `chat_endpoint_instance_present` rather than read off the
+    /// A change, not mere presence, which is why the registry's whole opinion
+    /// is tracked in `chat_endpoint_registered` rather than read off the
     /// permanently-latching `chat_endpoint_managed`. This runs on every daemon
     /// snapshot, a couple of seconds apart, so re-asking merely because an
     /// instance is *still* there would ask a registered-but-hung endpoint far
@@ -292,17 +308,24 @@ impl AppState {
     /// the verdict before asking, every repeat failure would reach
     /// [`set_chat_probe_result`](Self::set_chat_probe_result) looking like the
     /// first one and set the local-engine search off again.
+    ///
+    /// Tracking the opinion rather than bare presence is what makes
+    /// `Starting → Ready` a contradiction too. An instance that appears while
+    /// still loading is an arrival, so it is asked — and it cannot answer yet,
+    /// which writes `Down`. With only the absent→present edge watched, the
+    /// instance then reaching `Ready` moved nothing, and
+    /// [`chat_endpoint_health`](Self::chat_endpoint_health) read that stale
+    /// `Down` against the registry's new `Serving` and reported a ready model
+    /// stopped until the recheck cadence happened to come round.
     pub(crate) fn refresh_chat_endpoint_health(&mut self) {
-        let present = self
-            .chat_endpoint_port()
-            .is_some_and(|port| self.instances.values().any(|i| i.port == Some(port)));
-        let arrived = present && !self.chat_endpoint_instance_present;
-        self.chat_endpoint_instance_present = present;
-        if !present {
+        let observed = self.instance_health_on_chat_port();
+        let changed = observed != self.chat_endpoint_registered;
+        self.chat_endpoint_registered = observed;
+        if observed.is_none() {
             return;
         }
         self.chat_endpoint_managed = true;
-        if arrived && self.chat_probe == ChatProbe::Down {
+        if changed && self.chat_probe == ChatProbe::Down {
             self.forget_chat_probe();
             self.ask_whether_endpoint_serves();
         }
@@ -310,6 +333,19 @@ impl AppState {
 
     /// Accept the detected endpoint and enable chat. No-op when no endpoint is
     /// available. Focuses the input so the user can type immediately.
+    ///
+    /// Deliberately does *not* ask the endpoint whether it serves, even though
+    /// accepting is the moment the chat becomes usable and the user is already
+    /// on the Chat tab, so [`on_chat_tab_entered`](Self::on_chat_tab_entered)
+    /// is waiting on an arrival they have no reason to make. It was tried, and
+    /// it is too early: at consent `chat_llm` can still be the pre-discovery
+    /// endpoint, so the question goes to an address the model is not on, comes
+    /// back silent, and starts a local-engine search the user watches fail —
+    /// and the registry's real `endpoint_url` landing afterwards discards the
+    /// verdict anyway ([`forget_chat_probe`](Self::forget_chat_probe) on every
+    /// `set_chat_config`). `chat-32`..`chat-34` all fail on that. Asking has to
+    /// follow the endpoint settling, which is what the tab arrival, the
+    /// registry edge and the recheck cadence each already key off.
     pub const fn accept_chat_consent(&mut self) {
         if self.chat_llm.is_some() {
             self.chat_consent = ChatConsent::Accepted;
@@ -1324,6 +1360,56 @@ mod tests {
             !s.chat_probe_dispatch,
             "and no question is raised outside the recheck cadence"
         );
+    }
+
+    /// A model asked while it was still loading cannot answer, so the verdict
+    /// taken then is `Down` for a reason that expires. The instance never
+    /// leaves the registry, so watching only the absent→present edge left that
+    /// `Down` standing against the registry's later `Serving` and reported a
+    /// ready model stopped — refusing the user's messages — until the recheck
+    /// cadence happened to come round.
+    #[test]
+    fn a_model_that_finishes_loading_clears_the_verdict_taken_while_it_was_starting() {
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        s.apply_event(Event::InstanceDiscovered(Instance {
+            status: InstanceStatus::Starting { phase: None },
+            ..served_instance()
+        }));
+        answer_probe(&mut s, false);
+        s.chat_probe_dispatch = false; // event_loop consumed the arrival edge
+        assert_eq!(
+            s.chat_probe,
+            ChatProbe::Down,
+            "precondition: it was asked too early and said nothing"
+        );
+
+        // The very same instance, now up. Nothing arrived; the registry
+        // changed its mind.
+        s.apply_event(Event::InstanceDiscovered(served_instance()));
+
+        assert_eq!(
+            s.chat_endpoint_health(),
+            ChatEndpointHealth::Serving,
+            "a ready model must not be reported stopped by a verdict taken \
+             before it was ready"
+        );
+        assert!(
+            s.chat_probe_dispatch,
+            "and the endpoint is asked afresh now there is something to answer"
+        );
+        s.chat_input = "ready?".into();
+        s.submit_chat();
+        assert!(s.chat_dispatch, "so the message is no longer refused");
     }
 
     /// The re-ask discards the verdict before asking, so an ungated one makes

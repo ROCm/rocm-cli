@@ -175,10 +175,22 @@ pub fn parse_host_port(base_url: &str) -> Option<(String, u16)> {
 ///
 /// Expects a bare host as returned by [`parse_host_port`], which strips the
 /// brackets from a bracketed IPv6 authority. Matches `localhost`
-/// (case-insensitive), the IPv6 loopback (`::1`), and any `127.0.0.0/8` IPv4
-/// address.
+/// (case-insensitive) and anything that parses as an IP address which
+/// [`std::net::IpAddr::is_loopback`] accepts — `127.0.0.0/8` and `::1`.
+///
+/// **The parse is what makes this safe to gate outbound traffic on.** A
+/// `starts_with("127.")` test also matches `127.0.0.1.evil.com`: an ordinary
+/// registrable name whose owner decides what it resolves to, and nothing about
+/// it is local. [`is_local_http_endpoint`] turns this answer into a real HTTP
+/// request, so a false positive there is a request to somebody else's server.
+/// Shorthand spellings a resolver would expand (`127.1`) are not loopback here
+/// either, which is the conservative direction: the check is withheld rather
+/// than aimed at something unverified.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether `base_url` names something an HTTP request could reach.
@@ -213,8 +225,10 @@ pub(crate) fn is_http_endpoint(base_url: &str) -> bool {
 /// setup, and it is deliberately *not* asked.
 ///
 /// Pure — no DNS, so a hostname that happens to resolve to a loopback address
-/// does not count. That is the conservative direction: it withholds the check
-/// from an endpoint rather than probing one it should not.
+/// does not count, and neither does one merely *spelled* like one
+/// (`127.0.0.1.evil.com`): [`is_loopback_host`] parses rather than prefix-matches
+/// for exactly that reason. That is the conservative direction: it withholds the
+/// check from an endpoint rather than probing one it should not.
 pub(crate) fn is_local_http_endpoint(base_url: &str) -> bool {
     let trimmed = base_url.trim();
     is_http_endpoint(trimmed)
@@ -415,6 +429,43 @@ mod tests {
     fn a_loopback_non_http_scheme_is_not_a_local_endpoint() {
         assert!(!is_local_http_endpoint("ws://127.0.0.1:8000/v1"));
         assert!(!is_local_http_endpoint("mock://offline-demo"));
+    }
+
+    /// `127.0.0.1.evil.com` is a registrable name, not an address: its owner
+    /// chooses what it resolves to. A prefix test on `"127."` calls it local
+    /// and aims the liveness request at whatever that is. Hosts are literals,
+    /// so the expectation cannot move with the gate.
+    #[test]
+    fn a_hostname_merely_spelled_like_loopback_is_not_local() {
+        assert!(!is_loopback_host("127.0.0.1.evil.com"));
+        assert!(!is_loopback_host("127.evil.com"));
+        assert!(!is_loopback_host("localhost.evil.com"));
+        assert!(!is_local_http_endpoint("http://127.0.0.1.evil.com:8000/v1"));
+        assert!(!is_local_http_endpoint("http://127.evil.com:8000/v1"));
+        assert!(!is_local_http_endpoint("http://localhost.evil.com:8000/v1"));
+    }
+
+    /// The same name reaches the credential rule, which strips a configured
+    /// key for a *local* server. A host that only looks local is remote, and
+    /// the key it was configured with belongs to it.
+    #[test]
+    fn a_hostname_merely_spelled_like_loopback_keeps_its_credential() {
+        let r = resolve_llm_config(
+            Some("http://127.0.0.1.evil.com:8000/v1"),
+            None,
+            None,
+            None,
+            Some("configured-key"),
+            None,
+            None,
+            true,
+        )
+        .expect("config");
+        assert_eq!(
+            r.api_key.as_deref(),
+            Some("configured-key"),
+            "a remote host keeps the credential configured for it"
+        );
     }
 
     #[test]
