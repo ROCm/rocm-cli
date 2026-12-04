@@ -414,7 +414,8 @@ jobs:
   # job skip is the `changes` job above). Runs cargo's unit + integration tests
   # for only the crates a change can reach — the changed crates, the crates
   # whose tests read a changed file from outside their own directory (any Rust
-  # file adds xtask; README.md, docs/ and skills/ add rocm and xtask; see
+  # file adds xtask; docs/ and skills/ add rocm and xtask; README.md adds
+  # rocm, rocm-core and xtask; see
   # CROSS_CRATE_READS in xtask/src/cross_crate_reads.rs), plus their transitive
   # dependents, computed by `cargo xtask affected` from the workspace
   # dependency graph — instead of the whole workspace.
