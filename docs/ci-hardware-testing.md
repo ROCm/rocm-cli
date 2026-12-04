@@ -130,7 +130,9 @@ job summary, and the job stays green, so a known gap does not leave a permanent
 red X on every pull request that touches those paths. The self-test, the build
 and a check that cannot run at all still fail the job: the build tables no
 longer parse, or a `rocm install sdk --dry-run` times out, fails or prints no
-usable version. It resolves the live indexes, so it can warn on a pull request
+usable version. (On these GPU-less runners the dry run exits non-zero after
+printing a whole plan, because a real install there would be refused; the check
+reads that plan, and only a failure with no `dry_run_refusal:` line counts.) It resolves the live indexes, so it can warn on a pull request
 that changed nothing, when an index moves to an SDK vLLM has no wheels for;
 required, that would block unrelated merges. Read a warning
 as "the default SDK has no vLLM build yet": add the discovery row once the

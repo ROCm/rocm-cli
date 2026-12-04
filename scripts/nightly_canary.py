@@ -165,6 +165,17 @@ def fetch(url: str) -> str:
         return response.read().decode("utf-8", errors="replace")
 
 
+def plan_is_complete(stdout: str) -> bool:
+    """Whether a failed dry run still printed a whole plan.
+
+    These probes run on hosts with no GPU, where ``rocm install sdk --dry-run``
+    prints the plan and then exits non-zero because a real install there would be
+    refused (``dry_run_refusal:`` line). The plan is what is checked here, so that
+    exit is expected; any other failure has no such line and still fails.
+    """
+    return any(line.startswith("  dry_run_refusal:") for line in stdout.splitlines())
+
+
 def probe(rocm: str, family: str, constants: dict[str, str], max_age_days: int):
     """Resolve one family; return ``(failures, warnings)``."""
     command = [
@@ -181,7 +192,7 @@ def probe(rocm: str, family: str, constants: dict[str, str], max_age_days: int):
         )
     except subprocess.TimeoutExpired:
         return [f"{family}: dry run did not finish in {DRY_RUN_TIMEOUT_SECS}s"], []
-    if result.returncode != 0:
+    if result.returncode != 0 and not plan_is_complete(result.stdout):
         tail = (result.stderr or result.stdout).strip().splitlines()[-3:]
         return [
             f"{family}: dry run failed ({result.returncode}): {' | '.join(tail)}"
@@ -283,6 +294,9 @@ def self_test() -> None:
     )
     assert newest_listed_version(listing) == "10.3.0a20261103"
     assert newest_listed_version("<html></html>") is None
+    refused = "sdk install\n  mode: dry-run\n  dry_run_refusal: a real install would fail: x\n"
+    assert plan_is_complete(refused)
+    assert not plan_is_complete("Error: network unreachable\n")
     print("nightly canary self-test: ok")
 
 

@@ -213,8 +213,9 @@ Expected result:
   `--approve-replacing-active-default` as the flag to add.
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
-- `rocm install sdk ... --dry-run` never prompts or refuses, whatever the
-  active default is: the preview stops before the gate.
+- `rocm install sdk ... --dry-run` never prompts, whatever the active default
+  is: the preview stops before the consent gate. It does refuse what the install
+  would refuse before that gate: see the no-GPU line below.
 - Which source a preview reads follows the request, and the plan's
   `canonical_source:`, `index_url:` and `source_layout_generation:` lines say so.
   With no pin, `--channel release --family gfx1200` reads
@@ -294,8 +295,11 @@ Expected result:
   hardware-verified build for the ROCm line (the vLLM ROCm 10.x row's exact
   torchaudio pin, when that row has one) or the newest published one, which it
   marks as not hardware-verified (a real install also logs that as a `Note:`).
-  On a host with no detectable AMD GPU the preview reports `device_target: undetermined` and a real install refuses
-  rather than pulling every published device payload.
+  On a host with no detectable AMD GPU the preview prints its plan with
+  `device_target: undetermined`, adds a `dry_run_refusal: a real install would
+  fail: ...` line, and exits non-zero, because the real install refuses there
+  rather than pulling every published device payload. Scenario `runtime-34`
+  covers it; neither refusal tells you to use `--dry-run`.
 - rocm-cli chooses the newest exact ROCm build suffix common to the SDK package
   and the PyTorch stack for the current Python/platform wheel tags, then pins
   all four packages in one pip transaction.

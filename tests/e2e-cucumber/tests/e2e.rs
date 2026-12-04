@@ -1183,6 +1183,22 @@ pub fn run_rocm_ok(world: &E2eWorld, args: &[&str]) -> String {
     stdout
 }
 
+/// [`run_rocm_ok`] for an `install sdk --dry-run` whose scenario is about what the
+/// plan resolved, not about the GPU target. On a host whose GPU is absent or is
+/// not the `--family` it was asked about, the preview prints its whole plan and
+/// then exits non-zero with a `dry_run_refusal:` line, the refusal a real install
+/// makes there (scenario runtime-34 asserts that itself). That refusal is the only
+/// failure let through; any other still fails the step.
+pub fn run_rocm_sdk_plan(world: &E2eWorld, args: &[&str]) -> String {
+    let (stdout, stderr, rc) = run_rocm(world, args);
+    assert!(
+        rc == 0 || stdout.contains("\n  dry_run_refusal:"),
+        "{}",
+        cli_failure_report(args, rc, &stdout, &stderr)
+    );
+    stdout
+}
+
 /// Like [`run_rocm`], but writes `stdin` to the child's standard input and sets
 /// extra environment variables on the child.
 ///

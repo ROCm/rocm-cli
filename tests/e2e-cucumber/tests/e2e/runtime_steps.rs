@@ -67,7 +67,7 @@ async fn user_previews_sdk_install(world: &mut E2eWorld) {
     // `--family` because a host with no AMD GPU has no target to detect, and the
     // preview resolves the install folder before it needs one. `--dry-run` keeps
     // this to a plan: no venv, no multi-GiB download.
-    let stdout = crate::run_rocm_ok(
+    let stdout = crate::run_rocm_sdk_plan(
         world,
         &["install", "sdk", "--family", "gfx1100", "--dry-run"],
     );
@@ -1082,7 +1082,7 @@ async fn user_dry_runs_nightly_sdk(world: &mut E2eWorld) {
     // An exact arch, not the `gfx120X-all` group: an unpinned install reads the
     // newest layout, which picks its device payload by exact arch and refuses a
     // group.
-    let stdout = crate::run_rocm_ok(
+    let stdout = crate::run_rocm_sdk_plan(
         world,
         &[
             "install",
@@ -1107,7 +1107,7 @@ async fn user_dry_runs_nightly_sdk(world: &mut E2eWorld) {
 /// Python this ROCm layout installs.
 #[when("the user dry-runs a nightly SDK install pinned to a build from the earlier stream")]
 async fn user_dry_runs_earlier_nightly_sdk(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(
+    let stdout = crate::run_rocm_sdk_plan(
         world,
         &[
             "install",
