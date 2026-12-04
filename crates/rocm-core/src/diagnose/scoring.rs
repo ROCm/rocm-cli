@@ -293,8 +293,14 @@ pub(super) const KEYWORDS_APU_UNIFIED_MEMORY: KeywordTable = &[
         20,
         "user mentions the amdgpu.gttsize kernel parameter",
     ),
+    // The two SVM phrases are the probe's own constants rather than copies of
+    // them. Both are plain lower-case text with no regex metacharacter in them,
+    // so each drops straight into a pattern slot -- and a correction to the
+    // kernel's wording in `examine/host_env.rs` now moves the detector and this
+    // table together, instead of leaving this one matching the old spelling
+    // with nothing to say so.
     (
-        "svm mapping failed",
+        crate::examine::SVM_MAPPING_FAILED,
         50,
         "error names the kernel's 'SVM mapping failed' line",
     ),
@@ -304,7 +310,7 @@ pub(super) const KEYWORDS_APU_UNIFIED_MEMORY: KeywordTable = &[
         "error names the kernel's resident system memory limit",
     ),
     (
-        "already allocated by svm",
+        crate::examine::SVM_ALREADY_ALLOCATED,
         30,
         "error says a host buffer is already covered by an SVM range",
     ),
@@ -747,6 +753,72 @@ pub(super) const KEYWORDS_WSL_LOADER: KeywordTable = &[
 mod tests {
     use super::*;
     use crate::diagnose::{HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH};
+
+    /// The two entries the unanchored slice withholds are the two that name
+    /// only a kernel parameter.
+    ///
+    /// `apu_unified_memory_keywords` cuts the table at index 2, so which
+    /// entries are withheld is a property of their *position*. Nothing else
+    /// says so: reordering the table for readability, or inserting a new
+    /// entry at the top, would silently let a bare `amdgpu.gttsize` in a paste
+    /// score again, or withhold a real failure phrase instead.
+    ///
+    /// The patterns are literals here rather than read back out of the table,
+    /// because an assertion built from the thing it is pinning holds for every
+    /// ordering of it.
+    #[test]
+    fn the_apu_slice_withholds_exactly_the_two_parameter_name_patterns() {
+        let withheld: Vec<&str> = KEYWORDS_APU_UNIFIED_MEMORY
+            .iter()
+            .take(2)
+            .map(|(pattern, _, _)| *pattern)
+            .collect();
+        assert_eq!(
+            withheld,
+            vec![r"(?:amd)?ttm\.pages_limit", r"amdgpu\.gttsize"],
+            "the first two entries are the ones withheld from an unanchored \
+             paste, so they must be the two that name a parameter and nothing \
+             more"
+        );
+
+        let unanchored = apu_unified_memory_keywords(false);
+        assert_eq!(unanchored.len() + 2, KEYWORDS_APU_UNIFIED_MEMORY.len());
+        assert!(
+            !unanchored
+                .iter()
+                .any(|(pattern, _, _)| withheld.contains(pattern)),
+            "neither parameter name may survive into the unanchored slice: \
+             {unanchored:?}"
+        );
+    }
+
+    /// The SVM patterns are the probe's constants, not copies that can drift.
+    ///
+    /// The table and the kernel-log detector have to agree about the kernel's
+    /// wording; if they stop agreeing, a pasted error and the host's own log
+    /// reach different verdicts about the same machine.
+    ///
+    /// What this does *not* check, and cannot: that the wording itself is
+    /// right. Both sides read the same constant now, so a correction to it
+    /// moves them together and the assertion holds for every value of it. What
+    /// it does catch is a row being dropped from the table, which is the one
+    /// way the two can still come apart.
+    #[test]
+    fn the_apu_table_scores_the_same_svm_phrases_the_probe_detects() {
+        let patterns: Vec<&str> = KEYWORDS_APU_UNIFIED_MEMORY
+            .iter()
+            .map(|(pattern, _, _)| *pattern)
+            .collect();
+        for phrase in [
+            crate::examine::SVM_MAPPING_FAILED,
+            crate::examine::SVM_ALREADY_ALLOCATED,
+        ] {
+            assert!(
+                patterns.contains(&phrase),
+                "the probe detects {phrase:?} but the paste table does not score it: {patterns:?}"
+            );
+        }
+    }
 
     #[test]
     fn the_only_unanchored_keyword_is_the_one_this_withholds() {

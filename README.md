@@ -789,7 +789,7 @@ closing line names the first cause listed.
   `amdgpu.gttsize` kernel parameter, the `ttm.pages_limit` kernel parameter
   (`amdttm.pages_limit` where the out-of-tree `amdgpu-dkms` packages are
   installed), and the BIOS carve-out. The two kernel parameters are in
-  different units - `gttsize` counts MiB, `pages_limit` counts 4 KiB pages - so
+  different units — `gttsize` counts MiB, `pages_limit` counts 4 KiB pages — so
   a `pages_limit` below `gttsize` x 256 caps the aperture however large
   `gttsize` reads. `rocm diagnose` names that smaller ceiling specifically and
   offers both parameters sized to usable RAM (`MemTotal`, which is already net
@@ -815,7 +815,13 @@ closing line names the first cause listed.
   answer and not the clean one: with `kernel.dmesg_restrict=1` (the default on
   Debian, Ubuntu and Fedora) an unprivileged run is refused by both
   `journalctl -k` and `dmesg`, and the report says the log was not read rather
-  than describing a window it never scanned. It also keys on the driver's
+  than describing a window it never scanned. It names both ways back in,
+  because `sudo` answers only one of them — a container is refused the host's
+  kernel log even when it runs as root, so there the advice is to read the log
+  on the host. Being unable to read it is recorded on its own
+  `kernel_log_unreadable` field rather than as a probe failure, so it never
+  turns `rocm examine`'s `status` to `degraded`: the probe runs on every Linux
+  host, while only this entry reads what it found. It also keys on the driver's
   other SVM line, `already allocated by SVM`, but weights it lower and words
   it differently: that one is an address collision with an existing SVM range
   rather than a refused reservation, so on its own it is corroboration and
@@ -1799,6 +1805,15 @@ says how many further curated models also fit. Where none of them fit it says so
 rather than printing an empty list, and where this machine's GPU memory could not
 be read the list is not narrowed at all and says it is not host-specific — an
 unmeasured machine is never told its options are narrow.
+
+An integrated GPU allocates from a pool it shares with the operating system
+rather than from memory set aside for it, so that pool is the figure its list is
+narrowed against — not the smaller BIOS carve-out such a part usually also
+reports as VRAM — and the closing line says so: how much of that pool is free
+depends on what else is running. A machine whose shared pool cannot be read
+counts as unmeasured and is not narrowed: sharing memory and having a readable
+amount of it are different things. `--verbose` names the figure the same way, as
+a shared pool rather than as VRAM.
 
 Pass `--verbose` to list every recipe, including ones hidden from the default
 list and ones too large for this machine, with details such as aliases, data

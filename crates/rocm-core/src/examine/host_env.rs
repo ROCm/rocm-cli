@@ -72,10 +72,12 @@ pub(super) fn probe_os(e: &mut Examination) {
         e.amdgpu_gttsize_mib = parse_gttsize_mib(&e.kernel_cmdline);
         e.ttm_pages_limit = parse_ttm_pages_limit(&e.kernel_cmdline);
         // Read here rather than in the GPU probes: the figure is the host's
-        // installed memory, not a property of any device, and the unified-memory
-        // entry in the catalog sizes its advice against it. `/proc/meminfo` is a
-        // re-rooted read like `/proc/cmdline` above, so a simulated host root
-        // supplies both.
+        // usable RAM -- `MemTotal`, already net of the integrated GPU's BIOS
+        // carve-out, not the RAM on the board -- so it is a property of the
+        // host rather than of any device, and the unified-memory entry in the
+        // catalog sizes its advice against it. `/proc/meminfo` is a re-rooted
+        // read like `/proc/cmdline` above, so a simulated host root supplies
+        // both.
         e.system_ram_gib = crate::host_gpu::detect_system_ram_gib();
         // One shared answer. This used to be its own predicate, and it differed
         // from the install summary's — so `rocm examine` and `rocm examine
@@ -527,35 +529,68 @@ fn amdgpu_log_hits(text: &str) -> Vec<String> {
     selected.into_iter().map(|(_, line)| line).collect()
 }
 
-/// The `probe_failures` entry for a kernel log neither reader could open.
+/// Whether a `journalctl` that exited 0 actually handed over any log line.
+///
+/// `journalctl -k` exits **0** with `-- No entries --` on stdout when there is
+/// no system journal to read -- a host that logs only to `dmesg`, or an
+/// unprivileged user who can open nothing but their own journal. Treating a
+/// zero exit as an answer therefore reports an empty window as a clean one and
+/// never asks `dmesg`, which is the reader that would have answered.
+///
+/// journald writes its own notices as `-- ... --` on their own line (`-- No
+/// entries --`, `-- Boot ... --`). A kernel log line always carries a
+/// timestamp and a facility, so it never takes that shape, and discarding the
+/// notices costs nothing even when real lines sit beside them.
+fn journalctl_answered(out: &str) -> bool {
+    out.lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && (!line.starts_with("--") || !line.ends_with("--")))
+}
+
+/// What a check is told when neither reader would open the kernel log.
 ///
 /// Named rather than formatted, so the one check that reasons about the kernel
-/// log can recognise it; see [`probe_dmesg_amdgpu`] for why the distinction is
-/// worth a dedicated entry.
-pub(crate) const KERNEL_LOG_UNREADABLE: &str = "Neither `journalctl -k` nor `dmesg` could read the kernel log (commonly \
-     kernel.dmesg_restrict=1 for an unprivileged user); the recent kernel log was not scanned.";
+/// log can say the same thing; see [`probe_dmesg_amdgpu`] for why the
+/// distinction is worth recording at all.
+///
+/// The advice names both ways in, because `sudo` answers only one of them. An
+/// unprivileged user on a `kernel.dmesg_restrict=1` host gains the read by
+/// raising privilege; a process inside a container is commonly **already**
+/// root and still refused, because Docker drops `CAP_SYSLOG` and the image has
+/// no `journalctl`. Telling that second user to re-run with `sudo` sends them
+/// after a permission they already hold.
+pub(crate) const KERNEL_LOG_UNREADABLE: &str = "Neither `journalctl -k` nor `dmesg` could read the kernel log, so the recent \
+     kernel log was not scanned. On a host that is the kernel.dmesg_restrict=1 \
+     default of Debian/Ubuntu/Fedora, re-running with sudo gets the read. In a \
+     container it does not: the kernel log belongs to the host and the \
+     container is refused it even as root, so run `dmesg` on the host instead.";
 
 /// Fill `dmesg_amdgpu_tail` from the recent kernel log, and say so when the log
 /// could not be read at all.
 ///
-/// The failure entry is the point. `kernel.dmesg_restrict=1` is the default on
-/// Debian, Ubuntu and Fedora, so an unprivileged `dmesg` being refused is the
-/// ordinary case rather than an exotic one -- and without the entry a host whose
-/// log nobody could open produces exactly the same empty `dmesg_amdgpu_tail` as
-/// a host whose log was read and held nothing. `check_25_apu_unified_memory`
+/// Saying so is the point. `kernel.dmesg_restrict=1` is the default on Debian,
+/// Ubuntu and Fedora, so an unprivileged `dmesg` being refused is the ordinary
+/// case rather than an exotic one -- and without the flag a host whose log
+/// nobody could open produces exactly the same empty `dmesg_amdgpu_tail` as a
+/// host whose log was read and held nothing. `check_25_apu_unified_memory`
 /// then told both of them that the recent log shows no SVM failure, which is a
 /// claim about a window the first host never scanned.
 ///
 /// So the three outcomes are kept apart rather than collapsed into "empty": a
 /// reader answered and the log held matches, a reader answered and it held none,
-/// and no reader answered. Only the third is a probe failure -- a log that was
-/// read and holds nothing is a healthy host, not a degraded one.
+/// and no reader answered. The third sets
+/// [`Examination::kernel_log_unreadable`](crate::examine::Examination) and
+/// **not** a `probe_failures` entry, which would make `status` `degraded`.
+/// This probe runs on every Linux host and only the APU unified-memory check
+/// reads what it found, so an entry would re-grade a discrete-GPU host and
+/// every default container with a GPU over a fact neither of them uses.
 ///
-/// This is the file's other convention, not its only one: `uname -r` and the
-/// unified-memory cmdline parameters deliberately record no entry, because a
-/// host that cannot answer them is not degraded and nothing downstream claims
-/// otherwise. The test for whether a failed read needs an entry is whether a
-/// reader would otherwise be told something untrue, and here one would be.
+/// That matches the rest of the file rather than departing from it: `uname -r`
+/// and the unified-memory cmdline parameters deliberately record no entry
+/// either, because a host that cannot answer them is not degraded. The test is
+/// whether a reader would otherwise be told something untrue -- here one would
+/// be, which is why the fact is recorded at all, just not where it changes a
+/// verdict nothing else consults.
 pub(super) fn probe_dmesg_amdgpu(e: &mut Examination) {
     let lines = DMESG_LINES_SCANNED.to_string();
     let (status, out, _) = run("journalctl", &["-k", "--no-pager", "-n", &lines], MEDIUM);
@@ -582,18 +617,23 @@ fn record_kernel_log(
     dmesg: impl FnOnce() -> (i32, String),
 ) {
     let (status, out) = journalctl;
-    if status == 0 && !out.is_empty() {
+    if status == 0 && journalctl_answered(&out) {
         e.dmesg_amdgpu_tail = amdgpu_log_hits(&out);
         return;
     }
-    // `journalctl` is absent on a host with no systemd journal and is refused a
-    // restricted read; either way `dmesg` is the second opinion. Its exit status
-    // is what separates "could not read" from "read, and empty": a
-    // permission-denied `dmesg` exits non-zero, where a host that booted quietly
-    // exits 0 with nothing to show.
+    // `journalctl` is absent on a host with no systemd journal, is refused a
+    // restricted read, and exits 0 saying `-- No entries --` when there is no
+    // journal to read; in all three `dmesg` is the second opinion. Its exit
+    // status is what separates "could not read" from "read, and empty": a
+    // permission-denied `dmesg` exits non-zero, where a host that booted
+    // quietly exits 0 with nothing to show.
     let (status, out) = dmesg();
     if status != 0 {
-        e.probe_failures.push(KERNEL_LOG_UNREADABLE.to_owned());
+        // Its own field, not a `probe_failures` entry: this probe runs on every
+        // Linux host and only the APU unified-memory check reads it, so a
+        // failure here must not re-grade an unrelated host to `degraded`. See
+        // `Examination::kernel_log_unreadable`.
+        e.kernel_log_unreadable = true;
         return;
     }
     e.dmesg_amdgpu_tail = amdgpu_log_hits(&out);
@@ -646,11 +686,11 @@ mod tests {
         assert_eq!(parse_gttsize_mib("notamdgpu.gttsize=4096"), None);
     }
 
-    /// The kernel-log read has three outcomes, and only the unreadable one is a
-    /// probe failure.
+    /// The kernel-log read has three outcomes, and only the unreadable one
+    /// raises the flag.
     ///
     /// The pair that matters is the last two: both leave `dmesg_amdgpu_tail`
-    /// empty, and the `probe_failures` entry is the only thing that tells a
+    /// empty, and `kernel_log_unreadable` is the only thing that tells a
     /// reader whether the window was scanned. Without it,
     /// `check_25_apu_unified_memory` tells a host with
     /// `kernel.dmesg_restrict=1` -- the Debian/Ubuntu/Fedora default for an
@@ -659,7 +699,7 @@ mod tests {
     /// Also pinned: `dmesg` is not run at all when `journalctl` answered, so a
     /// working host does not pay for a second subprocess.
     #[test]
-    fn only_a_kernel_log_that_could_not_be_read_is_a_probe_failure() {
+    fn only_a_kernel_log_that_could_not_be_read_raises_the_flag() {
         let svm = "amdgpu: SVM mapping failed, exceeds resident system memory limit";
 
         // journalctl answered: its text is used and dmesg never runs.
@@ -671,6 +711,7 @@ mod tests {
         });
         assert!(!dmesg_ran, "journalctl answered; dmesg must not be asked");
         assert_eq!(read.dmesg_amdgpu_tail, vec![svm.to_owned()]);
+        assert!(!read.kernel_log_unreadable);
         assert!(read.probe_failures.is_empty(), "{:?}", read.probe_failures);
 
         // journalctl silent, dmesg answered with an empty log: read, and clean.
@@ -678,20 +719,128 @@ mod tests {
         record_kernel_log(&mut clean, (1, String::new()), || (0, String::new()));
         assert!(clean.dmesg_amdgpu_tail.is_empty());
         assert!(
+            !clean.kernel_log_unreadable,
+            "a log that was read and held nothing was read"
+        );
+        assert!(
             clean.probe_failures.is_empty(),
             "a log that was read and held nothing is a healthy host, not a degraded one: {:?}",
             clean.probe_failures
         );
 
-        // Neither would answer: the same empty tail, and the entry that says so.
+        // Neither would answer: the same empty tail, and the flag that says so.
         let mut restricted = linux_host_with_a_gpu();
         record_kernel_log(&mut restricted, (1, String::new()), || (1, String::new()));
         assert!(restricted.dmesg_amdgpu_tail.is_empty());
-        assert_eq!(
-            restricted.probe_failures,
-            vec![KERNEL_LOG_UNREADABLE.to_owned()],
+        assert!(
+            restricted.kernel_log_unreadable,
             "an unreadable kernel log must say so, or it reads as a clean one"
         );
+    }
+
+    /// A log nobody could read must not re-grade the host to `degraded`.
+    ///
+    /// `probe_dmesg_amdgpu` runs on every Linux host, discrete GPUs and
+    /// containers included, while only `check_25_apu_unified_memory` reads
+    /// what it found. `compute_status` turns *any* `probe_failures` entry into
+    /// `degraded`, so recording the unreadable log there re-graded hosts this
+    /// check does not speak for -- including, measurably, a default Docker
+    /// container with a GPU, which is refused the kernel log even as root
+    /// because `CAP_SYSLOG` is dropped and no `journalctl` is installed.
+    ///
+    /// `docs/host-probing.md` declined a `probe_failures` entry for `uname` on
+    /// exactly this reasoning. The status literal is spelled out rather than
+    /// taken from `compute_status`, so this cannot pass by agreeing with
+    /// whatever the code now returns.
+    #[test]
+    fn an_unreadable_kernel_log_does_not_degrade_the_host() {
+        let mut host = linux_host_with_a_gpu();
+        assert_eq!(host.compute_status(), "ok", "baseline");
+
+        record_kernel_log(&mut host, (1, String::new()), || (1, String::new()));
+
+        assert!(host.kernel_log_unreadable);
+        assert!(
+            host.probe_failures.is_empty(),
+            "the unreadable log must not become a probe failure: {:?}",
+            host.probe_failures
+        );
+        assert_eq!(
+            host.compute_status(),
+            "ok",
+            "a host whose kernel log is restricted is not a degraded host"
+        );
+    }
+
+    /// The advice must work for the container, which is already root.
+    ///
+    /// Raising privilege is the fix on a `kernel.dmesg_restrict=1` host and is
+    /// no fix at all inside a container, where the process commonly already
+    /// runs as root and is refused anyway. Telling that user to re-run with
+    /// `sudo` sends them after a permission they hold, so the text has to name
+    /// both ways in. The phrases are literals: built from the constant, this
+    /// would pass for any wording of it, including one that only says `sudo`.
+    #[test]
+    fn the_unreadable_log_advice_covers_the_container_as_well_as_sudo() {
+        assert!(
+            KERNEL_LOG_UNREADABLE.contains("sudo"),
+            "{KERNEL_LOG_UNREADABLE}"
+        );
+        assert!(
+            KERNEL_LOG_UNREADABLE.contains("container"),
+            "the container case is the one sudo cannot answer: {KERNEL_LOG_UNREADABLE}"
+        );
+        assert!(
+            KERNEL_LOG_UNREADABLE.contains("run `dmesg` on the host"),
+            "and it must say what to do there instead: {KERNEL_LOG_UNREADABLE}"
+        );
+    }
+
+    /// `journalctl` exiting 0 with no log in it is not an answer.
+    ///
+    /// On a host with no system journal -- or an unprivileged user who can
+    /// open only their own -- `journalctl -k` exits **0** and prints
+    /// `-- No entries --`. Taking the zero exit as an answer skipped `dmesg`,
+    /// the reader that would have answered, and reported a window that was
+    /// never read as a window that was read and found clean.
+    #[test]
+    fn journalctl_reporting_no_entries_falls_through_to_dmesg() {
+        let svm = "amdgpu: SVM mapping failed, exceeds resident system memory limit";
+
+        // dmesg has the log journalctl could not show.
+        let mut host = linux_host_with_a_gpu();
+        let mut dmesg_ran = false;
+        record_kernel_log(&mut host, (0, "-- No entries --\n".to_owned()), || {
+            dmesg_ran = true;
+            (0, format!("{svm}\n"))
+        });
+        assert!(
+            dmesg_ran,
+            "a journalctl with no entries must not end the read"
+        );
+        assert_eq!(host.dmesg_amdgpu_tail, vec![svm.to_owned()]);
+        assert!(!host.kernel_log_unreadable);
+
+        // And when dmesg is refused too, that is the unreadable case -- not a
+        // clean one, which is what the old zero-exit shortcut reported.
+        let mut refused = linux_host_with_a_gpu();
+        record_kernel_log(&mut refused, (0, "-- No entries --\n".to_owned()), || {
+            (1, String::new())
+        });
+        assert!(
+            refused.kernel_log_unreadable,
+            "no journal and no dmesg means nothing was scanned"
+        );
+
+        // A real line sitting beside journald's own notice is still an answer.
+        let mut mixed = linux_host_with_a_gpu();
+        let mut asked = false;
+        record_kernel_log(&mut mixed, (0, format!("-- Boot 0d9 --\n{svm}\n")), || {
+            asked = true;
+            (0, String::new())
+        });
+        assert!(!asked, "journalctl answered; dmesg must not be asked");
+        assert_eq!(mixed.dmesg_amdgpu_tail, vec![svm.to_owned()]);
     }
 
     /// With both TTM spellings on one command line, the first token wins.

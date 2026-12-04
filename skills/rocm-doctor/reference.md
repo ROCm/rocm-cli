@@ -166,7 +166,7 @@ every machine the id applies to:
 `fix.auto_applicable` flag in a diagnosis. An entry whose class is `print-only`
 prints its plan for the user to run.
 
-## Closed catalog (31 failure modes)
+## Closed catalog (32 failure modes)
 
 The OS column is the platform family the CLI scopes an entry to, and WSL2 is a
 family of its own — not a flavour of `linux`. An entry reaches a WSL host only

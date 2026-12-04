@@ -2994,9 +2994,9 @@ async fn assert_unmeasured_machine_is_told_why(world: &mut E2eWorld) {
             }
             "unified_memory_unreadable" => {
                 assert!(
-                    evidence.contains("no dedicated VRAM"),
-                    "the APU reason has to name the missing dedicated-VRAM pool, or the user \
-                     reads it as a fact about the model: {model:#}"
+                    evidence.contains("shares with the operating system"),
+                    "the APU reason has to say the pool is shared with the operating system, \
+                     or the user reads it as a fact about the model: {model:#}"
                 );
                 assert!(
                     model_field(&model, "fix").is_null(),
@@ -6328,7 +6328,7 @@ async fn assert_cli_settings_and_installs_unchanged(world: &mut E2eWorld) {
 
 /// `gfx_target_version` for gfx1151 (Strix Halo), in the kernel's decimal
 /// encoding: major 11, minor 5, step 1.
-const GFX1151_TARGET_VERSION: u32 = 110_501;
+pub(crate) const GFX1151_TARGET_VERSION: u32 = 110_501;
 
 /// `gfx_target_version` for gfx1100 (Radeon RX 7900 / PRO W7900), a discrete
 /// part that `gfx_is_apu_family` does not match.
@@ -6344,7 +6344,7 @@ const GFX1100_TARGET_VERSION: u32 = 110_000;
 /// too. An assertion that the carve-out is absent could then not tell the two
 /// apart. `"4.5 GiB"` can only have come from this fixture. See
 /// [`carve_out_as_rendered`].
-const CARVE_OUT_BYTES: u64 = 4 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
+pub(crate) const CARVE_OUT_BYTES: u64 = 4 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
 
 /// A 60 GiB aperture, in bytes: a Strix-Halo-shaped `mem_info_gtt_total`. Far
 /// enough from the carve-out that a verdict reached against the wrong one is
@@ -6372,7 +6372,7 @@ const SECOND_CARD_APERTURE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// `vram_total_bytes` is `None` for the host that reports no VRAM telemetry at
 /// all -- the Linux spelling of a Windows APU with no ROCm build, where
 /// `amd-smi` is not installed and nothing else says how much memory the GPU has.
-fn plant_single_gpu_with_memory(
+pub(crate) fn plant_single_gpu_with_memory(
     world: &mut E2eWorld,
     gfx_target_version: u32,
     vram_total_bytes: Option<u64>,
@@ -6773,8 +6773,7 @@ async fn assert_unreadable_shared_pool_claims_no_figure(world: &mut E2eWorld) {
     // `UnifiedMemoryUnreadable` branch really emits; the branch does not use
     // the "...and this host offers {}" template the old guard was written
     // against at all.
-    let said_so = "the figure for the memory pool its engine allocates from could not be read \
-                   here";
+    let said_so = "the figure for that pool could not be read here";
     assert!(
         evidence.iter().any(|line| line.contains(said_so)),
         "the report must say the pool could not be read, in its own words, or everything below \
@@ -7000,7 +6999,7 @@ async fn assert_cpu_only_recipe_is_untouched_by_the_pool(world: &mut E2eWorld) {
     assert!(
         !evidence
             .iter()
-            .any(|line| line.contains("no dedicated VRAM")),
+            .any(|line| line.contains("shares with the operating system")),
         "the report volunteered GPU evidence for a recipe whose engine allocates from system \
          memory: {model:#}"
     );
@@ -7053,9 +7052,11 @@ async fn assert_gguf_estimate_names_its_pool_as_shared(world: &mut E2eWorld) {
     // figures is told which kind of number sits beside them. Both are asserted
     // because a renderer that dropped the note would still set the flag.
     assert!(
-        notes.iter().any(|note| note
-            .contains("the ceiling on a pool it shares with the operating system")
-            && note.contains("how much is free depends on what else is running")),
+        notes
+            .iter()
+            .any(|note| note.contains(
+                "the ceiling on a pool this integrated GPU shares with the operating system"
+            ) && note.contains("how much is free depends on what else is running")),
         "a bare \"fits\" against a shared ceiling reads as \"this much memory is waiting for \
          it\", and nothing here measured how much of the pool is free, so the estimate has to \
          say so: {notes:#?}"
@@ -7111,6 +7112,14 @@ async fn assert_gguf_text_report_names_its_pool_as_shared(world: &mut E2eWorld) 
 /// these scenarios exercise the branch that does size a pair.
 const UNIFIED_MEMORY_RAM_KB: u64 = 128 * 1024 * 1024;
 
+/// Usable RAM for the host that is below the floor the entry will size an
+/// aperture for.
+///
+/// 7 GiB, written as a literal rather than derived from the floor constant:
+/// a value computed from the thing it is pinning would sit below the floor for
+/// every value of that floor, and so could not fail.
+const SMALL_APU_RAM_KB: u64 = 7 * 1024 * 1024;
+
 /// `amdgpu.gttsize` as the fixtures set it, in MiB: 96 GiB.
 ///
 /// Equal to three quarters of [`UNIFIED_MEMORY_RAM_KB`] on purpose, so the
@@ -7146,11 +7155,10 @@ const UNIFIED_MEMORY_CAPPED_PAGES: u64 = 32 * 1024 * PAGES_PER_MIB;
 /// `dmesg_amdgpu_tail` -- which `rocm examine --json` prints and a problem
 /// report carries.
 ///
-/// It would *not* change this scenario's verdict, and this comment used to
-/// claim it would: the SVM phrase list matches neither line, so the detector
-/// still reports no failure and the scenario still passes under that
-/// mutation. These lines hold the filter against a reader, not against the
-/// suite.
+/// It would *not* change this scenario's verdict: the SVM phrase list matches
+/// neither line, so the detector still reports no failure and the scenario
+/// still passes under that mutation. These lines hold the filter against a
+/// reader, not against the suite.
 const KERNEL_LOG_WITHOUT_SVM_FAILURE: &str = "\
 [    3.100000] kvm_amd: SVM: Virtual VMLOAD VMSAVE supported
 [    3.100001] kvm_amd: SVM: LBR virtualization supported
@@ -7184,6 +7192,17 @@ fn kernel_log_with_svm_failure() -> String {
 /// only way to decide what it says is to put a `journalctl` of our own ahead of
 /// the host's.
 fn plant_unified_memory_apu(world: &mut E2eWorld, cmdline: &str, kernel_log: &str) {
+    plant_unified_memory_apu_with_ram(world, cmdline, kernel_log, UNIFIED_MEMORY_RAM_KB);
+}
+
+/// [`plant_unified_memory_apu`] with the planted `MemTotal` chosen by the
+/// caller, for the scenarios that turn on how much RAM the host has.
+fn plant_unified_memory_apu_with_ram(
+    world: &mut E2eWorld,
+    cmdline: &str,
+    kernel_log: &str,
+    ram_kb: u64,
+) {
     plant_single_gpu_with_memory(
         world,
         GFX1151_TARGET_VERSION,
@@ -7197,11 +7216,35 @@ fn plant_unified_memory_apu(world: &mut E2eWorld, cmdline: &str, kernel_log: &st
         .expect("failed to plant /proc/cmdline");
     std::fs::write(
         proc_dir.join("meminfo"),
-        format!("MemTotal:       {UNIFIED_MEMORY_RAM_KB} kB\nMemFree:          524288 kB\n"),
+        format!("MemTotal:       {ram_kb} kB\nMemFree:          524288 kB\n"),
     )
     .expect("failed to plant /proc/meminfo");
 
     plant_fake_journalctl(world, kernel_log);
+}
+
+/// Add a second KFD node carrying a *discrete* target, so `has_discrete_amd`
+/// becomes true beside the integrated node the APU fixture already planted.
+///
+/// A KFD node is all this takes: `has_discrete_amd` is
+/// `gpus.any(is_amd && is_apu == Some(false))`, and `is_apu` is decided from
+/// the target by `gfx_is_apu_family`, which rules gfx1100 discrete (only
+/// gfx1103 and above in that family are APUs). No DRM card and no `amd-smi`
+/// are planted deliberately: this entry reads the two kernel parameters, usable
+/// RAM and the two topology flags, never a memory figure, so adding a second
+/// *card* would only trip the sysfs VRAM fallback's ordinal-ambiguity guard
+/// without changing what this check sees.
+fn plant_second_discrete_kfd_node(world: &E2eWorld) {
+    const DISCRETE_TARGET_VERSION: u32 = 110_000;
+    let node = simulated_host_root(world).join("sys/class/kfd/kfd/topology/nodes/2");
+    std::fs::create_dir_all(&node).expect("failed to create the planted discrete KFD node");
+    std::fs::write(
+        node.join("properties"),
+        format!(
+            "cpu_cores_count 0\nsimd_count 256\ngfx_target_version {DISCRETE_TARGET_VERSION}\n"
+        ),
+    )
+    .expect("failed to write the planted discrete KFD node properties");
 }
 
 /// Put a `journalctl` that prints `kernel_log` ahead of the host's own, in the
@@ -7297,6 +7340,44 @@ async fn apu_with_consistent_memory_limits(world: &mut E2eWorld) {
     );
 }
 
+/// The RAM floor, which no other scenario reaches: the planted host elsewhere
+/// has 128 GiB.
+///
+/// 7 GiB is chosen rather than a token small number. It sits in the upper of
+/// the two bands below the 8 GiB floor -- above the break-even where three
+/// quarters of RAM would still fit under the kernel's ceiling -- so the entry
+/// has a figure it *could* name and declines anyway. A host below the
+/// break-even is declined by arithmetic and would pass this scenario without
+/// the floor existing at all.
+///
+/// Neither parameter is set, which is the state a small APU is actually in.
+#[given("an integrated-GPU machine with too little RAM to be given an aperture")]
+async fn apu_with_too_little_ram(world: &mut E2eWorld) {
+    plant_unified_memory_apu_with_ram(
+        world,
+        "BOOT_IMAGE=/boot/vmlinuz root=UUID=00000000-0000-0000-0000-000000000000 ro quiet splash",
+        KERNEL_LOG_WITHOUT_SVM_FAILURE,
+        SMALL_APU_RAM_KB,
+    );
+}
+
+/// The same inconsistent pair as diagnose-98, on a host that also carries a
+/// discrete AMD card.
+///
+/// The pair is what makes the entry fire, so the scenario is about the one
+/// thing that differs: the two kernel parameters are host-wide and the kernel
+/// log is matched by text, so neither can say which GPU a complaint came from,
+/// and the report has to disclose that rather than attribute it to the APU.
+#[given("an integrated-GPU machine that also carries a discrete AMD card")]
+async fn apu_beside_a_discrete_card(world: &mut E2eWorld) {
+    plant_unified_memory_apu(
+        world,
+        &unified_memory_cmdline(UNIFIED_MEMORY_CAPPED_PAGES),
+        KERNEL_LOG_WITHOUT_SVM_FAILURE,
+    );
+    plant_second_discrete_kfd_node(world);
+}
+
 #[given("an integrated-GPU machine whose kernel log reports an SVM mapping failure")]
 async fn apu_whose_kernel_log_reports_an_svm_failure(world: &mut E2eWorld) {
     // The parameters agree, so the only thing left to carry the finding is the
@@ -7316,6 +7397,7 @@ async fn user_diagnoses_unified_memory(world: &mut E2eWorld) {
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
 }
+
 // ── A device group the machine cannot name ─────────────────────────
 
 /// The remedy a device-permission failure is diagnosed with.
@@ -7457,6 +7539,56 @@ async fn user_diagnoses_device_permission_failure(world: &mut E2eWorld) {
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
+}
+
+#[then("the CLI declines to name an aperture and says the machine is too small")]
+async fn assert_no_aperture_is_offered_below_the_floor(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let evidence = finding_evidence(&finding);
+    // One decimal, and the literal the user sees. `{:.0}` would round a 7.6 GiB
+    // host to "8" next to the 8 GiB floor named in the same sentence.
+    assert!(
+        evidence.contains("reports only 7.0 GiB of usable RAM"),
+        "the refusal has to name the figure it is refusing on, to one decimal: {evidence}"
+    );
+    assert!(
+        evidence.contains("no amdgpu.gttsize is recommended"),
+        "and has to say plainly that no figure is offered: {evidence}"
+    );
+    // The upper band's reason. A host this size could fit the three-quarter
+    // share under the kernel's ceiling, so telling it the arithmetic forbids
+    // one would be untrue -- the margin is why it is declined.
+    assert!(
+        evidence.contains("does fit under that") && evidence.contains("only by"),
+        "a 7 GiB host is declined on margin, not on arithmetic that cannot work: {evidence}"
+    );
+    let fix = &finding["fix"];
+    let commands = fix["commands"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the fix carries no commands: {fix:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        !commands.iter().any(|line| line.contains("amdgpu.gttsize=")),
+        "a plan that declines to size an aperture must not print one to set: {commands:?}"
+    );
+    assert_eq!(
+        fix["needs_reboot"],
+        serde_json::Value::Bool(false),
+        "nothing is being changed, so nothing needs a reboot: {fix:#}"
+    );
+}
+
+#[then("the report says the discrete card may be the one that is complaining")]
+async fn assert_discrete_card_ambiguity_is_disclosed(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let evidence = finding_evidence(&finding);
+    assert!(
+        evidence.contains("may have come from the discrete card"),
+        "the parameters are host-wide and the log is matched by text, so the report must not \
+         pin the complaint on the integrated GPU: {evidence}"
+    );
 }
 
 #[then("the CLI names the page limit as the ceiling that really applies")]
@@ -7616,6 +7748,7 @@ async fn assert_absent_svm_failure_is_qualified(world: &mut E2eWorld) {
          only the second one is true: {verdict}"
     );
 }
+
 #[then("every group named in the remedy exists on the machine")]
 async fn assert_named_groups_exist(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no diagnose output");

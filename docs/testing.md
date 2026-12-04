@@ -7344,13 +7344,35 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   scenario plants the same APU with every VRAM counter taken away and requires a
   verdict against the shared pool rather than that dead end.
 
+  `model-catalog-10` through `-13` plant the same hosts through the same fixture
+  — `plant_single_gpu_with_memory`, with `GFX1151_TARGET_VERSION` and
+  `CARVE_OUT_BYTES` widened to `pub(crate)` for them — because `rocm model` has
+  to reach the same verdict about a machine that `rocm diagnose --model` does.
+  `-12` plants the same host *shape* as `diagnose-91` — an APU with a readable
+  aperture and no VRAM counters at all — at this cluster's own pool size rather
+  than that scenario's. Its presence is what stops the listing's
+  evidence-of-a-GPU test drifting from the one the diagnosis uses: the two
+  commands read that shape of machine and must not disagree about whether its
+  memory was readable.
+
+  All four are `@requires-os:linux` and need no GPU, so their coverage is the
+  ungated Linux lanes, and that is deliberate — the planted root answers every
+  probe, so a lane with real integrated hardware would be reading the same
+  fixture. Do not count the self-hosted `e2e-gpu-strix-ubuntu` lane as the
+  gfx1151 coverage for them: it is not a required check, and its `if:` in
+  `.github/workflows/e2e-selfhosted.yml` excludes `pull_request` and
+  `merge_group` outright, so it never started on the change that added these
+  scenarios and no free runner would have made it. The listing against an APU's
+  own readings is checked by hand instead — section 20 of
+  [manual-testing.md](manual-testing.md).
+
   The other half of ROCMAI-912 is the advice, not the measurement: the
   `fix-25-apu-unified-memory` catalog entry, which reads `amdgpu.gttsize` and
   `ttm.pages_limit` off `/proc/cmdline` and the amdkfd SVM failures out of the
   recent kernel log. `diagnose-98`, `diagnose-99` and `diagnose-100`
   (`@requires-os:linux`; these are Linux kernel parameters) extend the same
   planted gfx1151 host with a `/proc/cmdline`, a `/proc/meminfo` reporting
-  128 GiB, and a `journalctl` of their own on the CLI's `PATH` - the kernel log
+  128 GiB, and a `journalctl` of their own on the CLI's `PATH` — the kernel log
   is obtained by running a command, not by reading a file, so the host-root seam
   cannot supply it. `diagnose-98` plants a `ttm.pages_limit` a third of what
   `amdgpu.gttsize` asks for and requires the smaller ceiling to be named, a
@@ -7362,6 +7384,25 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   `SVM mapping failed, exceeds resident system memory limit` line, requires it
   to be reported as a cause, then removes it and requires the report to say the
   recent log was read rather than that the machine never failed.
+
+  `diagnose-101` and `diagnose-102` cover the two outcomes the trio above
+  cannot, because both turn on a host it does not plant. `diagnose-101` plants
+  7 GiB of usable RAM and neither parameter, and requires the entry to decline
+  to name an aperture: the figure is quoted back to one decimal, no
+  `amdgpu.gttsize=` appears among the commands, and the plan needs no reboot
+  because it changes nothing. 7 GiB rather than a token small number — it sits
+  below the 8 GiB floor but **above** the break-even where three quarters of
+  RAM would still fit under the kernel's own ceiling, so the entry has a figure
+  it could name and declines it on margin. A host below the break-even is
+  refused by arithmetic and would pass the scenario even if the floor did not
+  exist. `diagnose-102` adds a second KFD node carrying a discrete target
+  (gfx1100; only gfx1103 and above in that family are APUs) beside
+  `diagnose-98`'s inconsistent pair, and requires the report to disclose that
+  the complaint may have come from the discrete card. A KFD node is all that
+  takes: `has_discrete_amd` is a scan of the GPU list, and this entry reads the
+  two parameters, usable RAM and the two topology flags rather than any memory
+  figure, so a second *card* would only trip the sysfs VRAM fallback's
+  ordinal-ambiguity guard without changing what the check sees.
 
   The `kvm_amd` boot lines that also contain "SVM" are in every one of those
   planted logs. What they hold is the **line filter** in
@@ -7378,9 +7419,10 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   carries, so a healthy host's report would carry boot noise. The *verdict*
   is unaffected: nothing in the SVM phrase list matches those lines, so
   `an_svm_mapping_failure_is_kept_and_the_virtualisation_lines_are_not` and
-  `diagnose-99` both still pass under that mutation. They pin the phrase gate,
-  not the line filter. An earlier revision of this paragraph said they fail on
-  it; they do not, and a reviewer running the mutation found so.
+  `diagnose-100` both still pass under that mutation. They pin the phrase gate,
+  not the line filter — so a mutation of the line filter alone is not one this
+  suite kills, and the cost of widening it is the boot noise above rather than
+  a failing test.
 
   `an_svm_failure_survives_a_later_flood_of_unrelated_amdgpu_lines`, alongside
   it, pins the other half of that selection: the window keeps at most
@@ -7390,14 +7432,17 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
 
   **No APU runs this entry on real hardware**: no CI lane and no development
   machine has one whose `gttsize` and `pages_limit` are set, so every check of
-  it is simulated. In particular the floor below which no aperture is
-  recommended, and the consistent-but-small pair the entry deliberately does
-  not score, are covered only by the unit tests in
-  [diagnose/linux.rs](../crates/rocm-core/src/diagnose/linux.rs)
-  (`a_host_too_small_to_tune_is_told_so_rather_than_given_a_figure` and
-  `a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so`); the
-  planted e2e host has 128 GiB and an inconsistent pair, so it exercises
-  neither.
+  it is simulated. What remains unit-only is the consistent-but-small pair the
+  entry deliberately does not score, in
+  [diagnose/linux.rs](../crates/rocm-core/src/diagnose/linux.rs)'s
+  `a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so`: it is a
+  *negative* on a host shape no e2e fixture plants, and the e2e hosts carry
+  either 128 GiB or, in `diagnose-101`, no parameters at all. The floor itself
+  is no longer unit-only — `diagnose-101` runs it end to end, alongside
+  `a_host_too_small_to_tune_is_told_so_rather_than_given_a_figure`, and the two
+  bands under the floor stay split between them: the unit test pins both
+  wordings, the scenario pins the upper band, where the refusal is a margin
+  judgement rather than forced arithmetic.
 
 Scenario `diagnose-51` points `HF_ENDPOINT` at a loopback stand-in that counts
 requests, and shows that `rocm diagnose --report --model owner/repo:QUANT` makes
@@ -7429,19 +7474,19 @@ plan to ask again about that path, the path quoted where the platform's shell
 needs it, so the step accepts it bare or quoted). Scenario `diagnose-57` asks the stand-in hub for a quantization that matches
 nothing, and the answer lists the model and the projector, marked as one.
 
-Scenarios `diagnose-56` and `diagnose-101` to `diagnose-103` cover the repository
+Scenarios `diagnose-56` and `diagnose-103` to `diagnose-105` cover the repository
 answer, against a stand-in hub that serves a listing and range requests over the
 same tiny GGUF fixture and counts every connection: a bare `owner/repo` sized at
 the `--context-size` given (`diagnose-56`), one row per quantization smallest
 first with the projector left out, and one header request per quantization —
 the hub's own connection count, which is what shows a header was read per file
-rather than one header's figures repeated (`diagnose-101`); the three differing
+rather than one header's figures repeated (`diagnose-103`); the three differing
 weight figures asserted alongside it show each row is sized from its own file's
 length, which a shared header would also satisfy, so they are not that proof.
 A repository of fifteen quantizations
 whose rows past the cap say why they were not read while the connection count
-shows the requests stopped (`diagnose-102`), and a repository holding only a
-projector, answered from the file list alone (`diagnose-103`). `diagnose-105`
+shows the requests stopped (`diagnose-104`), and a repository holding only a
+projector, answered from the file list alone (`diagnose-105`). `diagnose-107`
 is that last one's sibling and the likelier case in practice: an ordinary
 repository publishing no GGUF at all, which has to say "no GGUF file" rather
 than name projectors it does not have, and likewise reads no header. Its hub is
@@ -7449,7 +7494,7 @@ started without a file body to serve, so a build that did fetch one fails the
 scenario rather than passing on the connection count alone.
 
 Two of the three reasons a row carries no figures are deliberately not covered
-end to end. `TooManyQuantizations` is (`diagnose-102`); `BudgetSpent` and
+end to end. `TooManyQuantizations` is (`diagnose-104`); `BudgetSpent` and
 `HeaderUnreadable` are not, because the stand-in hub serves every file from one
 fixture and has no way to fail or stall one file's header while its siblings
 succeed — injecting that per file is a hub extension this change does not make.
@@ -7463,7 +7508,7 @@ saying why.
 Those five ask in `--json`, and plant no GPU, so on a hosted runner nothing is
 measured, every row of the table reads "not compared", and the two sentences
 only the text report carries — the heading above the table and the plan under
-it — take their other branch. `diagnose-104` is what reaches them.
+it — take their other branch. `diagnose-106` is what reaches them.
 It plants a discrete card with 8 GiB of its own beside the fifteen-quantization
 repository and reads the report as a person does: the heading's denominator has
 to be the twelve the cap let it compare rather than the fifteen rows printed,
@@ -7474,7 +7519,7 @@ reason `diagnose-81` is — the seam the card is planted through re-roots Linux
 paths only — and otherwise ungated, so the blocking mock lane runs it.
 
 ```bash
-cargo xtask e2e -- -n '(diagnose-49|diagnose-5[0-7]|diagnose-10[1-5])'
+cargo xtask e2e -- -n '(diagnose-49|diagnose-5[0-7]|diagnose-10[3-7])'
 ```
 
 ## Doctor Report Preflight

@@ -287,6 +287,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -430,6 +431,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),
@@ -455,6 +457,7 @@ mod tests {
             Some(crate::llm::LlmConfig {
                 base_url: format!("http://127.0.0.1:{}/v1", SERVED_PORT + 7),
                 model: "m".into(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             }),

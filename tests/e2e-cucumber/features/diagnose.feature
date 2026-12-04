@@ -1572,6 +1572,38 @@ Feature: Diagnosing failures and listing fixes
     When that machine's kernel log no longer carries the failure, and the CLI is asked again
     Then the report says only that the recent log was read, not that the machine never failed
 
+  # The floor. Everything above is planted at 128 GiB, so the outcome a small
+  # APU actually gets -- no figure at all -- was reachable only in unit tests
+  # until now, and it is the one a user on an 8 GiB handheld meets first.
+  #
+  # The planted host has 7 GiB: below the 8 GiB floor, but above the break-even
+  # where three quarters of RAM would still fit under the kernel's own ceiling.
+  # That band is the one worth running end to end, because the entry has a
+  # figure it could name and declines it on margin; a host below the break-even
+  # is refused by arithmetic and would pass even if the floor did not exist.
+  # Neither kernel parameter is set, which is the state such a machine ships in.
+  @id:diagnose-apu-too-small-for-an-aperture @requires-os:linux
+  Scenario: diagnose-101 - An integrated GPU with too little RAM is told so instead of being given a figure
+    Given an integrated-GPU machine with too little RAM to be given an aperture
+    When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
+    Then the CLI declines to name an aperture and says the machine is too small
+
+  # A mixed machine. `amdgpu.gttsize` and `ttm.pages_limit` are host-wide and
+  # the kernel log is matched by text, so on a host carrying a discrete AMD card
+  # beside the integrated one nothing the entry reads can say which GPU the
+  # complaint belongs to. The report has to disclose that rather than quietly
+  # attribute it to the APU -- the finding is still worth making, and the
+  # alternative of suppressing it on every mixed machine loses a real diagnosis.
+  #
+  # The parameters disagree exactly as in diagnose-98, so the only difference
+  # between the two scenarios is the second card and the sentence it buys.
+  @id:diagnose-apu-discrete-card-ambiguity-is-disclosed @requires-os:linux
+  Scenario: diagnose-102 - A discrete card beside the integrated one is disclosed as a possible owner of the fault
+    Given an integrated-GPU machine that also carries a discrete AMD card
+    When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
+    Then the CLI names the page limit as the ceiling that really applies
+    And the report says the discrete card may be the one that is complaining
+
   # The question a user who does not know which quantization to pick actually
   # has. A GGUF repository publishes the same model a dozen times over at sizes
   # that differ by a factor of five, and naming one of them is what the CLI used
@@ -1589,7 +1621,7 @@ Feature: Diagnosing failures and listing fixes
   # sizes whether or not a header was fetched per file, which is exactly why the
   # connection count and not the figures is the proof a shortcut would break.
   @id:diagnose-a-bare-repository-answers-for-every-quantization
-  Scenario: diagnose-101 - A repository named without a quantization is answered for every quantization it publishes
+  Scenario: diagnose-103 - A repository named without a quantization is answered for every quantization it publishes
     Given a Hugging Face repository publishing three quantizations and a multimodal projector
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then every quantization is answered in its own right, smallest first, and the projector is not among them
@@ -1614,7 +1646,7 @@ Feature: Diagnosing failures and listing fixes
   # the hub's own refusal from the clock. Said here so that comparing the three
   # reasons against this file does not read as two of them being forgotten.
   @id:diagnose-a-repository-past-the-probe-cap-says-which-were-not-read
-  Scenario: diagnose-102 - A repository with more quantizations than one command reads stops asking and says which it did not read
+  Scenario: diagnose-104 - A repository with more quantizations than one command reads stops asking and says which it did not read
     Given a Hugging Face repository publishing fifteen quantizations
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the quantizations past the cap are reported as not estimated, with the reason
@@ -1627,20 +1659,20 @@ Feature: Diagnosing failures and listing fixes
   # list alone settles it, as diagnose-52 relies on for a projector named
   # exactly.
   @id:diagnose-a-repository-of-only-projectors-has-nothing-to-size
-  Scenario: diagnose-103 - A repository whose only GGUF files are multimodal projectors is told it holds no language model
+  Scenario: diagnose-105 - A repository whose only GGUF files are multimodal projectors is told it holds no language model
     Given a Hugging Face repository that holds only a multimodal projector
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the CLI says the repository holds no language model, and no header was read
 
   # The two sentences a person reads off a repository answer, and the only ones
   # of it a machine never sees: the heading above the table and the plan under
-  # it. diagnose-101 to diagnose-103 ask in `--json`, where no heading is
+  # it. diagnose-103 to diagnose-105 ask in `--json`, where no heading is
   # rendered, and they plant no GPU -- so on a hosted runner nothing is
   # measured, every row reads "not compared", and both sentences take their
   # other branch. Neither was reached by any scenario before this one.
   #
   # So this plants a discrete card with memory of its own, and asks the
-  # fifteen-quantization repository of diagnose-102 in the form a person reads.
+  # fifteen-quantization repository of diagnose-104 in the form a person reads.
   # Both halves of the fixture are load-bearing. The card is what makes the
   # rows comparisons rather than bare requirements, so the heading exists at
   # all; and the cap leaves three of the fifteen unread, which is what makes
@@ -1654,7 +1686,7 @@ Feature: Diagnosing failures and listing fixes
   # card is planted through re-roots Linux paths only. It is otherwise ungated
   # and runs on the blocking mock lane.
   @id:diagnose-a-repository-answer-counts-and-plans-from-what-it-compared @requires-os:linux
-  Scenario: diagnose-104 - A repository answer on a machine with measurable memory counts and plans from what it actually compared
+  Scenario: diagnose-106 - A repository answer on a machine with measurable memory counts and plans from what it actually compared
     Given a Hugging Face repository publishing fifteen quantizations
     And a machine whose only GPU is a discrete card with memory of its own
     When the user asks the CLI whether that repository would run, and reads the report
@@ -1663,7 +1695,7 @@ Feature: Diagnosing failures and listing fixes
 
   # The other kind of nothing, and the likeliest one to meet a real user: an
   # ordinary repository that publishes no GGUF at all, named with
-  # `--model owner/repo` by someone who assumed it held one. diagnose-103 is
+  # `--model owner/repo` by someone who assumed it held one. diagnose-105 is
   # its sibling and covers the projectors-only half of the same branch; this is
   # the half that says "no GGUF file" instead, and the two send a reader
   # somewhere different -- "convert or find a GGUF build" against "this one has
@@ -1671,7 +1703,7 @@ Feature: Diagnosing failures and listing fixes
   #
   # It reads no header either, for the same reason: the file list settles it.
   @id:diagnose-a-repository-with-no-gguf-file-has-nothing-to-size
-  Scenario: diagnose-105 - A repository that publishes no GGUF file at all is told so, rather than told it holds only projectors
+  Scenario: diagnose-107 - A repository that publishes no GGUF file at all is told so, rather than told it holds only projectors
     Given a Hugging Face repository that publishes no GGUF file at all
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the CLI says the repository holds no GGUF file, and no header was read

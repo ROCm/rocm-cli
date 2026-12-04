@@ -43,7 +43,8 @@ use framework::probe_framework;
 // and a reader outside wanting to know *which* line it has must ask
 // `svm_log_kind`, which is the question that has two different answers.
 pub(crate) use host_env::{
-    DMESG_HITS_KEPT, DMESG_LINES_SCANNED, KERNEL_LOG_UNREADABLE, SvmLogKind, svm_log_kind,
+    DMESG_HITS_KEPT, DMESG_LINES_SCANNED, KERNEL_LOG_UNREADABLE, SVM_ALREADY_ALLOCATED,
+    SVM_MAPPING_FAILED, SvmLogKind, svm_log_kind,
 };
 use host_env::{
     probe_container, probe_cpu_linux, probe_cpu_windows, probe_dmesg_amdgpu, probe_env, probe_os,
@@ -513,6 +514,29 @@ pub struct Examination {
 
     // evidence
     pub dmesg_amdgpu_tail: Vec<String>,
+    /// Whether neither `journalctl -k` nor `dmesg` would answer, so
+    /// `dmesg_amdgpu_tail` is empty because nothing was scanned rather than
+    /// because the window was clean.
+    ///
+    /// Its own field rather than a `probe_failures` entry, deliberately.
+    /// `compute_status` turns any `probe_failures` entry into `degraded`, and
+    /// `probe_dmesg_amdgpu` runs on every Linux host while only
+    /// `check_25_apu_unified_memory` reads the result -- so recording it there
+    /// would re-grade a discrete-GPU host, and every default container with a
+    /// GPU, on a fact that says nothing about either. `kernel.dmesg_restrict=1`
+    /// is the Debian/Ubuntu/Fedora default and Docker drops `CAP_SYSLOG`, so
+    /// that is the ordinary container rather than an unlucky one.
+    ///
+    /// [host-probing.md](../../../docs/host-probing.md) declined a
+    /// `probe_failures` entry for `uname` for the same reason: an entry "would
+    /// change `status` to degraded on ... a minimal container, which is a
+    /// bigger change than the pair warrants".
+    ///
+    /// `#[serde(default)]` so `rocm remote doctor` can still read an older
+    /// host's `examine --json`, where the absence of the field is the old
+    /// behaviour: a log nobody said was unreadable.
+    #[serde(default)]
+    pub kernel_log_unreadable: bool,
     pub notes: Vec<String>,
     pub probe_failures: Vec<String>,
 
@@ -589,6 +613,7 @@ impl Default for Examination {
             shm_total_bytes: None,
             shm_available_bytes: None,
             dmesg_amdgpu_tail: Vec::new(),
+            kernel_log_unreadable: false,
             notes: Vec::new(),
             probe_failures: Vec::new(),
             status: "ok".to_owned(),
@@ -850,9 +875,10 @@ mod tests {
             "wsl",
             "cpu_vendor",
             "cpu_model",
-            // CLI addition beyond examine.py, added deliberately: installed
-            // RAM, which is the pool an integrated GPU allocates from and so
-            // what `fix-25-apu-unified-memory`'s advice is sized against.
+            // CLI addition beyond examine.py, added deliberately: usable RAM,
+            // which is the pool an integrated GPU allocates from and so what
+            // `fix-25-apu-unified-memory`'s advice is sized against. Usable,
+            // not installed -- see the field's own doc comment.
             "system_ram_gib",
             "gpus",
             "has_amd_gpu",
@@ -925,6 +951,13 @@ mod tests {
             "shm_total_bytes",
             "shm_available_bytes",
             "dmesg_amdgpu_tail",
+            // CLI addition beyond examine.py, and an intentional contract
+            // change: an empty `dmesg_amdgpu_tail` alone cannot say whether
+            // the window was scanned, and `fix-25-apu-unified-memory` has to
+            // tell "read and clean" from "never read". Kept out of
+            // `probe_failures` so it does not re-grade `status` -- see the
+            // field's own doc comment.
+            "kernel_log_unreadable",
             "notes",
             "probe_failures",
             "status",
