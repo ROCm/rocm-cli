@@ -6790,28 +6790,67 @@ fn plant_unified_memory_apu_with_ram(
     plant_fake_journalctl(world, kernel_log);
 }
 
-/// Add a second KFD node carrying a *discrete* target, so `has_discrete_amd`
-/// becomes true beside the integrated node the APU fixture already planted.
+/// Add a second GPU carrying a *discrete* target, so `has_discrete_amd` becomes
+/// true beside the integrated node the APU fixture already planted.
 ///
-/// A KFD node is all this takes: `has_discrete_amd` is
-/// `gpus.any(is_amd && is_apu == Some(false))`, and `is_apu` is decided from
-/// the target by `gfx_is_apu_family`, which rules gfx1100 discrete (only
-/// gfx1103 and above in that family are APUs). No DRM card and no `amd-smi`
-/// are planted deliberately: this entry reads the two kernel parameters, usable
-/// RAM and the two topology flags, never a memory figure, so adding a second
-/// *card* would only trip the sysfs VRAM fallback's ordinal-ambiguity guard
-/// without changing what this check sees.
+/// **A KFD node on its own is not enough, which is the trap here.**
+/// `has_discrete_amd` is `gpus.any(is_amd && is_apu == Some(false))`, and a
+/// kernel-only entry -- a topology node the PCI scan could not match -- takes
+/// its verdict from [`apu_verdict_from_target`], which never concludes
+/// *discrete* from a target: a target outside the APU family leaves the verdict
+/// as it was, which for a kernel-only entry is `None`. That is deliberate in
+/// the production code (gfx902 / gfx909 are APUs and are not on the family
+/// list), so `Some(false)` can only come from a row that actually says so.
+/// A node alone therefore yields `is_apu == None` and leaves
+/// `has_discrete_amd` false -- the entry fires, the disclosure does not, and
+/// the scenario fails having planted a host that looks right.
+///
+/// So the card is planted the way a real mixed host presents one: an `lspci`
+/// row, which sets `is_apu: Some(false)` from the marketing name, plus a
+/// `location_id` on the node so the membership pass matches the two by PCI
+/// address rather than dropping the row as unexposed. The node keeps the
+/// discrete target, which is what the membership pass then stamps on the
+/// matched row.
+///
+/// No DRM card and no `amd-smi` are planted deliberately: this entry reads the
+/// two kernel parameters, usable RAM and the two topology flags, never a memory
+/// figure, so a second *card* under `/sys/class/drm` would only trip the sysfs
+/// VRAM fallback's ordinal-ambiguity guard without changing what this check
+/// sees. The integrated node carries no `location_id` and so stays a
+/// kernel-only entry, keeping `has_apu` exactly as the other scenarios have it.
 fn plant_second_discrete_kfd_node(world: &E2eWorld) {
     const DISCRETE_TARGET_VERSION: u32 = 110_000;
+    // `pci_dev_id()`: `(bus << 8) | devfn`, so 4352 (0x1100) in domain 0 is
+    // `0000:11:00.0` -- the address the `lspci` row below is given.
+    const DISCRETE_LOCATION_ID: u32 = 4352;
+    const DISCRETE_PCI_ID: &str = "0000:11:00.0";
+
     let node = simulated_host_root(world).join("sys/class/kfd/kfd/topology/nodes/2");
     std::fs::create_dir_all(&node).expect("failed to create the planted discrete KFD node");
     std::fs::write(
         node.join("properties"),
         format!(
-            "cpu_cores_count 0\nsimd_count 256\ngfx_target_version {DISCRETE_TARGET_VERSION}\n"
+            "cpu_cores_count 0\nsimd_count 256\ngfx_target_version {DISCRETE_TARGET_VERSION}\n\
+             domain 0\nlocation_id {DISCRETE_LOCATION_ID}\n"
         ),
     )
     .expect("failed to write the planted discrete KFD node properties");
+
+    // Replaces the empty-bus `lspci` planted by `plant_single_gpu_with_memory`,
+    // which still has to succeed and still has to describe no card but this
+    // one -- the runner's own GPUs must not reach the report. Navi 31 is named
+    // rather than a bare "Device" row because the APU verdict comes off the
+    // name: `classify_amd_marketing_name` matches no APU keyword here and
+    // returns `(no target, false)`, which is the `Some(false)` this needs.
+    rocm_core::fake_executable::write_fake_executable(
+        &shared_pool_bin_dir(world).join("lspci"),
+        format!(
+            "#!/bin/sh\ncat <<'ROCM_E2E_EOF'\n{DISCRETE_PCI_ID} VGA compatible controller \
+             [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX] \
+             [1002:744c]\nROCM_E2E_EOF\n"
+        ),
+    )
+    .expect("failed to write the fake lspci carrying the discrete card");
 }
 
 /// Put a `journalctl` that prints `kernel_log` ahead of the host's own, in the
@@ -6885,6 +6924,21 @@ fn finding_evidence(finding: &serde_json::Value) -> String {
         .filter_map(serde_json::Value::as_str)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The `fix.summary` of a finding, or a panic naming the finding that had none.
+///
+/// Beside [`finding_evidence`] because the two are routinely confused and the
+/// confusion is silent: `evidence` is what was *read* on this host, `summary`
+/// is what the user is *told to do*, and an assertion aimed at the wrong one
+/// simply never matches. Panicking rather than defaulting to `""` is what makes
+/// that visible -- an empty default turns a missing summary into whichever
+/// `contains` assertion happens to run first.
+fn finding_summary(finding: &serde_json::Value) -> String {
+    finding["fix"]["summary"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the finding carries no fix summary: {finding:#}"))
+        .to_owned()
 }
 
 #[given("an integrated-GPU machine whose GTT aperture and TTM page limit disagree with each other")]
@@ -7109,23 +7163,29 @@ async fn user_diagnoses_device_permission_failure(world: &mut E2eWorld) {
 #[then("the CLI declines to name an aperture and says the machine is too small")]
 async fn assert_no_aperture_is_offered_below_the_floor(world: &mut E2eWorld) {
     let finding = unified_memory_finding(world);
-    let evidence = finding_evidence(&finding);
+    // The refusal is the *plan*, so it is read off `fix.summary` and not off
+    // `evidence`. The two are different fields with different jobs: `evidence`
+    // says what was read on this host -- the parameters, the RAM, the kernel
+    // log -- while the summary is what the user is told to do about it, and
+    // "no figure is recommended, here is why" is advice rather than a reading.
+    // Asserting it on `evidence` passed no matter what the entry recommended.
+    let summary = finding_summary(&finding);
     // One decimal, and the literal the user sees. `{:.0}` would round a 7.6 GiB
     // host to "8" next to the 8 GiB floor named in the same sentence.
     assert!(
-        evidence.contains("reports only 7.0 GiB of usable RAM"),
-        "the refusal has to name the figure it is refusing on, to one decimal: {evidence}"
+        summary.contains("reports only 7.0 GiB of usable RAM"),
+        "the refusal has to name the figure it is refusing on, to one decimal: {summary}"
     );
     assert!(
-        evidence.contains("no amdgpu.gttsize is recommended"),
-        "and has to say plainly that no figure is offered: {evidence}"
+        summary.contains("no amdgpu.gttsize is recommended"),
+        "and has to say plainly that no figure is offered: {summary}"
     );
     // The upper band's reason. A host this size could fit the three-quarter
     // share under the kernel's ceiling, so telling it the arithmetic forbids
     // one would be untrue -- the margin is why it is declined.
     assert!(
-        evidence.contains("does fit under that") && evidence.contains("only by"),
-        "a 7 GiB host is declined on margin, not on arithmetic that cannot work: {evidence}"
+        summary.contains("does fit under that") && summary.contains("only by"),
+        "a 7 GiB host is declined on margin, not on arithmetic that cannot work: {summary}"
     );
     let fix = &finding["fix"];
     let commands = fix["commands"]

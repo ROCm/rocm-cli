@@ -7373,14 +7373,30 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   RAM would still fit under the kernel's own ceiling, so the entry has a figure
   it could name and declines it on margin. A host below the break-even is
   refused by arithmetic and would pass the scenario even if the floor did not
-  exist. `diagnose-102` adds a second KFD node carrying a discrete target
+  exist. The refusal is read off the entry's `fix.summary` rather than its
+  `evidence`: the two are different fields with different jobs — `evidence` is
+  what was read on this host, the summary is what the user is told to do about
+  it — and "no figure is recommended, here is why" is advice, so an assertion
+  aimed at `evidence` matches nothing whatever the entry recommended.
+  `diagnose-102` adds a second GPU carrying a discrete target
   (gfx1100; only gfx1103 and above in that family are APUs) beside
   `diagnose-98`'s inconsistent pair, and requires the report to disclose that
-  the complaint may have come from the discrete card. A KFD node is all that
-  takes: `has_discrete_amd` is a scan of the GPU list, and this entry reads the
-  two parameters, usable RAM and the two topology flags rather than any memory
-  figure, so a second *card* would only trip the sysfs VRAM fallback's
-  ordinal-ambiguity guard without changing what the check sees.
+  the complaint may have come from the discrete card. A KFD node on its own is
+  **not** enough, and the way it fails is quiet: `has_discrete_amd` is
+  `gpus.any(is_amd && is_apu == Some(false))`, and a kernel-only entry — a
+  topology node the PCI scan could not match — takes its verdict from
+  `apu_verdict_from_target`, which never concludes *discrete* from a target,
+  because the APU family list is not exhaustive (gfx902 / gfx909 are APUs and
+  are absent from it). A target outside the family therefore leaves the verdict
+  at `None`, not `Some(false)`, so the entry fires while the disclosure stays
+  silent. The fixture plants the card the way a real mixed host presents one:
+  an `lspci` row, which sets `is_apu: Some(false)` from the marketing name,
+  plus a `location_id` on the node so the membership pass matches the two by
+  PCI address instead of dropping the row as unexposed. A second *card* under
+  `/sys/class/drm` is still not planted — this entry reads the two parameters,
+  usable RAM and the two topology flags rather than any memory figure, so one
+  would only trip the sysfs VRAM fallback's ordinal-ambiguity guard without
+  changing what the check sees.
 
   The `kvm_amd` boot lines that also contain "SVM" are in every one of those
   planted logs. What they hold is the **line filter** in
