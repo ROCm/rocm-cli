@@ -1248,17 +1248,7 @@ mod tests {
     /// asserts 0 and so still passes against an empty registry. Keep both.
     #[test]
     fn resolved_args_counts_records_that_are_no_longer_running() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "past-attempts-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("past-attempts");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1307,17 +1297,7 @@ mod tests {
     /// that. Keep the two together.
     #[test]
     fn resolved_args_does_not_refresh_liveness_so_a_stale_running_record_is_missed() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "past-attempts-stale-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("past-attempts-stale");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1349,17 +1329,7 @@ mod tests {
     /// the registry rather than always returning `false`.
     #[test]
     fn resolved_args_reports_a_live_managed_service_at_startup() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1391,17 +1361,7 @@ mod tests {
     /// this is the one that would actually catch that regression.
     #[test]
     fn live_registry_probe_reflects_a_record_written_after_resolved_args_was_built() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "reread-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("reread");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1443,17 +1403,7 @@ mod tests {
     /// record and one with no bound port must not.
     #[test]
     fn live_registry_probe_carries_the_live_managed_instances() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "probe-instances-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("probe-instances");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1500,17 +1450,7 @@ mod tests {
     /// `starting`/`recovering`.
     #[test]
     fn resolved_args_managed_ids_includes_a_starting_record() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "managed-ids-starting-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("managed-ids-starting");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1551,17 +1491,7 @@ mod tests {
     /// via the `running` record.
     #[test]
     fn resolved_args_reports_a_ready_managed_service_at_startup() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-ready-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live-ready");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1587,17 +1517,7 @@ mod tests {
     /// precede, the real snapshot it stands in for.
     #[test]
     fn resolved_args_does_not_count_a_record_with_no_bound_port() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-noport-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live-noport");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1622,17 +1542,7 @@ mod tests {
     /// set `managed_service_is_live` (`apps/rocm/src/main.rs`) uses.
     #[test]
     fn resolved_args_reports_no_live_managed_service_when_none_are_ready_or_running() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-none-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live-none");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1665,17 +1575,7 @@ mod tests {
     /// `is_serving()` exactly, not just the bare status string.
     #[test]
     fn resolved_args_does_not_count_a_running_record_still_in_a_startup_phase() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-phase-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live-phase");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1694,15 +1594,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A private scratch directory under `target/`, matching the convention the
-    /// bench-parent test below already uses (no `tempfile` dev-dependency in
-    /// this crate). Named per test so parallel tests cannot collide.
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("{name}-{}", crate::test_support::unique_suffix()));
-        std::fs::remove_dir_all(&dir).ok();
-        dir
+    /// A private scratch directory, removed when the test ends.
+    fn scratch_dir(name: &str) -> crate::test_support::TestRoot {
+        crate::test_support::TestRoot::new(name)
     }
 
     #[test]
@@ -1900,15 +1794,11 @@ mod tests {
 
     #[test]
     fn ensure_bench_csv_parent_creates_explicit_output_directory() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("bench-parent-test-{}", std::process::id()));
+        let root = crate::test_support::TestRoot::new("bench-parent-test");
         let csv = root.join("nested").join("results.csv");
 
         ensure_bench_csv_parent(&csv).unwrap();
         assert!(csv.parent().unwrap().is_dir());
-
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -1140,22 +1140,8 @@ mod tests {
     // (`pin_device_in_rc_file`), so its append can run against a temp path with an
     // injected consent verdict.
 
-    /// A unique scratch path under the workspace's test-artifact dir, following
-    /// the convention in `lib.rs`'s tests (no `tempfile` dev-dependency here).
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("core")
-            .join(format!(
-                "fix-{name}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-        std::fs::create_dir_all(&dir).expect("failed to create scratch dir");
-        dir
+    fn scratch_dir(name: &str) -> crate::test_support::TestRoot {
+        crate::test_support::TestRoot::new(&format!("fix-{name}"))
     }
 
     fn pinning_opts() -> FixOptions {
@@ -2672,7 +2658,8 @@ mod tests {
 
     #[test]
     fn declining_consent_returns_5_and_writes_nothing() {
-        let rc = scratch_dir("declined").join(".bashrc");
+        let root = scratch_dir("declined");
+        let rc = root.join(".bashrc");
         std::fs::write(&rc, "# existing\n").expect("seed rc file");
 
         let code = pin_device_in_rc_file(&rc, 1, &pinning_opts(), || false);
@@ -2688,7 +2675,8 @@ mod tests {
 
     #[test]
     fn dry_run_returns_0_and_writes_nothing_even_with_consent() {
-        let rc = scratch_dir("dryrun").join(".bashrc");
+        let root = scratch_dir("dryrun");
+        let rc = root.join(".bashrc");
         std::fs::write(&rc, "# existing\n").expect("seed rc file");
         let opts = FixOptions {
             dry_run: true,
@@ -2711,7 +2699,8 @@ mod tests {
 
     #[test]
     fn granting_consent_appends_the_export_and_returns_0() {
-        let rc = scratch_dir("granted").join(".bashrc");
+        let root = scratch_dir("granted");
+        let rc = root.join(".bashrc");
         std::fs::write(&rc, "# existing\n").expect("seed rc file");
 
         let code = pin_device_in_rc_file(&rc, 3, &pinning_opts(), || true);
@@ -2731,7 +2720,8 @@ mod tests {
 
     #[test]
     fn an_rc_file_that_already_pins_a_device_is_left_alone() {
-        let rc = scratch_dir("already-pinned").join(".bashrc");
+        let root = scratch_dir("already-pinned");
+        let rc = root.join(".bashrc");
         let original = "export HIP_VISIBLE_DEVICES=0\n";
         std::fs::write(&rc, original).expect("seed rc file");
 

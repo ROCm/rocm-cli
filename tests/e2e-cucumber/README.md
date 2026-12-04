@@ -269,9 +269,8 @@ no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow
 consolidates its own platforms: `ci.yml`'s `e2e-report` the mock platform,
 `e2e-selfhosted.yml`'s `e2e-report` the self-hosted platforms, and
 `nightly.yml`'s `e2e-report-nightly` the nightly lanes below. `e2e-wsl` runs the suite in an
-Ubuntu distro under WSL2 on the Strix Halo box, so it is the only lane that
-exercises `@requires-wsl` scenarios; `@requires-bare-metal` scenarios resolve to
-skip there.
+Ubuntu distro under WSL2 on the Strix Halo box, so `@requires-wsl` scenarios are
+eligible there and `@requires-bare-metal` scenarios resolve to skip.
 
 The nightly workflow runs the Strix Halo hardware from the
 table above as non-blocking lanes (`e2e-gpu-nightly-strix`,

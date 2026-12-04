@@ -205,22 +205,22 @@ jobs:
   # commit has a run of its own, and a dispatch from a branch without one simply
   # ends skipped. The lane runs the queue's release channel once: no
   # `sdk_version` n-1/n-2 legs, unlike the Strix lanes on a release-branch push.
-  # A run the queue does
-  # not take (too many going, or the nightly's window) fails this job, with the
-  # queue's reason, rather than passing: a missing report is never green.
+  # A run the queue does not take (too many going, no healthy worker, or any
+  # other reason it gives) fails this job, with the queue's reason, rather than
+  # passing: a missing report is never green.
   e2e-gpu-queue:
     name: E2E tests (MI325X, queue)
     runs-on: ubuntu-24.04 # one LTS: only calls the GitHub API and copies files
-    # The queue run's own limit is 286 min; the dispatch and the download add
-    # 10 min: 296. A GitHub-hosted job ends at 360 min whatever is set here.
-    timeout-minutes: 296
+    # The queue run's own limit is 341 min; the dispatch and the download add
+    # 10 min: 351. A GitHub-hosted job ends at 360 min whatever is set here.
+    timeout-minutes: 351
     needs: [changes]
     permissions:
       actions: write
-    # Set when this job skipped itself on purpose (the queue refused for the
-    # nightly window, the lane is switched off, or the branch moved on): a skip,
-    # not a failure. On a pull request the gfx942 check in `e2e-report` still
-    # fails then: a skipped lane is never a pass.
+    # Set when this job skipped itself on purpose (the lane is switched off, this
+    # branch adds queue-pr-run.yml, or the branch moved on): a skip, not a
+    # failure. On a pull request the gfx942 check in `e2e-report` still fails
+    # then: a skipped lane is never a pass. A refusal by the queue is never a skip.
     outputs:
       skipped: ${{ steps.queue.outputs.skipped }}
     # No `always()`: a job that keeps its condition true through a cancellation
@@ -368,16 +368,8 @@ jobs:
           mkdir -p queue-results report
           gh run download "$run_id" --name queue-pr-run-results --dir queue-results ||
             echo "::warning::the queue run published no results"
-          # The nightly's window is by design, not a fault: the lane is skipped
-          # for this push, said in the summary, and the job ends green with no
-          # report, which the consolidated report reads as skipped. Any other
-          # refusal stays red.
-          if [ -f queue-results/refused.txt ] && [[ "$(head -n 1 queue-results/refused.txt)" == nightly:* ]]; then
-            echo "skipped=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::the queue lane does not run for this push: the nightly window"
-            echo "The queue lane will not run for this push: the queue side keeps its GPUs for the nightly while the nightly's window lasts. Re-run this job once the window has passed." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          # Every refusal fails the job, whatever its reason: a lane the queue did
+          # not take is never a silent green.
           if [ -f queue-results/refused.txt ]; then
             echo "::error::the queue did not take the run: $(head -n 1 queue-results/refused.txt)"
             echo "The queue did not take the run: $(head -n 1 queue-results/refused.txt)" >> "$GITHUB_STEP_SUMMARY"
@@ -1013,6 +1005,8 @@ jobs:
   # are not needed for WSL coverage. Same suite as every other platform —
   # scenarios the host cannot satisfy resolve to skip from the capability
   # probe, so nothing is filtered out here.
+  # This host is a WSL host, so the @requires-wsl scenarios whose other needs it
+  # meets run here; nightly.yml's e2e-wsl-nightly runs them too.
   e2e-wsl:
     name: E2E tests (Strix Halo, WSL2, ${{ matrix.sdk_version }})
     # 120min: like the native pool lanes, every job here is cold (fresh distro,
@@ -1324,9 +1318,10 @@ jobs:
       # job (`rocm install driver`), and the @requires-wsl driver scenarios
       # assert on the plan it produces. A lane that pre-installed ROCDXG would
       # hand those scenarios a host that is already in the state the command
-      # under test exists to reach. Leaving the distro bare costs no coverage
-      # today: @requires-gpu scenarios already resolve to skip here, since
-      # `rocm-smi` is absent too (see the GPU preflight below). If this lane
+      # under test exists to reach. The price is that @requires-gpu scenarios
+      # skip here: under WSL the probe also needs `rocm examine` to report
+      # `wsl_rocdxg_ready`, which a bare distro never does (`host_has_usable_gpu`
+      # in tests/e2e-cucumber/src/capability.rs). If this lane
       # ever needs a real GPU, provision it through the CLI as a separate,
       # explicitly-not-under-test step rather than restoring the old script,
       # and flip the job's E2E_EXPECT_GPU to "1".
@@ -1738,9 +1733,6 @@ jobs:
             [ -n "$job" ] || continue
             result=$(jq -r --arg job "$job" '.[$job].result // "absent"' <<<"$NEEDS")
             [ "$result" = skipped ] && continue
-            # A lane that said it skipped itself on purpose (the queue's nightly
-            # window) uploads nothing and is not missing.
-            [ "$(jq -r --arg job "$job" '.[$job].outputs.skipped // ""' <<<"$NEEDS")" = true ] && continue
             IFS=',' read -ra wanted <<<"$artifacts"
             for artifact in "${wanted[@]}"; do
               if ! grep -qxF "$artifact" <<<"$uploaded"; then

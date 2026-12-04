@@ -2676,21 +2676,7 @@ jobs:
 
         let needs: serde_json::Map<String, serde_json::Value> = results
             .iter()
-            .map(|(job, result)| {
-                // "success+skipped": a lane that skipped itself on purpose says
-                // so in its job outputs.
-                let (result, skipped) = result
-                    .split_once('+')
-                    .map_or((*result, ""), |(r, o)| (r, o));
-                let mut outputs = serde_json::Map::new();
-                if !skipped.is_empty() {
-                    outputs.insert("skipped".to_owned(), "true".into());
-                }
-                (
-                    (*job).to_owned(),
-                    serde_json::json!({ "result": result, "outputs": outputs }),
-                )
-            })
+            .map(|(job, result)| ((*job).to_owned(), serde_json::json!({ "result": result })))
             .collect();
         let path = format!(
             "{}:{}",
@@ -2799,16 +2785,6 @@ jobs:
         assert_eq!(
             code, 1,
             "a missing report fails whatever the needs result:\n{log}"
-        );
-
-        // A gate that skipped itself for the nightly window ends green with no
-        // report, and is not missing; the same lane without that output is.
-        let mut self_skipped = all("success");
-        self_skipped[victim_at].1 = "success+skipped";
-        let (code, log, _) = run_report_check(&step, &self_skipped, Some(&without_victim));
-        assert_eq!(
-            code, 0,
-            "a lane that skipped itself on purpose is not missing:\n{log}"
         );
 
         let mut skipped = all("success");
@@ -12742,17 +12718,9 @@ permissions:
             gate.contains("gh workflow run queue-pr-run.yml --ref main -f \"branch=${HEAD_REF}\""),
             "the gate must dispatch queue-pr-run.yml on main with the PR's branch"
         );
-        // The nightly window is a skip, not a failure: only that refusal ends
-        // green, and it says so in an output the report check reads.
-        assert!(
-            gate.contains("== nightly:* ]]")
-                && gate.contains("skipped=true")
-                && gate.contains("Re-run this job once the window has passed"),
-            "a nightly-window refusal must end the gate green with a skip note"
-        );
         assert!(
             gate.contains("outputs:\n      skipped: ${{ steps.queue.outputs.skipped }}"),
-            "the gate must expose `skipped` for the missing-report check"
+            "the gate must expose `skipped` for the gfx942 check in gfx942-gate.sh"
         );
         // Only a pull request from this repository: a fork cannot dispatch.
         for needed in [
@@ -12811,6 +12779,28 @@ permissions:
             !script.iter().any(|line| line.contains("${{")),
             "no expression may sit inside the gate's script"
         );
+        // The gate's own skips (the switch is off, the branch moved on, the branch
+        // adds the workflow) come before it dispatches anything: no line after the dispatch writes
+        // `skipped=true` or is a bare `exit 0`. That a refusal ends red whatever
+        // its reason is pinned by running the script, in
+        // `queue_gate_script_fails_on_every_refusal_the_nightly_included`.
+        let code: Vec<&str> = script
+            .iter()
+            .map(|line| strip_comment(line))
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
+        let dispatch_at = code
+            .iter()
+            .position(|line| line.contains("gh workflow run queue-pr-run.yml"))
+            .expect("the gate's script dispatches queue-pr-run.yml");
+        let late: Vec<&&str> = code[dispatch_at..]
+            .iter()
+            .filter(|line| line.contains("skipped=true") || line.trim() == "exit 0")
+            .collect();
+        assert!(
+            late.is_empty(),
+            "no `skipped=true` or bare `exit 0` may follow the gate's dispatch: {late:?}"
+        );
         assert!(
             gate.contains("=~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"),
             "the branch name must be checked before it is passed on"
@@ -12832,12 +12822,10 @@ permissions:
     }
 
     /// The queue side's half of the gate's contract, as the gate reads it: the
-    /// first line of `refused.txt` starts with this when the queue refused for
-    /// the nightly's window, and the MI325X lane's release report sits at this
-    /// path of the `queue-pr-run-results` artifact. The queue side is not in this
-    /// repository: these are the gate's half, shared by the script check, the
+    /// MI325X lane's release report sits at this path of the
+    /// `queue-pr-run-results` artifact. The queue side is not in this
+    /// repository: this is the gate's half, shared by the script check, the
     /// mock runs and the doc check below so none can drift alone.
-    const QUEUE_NIGHTLY_REFUSAL: &str = "nightly:";
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
     /// The lane the queue side ran pull requests on before it moved to mi325x: the
     /// gate still reads it, so either order of the two deployments works. Only the
@@ -13230,26 +13218,32 @@ esac
 
     #[test]
     #[cfg(unix)]
-    fn queue_gate_script_skips_only_for_the_nightly_window() {
+    fn queue_gate_script_fails_on_every_refusal_the_nightly_included() {
         if !jq_available() {
             return;
         }
-        let nightly = format!("{QUEUE_NIGHTLY_REFUSAL} the nightly's GPUs are reserved\n");
-        let window = run_gate_script(&Gate {
+        // A refusal naming the nightly is red, with the queue's reason, like any
+        // other: the queue side refused that way for the nightly's hours before it
+        // dropped its window, and the gate used to end green on it.
+        let nightly = run_gate_script(&Gate {
             conclusion: "failure",
-            results: Some(vec![("refused.txt", nightly.as_str())]),
+            results: Some(vec![(
+                "refused.txt",
+                "nightly: the nightly's GPUs are reserved\n",
+            )]),
             ..Gate::default()
         });
-        assert_eq!(window.code, 0, "{}", window.log);
-        assert!(window.output.contains("skipped=true"), "{}", window.output);
+        assert_eq!(nightly.code, 1, "{}", nightly.log);
+        assert!(!nightly.output.contains("skipped"), "{}", nightly.output);
         assert!(
-            window.summary.contains("window has passed"),
+            nightly
+                .summary
+                .contains("nightly: the nightly's GPUs are reserved"),
             "{}",
-            window.summary
+            nightly.summary
         );
-        assert!(window.report.is_empty());
-        // Any other refusal stays red, with the queue's reason, and is no skip.
-        // Only the first line counts: `nightly:` later in the file is not a window.
+        assert!(nightly.report.is_empty());
+        // Every other refusal reason is red too, whatever a later line says.
         let capacity = run_gate_script(&Gate {
             conclusion: "failure",
             results: Some(vec![(
@@ -13269,6 +13263,26 @@ esac
             capacity.summary.contains("capacity: too many runs"),
             "{}",
             capacity.summary
+        );
+        // Only the first line is the reason: the gate shows nothing after it.
+        assert!(
+            !capacity.log.contains("not this line") && !capacity.summary.contains("not this line"),
+            "{}\n{}",
+            capacity.log,
+            capacity.summary
+        );
+        // A reason the gate names nowhere is red the same way: no reason is a skip.
+        let unnamed = run_gate_script(&Gate {
+            conclusion: "failure",
+            results: Some(vec![("refused.txt", "maintenance: back at 06:00\n")]),
+            ..Gate::default()
+        });
+        assert_eq!(unnamed.code, 1, "{}", unnamed.log);
+        assert!(!unnamed.output.contains("skipped"), "{}", unnamed.output);
+        assert!(
+            unnamed.summary.contains("maintenance: back at 06:00"),
+            "{}",
+            unnamed.summary
         );
     }
 
@@ -13611,15 +13625,12 @@ esac
 
     /// The gate's half of the queue contract is in the script and in the doc
     /// that tells the queue side's owners what the gate reads: the mock runs above
-    /// use the same constants, so a changed prefix or path moves all four.
+    /// use the same report path, so a changed path moves the script check, the mock
+    /// runs and the doc check together.
     #[test]
     fn queue_gate_contract_with_the_queue_side_is_in_the_script_and_the_doc() {
         let text = read_workflow("e2e-selfhosted.yml");
         let gate = without_comments(job_block(&text, "e2e-gpu-queue"));
-        assert!(
-            gate.contains(&format!("== {QUEUE_NIGHTLY_REFUSAL}*")),
-            "the gate must read the nightly refusal by its `{QUEUE_NIGHTLY_REFUSAL}` prefix"
-        );
         assert!(
             gate.contains("queue-results/refused.txt")
                 && gate.contains(&format!(
@@ -13633,7 +13644,7 @@ esac
                 .join("../docs/nightly-on-the-queue.md"),
         )
         .expect("read docs/nightly-on-the-queue.md");
-        for needle in [QUEUE_NIGHTLY_REFUSAL, QUEUE_REPORT_PATH, "refused.txt"] {
+        for needle in [QUEUE_REPORT_PATH, "refused.txt"] {
             assert!(
                 doc.contains(needle),
                 "docs/nightly-on-the-queue.md must state the queue contract: `{needle}`"
@@ -14202,7 +14213,7 @@ esac
         let (nightly_wait, nightly_run) = queue_run_limits(&flat);
         for (file, wait_secs, run_secs) in [
             ("queue-run.yml", nightly_wait, nightly_run),
-            ("queue-pr-run.yml", 45 * 60, 75 * 60),
+            ("queue-pr-run.yml", 100 * 60, 75 * 60),
         ] {
             let bound_secs = publish_bound_secs(wait_secs, run_secs);
             let follow_secs = publish_follow_secs(wait_secs, run_secs);
@@ -14245,8 +14256,8 @@ esac
             run_timeouts.push(timeout);
         }
         assert!(
-            flat.contains("lane that waits at most 45 minutes to be started and runs at most 75"),
-            "the doc must give a pull request's lane limits, 45 and 75 min, which the bound above uses"
+            flat.contains("lane that waits at most 100 minutes to be started and runs at most 75"),
+            "the doc must give a pull request's lane limits, 100 and 75 min, which the bound above uses"
         );
         let selfhosted = read_workflow("e2e-selfhosted.yml");
         let gate = job_timeout_minutes(job_block(&selfhosted, "e2e-gpu-queue"));
