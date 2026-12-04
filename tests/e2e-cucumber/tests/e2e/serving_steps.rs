@@ -801,7 +801,12 @@ async fn arm_startup_exit_stand_in(world: &mut E2eWorld) {
 
 #[when("the user serves a model with that engine under a real terminal")]
 async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
-    let mut session = TuiSession::spawn(
+    // No backtrace under the error. CI sets `RUST_BACKTRACE`, and `rocm` prints
+    // `Error: {e:?}`, so the failure is followed by one row per stack frame on a
+    // 24-row screen: the failure's own first row scrolls off by however many
+    // frames the build happens to keep (a frame inlined away or not decides it),
+    // and the assertions below read that row. What they check is the message.
+    let mut session = TuiSession::spawn_with_env(
         world,
         &[
             "serve",
@@ -811,6 +816,7 @@ async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
             "--env-id",
             "e2e-startup-exit",
         ],
+        &[("RUST_BACKTRACE", "0")],
     )
     .unwrap_or_else(|e| panic!("failed to spawn `rocm serve` under a pty: {e}"));
     let code = session

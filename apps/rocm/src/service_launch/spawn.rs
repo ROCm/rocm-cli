@@ -973,6 +973,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(windows))]
     fn vllm_resolve() -> ResolveModelResponse {
         ResolveModelResponse {
             canonical_model_id: "qwen-canonical".to_owned(),
