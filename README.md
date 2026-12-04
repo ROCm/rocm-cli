@@ -90,7 +90,11 @@ different goal.
    [Driver installation](#driver-installation) and
    [Configure ROCm and serve a model](#configure-rocm-and-serve-a-model)). A
    step that needs a manual workaround is a gap in the tool, not homework for
-   the user.
+   the user. How long the [Quickstart](#quickstart) takes on a clean Strix
+   Halo machine, on Ubuntu and on Windows, is measured every week and
+   published on the
+   [Install to first token](https://github.com/ROCm/rocm-cli/wiki/Install-to-First-Token)
+   wiki page, which also lists the platforms not measured yet.
 2. **Every AMD GPU, with an honest answer.** We aim to support the whole AMD
    line: Instinct accelerators in the datacenter, Radeon cards on the desk,
    and Ryzen AI APUs such as Strix Halo in laptops and mini-PCs, on Linux,
