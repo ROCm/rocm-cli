@@ -3586,6 +3586,20 @@ runs the two installs for real on the `@nightly @requires-gpu` Lemonade lanes
 `ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION`, compiled only into the
 `rocm/e2e-test-hooks` build.
 
+### SDK install on a host with no visible GPU
+
+`runtime-install-sdk-without-gpu-names-cause` (runtime-34 in
+[runtime_setup.feature](../tests/e2e-cucumber/features/runtime_setup.feature))
+runs `rocm install sdk --dry-run` with no `--family` on the GPU-less mock job
+(`@requires-no-gpu @requires-os:linux`). It requires the refusal to say that no
+GPU was detected, to name `Likely cause:` and `rocm diagnose` before `Recognized
+families:`, and then runs `rocm diagnose` to require a ranked cause, so the
+command the refusal names finds what it could only guess at. The message is
+built by `unresolved_family_message` in
+[family.rs](../apps/rocm/src/therock/family.rs); its WSL and Windows cause lines
+are covered by the unit test
+`no_detected_gpu_message_names_cause_and_diagnose_before_families` only.
+
 vLLM endpoint-key coverage: `VLLM_API_KEY` on its own makes vLLM check the key
 only under a fixed set of path prefixes (`/v1` and a few others), while the
 server also answers routes such as `/invocations`, `/tokenize` and `/metrics`.

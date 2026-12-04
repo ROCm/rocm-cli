@@ -760,3 +760,26 @@ Feature: Runtime configuration
     When the user installs the Lemonade engine
     Then the install reuses Lemonade's pinned backend without trying the alignment again
     And the user is told the alignment failed and how to try it again
+
+  # ROCMAI-783. On a host where no AMD GPU is visible, a plain `rocm install
+  # sdk` used to open with "Re-run with an explicit package family" and 17
+  # family names, and only a second failure, after the user had picked one,
+  # showed the real cause. The first failure now says that no GPU was detected,
+  # names the likely cause, and points at `rocm diagnose` before it offers any
+  # family.
+  #
+  # The refusal names `rocm diagnose` as the way to find the cause, so the
+  # scenario also runs it and requires a ranked cause: a pointer to a command
+  # that found nothing would not clear what printed it. No `--family` is passed,
+  # so the refusal comes from host detection. `@requires-no-gpu` because a
+  # runner with a GPU resolves a family and never reaches it, and
+  # `@requires-os:linux` because the likely-cause line and `rocm diagnose`'s
+  # ranking are the Linux ones. The WSL and Windows cause lines are covered by
+  # `no_detected_gpu_message_names_cause_and_diagnose_before_families` in
+  # apps/rocm/src/therock/family.rs only.
+  @id:runtime-install-sdk-without-gpu-names-cause @requires-no-gpu @requires-os:linux
+  Scenario: runtime-34 - An SDK install on a host with no visible GPU says why and points at diagnose
+    When the user installs the SDK without naming a package family
+    Then the install is refused because no AMD GPU was detected
+    And the refusal names the likely cause and `rocm diagnose` before any package family
+    And running `rocm diagnose` reports a ranked cause
