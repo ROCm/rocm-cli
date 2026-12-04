@@ -113,6 +113,21 @@ async fn user_asks_version(world: &mut E2eWorld) {
     );
 }
 
+#[when("the user asks the CLI and the supervisor for their versions")]
+async fn user_asks_cli_and_supervisor_version(world: &mut E2eWorld) {
+    let cli = crate::run_rocm(world, &["--version"]).0;
+    let mut command = std::process::Command::new(crate::rocmd_binary());
+    command.arg("--version");
+    world.isolate_cmd(&mut command);
+    let supervisor = command.output().expect("failed to run rocmd --version");
+    assert!(
+        supervisor.status.success(),
+        "rocmd --version failed: {supervisor:?}"
+    );
+    world.cli_output = Some(cli);
+    world.cli_other_output = Some(String::from_utf8_lossy(&supervisor.stdout).into_owned());
+}
+
 #[when("the user lists available engines")]
 async fn user_lists_engines(world: &mut E2eWorld) {
     let (stdout, _, _) = crate::run_rocm(world, &["engines", "list"]);
@@ -146,7 +161,7 @@ async fn user_previews_driver_install_plan(world: &mut E2eWorld) {
 /// The leading version `rocm version` must print for a resolved `reference`,
 /// derived here from the ref alone rather than read back from the binary, so a
 /// build that reports the wrong version for its ref fails instead of agreeing
-/// with itself. Mirrors `release_version` in `apps/rocm/build.rs`: an exact
+/// with itself. Mirrors `release_version` in `build-support/version.rs`: an exact
 /// `vX.Y.Z` tag, with an optional non-empty pre-release (`-rc.1`) or build
 /// (`+meta`) suffix of ASCII letters, digits, `.`, `-` and `+`, and at most 64
 /// characters after the `v` (`RELEASE_TAG_PATTERN` and
@@ -207,11 +222,15 @@ async fn assert_version_returned(world: &mut E2eWorld) {
         .and_then(|value| value.strip_suffix(')'))
         .and_then(|value| value.split_once(" ("))
         .and_then(|(version, rest)| {
-            rest.split_once(", ")
-                .map(|(reference, hash)| (version, reference, hash))
+            rest.split_once(", commit ")
+                .and_then(|(labelled_ref, hash)| {
+                    labelled_ref
+                        .split_once(' ')
+                        .map(|(kind, reference)| (version, kind, reference, hash))
+                })
         });
-    let Some((version, reference, hash)) = parsed else {
-        panic!("expected 'rocm-cli <version> (<ref>, <hash>)': {output}");
+    let Some((version, kind, reference, hash)) = parsed else {
+        panic!("expected 'rocm-cli <version> (<kind> <ref>, commit <hash>)': {output}");
     };
     assert!(!version.is_empty(), "version is empty: {output}");
     assert!(!reference.is_empty(), "version ref is empty: {output}");
@@ -227,6 +246,17 @@ async fn assert_version_returned(world: &mut E2eWorld) {
         version,
         expected_leading_version(reference),
         "the leading version does not follow from the ref: {output}"
+    );
+    // Each name in the string is labelled with what it is: a release version
+    // reads `tag`, any other resolved ref `branch`.
+    let expected_kind = if expected_leading_version(reference) == "0.0.0-dev" {
+        "branch"
+    } else {
+        "tag"
+    };
+    assert_eq!(
+        kind, expected_kind,
+        "the ref {reference:?} is labelled {kind:?}: {output}"
     );
 
     // `rocm version`'s own two lines beyond the build string. Both are printed
@@ -244,6 +274,24 @@ async fn assert_version_returned(world: &mut E2eWorld) {
             .lines()
             .any(|line| line.starts_with("GPU driver:")),
         "`rocm version` did not report the GPU driver line:\n{version_output}"
+    );
+}
+
+#[then("the supervisor reports the version string the CLI reports")]
+async fn assert_supervisor_version_matches_cli(world: &mut E2eWorld) {
+    let cli = world.cli_output.as_ref().expect("no CLI version was read");
+    let supervisor = world
+        .cli_other_output
+        .as_ref()
+        .expect("no supervisor version was read");
+    let cli_version = cli
+        .trim()
+        .strip_prefix("rocm-cli ")
+        .unwrap_or_else(|| panic!("unexpected `rocm --version` output: {cli}"));
+    assert_eq!(
+        supervisor.trim().strip_prefix("rocmd "),
+        Some(cli_version),
+        "rocmd --version does not report the CLI's version `{cli_version}`: {supervisor}"
     );
 }
 

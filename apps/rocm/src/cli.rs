@@ -335,8 +335,9 @@ pub(crate) enum Command {
     /// Print the rocm-cli version, release tag or branch, and commit hash,
     /// plus the ROCm SDK and GPU driver this machine would use.
     ///
-    /// A release tag `vX.Y.Z` is shown as `X.Y.Z (vX.Y.Z, <hash>)`. A build
-    /// from `main` is shown as `0.0.0-dev (main, <hash>)`.
+    /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
+    /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
+    /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {
@@ -915,11 +916,11 @@ mod tests {
     }
 
     /// `cli_version_string` is `ROCM_CLI_VERSION`, the one string
-    /// `format_cli_version` in `build.rs` embeds, clap's `-V`/`--version` is
+    /// `format_cli_version` in `build-support/version.rs` embeds, clap's `-V`/`--version` is
     /// that same string, and `cli_version_number` leads it. This does not run
     /// the binary: `@id:examine-version` compares the printed `rocm version`
     /// and `-V`/`--version` lines. Tag, `main`, and unknown shapes are the
-    /// `format_cli_version_*` tests in `build.rs`; this checks only the shape
+    /// `format_cli_version_*` tests in `build-support/version.rs`; this checks only the shape
     /// of the ref this checkout resolved, which is never a release tag in CI.
     #[test]
     fn version_surfaces_share_one_build_script_string() {
@@ -933,7 +934,17 @@ mod tests {
             Some(full.as_str()),
             "-V/--version must print the same string as `rocm version`"
         );
-        assert_eq!(full, format!("{number} ({reference}, {hash})"));
+        let kind = if reference == "unknown" {
+            "ref"
+        } else if reference.strip_prefix('v') == Some(number.as_str()) {
+            "tag"
+        } else {
+            "branch"
+        };
+        assert_eq!(
+            full,
+            format!("{number} ({kind} {reference}, commit {hash})")
+        );
         // A resolved ref whose text is not `v` plus the leading version is not
         // a release tag. `main`, a feature branch, and a name such as `vllm`
         // all land here, and none of them may report the workspace package

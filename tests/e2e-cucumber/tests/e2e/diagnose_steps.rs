@@ -5576,10 +5576,13 @@ async fn report_names_the_rocm_version_leading_version(world: &mut E2eWorld) {
         .strip_prefix("rocm-cli ")
         .and_then(|rest| rest.split_once(" ("))
         .and_then(|(version, rest)| {
-            rest.split_once(", ")
-                .map(|(reference, _hash)| (version, reference))
+            rest.split_once(", commit ")
+                .and_then(|(labelled_ref, _hash)| labelled_ref.split_once(' '))
+                .map(|(_kind, reference)| (version, reference))
         })
-        .unwrap_or_else(|| panic!("expected 'rocm-cli <version> (<ref>, <hash>)': {first_line}"));
+        .unwrap_or_else(|| {
+            panic!("expected 'rocm-cli <version> (<kind> <ref>, commit <hash>)': {first_line}")
+        });
     assert_eq!(
         reported, leading,
         "the report's cli_version is not the version `rocm version` leads with \

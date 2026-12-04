@@ -7447,12 +7447,12 @@ On a host with an approved architecture (see `APPROVED_ARCHITECTURES` in
 `fix_offered`. This path has not been exercised against real hardware in CI;
 verifying it needs a lane whose GPU architecture is on the allowlist.
 `cli_version` is the leading version `rocm version` prints (`X.Y.Z` for a
-`vX.Y.Z` tag build, `0.0.0-dev` for any other resolved ref), never the ref and hash
-after it. A tag counts as a release only when its suffix uses letters,
+`vX.Y.Z` tag build, `0.0.0-dev` for any other resolved ref), never the labelled ref and commit
+after it (`(tag vX.Y.Z, commit <hash>)` or `(branch <name>, commit <hash>)`). A tag counts as a release only when its suffix uses letters,
 digits, `.`, `-` and `+` and its version is at most 64 characters, the same
 rule the report applies before publishing, so a release version is never
 published as `unknown`; `release_tag_grammar_is_the_same_everywhere` in
-[build.rs](../apps/rocm/build.rs) holds that rule equal in build.rs,
+[version.rs](../build-support/version.rs) holds that rule equal in version.rs,
 [release.yml](../.github/workflows/release.yml) and
 [smoke.rs](../xtask/src/smoke.rs) (`cargo xtask smoke`). Scenario
 `diagnose-58` in

@@ -71,7 +71,7 @@ PRE_RELEASE_MARKERS = {
 #
 # The wheel's version is the tag's. It is deliberately not compared with
 # `[workspace.package] version`: that number is shared by every crate and is
-# not bumped per release (see `apps/rocm/build.rs`), and `rocm --version`
+# not bumped per release (see `build-support/version.rs`), and `rocm --version`
 # reports the tag, so the release job's smoke test is what ties the installed
 # binaries to the tag.
 PUBLISHABLE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$")
