@@ -60,6 +60,11 @@ use crate::affected::{self, Graph, Selection};
 ///   `heavy` category matches (`skills/**` is in it); the pre-push hook's `test`
 ///   step excludes `e2e-cucumber`, so there the entry only adds the clippy
 ///   steps.
+/// - `README.md`, `apps/rocm/src/remote/provision.rs` and
+///   `apps/rocm/src/remote/bootstrap.rs`: the e2e crate's `skill_installer_claims`
+///   test (a plain test target, run like `skill_reference`) holds the installer
+///   command Phase 0 of the doctor skill gives to the one they show. `skills/rocm-doctor/`
+///   already selects the crate for the skill side of that comparison.
 /// - the e2e PowerShell fixture: `rocm-core`'s `fix` tests `include_str!` it
 ///   although it lives in the e2e crate.
 /// - the e2e Lemonade install steps and serving steps: `rocm-engine-lemonade`'s
@@ -75,10 +80,12 @@ use crate::affected::{self, Graph, Selection};
 ///   must turn the feature on in every other crate with code behind it.
 pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
     ("*.rs", &["xtask"]),
-    ("README.md", &["rocm", "xtask"]),
+    ("README.md", &["rocm", "xtask", "e2e-cucumber"]),
     ("docs/", &["rocm", "xtask"]),
     ("skills/", &["rocm", "xtask"]),
     ("skills/rocm-doctor/", &["e2e-cucumber"]),
+    ("apps/rocm/src/remote/provision.rs", &["e2e-cucumber"]),
+    ("apps/rocm/src/remote/bootstrap.rs", &["e2e-cucumber"]),
     ("tests/e2e-cucumber/fixtures/", &["rocm-core"]),
     (
         "tests/e2e-cucumber/tests/e2e/lemonade_install_steps.rs",
@@ -218,6 +225,21 @@ mod tests {
     fn the_doctor_skill_selects_the_e2e_test_that_parses_it() {
         assert!(selected_names(&["skills/rocm-doctor/reference.md"]).contains("e2e-cucumber"));
         assert!(!selected_names(&["skills/rocm-cli-assistant/SKILL.md"]).contains("e2e-cucumber"));
+    }
+
+    #[test]
+    fn the_installer_command_files_select_the_e2e_test_that_reads_them() {
+        for path in [
+            "README.md",
+            "apps/rocm/src/remote/provision.rs",
+            "apps/rocm/src/remote/bootstrap.rs",
+        ] {
+            assert!(selected_names(&[path]).contains("e2e-cucumber"), "{path}");
+        }
+        assert!(
+            !selected_names(&["apps/rocm/src/remote/mod.rs"]).contains("e2e-cucumber"),
+            "only the two files the test reads select the e2e crate"
+        );
     }
 
     #[test]
