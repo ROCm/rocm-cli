@@ -1277,7 +1277,8 @@ Feature: Interactive dashboard
     Then the model list marks nothing as unavailable
     And the model list offers "Qwen/Qwen3.6-27B" normally
     When the user presses Escape
-    And the user presses Escape
+    Then the model list closes and the serve wizard stays open
+    When the user presses Escape
     Then the serve wizard is closed
     When the user quits the dashboard
     Then the dashboard exits successfully

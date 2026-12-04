@@ -14,13 +14,16 @@ use rocm_core::{AppPaths, AutomationRuntimeState};
 use crate::runtimes_cmd::{runtime_manifest_path, runtime_registry_dir};
 use crate::therock;
 
+pub(crate) use rocm_core::test_scratch::TestRoot;
+
 /// Serializes the `therock` tests (those in `therock.rs` and its child modules)
 /// that replace process-global environment variables while they run: `PATH`, the
 /// `ROCM_CLI_THEROCK_*` and managed-Python variables, and the Windows temp-dir
 /// variables. Because env is shared across all test threads, any `therock` test
 /// that spawns a bare-name binary (e.g. `tar`) via `PATH` lookup must also hold
 /// this lock, or it can fail with ENOENT while another test has temporarily
-/// narrowed `PATH`.
+/// narrowed `PATH`. The storage tests take it too while they point
+/// `UV_CACHE_DIR` and `HF_HOME` at empty directories.
 ///
 /// It stays one static for those tests: two locks guarding the same variables
 /// there would let the tests that hold them race each other. It is not the only
@@ -34,12 +37,11 @@ pub(crate) static PROCESS_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 
 /// A name suffix no other call in this test process returns.
 ///
-/// Test scratch roots are named `<label>-<suffix>`. The pid separates
-/// processes and the timestamp keeps names readable across runs, but neither
-/// separates two tests in one process: `cargo test` runs them on parallel
-/// threads, and two that start in the same millisecond with the same label got
-/// the same root, so one test's cleanup deleted the other's files. The counter
-/// is per-process and monotonic, so no two calls here can agree.
+/// The pid separates processes and the timestamp keeps names readable across
+/// runs, but neither separates two tests in one process: `cargo test` runs
+/// them on parallel threads, and two that start in the same millisecond with
+/// the same label got the same name. The counter is per-process and
+/// monotonic, so no two calls here can agree.
 pub(crate) fn unique_suffix() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
@@ -82,10 +84,12 @@ pub(crate) fn split_at_offsets<'a>(bytes: &'a [u8], offsets: &[usize]) -> Vec<&'
 /// helpers: a run of calls made one after another can let the clock tick
 /// between them and pass by luck, while threads released together all read the
 /// same millisecond, so a root keyed on pid and time alone repeats.
-pub(crate) fn assert_each_call_gets_its_own_root(make_root: impl Fn() -> PathBuf + Sync) {
+pub(crate) fn assert_each_call_gets_its_own_root<R: AsRef<std::path::Path> + Send>(
+    make_root: impl Fn() -> R + Sync,
+) {
     const CALLERS: usize = 16;
     let start = std::sync::Barrier::new(CALLERS);
-    let roots: Vec<PathBuf> = std::thread::scope(|scope| {
+    let roots: Vec<R> = std::thread::scope(|scope| {
         let callers: Vec<_> = (0..CALLERS)
             .map(|_| {
                 scope.spawn(|| {
@@ -99,13 +103,16 @@ pub(crate) fn assert_each_call_gets_its_own_root(make_root: impl Fn() -> PathBuf
             .map(|caller| caller.join().expect("a caller panicked"))
             .collect()
     });
+    let distinct = roots
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     for root in &roots {
         let _ = std::fs::remove_dir_all(root);
     }
-    let distinct: std::collections::HashSet<_> = roots.iter().collect();
     assert_eq!(
-        distinct.len(),
-        CALLERS,
+        distinct, CALLERS,
         "two calls with one label must not share a root"
     );
 }

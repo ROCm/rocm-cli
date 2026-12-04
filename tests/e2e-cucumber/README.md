@@ -206,7 +206,7 @@ Scenarios carry stable-id and capability tags:
 | `@requires-case-sensitive-fs` | Premise is two files whose names differ only in letter case. Resolves to **skip** where the scenarios' temp root folds case. The capability probe's `case_sensitive_fs` writes two such names in its own temp dir, which follows `$TMPDIR` like every scenario's isolated root, and checks they stayed two files. `@requires-os:linux` cannot express this: `$TMPDIR` on Linux, WSL2 included, can sit on a casefolded directory or a mounted Windows drive. |
 | `@requires-engine:<vllm\|lemonade>` | Pins the serve engine. Resolves to skip where that engine can't start (e.g. vLLM on a lemonade-only Strix host). |
 | `@requires-os:<linux\|windows>` | Premise is OS-specific; skip on other OSes. |
-| `@requires-oom-fault-injection` | Needs the `rocm` binary under test to carry the test-only `e2e-oom-fault-injection` hook, which fabricates a managed launch so `rocm serve`'s summary can be verified without a GPU: one that runs out of GPU memory (the OOM guidance), or, in its `ready` mode, one that becomes ready and then fails its smoke test, or one that dies on a vLLM compiled extension that failed to load - and whatever modes are added next (`e2e_simulate_oom_launch` in [readiness.rs](../../apps/rocm/src/service_launch/readiness.rs) is the list). On Linux the same feature also carries a stand-in engine (`ROCM_E2E_SIMULATE_STARTUP_EXIT=1`) that logs a line and exits during startup, so the interactive startup wait's failure path runs for real. Unlike every other capability this one **cannot be probed** — no product command exposes it — so `xtask e2e` reports it via `ROCM_E2E_OOM_FAULT_INJECTION=1`, set only when xtask compiled the binary itself with the feature. A prebuilt `ROCM_CLI_BINARY` (the self-hosted lanes' shipping release build) has the hook compiled out, so these scenarios resolve to **skip** there and run on the mock lane. |
+| `@requires-oom-fault-injection` | Needs the `rocm` binary under test to carry the test-only `e2e-oom-fault-injection` hook, which fabricates a managed launch so `rocm serve`'s summary can be verified without a GPU: one that runs out of GPU memory (the OOM guidance), or, in its `ready` mode, one that becomes ready and then fails its smoke test, or one that dies on a vLLM compiled extension that failed to load, or whose engine core died on a GPU fault - and whatever modes are added next (`e2e_simulate_oom_launch` in [readiness.rs](../../apps/rocm/src/service_launch/readiness.rs) is the list). On Linux the same feature also carries a stand-in engine (`ROCM_E2E_SIMULATE_STARTUP_EXIT=1`) that logs a line and exits during startup, so the interactive startup wait's failure path runs for real; with `ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` its log ends in a GPU fault and the engine core giving up, so a `--wait` whose server died of one runs for real (`serve-73`). Unlike every other capability this one **cannot be probed** — no product command exposes it — so `xtask e2e` reports it via `ROCM_E2E_OOM_FAULT_INJECTION=1`, set only when xtask compiled the binary itself with the feature. A prebuilt `ROCM_CLI_BINARY` (the self-hosted lanes' shipping release build) has the hook compiled out, so these scenarios resolve to **skip** there and run on the mock lane. |
 | `@serve-timeout:<secs>` | Lengthen the serve-readiness wait for a genuinely slow serve (e.g. a large model). A matching xfail row's `serve_timeout_secs` overrides it, even with a shorter value, which also lowers the CLI's own readiness caps. |
 | `@nightly` | Expensive scenario skipped by default; included when `E2E_INCLUDE_NIGHTLY=1`. |
 | `@lifecycle` | Expensive, OS-mutating release-lifecycle scenario (packaging + real installer + install/uninstall). Skipped by default; included when `E2E_INCLUDE_LIFECYCLE=1`. `E2E_ONLY_LIFECYCLE=1` selects only this set without bypassing expectation resolution. A caller can additionally fold specific non-`@lifecycle` scenarios into that restricted set via `E2E_ALSO_RUN_IDS` (comma-separated `@id`s), without tagging them `@lifecycle` — which would also pull them out of the full-suite lanes that don't set `E2E_INCLUDE_LIFECYCLE`. `ci.yml`'s `windows-release` job uses this to fold in the hermetic comfyui-01/02/03 scenarios, the native-Windows vLLM refusal scenarios serve-33/34/35, and the side-by-side runtime scenarios runtime-lifecycle-19/20/21. |
@@ -269,9 +269,8 @@ no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow
 consolidates its own platforms: `ci.yml`'s `e2e-report` the mock platform,
 `e2e-selfhosted.yml`'s `e2e-report` the self-hosted platforms, and
 `nightly.yml`'s `e2e-report-nightly` the nightly lanes below. `e2e-wsl` runs the suite in an
-Ubuntu distro under WSL2 on the Strix Halo box, so it is the only lane that
-exercises `@requires-wsl` scenarios; `@requires-bare-metal` scenarios resolve to
-skip there.
+Ubuntu distro under WSL2 on the Strix Halo box, so `@requires-wsl` scenarios are
+eligible there and `@requires-bare-metal` scenarios resolve to skip.
 
 The nightly workflow runs the Strix Halo hardware from the
 table above as non-blocking lanes (`e2e-gpu-nightly-strix`,
@@ -336,6 +335,17 @@ The `.feature` file is both the spec and the test input — cucumber reads it at
 7. If a step asserts a GPU count, compare it against the GPUs the job can
    reach, not the cards on the PCI bus: see
    [GPU visibility on the hardware pool](../../docs/ci-hardware-testing.md#gpu-visibility-on-the-hardware-pool).
+8. In a dashboard scenario, follow a step that ends on a bare Escape (such as
+   `the user presses Escape`) with a `Then` that waits for the screen to show
+   the Escape took effect. crossterm decodes an ESC that arrives in the same
+   read as the next key together with it (ESC ESC is one Esc, ESC `q` is
+   Alt+`q`), so a key sent straight after it can swallow it.
+   [`tests/escape_steps.rs`](tests/escape_steps.rs) names the crossterm code,
+   lists the steps that end on a bare Escape, and fails unless the next step is
+   a `Then` in its `WAITING_THENS` list; a step goes on that list only if its
+   definition waits for something the Escape changes, which the test cannot
+   check. Inside a step, wait for the Escape to take effect before sending
+   anything else.
 
 ## Design principles
 

@@ -533,7 +533,7 @@ pub(super) fn detect_linux_amdgpu_driver_version() -> Option<String> {
 mod tests {
     use super::*;
     use crate::gfx_target::normalize_therock_family;
-    use crate::test_support::{temp_app_paths, workspace_test_artifact_dir};
+    use crate::test_support::{TestRoot, temp_app_paths};
     use anyhow::Result;
 
     #[test]
@@ -999,8 +999,8 @@ mod tests {
 
     #[test]
     fn absent_kfd_topology_names_nothing_rather_than_guessing() {
-        let missing = workspace_test_artifact_dir().join("rocm-core-kfd-absent-nodes");
-        fs::remove_dir_all(&missing).ok();
+        let root = TestRoot::new("rocm-core-kfd-absent-nodes");
+        let missing = root.join("nodes");
         assert_eq!(detect_kfd_gfx_target_in(&missing), None);
     }
 

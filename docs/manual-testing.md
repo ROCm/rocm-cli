@@ -309,6 +309,17 @@ Expected result:
   running local servers left on the previous runtime. Nothing is serving yet at
   this point, so it must read `services_on_previous_runtime: 0`. A fixed note
   about running services in place of that count means this test fails.
+- On a WSL2 host, activating a ROCm SDK 10.2.0 runtime also prints a one-line
+  `warning:` that names `rocm install sdk --version 10.1.0`; activating a 10.1.0
+  runtime prints none. Elsewhere, no runtime prints it.
+- On a WSL2 host with a ROCm SDK 10.2.0 runtime active, `rocm serve <model>
+  --engine lemonade` prints the same one-line `warning:` on stderr before it
+  launches the server (`rocm serve <model> --engine lemonade 2>/dev/null` shows the
+  plan without it). The warning says a Lemonade server started directly is stopped
+  once its log has been silent for 5 minutes. That holds only for a model `rocm`
+  serves directly (a simple single-GGUF entry on Linux, as the README's "Choosing
+  the model form" describes): for a registered name that goes through Lemonade's
+  router, the warning is the same, and a silent load is not stopped by the engine.
 - `rocm runtimes activate <runtime_key> --restart-services` without `--yes`
   refuses, names `--restart-services --yes` as the way to repeat it, and leaves
   the active runtime alone. Section 4 exercises the same report and the same
@@ -988,7 +999,19 @@ Expected result:
   server answers or its engine gives up (vLLM and AIM: 5 minutes by default, override
   with `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`). If the server is killed or stopped meanwhile, it exits non-zero
   with `the server exited before it became ready` and a `rocm logs --service`
-  pointer, and the record shows `stopped`.
+  pointer, and the record shows `stopped`. A vLLM engine that logs a fatal error
+  during startup (the lines are listed in
+  [docs/vllm.md](vllm.md#fatal-engine-errors-during-startup)) gives up within seconds
+  of that line, not at the timeout, but `--wait` checks that the server is still
+  running only between its 45-second readiness passes, so the failure can arrive up
+  to about 45 seconds after the line. It names that log line instead of advising a
+  longer timeout.
+  A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies
+  and keeps the readiness-timeout advice.
+  When the deployment summary is printed for such a launch, its heading and `status` row
+  read `failed to start` instead of `not ready yet` and `starting`, it carries the same
+  note, and it does not also say the server "may still be loading". A launch that ran out
+  of GPU memory is framed the same way.
 - The logs command shows the exact service failure or startup output.
 - The log views tell an empty log from one they could not show, and each view
   reads its own files, so check each separately. In a Linux or WSL shell,
@@ -1992,6 +2015,30 @@ Expected result:
   the loader's own `ImportError` for the extension that failed.
 - A serve that fails for any other reason does not print the paragraph.
 
+### 6c-bis. A GPU memory fault during the KV-cache fill
+
+Needs no GPU: the symptom text alone drives the match. The behaviour is described
+in [GPU memory faults while the KV cache is filled](vllm.md#gpu-memory-faults-while-the-kv-cache-is-filled).
+
+```bash
+rocm diagnose --symptom 'vllm: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>'
+rocm diagnose --symptom 'HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>'
+rocm diagnose --symptom 'HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>' --engine vllm
+rocm fix fix-24-vllm-gpu-memory-fault
+```
+
+Expected result (Linux or WSL2):
+
+- The first command reports `fix-24-vllm-gpu-memory-fault` as a cause that
+  cleared the match threshold.
+- The second, which never names vLLM, does not report it.
+- The third is the same text with `--engine vllm`, which says it is vLLM's, and
+  reports it as the first does.
+- The fourth prints the plan, whose `Commands:` block is a comment line
+  (`$ # Reserve a smaller share of GPU memory for the KV cache:`) followed by
+  `$ rocm serve <model> --engine vllm --gpu-memory-utilization 0.3`, and exits 0
+  without changing anything or starting a server.
+
 ### 6d. The tensorizer upgrade on Python 3.14
 
 Needs a Linux or WSL host with a ROCm 10.1.0 runtime on Python 3.14 (the only
@@ -2072,8 +2119,8 @@ rocm diagnose --symptom '<the line, unedited>' --engine vllm
 ```
 
 Expected result: the first line names the engine. On Linux and WSL it reads
-`Engine: vllm (named with --engine; every non-blank line of the symptom was
-read as vllm's).` and the vLLM out-of-memory cause follows. The line says how
+`Engine: vllm (named with --engine; the entries that read it took the symptom
+as vllm's without looking for vllm in it).` and the vLLM out-of-memory cause follows. The line says how
 the symptom was read, not that anything matched: with an unrelated paste (a
 plain Python traceback) it is the same line and no vLLM cause follows. On native
 Windows it reads `Engine: vllm (named with --engine; no entry for vllm exists
@@ -2916,17 +2963,28 @@ Expected result:
 
 ## 20. Curated Models Narrowed To This Machine
 
-Needs two hosts to be meaningful, **both with discrete GPUs**: one large (an
-MI300X) and one small (a 16 GiB Radeon or similar). The mock lane covers the
-logic with a forced memory figure; what it cannot do is read a real machine.
+Needs three hosts to be meaningful: a large discrete GPU (an MI300X), a small
+discrete GPU (a 16 GiB Radeon or similar), and **an APU** (a Ryzen 7 4700U, a
+Strix Halo, or any integrated part). The mock lane covers the logic against a
+planted host — a simulated APU's sysfs under `ROCM_CLI_TEST_HOST_ROOT`.
 
-An integrated GPU is deliberately *not* one of them yet. `rocm` classifies an
-APU's shared pool as unreadable rather than as a memory figure, so an APU takes
-the unmeasured branch below and its listing is **unchanged** by this check. That
-is the honest current behaviour, not an oversight: reading the pool is
-`rocmai-912` / #1054's `Unified { gtt_total_gib }`, and narrowing an APU on a
-figure nothing measured would be the invented claim this whole area exists to
-remove. Re-point this section at an APU once that lands.
+Do not read the self-hosted `e2e-gpu-strix-ubuntu` lane as covering the APU
+case. It is where these scenarios *would* run on real gfx1151 hardware, but it
+is not a required check and it never starts on a pull request at all: its `if:`
+in `.github/workflows/e2e-selfhosted.yml` excludes `pull_request` and
+`merge_group` outright, leaving `push` to `main`/`release/**`, dispatch and
+nightly. So it did not run on the change that wrote this section, and a free
+runner would not have changed that. Even when it does run it proves less than it
+looks: the planted root answers every probe there too, so the CLI is reading the
+fixture rather than the machine under it. This section is the only check of the
+listing against an APU's *own* readings, and nothing in CI substitutes for it.
+
+The APU case is the one this section was waiting on. `rocm` now reads an
+integrated part's shared pool through `Unified { gtt_total_gib }` (`rocmai-912`
+/ #1054), so an APU is narrowed on that pool rather than taking the unmeasured
+branch. The pool is a ceiling the operating system draws on too, which is why
+the listing qualifies it rather than presenting it as memory set aside for the
+model.
 
 ```bash
 rocm model
@@ -2947,12 +3005,31 @@ Expected result, on the small host:
 - No row says `needs a larger GPU`: a recommendation and a refusal cannot both
   be true of the same row.
 
+Expected result, on the APU host:
+
+- The models listed are ones its shared pool can hold. On a 4700U, whose pool
+  reads around 7.7 GiB, that means the small GGUF recipes and none of the
+  17 GiB-and-larger ones.
+- The closing note names the narrowing *and* says the memory is shared:
+  `That figure is a ceiling on memory this GPU shares with the operating system,
+  not memory set aside for it: how much is free depends on what else is running.`
+- Cross-check the figure it narrowed on -- `rocm model --verbose` prints it as
+  `reason: shared GPU memory pool N GiB`, on each row that declares a minimum;
+  the recipes declaring none say so instead, and the curated listing carries no
+  number at all -- against `rocm diagnose --model <model>` on the same host. Off
+  WSL the two read the pool through the same classifier, so a disagreement is a
+  bug in one of the two call sites. On WSL they are allowed to differ, for the
+  reason `host_model_listing_facts` documents: the listing takes a gfx target as
+  evidence of a GPU, where the diagnosis asks the examination's `rocm_sees_gpu`.
+
 Expected result, on a host whose GPU memory cannot be read (no amd-smi reading,
-a GPU the CLI cannot measure, **or any APU** — see above):
+a GPU the CLI cannot measure, or an APU whose aperture is unreadable — an older
+kernel, a container, a driver that does not report it):
 
 - The list is *not* narrowed, and ends with `This machine's GPU memory could not
   be read, so these are not filtered to what it can run.` An unmeasured machine
-  must not be told its options are narrow.
+  must not be told its options are narrow — and sharing memory is not the same
+  as having a readable amount of it.
 
 Then ask the assistant the same question, which must get the same answer:
 

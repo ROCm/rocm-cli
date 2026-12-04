@@ -874,7 +874,7 @@ fn fetch_github_json(url: &str) -> Result<Option<Value>> {
     // `timeout_connect` takes precedence over `timeout` and defaults to 30s, so without
     // it a host that blackholes rather than refuses would stall well past the intended
     // ceiling. The overall timeout also covers reading the listing.
-    let agent = ureq::AgentBuilder::new()
+    let agent = rocm_core::http_proxy::agent_builder(url)
         .timeout_connect(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .build();
@@ -1386,7 +1386,7 @@ mod tests {
     use super::*;
     use crate::LLAMACPP_RECIPE;
     use crate::install::platform_binary_name;
-    use crate::test_support::scratch_dir;
+    use crate::test_support::{TestRoot, scratch_dir};
     use anyhow::{anyhow, bail};
     use serde_json::json;
     use std::fs;
@@ -1689,7 +1689,7 @@ mod tests {
         let dir = scratch_dir("align-disabled");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
 
         let result = align_llamacpp_backend_to_version(
             &mut manifest,
@@ -1952,7 +1952,7 @@ mod tests {
         installs.reverse();
         let mut attempts = Vec::new();
         let mut warnings = Vec::new();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let result = install_pinned_backend_or_restore_packaged_pins(
             &mut manifest,
             &mut |_manifest, force| {
@@ -2023,7 +2023,7 @@ mod tests {
         /// During the forced retry, the existing ROCm backend directory was
         /// moved aside and nothing stood in its place yet.
         aside_during_retry: bool,
-        dir: PathBuf,
+        dir: TestRoot,
     }
 
     /// Drives `install_pinned_backend_or_restore_packaged_pins` against a real
@@ -2059,7 +2059,7 @@ mod tests {
         let mut warnings = Vec::new();
         let mut aside_during_retry = false;
         let mut restore = Some(restore);
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let result = install_pinned_backend_or_restore_packaged_pins(
             &mut manifest,
             &mut |_manifest, force| {
@@ -2298,7 +2298,7 @@ mod tests {
         let dir = scratch_dir("align-tier1-success");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
 
         let result = align_llamacpp_backend_to_version(
             &mut manifest,
@@ -2633,7 +2633,7 @@ mod tests {
         let dir = scratch_dir("align-tier2-success");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut align_calls = 0;
 
         let result = align_llamacpp_backend_to_version(
@@ -2688,7 +2688,7 @@ mod tests {
         let dir = scratch_dir("align-revert-restores-tag");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
 
         let result = align_llamacpp_backend_to_version(
             &mut manifest,
@@ -2736,7 +2736,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
 
         let result = align_llamacpp_backend_to_version(
             &mut manifest,
@@ -2768,7 +2768,7 @@ mod tests {
         let dir = scratch_dir("align-tier2-tag-unchanged");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut align_calls = 0;
 
         let result = align_llamacpp_backend_to_version(
@@ -2816,7 +2816,7 @@ mod tests {
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
         let shipped = fs::read(&path).unwrap();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut fallback_installs = Vec::new();
 
         let result = align_llamacpp_backend_to_version(
@@ -2857,7 +2857,7 @@ mod tests {
         let dir = scratch_dir("align-pinned-build-lacks-archive");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut labels = Vec::new();
 
         let result = align_llamacpp_backend_to_version(
@@ -2894,7 +2894,7 @@ mod tests {
         let dir = scratch_dir("align-tier1-skipped-tier2-fails");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut align_calls = 0;
 
         let result = align_llamacpp_backend_to_version(
@@ -2942,7 +2942,7 @@ mod tests {
             let dir = scratch_dir("align-listing-cannot-vouch");
             let path = dir.join("backend_versions.json");
             write_backend_versions_fixture(&path, "10.1.0", "b11580");
-            let mut manifest = test_manifest(dir.clone());
+            let mut manifest = test_manifest(dir.to_path_buf());
             let mut labels = Vec::new();
 
             let result = align_llamacpp_backend_to_version(
@@ -3103,7 +3103,7 @@ mod tests {
         let dir = scratch_dir("align-revert-write-fails");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut fallback_called = false;
 
         // Corrupt the file's `therock` object between tier attempts and the revert, so
@@ -3151,7 +3151,7 @@ mod tests {
         let dir = scratch_dir("align-revert-fallback-install-fails");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let llamacpp = dir.join("bin").join("llamacpp");
         let server = platform_binary_name("llama-server");
         let rocm_dir = llamacpp.join("rocm");
@@ -3340,7 +3340,7 @@ mod tests {
     }
 
     /// A runtime directory whose `backend_versions.json` pins [`RECORD_PIN`].
-    fn runtime_dir_with_packaged_pin(tag: &str) -> (PathBuf, PathBuf) {
+    fn runtime_dir_with_packaged_pin(tag: &str) -> (TestRoot, PathBuf) {
         let dir = scratch_dir(tag);
         let pin_file = dir.join(BACKEND_VERSIONS_RESOURCE);
         fs::create_dir_all(pin_file.parent().unwrap()).unwrap();
@@ -3438,7 +3438,7 @@ mod tests {
         let (dir, pin_file) = runtime_dir_with_packaged_pin("record-not-repeated");
         let mut tier_attempts = 0;
         let mut first_installs = Vec::new();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let first = prepare_llamacpp_backend_for_active_rocm_impl(
             &mut manifest,
             false,
@@ -3549,7 +3549,7 @@ mod tests {
         let (dir, _) = runtime_dir_with_packaged_pin("record-corrupt-before-probe");
         let record_path = dir.join(crate::alignment_record::ALIGNMENT_FAILURE_RECORD);
         fs::write(&record_path, b"{ torn").unwrap();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let notices = std::cell::RefCell::new(Vec::new());
         let mut probe_calls = 0;
         let mut align_calls = 0;
@@ -3745,7 +3745,7 @@ mod tests {
             let (dir, _) = runtime_dir_with_packaged_pin("record-corrupt-early-exit");
             let record_path = dir.join(crate::alignment_record::ALIGNMENT_FAILURE_RECORD);
             fs::write(&record_path, b"{ torn").unwrap();
-            let mut manifest = test_manifest(dir.clone());
+            let mut manifest = test_manifest(dir.to_path_buf());
             let mut notices = Vec::new();
             let mut installs = Vec::new();
 
@@ -3976,7 +3976,7 @@ mod tests {
             let failure = recorded_failure(RECORD_TARGET, FAILED_AT);
             write_alignment_failure(&dir, &failure).unwrap();
             let clock = std::cell::Cell::new(FAILED_AT + HOUR);
-            let mut manifest = test_manifest(dir.clone());
+            let mut manifest = test_manifest(dir.to_path_buf());
             let mut notices = Vec::new();
             let mut align_calls = 0;
 
@@ -4050,7 +4050,7 @@ mod tests {
         for tier2 in [false, true] {
             let (dir, pin_file) = runtime_dir_with_packaged_pin("record-cleared");
             write_alignment_failure(&dir, &recorded_failure(RECORD_TARGET, FAILED_AT)).unwrap();
-            let mut manifest = test_manifest(dir.clone());
+            let mut manifest = test_manifest(dir.to_path_buf());
             let mut attempts = 0;
             let mut warnings = Vec::new();
 
@@ -4089,7 +4089,7 @@ mod tests {
         // directory, empty or not.
         let record_path = dir.join(crate::alignment_record::ALIGNMENT_FAILURE_RECORD);
         fs::create_dir_all(&record_path).unwrap();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut warnings = Vec::new();
 
         let result = align_llamacpp_backend_to_version(
@@ -4131,7 +4131,7 @@ mod tests {
         // A non-empty directory where the record file goes: no write can replace it.
         let record_path = dir.join(crate::alignment_record::ALIGNMENT_FAILURE_RECORD);
         fs::create_dir_all(record_path.join("occupied")).unwrap();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut installs = Vec::new();
         let mut warnings = Vec::new();
 

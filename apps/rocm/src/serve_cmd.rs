@@ -926,6 +926,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         visible_gpu_indices.as_deref(),
         gpu_vram.as_deref(),
     )?;
+    crate::runtime_advisory::advise_serve(&paths, &selected_engine, cpu_only, &resolved_selection);
     let service_id = generate_service_id(&selected_engine, &resolve.canonical_model_id);
 
     // Attached foreground streaming is the debugging path, selected by `--verbose`
@@ -1216,11 +1217,11 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             // is machine-readable by design and is not the place to grow prose,
             // but it does mean the same failed launch is explained in one
             // invocation and not the other.
-            // The engine *name*, not `engine_serves_vllm`: the note's gate is
-            // derived inside `append_oom_serve_note` from the value it is about,
+            // The engine *name*, not `engine_serves_vllm`: the cause's gate is
+            // derived inside `launch_ended_cause` from the value it is about,
             // because a boolean here was a call-site seam no test could hold.
-            let notes = serve_summary::append_oom_serve_note(
-                notes,
+            let ended_launch = serve_summary::launch_ended_cause(
+                &notes,
                 &selected_engine,
                 report.already_running,
                 &report.status,
@@ -1240,6 +1241,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 smoke_failure,
                 api_key: launched_key,
                 notes,
+                ended_launch,
             };
             // Same intentional one-time key display as `print_managed_launch_plain`
             // in service_launch/start.rs; see its rationale for why the tag below is

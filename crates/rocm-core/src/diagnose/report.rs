@@ -141,8 +141,8 @@ fn named_engine_line(report: &DiagnoseReport) -> Option<String> {
     let engine = provenance.engine.name();
     Some(match provenance.read_here {
         Some(true) => format!(
-            "Engine: {engine} (named with --engine; every non-blank line of the symptom was \
-             read as {engine}'s)."
+            "Engine: {engine} (named with --engine; the entries that read it took the symptom \
+             as {engine}'s without looking for {engine} in it)."
         ),
         Some(false) => format!(
             "Engine: {engine} (named with --engine; no entry for {engine} exists on this OS, \

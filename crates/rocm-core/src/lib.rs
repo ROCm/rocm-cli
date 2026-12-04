@@ -32,6 +32,7 @@ pub mod gguf_fit;
 pub mod gguf_source;
 pub mod hardware_root;
 pub mod host_gpu;
+pub mod http_proxy;
 mod jsonl_store;
 pub mod log_tail;
 pub mod managed_child;
@@ -68,9 +69,12 @@ pub mod foreign_temp_probe;
 pub mod tensorizer_override;
 #[cfg(test)]
 mod test_env;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_scratch;
 #[cfg(test)]
 mod test_support;
 pub mod uv;
+pub mod vllm_fatal;
 pub mod vllm_oom;
 pub mod windows_driver;
 pub use amd_smi::{amd_smi_json, device_readable_bounded, resolve_amd_smi_binary};
@@ -132,10 +136,11 @@ pub use endpoint_key::{
 };
 pub use endpoint_readiness::{
     EndpointReadiness, EndpointReadinessOutcome, INFERENCE_PROBE_TIMEOUT,
-    JSON_STATE_LOCK_FILE_NAME, JsonStateFileRefused, JsonStateRefusal, SERVE_STARTUP_DEADLINE,
-    engine_state_inference_verified, json_state_lock_path, managed_service_endpoint_model_ready,
-    managed_service_endpoint_readiness, merge_json_state_file, openai_chat_completion_probe,
-    openai_chat_completion_status, openai_models_endpoint_has_model, write_json_state_file,
+    JSON_STATE_LOCK_FILE_NAME, JsonStateFileRefused, JsonStateRefusal, SERVE_SILENT_LOAD_LIMIT,
+    SERVE_STARTUP_DEADLINE, engine_state_inference_verified, json_state_lock_path,
+    managed_service_endpoint_model_ready, managed_service_endpoint_readiness,
+    merge_json_state_file, openai_chat_completion_probe, openai_chat_completion_status,
+    openai_models_endpoint_has_model, write_json_state_file,
 };
 pub use examine::{
     Examination, FrameworkProbe, WSL_PLATFORM_NOTE, gfx_is_apu_family, probe_wsl_distro_from_host,
@@ -284,6 +289,10 @@ pub use uv::{
     uv_pip_check_args, uv_pip_freeze_args, uv_pip_install_base, uv_venv_args, violation_subject,
     violations_requiring,
 };
+pub use vllm_fatal::{
+    FatalStartupFinding, VLLM_FATAL_STARTUP_DETECTED_PREFIX, vllm_fatal_startup_finding,
+    vllm_fatal_startup_line,
+};
 pub use vllm_oom::{
     VLLM_OOM_DETECTED_PREFIX, VLLM_OOM_DIAGNOSE_COMMAND, vllm_oom_diagnose_symptom,
     vllm_oom_display_line,
@@ -296,6 +305,58 @@ pub use vllm_oom::{
 /// binary that reads it, because the E2E suite sets it from another crate: one
 /// constant both sides name cannot drift the way two copies of the string could.
 pub const MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV: &str = "ROCM_E2E_MANAGED_ENGINE_STARTUP_FAILURE";
+
+/// Names the directory tests make their scratch roots in, in place of the
+/// system temp dir.
+///
+/// Read by the tests' `test_scratch::TestRoot` and set by `cargo xtask
+/// pre-push-check test`, which points it at a fresh directory and fails when
+/// the tests leave anything in it. Defined here, outside the `test-support`
+/// gate, so the two sides name one constant and parse it with one function,
+/// [`test_work_dir_from`].
+pub const TEST_WORK_DIR_ENV: &str = "ROCM_TEST_WORK_DIR";
+
+/// The directory test scratch roots go in, for a value of
+/// [`TEST_WORK_DIR_ENV`]: that value when it is set and not empty, the system
+/// temp dir otherwise.
+///
+/// # Errors
+///
+/// When the directory, given or the system temp dir, would put test fixtures
+/// where they misbehave: a relative one, which each test binary would resolve
+/// against its own crate's directory (inside the checkout), and one inside a
+/// location [`runtime_protected_location`] protects
+/// (`/var/tmp`, say), where the tests of `rocm storage` prune and `rocm
+/// runtimes uninstall` refuse their own fixtures.
+pub fn test_work_dir_from(value: Option<std::ffi::OsString>) -> Result<std::path::PathBuf> {
+    let given = value.filter(|value| !value.is_empty());
+    let source = if given.is_some() {
+        TEST_WORK_DIR_ENV
+    } else if cfg!(windows) {
+        "the system temp dir (TMP or TEMP)"
+    } else {
+        "the system temp dir (TMPDIR)"
+    };
+    let dir = given.map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    if dir.is_relative() {
+        bail!(
+            "{source} must be an absolute path, not {}: each test binary runs in its own \
+             crate's directory, so a relative one names a different folder, inside the \
+             checkout, for each crate",
+            dir.display()
+        );
+    }
+    if let Some(location) = runtime_protected_location(&dir.join("rocm-test-root")) {
+        bail!(
+            "tests cannot make their scratch directories in {} ({source}), which is {}: the \
+             tests of `rocm storage` prune and `rocm runtimes uninstall` refuse fixtures there; \
+             set {TEST_WORK_DIR_ENV} to a directory outside system locations",
+            dir.display(),
+            location.describe()
+        );
+    }
+    Ok(dir)
+}
 
 /// The variable that opts a machine out of rocm-cli choosing its runtime's torch.
 pub const TORCH_ALIGNMENT_DISABLED_ENV: &str = "ROCM_CLI_DISABLE_TORCH_ALIGNMENT";
