@@ -30,7 +30,7 @@
 //! count (`detect_gpu_count`), and whether the GPU a serve launches on shares
 //! system memory (`host_gpu_shares_system_memory`, with
 //! `host_gpu_shares_system_memory_with`, `apu_target_shares_system_memory` and
-//! `gpu_count_leaves_target_attributable` beneath it; added after the
+//! `usable_gpus_leave_target_attributable` beneath it; added after the
 //! relocation, so not part of it).
 //!
 //! One item physically interleaved in this span in `main.rs` stayed there
@@ -59,7 +59,7 @@
 //! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
 //! `drm_device_is_amd`, `parse_gpu_vram_usage`, `gpu_low_memory_warning`,
 //! `busy_gpu_indices`, `host_gpu_shares_system_memory_with`,
-//! `apu_target_shares_system_memory`, and `gpu_count_leaves_target_attributable`
+//! `apu_target_shares_system_memory`, and `usable_gpus_leave_target_attributable`
 //! have no callers outside this module and stay private;
 //! `GpuVramUsage` and its fields are `pub(crate)` for the same reason —
 //! `model_fit.rs`'s `classify_accelerator_memory`, `serve_cmd.rs`'s
@@ -681,13 +681,10 @@ fn select_auto_gpu_index(
 /// lock, `detect_gpu_count` either in the `--gpu <index>` validation or inside
 /// the lock for `--gpu auto` — so a Linux host where the KFD open hangs *and*
 /// `amd-smi` then stalls adds up to ~24s to an interactive launch (2 × (2s +
-/// 10s)). `rocm serve` of vLLM with no memory value set on an APU target runs a
-/// third, a `detect_gpu_count` made through [`host_gpu_shares_system_memory`]
-/// from `serve_cmd::serve` before either of those, which brings that ceiling to
-/// ~36s (3 × (2s + 10s)); under `--cpu-only` it is the only probe, so ~12s. It
-/// is made before the live-service check in the same closure, so a launch that
-/// then reuses a running server has paid it too. The single-probe `--model`
-/// readiness path adds up to ~12s.
+/// 10s)). The APU memory default decided by [`host_gpu_shares_system_memory`]
+/// adds none: it reads the usable-GPU set `serve` has already computed instead of
+/// asking `amd-smi` for a count. The single-probe `--model` readiness path adds up
+/// to ~12s.
 ///
 /// The pre-flight's 2s is only spent on a host whose device open is actually
 /// hanging, which is also the host on which the probe then declines and the
@@ -706,10 +703,7 @@ fn select_auto_gpu_index(
 /// quoted here applies — the pre-flight is a mitigation for the reachable
 /// case, not a proof about the whole call. Running them concurrently is not free:
 /// `detect_gpu_count` is invoked inside [`select_gpu_indices_under_launch_lock`]
-/// precisely so the cpu-only and pinned paths never pay for the subprocess (the
-/// one exception is `rocm serve` of vLLM with no memory value set, which reads
-/// the count once more before the lock, and only for an APU target, to decide
-/// the APU memory default; see [`host_gpu_shares_system_memory`]), and
+/// precisely so the cpu-only and pinned paths never pay for the subprocess, and
 /// hoisting it out to overlap with the VRAM probe would make every
 /// `rocm serve --cpu-only` spawn an `amd-smi` it has no use for. The stall is
 /// rare, the extra spawn would be unconditional.
@@ -1032,25 +1026,32 @@ pub(crate) fn vram_capacity_is_meaningful(gfx_target: Option<&str>, gpu_count: u
 /// so that vLLM's default reservation is a share of the machine's memory rather
 /// than of a card's own.
 ///
-/// True for an APU part ([`rocm_core::gfx_is_apu_family`]) on a host with no
-/// second GPU. The target names a *part* and detection yields one target for the
-/// whole machine, so when `amd-smi` counts more than one GPU the target cannot be
-/// attributed to the GPU the server will use, and the answer is false (the same
-/// condition [`vram_capacity_is_meaningful`] applies). An unreadable count is
-/// treated as one GPU, unlike there: the APU target is then the only evidence, and
-/// the count is unreadable whenever [`detect_gpu_count`] gets nothing from
-/// `amd-smi` (not installed, its `/dev/kfd` pre-flight declines, or an empty
-/// list), which can happen on the WSL2 host the default was written for. The
-/// project's independent KFD/DRM node counts could replace this guess; they are
-/// not used here. A wrong "true" caps the whole reservation (weights plus KV
-/// cache) at that share, so a model that does not fit in it fails to start rather
-/// than getting a smaller cache; the serve output names the value and
-/// `--gpu-memory-utilization` overrides it.
+/// True for an APU part ([`rocm_core::gfx_is_apu_family`]) on a host where at most
+/// one GPU is usable. The target names a *part* and detection yields one target for
+/// the whole machine, so when two or more GPUs are usable it cannot be attributed
+/// to the GPU the server will use, and the answer is false (the same condition
+/// [`vram_capacity_is_meaningful`] applies, there by `amd-smi`'s count). That
+/// includes a launch pinned to the APU with `--gpu <index>` on a host that also
+/// has a discrete card: nothing here says which of the usable GPUs the target
+/// names, and pairing them by ordinal would be a guess on exactly the hosts that
+/// make it. A `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask that leaves one GPU
+/// does make the answer true, because `visible_gpu_indices` is already after the
+/// mask.
+///
+/// `visible_gpu_indices` is [`rocm_core::usable_amd_gpu_indices`], which `serve`
+/// computes anyway, so this spawns no `amd-smi`. `None` is an availability the
+/// probe could not read (a non-Linux target, KFD and DRM both unreadable, or a mask
+/// it cannot interpret such as one naming UUIDs); it is treated as one GPU, since
+/// the APU target is then the only evidence. A wrong "true" caps the whole
+/// reservation (weights plus KV cache) at that share, so a model that does not fit
+/// in it fails to start rather than getting a smaller cache; the serve output names
+/// the value and `--gpu-memory-utilization` overrides it.
 pub(crate) fn host_gpu_shares_system_memory(
     host_gpu_summary: Option<&rocm_core::HostGpuSummary>,
+    visible_gpu_indices: Option<&[u32]>,
 ) -> bool {
     host_gpu_shares_system_memory_with(host_gpu_summary, rocm_core::detect_host_gfx_target, || {
-        gpu_count_leaves_target_attributable(detect_gpu_count())
+        usable_gpus_leave_target_attributable(visible_gpu_indices)
     })
 }
 
@@ -1066,14 +1067,12 @@ fn host_gpu_shares_system_memory_with(
         Some(summary) => summary.gfx_target.clone(),
         None => detect_target(),
     };
-    // Counted only for an APU target, so a discrete host never spawns `amd-smi`.
     apu_target_shares_system_memory(gfx_target.as_deref(), count_leaves_target_attributable)
 }
 
 /// The composition [`host_gpu_shares_system_memory`] makes of its two inputs,
-/// with the GPU count behind a closure so it is read only for an APU target and a
-/// test can supply either answer: an APU part, and a count that leaves it
-/// attributable.
+/// with the GPU count behind a closure so a test can supply either answer: an APU
+/// part, and a count that leaves it attributable.
 fn apu_target_shares_system_memory(
     gfx_target: Option<&str>,
     count_leaves_target_attributable: impl FnOnce() -> bool,
@@ -1081,14 +1080,11 @@ fn apu_target_shares_system_memory(
     gfx_target.is_some_and(rocm_core::gfx_is_apu_family) && count_leaves_target_attributable()
 }
 
-/// The count half of [`host_gpu_shares_system_memory`]: one GPU, or a count that
-/// could not be read, leaves the host's single gfx target attributable to the
+/// The count half of [`host_gpu_shares_system_memory`]: one usable GPU, or a set
+/// that could not be read, leaves the host's single gfx target attributable to the
 /// GPU the server uses; two or more do not.
-const fn gpu_count_leaves_target_attributable(count: Option<usize>) -> bool {
-    match count {
-        Some(count) => count <= 1,
-        None => true,
-    }
+fn usable_gpus_leave_target_attributable(visible_gpu_indices: Option<&[u32]>) -> bool {
+    visible_gpu_indices.is_none_or(|indices| indices.len() <= 1)
 }
 
 /// The serve plan's low-VRAM warning, withheld on hosts where the VRAM figures
@@ -1237,12 +1233,14 @@ mod tests {
     }
 
     #[test]
-    fn a_second_gpu_makes_the_apu_target_unattributable() {
-        use super::gpu_count_leaves_target_attributable as attributable;
-        assert!(attributable(Some(1)));
-        // Unreadable (no `amd-smi`) counts as one GPU; see the caller.
+    fn a_second_usable_gpu_makes_the_apu_target_unattributable() {
+        use super::usable_gpus_leave_target_attributable as attributable;
+        assert!(attributable(Some(&[0])));
+        // A set that could not be read counts as one GPU; see the caller.
         assert!(attributable(None));
-        assert!(!attributable(Some(2)));
+        assert!(!attributable(Some(&[0, 1])));
+        // After the visibility mask: two present, one visible is one usable.
+        assert!(attributable(Some(&[1])));
     }
 
     #[test]

@@ -621,12 +621,14 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-16-vllm-oom",
         title: "vLLM ran the GPU out of memory at startup",
-        rationale: "vLLM reserves a fixed fraction (~90%) of each GPU's TOTAL VRAM for its KV cache by default, regardless of the model size or how much is currently free. Two different faults surface the same OOM, and they need opposite responses. If the GPU is shared or already busy, that reservation collides with memory in use and lowering it (or moving to a less-busy GPU) is the fix. If the model genuinely does not fit in this GPU's VRAM, lowering the reservation only trades an earlier OOM for a later one -- use a smaller or quantized model instead (rocm-cli serves one model on a single GPU; it does not shard a model across GPUs).",
+        rationale: "vLLM reserves a fixed fraction (~90%) of each GPU's TOTAL VRAM for its KV cache by default, regardless of the model size or how much is currently free. Two different faults surface the same OOM, and they need opposite responses. If the GPU is shared or already busy, that reservation collides with memory in use and lowering it (or moving to a less-busy GPU) is the fix. If the model genuinely does not fit in this GPU's VRAM, lowering the reservation only trades an earlier OOM for a later one -- use a smaller or quantized model instead (rocm-cli serves one model on a single GPU; it does not shard a model across GPUs). On a GPU that shares system memory `rocm serve` already reserves 0.3 when you chose no value, so there the ~90% above does not apply: lower the reservation below 0.3, or free memory that other applications hold.",
         commands: &[
             "# Case 1 -- shared/busy GPU (tenancy collision): lower the reservation,",
             "# or steer vLLM onto a less-busy device:",
             "rocm serve <model> --gpu-memory-utilization 0.5",
             "rocm serve <model> --gpu <index>",
+            "# (A GPU that shares system memory is already reserved at 0.3 by `rocm serve`:",
+            "# use a smaller value there, or free memory other applications hold.)",
             "# Case 2 -- the model genuinely does not fit: the reservation is not the",
             "# problem; pick a smaller or quantized model (single-GPU serving only).",
         ],
@@ -1053,10 +1055,13 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-24-vllm-gpu-memory-fault",
         title: "Work around a GPU memory fault while vLLM initialises its KV cache",
-        rationale: "vLLM faulted on the GPU (`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`, `possible device memory fault` or `illegal memory access`) while filling its KV cache. On a unified-memory GPU the default reservation is a large share of the machine's memory, and a smaller one has avoided the fault. That is a workaround: the fault itself is below vLLM, in the GPU runtime, driver stack or torch build.",
+        rationale: "vLLM faulted on the GPU (`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`, `possible device memory fault` or `illegal memory access`) while filling its KV cache. On a unified-memory GPU the default reservation is a large share of the machine's memory, and a smaller one has avoided the fault. That is a workaround: the fault itself is below vLLM, in the GPU runtime, driver stack or torch build. `rocm serve` already reserves 0.3 on a GPU that shares system memory when you chose no value, so if the fault happened there, try a smaller fraction or free memory other applications hold.",
         commands: &[
             "# Reserve a smaller share of GPU memory for the KV cache:",
             "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3",
+            "# `rocm serve` already reserves 0.3 on a GPU that shares system memory, when you",
+            "# chose no value. If the fault persists there, try a smaller fraction:",
+            "rocm serve <model> --engine vllm --gpu-memory-utilization <fraction below 0.3>",
         ],
         needs_sudo: false,
         needs_reboot: false,
@@ -1868,6 +1873,33 @@ mod tests {
             "the shared hint recommends `{FLAG} {example}` while `rocm fix fix-16-vllm-oom` \
              commands `{FLAG} {commanded}`; both can print in a single `rocm diagnose` report"
         );
+    }
+
+    #[test]
+    fn the_static_recipes_name_the_fraction_rocm_serve_applies() {
+        // `fix-16` and `fix-24` are print-only text, so the figure `rocm serve`
+        // applies on a GPU that shares system memory is a literal in them. It is
+        // tied here to the constant the serve recipe transform and the
+        // out-of-memory advice use, so changing the default cannot leave these
+        // recipes (and the `rocm diagnose` copies of their plans, held equal to
+        // them by the plan tests) advising against a number nobody applies.
+        let value = crate::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION;
+        let figure = format!("already reserves {value}");
+        for fix_id in ["fix-16-vllm-oom", "fix-24-vllm-gpu-memory-fault"] {
+            let recipe = find_recipe(fix_id).expect("in the catalog");
+            assert!(
+                recipe.rationale.contains(&figure),
+                "{fix_id}: the rationale must say what `rocm serve` already reserves ({figure})"
+            );
+            assert!(
+                recipe
+                    .commands
+                    .iter()
+                    .any(|line| line.contains(&format!("{value}"))),
+                "{fix_id}: the plan must name {value}: {:#?}",
+                recipe.commands
+            );
+        }
     }
 
     #[test]

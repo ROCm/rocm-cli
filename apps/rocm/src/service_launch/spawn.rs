@@ -6,10 +6,11 @@
 //! attached serve paths: process and stdio plumbing, [`ManagedLaunchReport`] and
 //! [`ManagedSpawn`], and the serialized spawn transaction itself.
 
+use super::launch_recipe::RequestedRecipe;
 use super::launch_transaction::{
     ManagedPortDecision, ManagedReuseRefusal, RecordUpdate, abandon_failed_managed_launch,
-    launch_still_owns, managed_service_reuse_refusal, no_usable_gpu_refusal,
-    resolve_managed_port_in_transaction, update_managed_record_on_disk,
+    launch_still_owns, no_usable_gpu_refusal, resolve_managed_port_in_transaction,
+    update_managed_record_on_disk,
 };
 use super::readiness::managed_service_stop_was_requested;
 use crate::endpoint_keys;
@@ -293,6 +294,13 @@ pub(crate) struct ManagedLaunchReport {
     pub(crate) child_pid: Option<u32>,
     pub(crate) log_path: Option<PathBuf>,
     pub(crate) manifest_path: Option<PathBuf>,
+    /// The memory reservation `rocm serve` chose itself, because the GPU shares
+    /// system memory and nothing else chose one, for the server this report is
+    /// about: the one just launched, or the running one that was reused because it
+    /// was started with it. `None` for a server whose reservation was left to the
+    /// user, the recipe or vLLM. Read from the transaction's own decision, so the
+    /// note printed about it cannot disagree with what the server was given.
+    pub(crate) shared_memory_default: Option<f64>,
 }
 
 /// Either an already-live service (nothing spawned) or a freshly spawned engine
@@ -315,6 +323,8 @@ pub(super) enum ManagedSpawn {
         /// succeeds for a zombie this process has not reaped yet (ROCMAI-541;
         /// see `rocm_core::ManagedChildLiveness`'s doc comment).
         liveness: rocm_core::ManagedChildLiveness,
+        /// See [`ManagedLaunchReport::shared_memory_default`].
+        shared_memory_default: Option<f64>,
     },
 }
 
@@ -330,7 +340,7 @@ pub(super) enum ManagedSpawn {
 /// and record publication. Readiness deliberately runs after the lock is
 /// released.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_managed_engine_child(
+pub(super) fn spawn_managed_engine_child<'a>(
     paths: &AppPaths,
     engine: &str,
     service_id: &str,
@@ -342,7 +352,7 @@ pub(super) fn spawn_managed_engine_child(
     gpu_indices: &[u32],
     runtime_id: Option<&str>,
     env_id: Option<&str>,
-    engine_recipe: Option<&EngineRecipeHint>,
+    engine_recipe: impl Into<RequestedRecipe<'a>>,
     require_api_key: bool,
     gpu_refusal_waived_for_reuse: bool,
 ) -> Result<ManagedSpawn> {
@@ -363,10 +373,11 @@ pub(super) fn spawn_managed_engine_child(
     // an error. Keyed on engine+canonical model — the freshly generated
     // `service_id` is timestamp-unique and would never match an existing one.
     // Stale/dead services fall through and relaunch normally.
-    let requested_recipe_json = engine_recipe
-        .map(serde_json::to_string)
-        .transpose()
-        .context("failed to encode engine recipe hint")?;
+    //
+    // The recipe is settled here, in the same locked section as that guard, because
+    // which recipe applies depends on the same fact the guard reads: whether a
+    // matching service is live. See `launch_recipe` for what the request carries.
+    let recipes = engine_recipe.into().encode(engine)?;
     let lease = match resolve_managed_port_in_transaction(
         paths,
         engine,
@@ -391,18 +402,13 @@ pub(super) fn spawn_managed_engine_child(
             // is the only producer of a `DevicePolicy` on every path that reaches
             // here and it rejects `cpu_only`, so no record this CLI writes can
             // carry the policy this term refuses.
-            match managed_service_reuse_refusal(
-                &existing,
-                requested_recipe_json.as_deref(),
-                require_api_key,
-                device_policy,
-            ) {
-                Some(ManagedReuseRefusal::RecipeMismatch) => bail!(
+            let reused = match recipes.for_reuse(&existing, require_api_key, device_policy) {
+                Err(ManagedReuseRefusal::RecipeMismatch) => bail!(
                     "managed service `{}` is already running for engine `{engine}` and model `{}` with different serve options (recipe hint, tool-call parser, or generation defaults); stop it and run `rocm serve` again to apply the requested options",
                     existing.service_id,
                     resolve.canonical_model_id
                 ),
-                Some(ManagedReuseRefusal::MissingApiKey) => bail!(
+                Err(ManagedReuseRefusal::MissingApiKey) => bail!(
                     "managed service `{}` is already running for engine `{engine}` and model `{}` \
                      without authentication, and a running server cannot be given a key it did not \
                      start with; stop it with `{}` and run the command again to \
@@ -419,14 +425,14 @@ pub(super) fn spawn_managed_engine_child(
                 // clears the condition: stopping the service removes the only thing
                 // this term can object to, and the rerun then launches normally
                 // (AGENTS.md section 3).
-                Some(ManagedReuseRefusal::DevicePolicyTooWeak) => bail!(
+                Err(ManagedReuseRefusal::DevicePolicyTooWeak) => bail!(
                     "managed service `{}` is already running under a device policy that cannot \
                      satisfy this request; stop it with `{}` and run the command again",
                     existing.service_id,
                     service_hints::service_stop_hint(&existing.service_id)
                 ),
-                None => {}
-            }
+                Ok(recipe) => recipe,
+            };
             // An explicit port is a demand, not a hint: reporting success on a
             // different port than the one asked for would silently drop it.
             if let Some(port) = port_request.explicit()
@@ -459,6 +465,7 @@ pub(super) fn spawn_managed_engine_child(
                 child_pid: None,
                 log_path: None,
                 manifest_path: None,
+                shared_memory_default: reused.shared_memory_default,
             }));
         }
         ManagedPortDecision::Lease(lease) => lease,
@@ -493,7 +500,8 @@ pub(super) fn spawn_managed_engine_child(
     );
     record.gpu_indices = gpu_indices.to_vec();
     record.served_model_id = resolve.served_model_id.clone();
-    record.engine_recipe_json = requested_recipe_json;
+    let launch_recipe = recipes.for_new_launch();
+    record.engine_recipe_json.clone_from(&launch_recipe.json);
     // The flag the user actually passed, carried through rather than re-derived.
     //
     // Deriving it from key-file presence looked equivalent and was not:
@@ -523,7 +531,7 @@ pub(super) fn spawn_managed_engine_child(
         gpu_indices,
         runtime_id,
         env_id,
-        engine_recipe,
+        launch_recipe.hint.as_ref(),
         #[cfg(not(windows))]
         None,
     ) {
@@ -531,6 +539,7 @@ pub(super) fn spawn_managed_engine_child(
             record: Box::new(record),
             child_pid,
             liveness,
+            shared_memory_default: launch_recipe.shared_memory_default,
         }),
         Err(error) => {
             // The single cleanup choke point for every failure path below the
@@ -961,6 +970,154 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&root);
         }
+        Ok(())
+    }
+
+    fn vllm_resolve() -> ResolveModelResponse {
+        ResolveModelResponse {
+            canonical_model_id: "qwen-canonical".to_owned(),
+            served_model_id: None,
+            task: "chat".to_owned(),
+            source: "hf".to_owned(),
+            revision: "main".to_owned(),
+            loader: "vllm".to_owned(),
+            trust_remote_code: false,
+            chat_template_mode: "auto".to_owned(),
+            dtype: "auto".to_owned(),
+            device_policy: DevicePolicy::GpuRequired,
+            estimated_memory: "unknown".to_owned(),
+            launch_defaults: serde_json::json!({}),
+            engine_recipe: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// A vLLM serve under the shared-memory default, with the spawn intercepted so
+    /// that no engine starts and the argv it would have been given is returned.
+    #[cfg(not(windows))]
+    fn spawn_vllm_with_shared_memory_default(
+        paths: &AppPaths,
+        service_id: &str,
+    ) -> Result<(ManagedSpawn, Vec<String>)> {
+        let argv = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::clone(&argv);
+        TEST_SPAWN_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(std::rc::Rc::new(move |command| {
+                *seen.borrow_mut() = command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                ProcessCommand::new("/bin/sh")
+                    .arg("-c")
+                    .arg("sleep 2")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            }));
+        });
+        let resolve = vllm_resolve();
+        let spawned = spawn_managed_engine_child(
+            paths,
+            "vllm",
+            service_id,
+            "qwen",
+            &resolve,
+            DEFAULT_LOCAL_HOST,
+            serve_port::PortRequest::Auto,
+            &resolve.device_policy,
+            &[],
+            None,
+            None,
+            RequestedRecipe::new(None, true),
+            false,
+            false,
+        );
+        TEST_SPAWN_HOOK.with(|hook| *hook.borrow_mut() = None);
+        let argv = argv.borrow().clone();
+        spawned.map(|spawned| (spawned, argv))
+    }
+
+    /// The race the default must survive. `serve()` used to decide the default
+    /// before the launch lock, from whether a matching service was live at that
+    /// moment; one that was live then and gone by the time the lock was held left
+    /// a fresh launch with no default, the unprotected reservation the default
+    /// exists to prevent. The decision is now made here, in the locked section, so
+    /// the same call that finds the service live and reuses it launches with the
+    /// default once the service is gone.
+    ///
+    /// Fails when the default is decided anywhere but under the lock: pass the
+    /// request through with the default already left out (what an early "a service
+    /// is live" answer produced) and the second call's argv carries no
+    /// `--gpu-memory-utilization`.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_matching_service_that_goes_away_before_the_lock_still_gets_the_default() -> Result<()> {
+        let (root, paths) = test_paths("shared-memory-default-race");
+        paths.ensure()?;
+        fs::create_dir_all(paths.services_dir())?;
+        // The server a pre-lock look would have found: live, started without the
+        // default (as a build that predates it left it).
+        let mut sleeper = ProcessCommand::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut existing = ManagedServiceRecord::new(
+            &paths,
+            "vllm-qwen-1000",
+            "vllm",
+            "qwen",
+            "qwen-canonical",
+            "127.0.0.1",
+            11_530,
+            "managed",
+            sleeper.id(),
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        existing.status = "ready".to_owned();
+        existing.engine_pid = Some(sleeper.id());
+        existing.engine_recipe_json = None;
+        existing.write()?;
+
+        // While it is live it is reused as it is: no default, nothing launched.
+        let reused = spawn_vllm_with_shared_memory_default(&paths, "vllm-qwen-2000");
+        let Ok((ManagedSpawn::AlreadyRunning(report), _)) = reused else {
+            let _ = sleeper.kill();
+            let _ = fs::remove_dir_all(root);
+            panic!("a live server started without the default must be reused");
+        };
+        assert_eq!(report.service_id, "vllm-qwen-1000");
+        assert_eq!(report.shared_memory_default, None);
+
+        // It goes away between that look and the locked one.
+        sleeper.kill()?;
+        sleeper.wait()?;
+
+        let launched = spawn_vllm_with_shared_memory_default(&paths, "vllm-qwen-3000");
+        let _ = fs::remove_dir_all(&root);
+        let (spawned, argv) = launched?;
+        let ManagedSpawn::Spawned {
+            record,
+            shared_memory_default,
+            ..
+        } = spawned
+        else {
+            panic!("the server is gone, so this must launch a new one");
+        };
+        assert_eq!(shared_memory_default, Some(0.3));
+        let recorded = record.engine_recipe_json.unwrap_or_default();
+        assert!(
+            recorded.contains("--gpu-memory-utilization") && recorded.contains("0.3"),
+            "the record must hold the recipe the engine was given: {recorded}"
+        );
+        assert!(
+            argv.iter()
+                .any(|arg| arg.contains("--gpu-memory-utilization") && arg.contains("0.3")),
+            "the engine's argv must carry the reservation: {argv:?}"
+        );
         Ok(())
     }
 

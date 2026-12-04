@@ -6135,74 +6135,64 @@ async fn machine_with_two_amd_cards(world: &mut E2eWorld) {
     plant_amd_smi_reporting_one_gpu(world, CARVE_OUT_BYTES);
 }
 
-/// Where the stub `amd-smi` of the GPU-count scenarios records that it was asked
-/// to list the GPUs, so a scenario can tell "the count was read and was
-/// unreadable" from "nothing ever asked".
-fn amd_smi_list_marker(world: &E2eWorld) -> std::path::PathBuf {
-    world
-        .isolated_root
-        .as_ref()
-        .expect("no isolated root")
-        .path()
-        .join("amd-smi-list-asked")
+/// A KFD compute node for a discrete card (gfx1100) beside the APU
+/// [`plant_single_gpu_with_memory`] planted as node `1`: the second usable GPU.
+fn plant_second_kfd_gpu(world: &E2eWorld) {
+    let node = simulated_host_root(world).join("sys/class/kfd/kfd/topology/nodes/2");
+    std::fs::create_dir_all(&node).expect("failed to create the planted second KFD node");
+    std::fs::write(
+        node.join("properties"),
+        format!("cpu_cores_count 0\nsimd_count 96\ngfx_target_version {GFX1100_TARGET_VERSION}\n"),
+    )
+    .expect("failed to write the planted second KFD node properties");
 }
 
-/// An `amd-smi` that answers `list` with `answer` (and fails the `metric` query
-/// the VRAM telemetry makes, so the sysfs counters stay the VRAM source) and
-/// records each `list` it is asked, at [`amd_smi_list_marker`].
-fn plant_amd_smi_answering_list(world: &mut E2eWorld, answer: &str, exit_code: u8) {
-    let marker = amd_smi_list_marker(world);
-    let script = format!(
-        "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = list ]; then\n    echo asked >> '{}'\n    \
-         printf '%s' '{answer}'\n    exit {exit_code}\n  fi\ndone\nexit 1\n",
-        marker.display()
-    );
-    install_amd_smi(world, &script);
-}
-
-#[given(
-    "a machine whose only GPU shares system memory, and whose amd-smi will not say how many GPUs it has"
-)]
-async fn machine_whose_gpu_count_is_unreadable(world: &mut E2eWorld) {
-    // The same APU as `machine_with_a_readable_shared_pool`, with an `amd-smi`
-    // that runs and fails the count (its `list` exits non-zero with nothing on
-    // stdout): the "declines" shape of an unreadable count. The other shapes --
-    // `amd-smi` not installed, and a `/dev/kfd` the pre-flight declines to open --
-    // reach the same `None` from `detect_gpu_count`.
+/// The APU every scenario of this cluster plants, with the pool it may use
+/// readable.
+fn plant_the_shared_pool_apu(world: &mut E2eWorld) {
     plant_single_gpu_with_memory(
         world,
         GFX1151_TARGET_VERSION,
         Some(CARVE_OUT_BYTES),
         Some(APERTURE_BYTES),
     );
-    plant_amd_smi_answering_list(world, "", 1);
 }
 
 #[given(
-    "a machine whose integrated GPU shares system memory, and whose amd-smi counts a second GPU"
+    "a machine whose only GPU shares system memory, and whose GPU visibility mask names a GPU by UUID"
 )]
-async fn machine_whose_amd_smi_counts_a_second_gpu(world: &mut E2eWorld) {
-    // The APU of `machine_with_a_readable_shared_pool`, with `amd-smi` listing two
-    // devices. Its sysfs shows one card only, so the two cannot be told apart by
-    // anything but the count this scenario is about: the host's single gfx target
-    // names a part, and with a second GPU nothing says it is the one the server
-    // will use.
-    plant_single_gpu_with_memory(
-        world,
-        GFX1151_TARGET_VERSION,
-        Some(CARVE_OUT_BYTES),
-        Some(APERTURE_BYTES),
-    );
-    plant_amd_smi_answering_list(world, r#"[{"gpu":0},{"gpu":1}]"#, 0);
+async fn machine_whose_usable_gpus_cannot_be_read(world: &mut E2eWorld) {
+    // The set of usable GPUs is read from the KFD topology under the visibility
+    // mask (`rocm_core::usable_amd_gpu_indices`), and a mask that names a GPU by
+    // UUID is one that ordinal-only probe cannot interpret: it answers "unknown",
+    // not "none". That is the shape of an unreadable count this scenario is
+    // about; unknown is taken as one GPU, so the APU is still given the default.
+    plant_the_shared_pool_apu(world);
+    world.command_env.push((
+        "HIP_VISIBLE_DEVICES",
+        "GPU-0123456789abcdef0123456789abcdef".into(),
+    ));
 }
 
-#[then("amd-smi was asked how many GPUs the machine has")]
-async fn assert_amd_smi_was_asked_for_the_gpu_count(world: &mut E2eWorld) {
-    assert!(
-        amd_smi_list_marker(world).is_file(),
-        "the stub amd-smi was never asked to list the GPUs, so this scenario did not reach the \
-         count it is about"
-    );
+#[given("a machine whose integrated GPU shares system memory, beside a second GPU it can use")]
+async fn machine_with_a_second_usable_gpu(world: &mut E2eWorld) {
+    // The APU of `plant_the_shared_pool_apu` and a discrete card in the KFD
+    // topology. The host's single gfx target names a part, and with two usable
+    // GPUs nothing says it is the one the server will use.
+    plant_the_shared_pool_apu(world);
+    plant_second_kfd_gpu(world);
+}
+
+#[given(
+    "a machine whose integrated GPU shares system memory, beside a second GPU it is told not to use"
+)]
+async fn machine_with_a_second_gpu_masked_away(world: &mut E2eWorld) {
+    // The same two GPUs, with `HIP_VISIBLE_DEVICES` leaving the APU (ordinal 0,
+    // the first KFD node) as the only one this launch can use, which is the one
+    // way a user pins a launch to the APU on such a host.
+    plant_the_shared_pool_apu(world);
+    plant_second_kfd_gpu(world);
+    world.command_env.push(("HIP_VISIBLE_DEVICES", "0".into()));
 }
 
 /// Put an `amd-smi` on PATH that reports exactly one GPU of `total_vram_bytes`,
@@ -6243,9 +6233,7 @@ fn plant_amd_smi_reporting_one_gpu(world: &mut E2eWorld, total_vram_bytes: u64) 
 
 /// Install `script` as the one `amd-smi` in reach of the launched CLI, and let
 /// the KFD pre-flight launch it. [`plant_amd_smi_reporting_one_gpu`] documents
-/// why each of the two seams below is needed; every stub shares them, so a stub
-/// that answers `list` (the GPU count) rather than `metric` is the same machine
-/// answering a different question.
+/// why each of the two seams below is needed.
 fn install_amd_smi(world: &mut E2eWorld, script: &str) {
     rocm_core::fake_executable::write_fake_executable(
         &shared_pool_bin_dir(world).join("amd-smi"),

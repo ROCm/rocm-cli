@@ -6,7 +6,11 @@
 //!
 //! The engine-recipe overrides `serve()` applies to the launch hint
 //! (`--tool-call-parser`, `--gpu-memory-utilization`, generation defaults and
-//! `--engine-env`) live in `serve_recipe.rs`; this file imports them by name.
+//! `--engine-env`) live in `serve_recipe.rs`; this file imports them by name. The
+//! one default `rocm serve` adds itself, vLLM's smaller memory reservation on a GPU
+//! that shares system memory, is *wanted* here (a fact about the host) but
+//! *decided* in `service_launch/launch_recipe.rs`, under the launch lock, from the
+//! services the launch transaction finds there.
 //!
 //! Originally a mechanical relocation from `main.rs` with no behavior change —
 //! the `dispatch()` call site stays byte-identical (`serve(ServeArgs { .. })`,
@@ -41,7 +45,7 @@
 //! to `service_launch.rs`, along with its test module;
 //! this file's `use` list below points there now instead of at the crate root.
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use rocm_core::{
     AppPaths, RocmCliConfig, detect_host_gfx_target, detect_host_gpu_summary, generate_service_id,
     normalize_therock_family, resolve_model_recipe,
@@ -64,9 +68,7 @@ use crate::gpu_policy::{
     select_gpu_indices_under_launch_lock, serve_gpu_low_memory_warning, validate_pinned_gpu_index,
     write_unchecked_index_warning,
 };
-use crate::managed_service_status::{
-    find_live_managed_service, live_managed_services_for_model, live_service_started_with,
-};
+use crate::managed_service_status::{find_live_managed_service, live_managed_services_for_model};
 use crate::serve_aim::{aim_board_note, aim_engine_record, aim_gpu_preflight, ensure_aim_hf_token};
 use crate::serve_device_probe::serve_device_after_launch;
 use crate::serve_engine_select::{
@@ -78,18 +80,18 @@ use crate::serve_progress::{self, ServeStartupView};
 use crate::serve_recipe::{
     ServeGenerationDefaults, engine_env_ignored_note, engine_recipe_enables_tool_choice,
     engine_recipe_with_extra_env, engine_recipe_with_generation_defaults,
-    engine_recipe_with_gpu_memory_utilization_override, engine_recipe_with_shared_memory_default,
-    engine_recipe_with_tool_call_override, parse_gpu_memory_utilization,
-    protocol_engine_recipe_hint, render_serve_engine_recipe_lines,
+    engine_recipe_with_gpu_memory_utilization_override, engine_recipe_with_tool_call_override,
+    launch_reservation, parse_gpu_memory_utilization, protocol_engine_recipe_hint,
+    render_serve_engine_recipe_lines, shared_memory_default_can_apply, shared_memory_default_note,
 };
 use crate::serve_summary;
 use crate::service_control::run_internal_sandbox_tool;
 use crate::service_launch::{
-    drop_orphaned_endpoint_key_on_already_running, e2e_simulate_oom_launch,
+    RequestedRecipe, drop_orphaned_endpoint_key_on_already_running, e2e_simulate_oom_launch,
     ensure_background_helper_running_quiet, ensure_public_bind_engine_supported,
-    managed_service_reuse_refusal, no_usable_gpu_refusal, print_managed_launch_plain,
-    resolve_endpoint_auth, run_attached_service, scripted_managed_engine_startup_failure,
-    start_managed_service, validate_bind_host, wait_begin_client_config,
+    no_usable_gpu_refusal, print_managed_launch_plain, resolve_endpoint_auth, run_attached_service,
+    scripted_managed_engine_startup_failure, start_managed_service, validate_bind_host,
+    wait_begin_client_config,
 };
 use crate::{
     GatedEngineAction, SandboxToolArg, cli_progress, device_policy_name,
@@ -347,15 +349,6 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         generation_defaults,
     )?;
     let engine_recipe = engine_recipe_with_extra_env(&selected_engine, engine_recipe, &engine_env)?;
-    // Last, so the recipe it is handed is the one a live service's record is
-    // compared with, and after the explicit value, so a flag or a recipe value
-    // wins over the default.
-    let (engine_recipe, shared_memory_default_note) =
-        engine_recipe_with_shared_memory_default(&selected_engine, engine_recipe, |hint| {
-            host_gpu_shares_system_memory(host_gpu_summary.as_ref())
-                && !live_service_started_with(&paths, &selected_engine, &engine_model_ref, hint)
-        });
-    let gpu_memory_utilization_note = gpu_memory_utilization_note.or(shared_memory_default_note);
     let aim_gpu_name = aim_engine_record(&selected_engine, shared_recipe.as_ref())
         .filter(|record| !record.profile_ids.is_empty())
         .and_then(|_| {
@@ -412,6 +405,19 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     // "could not probe on this platform", not "no GPU", so it does not open
     // either one.
     let host_has_no_usable_gpu = host_has_no_usable_gpu(visible_gpu_indices.as_deref());
+    // Whether vLLM's smaller memory reservation may be added to this request: the
+    // host's GPU shares system memory and nothing chose a reservation. Only the
+    // part that does not change while the launch waits is decided here; whether a
+    // running server makes the default unwanted is settled under the launch lock,
+    // from the services the transaction reads there (`service_launch::launch_recipe`).
+    // The cheap request check goes first, so a request the default cannot apply to
+    // probes nothing.
+    let shared_memory_default_wanted =
+        shared_memory_default_can_apply(&selected_engine, engine_recipe.as_ref())
+            && host_gpu_shares_system_memory(
+                host_gpu_summary.as_ref(),
+                visible_gpu_indices.as_deref(),
+            );
     // Reusing an already-running managed service launches nothing and pins no
     // GPU, so it must bypass the GPU-required pre-flight below — the reused
     // service was already vetted at its own launch, and this invocation does no
@@ -499,15 +505,13 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             //
             // Every argument here is load-bearing, and each has a scenario that
             // fails if it is dropped: serve-30 for `require_api_key`, serve-32
-            // for `requested_recipe_json`. The device policy cannot be dropped
+            // for the requested recipe. The device policy cannot be dropped
             // at all — the predicate takes it by value, so passing nothing is a
             // compile error (see `managed_service_reuse_refusal`). A `cpu_only`
             // service must not buy a `gpu_required` serve a bypass of the bail.
-            let requested_recipe_json = engine_recipe
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .context("failed to encode engine recipe hint")?;
+            let recipes =
+                RequestedRecipe::new(engine_recipe.as_ref(), shared_memory_default_wanted)
+                    .encode(&selected_engine)?;
             // Over the records the pre-gate already loaded and liveness-refreshed,
             // not a second scan of the same directory.
             reuse_existing = find_live_managed_service(
@@ -516,13 +520,9 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 &probe.canonical_model_id,
             )
             .is_some_and(|existing| {
-                managed_service_reuse_refusal(
-                    existing,
-                    requested_recipe_json.as_deref(),
-                    require_api_key,
-                    &device_policy,
-                )
-                .is_none()
+                recipes
+                    .for_reuse(existing, require_api_key, &device_policy)
+                    .is_ok()
             });
             resolved_model = Some(probe);
         }
@@ -889,7 +889,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             &gpu_indices,
             managed_runtime_id.as_deref(),
             managed_env_id.as_deref(),
-            resolve.engine_recipe.as_ref(),
+            RequestedRecipe::new(resolve.engine_recipe.as_ref(), shared_memory_default_wanted),
             endpoint_auth.as_deref(),
             launch_lock,
             require_api_key,
@@ -1006,13 +1006,19 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
 
             let device = serve_device_after_launch(&paths, &selected_engine, &report);
 
+            // Built from the transaction's own decision, made under the launch lock,
+            // so it names a default only for a server that has one.
+            let shared_memory_default_note =
+                report.shared_memory_default.map(shared_memory_default_note);
             let mut notes = collect_serve_notes(
                 cpu_only,
                 &gpu_selection,
                 rocr_visible_devices_set,
                 &gpu_indices,
                 gpu_vram.as_deref(),
-                gpu_memory_utilization_note.as_deref(),
+                gpu_memory_utilization_note
+                    .as_deref()
+                    .or(shared_memory_default_note.as_deref()),
                 host_gpu_summary.as_ref(),
                 engine_serves_vllm,
             );
@@ -1061,6 +1067,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 report.already_running,
                 &report.status,
                 report.log_path.as_deref(),
+                launch_reservation(report.shared_memory_default, resolve.engine_recipe.as_ref()),
             );
             let summary = serve_summary::DeploymentSummary {
                 engine: selected_engine.clone(),
@@ -1085,6 +1092,9 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             print!("{}", serve_summary::render_summary(&summary));
         } else {
             spinner.clear();
+            if let Some(value) = report.shared_memory_default {
+                println!("  note: {}", shared_memory_default_note(value));
+            }
             print_managed_launch_plain(&report, launched_key.as_deref());
         }
         return Ok(());
@@ -1101,6 +1111,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         &gpu_indices,
         resolved_selection.runtime_id.as_deref(),
         resolved_selection.env_id.as_deref(),
+        shared_memory_default_wanted,
         endpoint_auth.as_deref(),
         launch_lock,
         require_api_key,
@@ -1130,9 +1141,11 @@ fn collect_serve_notes(
     engine_is_vllm: bool,
 ) -> Vec<String> {
     let mut notes = Vec::new();
-    // An engine-scoped flag the selected engine cannot honor must be reported here
-    // too: the summary path is what an interactive `rocm serve` actually prints, so
-    // a note only emitted on the plan path would never reach that user.
+    // A note about an engine-scoped flag must be reported here too: one the
+    // selected engine cannot honor, or the memory reservation `rocm serve` chose
+    // itself (`shared_memory_default_note`, from the launch's own decision). The
+    // summary path is what an interactive `rocm serve` actually prints, so a note
+    // only emitted on the plan path would never reach that user.
     if let Some(note) = engine_flag_note {
         notes.push(note.to_owned());
     }

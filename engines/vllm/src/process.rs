@@ -199,6 +199,17 @@ fn stop_spawned_server(pid: u32, grace: Duration) -> rocm_core::TerminationOutco
     )
 }
 
+/// The memory reservation a launch started from `engine_recipe` carries, which is
+/// what [`wait_for_vllm_ready`]'s failure advice is about. Read from the same
+/// `required_flags` [`vllm_serve_args`] puts on the command line.
+fn launch_reservation(
+    engine_recipe: Option<&EngineRecipeHint>,
+) -> rocm_core::VllmMemoryReservation {
+    rocm_core::VllmMemoryReservation::from_launch_flags(
+        engine_recipe.map_or(&[][..], |recipe| recipe.required_flags.as_slice()),
+    )
+}
+
 pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
     request.gpu_indices = resolve_serve_gpu_indices(&request.gpu_indices)?;
     let runtime = crate::runtime::resolve_vllm_runtime(request.runtime_id.as_deref())?;
@@ -213,6 +224,9 @@ pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
         &request.model_ref,
         vllm_ready_timeout(),
         request.log_path.as_deref(),
+        // What this launch was given, read off the recipe it was started with, so
+        // an out-of-memory failure is advised on that and not on vLLM's default.
+        launch_reservation(request.engine_recipe.as_ref()),
     ) {
         // Terminate the whole vLLM process tree so the EngineCore worker (which
         // holds the GPU allocation) does not survive and leak device memory, and
@@ -890,6 +904,7 @@ fn wait_for_vllm_ready(
     model_ref: &str,
     timeout: Duration,
     log_path: Option<&Path>,
+    reservation: rocm_core::VllmMemoryReservation,
 ) -> Result<()> {
     let start = Instant::now();
     let endpoint = format!("http://{host}:{port}");
@@ -907,17 +922,21 @@ fn wait_for_vllm_ready(
                 "{}",
                 crate::startup_diagnostics::exited_before_ready_message(
                     &status.to_string(),
-                    log_path
+                    log_path,
+                    reservation
                 )
             );
         }
 
         if let Some(fatal_line) = fatal_watch.poll() {
-            bail!("{}", fatal_startup_message(&fatal_line, log_path));
+            bail!(
+                "{}",
+                fatal_startup_message(&fatal_line, log_path, reservation)
+            );
         }
 
         if start.elapsed() > timeout {
-            let log_context = startup_log_context(log_path);
+            let log_context = startup_log_context(log_path, reservation);
             bail!(
                 "vLLM server at {host}:{port} failed to become ready within {} seconds{log_context}",
                 timeout.as_secs()
@@ -1391,6 +1410,7 @@ mod tests {
             "some/model",
             Duration::from_mins(1),
             Some(&log),
+            rocm_core::VllmMemoryReservation::VllmDefault,
         );
         let waited = started.elapsed();
         child.kill().ok();
@@ -1447,6 +1467,7 @@ mod tests {
             "some/model",
             Duration::from_mins(1),
             Some(&log),
+            rocm_core::VllmMemoryReservation::VllmDefault,
         );
         let waited = started.elapsed();
         child.kill().ok();
@@ -1489,6 +1510,7 @@ mod tests {
             "some/model",
             Duration::from_secs(2),
             Some(&log),
+            rocm_core::VllmMemoryReservation::VllmDefault,
         );
         child.kill().ok();
         child.wait().ok();
@@ -1499,6 +1521,29 @@ mod tests {
             "a healthy log runs the wait to its timeout: {message}"
         );
     }
+    #[test]
+    fn a_launch_reports_the_reservation_its_command_line_carries() {
+        let recipe = EngineRecipeHint {
+            required_flags: vec!["--gpu-memory-utilization".to_owned(), "0.3".to_owned()],
+            ..EngineRecipeHint::default()
+        };
+        assert_eq!(
+            launch_reservation(Some(&recipe)),
+            rocm_core::VllmMemoryReservation::Chosen(0.3)
+        );
+        // The argv the engine is started with is where it comes from.
+        let args = vllm_serve_args("m", "127.0.0.1", 8000, false, Some(&recipe), false);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--gpu-memory-utilization", "0.3"]),
+            "{args:?}"
+        );
+        assert_eq!(
+            launch_reservation(None),
+            rocm_core::VllmMemoryReservation::VllmDefault
+        );
+    }
+
     #[test]
     fn vllm_ready_timeout_uses_default_without_override() {
         assert_eq!(resolve_vllm_ready_timeout(None), DEFAULT_VLLM_READY_TIMEOUT);

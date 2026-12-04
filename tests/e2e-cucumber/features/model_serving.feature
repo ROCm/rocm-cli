@@ -736,6 +736,7 @@ Feature: Model serving
     When the user opens the interactive serve summary for that launch
     Then the deployment summary blames this launch for GPU memory
     And the deployment summary names the GPU memory knobs
+    And the out-of-memory advice describes vLLM's own default reservation
     And the deployment summary quotes the engine's own failing line
     And the deployment summary reports the launch as failed to start
     # The fabricated launch has no process behind it, so `rocm serve` must not
@@ -1262,9 +1263,15 @@ Feature: Model serving
   # Same test-only hook as @id:serve-oom-launch-memory-guidance, in its
   # `gpu-fault` mode, so @requires-oom-fault-injection skips this on the
   # self-hosted lanes (prebuilt release binary) and it runs on the mock lane.
+  #
+  # serve-72 to serve-74 and serve-41 plant a discrete card: "does not blame GPU
+  # memory" looks for the out-of-memory guidance, which names the memory knob, and
+  # on an APU host the default-reservation note (serve-76) names it too, so their
+  # result would otherwise depend on the machine running them.
   @id:serve-vllm-fatal-startup-error-named @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-72 - A launch whose engine hit a GPU fault during startup names the fault instead of blaming memory
-    Given a managed vLLM launch whose engine will hit a GPU fault during startup
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a managed vLLM launch whose engine will hit a GPU fault during startup
     When the user opens the interactive serve summary for that launch
     Then the deployment summary names the engine's fatal startup error
     And the deployment summary does not blame GPU memory
@@ -1283,7 +1290,8 @@ Feature: Model serving
   # so @requires-oom-fault-injection keeps this off the self-hosted lanes.
   @id:serve-wait-fatal-startup-error-named @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-73 - A --wait whose engine died of a GPU fault during startup names the fault and does not advise a longer timeout
-    Given a managed vLLM engine will die of a GPU fault while it starts
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a managed vLLM engine will die of a GPU fault while it starts
     When the user serves a model with --wait on that engine
     Then the --wait failure names the engine's fatal startup error
     And the --wait failure does not advise a longer readiness timeout
@@ -1300,7 +1308,8 @@ Feature: Model serving
   # cannot name a fault for a launch that was not settled.
   @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
-    Given a managed vLLM engine will die of a GPU fault while it starts
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a managed vLLM engine will die of a GPU fault while it starts
     When the user serves a model with that engine under a real terminal
     Then the serve fails saying the server process exited
     And the serve failure names the engine's fatal startup error
@@ -1337,7 +1346,7 @@ Feature: Model serving
   # memory by default, which on an APU is most of the machine's, and on a Strix Halo
   # under WSL2 that crashed the engine at startup while 0.3 served. So `rocm serve`
   # hands vLLM 0.3 when the host's GPU shares system memory and nothing else chose a
-  # value, and says it did. The three scenarios pin the decision from each side: it
+  # value, and says it did. The first three scenarios pin the decision from each side: it
   # is made on an APU, it never replaces a value the user passed, and a discrete GPU
   # keeps vLLM's own default. Each reads the engine recipe recorded for the launch,
   # which is what the engine is started with, and not only the line on screen: the
@@ -1383,27 +1392,57 @@ Feature: Model serving
     When the user opens its interactive serve summary
     Then the summary reflects the reused already-running service
 
-  # The two ways the GPU count decides the default, which serve-76 to serve-79 do
-  # not reach: their planted host has no usable `amd-smi`, so they never say which
-  # of these is in play. A count that cannot be read is taken as one GPU, so the
-  # APU default is still applied; a second GPU makes the host's single gfx target
-  # unattributable to the GPU the server will use, so it is not. Each plants an
-  # `amd-smi` that records being asked for the count, and reads the engine recipe
-  # recorded for the launch (what the engine is started with) beside the summary.
+  # The usable-GPU set decides the default as well, which serve-76 to serve-79 do not
+  # reach: their planted host has exactly one GPU and no visibility mask. The set is
+  # read from the KFD topology under `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES`
+  # (`rocm_core::usable_amd_gpu_indices`), with no `amd-smi` involved. A set that
+  # cannot be read is taken as one GPU, so the APU default is still applied; a
+  # second usable GPU makes the host's single gfx target unattributable to the GPU
+  # the server will use, so it is not; and a mask that leaves only the APU makes it
+  # attributable again. Each reads the engine recipe recorded for the launch (what
+  # the engine is started with) beside the summary, so the scenario fails on the
+  # decision itself and not on a probe having run.
+  #
+  # serve-82 is also what keeps serve-81 from passing for the wrong reason: it plants
+  # the same two KFD nodes, so the host's gfx target is still read as the APU there,
+  # and only the mask differs.
   @id:serve-apu-vllm-reserves-a-smaller-share-when-the-gpu-count-is-unreadable @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
-  Scenario: serve-80 - An APU whose GPU count cannot be read is still given the smaller reservation
-    Given a machine whose only GPU shares system memory, and whose amd-smi will not say how many GPUs it has
+  Scenario: serve-80 - An APU whose usable GPUs cannot be read is still given the smaller reservation
+    Given a machine whose only GPU shares system memory, and whose GPU visibility mask names a GPU by UUID
     And a managed vLLM launch that becomes ready and whose engine answers
     When the user opens the interactive serve summary against that engine
-    Then amd-smi was asked how many GPUs the machine has
-    And the deployment summary says vLLM was given a smaller memory reservation
+    Then the deployment summary says vLLM was given a smaller memory reservation
     And the launched vLLM server was started with a 0.3 memory reservation
 
   @id:serve-apu-vllm-keeps-its-own-default-beside-a-second-gpu @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-81 - An APU beside a second GPU is left on vLLM's own memory reservation
-    Given a machine whose integrated GPU shares system memory, and whose amd-smi counts a second GPU
+    Given a machine whose integrated GPU shares system memory, beside a second GPU it can use
     And a managed vLLM launch that becomes ready and whose engine answers
     When the user opens the interactive serve summary against that engine
-    Then amd-smi was asked how many GPUs the machine has
-    And the launched vLLM server was left on vLLM's own memory reservation
+    Then the launched vLLM server was left on vLLM's own memory reservation
     And the deployment summary does not mention a default memory reservation
+
+  @id:serve-apu-vllm-reserves-a-smaller-share-when-a-mask-leaves-only-the-apu @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-82 - An APU beside a second GPU the launch is told not to use is given the smaller reservation
+    Given a machine whose integrated GPU shares system memory, beside a second GPU it is told not to use
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then the deployment summary says vLLM was given a smaller memory reservation
+    And the launched vLLM server was started with a 0.3 memory reservation
+
+  # The out-of-memory advice follows what the launch ran with. "vLLM reserves ~90%
+  # by default ... lower the reservation (e.g. 0.5)" is true of a launch on vLLM's
+  # own default, which serve-41 asserts, and false of one that rocm-cli had already
+  # limited to 0.3 on a GPU that shares system memory: it would point the user at a
+  # value above the one the launch had. Same fabricated launch as serve-41, planted
+  # on the APU of serve-76; the recorded recipe is read beside the screen so the
+  # advice cannot name a reservation the launch did not have.
+  @id:serve-oom-on-the-apu-default-says-it-was-already-limited @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-83 - A launch that ran out of memory under the APU default says it was already limited
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a managed vLLM launch will run out of GPU memory
+    When the user opens the interactive serve summary for that launch
+    Then the deployment summary blames this launch for GPU memory
+    And the out-of-memory advice says rocm-cli had already limited the reservation to 0.3
+    And the out-of-memory advice does not describe vLLM's own default reservation
+    And the launched vLLM server was started with a 0.3 memory reservation

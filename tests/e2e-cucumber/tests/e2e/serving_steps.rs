@@ -3898,14 +3898,8 @@ async fn assert_gpu_fault_is_not_blamed_on_memory(world: &mut E2eWorld) {
         .expect("no interactive serve summary")
         .screen_text();
     let flattened = screen_without_whitespace(&screen);
-    // The out-of-memory guidance, not the bare flag name: on an APU host the
-    // default-reservation note legitimately names `--gpu-memory-utilization`
-    // (see serve-76), whatever way the launch ended.
     assert!(
-        !flattened.contains("ranoutofGPUmemory")
-            && !flattened.contains(&screen_without_whitespace(
-                rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT
-            )),
+        !flattened.contains("ranoutofGPUmemory") && !flattened.contains("--gpu-memory-utilization"),
         "a GPU fault is not an out-of-memory failure:\n{screen}"
     );
 }
@@ -4007,13 +4001,8 @@ async fn wait_failure_offers_no_longer_timeout(world: &mut E2eWorld) {
         !output.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS") && !output.contains("allow longer"),
         "waiting longer would not have helped a launch that died of a fault:\n{output}"
     );
-    // The out-of-memory guidance, not the bare flag name: an APU host's
-    // default-reservation note names `--gpu-memory-utilization` too (serve-76).
     assert!(
-        !output.contains("ran out of GPU memory")
-            && !screen_without_whitespace(&output).contains(&screen_without_whitespace(
-                rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT
-            )),
+        !output.contains("ran out of GPU memory") && !output.contains("--gpu-memory-utilization"),
         "a GPU fault is not an out-of-memory failure:\n{output}"
     );
 }
@@ -4439,6 +4428,60 @@ async fn assert_launch_was_left_on_vllm_default(world: &mut E2eWorld) {
         recorded_memory_reservations(world),
         Vec::<String>::new(),
         "no --gpu-memory-utilization may be passed when no default applies to this host"
+    );
+}
+
+#[then("the out-of-memory advice describes vLLM's own default reservation")]
+async fn assert_oom_advice_describes_the_vllm_default(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    assert!(
+        screen_without_whitespace(&screen).contains("vLLMreserves~90%"),
+        "a launch on vLLM's own default is told what that default is:\n{screen}"
+    );
+    assert_eq!(
+        recorded_memory_reservations(world),
+        Vec::<String>::new(),
+        "this launch carried no reservation, which is what makes that advice true of it"
+    );
+}
+
+#[then(
+    regex = r"^the out-of-memory advice says rocm-cli had already limited the reservation to (\d\.\d)$"
+)]
+async fn assert_oom_advice_says_the_reservation_was_limited(
+    world: &mut E2eWorld,
+    fraction: String,
+) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    assert!(
+        flattened.contains(&format!("rocm-clialreadylimitedvLLMto{fraction}")),
+        "the advice must say what rocm-cli had already done:\n{screen}"
+    );
+    assert!(
+        flattened.contains(&format!("and below {fraction}").replace(' ', "")),
+        "and point below that reservation, not above it:\n{screen}"
+    );
+}
+
+#[then("the out-of-memory advice does not describe vLLM's own default reservation")]
+async fn assert_oom_advice_omits_the_vllm_default(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    assert!(
+        !screen_without_whitespace(&screen).contains("vLLMreserves~90%"),
+        "a launch limited to a smaller reservation was told vLLM's default is ~90%:\n{screen}"
     );
 }
 

@@ -315,14 +315,9 @@ pub(crate) fn engine_recipe_with_gpu_memory_utilization_override(
     Some(hint)
 }
 
-/// The share of device memory vLLM is asked to reserve on a GPU that draws on
-/// system memory, when the user and the recipe have both left it unset.
-///
-/// 0.3 is the one value reported to avoid the startup fault (a ~98 GiB KV cache
-/// on a Strix Halo under WSL2 crashed the engine; 0.3 served, ROCm/rocm-cli#1132).
-/// It is a workaround for that fault, not a tuned figure: the trigger is not
-/// proven to be the size, and no other fraction was measured.
-pub(crate) const SHARED_MEMORY_GPU_MEMORY_UTILIZATION: f64 = 0.3;
+/// Re-exported from `rocm-core`, where the out-of-memory advice and the static
+/// `fix-16`/`fix-24` recipe text name the same value.
+pub(crate) use rocm_core::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION as SHARED_MEMORY_GPU_MEMORY_UTILIZATION;
 
 /// Whether `required_flags` already carry vLLM's `--gpu-memory-utilization`,
 /// in either the `--flag value` or the `--flag=value` spelling.
@@ -332,61 +327,95 @@ fn sets_gpu_memory_utilization(required_flags: &[String]) -> bool {
     })
 }
 
-/// Gives vLLM a smaller memory reservation on a GPU that shares system memory,
-/// unless one was already chosen.
+/// Whether the shared-memory default could be added to this request at all:
+/// vLLM, with neither the user nor the recipe having chosen a reservation.
 ///
-/// Call it after [`engine_recipe_with_gpu_memory_utilization_override`]: an
-/// explicit `--gpu-memory-utilization` and a catalog recipe's own value both
-/// arrive as a `--gpu-memory-utilization` in `required_flags`, and either one
-/// wins, so the default only fills a gap. Call it last among the recipe
-/// transforms, because the recipe it is handed is the one a running service's
-/// record is compared with before the service is reused.
+/// The cheap half of the decision, asked before any host is probed so a request
+/// the default can never apply to costs nothing. Whether it *is* added is decided
+/// later, under the launch lock (`service_launch::launch_recipe`), from the live
+/// services at that moment.
+pub(crate) fn shared_memory_default_can_apply(
+    engine: &str,
+    hint: Option<&EngineRecipeHint>,
+) -> bool {
+    engine.eq_ignore_ascii_case("vllm")
+        && !hint.is_some_and(|hint| sets_gpu_memory_utilization(&hint.required_flags))
+}
+
+/// The request's recipe with the smaller memory reservation a GPU that shares
+/// system memory gets, or `None` when there is nothing to add: another engine, or
+/// a reservation an explicit `--gpu-memory-utilization` or a catalog recipe's own
+/// value already chose, either of which wins over the default.
 ///
-/// vLLM only. `wanted_here` is given the recipe as it stands without the default
-/// and answers whether to add one: whether the host's GPU shares system memory,
-/// and whether a live service already runs exactly that recipe. The second
-/// matters because reuse requires the recorded recipe to equal the requested one,
-/// so a server started before the default existed, or by a build without it,
-/// would otherwise be refused with "different serve options" for a request that
-/// asked for nothing different. It is not called for another engine, or once a
-/// value is already set, so the probes it stands for run on nothing but the path
-/// that needs them.
-///
-/// Returns the hint and the note to print about what was done, `None` when the
-/// recipe was left alone. The note is built here from the same value the flag
-/// is, so the line cannot name a fraction the engine was not given.
+/// Pure: it does not ask whether the host's GPU shares system memory (that is
+/// `gpu_policy::host_gpu_shares_system_memory`) or whether a running service would
+/// be reused instead. Both are the caller's. A hint is synthesized when the model
+/// has no recipe.
 pub(crate) fn engine_recipe_with_shared_memory_default(
     engine: &str,
-    hint: Option<EngineRecipeHint>,
-    wanted_here: impl FnOnce(Option<&EngineRecipeHint>) -> bool,
-) -> (Option<EngineRecipeHint>, Option<String>) {
-    if !engine.eq_ignore_ascii_case("vllm")
-        || hint
-            .as_ref()
-            .is_some_and(|hint| sets_gpu_memory_utilization(&hint.required_flags))
-        || !wanted_here(hint.as_ref())
-    {
-        return (hint, None);
+    hint: Option<&EngineRecipeHint>,
+) -> Option<EngineRecipeHint> {
+    if !shared_memory_default_can_apply(engine, hint) {
+        return None;
     }
-    let value = SHARED_MEMORY_GPU_MEMORY_UTILIZATION;
-    let mut hint = hint.unwrap_or_else(|| EngineRecipeHint {
+    let mut hint = hint.cloned().unwrap_or_else(|| EngineRecipeHint {
         contract_version: ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
         engine: engine.to_owned(),
         ..EngineRecipeHint::default()
     });
-    set_vllm_gpu_memory_utilization(&mut hint.required_flags, value);
-    let note = format!(
+    set_vllm_gpu_memory_utilization(
+        &mut hint.required_flags,
+        SHARED_MEMORY_GPU_MEMORY_UTILIZATION,
+    );
+    Some(hint)
+}
+
+/// The reservation a launch ran with, read from the recipe it recorded
+/// ([`rocm_core::ManagedServiceRecord::engine_recipe_json`]): the fraction in its
+/// `required_flags`, whoever chose it, or vLLM's own default when there is none.
+/// A recipe that does not decode reads as no reservation, which is the wording
+/// that does not name a fraction the launch may not have had.
+pub(crate) fn reservation_of_recorded_recipe(
+    engine_recipe_json: Option<&str>,
+) -> rocm_core::VllmMemoryReservation {
+    let hint =
+        engine_recipe_json.and_then(|json| serde_json::from_str::<EngineRecipeHint>(json).ok());
+    rocm_core::VllmMemoryReservation::from_launch_flags(
+        hint.as_ref()
+            .map_or(&[][..], |hint| hint.required_flags.as_slice()),
+    )
+}
+
+/// What the launch whose report says `shared_memory_default` ran with as its
+/// memory reservation: the default `rocm serve` chose when it did, otherwise
+/// the fraction in the recipe it was given, or vLLM's own.
+pub(crate) fn launch_reservation(
+    shared_memory_default: Option<f64>,
+    recipe: Option<&EngineRecipeHint>,
+) -> rocm_core::VllmMemoryReservation {
+    match shared_memory_default {
+        Some(value) => rocm_core::VllmMemoryReservation::SharedMemoryDefault(value),
+        None => rocm_core::VllmMemoryReservation::from_launch_flags(
+            recipe.map_or(&[][..], |hint| hint.required_flags.as_slice()),
+        ),
+    }
+}
+
+/// The line to print about the default a launch ran with, built from the value
+/// the flag carries so it cannot name a fraction the engine was not given.
+pub(crate) fn shared_memory_default_note(value: f64) -> String {
+    format!(
         "this GPU shares system memory, where vLLM's default reservation (most of the device's \
          memory) has crashed the engine at startup; reserving {value} instead \
          (--gpu-memory-utilization {value}). Pass `--gpu-memory-utilization <fraction greater \
          than 0 and at most 1>` to choose another value; a model that does not fit in that \
          share needs a larger one."
-    );
-    (Some(hint), Some(note))
+    )
 }
 
 /// Rewrites `flags` so vLLM receives exactly one `--gpu-memory-utilization
-/// <value>` pair: drops any existing pair, then appends the new one.
+/// <value>` pair: drops any existing pair, in either the `--flag value` or the
+/// `--flag=value` spelling, then appends the new one.
 fn set_vllm_gpu_memory_utilization(flags: &mut Vec<String>, value: f64) {
     let existing = std::mem::take(flags);
     let mut rewritten: Vec<String> = Vec::with_capacity(existing.len() + 2);
@@ -399,6 +428,9 @@ fn set_vllm_gpu_memory_utilization(flags: &mut Vec<String>, value: f64) {
         }
         if flag == "--gpu-memory-utilization" {
             skip_value = true;
+            continue;
+        }
+        if flag.starts_with("--gpu-memory-utilization=") {
             continue;
         }
         rewritten.push(flag);
@@ -774,25 +806,29 @@ mod tests {
 
     #[test]
     fn a_gpu_sharing_system_memory_gets_the_smaller_reservation_and_a_note_naming_it() {
-        let (hint, note) = engine_recipe_with_shared_memory_default(
-            "vllm",
-            Some(vllm_hint(&["--enable-auto-tool-choice"])),
-            |_| true,
-        );
+        let request = vllm_hint(&["--enable-auto-tool-choice"]);
+        let hint = engine_recipe_with_shared_memory_default("vllm", Some(&request))
+            .expect("the default applies to a request that chose nothing");
         assert_eq!(
-            hint.expect("a hint").required_flags,
+            hint.required_flags,
             vec![
                 "--enable-auto-tool-choice".to_owned(),
                 "--gpu-memory-utilization".to_owned(),
                 "0.3".to_owned(),
             ]
         );
-        let note = note.expect("the default must be announced");
+        assert_eq!(
+            request.required_flags,
+            vec!["--enable-auto-tool-choice".to_owned()],
+            "the request as the user made it is left as it was: reuse compares against it"
+        );
+        let note = shared_memory_default_note(SHARED_MEMORY_GPU_MEMORY_UTILIZATION);
         assert!(note.contains("--gpu-memory-utilization 0.3"), "{note}");
         // Synthesizes a hint when the model has no recipe.
-        let (hint, _) = engine_recipe_with_shared_memory_default("vllm", None, |_| true);
+        let hint =
+            engine_recipe_with_shared_memory_default("vllm", None).expect("a synthesized hint");
         assert_eq!(
-            hint.expect("a synthesized hint").required_flags,
+            hint.required_flags,
             vec!["--gpu-memory-utilization".to_owned(), "0.3".to_owned()]
         );
     }
@@ -805,69 +841,43 @@ mod tests {
             vec!["--gpu-memory-utilization", "0.8"],
             vec!["--gpu-memory-utilization=0.8"],
         ] {
-            let (hint, note) =
-                engine_recipe_with_shared_memory_default("vllm", Some(vllm_hint(&flags)), |_| {
-                    panic!("the host must not be probed once a value is set")
-                });
-            assert_eq!(hint.expect("a hint").required_flags, flags);
-            assert!(note.is_none());
+            let request = vllm_hint(&flags);
+            assert!(!shared_memory_default_can_apply("vllm", Some(&request)));
+            assert!(engine_recipe_with_shared_memory_default("vllm", Some(&request)).is_none());
         }
         let explicit = engine_recipe_with_gpu_memory_utilization_override(
             "vllm",
             None,
             parse_gpu_memory_utilization(Some("0.9")).unwrap(),
         );
-        let (hint, note) = engine_recipe_with_shared_memory_default("vllm", explicit, |_| true);
-        assert_eq!(
-            hint.expect("a hint").required_flags,
-            vec!["--gpu-memory-utilization".to_owned(), "0.9".to_owned()]
-        );
-        assert!(note.is_none());
+        assert!(engine_recipe_with_shared_memory_default("vllm", explicit.as_ref()).is_none());
     }
 
     #[test]
-    fn the_default_is_judged_on_the_recipe_without_it() {
-        // `wanted_here` is where a live service already running the request is
-        // looked for, and that comparison is only meaningful against the recipe as
-        // the user's request stands, before the default is added to it.
-        let mut seen = None;
-        let (hint, note) = engine_recipe_with_shared_memory_default(
-            "vllm",
-            Some(vllm_hint(&["--enable-auto-tool-choice"])),
-            |hint| {
-                seen = hint.map(|hint| hint.required_flags.clone());
-                false
-            },
-        );
-        assert_eq!(seen, Some(vec!["--enable-auto-tool-choice".to_owned()]));
-        assert_eq!(
-            hint.expect("a hint").required_flags,
-            vec!["--enable-auto-tool-choice".to_owned()],
-            "declining leaves the recipe exactly as it was"
-        );
-        assert!(note.is_none());
+    fn the_default_applies_to_vllm_alone() {
+        assert!(engine_recipe_with_shared_memory_default("lemonade", None).is_none());
+        assert!(!shared_memory_default_can_apply("lemonade", None));
+        assert!(shared_memory_default_can_apply("VLLM", None));
     }
 
     #[test]
-    fn the_default_leaves_other_engines_and_other_hosts_alone() {
-        let (hint, note) = engine_recipe_with_shared_memory_default("lemonade", None, |_| {
-            panic!("only vLLM has the flag, so the host is never probed")
-        });
-        assert!(hint.is_none() && note.is_none());
-        let (hint, note) = engine_recipe_with_shared_memory_default(
-            "vllm",
-            Some(vllm_hint(&["--enable-auto-tool-choice"])),
-            |_| false,
-        );
+    fn the_default_replaces_neither_spelling_of_a_value_it_is_not_given() {
+        // `set_vllm_gpu_memory_utilization` is what an explicit flag goes through:
+        // it must leave one pair, whichever spelling the recipe authored.
+        let mut flags = vec![
+            "--gpu-memory-utilization=0.8".to_owned(),
+            "--enable-auto-tool-choice".to_owned(),
+            "--gpu-memory-utilization".to_owned(),
+            "0.7".to_owned(),
+        ];
+        set_vllm_gpu_memory_utilization(&mut flags, 0.5);
         assert_eq!(
-            hint.expect("a hint").required_flags,
-            vec!["--enable-auto-tool-choice".to_owned()]
-        );
-        assert!(note.is_none());
-        assert!(
-            engine_recipe_with_shared_memory_default("vllm", None, |_| false)
-                .0
-                .is_none()
+            flags,
+            vec![
+                "--enable-auto-tool-choice".to_owned(),
+                "--gpu-memory-utilization".to_owned(),
+                "0.5".to_owned(),
+            ]
         );
     }
 
