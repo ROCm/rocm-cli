@@ -227,13 +227,15 @@ jobs:
     # One queue run at a time per pushed branch: a push's start carries no pull
     # request number, so the queue side never supersedes its run, and each
     # push to main would otherwise hold a place under the queue's pull request
-    # cap. A newer push's gate waits for the older one's; GitHub keeps one
-    # waiting per group, cancelling an older waiting gate (its commit's gfx942
-    # is not required). A pull request's gate is in a group of its own run: the
-    # workflow's own group supersedes an older push to it.
+    # cap. A newer push's gate waits for the older one's, every waiting one kept
+    # (`queue: max`, up to 100), so none is cancelled unstarted; once it
+    # starts, a gate whose branch has moved on skips. A pull request's gate and
+    # a dispatch's are each in a group of their own run: the workflow's own
+    # group supersedes an older push to a pull request.
     concurrency:
-      group: ${{ github.event_name == 'pull_request' && format('e2e-gpu-queue-run-{0}', github.run_id) || format('e2e-gpu-queue-{0}-{1}', github.event_name, github.ref) }}
+      group: ${{ github.event_name == 'push' && format('e2e-gpu-queue-push-{0}', github.ref) || format('e2e-gpu-queue-run-{0}', github.run_id) }}
       cancel-in-progress: false
+      queue: max
     # Set when this job skipped itself on purpose (the lane is switched off, this
     # branch adds queue-pr-step.yml, or the branch moved on): a skip, not a
     # failure. On a pull request the gfx942 check in `e2e-report` still fails

@@ -566,7 +566,9 @@ through the [classify-changes](../.github/actions/classify-changes/action.yml)
 action that `ci.yml`'s `changes` job uses too, so both workflows read one
 definition of each category. A new push to a pull request
 cancels that PR's older run; push, `merge_group` and manual runs each get a
-group of their own, so none is cancelled or replaced by another. The heavy
+group of their own, so none is cancelled or replaced by another. Within a push
+run, the gfx942 queue gate waits for the previous push's gate on the same
+branch, in a job group that keeps every waiting gate rather than replacing it. The heavy
 `@merge-queue` serves therefore no longer run on gfx942, the only per-PR vLLM
 target (`e2e-gpu-queue`): they run only on the Windows Strix Halo and WSL2 lanes (both set
 `E2E_MERGE_QUEUE` for `merge_group`), and the only vLLM serve

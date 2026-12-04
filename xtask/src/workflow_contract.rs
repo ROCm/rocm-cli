@@ -12818,12 +12818,14 @@ permissions:
             "the gate must cancel the queue step it started when it fails or is cancelled"
         );
         // A push's run is never superseded, so its gates go one at a time per
-        // ref; a pull request's gate is in a group of its own run.
+        // ref, every waiting one kept (`queue: max`: none is cancelled unstarted,
+        // which the report would read as a lane that ran with no report); a pull
+        // request's gate and a dispatch's are each in a group of their own run.
         assert!(
             gate.contains(
-                "    concurrency:\n      group: ${{ github.event_name == 'pull_request' && format('e2e-gpu-queue-run-{0}', github.run_id) || format('e2e-gpu-queue-{0}-{1}', github.event_name, github.ref) }}\n      cancel-in-progress: false\n"
+                "    concurrency:\n      group: ${{ github.event_name == 'push' && format('e2e-gpu-queue-push-{0}', github.ref) || format('e2e-gpu-queue-run-{0}', github.run_id) }}\n      cancel-in-progress: false\n      queue: max\n"
             ),
-            "the gate must run one at a time per pushed ref, never cancelling one going"
+            "the gate must run one at a time per pushed ref, keeping every waiting one"
         );
         // From main, never from the pull request's own copy of the workflow: the
         // runner runs only the file as it is on main.
@@ -12991,8 +12993,9 @@ permissions:
         /// its end, answers as above.
         view_pattern: &'a str,
         /// Calls of `gh run download` of a step that left files that fail
-        /// before one answers.
+        /// before one answers, from the step run of this count on (1: the start).
         download_fail: u32,
+        download_fail_from: u32,
         /// What the start step left, `(path, content)`, and its conclusion.
         start: Vec<(&'a str, &'a str)>,
         start_conclusion: &'a str,
@@ -13037,6 +13040,7 @@ permissions:
                 view_running: 0,
                 view_pattern: "",
                 download_fail: 0,
+                download_fail_from: 1,
                 start: vec![("request.txt", "gh-301-1\n")],
                 start_conclusion: "success",
                 statuses: vec!["ready"],
@@ -13281,7 +13285,7 @@ run)
       fi ;;
     download)
       if [ "$4 $5" != "--name queue-pr-run-results" ]; then echo "downloaded another artifact: $4 $5" >&2; exit 1; fi
-      if [ -n "$(ls -A "$STATE/runs/$3/files" 2>/dev/null)" ] && [ "$(bump download-fail)" -le "$DOWNLOAD_FAIL" ]; then
+      if [ "$3" -ge $((300 + DOWNLOAD_FAIL_FROM)) ] && [ -n "$(ls -A "$STATE/runs/$3/files" 2>/dev/null)" ] && [ "$(bump download-fail)" -le "$DOWNLOAD_FAIL" ]; then
         echo "HTTP 502" >&2; exit 1
       fi
       if [ -n "$(ls -A "$STATE/runs/$3/files" 2>/dev/null)" ]; then
@@ -13321,6 +13325,7 @@ esac
             .env("INPUTS", step_inputs().join(" "))
             .env("VIEW_PATTERN", gate.view_pattern)
             .env("DOWNLOAD_FAIL", gate.download_fail.to_string())
+            .env("DOWNLOAD_FAIL_FROM", gate.download_fail_from.to_string())
             .env("LISTED", if gate.listed { "true" } else { "false" })
             .env("VIEW_FAIL", gate.view_fail.to_string())
             .env("VIEW_QUEUED", gate.view_queued.to_string())
@@ -13842,6 +13847,23 @@ esac
         });
         assert_eq!(lost.code, 1, "{}", lost.log);
         assert!(lost.log.contains("left no request id"), "{}", lost.log);
+        // A green status step's files are asked for 5 times too, not read as no
+        // answer after 2: its first look must not count as unanswered.
+        let status = run_gate_script(&Gate {
+            start: vec![("request.txt", "gh-301-1\n")],
+            statuses: vec!["ready"],
+            download_fail_from: 2,
+            download_fail: 4,
+            ..Gate::default()
+        });
+        assert_eq!(status.code, 0, "{}", status.log);
+        assert_eq!(
+            status.calls_starting("run download 302 "),
+            5,
+            "{:?}",
+            status.calls
+        );
+        assert!(!status.log.contains("got no answer"), "{}", status.log);
         // A refused start failed, and its refused.txt is the reason the gate
         // shows: it is asked for as often as a green step's files.
         let refused = run_gate_script(&Gate {
@@ -15105,6 +15127,17 @@ esac
             assert!(
                 flat.contains(&needed),
                 "docs/nightly-on-the-queue.md must say, for the steps: {needed}"
+            );
+        }
+        // The doc and both workflows' comments give that start bound as it is.
+        for (what, text) in [
+            ("docs/nightly-on-the-queue.md", flat.clone()),
+            ("e2e-selfhosted.yml", selfhosted.clone()),
+            ("queue-pr-step.yml", read_workflow("queue-pr-step.yml")),
+        ] {
+            assert!(
+                text.contains(&format!("{STEP_START_SECS} s")),
+                "{what} must give a start's bound as {STEP_START_SECS} s"
             );
         }
         // One step's job: a start asked again for STEP_START_SECS at most, then

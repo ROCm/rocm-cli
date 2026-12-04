@@ -121,11 +121,11 @@ started, skips with a note and dispatches nothing: the queue would test that new
 commit (which has a run of its own where this is a push; a dispatch from a branch
 without one ends skipped). A tip it cannot read fails the job instead. A push's
 run carries no pull request number, so nothing supersedes it: the gate job runs
-one at a time per pushed branch (a job concurrency group), so pushes to `main`
-hold one place under the queue's pull request cap, not one each. A newer push's
-gate waits for the older one's, and GitHub cancels an older gate still waiting
-when a newer one joins (an advisory failure, since gfx942 is not required of a
-push).
+one at a time per pushed branch (a job concurrency group that keeps every
+waiting gate, `queue: max`), so pushes to `main` hold one place under the
+queue's pull request cap, not one each. A newer push's gate waits for the older
+one's, then starts and skips if the branch has moved on since. A dispatch's gate
+is not grouped.
 A pull request from a fork gets no queue run, since
 its token cannot dispatch, and neither does one from Dependabot, whose token is
 read-only whatever the workflow asks for (its gate is skipped) and the queue only checks out branches of this
