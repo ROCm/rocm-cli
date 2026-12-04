@@ -1604,12 +1604,11 @@ jobs:
         }
     }
 
-    /// Each nightly DevLab Dispatch lane's `runs-on` must track its per-PR
-    /// counterpart's, byte for byte: both jobs in each pair claim to run on
-    /// the same pool host (the nightly job's header comment), and nothing else
-    /// pins that claim -- reverting a nightly job to its old static
-    /// `native`/`wsl` labels would leave every other assertion in this file
-    /// green while the comment quietly went false again.
+    /// In each pair below, the nightly lane's `runs-on` must equal its
+    /// e2e-selfhosted.yml counterpart's, which must name the `devlab-dispatch`
+    /// pool. Nothing else ties the two together: reverting a nightly job to its
+    /// old static `native`/`wsl` labels would leave every other assertion in
+    /// this file green.
     #[test]
     fn nightly_devlab_dispatch_lanes_share_the_per_pr_pool_labels() {
         let sh = read_workflow("e2e-selfhosted.yml");
@@ -1632,8 +1631,8 @@ jobs:
             );
             assert_eq!(
                 per_pr, nightly_values,
-                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly -- both are \
-                 documented as the same DevLab Dispatch pool"
+                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly, so both \
+                 target the same DevLab Dispatch pool"
             );
         }
     }
