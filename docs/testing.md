@@ -7852,6 +7852,31 @@ developer's, not a grading runner) may show the real CLI's output and miss the p
 miss on the `logs_contain` pin with the agent otherwise behaving as expected is that,
 not a regression.
 
+## Doctor Skill Reference Guards
+
+Two tests hold what the rocm-doctor skill's [`reference.md`](../skills/rocm-doctor/reference.md)
+and [`SKILL.md`](../skills/rocm-doctor/SKILL.md) say about `rocm diagnose --model` and about flags to
+the CLI, beside the catalog and `fix` checks of `skill_reference.rs`:
+
+- [`skill_flag_mentions.rs`](../apps/rocm/src/skill_flag_mentions.rs) (in `apps/rocm`, so it reads the
+  real clap tree) checks every bare `--flag` the skill names. `advised_commands` already parses each
+  span that starts with `rocm`, so `rocm diagnose --top 3` is held to the CLI; "`--top N` limits the
+  text report" starts with the flag and was not. In `reference.md`, a flag under a `###` heading that starts with `rocm <command>`
+  must be one of that command's own; anywhere else it must be a flag of some command.
+  `FOREIGN_FLAGS` lists the flags of other tools the skill names, with the owner, and a test holds each
+  entry to a mention in the skill and to not being a `rocm` flag.
+- [`skill_reference_values.rs`](../tests/e2e-cucumber/tests/skill_reference_values.rs) checks the value
+  lists `reference.md` gives for `--model`: the verdicts, the estimate outcomes, the reasons an estimate
+  cannot be made, and the KV cache types. Each is compared with the CLI's list in both directions, by
+  the name serde writes. The CLI's lists are the hidden `ALL` constants of `ModelVerdict`,
+  `EstimateOutcome`, `CannotEstimateReason` and `KvCacheType`, and `rocm-core`'s unit tests hold each to
+  its serialized spelling. A variant left out of an `ALL` is left out of the comparison, so a new variant
+  joins its list in the same change.
+
+CI runs the first in the `test` job over the crates a change selects (`skills/` selects `rocm`) and the
+second as `skill_reference.rs` runs (`skills/rocm-doctor/` selects `e2e-cucumber`). Neither says whether
+the CLI the skill names is in a release: `--engine` is on main and in no release, and these tests pass.
+
 ## Dashboard Chat Request Timeout
 
 A dashboard chat message is cut off after a fixed wait so a hung backend ends the
