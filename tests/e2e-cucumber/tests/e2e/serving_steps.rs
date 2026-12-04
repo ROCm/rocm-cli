@@ -1379,8 +1379,11 @@ async fn serve_aim_canary_with_key(world: &mut E2eWorld, api_key: Option<&str>) 
 #[when("the user stops the AIM service")]
 async fn stop_aim_service(world: &mut E2eWorld) {
     let status = stop_scenario_services(world);
+    // One line per service (`join_stop_outcomes`), each `<id>: stopped` only
+    // when its stop succeeded; `every_service_stopped` says why that is checked
+    // per line and why an empty status fails, and its unit tests pin both.
     assert!(
-        status.contains(": stopped"),
+        e2e_cucumber::every_service_stopped(&status),
         "expected the AIM service to stop cleanly, got: {status}"
     );
     // A stop that leaves the container running would let the next serve reuse
