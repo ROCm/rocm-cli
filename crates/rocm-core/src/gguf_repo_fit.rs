@@ -1154,6 +1154,51 @@ mod tests {
         );
     }
 
+    /// Both kinds of empty repository leave `quantizations` as
+    /// `Some(RepositoryFit)` with no rows in it, so the plain-text report has
+    /// to decide for itself whether to draw the table.
+    ///
+    /// `repository_fit_lines` pushes the `quantizations of ...` heading before
+    /// it has looked at a single row, so the only thing standing between a
+    /// GGUF-less repository and a heading printed over nothing is
+    /// `render_model_readiness_text`'s `!fit.quantizations.is_empty()`. The
+    /// `--json` scenarios cover these two states at the evidence level and the
+    /// e2e ones ask for machine-readable output, so neither reaches the text
+    /// renderer -- this is the only test that fails if that guard is dropped.
+    #[test]
+    fn an_empty_repository_prints_no_quantization_heading_in_the_text_report() {
+        for projectors in [0, 2] {
+            let fit = repository_fit(
+                "o/r",
+                RepositoryProbe {
+                    quants: Vec::new(),
+                    projectors,
+                },
+                &request(),
+                &host(24.0),
+            );
+            let mut readiness = not_curated("o/r");
+            apply_repository_fit(&mut readiness, fit);
+            assert!(
+                readiness
+                    .quantizations
+                    .as_ref()
+                    .is_some_and(|fit| fit.quantizations.is_empty()),
+                "premise: the fit is attached and holds no rows (projectors={projectors})"
+            );
+            let text = crate::model_readiness::render_model_readiness_text(&readiness);
+            assert!(
+                !text.contains("quantizations of o/r"),
+                "a repository with nothing to size may not head an empty table \
+                 (projectors={projectors}): {text}"
+            );
+            assert!(
+                !text.contains("smallest first"),
+                "the heading may not appear in any wording (projectors={projectors}): {text}"
+            );
+        }
+    }
+
     /// A repository answer's caveats are labelled `note:`, never `recipe
     /// note:`, for the same reason a single estimate's are: no recipe was read.
     ///
