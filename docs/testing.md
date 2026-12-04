@@ -1274,16 +1274,54 @@ never lands on the other side of the target from the verdict: 19 in 383 (4.96%)
 prints as 4.9%.
 
 It reads and prints, and is not a CI gate: the one process it starts is a
-`gh api` GET, no workflow runs it, and it exits 0 whatever the rate (the tests
-`gh_is_only_ever_asked_to_read`, `no_workflow_runs_the_command` and
-`the_command_succeeds_whatever_the_rate`). The API lists at most 1000 runs for a
-filtered query, so a window holding that many `merge_group` runs is refused with
-a request for a shorter `--days` rather than counted short (`RUN_LISTING_CAP`).
+`gh api` GET, it exits 0 whatever the rate, and the only workflow step that
+runs it is the nightly measurement below, which cannot fail its job (the tests
+`gh_is_only_ever_asked_to_read`, `the_command_succeeds_whatever_the_rate` and
+`only_the_nightly_runs_the_command_and_never_as_a_gate`). The API lists at most
+1000 runs for a filtered query, so a window holding that many `merge_group` runs
+is refused with a request for a shorter `--days` rather than counted short
+(`RUN_LISTING_CAP`).
 The unit tests need no network; one of them ties the `E2E tests (` prefix to the
 hardware lanes in [e2e-selfhosted.yml](../.github/workflows/e2e-selfhosted.yml):
 
 ```bash
 cargo test -p xtask gpu_rerun_rate
+```
+
+The nightly publishes the figure. `release-readiness-nightly` in
+[nightly.yml](../.github/workflows/nightly.yml) runs
+`cargo xtask gpu-rerun-rate --days 30 --json` after the step that has already
+built xtask and after it has uploaded the readiness facts, and uploads the
+summary as the `gpu-rerun-rate-nightly` artifact. `publish-e2e-wiki` then
+renders it with [gpu-rerun-wiki.sh](../.github/scripts/gpu-rerun-wiki.sh): one
+line under the header of the `E2E-Support-Matrix` wiki page, and one row at the
+top of the `E2E-Rerun-History` page, which keeps at most 400 rows. A row is
+added by every run that publishes the page, a manual run of the nightly
+included. Each row records the 30-day rate and the first-attempt failure share,
+so successive rows show whether a rise is one entry passing through the window
+(it drops out 30 days later) or a rate that keeps climbing; the wiki's own git
+history keeps each night's grid beside it.
+
+The measurement cannot fail the readiness job, and a failed or missing one never
+blanks the page: the line then says the rate was not measured, and no history
+row is added. A history page whose table header is not the renderer's (a hand
+edit, or a column set changed later) is left as it is, with a warning, rather
+than rewritten without its rows; the page is still published. The renderer
+prints the command's own `under_target` verdict and rounds down the same way, so
+the wiki cannot disagree with the command. Both wiki publishers replay their
+commit onto a push that landed after their clone and try again, up to three
+pushes in all, and fail the job after the third rejection. The contract tests
+that hold this:
+
+```bash
+cargo test -p xtask nightly_measures_the_gpu_rerun_rate_where_xtask_is_already_built
+cargo test -p xtask the_rerun_wiki_line_agrees_with_the_command_and_survives_a_bad_measurement
+cargo test -p xtask the_rerun_wiki_renderer_handles_every_state_of_the_measurement
+cargo test -p xtask the_rerun_history_is_bounded_newest_first_and_untouched_without_a_measurement
+cargo test -p xtask a_failed_measurement_still_publishes_the_matrix_page
+cargo test -p xtask the_wiki_job_publishes_the_page_and_the_history_row
+cargo test -p xtask both_wiki_publishers_replay_onto_a_concurrent_push
+cargo test -p xtask a_wiki_push_rejected_three_times_fails_the_job
 ```
 
 ## CI test selection

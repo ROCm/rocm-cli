@@ -1643,17 +1643,38 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-    needs: e2e-report-nightly
+    # release-readiness-nightly measures the GPU-lane re-run rate. Its result
+    # is not in the `if:` below, so a failed or partial readiness job still
+    # lets the grid publish; the re-run line then says "not measured".
+    needs:
+      - e2e-report-nightly
+      - release-readiness-nightly
     if: ${{ !cancelled() && (needs.e2e-report-nightly.result == 'success' || needs.e2e-report-nightly.result == 'failure') && github.repository == 'ROCm/rocm-cli' && github.ref == 'refs/heads/main' }}
     concurrency:
       group: publish-e2e-wiki
       cancel-in-progress: false
     steps:
+      - name: Check out the wiki renderer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/gpu-rerun-wiki.sh
+          sparse-checkout-cone-mode: false
+
       - name: Download consolidated nightly report
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: e2e-consolidated-report-nightly
           path: consolidated
+
+      - name: Download GPU-lane re-run measurement
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        # Absent when the measurement failed; the renderer prints "not
+        # measured" and adds no history row rather than failing the page.
+        continue-on-error: true
+        with:
+          name: gpu-rerun-rate-nightly
+          path: rerun-rate
 
       - name: Push page to the wiki
         env:
@@ -1670,6 +1691,12 @@ jobs:
             exit 0
           fi
           page=E2E-Support-Matrix.md
+          history=E2E-Rerun-History.md
+          summary=rerun-rate/summary.json
+          # The renderer never fails on a bad measurement; this fallback is for
+          # the renderer itself being unavailable, so the grid still publishes.
+          rerun_line=$(bash .github/scripts/gpu-rerun-wiki.sh line "$summary") \
+            || rerun_line="GPU-lane re-runs in the merge queue: not measured in this run."
           {
             echo "# E2E support matrix (latest nightly)"
             echo
@@ -1678,9 +1705,13 @@ jobs:
             echo "- Run: [${GITHUB_RUN_NUMBER}](${RUN_URL})"
             echo "- Commit: [\`${GITHUB_SHA::12}\`](${COMMIT_URL})"
             echo "- Date: $(date -u +'%Y-%m-%d %H:%M UTC')"
+            echo "- ${rerun_line} ([history](E2E-Rerun-History))"
             echo
             cat consolidated/support-matrix.md
-          } > "/tmp/${page}"
+          } > "${RUNNER_TEMP:-/tmp}/${page}"
+          # RUNNER_TEMP rather than /tmp so the contract tests can run this
+          # script in a sandbox of their own; publish-release-readiness-wiki
+          # keeps /tmp, which its own guard test reads.
 
           wiki="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
           # GitHub creates the wiki's git repo only when the first page is
@@ -1690,13 +1721,30 @@ jobs:
             echo "::error::Cannot clone the wiki. If this is the first run, enable the wiki in repo settings and create its first page once in the web UI (GitHub does not create the wiki git repo until then); otherwise it may be a transient network failure, so re-run the job."
             exit 1
           fi
-          cp "/tmp/${page}" "wiki/${page}"
+          cp "${RUNNER_TEMP:-/tmp}/${page}" "wiki/${page}"
+          bash .github/scripts/gpu-rerun-wiki.sh history "$summary" "wiki/${history}" \
+            "$(date -u +%Y-%m-%d)" "[${GITHUB_RUN_NUMBER}](${RUN_URL})" "[\`${GITHUB_SHA::12}\`](${COMMIT_URL})" \
+            || echo "::warning::Could not update ${history} (see the message above); publishing the matrix page without it."
           cd wiki
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "$page"
+          if [ -f "$history" ]; then
+            git add "$history"
+          fi
           git commit -m "Update E2E support matrix from nightly run ${GITHUB_RUN_NUMBER}"
-          git push origin HEAD
+          # publish-release-readiness-wiki pushes to the same wiki and can land
+          # between this clone and this push; replay onto it and try again.
+          for attempt in 1 2 3; do
+            if git push origin HEAD; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::The wiki push was rejected three times."
+              exit 1
+            fi
+            git pull --rebase
+          done
 
   # Computes a mechanical GO/NO-GO release-readiness verdict and status table
   # from this run's own build/E2E results and the commits/known issues since
@@ -1710,6 +1758,8 @@ jobs:
     permissions:
       contents: read
       issues: read
+      # The GPU-lane re-run measurement below lists merge-queue runs and jobs.
+      actions: read
     needs:
       - nightly
       - windows-nightly
@@ -1757,6 +1807,35 @@ jobs:
         with:
           name: release-readiness-nightly
           path: release-readiness/
+
+      # The merge-queue GPU-lane re-run rate that publish-e2e-wiki puts on the
+      # wiki. Measured here because this job has already built xtask for the
+      # readiness step, so it costs no build of its own, and after the facts
+      # upload, so this advisory step can never hold the verdict back. It
+      # cannot fail this job, and a failed measurement leaves no summary.json,
+      # which publish-e2e-wiki reads as "not measured"
+      # (.github/scripts/gpu-rerun-wiki.sh).
+      - name: Measure GPU-lane re-runs in the merge queue
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p rerun-rate
+          cargo xtask gpu-rerun-rate --days 30 --json > rerun-rate/summary.json.partial
+          mv rerun-rate/summary.json.partial rerun-rate/summary.json
+          bash .github/scripts/gpu-rerun-wiki.sh line rerun-rate/summary.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload GPU-lane re-run measurement
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gpu-rerun-rate-nightly
+          path: rerun-rate/summary.json
+          if-no-files-found: ignore
 
   # Drafts prose (feature/fix summaries, a "Considerations for Next Release"
   # paragraph) from the facts computed above; never counts, PR numbers, or the
@@ -1972,7 +2051,18 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "$page"
           git commit -m "Update release readiness from nightly run ${GITHUB_RUN_NUMBER}"
-          git push origin HEAD
+          # publish-e2e-wiki pushes to the same wiki and can land between this
+          # clone and this push; replay onto it and try again.
+          for attempt in 1 2 3; do
+            if git push origin HEAD; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::The wiki push was rejected three times."
+              exit 1
+            fi
+            git pull --rebase
+          done
 
   # Ends the run once everything that can report has. A lane given up on above is
   # still queued, so without this the run would stay pending until GitHub's 24h
