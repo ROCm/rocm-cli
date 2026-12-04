@@ -124,10 +124,8 @@ async fn user_asks_cli_and_supervisor_version(world: &mut E2eWorld) {
         supervisor.status.success(),
         "rocmd --version failed: {supervisor:?}"
     );
-    world.cli_outputs = Some(vec![
-        cli,
-        String::from_utf8_lossy(&supervisor.stdout).into_owned(),
-    ]);
+    world.cli_output = Some(cli);
+    world.cli_other_output = Some(String::from_utf8_lossy(&supervisor.stdout).into_owned());
 }
 
 #[when("the user lists available engines")]
@@ -281,10 +279,11 @@ async fn assert_version_returned(world: &mut E2eWorld) {
 
 #[then("the supervisor reports the version string the CLI reports")]
 async fn assert_supervisor_version_matches_cli(world: &mut E2eWorld) {
-    let outputs = world.cli_outputs.as_ref().expect("no commands were run");
-    let [cli, supervisor] = outputs.as_slice() else {
-        panic!("expected the CLI and the supervisor outputs: {outputs:?}");
-    };
+    let cli = world.cli_output.as_ref().expect("no CLI version was read");
+    let supervisor = world
+        .cli_other_output
+        .as_ref()
+        .expect("no supervisor version was read");
     let cli_version = cli
         .trim()
         .strip_prefix("rocm-cli ")

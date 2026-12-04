@@ -332,13 +332,13 @@ jobs:
           done
           # The installed binaries must be the ones this tag built, so a stale
           # target/release tree cannot ship a wheel that disagrees with the
-          # release. `rocm --version` is `rocm-cli X.Y.Z (<tag>, <hash>)`, the
-          # shape "Check the release binary's version" checks. `rocmd` reports
-          # the workspace package version, which is not bumped per release, so
-          # it is only required to run and name itself.
+          # release. `rocm --version` is `rocm-cli X.Y.Z (tag <tag>, commit <hash>)`,
+          # the shape "Check the release binary's version" checks. `rocmd`
+          # reports the same version string, but only has to run and name
+          # itself here.
           release="${VERSION#v}"
           reported="$("${venv}/bin/rocm" --version)"
-          prefix="rocm-cli ${release} (${VERSION}, "
+          prefix="rocm-cli ${release} (tag ${VERSION}, commit "
           if [[ "${reported}" != "${prefix}"*")" ]]; then
             echo "rocm reports '${reported}', expected '${prefix}<hash>)'" >&2
             exit 1
@@ -420,7 +420,7 @@ jobs:
         run: |
           $version = $env:VERSION
           $output = (& .\target\release\rocm.exe --version | Out-String).Trim()
-          $prefix = "rocm-cli $($version.Substring(1)) ($version, "
+          $prefix = "rocm-cli $($version.Substring(1)) (tag $version, commit "
           if (-not ($output.StartsWith($prefix, [StringComparison]::Ordinal) -and $output.EndsWith(')', [StringComparison]::Ordinal))) {
             throw "release binary reports '$output', expected '$prefix<hash>)'"
           }
@@ -529,12 +529,12 @@ jobs:
             }
           }
           # See the Linux job's smoke test: `rocm --version` is
-          # `rocm-cli X.Y.Z (<tag>, <hash>)`, and `rocmd` only has to run and
-          # name itself.
+          # `rocm-cli X.Y.Z (tag <tag>, commit <hash>)`, and `rocmd` only has to
+          # run and name itself.
           $release = if ($tag.StartsWith("v", [StringComparison]::Ordinal)) { $tag.Substring(1) } else { $tag }
           $reported = ((& "$venv\Scripts\rocm.exe" "--version") -join "").Trim()
           if ($LASTEXITCODE -ne 0) { throw "rocm --version failed with exit code $LASTEXITCODE" }
-          $prefix = "rocm-cli $release ($tag, "
+          $prefix = "rocm-cli $release (tag $tag, commit "
           if (-not ($reported.StartsWith($prefix, [StringComparison]::Ordinal) -and $reported.EndsWith(')', [StringComparison]::Ordinal))) {
             throw "rocm reports '$reported', expected '$prefix<hash>)'"
           }

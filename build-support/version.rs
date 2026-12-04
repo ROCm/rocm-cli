@@ -63,12 +63,18 @@ pub fn emit_version_env() {
     // An empty value is not a version; `format_cli_version` substitutes one.
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let nightly = nightly_date().map(|date| {
-        nightly_version(
-            run_git(&["tag", "--list", "v*", "--sort=-v:refname"])
-                .as_deref()
-                .and_then(latest_stable_tag),
-            &date,
-        )
+        let tags = run_git(&["tag", "--list", "v*", "--sort=-v:refname"]);
+        let latest = tags.as_deref().and_then(latest_stable_tag);
+        if latest.is_none() {
+            // Without a tag the version is `0.0.0-nightly.<date>` and nothing
+            // else in the asset names shows it, so say it here. The usual
+            // cause is a checkout that did not fetch tags.
+            println!(
+                "cargo:warning=ROCM_CLI_NIGHTLY_DATE is set but no stable v* tag was found; \
+                 the nightly version is based on 0.0.0. Fetch tags before building."
+            );
+        }
+        nightly_version(latest, &date)
     });
 
     println!("cargo:rustc-env=ROCM_CLI_VERSION_REF={version_ref}");
@@ -730,6 +736,40 @@ mod tests {
                 option_env!("ROCM_CLI_VERSION_NIGHTLY"),
             )
         );
+    }
+
+    /// The labelled prefix a release binary prints, `<version> (tag <tag>, commit `,
+    /// is checked by release.yml in four places (the Linux and Windows
+    /// "Check the release binary's version" steps and both wheel smoke
+    /// tests), each written in its own shell. Derive the prefix from
+    /// `format_cli_version`, so changing the format fails here instead of on
+    /// the next tagged release.
+    #[test]
+    fn release_workflow_checks_the_prefix_format_cli_version_prints() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))
+            .expect("reading release.yml")
+            .replace("\r\n", "\n");
+        let printed = format_cli_version("v1.2.3", "HASH", "0.1.0", None);
+        let prefix = printed
+            .strip_suffix("HASH)")
+            .expect("the string ends with the hash");
+        // Each form names the release and the tag the way its shell does.
+        for (release, tag) in [
+            ("${VERSION#v}", "${VERSION}"),
+            ("${release}", "${VERSION}"),
+            ("$($version.Substring(1))", "$version"),
+            ("$release", "$tag"),
+        ] {
+            let expected = format!(
+                "rocm-cli {}",
+                prefix.replace("v1.2.3", tag).replace("1.2.3", release)
+            );
+            assert!(
+                workflow.contains(&format!("\"{expected}\"")),
+                "release.yml has no check for the prefix `{expected}`"
+            );
+        }
     }
 
     /// The release-tag grammar lives in three places: `release_version` here,
