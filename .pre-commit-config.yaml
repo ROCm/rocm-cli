@@ -112,7 +112,7 @@ repos:
         name: markdown links resolve (lychee)
         entry: cargo xtask lychee --if-available
         language: system
-        verbose: true # surfaces the skip/version warnings; silent on a pass
+        verbose: true # surfaces the skip/version warnings
         # A rename or deletion anywhere can break a link without touching any
         # .md, and a delete-only commit has no changed files to match a filter.
         always_run: true
@@ -236,14 +236,13 @@ repos:
       - id: powershell-script-analyzer
         name: PSScriptAnalyzer
         # Lints every .ps1 with PSScriptAnalyzer, which also covers syntax (a file
-        # that fails to parse is reported as a ParseError). The xtask auto-detects
-        # PowerShell 7+ (pwsh) or pre-installed Windows PowerShell (powershell) and
-        # skips cleanly on non-Windows hosts (CI lints on Windows), or if neither
-        # it nor the PSScriptAnalyzer module is present.
+        # that fails to parse is reported as a ParseError). CONTRIBUTING.md says
+        # when it skips instead.
         # On CI the dedicated `powershell-lint` job runs this under both editions.
         entry: cargo xtask powershell-lint
         language: system
         files: \.ps1$
+        verbose: true # shows why it skipped
         groups: [local-tools] # runs in the dedicated `powershell-lint` CI job
 
   # Generated manifests: MANIFEST.md's dependency table and THIRD_PARTY_NOTICES.txt
@@ -312,5 +311,6 @@ repos:
         language: system
         files: '^((.*/)?Cargo\.(toml|lock)|xtask/.*|about\.(toml|hbs)|THIRD_PARTY_NOTICES\.txt)$'
         pass_filenames: false
+        verbose: true # shows why it skipped
         stages: [pre-commit]
         groups: [local-tools] # CI covers it in the `third-party-notices` job
