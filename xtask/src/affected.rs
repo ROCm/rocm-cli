@@ -663,17 +663,19 @@ mod tests {
     }
 
     /// A graph with the crates whose tests read docs and skills from outside
-    /// their own directory, and a leaf that reads nothing. `rocm-core` is one of
-    /// them, for `README.md` alone, and has to exist here: a declared reader the
-    /// graph does not know widens the selection to the whole workspace, so
-    /// leaving it out would fail these tests against `Selection::Workspace`
-    /// instead of the package set they name -- a confusing failure about this
-    /// fixture rather than about the behaviour under test.
+    /// their own directory, and a leaf that reads nothing. `rocm-core` and
+    /// `e2e-cucumber` are two of them, for `README.md` alone, and have to exist
+    /// here: a declared reader the graph does not know widens the selection to
+    /// the whole workspace, so leaving one out would fail these tests against
+    /// `Selection::Workspace` instead of the package set they name -- a
+    /// confusing failure about this fixture rather than about the behaviour
+    /// under test.
     fn reader_graph() -> Graph {
         let crate_dirs = vec![
             ("rocm".to_string(), "apps/rocm".to_string()),
             ("rocm-core".to_string(), "crates/rocm-core".to_string()),
             ("xtask".to_string(), "xtask".to_string()),
+            ("e2e-cucumber".to_string(), "tests/e2e-cucumber".to_string()),
             ("leaf".to_string(), "crates/leaf".to_string()),
         ];
         let rev_deps = crate_dirs
@@ -691,7 +693,8 @@ mod tests {
     /// there, so CI's `Test (affected crates)` job skipped the `rocm` and
     /// `xtask` tests that read it (`docs/nightly-on-the-queue.md` is read by
     /// `the_queue_doc_states_its_channels_and_its_remaining_gap`, and
-    /// `advised_commands` reads every `README.md`, `docs/` and `skills/` file).
+    /// `advised_commands` reads every `README.md`, `docs/` and `skills/` file,
+    /// and the e2e crate's `skill_installer_claims` also reads `README.md`).
     #[test]
     fn a_doc_or_skill_a_test_reads_selects_its_readers_in_ci() {
         for path in [
@@ -705,13 +708,16 @@ mod tests {
                 "{path}"
             );
         }
-        // The README has a third reader: `rocm-core` holds the quantization cap
-        // the README prints. Asserted apart from the others so that the extra
-        // crate is this file's claim about the README specifically, rather than
+        // The README has more readers than the other docs: `rocm-core` holds the
+        // quantization cap the README prints, and the e2e crate's
+        // `skill_installer_claims` holds the doctor skill's install commands to
+        // the README's. Asserted apart from the others so that the extra crates
+        // are this file's claim about the README specifically, rather than
         // something every doc quietly drags in.
         assert_eq!(
             select_with_readers(&["README.md".to_string()], &reader_graph()),
-            Selection::Packages(names(&["rocm", "rocm-core", "xtask"]))
+            Selection::Packages(names(&["rocm", "rocm-core", "xtask", "e2e-cucumber"])),
+            "README.md"
         );
     }
 
