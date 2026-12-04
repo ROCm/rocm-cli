@@ -913,6 +913,7 @@ impl Drop for E2eWorld {
 /// the stop's stderr as one line, header first and cut to a maximum length (see
 /// [`e2e_cucumber::stop_failure_summary`]), since stderr is where the stop says
 /// why.
+///
 /// Teardown discards the account — there, a failure to stop is unfortunate but
 /// has no reader. The serve retry quotes it, because there this is the
 /// load-bearing step: if no record existed yet, or the stop failed, the next

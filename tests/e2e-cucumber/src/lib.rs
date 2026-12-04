@@ -214,7 +214,11 @@ pub fn cli_failure_report(args: &[&str], rc: i32, stdout: &str, stderr: &str) ->
 /// `render_unconfirmed_service_stop` in `apps/rocm/src/services_text.rs`
 /// renders them. Output with no such line is joined in the order it came. The
 /// result is cut to [`STOP_FAILURE_SUMMARY_MAX_CHARS`] characters, keeping the
-/// head, so one chatty stop cannot flood the failure it is quoted in.
+/// head, so one chatty stop cannot flood the failure it is quoted in. Whatever
+/// the stop wrote to stderr before the error (a startup notice, a panicking
+/// worker thread) lands ahead of the cause and uses the budget first; anyhow's
+/// trailing `Stack backtrace:` section, which follows the report, is what the
+/// cut drops.
 pub fn stop_failure_summary(stderr: &str) -> String {
     let mut lines: Vec<&str> = stderr
         .lines()
@@ -233,9 +237,10 @@ pub fn stop_failure_summary(stderr: &str) -> String {
 /// `"; "` themselves (`render_unconfirmed_service_stop` in
 /// `apps/rocm/src/services_text.rs`, the "did not complete; rocm does not keep
 /// this warning" wording), so a `"; "` between services would read as part of
-/// the previous service's detail. Each outcome is one line already
-/// ([`stop_failure_summary`] joins a stop's lines with ` | `), so the newline
-/// is the only line break in the result.
+/// the previous service's detail. A failed stop's quoted stderr is one line
+/// already ([`stop_failure_summary`] joins its lines with ` | `), so the newline
+/// is the only line break a quoted stop contributes; the other outcomes
+/// interpolate a path or an I/O error, which this does not normalise.
 pub fn join_stop_outcomes(outcomes: &[String]) -> String {
     outcomes.join("\n")
 }

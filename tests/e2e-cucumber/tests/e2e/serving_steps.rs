@@ -1335,8 +1335,12 @@ async fn serve_aim_canary_with_key(world: &mut E2eWorld, api_key: Option<&str>) 
 #[when("the user stops the AIM service")]
 async fn stop_aim_service(world: &mut E2eWorld) {
     let status = stop_scenario_services(world);
+    // One line per service (`join_stop_outcomes`), each `<id>: stopped` only
+    // when its stop succeeded. Checked per line: a failed stop quotes raw
+    // stderr, which can contain `: stopped` itself, and a failed service next to
+    // a stopped one must not pass.
     assert!(
-        status.contains(": stopped"),
+        status.lines().all(|line| line.ends_with(": stopped")),
         "expected the AIM service to stop cleanly, got: {status}"
     );
     // A stop that leaves the container running would let the next serve reuse
