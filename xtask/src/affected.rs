@@ -672,12 +672,13 @@ mod tests {
         assert_eq!(sel, Selection::Packages(want));
     }
 
-    /// A graph with the two crates whose tests read docs and skills from outside
+    /// A graph with the crates whose tests read docs and skills from outside
     /// their own directory, and a leaf that reads nothing.
     fn reader_graph() -> Graph {
         let crate_dirs = vec![
             ("rocm".to_string(), "apps/rocm".to_string()),
             ("xtask".to_string(), "xtask".to_string()),
+            ("e2e-cucumber".to_string(), "tests/e2e-cucumber".to_string()),
             ("leaf".to_string(), "crates/leaf".to_string()),
         ];
         let rev_deps = crate_dirs
@@ -695,13 +696,13 @@ mod tests {
     /// there, so CI's `Test (affected crates)` job skipped the `rocm` and
     /// `xtask` tests that read it (`docs/nightly-on-the-queue.md` is read by
     /// `the_queue_doc_states_its_channels_and_its_remaining_gap`, and
-    /// `advised_commands` reads every `README.md`, `docs/` and `skills/` file).
+    /// `advised_commands` reads every `README.md`, `docs/` and `skills/` file,
+    /// and the e2e crate's `skill_installer_claims` also reads `README.md`).
     #[test]
     fn a_doc_or_skill_a_test_reads_selects_its_readers_in_ci() {
         for path in [
             "docs/nightly-on-the-queue.md",
             "docs/testing.md",
-            "README.md",
             "skills/rocm-cli-assistant/SKILL.md",
         ] {
             assert_eq!(
@@ -710,6 +711,11 @@ mod tests {
                 "{path}"
             );
         }
+        assert_eq!(
+            select_with_readers(&["README.md".to_string()], &reader_graph()),
+            Selection::Packages(names(&["rocm", "xtask", "e2e-cucumber"])),
+            "README.md"
+        );
     }
 
     /// The widening adds to the directory-based selection and keeps its other
