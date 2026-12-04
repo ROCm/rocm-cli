@@ -261,7 +261,8 @@ Feature: Chat and endpoint detection
   # run keeps it as one argument. The pip index fixture and the installed `uv`
   # are therock-next-15's (an unpinned preview reads the ROCm 10 index, which
   # needs a `uv` to resolve), so the preview resolves without network or GPU.
-  # Runs on mock (no GPU).
+  # That the refused call installed nothing is checked by the chat-turn unit
+  # tests in apps/rocm/src/providers.rs, not here. Runs on mock (no GPU).
   @id:chat-assistant-value-unsafe-to-paste-refused
   Scenario: chat-22 - A folder the chat assistant chose that a Windows shell would split is refused, not offered to paste
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
