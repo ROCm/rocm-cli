@@ -5115,6 +5115,14 @@ inputs come from the environment for parity with those scripts:
 `ROCM_CLI_SIGNING_PRIVATE_KEY_PATH` (a PEM file) or
 `ROCM_CLI_SIGNING_PRIVATE_KEY_PEM` (an inline PEM); set
 `ROCM_CLI_REQUIRE_SIGNATURE=1` to fail unless a signature is produced.
+Every archive entry records `SOURCE_DATE_EPOCH` when it is set and not empty,
+otherwise the `HEAD` commit time, so packaging must run from a git checkout or
+with `SOURCE_DATE_EPOCH` set; the same staged files and timestamp then give
+byte-identical archives (see [release-trust.md](release-trust.md#signing-inputs)). The unit
+tests in [archive.rs](../xtask/src/package/archive.rs) package the same files
+twice with different mtimes, creation order and (on Unix) modes and require identical
+bytes, and check each entry's recorded metadata; they cover both the tarball
+and the zip writer on every platform.
 
 ### Install lifecycle (opt-in `@lifecycle` E2E)
 

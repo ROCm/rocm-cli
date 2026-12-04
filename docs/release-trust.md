@@ -21,6 +21,24 @@ cross-platform command that builds the bundle (`.tar.gz` on Unix, `.zip` on
 Windows), writes the `.sha256` sidecar, and emits the detached `.sig` when a
 signing key is configured.
 
+Packaging the same staged files twice with the same `cargo xtask` and the same
+timestamp gives byte-identical archives, so a release archive's `.sha256`
+sidecar depends on the bundle's contents and that timestamp, not on file
+mtimes, ownership, umask or directory order on the packaging host. Every entry
+records the same timestamp: `SOURCE_DATE_EPOCH` when it is set and not empty
+(seconds since the Unix epoch), otherwise the commit time of the checkout's
+`HEAD`. Packaging stops if neither is available, and a malformed
+`SOURCE_DATE_EPOCH` is an error, not a reason to fall back. A zip stores that
+time as an MS-DOS date in UTC, which has two-second resolution and cannot hold
+a date before 1980-01-01 (an earlier time is stored as that date) or after
+2107 (packaging fails). Entries are written in byte order of their name, with modes taken
+from the path alone (`0755` for directories, `bin/` and the installers,
+`0644` otherwise) and, in the tarball, uid and gid 0 with no owner names; the
+gzip header carries no timestamp. The writers are in
+[archive.rs](../xtask/src/package/archive.rs). This covers the archive step
+only: whether two builds of the same commit produce the same `rocm` and `rocmd`
+binaries is a separate question this does not settle.
+
 Set one of these secrets or environment variables before release packaging:
 
 ```text
