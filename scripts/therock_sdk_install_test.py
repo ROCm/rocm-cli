@@ -21,14 +21,16 @@ install then checks the runtime manifest and its pip cache at
 `<install-root>/pip-cache`, `python -m rocm_sdk version` and `targets`,
 `rocm_sdk.find_libraries("amdhip64", "hipblas")`, the installed SDK and PyTorch
 distributions, and that the vLLM adapter's `detect` runs (it reports
-`external_vllm` whether or not anything is installed, so this is not a detection
-check).
+`external_vllm` whether or not anything is installed, `detect_response_for` in
+engines/vllm/src/lib.rs, so this is not a detection check).
 
 Known stale against the current CLI: since the move from pip to uv, the plan
-prints no `pip_cache_dir:` line and a real install records `pip_cache_dir:
-None` in the runtime manifest; and the torch and torchvision specs carry a
-`[device-...]` extra before `==`, so `torch==` and `torchvision==` no longer
-match. A run fails at those checks before it reaches the others. Treat a failure there as the script's, not the CLI's, until they are
+(`write_wheel_plan` in apps/rocm/src/therock/wheel_plan.rs) prints no
+`pip_cache_dir:` line and a real install records `pip_cache_dir: None` in the
+runtime manifest (`install_wheel_runtime` in apps/rocm/src/therock.rs); and the
+torch and torchvision specs carry a `[device-...]` extra before `==`
+(`therock_pip_package_specs` in apps/rocm/src/therock/resolve/wheel.rs), so
+`torch==` and `torchvision==` no longer match. A run fails at those checks before it reaches the others. Treat a failure there as the script's, not the CLI's, until they are
 updated.
 
     # full live run, GPU family auto-detected

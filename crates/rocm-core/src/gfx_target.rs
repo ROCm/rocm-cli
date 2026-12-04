@@ -945,9 +945,10 @@ mod tests {
     //    `host_gpu::render` gfx90c tests.
     //
     // The detected-host door (a real Ryzen 4000/5000 laptop) has no end-to-end
-    // lane: `detect_host_gfx_target` reads real sysfs or WMI and has no
-    // override, so a green `runtime-19` (the `--family` door) is no evidence
-    // about host detection.
+    // scenario: on Linux `detect_host_gfx_target` reads the KFD topology through
+    // `host_path`, which a simulated host root can plant but no scenario does,
+    // and the Windows WMI read has no override. So a green `runtime-19` (the
+    // `--family` door) is no evidence about host detection.
     #[test]
     fn gfx_target_has_no_rocm_build_names_only_gfx90c() {
         assert!(gfx_target_has_no_rocm_build("gfx90c"));

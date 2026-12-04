@@ -21,9 +21,10 @@
 //!
 //! The PEP 440 order (`7.9` < `7.10.0`, `7.0.0b1` < `7.0.0rc1` < `7.0.0` <
 //! `7.0.0.post1`, `7.2.4.70204` above `7.2.4`) does not decide every pick on
-//! its own: tarball builds are picked by upload time first, and the release
-//! channel only considers a strict `X.Y.Z` version, so `7.2.4.70204` is never
-//! picked there. Two spellings of one version (`7.0.0-rc1`, `7.0.0rc1`) are not
+//! its own: tarball builds are picked by upload time first, and with no version
+//! requested the release channel only considers a strict `X.Y.Z` version, so
+//! `7.2.4.70204` is not picked there (`select_rocm_version` in
+//! resolve/wheel.rs). Two spellings of one version (`7.0.0-rc1`, `7.0.0rc1`) are not
 //! an update for a tarball runtime, but a wheel runtime for an exact device
 //! target installed under one spelling can still report `repair_available`
 //! against an index that publishes the other, because its runtime key and

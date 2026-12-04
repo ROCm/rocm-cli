@@ -172,7 +172,7 @@ Feature: Stopping a managed service
   # kill and the cleared record exist for. service-stop-08 below is the same stop
   # with a token that does not match.
   #
-  # No CI job runs this scenario; "Windows host check" in
+  # No required CI job runs this scenario; "Windows host check" in
   # docs/manual-testing.md says how to run it and what no test reaches on
   # Windows. Select the Linux scenarios with `-n "service-stop-(0[1-689]|1[01])"`,
   # not `-n "service-stop"`, which would run this one on Linux, where it fails
