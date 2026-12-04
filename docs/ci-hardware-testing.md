@@ -733,7 +733,16 @@ tree's own `active.json`, which lives inside the shared tree and is therefore
 visible through the symlink. Without that, a serve fails with `no active ROCm
 runtime is configured` while the precondition still passes.
 
-It is a **cache with invalidation and repair**, not a one-shot install. Each
+When the CLI refuses an activation in the tree (for example `runtime Python
+executable is missing`), the `a managed runtime is active` precondition fails with
+more than the CLI's line: a fresh `rocm runtimes list` and what the runtimes folder
+holds, because the next scenario and the next run reuse the tree and the state
+cannot be read afterwards. The best-effort activation that precedes a serve prints
+the same report on stderr without failing the step. What the report holds, and
+what it does not cover, is in `activation_failure_report` in
+[shared_runtime.rs](../tests/e2e-cucumber/src/shared_runtime.rs).
+
+The tree is a **cache with invalidation and repair**, not a one-shot install. Each
 self-hosted lane calls:
 
 ```bash
