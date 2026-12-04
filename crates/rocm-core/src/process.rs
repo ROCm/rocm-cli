@@ -1413,7 +1413,7 @@ mod tests {
              carries an engine's error chain:\n{log}"
         );
     }
-    use crate::test_support::workspace_test_artifact_dir;
+    use crate::test_support::TestRoot;
     use std::process::Stdio;
 
     /// A system tool is started from the system directory, never by a bare name
@@ -1486,14 +1486,8 @@ mod tests {
     const LOCK_CHILD_READY_ENV: &str = "ROCM_CORE_TEST_LOCK_READY";
     const HANDOFF_PORT_ENV: &str = "ROCM_CORE_TEST_HANDOFF_PORT";
 
-    fn lock_test_dir(label: &str) -> PathBuf {
-        let dir = workspace_test_artifact_dir().join(format!(
-            "{label}-{}-{}",
-            std::process::id(),
-            crate::unix_time_millis()
-        ));
-        fs::create_dir_all(&dir).expect("create lock test dir");
-        dir
+    fn lock_test_dir(label: &str) -> TestRoot {
+        TestRoot::new(label)
     }
 
     /// Re-run this test binary, executing exactly one `#[ignore]`d helper test in
@@ -1539,7 +1533,8 @@ mod tests {
 
     #[test]
     fn bounded_file_lock_excludes_independent_handles_and_fails_closed_on_timeout() {
-        let path = lock_test_dir("core-bounded-lock-exclusive").join("launch.lock");
+        let root = lock_test_dir("core-bounded-lock-exclusive");
+        let path = root.join("launch.lock");
         let held = FileLock::acquire_bounded(&path, Duration::from_secs(5)).expect("first holder");
         assert_eq!(held.path(), path.as_path());
 

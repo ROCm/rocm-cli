@@ -117,31 +117,25 @@ impl RocmToolExecutor for BinToolExecutor {
 mod tests {
     use super::*;
     use rocm_core::AppPaths;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// A hermetic `AppPaths` rooted under the OS temp dir so tests never touch
-    /// real home. Built directly (no env mutation) so it stays unsafe-free and
-    /// safe under test parallelism.
-    fn temp_paths() -> AppPaths {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "rocm-dash-seam-{}-{}-{n}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        AppPaths {
+    /// A hermetic `AppPaths` in a test root outside the checkout, so tests
+    /// never touch the real home. Built directly (no env mutation) so it stays
+    /// unsafe-free and safe under test parallelism. Hold the root for as long
+    /// as the paths are used.
+    fn temp_paths() -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new("rocm-dash-seam");
+        let paths = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
-        }
+        };
+        (root, paths)
     }
 
     #[test]
     fn seam_read_only_intent_returns_json() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute("engines", &serde_json::json!({}));
         match outcome {
             RocmToolOutcome::Result(v) => {
@@ -159,7 +153,8 @@ mod tests {
 
     #[test]
     fn seam_mutating_intent_returns_approval() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute(
             "install_sdk",
             &serde_json::json!({
@@ -193,7 +188,8 @@ mod tests {
     /// plan with nothing unsafe in it is shown.
     #[test]
     fn seam_passes_a_safe_model_call_through_like_the_operators_own() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         match exec.execute_model_call("engines", &serde_json::json!({})) {
             RocmToolOutcome::Result(v) => assert!(
                 v.pointer("/structuredContent/engines")
@@ -228,7 +224,8 @@ mod tests {
     /// goes through `execute`) is theirs and is staged for approval.
     #[test]
     fn seam_refuses_a_model_chosen_value_but_not_the_operators_own() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let args = serde_json::json!({
             "channel": "release",
             "format": "wheel",
@@ -259,7 +256,8 @@ mod tests {
     /// same request typed by the operator (`/plan`, through `execute`) is not.
     #[test]
     fn seam_refuses_a_plan_for_a_model_request_but_not_the_operators_own() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let args = serde_json::json!({ "request": "install therock into /mnt/R&D/rocm" });
         match exec.execute_model_call("natural_language_plan", &args) {
             RocmToolOutcome::Error(error) => assert!(
@@ -282,7 +280,8 @@ mod tests {
     fn seam_execute_rejects_public_bind_before_approval() {
         // (d) an UNSAFE mutating call fails validation in execute() → Error, NOT
         // ApprovalRequired. The approval modal never opens for a rejected call.
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute(
             "launch_server",
             &serde_json::json!({ "model": "m", "host": "0.0.0.0" }),
@@ -295,7 +294,8 @@ mod tests {
 
     #[test]
     fn seam_execute_rejects_cpu_device_before_approval() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute(
             "launch_server",
             &serde_json::json!({ "model": "m", "host": "127.0.0.1", "device": "cpu" }),
@@ -314,7 +314,8 @@ mod tests {
     /// which is what an executed command looks like.
     #[test]
     fn seam_rejects_mutating_rocm_command() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
 
         let outcome = exec.execute("rocm_command", &serde_json::json!({ "args": ["serve"] }));
         assert!(
@@ -373,7 +374,9 @@ mod tests {
             return;
         }
 
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute_approved(
             "rocm_command",
             &serde_json::json!({
@@ -429,7 +432,8 @@ mod tests {
     fn seam_execute_approved_rejects_unsafe_call_via_validator() {
         // execute_approved re-validates: a public-bind launch_server is rejected
         // (the validators stay the single gate even on the approved path).
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute_approved(
             "launch_server",
             &serde_json::json!({ "model": "m", "host": "0.0.0.0" }),
@@ -531,7 +535,8 @@ mod tests {
     /// `chat/mcp_bridge.rs`.
     #[test]
     fn seam_approval_card_matches_the_command_approval_runs() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let mut disagreements = Vec::new();
         for (name, payload) in nested_arguments_calls() {
             match exec.execute(name, &payload) {
@@ -559,7 +564,8 @@ mod tests {
     /// test above could pass by refusing every call.
     #[test]
     fn seam_approval_card_matches_the_command_for_plain_calls() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         for (name, mut payload) in nested_arguments_calls() {
             payload
                 .as_object_mut()
@@ -587,7 +593,8 @@ mod tests {
     /// intent assembled some other way still cannot run the inner payload.
     #[test]
     fn seam_refuses_nested_arguments_before_approval_and_on_replay() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         for (name, payload) in nested_arguments_calls() {
             match exec.execute(name, &payload) {
                 RocmToolOutcome::Error(e) => assert!(
@@ -612,7 +619,8 @@ mod tests {
     /// model must describe the call the model made, not an object inside it.
     #[test]
     fn seam_refuses_nested_arguments_on_read_only_tools() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute(
             "rocm_command",
             &serde_json::json!({

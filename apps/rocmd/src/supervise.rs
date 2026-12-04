@@ -1632,8 +1632,8 @@ mod tests {
     #[test]
     fn read_new_log_phase_advances_and_tracks_latest() {
         use std::io::Write as _;
-        // Workspace-local test root (rooted at CARGO_MANIFEST_DIR, not the
-        // ambient temp dir) — same helper the other rocmd tests use.
+        // A test root outside the checkout, removed when the test ends — the
+        // same helper the other rocmd tests use.
         let dir = unique_test_root(&format!("rocmd-phase-{}", std::process::id()));
         let log = dir.join("svc.log");
         std::fs::write(&log, "boot\nDownloading shards: 100%\n").unwrap();
@@ -1649,8 +1649,6 @@ mod tests {
         let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(f, "Loading model weights took 3s").unwrap();
         assert_eq!(read_new_log_phase(&log, &mut pos), Some("loading"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

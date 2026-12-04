@@ -726,7 +726,6 @@ pub(crate) mod tests {
     use rocm_core::{AppPaths, ManagedServiceRecord, RocmCliConfig};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
-    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
 
@@ -2028,7 +2027,11 @@ pub(crate) mod tests {
     /// leaves behind.
     fn ready_service_that_dies_mid_chunked_stream(
         name: &str,
-    ) -> Result<(PathBuf, AppPaths, thread::JoinHandle<Result<String>>)> {
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        thread::JoinHandle<Result<String>>,
+    )> {
         ready_service_answering_chat_with(name, answer_then_die_on_a_chunk_boundary)
     }
 
@@ -2055,7 +2058,11 @@ pub(crate) mod tests {
     fn ready_service_answering_chat_with(
         name: &str,
         mut respond: impl FnMut(&mut TcpStream) -> Result<()> + Send + 'static,
-    ) -> Result<(PathBuf, AppPaths, thread::JoinHandle<Result<String>>)> {
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        thread::JoinHandle<Result<String>>,
+    )> {
         let (root, paths) = temp_app_paths(name);
         paths.ensure()?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -2791,26 +2798,14 @@ pub(crate) mod tests {
         body.len() >= content_length
     }
 
-    fn temp_app_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("providers")
-            .join(format!(
-                "rocm-provider-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        let _ = fs::remove_dir_all(&root);
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn temp_app_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-provider-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]

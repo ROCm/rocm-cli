@@ -1171,7 +1171,6 @@ mod tests {
     use crate::chat;
     use rocm_core::{runtime_python_executable_in_env, runtime_rocm_library_filename};
     use std::net::TcpListener;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(super) fn unused_local_port() -> Result<u16> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -1180,7 +1179,7 @@ mod tests {
 
     #[test]
     fn status_without_install_is_plain() -> Result<()> {
-        let paths = test_paths("comfyui-status");
+        let (_root, paths) = test_paths("comfyui-status");
         let config = RocmCliConfig::default();
         let rendered = render_status(&paths, &config)?;
         assert!(rendered.contains("installed: no"));
@@ -1194,7 +1193,7 @@ mod tests {
         // With a ComfyUI install and an active runtime present it must render
         // "ROCm runtime:" and "Default ROCm runtime", never the stale
         // "ROCm install" labels the rename left behind.
-        let paths = test_paths("comfyui-status-runtime-label");
+        let (_root, paths) = test_paths("comfyui-status-runtime-label");
         let runtime = ready_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         write_runtime_manifest(&paths, &runtime)?;
         // Built from `runtime_app_root`, the same helper `install()` uses, rather
@@ -1273,7 +1272,7 @@ mod tests {
 
     #[test]
     fn reused_source_url_falls_back_to_current_url_when_no_manifest_on_disk() {
-        let paths = test_paths("comfyui-reused-url-no-manifest");
+        let (_root, paths) = test_paths("comfyui-reused-url-no-manifest");
 
         let url = reused_source_url(&paths);
 
@@ -1282,7 +1281,7 @@ mod tests {
 
     #[test]
     fn reused_source_url_returns_recorded_url_from_valid_manifest() -> Result<()> {
-        let paths = test_paths("comfyui-reused-url-valid-manifest");
+        let (_root, paths) = test_paths("comfyui-reused-url-valid-manifest");
         let recorded_url = "https://example.invalid/prior-comfyui-source.tar.gz";
         save_manifest(&paths, &test_manifest_with_source_url(&paths, recorded_url))?;
 
@@ -1297,7 +1296,7 @@ mod tests {
         // Mutation-sensitive: fails the instant `reused_source_url` reverts
         // from `.ok().flatten()` to propagating `load_manifest`'s error,
         // which is the exact regression this PR shipped and then fixed.
-        let paths = test_paths("comfyui-reused-url-corrupt-manifest");
+        let (_root, paths) = test_paths("comfyui-reused-url-corrupt-manifest");
         let path = manifest_path(&paths);
         fs::create_dir_all(path.parent().expect("manifest path has a parent"))?;
         fs::write(&path, b"not valid json")?;
@@ -1310,7 +1309,7 @@ mod tests {
 
     #[test]
     fn logs_render_inline_latest_output() -> Result<()> {
-        let paths = test_paths("comfyui-logs");
+        let (_root, paths) = test_paths("comfyui-logs");
         let logs = app_root(&paths).join("logs");
         fs::create_dir_all(&logs)?;
         let install_log = logs.join("install-100.log");
@@ -1369,7 +1368,7 @@ mod tests {
 
     #[test]
     fn log_tail_decodes_utf16_and_strips_ansi() -> Result<()> {
-        let paths = test_paths("comfyui-log-cleanup");
+        let (_root, paths) = test_paths("comfyui-log-cleanup");
         let log = app_root(&paths).join("logs").join("start-utf16.log");
         fs::create_dir_all(log.parent().context("test log has no parent")?)?;
         let text = "\u{feff}\u{1b}[32m[INFO]\u{1b}[0m Device: AMD Radeon RX 9070 XT\n";
@@ -1390,13 +1389,14 @@ mod tests {
         Ok(read_log_tail(path, limit)?.lines)
     }
 
-    fn tail_fixture(name: &str, bytes: &[u8]) -> Result<PathBuf> {
-        let paths = test_paths(name);
+    /// A log holding `bytes`, in a root the caller holds while it reads it.
+    fn tail_fixture(name: &str, bytes: &[u8]) -> Result<(crate::test_support::TestRoot, PathBuf)> {
+        let (root, paths) = test_paths(name);
         let dir = app_root(&paths).join("logs");
         fs::create_dir_all(&dir)?;
         let path = dir.join("start-fixture.log");
         fs::write(&path, bytes)?;
-        Ok(path)
+        Ok((root, path))
     }
 
     fn utf16_le(text: &str, bom: bool) -> Vec<u8> {
@@ -1422,7 +1422,7 @@ mod tests {
     /// the log's size on disk, so a message is asserted with the state it
     /// describes.
     fn render_lone_log(name: &str, bytes: &[u8]) -> Result<(String, u64)> {
-        let paths = test_paths(name);
+        let (_root, paths) = test_paths(name);
         let logs = app_root(&paths).join("logs");
         fs::create_dir_all(&logs)?;
         let log = logs.join("start-fixture.log");
@@ -1479,10 +1479,9 @@ mod tests {
     fn read_tail_lines_a_large_file_is_read_through_a_bounded_window() -> Result<()> {
         // A line far outside the tail window is not returned however large the
         // limit: the log is not read whole.
-        let log = tail_fixture("comfyui-tail-large", &large_log_with_head_marker())?;
+        let (_log_root, log) = tail_fixture("comfyui-tail-large", &large_log_with_head_marker())?;
 
         let lines = read_tail_lines(&log, 10_000)?;
-        fs::remove_file(&log)?;
 
         assert!(!lines.iter().any(|line| line == "HEAD-MARKER"));
         assert_eq!(lines.last().map(String::as_str), Some("TAIL-MARKER"));
@@ -1501,11 +1500,10 @@ mod tests {
             text.push_str(&filler);
         }
         text.push_str("TAIL-MARKER\r\n");
-        let log = tail_fixture("comfyui-tail-large-utf16", &utf16_le(&text, true))?;
+        let (_log_root, log) = tail_fixture("comfyui-tail-large-utf16", &utf16_le(&text, true))?;
         assert!(fs::metadata(&log)?.len() > 6_000_000);
 
         let lines = read_tail_lines(&log, 10_000)?;
-        fs::remove_file(&log)?;
 
         assert!(!lines.iter().any(|line| line == "HEAD-MARKER"));
         assert_eq!(lines.last().map(String::as_str), Some("TAIL-MARKER"));
@@ -1519,7 +1517,7 @@ mod tests {
     #[test]
     fn read_tail_lines_decodes_a_bomless_utf16_log_and_strips_ansi() -> Result<()> {
         let text = "\u{1b}[32m[INFO]\u{1b}[0m one\r\n\u{1b}[1;31mtwo\u{1b}[0m\r\n";
-        let log = tail_fixture("comfyui-tail-utf16-nobom", &utf16_le(text, false))?;
+        let (_log_root, log) = tail_fixture("comfyui-tail-utf16-nobom", &utf16_le(text, false))?;
 
         let lines = read_tail_lines(&log, 5)?;
 
@@ -1529,7 +1527,8 @@ mod tests {
 
     #[test]
     fn read_tail_lines_strips_ansi_from_an_eight_bit_log() -> Result<()> {
-        let log = tail_fixture("comfyui-tail-ansi-utf8", b"\x1b[32mgreen\x1b[0m done\n")?;
+        let (_log_root, log) =
+            tail_fixture("comfyui-tail-ansi-utf8", b"\x1b[32mgreen\x1b[0m done\n")?;
 
         assert_eq!(read_tail_lines(&log, 5)?, vec!["green done"]);
         Ok(())
@@ -1537,7 +1536,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_decodes_invalid_eight_bit_text_lossily() -> Result<()> {
-        let log = tail_fixture("comfyui-tail-invalid", b"ok\nbad\xffbyte\nlast\n")?;
+        let (_log_root, log) = tail_fixture("comfyui-tail-invalid", b"ok\nbad\xffbyte\nlast\n")?;
 
         assert_eq!(
             read_tail_lines(&log, 5)?,
@@ -1548,7 +1547,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_missing_file_is_a_not_found_error_naming_the_path() {
-        let paths = test_paths("comfyui-tail-missing");
+        let (_root, paths) = test_paths("comfyui-tail-missing");
         let missing = app_root(&paths).join("logs").join("absent.log");
 
         let error = read_tail_lines(&missing, 5).expect_err("a missing log must not read");
@@ -1571,7 +1570,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_limit_zero_returns_nothing_for_an_existing_log() -> Result<()> {
-        let log = tail_fixture("comfyui-tail-zero", b"a\nb\n")?;
+        let (_log_root, log) = tail_fixture("comfyui-tail-zero", b"a\nb\n")?;
 
         assert!(read_tail_lines(&log, 0)?.is_empty());
         Ok(())
@@ -1579,7 +1578,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_returns_every_line_when_fewer_than_the_limit() -> Result<()> {
-        let log = tail_fixture("comfyui-tail-few", b"a\nb\n")?;
+        let (_log_root, log) = tail_fixture("comfyui-tail-few", b"a\nb\n")?;
 
         assert_eq!(read_tail_lines(&log, 50)?, vec!["a", "b"]);
         Ok(())
@@ -1587,7 +1586,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_keeps_a_final_line_without_a_trailing_newline() -> Result<()> {
-        let log = tail_fixture("comfyui-tail-no-newline", b"a\nb\nc")?;
+        let (_log_root, log) = tail_fixture("comfyui-tail-no-newline", b"a\nb\nc")?;
 
         assert_eq!(read_tail_lines(&log, 2)?, vec!["b", "c"]);
         Ok(())
@@ -1595,7 +1594,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_strips_crlf_line_endings() -> Result<()> {
-        let log = tail_fixture("comfyui-tail-crlf", b"a\r\nb\r\n")?;
+        let (_log_root, log) = tail_fixture("comfyui-tail-crlf", b"a\r\nb\r\n")?;
 
         assert_eq!(read_tail_lines(&log, 5)?, vec!["a", "b"]);
         Ok(())
@@ -1603,7 +1602,7 @@ mod tests {
 
     #[test]
     fn status_reports_stopped_when_saved_comfyui_pid_is_gone() -> Result<()> {
-        let paths = test_paths("comfyui-stale-state");
+        let (_root, paths) = test_paths("comfyui-stale-state");
         let logs = app_root(&paths).join("logs");
         fs::create_dir_all(&logs)?;
         let port = unused_local_port()?;
@@ -1688,7 +1687,7 @@ mod tests {
     fn saving_the_run_record_replaces_the_file_rather_than_rewriting_it_in_place() -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let paths = test_paths("comfyui-state-atomic");
+        let (_root, paths) = test_paths("comfyui-state-atomic");
         let path = plant_unreadable_record(&paths, UNREADABLE_RECORDS[0])?;
         let before_ino = fs::metadata(&path)?.ino();
         let state = ComfyUiState {
@@ -1710,7 +1709,6 @@ mod tests {
                 other_entries(&path, "running.json")?,
             ))
         });
-        remove_test_root(&paths);
         let (after_ino, saved, leftovers) = saved?;
 
         assert_ne!(
@@ -1736,7 +1734,7 @@ mod tests {
     fn saving_the_manifest_replaces_the_file_rather_than_rewriting_it_in_place() -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let paths = test_paths("comfyui-manifest-atomic");
+        let (_root, paths) = test_paths("comfyui-manifest-atomic");
         let path = manifest_path(&paths);
         fs::create_dir_all(path.parent().context("manifest path has no parent")?)?;
         fs::write(&path, "{\"app_id\": \"comfy")?;
@@ -1750,7 +1748,6 @@ mod tests {
                 other_entries(&path, "current.json")?,
             ))
         });
-        remove_test_root(&paths);
         let (after_ino, loaded, leftovers) = saved?;
 
         assert_ne!(
@@ -1806,14 +1803,13 @@ mod tests {
     /// file with "access denied"), so this runs everywhere.
     #[test]
     fn something_other_than_a_file_at_the_record_is_an_error_not_no_record() -> Result<()> {
-        let paths = test_paths("comfyui-record-is-a-directory");
+        let (_root, paths) = test_paths("comfyui-record-is-a-directory");
         let path = state_path(&paths);
         fs::create_dir_all(path.join("inside"))?;
 
         let read = read_saved_state(&paths);
         let status = render_status_with(&paths, &RocmCliConfig::default(), quiet_default_address);
         let stop = process::stop_with(&paths, quiet_default_address);
-        remove_test_root(&paths);
 
         let expected = format!("failed to read {}", path.display());
         let read = read.expect_err("a directory is not a record");
@@ -1830,13 +1826,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_dangling_link_at_the_record_is_an_error_not_no_record() -> Result<()> {
-        let paths = test_paths("comfyui-record-dangling-link");
+        let (_root, paths) = test_paths("comfyui-record-dangling-link");
         let path = state_path(&paths);
         fs::create_dir_all(path.parent().context("no parent")?)?;
         std::os::unix::fs::symlink(path.with_file_name("gone.json"), &path)?;
 
         let read = read_saved_state(&paths);
-        remove_test_root(&paths);
 
         let error = read.expect_err("a dangling link is not \"no record\"");
         assert!(
@@ -1851,7 +1846,7 @@ mod tests {
     /// nothing else names.
     #[test]
     fn logs_with_a_saved_record_also_show_an_older_start_log_in_the_runtime_folder() -> Result<()> {
-        let paths = test_paths("comfyui-logs-runtime-folder-saved");
+        let (_root, paths) = test_paths("comfyui-logs-runtime-folder-saved");
         let runtime_app = paths
             .data_dir
             .join("runtimes")
@@ -1883,7 +1878,6 @@ mod tests {
         )?;
 
         let rendered = render_logs(&paths, 10);
-        remove_test_root(&paths);
 
         let rendered = rendered?;
         for (log, line) in [(&current, "current run"), (&older, "older run")] {
@@ -1904,7 +1898,7 @@ mod tests {
     #[test]
     fn logs_over_an_unreadable_record_show_a_start_log_in_the_runtime_folder() -> Result<()> {
         for (index, text) in UNREADABLE_RECORDS.iter().enumerate() {
-            let paths = test_paths(&format!("comfyui-logs-runtime-folder-{index}"));
+            let (_root, paths) = test_paths(&format!("comfyui-logs-runtime-folder-{index}"));
             let runtime_app = paths
                 .data_dir
                 .join("runtimes")
@@ -1921,7 +1915,6 @@ mod tests {
             plant_unreadable_record(&paths, text)?;
 
             let rendered = render_logs(&paths, 10);
-            remove_test_root(&paths);
 
             let rendered = rendered?;
             assert!(
@@ -1945,7 +1938,7 @@ mod tests {
     /// showing the logs as if there were no record.
     #[test]
     fn logs_over_a_record_that_cannot_be_read_fails_naming_it() -> Result<()> {
-        let paths = test_paths("comfyui-logs-record-is-a-directory");
+        let (_root, paths) = test_paths("comfyui-logs-record-is-a-directory");
         let logs = app_root(&paths).join("logs");
         fs::create_dir_all(&logs)?;
         fs::write(logs.join("start-200.log"), "run 1\n")?;
@@ -1953,7 +1946,6 @@ mod tests {
         fs::create_dir_all(path.join("inside"))?;
 
         let rendered = render_logs(&paths, 10);
-        remove_test_root(&paths);
 
         let error = rendered.expect_err("a directory is not a record");
         assert!(
@@ -2035,12 +2027,11 @@ mod tests {
     /// nothing is written, since there is no report to print.
     #[test]
     fn a_stop_that_failed_is_audited_and_returned_without_a_report() -> Result<()> {
-        let paths = test_paths("comfyui-report-stop-error");
+        let (_root, paths) = test_paths("comfyui-report-stop-error");
         let mut out = Vec::new();
 
         let outcome = report_stop(&paths, Err(anyhow::anyhow!("boom")), &mut out);
         let audit = fs::read_to_string(paths.audit_events_path()).unwrap_or_default();
-        remove_test_root(&paths);
 
         let error = outcome.expect_err("the stop's error is returned");
         assert_eq!(format!("{error:#}"), "boom");
@@ -2065,7 +2056,7 @@ mod tests {
                 Ok(())
             }
         }
-        let paths = test_paths("comfyui-report-stop-closed-pipe");
+        let (_root, paths) = test_paths("comfyui-report-stop-closed-pipe");
 
         let outcome = report_stop(
             &paths,
@@ -2076,7 +2067,6 @@ mod tests {
             &mut ClosedPipe,
         );
         let audit = fs::read_to_string(paths.audit_events_path()).unwrap_or_default();
-        remove_test_root(&paths);
 
         assert!(outcome.is_err(), "the failed write is still reported");
         assert!(audit.contains("ComfyUI stop requested"), "{audit}");
@@ -2093,7 +2083,8 @@ mod tests {
     fn status_over_an_unreadable_record_reports_unknown_and_names_the_file() -> Result<()> {
         for (index, text) in UNREADABLE_RECORDS.iter().enumerate() {
             for answering in [false, true] {
-                let paths = test_paths(&format!("comfyui-status-unreadable-{index}-{answering}"));
+                let (_root, paths) =
+                    test_paths(&format!("comfyui-status-unreadable-{index}-{answering}"));
                 let path = plant_unreadable_record(&paths, text)?;
                 let check = if answering {
                     answering_default_address
@@ -2103,7 +2094,6 @@ mod tests {
 
                 let rendered = render_status_with(&paths, &RocmCliConfig::default(), check);
 
-                remove_test_root(&paths);
                 let rendered = rendered?;
                 assert!(
                     rendered.contains("Running\n  status: unknown\n"),
@@ -2156,7 +2146,8 @@ mod tests {
     -> Result<()> {
         for (index, text) in UNREADABLE_RECORDS.iter().enumerate() {
             for answering in [false, true] {
-                let paths = test_paths(&format!("comfyui-chat-unreadable-{index}-{answering}"));
+                let (_root, paths) =
+                    test_paths(&format!("comfyui-chat-unreadable-{index}-{answering}"));
                 // Installed, so the answer would otherwise advise `start`.
                 save_manifest(
                     &paths,
@@ -2171,7 +2162,6 @@ mod tests {
 
                 let answer = render_chat_status_answer_with(&paths, check);
                 let status = render_status_with(&paths, &RocmCliConfig::default(), check);
-                remove_test_root(&paths);
                 let (answer, status) = (answer?, status?);
 
                 assert!(answer.contains("ComfyUI: installed\n"), "{answer}");
@@ -2232,7 +2222,7 @@ mod tests {
     fn with_no_record_status_and_the_chat_answer_report_what_answers_on_the_default_address()
     -> Result<()> {
         for answering in [true, false] {
-            let paths = test_paths(&format!("comfyui-no-record-{answering}"));
+            let (_root, paths) = test_paths(&format!("comfyui-no-record-{answering}"));
             // Installed, so `start` is advised when nothing answers.
             save_manifest(
                 &paths,
@@ -2246,7 +2236,6 @@ mod tests {
 
             let answer = render_chat_status_answer_with(&paths, check);
             let status = render_status_with(&paths, &RocmCliConfig::default(), check);
-            remove_test_root(&paths);
             let (answer, status) = (answer?, status?);
 
             if answering {
@@ -2297,7 +2286,7 @@ mod tests {
     #[test]
     fn logs_over_an_unreadable_record_still_show_the_saved_log() -> Result<()> {
         for (index, text) in UNREADABLE_RECORDS.iter().enumerate() {
-            let paths = test_paths(&format!("comfyui-logs-unreadable-{index}"));
+            let (_root, paths) = test_paths(&format!("comfyui-logs-unreadable-{index}"));
             let logs = app_root(&paths).join("logs");
             fs::create_dir_all(&logs)?;
             let run_log = logs.join("start-200.log");
@@ -2306,7 +2295,6 @@ mod tests {
 
             let rendered = render_logs(&paths, 10);
 
-            remove_test_root(&paths);
             let rendered = rendered?;
             assert!(
                 rendered.contains(&format!(
@@ -2324,7 +2312,7 @@ mod tests {
     /// is audited as one; one that did is audited as a request.
     #[test]
     fn a_stop_that_did_not_stop_prints_its_report_then_fails() -> Result<()> {
-        let paths = test_paths("comfyui-report-stop");
+        let (_root, paths) = test_paths("comfyui-report-stop");
         let mut failed_out = Vec::new();
         let failed = report_stop(
             &paths,
@@ -2345,7 +2333,6 @@ mod tests {
             &mut stopped_out,
         );
         let audit = fs::read_to_string(paths.audit_events_path()).unwrap_or_default();
-        remove_test_root(&paths);
 
         let error = failed.expect_err("a stop that did not stop must fail");
         assert_eq!(format!("{error:#}"), "something still answers");
@@ -2445,17 +2432,14 @@ mod tests {
         Ok(())
     }
 
-    pub(super) fn test_paths(name: &str) -> AppPaths {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("rocm-cli-{name}-{nonce}"));
-        AppPaths {
+    pub(super) fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-{name}"));
+        let paths = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
-        }
+        };
+        (root, paths)
     }
 
     /// User content an existing ComfyUI folder holds, keyed by path relative to
@@ -2539,8 +2523,16 @@ mod tests {
         Ok(())
     }
 
-    pub(super) fn reinstall_fixture(name: &str) -> Result<(AppPaths, RocmCliConfig, PathBuf)> {
-        let paths = test_paths(name);
+    /// Hold the returned root for as long as the paths are used.
+    pub(super) fn reinstall_fixture(
+        name: &str,
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        RocmCliConfig,
+        PathBuf,
+    )> {
+        let (root, paths) = test_paths(name);
         let runtime = ready_runtime_manifest(&paths, "reinstall-runtime")?;
         write_runtime_manifest(&paths, &runtime)?;
         let config = RocmCliConfig {
@@ -2549,7 +2541,7 @@ mod tests {
         };
         let app_root = runtime_app_root(&runtime);
         plant_used_comfyui_source(&source_path_from_app_root(&app_root))?;
-        Ok((paths, config, app_root))
+        Ok((root, paths, config, app_root))
     }
 
     pub(super) fn reinstall_options(dry_run: bool) -> ComfyUiInstallOptions {
@@ -2557,12 +2549,6 @@ mod tests {
             runtime_id: None,
             reinstall: true,
             dry_run,
-        }
-    }
-
-    pub(super) fn remove_test_root(paths: &AppPaths) {
-        if let Some(root) = paths.data_dir.parent() {
-            let _ = fs::remove_dir_all(root);
         }
     }
 
@@ -2593,7 +2579,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_refuses_an_interrupted_reinstall_until_install_finishes_it() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-start-mid-swap")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-start-mid-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         install(&paths, &config, reinstall_options(false))?;
@@ -2631,7 +2617,6 @@ mod tests {
         ensure_source_is_startable(&manifest)?;
         assert!(!render_status(&paths, &config)?.contains("interrupted"));
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -2661,7 +2646,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn chat_status_answer_names_the_install_that_finishes_an_interrupted_reinstall() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-chat-status-mid-swap")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-chat-status-mid-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         install(&paths, &config, reinstall_options(false))?;
@@ -2728,15 +2713,19 @@ mod tests {
         assert!(!summary.contains("Note:"), "{summary}");
         assert!(render_status(&paths, &config)?.contains("next step: rocm comfyui start"));
         ensure_source_is_startable(&load_manifest(&paths)?.context("manifest")?)?;
-        remove_test_root(&paths);
         Ok(())
     }
 
     /// An installed ComfyUI with a saved state for the given process and
-    /// port, as `start` leaves it.
+    /// port, as `start` leaves it. Hold the returned root for as long as the
+    /// paths are used.
     #[cfg(unix)]
-    fn installed_with_state(name: &str, pid: u32, port: u16) -> Result<(AppPaths, String)> {
-        let (paths, config, app_root) = reinstall_fixture(name)?;
+    fn installed_with_state(
+        name: &str,
+        pid: u32,
+        port: u16,
+    ) -> Result<(crate::test_support::TestRoot, AppPaths, String)> {
+        let (root, paths, config, app_root) = reinstall_fixture(name)?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         install(&paths, &config, reinstall_options(false))?;
@@ -2755,7 +2744,7 @@ mod tests {
                 started_at_unix_ms: 1,
             },
         )?;
-        Ok((paths, url))
+        Ok((root, paths, url))
     }
 
     /// A ComfyUI that answers on its port is reported running, with its URL,
@@ -2765,7 +2754,7 @@ mod tests {
     fn chat_status_answer_reports_a_running_comfyui_with_its_url() -> Result<()> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let (paths, url) =
+        let (_root, paths, url) =
             installed_with_state("comfyui-chat-status-running", std::process::id(), port)?;
 
         let answer = render_chat_status_answer(&paths)?;
@@ -2778,7 +2767,6 @@ mod tests {
         // What the answer claims: the URL answers.
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
         drop(listener);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -2791,14 +2779,14 @@ mod tests {
         let mut child = spawn_stand_in_process()?;
         let port = unused_local_port()?;
         let result = installed_with_state("comfyui-chat-status-starting", child.id(), port)
-            .and_then(|(paths, _)| {
+            .and_then(|(root, paths, _)| {
                 let status = render_status(&paths, &RocmCliConfig::default())?;
-                Ok((render_chat_status_answer(&paths)?, status, paths))
+                Ok((render_chat_status_answer(&paths)?, status, root))
             });
         let _ = child.kill();
         let _ = child.wait();
 
-        let (answer, status, paths) = result?;
+        let (answer, status, _root) = result?;
         assert!(answer.contains("Running: starting\n"), "{answer}");
         // `status` says `note: starting` under `Running`; the tool summary
         // sums that up as its running state, not as a note.
@@ -2809,7 +2797,6 @@ mod tests {
         assert!(!summary.contains("Note:"), "{summary}");
         assert!(!answer.contains("URL:"), "{answer}");
         assert!(!answer.contains("comfyui start"), "{answer}");
-        remove_test_root(&paths);
         Ok(())
     }
 

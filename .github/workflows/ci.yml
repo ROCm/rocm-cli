@@ -692,6 +692,16 @@ jobs:
       - name: Test
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
+        # Test scratch directories (rocm_core::test_scratch::TestRoot) go in the
+        # system temp dir unless ROCM_TEST_WORK_DIR says otherwise. On this
+        # runner that is %TEMP% on the system drive; with the scratch there, the
+        # rocm binary's tests took 221 s in one run against 143-175 s on main,
+        # and the wall-clock bound in service_control.rs's
+        # restart_gives_up_on_a_stuck_launch_lock_and_says_the_service_is_stopped
+        # tipped over. runner.temp is on the work drive, where the scratch was
+        # before it moved out of the checkout.
+        env:
+          ROCM_TEST_WORK_DIR: ${{ runner.temp }}
         run: cargo test --workspace --all-targets
 
       # Surface the cache hit rate for the workspace build/test so the effect is

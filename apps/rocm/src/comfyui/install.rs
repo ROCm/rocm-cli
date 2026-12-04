@@ -812,8 +812,7 @@ mod tests {
     use crate::comfyui::process::ensure_source_is_startable;
     use crate::comfyui::tests::{
         assert_user_files_intact, ready_runtime_manifest, reinstall_fixture, reinstall_options,
-        remove_test_root, spawn_stand_in_process, test_paths, unused_local_port,
-        write_runtime_manifest,
+        spawn_stand_in_process, test_paths, unused_local_port, write_runtime_manifest,
     };
     #[cfg(unix)]
     use crate::comfyui::tests::{plant_cached_source_archive, plant_installable_release};
@@ -900,7 +899,7 @@ mod tests {
         // in the error is more precise and needs no second command.
         use rocm_core::fake_executable::write_fake_executable;
 
-        let paths = test_paths("comfyui-uv-failure");
+        let (_root, paths) = test_paths("comfyui-uv-failure");
         fs::create_dir_all(&paths.cache_dir)?;
         let uv_path = paths.cache_dir.join("fake-uv");
         write_fake_executable(&uv_path, "#!/bin/sh\nexit 1\n")?;
@@ -926,13 +925,12 @@ mod tests {
             "error should name the concrete log path so a failed install's log stays discoverable: {message}"
         );
 
-        fs::remove_dir_all(&paths.cache_dir).ok();
         Ok(())
     }
 
     #[test]
     fn install_dry_run_uses_selected_runtime_folder() -> Result<()> {
-        let paths = test_paths("comfyui-selected-runtime-folder");
+        let (_root, paths) = test_paths("comfyui-selected-runtime-folder");
         let runtime = ready_runtime_manifest(&paths, "selected-runtime")?;
         write_runtime_manifest(&paths, &runtime)?;
         let config = RocmCliConfig {
@@ -1015,11 +1013,7 @@ mod tests {
         });
 
         let url = format!("http://127.0.0.1:{port}/archive.tar.gz");
-        let root = std::env::temp_dir().join(format!(
-            "rocm-cli-comfyui-download-progress-{}",
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&root)?;
+        let root = crate::test_support::TestRoot::new("rocm-cli-comfyui-download-progress");
         let destination = root.join("archive.tar.gz");
 
         let mut calls: Vec<(u64, Option<u64>)> = Vec::new();
@@ -1029,7 +1023,6 @@ mod tests {
         assert_eq!(fs::read(&destination)?, body);
 
         server.join().expect("localhost server thread panicked")?;
-        let _ = fs::remove_dir_all(&root);
 
         let total = Some(body.len() as u64);
         assert!(
@@ -1053,7 +1046,8 @@ mod tests {
     /// the fix the source folder was deleted before anything was fetched.
     #[test]
     fn reinstall_that_cannot_obtain_new_source_changes_nothing() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-failed-source")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-failed-source")?;
         let source = source_path_from_app_root(&app_root);
         // A truncated download: not a gzip stream, so unpacking fails.
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
@@ -1089,7 +1083,6 @@ mod tests {
             "an archive that cannot be unpacked must not be reused by the next attempt"
         );
         assert_staging_folder_empty(&app_root)?;
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1100,7 +1093,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reinstall_from_an_archive_without_main_py_changes_nothing() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-not-comfyui")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-not-comfyui")?;
         let source = source_path_from_app_root(&app_root);
         plant_cached_source_archive(
             &app_root,
@@ -1126,7 +1119,6 @@ mod tests {
             "an archive that is not a ComfyUI release must not be reused"
         );
         assert_staging_folder_empty(&app_root)?;
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1153,7 +1145,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reinstall_replaces_code_and_keeps_user_data() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-keeps-data")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-keeps-data")?;
         let source = source_path_from_app_root(&app_root);
         plant_cached_source_archive(
             &app_root,
@@ -1206,7 +1198,6 @@ mod tests {
         // The release was unpacked into a staging folder; nothing of it is
         // left there once it is installed.
         assert_staging_folder_empty(&app_root)?;
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1215,7 +1206,7 @@ mod tests {
     /// changes.
     #[test]
     fn reinstall_dry_run_names_what_is_replaced_and_kept() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-dry-run")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-dry-run")?;
         let source = source_path_from_app_root(&app_root);
 
         let rendered = install(&paths, &config, reinstall_options(true))?;
@@ -1241,7 +1232,6 @@ mod tests {
         assert!(!rendered.contains("interrupted"), "{rendered}");
         assert_user_files_intact(&source);
         assert_eq!(fs::read_to_string(source.join("main.py"))?, "old main");
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1250,7 +1240,7 @@ mod tests {
     /// that was asked for, not the destructive `--reinstall`.
     #[test]
     fn plain_install_dry_run_previews_no_reinstall() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-plain-dry-run")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-plain-dry-run")?;
         let source = source_path_from_app_root(&app_root);
 
         let rendered = install(
@@ -1271,7 +1261,6 @@ mod tests {
         assert!(!command.contains("--reinstall"), "{command}");
         assert!(!rendered.contains("  reinstall:"), "{rendered}");
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1280,7 +1269,7 @@ mod tests {
     /// anything in a folder that does not exist.
     #[test]
     fn reinstall_dry_run_without_an_install_previews_no_replacement() -> Result<()> {
-        let paths = test_paths("comfyui-reinstall-dry-run-no-install");
+        let (_root, paths) = test_paths("comfyui-reinstall-dry-run-no-install");
         let runtime = ready_runtime_manifest(&paths, "reinstall-runtime")?;
         write_runtime_manifest(&paths, &runtime)?;
         let config = RocmCliConfig {
@@ -1295,7 +1284,6 @@ mod tests {
         assert!(!rendered.contains("  reinstall:"), "{rendered}");
         assert!(!rendered.contains("  keeps:"), "{rendered}");
         assert!(!source.exists(), "a dry run creates nothing");
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1305,7 +1293,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_refusal_just_before_the_swap_changes_nothing() -> Result<()> {
-        let (paths, _config, app_root) = reinstall_fixture("comfyui-refused-before-swap")?;
+        let (_root, paths, _config, app_root) = reinstall_fixture("comfyui-refused-before-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         fs::create_dir_all(app_root.join("logs"))?;
@@ -1325,7 +1313,6 @@ mod tests {
         assert!(!source_swap::swap_interrupted(&source));
         assert_user_files_intact(&source);
         assert_staging_folder_empty(&app_root)?;
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1333,7 +1320,7 @@ mod tests {
     /// rather than reusing the half-replaced folder as it is.
     #[test]
     fn install_after_an_interrupted_reinstall_finishes_it() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-finish-interrupted")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-finish-interrupted")?;
         let source = source_path_from_app_root(&app_root);
         fs::write(source.join(source_swap::SWAP_MARKER), "models\n")?;
         let plain = ComfyUiInstallOptions {
@@ -1380,7 +1367,6 @@ mod tests {
             "{error:#}"
         );
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1389,7 +1375,7 @@ mod tests {
     /// port is closed (ComfyUI exited without `stop`) does not block it.
     #[test]
     fn reinstall_proceeds_over_a_stale_running_state() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-stale-state")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-stale-state")?;
         let source = source_path_from_app_root(&app_root);
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
         fs::create_dir_all(
@@ -1411,7 +1397,6 @@ mod tests {
             format!("{error:#}").contains("failed to extract"),
             "a stale state must not block the reinstall: {error:#}"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1419,7 +1404,7 @@ mod tests {
     /// is not affected by replacing this one's code, so it does not block it.
     #[test]
     fn reinstall_proceeds_while_a_comfyui_runs_from_another_folder() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-other-folder")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-other-folder")?;
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
         fs::create_dir_all(
             archive_path
@@ -1440,7 +1425,6 @@ mod tests {
             format!("{error:#}").contains("failed to extract"),
             "a ComfyUI running from another folder must not block the reinstall: {error:#}"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1485,7 +1469,7 @@ mod tests {
     }
 
     fn reinstall_is_refused_until_stopped(name: &str, answering: bool) -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture(name)?;
+        let (_root, paths, config, app_root) = reinstall_fixture(name)?;
         let source = source_path_from_app_root(&app_root);
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
         fs::create_dir_all(
@@ -1563,7 +1547,6 @@ mod tests {
             "after `stop` the reinstall must no longer be refused: {error:#}"
         );
         drop(listener);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1576,7 +1559,8 @@ mod tests {
     fn a_reinstall_that_cannot_remove_an_entry_names_the_install_that_finishes_it() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-cannot-remove")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-cannot-remove")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let locked = source.join("comfy");
@@ -1587,7 +1571,6 @@ mod tests {
             // `a_reinstall_that_fails_after_the_swap_started_names_the_install_that_finishes_it`.
             eprintln!("skipped: running as root, so a read-only folder cannot make a removal fail");
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
-            remove_test_root(&paths);
             return Ok(());
         }
 
@@ -1630,7 +1613,6 @@ mod tests {
         let manifest = load_manifest(&paths)?.context("manifest")?;
         ensure_source_is_startable(&manifest)?;
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1642,7 +1624,8 @@ mod tests {
     #[test]
     fn a_reinstall_that_fails_after_the_swap_started_names_the_install_that_finishes_it()
     -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-fails-mid-swap")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-fails-mid-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let blocker = source.join(source_swap::RELEASE_RECORD);
@@ -1685,7 +1668,6 @@ mod tests {
         assert!(!source_swap::swap_interrupted(&source));
         assert_eq!(fs::read_to_string(source.join("main.py"))?, "new main");
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1696,7 +1678,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failure_after_the_swap_names_what_it_replaced() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-fails-after-swap")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-fails-after-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let runtime = ready_runtime_manifest(&paths, "reinstall-runtime")?;
@@ -1741,7 +1724,6 @@ mod tests {
         ensure_source_is_startable(&manifest)?;
         assert_eq!(fs::read_to_string(source.join("main.py"))?, "new main");
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1753,7 +1735,7 @@ mod tests {
     #[test]
     fn only_an_install_that_put_new_code_in_place_names_the_command_that_finishes_it() -> Result<()>
     {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-install-fails-no-swap")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-install-fails-no-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let runtime = ready_runtime_manifest(&paths, "reinstall-runtime")?;
@@ -1787,7 +1769,6 @@ mod tests {
             "{message}"
         );
         assert_eq!(fs::read_to_string(source.join("main.py"))?, "new main");
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1830,7 +1811,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_plain_install_is_not_refused_while_comfyui_runs() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-plain-install-while-running")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-plain-install-while-running")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let mut child = spawn_stand_in_process()?;
@@ -1862,7 +1844,6 @@ mod tests {
             "old main",
             "a plain install reuses the existing code"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1872,7 +1853,8 @@ mod tests {
     /// `stop_sets_an_unreadable_record_aside_and_stops_no_process`).
     #[test]
     fn a_reinstall_proceeds_over_an_unreadable_saved_state() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-corrupt-state")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-corrupt-state")?;
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
         fs::create_dir_all(
             archive_path
@@ -1907,7 +1889,6 @@ mod tests {
             format!("{error:#}").contains("failed to extract"),
             "an unreadable state must not block the reinstall: {error:#}"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1917,7 +1898,7 @@ mod tests {
     /// can no longer be read at all, stops it.
     #[test]
     fn the_check_before_the_swap_refuses_what_appeared_during_the_download() -> Result<()> {
-        let (paths, _config, app_root) = reinstall_fixture("comfyui-recheck-before-swap")?;
+        let (_root, paths, _config, app_root) = reinstall_fixture("comfyui-recheck-before-swap")?;
         let source = source_path_from_app_root(&app_root);
         let state = state_path(&paths);
 
@@ -1944,7 +1925,6 @@ mod tests {
         fs::remove_file(&state)?;
         fs::create_dir_all(state.join("inside"))?;
         let unreadable = recheck_before_swap(&paths, &source, true, &[], &mut io::sink());
-        remove_test_root(&paths);
 
         nothing_saved?;
         plain?;
@@ -1965,7 +1945,7 @@ mod tests {
     /// one already printed is dropped.
     #[test]
     fn the_check_before_the_swap_prints_only_warnings_not_printed_before() -> Result<()> {
-        let (paths, _config, app_root) = reinstall_fixture("comfyui-recheck-warnings")?;
+        let (_root, paths, _config, app_root) = reinstall_fixture("comfyui-recheck-warnings")?;
         let source = source_path_from_app_root(&app_root);
         let state = state_path(&paths);
         fs::create_dir_all(state.parent().context("state path has no parent")?)?;
@@ -1987,7 +1967,6 @@ mod tests {
             recheck_before_swap(&paths, &source, true, &[], &mut new)?;
             Ok((warnings, repeated, beside_another, new))
         })();
-        remove_test_root(&paths);
         let (warnings, repeated, beside_another, new) = outcome?;
 
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -2022,7 +2001,8 @@ mod tests {
     /// that regressed reads that instead of the network; it stays as planted.
     #[test]
     fn a_reinstall_stops_on_a_saved_state_it_cannot_read() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-unreadable-io")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-unreadable-io")?;
         let source = source_path_from_app_root(&app_root);
         let state = state_path(&paths);
         fs::create_dir_all(state.join("inside"))?;
@@ -2056,7 +2036,6 @@ mod tests {
         let main_py = fs::read_to_string(source.join("main.py"));
         let logs_after = install_logs();
         let archive = fs::read_to_string(&archive_path);
-        remove_test_root(&paths);
 
         assert!(logs_before.is_empty(), "{logs_before:?}");
         assert!(
@@ -2086,7 +2065,7 @@ mod tests {
     /// `user_entry_named_like_new_release_code_is_set_aside` prove them.
     #[test]
     fn reinstall_dry_run_says_whether_a_colliding_entry_is_replaced_or_set_aside() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-dry-run-collisions")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-dry-run-collisions")?;
         let source = source_path_from_app_root(&app_root);
 
         let without_record = install(&paths, &config, reinstall_options(true))?;
@@ -2118,7 +2097,6 @@ mod tests {
         );
         assert!(!with_record.contains("  replaces:"), "{with_record}");
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -2128,7 +2106,7 @@ mod tests {
     /// runtime the real run will use and leaves the registry as it found it.
     #[test]
     fn dry_run_previews_the_setup_runtime_without_restoring_its_registry_entry() -> Result<()> {
-        let paths = test_paths("comfyui-dry-run-setup-runtime");
+        let (_root, paths) = test_paths("comfyui-dry-run-setup-runtime");
         let manifest = crate::test_support::write_test_setup_runtime_missing_from_registry(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -2169,7 +2147,6 @@ mod tests {
             Vec::<String>::new(),
             "a preview must not restore the registry entry"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -2179,8 +2156,13 @@ mod tests {
     #[cfg(unix)]
     fn setup_runtime_the_registry_forgot(
         name: &str,
-    ) -> Result<(AppPaths, RocmCliConfig, therock::InstalledRuntimeManifest)> {
-        let paths = test_paths(name);
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        RocmCliConfig,
+        therock::InstalledRuntimeManifest,
+    )> {
+        let (root, paths) = test_paths(name);
         let manifest = crate::test_support::write_test_setup_runtime_missing_from_registry(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -2201,7 +2183,7 @@ mod tests {
             &python,
             "#!/bin/sh\nprintf '%s' '{\"torch_version\": \"2.4.0\", \"torch_cuda_available\": true, \"device_count\": 1, \"devices\": [\"Fake GPU\"]}' > \"$2\"\n",
         )?;
-        Ok((paths, config, manifest))
+        Ok((root, paths, config, manifest))
     }
 
     /// The preview prints the install command it would run, and that command
@@ -2213,7 +2195,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_printed_install_command_works_from_the_state_the_preview_left() -> Result<()> {
-        let (paths, config, manifest) =
+        let (_root, paths, config, manifest) =
             setup_runtime_the_registry_forgot("comfyui-printed-command-setup-runtime")?;
         let options = |runtime_id: Option<String>, dry_run| ComfyUiInstallOptions {
             runtime_id,
@@ -2256,7 +2238,6 @@ mod tests {
             vec![format!("{}.json", manifest.runtime_key)],
             "the real run restores the entry the printed command's runtime needs"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -2265,7 +2246,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_restores_the_setup_runtime_registry_entry_the_preview_left_alone() -> Result<()> {
-        let (paths, config, manifest) =
+        let (_root, paths, config, manifest) =
             setup_runtime_the_registry_forgot("comfyui-install-setup-runtime")?;
 
         install(
@@ -2282,7 +2263,6 @@ mod tests {
             crate::test_support::runtime_registry_entry_names(&paths),
             vec![format!("{}.json", manifest.runtime_key)]
         );
-        remove_test_root(&paths);
         Ok(())
     }
 }

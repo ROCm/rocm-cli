@@ -1120,6 +1120,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::providers;
     use crate::service_control::run_internal_sandbox_tool;
+    use crate::test_support::TestRoot;
     use crate::tests::test_paths;
 
     /// The lines of [`read_log_tail`], for the tests that only look at those.
@@ -1127,12 +1128,12 @@ pub(crate) mod tests {
         Ok(read_log_tail(path, limit, label)?.lines)
     }
 
-    fn tail_fixture(name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    /// A log holding `bytes`, in a root the caller holds while it reads it.
+    fn tail_fixture(name: &str, bytes: &[u8]) -> Result<(TestRoot, PathBuf)> {
         let (root, _paths) = test_paths(name);
-        fs::create_dir_all(&root)?;
         let path = root.join("service.log");
         fs::write(&path, bytes)?;
-        Ok(path)
+        Ok((root, path))
     }
 
     /// 5 MiB: a marked first line, 5120 lines of 1 KiB, a marked last line.
@@ -1150,7 +1151,7 @@ pub(crate) mod tests {
     fn read_tail_lines_a_large_file_is_read_through_a_bounded_window() -> Result<()> {
         // A line far outside the tail window is not returned however large the
         // limit: the log is not streamed whole.
-        let log = tail_fixture("services-tail-large", &large_log_with_head_marker())?;
+        let (_log_root, log) = tail_fixture("services-tail-large", &large_log_with_head_marker())?;
 
         let lines = read_tail_lines(&log, 10_000, "service log")?;
         fs::remove_file(&log)?;
@@ -1171,7 +1172,7 @@ pub(crate) mod tests {
         for unit in "[INFO] one\r\n".encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
-        let log = tail_fixture("services-tail-utf16", &bytes)?;
+        let (_log_root, log) = tail_fixture("services-tail-utf16", &bytes)?;
 
         let lines = read_tail_lines(&log, 5, "service log")?;
 
@@ -1184,7 +1185,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_keeps_ansi_colour_codes() -> Result<()> {
-        let log = tail_fixture("services-tail-ansi", b"\x1b[32mgreen\x1b[0m done\n")?;
+        let (_log_root, log) = tail_fixture("services-tail-ansi", b"\x1b[32mgreen\x1b[0m done\n")?;
 
         assert_eq!(
             read_tail_lines(&log, 5, "service log")?,
@@ -1195,7 +1196,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_decodes_invalid_eight_bit_text_lossily() -> Result<()> {
-        let log = tail_fixture("services-tail-invalid", b"ok\nbad\xffbyte\nlast\n")?;
+        let (_log_root, log) = tail_fixture("services-tail-invalid", b"ok\nbad\xffbyte\nlast\n")?;
 
         let expected = vec![
             "ok".to_owned(),
@@ -1240,7 +1241,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_returns_every_line_when_fewer_than_the_limit() -> Result<()> {
-        let log = tail_fixture("services-tail-few", b"a\nb\n")?;
+        let (_log_root, log) = tail_fixture("services-tail-few", b"a\nb\n")?;
 
         assert_eq!(read_tail_lines(&log, 50, "service log")?, vec!["a", "b"]);
         Ok(())
@@ -1248,7 +1249,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_keeps_a_final_line_without_a_trailing_newline() -> Result<()> {
-        let log = tail_fixture("services-tail-no-newline", b"a\nb\nc")?;
+        let (_log_root, log) = tail_fixture("services-tail-no-newline", b"a\nb\nc")?;
 
         assert_eq!(read_tail_lines(&log, 2, "service log")?, vec!["b", "c"]);
         Ok(())
@@ -1256,7 +1257,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_strips_crlf_line_endings() -> Result<()> {
-        let log = tail_fixture("services-tail-crlf", b"a\r\nb\r\n")?;
+        let (_log_root, log) = tail_fixture("services-tail-crlf", b"a\r\nb\r\n")?;
 
         assert_eq!(read_tail_lines(&log, 5, "service log")?, vec!["a", "b"]);
         Ok(())
@@ -1612,11 +1613,11 @@ pub(crate) mod tests {
     #[test]
     fn read_optional_tail_lines_names_a_log_it_could_not_show_instead_of_returning_nothing()
     -> Result<()> {
-        let over = tail_fixture(
+        let (_over_root, over) = tail_fixture(
             "services-optional-over",
             &line_longer_than_the_read_bound()?,
         )?;
-        let empty = tail_fixture("services-optional-empty", b"")?;
+        let (_empty_root, empty) = tail_fixture("services-optional-empty", b"")?;
 
         assert_eq!(
             read_optional_tail_lines(&over, 5, "CLI action log"),
@@ -1696,8 +1697,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_startup_failure_detail_does_not_call_a_log_with_an_oversized_line_empty() -> Result<()> {
-        let over = tail_fixture("startup-detail-over", &line_longer_than_the_read_bound()?)?;
-        let empty = tail_fixture("startup-detail-empty", b"")?;
+        let (_over_root, over) =
+            tail_fixture("startup-detail-over", &line_longer_than_the_read_bound()?)?;
+        let (_empty_root, empty) = tail_fixture("startup-detail-empty", b"")?;
 
         let detail =
             crate::service_launch::managed_engine_startup_failure_detail(" with status 1", &over);

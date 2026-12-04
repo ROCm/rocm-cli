@@ -1187,8 +1187,6 @@ fn slugify(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    use super::test_support::workspace_test_artifact_dir;
     use super::test_support::{test_paths, test_runtime_manifest};
     use super::*;
 
@@ -1739,10 +1737,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn install_sdk_rejects_tarball_on_windows_before_resolution() {
-        let root = workspace_test_artifact_dir().join(format!(
-            "rocm-cli-therock-test-{}",
-            crate::test_support::unique_suffix()
-        ));
+        let root = crate::test_support::TestRoot::new("rocm-cli-therock-test");
         let paths = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),

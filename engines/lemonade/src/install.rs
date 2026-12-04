@@ -759,7 +759,7 @@ fn collect_embeddable_roots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{retired_pin_temp_path, scratch_dir};
+    use crate::test_support::{TestRoot, retired_pin_temp_path, scratch_dir};
     use rocm_core::foreign_temp_probe::assert_write_spares_foreign_temp_files;
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -1905,7 +1905,7 @@ mod tests {
     /// A runtime tree holding a pin file, with a verified embeddable archive
     /// cached that ships its own packaged pin file, ready to be restored over.
     struct RestoreFixture {
-        dir: PathBuf,
+        dir: TestRoot,
         pins: PathBuf,
         manifest: LemonadeInstallManifest,
         sha256: String,
@@ -2026,7 +2026,7 @@ mod tests {
 
     /// A runtime tree whose pin file holds a stale kept pin, and the manifest
     /// for it. The archive cache is left empty.
-    fn stale_pin_tree(tag: &str) -> (PathBuf, PathBuf, PathBuf, LemonadeInstallManifest) {
+    fn stale_pin_tree(tag: &str) -> (TestRoot, PathBuf, PathBuf, LemonadeInstallManifest) {
         let dir = scratch_dir(tag);
         let root = dir.join("lemonade");
         let runtime_dir = runtime_dir_in(&root);

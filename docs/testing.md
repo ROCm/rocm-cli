@@ -293,6 +293,37 @@ source file (see [CI test selection](#ci-test-selection)), so a pull request tha
 touches nothing but `crates/rocm-dash-tui` runs this test on Linux as well. The
 module-import contract above has the same property.
 
+### Test scratch directories
+
+A test that needs a directory makes it with
+[`rocm_core::test_scratch::TestRoot`](../crates/rocm-core/src/test_scratch.rs), never under the
+checkout. The `test_paths` / `temp_app_paths` / `scratch_dir` helpers that used to write under the
+checkout return one, as do several that used to leave directories in the system temp dir. Most
+module-level scratch still comes from `std::env::temp_dir()` or `tempfile` directly; it is
+outside the checkout too, but the check below does not see it.
+
+The root is created in the system temp dir, or in `ROCM_TEST_WORK_DIR` when that is set. That
+directory, given or the system temp dir, must be an absolute path outside system locations such
+as `/var`, or `TestRoot` panics saying why; with `TMPDIR` under `/var`, set `ROCM_TEST_WORK_DIR`
+elsewhere. Many tests run fake executables they write there, so it must also allow exec; with a
+`noexec` temp dir, point `ROCM_TEST_WORK_DIR` and `TMPDIR` at one that does. The root is removed
+when the value is dropped, so hold it for as long as the test writes under it:
+`let (_root, paths) = test_paths("..")`, not `let (_, paths) = ..`, which removes the directory at
+once.
+
+A checkout can sit on a filesystem that folds letter case or does not rename atomically (a folder
+shared from a macOS host), and tests of case twins and of atomic replacement fail there for
+reasons that are not the code's. A test that needs a case-sensitive directory checks with
+`test_scratch::dir_is_case_sensitive` and skips, saying so, where it is not.
+
+The pre-push `test` step (`cargo xtask pre-push-check test`) sets `ROCM_TEST_WORK_DIR` to a fresh
+directory under your own `ROCM_TEST_WORK_DIR` or the system temp dir, and fails when the tests
+pass but leave anything in it, naming what was left. It sees only what tests write there, through
+`TestRoot`; see [test_work_dir.rs](../xtask/src/test_work_dir.rs). The
+`every_cross_crate_read_selects_its_reader` test in
+[cross_crate_reads.rs](../xtask/src/cross_crate_reads.rs) rejects a test path built from
+`CARGO_MANIFEST_DIR` into `.rocm-work`.
+
 ### Tests that run a fake executable
 
 Plant a stand-in `python`, `uv`, `amd-smi`, ... with
@@ -1296,7 +1327,8 @@ builds can resolve Cargo features differently from `--workspace` ones.
 
 ### Pass stamps
 
-A step that already passed on this exact content is skipped. After a step's cargo command exits 0,
+A step that already passed on this exact content is skipped. After a step passes (its cargo
+command exits 0 and, for `test`, the tests left nothing in their work dir),
 [prepush_stamp.rs](../xtask/src/prepush_stamp.rs) records a stamp, and the next run of the same step
 looks for it first. The stamp stands for:
 

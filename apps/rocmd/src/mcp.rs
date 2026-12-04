@@ -10,8 +10,6 @@ use crate::mcp_argv::{
 };
 use crate::persistence;
 use anyhow::{Context, Result, bail};
-#[cfg(test)]
-use rocm_core::unix_time_millis;
 use rocm_core::{
     AppPaths, AutomationRuntimeState, CommandCapture, ExamineSummary, RocmCliConfig,
     command_capture_text, load_recent_automation_events,
@@ -859,8 +857,8 @@ mod tests {
     use super::*;
     use crate::persistence::load_service_record;
     use crate::test_support::{
-        assert_unconfirmed_stop_kept_the_service, seed_keyed_service, stop_with_outcome,
-        temp_app_paths, workspace_test_artifact_dir,
+        TestRoot, assert_unconfirmed_stop_kept_the_service, seed_keyed_service, stop_with_outcome,
+        temp_app_paths,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -871,10 +869,12 @@ mod tests {
         Ok(read_log_tail(path, limit)?.lines.join("\n"))
     }
 
-    fn unique_test_path(label: &str) -> PathBuf {
-        let root = workspace_test_artifact_dir();
-        fs::create_dir_all(&root).expect("create workspace-local test dir");
-        root.join(label)
+    /// A path named `label` in a fresh test root; hold the root for as long
+    /// as the path is used.
+    fn unique_test_path(label: &str) -> (TestRoot, PathBuf) {
+        let root = TestRoot::new("rocmd-mcp");
+        let path = root.join(label);
+        (root, path)
     }
 
     #[test]
@@ -1087,11 +1087,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_returns_last_lines_only() -> Result<()> {
-        let path = unique_test_path(&format!(
-            "rocmd-tail-test-{}-{}.log",
-            std::process::id(),
-            unix_time_millis()
-        ));
+        let (_root, path) = unique_test_path("rocmd-tail-test.log");
         fs::write(&path, "line1\nline2\nline3\nline4\n")?;
         let tail = read_tail_lines(&path, 2)?;
         fs::remove_file(&path)?;
@@ -1099,13 +1095,10 @@ mod tests {
         Ok(())
     }
 
-    fn tail_fixture(label: &str, bytes: &[u8]) -> Result<PathBuf> {
-        let path = unique_test_path(&format!(
-            "rocmd-tail-{label}-{}.log",
-            crate::test_support::unique_suffix()
-        ));
+    fn tail_fixture(label: &str, bytes: &[u8]) -> Result<(TestRoot, PathBuf)> {
+        let (root, path) = unique_test_path(&format!("rocmd-tail-{label}.log"));
         fs::write(&path, bytes)?;
-        Ok(path)
+        Ok((root, path))
     }
 
     /// 5 MiB: a marked first line, 5120 lines of 1 KiB, a marked last line.
@@ -1123,7 +1116,7 @@ mod tests {
     fn read_tail_lines_a_large_file_is_read_through_a_bounded_window() -> Result<()> {
         // A line far outside the tail window is not returned however large the
         // limit: the log is not read whole into one string.
-        let path = tail_fixture("large", &large_log_with_head_marker())?;
+        let (_root, path) = tail_fixture("large", &large_log_with_head_marker())?;
 
         let tail = read_tail_lines(&path, 10_000)?;
         fs::remove_file(&path)?;
@@ -1144,7 +1137,7 @@ mod tests {
         for unit in "[INFO] one\r\n".encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
-        let path = tail_fixture("utf16", &bytes)?;
+        let (_root, path) = tail_fixture("utf16", &bytes)?;
 
         let tail = read_tail_lines(&path, 5)?;
         fs::remove_file(&path)?;
@@ -1158,7 +1151,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_keeps_ansi_colour_codes() -> Result<()> {
-        let path = tail_fixture("ansi", b"\x1b[32mgreen\x1b[0m done\n")?;
+        let (_root, path) = tail_fixture("ansi", b"\x1b[32mgreen\x1b[0m done\n")?;
 
         let tail = read_tail_lines(&path, 5)?;
         fs::remove_file(&path)?;
@@ -1169,7 +1162,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_decodes_invalid_eight_bit_text_lossily() -> Result<()> {
-        let path = tail_fixture("invalid", b"ok\nbad\xffbyte\nlast\n")?;
+        let (_root, path) = tail_fixture("invalid", b"ok\nbad\xffbyte\nlast\n")?;
 
         let tail = read_tail_lines(&path, 5)?;
         fs::remove_file(&path)?;
@@ -1180,10 +1173,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_missing_file_is_a_labelled_read_error() {
-        let path = unique_test_path(&format!(
-            "rocmd-tail-missing-{}.log",
-            crate::test_support::unique_suffix()
-        ));
+        let (_root, path) = unique_test_path("rocmd-tail-missing.log");
 
         let error = read_tail_lines(&path, 5).expect_err("a missing log must not read");
 
@@ -1202,7 +1192,7 @@ mod tests {
         // With limit 0 the old reader never evicted and returned the whole
         // file. The tool handler clamps the limit to 1..=500, so only a
         // direct call could see it.
-        let path = tail_fixture("zero", b"a\nb\nc\n")?;
+        let (_root, path) = tail_fixture("zero", b"a\nb\nc\n")?;
 
         let tail = read_tail_lines(&path, 0)?;
         fs::remove_file(&path)?;
@@ -1213,7 +1203,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_returns_every_line_when_fewer_than_the_limit() -> Result<()> {
-        let path = tail_fixture("few", b"a\nb\n")?;
+        let (_root, path) = tail_fixture("few", b"a\nb\n")?;
 
         let tail = read_tail_lines(&path, 50)?;
         fs::remove_file(&path)?;
@@ -1224,7 +1214,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_keeps_a_final_line_without_a_trailing_newline() -> Result<()> {
-        let path = tail_fixture("no-newline", b"a\nb\nc")?;
+        let (_root, path) = tail_fixture("no-newline", b"a\nb\nc")?;
 
         let tail = read_tail_lines(&path, 2)?;
         fs::remove_file(&path)?;
@@ -1235,7 +1225,7 @@ mod tests {
 
     #[test]
     fn read_tail_lines_strips_crlf_line_endings() -> Result<()> {
-        let path = tail_fixture("crlf", b"a\r\nb\r\n")?;
+        let (_root, path) = tail_fixture("crlf", b"a\r\nb\r\n")?;
 
         let tail = read_tail_lines(&path, 5)?;
         fs::remove_file(&path)?;
