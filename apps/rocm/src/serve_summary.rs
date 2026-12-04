@@ -118,8 +118,8 @@ pub(crate) enum SmokeOutcome {
     /// The smoke test could not complete: a transport error, an HTTP error
     /// status, a parse error, an error reported in-band as a `data:` payload in a
     /// 200 stream, a chunked or `Content-Length` stream cut short, or
-    /// a failure in the provider plumbing around the request (finding the ready
-    /// service, writing the audit event after the stream). Carries a one-line
+    /// a failure in the provider plumbing around the request (the ones
+    /// [`run_smoke_test`] lists). Carries a one-line
     /// reason. It does not by itself prove the engine failed.
     Failed(String),
 }
@@ -420,14 +420,21 @@ pub(crate) fn oom_memory_note(
 /// that errors (refused, an HTTP error status other than 200, timed out) or
 /// whose stream is a chunked or `Content-Length` body cut short yields
 /// [`SmokeOutcome::Failed`] with the reason, rather than failing the launch. So
-/// does any other error from the provider call, including two that are not the
-/// engine's fault: no ready service found when it re-lists `/v1/models`, and the
-/// audit-log write after the stream. A request that completes without a content
-/// token is `Measured` with empty metrics, not a failure. An error reported
-/// in-band, as a `data:` payload inside a 200 stream, is detected and is
-/// `Failed` with the server's message, even after content tokens arrived. Also
-/// `Measured`, and so not detected: a 200 answer with no `data:` line at all, and
-/// a close-delimited stream cut after a token (it has no framing to cut short).
+/// does any other error from the provider call, including ones whose reason is
+/// rocm's own wording rather than the engine's: no ready service found when it
+/// re-lists `/v1/models` (`select_local_chat_service` in providers.rs), a
+/// services-directory entry that cannot be read, and the audit-log write after
+/// the stream. A
+/// request that completes without a content token is `Measured` with empty
+/// metrics, not a failure. An error reported in-band, as a `data:` payload
+/// inside a 200 stream, is detected and is `Failed` with the server's message,
+/// even after content tokens arrived. Also `Measured`, and so not detected: a
+/// 200 answer with no `data:` line at all, and a close-delimited stream cut
+/// after a token (it has no framing to cut short). The request is routed by
+/// `api_model`, not to the service just launched: if that service fails the
+/// `/v1/models` probe (`LOCAL_SERVICE_READY_TIMEOUT` in providers.rs), an older
+/// ready service with the same model answers, and the summary reads `ready`
+/// with its metrics, a false pass on a dead launch.
 pub(crate) fn run_smoke_test(paths: &AppPaths, api_model: &str) -> SmokeOutcome {
     let request = ChatRequest {
         model: Some(api_model.to_owned()),
@@ -1607,13 +1614,6 @@ mod tests {
         // launched must never blame *this* invocation for that other process's
         // failure — even when its log carries a real OOM signature and the
         // reused record's status is not yet "ready".
-        //
-        // No e2e scenario can check this for the reuse summary: that path
-        // reports no log path at all, and the note is withheld on that ground
-        // alone. This test, the "a reused service" case of
-        // `the_fatal_note_applies_only_to_a_vllm_launch_that_failed_to_become_ready`
-        // and `a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log`
-        // are what discriminate the `already_running` clause.
         let log_path = std::env::temp_dir().join(format!(
             "rocm-oom-note-{}-already-running.log",
             std::process::id()

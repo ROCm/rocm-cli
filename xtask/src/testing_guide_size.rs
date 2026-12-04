@@ -105,31 +105,36 @@ mod tests {
     fn a_page_over_either_limit_is_reported_with_its_size() {
         let dir = tempfile::tempdir().expect("create a scratch dir");
         let root = dir.path();
-        std::fs::create_dir_all(root.join("docs/testing")).expect("create docs/testing");
+        std::fs::create_dir_all(root.join("docs/testing/nested"))
+            .expect("create docs/testing/nested");
+        // Exactly at each limit is within it; one over either is not.
         let short = "line\n".repeat(MAX_LINES);
+        let at_bytes = format!("{}\n", "x".repeat(MAX_BYTES - 1));
         let long_lines = "line\n".repeat(MAX_LINES + 1);
         let wide = format!("{}\n", "x".repeat(MAX_BYTES));
         std::fs::write(root.join("docs/testing.md"), &short).expect("write");
+        std::fs::write(root.join("docs/testing/at-limit.md"), &at_bytes).expect("write");
         std::fs::write(root.join("docs/testing/long.md"), &long_lines).expect("write");
         std::fs::write(root.join("docs/testing/wide.md"), &wide).expect("write");
+        std::fs::write(root.join("docs/testing/nested/deep.md"), &long_lines).expect("write");
         std::fs::write(root.join("docs/testing/notes.txt"), &long_lines).expect("write");
         let pages = guide_pages(root);
         assert_eq!(
             pages,
             [
                 "docs/testing.md",
+                "docs/testing/at-limit.md",
                 "docs/testing/long.md",
+                "docs/testing/nested/deep.md",
                 "docs/testing/wide.md"
             ]
         );
+        let long = format!("{} lines, {} bytes", MAX_LINES + 1, long_lines.len());
         assert_eq!(
             over_the_limit(root, &pages),
             [
-                format!(
-                    "docs/testing/long.md: {} lines, {} bytes",
-                    MAX_LINES + 1,
-                    long_lines.len()
-                ),
+                format!("docs/testing/long.md: {long}"),
+                format!("docs/testing/nested/deep.md: {long}"),
                 format!("docs/testing/wide.md: 1 lines, {} bytes", wide.len()),
             ]
         );

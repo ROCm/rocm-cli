@@ -1201,13 +1201,13 @@ Feature: Diagnosing failures and listing fixes
   # diagnose-40: a kernel topology naming a gfx1151 part and a DRM card
   # carrying both counters, so the scenario describes the same machine on every
   # lane rather than whatever GPU the runner has. Linux-gated because the
-  # simulation seam re-roots Linux paths only; the Windows source is covered by
-  # the unit tests in `host_gpu/unified_memory.rs`, which are the only coverage
-  # it can have: no CI lane runs a Windows APU, and the DXGI FFI around those
-  # pure functions is exercised by no test. Because the planted root answers
-  # every probe, a self-hosted Strix Halo lane would read the same fixture and is
-  # not this group's gfx1151 coverage; the readings of a real APU are checked by
-  # hand in section 20 of docs/manual-testing.md.
+  # simulation seam re-roots Linux paths only. On Windows, the adapter choice
+  # and the implausible-reading rule are pure functions in
+  # `host_gpu/unified_memory.rs`, unit-tested on every platform. The Windows
+  # Strix Halo lane reaches the DXGI read through the `--model` scenarios, but
+  # their steps accept an unreadable pool, so no test checks the reading. The
+  # readings of a real APU are checked by hand in section 20 of
+  # docs/manual-testing.md.
   @id:diagnose-model-an-apu-is-measured-on-its-shared-pool @requires-os:linux
   Scenario: diagnose-81 - An integrated GPU is judged on the pool it allocates from, not its carve-out
     Given a machine whose only GPU shares system memory, with the pool it may use readable

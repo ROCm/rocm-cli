@@ -232,7 +232,7 @@ Feature: Model serving
   # on the host but is hidden by an active visibility mask
   # (HIP_VISIBLE_DEVICES/ROCR_VISIBLE_DEVICES) must be validated against the
   # VISIBLE set and refused — never silently remapped onto a visible device. This
-  # is distinct from scenario 13 (an index beyond the device count): here the index
+  # is distinct from serve-16 (an index beyond the device count): here the index
   # is in range yet masked out. On a multi-GPU host (e.g. MI300X) `--gpu 1` under
   # `HIP_VISIBLE_DEVICES=0` is in range but masked, exercising the visible-set
   # rejection directly. It holds on a single-GPU host too, so this stays ungated:
@@ -472,9 +472,9 @@ Feature: Model serving
   # reaches the reuse short-circuit even on a GPU-less host.
   #
   # This is the only scenario that proves the exemption's happy path end to end,
-  # and the only one of the five that can: serve-27 plants a record for a
-  # different model, serve-28 and serve-30 each plant one this invocation cannot
-  # actually reuse, and serve-29 runs on a host that *has* a GPU. It runs on the
+  # and the only one of the five that can: serve-29 plants a record for a
+  # different model, serve-30 and serve-32 each plant one this invocation cannot
+  # actually reuse, and serve-31 runs on a host that *has* a GPU. It runs on the
   # no-GPU mock host, so it gates every PR and allocates no GPU memory.
   @id:serve-reuse-exempt-from-no-gpu-refusal @requires-no-gpu @requires-os:linux
   Scenario: serve-28 - Reuse succeeds on a GPU-less host
@@ -546,7 +546,7 @@ Feature: Model serving
     And the user is not told to stop the running server
 
   # The reuse pre-gate's OTHER half, and the only lane that can see it. serve-28,
-  # 27, 28 and 30 all run on GPU-less hosts, where `host_has_no_usable_gpu` is
+  # 29, 30 and 32 all run on GPU-less hosts, where `host_has_no_usable_gpu` is
   # true and the gate's outcome is decided entirely by the live-service term — so
   # none of them can tell the current gate from the one it replaced. Neither can the
   # unit test (`the_reuse_pregate_stays_shut_on_a_host_that_has_a_usable_gpu`):
@@ -735,9 +735,11 @@ Feature: Model serving
     And the deployment summary quotes the engine's own failing line
     And the deployment summary reports the launch as failed to start
     # The fabricated launch has no process behind it, so `rocm serve` must not
-    # start the background automation daemon to supervise one. Without this the
-    # suppression was untested: deleting the guard left the scenario green and a
-    # `rocm daemon` outliving the checkout.
+    # start the background automation daemon to supervise one. This step records
+    # that none was started but does not catch the guard's removal: the helper
+    # starts only when a watcher is enabled, and the isolated config enables
+    # none (the comment above the `e2e_simulate_oom_launch` branch in
+    # apps/rocm/src/serve_cmd.rs).
     And no background automation daemon was left behind
 
   # ROCMAI-873: on WSL the GPU is reached through /dev/dxg and ROCDXG, and there
@@ -1018,9 +1020,7 @@ Feature: Model serving
   # "exactly one chat request" and "the record is left as ready" pass with the
   # fix reverted (they show no retry, and back the README's "ROCm CLI does not
   # stop the server"); "the engine's own reason" also pins rocm's wording around
-  # the HTTP status; the daemon step is hygiene only, since no watcher is
-  # enabled in the isolated config, so it does not discriminate the
-  # `if !e2e_simulate_oom_launch()` guard in `serve_cmd.rs`.
+  # the HTTP status.
   @id:serve-smoke-failure-summary @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-60 - A launch whose first chat request fails is not presented as ready
     Given a managed vLLM launch that becomes ready but whose engine fails its first chat request

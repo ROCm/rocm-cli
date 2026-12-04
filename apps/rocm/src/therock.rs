@@ -1195,11 +1195,10 @@ mod tests {
     /// branches run on every Unix host; the real gate is tested in
     /// `runtime_rocdxg::tests` through a simulated host root (hooks lane).
     ///
-    /// Known gaps: deleting the `report_runtime_librocdxg_link` call in
-    /// `install_wheel_runtime` is caught only by clippy's dead-code lint, not by
-    /// a test, and a different directory list passed to the core entry from
-    /// inside the wrapper is caught by nothing. The install side has no e2e
-    /// scenario because it needs a real wheel download.
+    /// Known gaps: no test fails when the `report_runtime_librocdxg_link` call
+    /// in `install_wheel_runtime` is deleted (only the compiler's `dead_code`
+    /// lint notices), and a different directory list passed to the core entry
+    /// from inside the wrapper is caught by nothing.
     #[cfg(unix)]
     #[test]
     fn the_install_report_links_only_the_probes_library_directories_when_wsl() {

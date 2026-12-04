@@ -2354,7 +2354,7 @@ mod tests {
 
     // Split (sharded) GGUF resolution has no Gherkin scenario: it needs a real
     // multi-shard checkpoint of several GiB, or a staged Lemonade runtime the
-    // e2e harness cannot fabricate, so these unit tests are its only cover.
+    // e2e harness cannot fabricate.
     #[test]
     fn split_gguf_variant_resolves_to_its_first_shard() {
         let dir = scratch_dir("sharded");

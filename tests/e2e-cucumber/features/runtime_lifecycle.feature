@@ -43,10 +43,13 @@ Feature: Runtime lifecycle state machine
     When the user dry-runs an uninstall of that runtime
     Then the dry run reports the plan without confirming or changing anything
 
-  # Only the import has a scenario. `rocm runtimes adopt` needs a Python
-  # environment to probe, and the recovery of the runtime `rocm setup` created
-  # needs a setup, so the unit tests assert each path's file set instead; all of
-  # them write through `write_runtime_manifest`.
+  # Of the paths that register a runtime without installing it (import, adopt,
+  # and the recovery of the runtime `rocm setup` created), only the import has a
+  # scenario; runtime-07 and runtime-26 cover adopt's refusals. A successful
+  # adopt needs a Python environment to probe, and the recovery needs a setup,
+  # so unit tests in apps/rocm/src/runtimes_cmd.rs assert each path's file set
+  # instead (`runtime_adopt_writes_the_registry_entry_only_and_refuses_a_duplicate`,
+  # `setup_recovery_restores_the_registry_entry_and_keeps_the_install_root_manifest`).
   @id:runtime-lifecycle-import-rejects-duplicate-unless-replacing
   Scenario: runtime-lifecycle-06 - Importing a runtime, then rejecting a duplicate unless replacing
     Given a runtime manifest to import

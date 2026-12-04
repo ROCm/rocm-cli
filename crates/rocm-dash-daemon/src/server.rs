@@ -2307,10 +2307,6 @@ mod tests {
     /// creates, opens, probes or removes anything in it, and the refusal is a
     /// failure, not "another daemon serves this path" -- which a dashboard
     /// would keep waiting on without a word.
-    ///
-    /// This and the other "another user" tests inject a fake uid through
-    /// `ServeSeams::our_uid`, since a test cannot make a directory another
-    /// user really owns: real cross-uid ownership is not exercised.
     #[tokio::test]
     async fn a_socket_directory_another_user_owns_is_refused_before_anything_is_touched() {
         let dir = tempfile::tempdir().unwrap();

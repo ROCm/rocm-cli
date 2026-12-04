@@ -959,7 +959,7 @@ mod tests {
     }
 
     /// The smallest value each flag accepts is accepted: a check that is one too
-    /// strict would refuse a value the docs themselves use.
+    /// strict would refuse the smallest value a user can mean.
     #[test]
     fn the_smallest_meaningful_value_of_each_flag_is_accepted() {
         let dir = tempfile::tempdir().unwrap();

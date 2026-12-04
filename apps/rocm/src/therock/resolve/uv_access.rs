@@ -128,10 +128,10 @@ mod tests {
     /// for exactly one row.
     ///
     /// No test reaches the real `uv` download a real install makes when none is
-    /// installed (a network call), and nothing but the types (those entry points
-    /// return a resolved plan and refuse the unresolved one) and the lanes that
-    /// install a ROCm 10 runtime for real holds that a real install and
-    /// `rocm update` pass `Acquire`.
+    /// installed (a network call). That a real install and `rocm update` pass
+    /// `Acquire` rests on the literal in `resolve_pip_runtime_with_timeout`
+    /// (wheel.rs), the entry point they share. No unit test holds it: with that
+    /// literal changed to `PresentOnly` the `therock` unit tests still pass.
     #[test]
     fn the_version_step_is_decided_by_layout_access_and_a_present_uv_alone() {
         use SourceLayout::{Canonical, Next};

@@ -71,7 +71,11 @@ cargo xtask e2e -- -n "model name"
 # Stop on first failure:
 cargo xtask e2e -- --fail-fast
 
-# With pre-built binaries (skips the build step):
+# With pre-built binaries (skips the build step). Build them with the test
+# hooks, or the scenarios that need them fail for want of them. Without a
+# `-n`/`--tags` filter, `@requires-oom-fault-injection` scenarios skip in this
+# mode whatever the binary carries:
+cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
 ROCM_CLI_BINARY=./target/release/rocm \
 ROCM_CLI_ROCMD_BINARY=./target/release/rocmd \
 cargo xtask e2e
@@ -93,11 +97,15 @@ Run only the matching lifecycle set for the current host through the harness:
 E2E_INCLUDE_LIFECYCLE=1 E2E_ONLY_LIFECYCLE=1 cargo xtask e2e
 ```
 
-To run what `ci.yml`'s `windows-release` job runs, which also folds in the
-non-`@lifecycle` scenarios its `E2E_ALSO_RUN_IDS` names (the step's comment says
-why):
+To run roughly what [ci.yml](../../.github/workflows/ci.yml)'s `windows-release` job runs, which also folds in
+the non-`@lifecycle` scenarios its `E2E_ALSO_RUN_IDS` names (the step's comment
+says why, and the job's steps are the exact reference), run the following. Like
+that job, it tests the plain release build, without the e2e test hooks:
 
 ```powershell
+cargo build --release -p rocm -p rocmd -p rocm-engine-lemonade -p rocm-engine-vllm -p xtask
+$env:ROCM_CLI_BINARY = "$PWD\target\release\rocm.exe"
+$env:ROCM_CLI_ROCMD_BINARY = "$PWD\target\release\rocmd.exe"
 $env:E2E_INCLUDE_LIFECYCLE = "1"
 $env:E2E_ONLY_LIFECYCLE = "1"
 $env:E2E_ALSO_RUN_IDS = "comfyui-uv-install-failure-names-log,comfyui-uv-install-progress-streamed,comfyui-ambiguous-runtime-actionable,serve-vllm-refused-on-native-windows,serve-vllm-install-refused-on-native-windows,serve-vllm-install-with-runtime-refused-on-native-windows,runtime-lifecycle-side-by-side-across-packaging-change,runtime-lifecycle-side-by-side-uninstall-keeps-the-others,runtime-lifecycle-side-by-side-shared-name-refused"
@@ -176,6 +184,10 @@ Four tags tier the suite at runtime rather than by a `-t` filter, so a scenario
 carrying one runs only where its opt-in is set: `@nightly` (`E2E_INCLUDE_NIGHTLY`),
 `@lifecycle` (`E2E_INCLUDE_LIFECYCLE`), `@requires-docker` (`E2E_INCLUDE_DOCKER`)
 and `@merge-queue` (`E2E_MERGE_QUEUE`).
+
+A green unit or fixture run does not clear a flaky row of a real serving
+scenario in [expectations.toml](expectations.toml): removing the row needs the
+real scenario passing on suitable hardware.
 
 ### Naming
 

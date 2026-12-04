@@ -1323,9 +1323,8 @@ exit 1
     /// published for. ROCm 10 takes 3.10 to 3.14 (each with its own wheel tag and
     /// the version `uv` is asked for); the canonical layout takes only its own 3.12;
     /// everything else is refused with the allowed set named, not ignored.
-    /// Scenarios `runtime-29` and `runtime-30` cover the preview; a real install
-    /// or update on a non-default Python has no scenario, since it needs a
-    /// ROCm 10 SDK download.
+    /// Scenarios `runtime-29` and `runtime-30` cover the preview; no scenario
+    /// installs or updates a runtime on a non-default Python.
     #[test]
     fn python_version_is_a_choice_among_the_layouts_published_pythons() {
         for (version, tag) in [

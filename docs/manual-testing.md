@@ -1591,7 +1591,9 @@ address and link instead of opening a mail client; check that the subject
 carries no field the report body does not. On a machine with a partial ROCm
 install whose version cannot be read, check that the report says
 `"rocm": "unknown"` and not `"none"`, which means absent: the two are easy to
-merge by accident and a count cannot tell them apart afterwards.
+merge by accident and a count cannot tell them apart afterwards. Check that
+`--send` is refused together with `--json`, which is for scripts and must not
+start a mail client (diagnose-31 covers `--send` without `--report`).
 
 ### 4b. Dashboard Live GPU/CPU/Memory On Windows
 
@@ -2570,8 +2572,21 @@ rocmd mcp-call install_sdk --arguments-json '{}'
 
 Expected result: the `sandbox-run` commands report `isolation: bubblewrap` on
 Linux or WSL with `bubblewrap` installed, and `isolation: native_restricted` on
-native Windows. The read-only `examine` call runs; the `install_sdk` call fails
-and names `--allow-mutation`, which only an explicit user approval may add.
+native Windows. The `install_sdk` call fails and names `--allow-mutation`, which
+only an explicit user approval may add.
+
+Known defect: anything in `rocmd` that captures `rocm`'s output through
+`run_rocm_capture_with_env` (every MCP tool that runs a `rocm` command, the
+`examine` call above among them, the `sandbox-run` tools `check_updates` and
+`driver_plan`, and the watchers that run them under a standalone `rocmd run`)
+fails with `unrecognized subcommand` from any `rocmd`
+outside a cargo `deps/` folder, the release bundle and `target/release/`
+included. Both commands still exit 0: `mcp-call` with the error inside an
+`isError: true` result, `sandbox-run` with `"ok": true`, `output.status` set to
+`"error"` and the message in `output.stderr`. `daemon_binary_path` in
+[binary_paths.rs](../crates/rocm-core/src/binary_paths.rs), which that capture
+spawns, finds the sibling `rocm` only inside `deps/` and otherwise runs `rocmd`
+itself. Until that is fixed, expect this failure rather than a result.
 
 ## 13. Context-Size Estimate for a GGUF Model
 
@@ -2827,8 +2842,8 @@ becomes ready:
   detected: the summary reads `started, smoke test failed` with the engine's
   message. Some failures are deliberately not detected and still read as `ready`
   (a `200` answer with no `data:` line, a close-delimited stream cut after a
-  token); the full list is in the comment above the `serve_smoke_test` tests
-  in [providers.rs](../apps/rocm/src/providers.rs).
+  token); the full list is in the docs of `run_smoke_test` and `SmokeOutcome`
+  in [serve_summary.rs](../apps/rocm/src/serve_summary.rs).
 - A reasoning model that spends its small token budget before emitting any
   content is not a failure: the summary stays `ready` with the two metric rows
   `n/a` and no smoke-test note.

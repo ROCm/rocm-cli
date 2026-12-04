@@ -538,9 +538,6 @@ Feature: Runtime configuration
   # resolves its package versions with `uv pip compile` and so can fetch the
   # managed `uv` (creating the `tools` folder) on a clean host, though it still
   # prepares no Python; this scenario is not that case and does not claim it.
-  # The preview's `command:` line reads `uv venv --python 3.12 ...` (no
-  # interpreter path exists yet), so it is not copy-pasteable verbatim: on a host
-  # with another Python 3.12, `uv` can pick that one instead of the managed one.
   #
   # Linux only: the empty-`PATH` host is built for the Linux search order. The
   # decision itself is unit-tested against an injected resolver environment on

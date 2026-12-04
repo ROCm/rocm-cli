@@ -1063,19 +1063,22 @@ mod tests {
     // (`fake_engine.rs`), a shell-script engine that records its argv, environment
     // and stdin, and are `#[cfg(unix)]`. The `rocm` and `rocmd` callers
     // (`apps/rocm/src/engine_ipc.rs`, `apps/rocmd/src/engine_ipc.rs`) run their own
-    // entry points against the same fake and pin only what they choose: the
-    // program and verb, the app paths, and whether stderr is forwarded. That
-    // catches a caller whose copy of the conversation behaves differently; that a
-    // second copy exists at all is `xtask/src/engine_stdio_client_contract.rs`'s
-    // job. The protocol version is held on the engine side by
+    // entry points against the same fake and pin much of what each asks of the
+    // client (not, for one, rocmd's choice not to withhold an inherited key
+    // file). That catches a caller whose copy of the conversation behaves
+    // differently; that a second copy exists at all is
+    // `xtask/src/engine_stdio_client_contract.rs`'s job. The protocol version is
+    // held on the engine side by
     // `engine_contract::assert_engine_holds_protocol_contract` in
     // `protocol_version.rs`, which each first-party engine and
-    // `every_built_in_engine_holds_the_protocol_contract` (apps/rocm) run:
+    // `every_built_in_engine_holds_the_protocol_contract` (apps/rocm) run. To
+    // run this client's tests, the engine-side contract and the copy guard:
     //
     //   cargo test -p rocm-engine-protocol
     //   cargo test -p rocm-engine-lemonade -p rocm-engine-vllm -p rocm-engine-aim --lib protocol_contract
     //   cargo test -p rocm-engine-lemonade -p rocm-engine-vllm -p rocm-engine-aim --test stdio_binary
     //   cargo test -p rocm every_built_in_engine_holds_the_protocol_contract
+    //   cargo test -p xtask engine_stdio_client_contract
     use super::*;
     use crate::{EngineErrorDetail, StopResponse};
     use serde_json::{Value, json};

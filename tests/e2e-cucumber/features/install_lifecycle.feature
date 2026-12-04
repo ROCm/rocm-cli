@@ -530,11 +530,14 @@ Feature: Release install lifecycle
   # the newest with an expired build, and serves the bundle packaged here.
   #
   # `tests/install-sh/pr_channel.sh` covers more of `install.sh`'s channel than
-  # these do. `install.ps1` has no hermetic script of its own, so the cases only
-  # that script covers have no Windows test yet: an empty head commit, a run
-  # whose artifact list cannot be read, a bundle without its `.sha256`, and
-  # `ROCM_CLI_ARCHIVE` or `ROCM_CLI_DOWNLOAD_ONLY` with the channel (which
-  # `install.ps1` has no variable for).
+  # these do. `install.ps1` has no hermetic script of its own, so the cases of
+  # `pr_channel.sh` that no `lifecycle-windows-*` scenario reaches have no
+  # Windows test; among them an empty head commit, a run whose artifact list
+  # cannot be read, and a fork repository (`ROCM_CLI_GITHUB_REPO`, which
+  # `install_pr_channel_with` in lifecycle_steps.rs removes from the installer's
+  # environment on every OS). Its `ROCM_CLI_ARCHIVE` and
+  # `ROCM_CLI_DOWNLOAD_ONLY` cases have no Windows counterpart: `install.ps1`
+  # reads neither variable.
 
   @id:lifecycle-linux-pr-channel-installs-ci-build @lifecycle @requires-os:linux
   Scenario: lifecycle-38 - Linux - the pr channel installs the newest unexpired CI build of a pull request on its checksum alone

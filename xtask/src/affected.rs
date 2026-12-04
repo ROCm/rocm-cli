@@ -148,7 +148,9 @@ pub fn reverse_closure(
 /// - `CONTRIBUTING.md`: carries the hawkeye and cargo-about pins that same
 ///   test reads.
 /// - `docs/ci-hardware-testing.md` and `tests/e2e-cucumber/README.md`: both
-///   read by `hardware_testing_docs_cover_all_self_hosted_platforms` (xtask).
+///   read by `hardware_testing_docs_cover_all_self_hosted_platforms` (xtask),
+///   and the README also by
+///   `ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios`.
 pub(crate) const XTASK_READ_DOCS: &[&str] = &[
     "MANIFEST.md",
     "CONTRIBUTING.md",
@@ -631,8 +633,9 @@ mod tests {
     fn select_e2e_cucumber_readme_forces_workspace() {
         // tests/e2e-cucumber/README.md is read by the same
         // hardware_testing_docs_cover_all_self_hosted_platforms test as
-        // docs/ci-hardware-testing.md above, for its lane lists; it must get
-        // the same treatment, not resolve to `Selection::Empty`.
+        // docs/ci-hardware-testing.md above, for its lane lists, and by
+        // ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios;
+        // it must get the same treatment, not resolve to `Selection::Empty`.
         let g = graph();
         assert_eq!(
             select(&["tests/e2e-cucumber/README.md".to_string()], &g),

@@ -92,3 +92,12 @@ append a deliberately unparsable line to it, run the test with `--nocapture`
 `unparsable line, ignoring` warning naming that path, and remove the line.
 The check does not tell a seed that still reproduces from one that no longer
 does; it only confirms that something reads the file.
+
+## Reach
+
+Some properties count how many generated cases reached the input they are
+about (an unreadable `config.json`, a non-finite tick, non-ASCII text), print
+that count on a line whose label contains `reach`, which `--nocapture` shows,
+and fail when it is zero or below a floor of their own, so a generator that
+stops producing that input fails the run instead of passing without testing
+anything.

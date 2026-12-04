@@ -140,7 +140,9 @@ def parse_args() -> argparse.Namespace:
         if platform.system() == "Windows"
         else Path("target/debug/rocm-engine-vllm")
     )
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--engine", default=str(default_engine))
     parser.add_argument(
         "--model",

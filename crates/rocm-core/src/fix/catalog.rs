@@ -1447,8 +1447,8 @@ fn command_argument(lowered: &str) -> Option<(usize, char, &str)> {
 /// `the_msvc_verify_exits_nonzero_when_a_dll_is_missing`),
 /// `the_outdated_msvc_verify_prints_a_version_and_fails_when_the_dll_is_missing`
 /// and `the_display_driver_verify_runs_in_cmd_and_powershell`; fix-9's Windows
-/// line, which only the `diagnose` module prints, by
-/// `the_igpu_verify_pins_the_variable_it_names`.
+/// line by `the_igpu_verify_reads_the_variable_the_change_persisted` in
+/// `diagnose/host.rs`.
 /// Some lines the `diagnose` module prints are PowerShell-only by design, and are
 /// checked as such where they are built.
 ///
@@ -1582,9 +1582,8 @@ pub fn needs_on(fix_id: &str, os: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    // The Windows `Verify` lines are run for real only by the `#[cfg(windows)]`
-    // tests below; on other hosts the text rule is all that checks them. No
-    // test runs fix-6's Windows PATH write, because it changes the user's PATH.
+    // No test runs fix-6's Windows PATH write, because it changes the user's
+    // PATH.
     use super::*;
 
     /// Every platform class a recipe carries, as `(fix-id, os, class)`.
@@ -1923,10 +1922,8 @@ mod tests {
     /// from `applies_on`, so a new Windows recipe is covered without editing
     /// this test.
     ///
-    /// This pins the text only. The Windows-only tests named on
-    /// `fails_in_windows_powershell` run the verify lines of fix-2, fix-13,
-    /// fix-14, fix-15, fix-21 and fix-22 in a shell; the other catalog lines
-    /// are not run. The same
+    /// This pins the text only. Which verify lines are also run in a Windows
+    /// shell is listed on `fails_in_windows_powershell`. The same
     /// rule is applied to the `Fix` values that the `diagnose` module builds, in
     /// `windows_diagnosis_remediation_passes_the_powershell_text_rule`.
     #[test]
@@ -2557,7 +2554,9 @@ mod tests {
         assert_eq!(
             (cutoff.year, cutoff.month, cutoff.day),
             (2023, 7, 27),
-            "the cutoff moved: update the \"27 July 2023\" prose in this recipe, README.md,              skills/rocm-doctor/reference.md, docs/testing.md and docs/manual-testing.md"
+            "the cutoff moved: update the \"27 July 2023\" prose in this recipe and in every \
+             other file that names the date, and FIRST_HIP_SDK_FOR_WINDOWS_DAY in \
+             tests/e2e-cucumber/tests/e2e/examine_steps.rs"
         );
         assert!(recipe.rationale.contains("27 July 2023"));
         // The literal URL in the commands is the shared constant.
