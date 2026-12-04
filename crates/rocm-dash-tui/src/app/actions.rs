@@ -219,7 +219,10 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
         }
         KeyAction::OpenServeWizard => {
             state.close_overlays();
-            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState::default());
+            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState {
+                unavailable_engines: state.unavailable_engines.clone(),
+                ..Default::default()
+            });
         }
         KeyAction::OpenEngineManager => {
             state.close_overlays();
@@ -769,8 +772,16 @@ pub(crate) fn handle_key(
 /// Map a navigation key to a job-console pan delta `(lines, cols)` while a
 /// console is showing. `None` for non-scroll keys so they fall through to the
 /// console's own action handler (Ctrl+C / q / Esc / Enter). A page is 10 lines.
+///
+/// `End`/`Home` jump to the end/start, the meaning they already carry in the
+/// modal scroller and the row lists. On the console `End` is also how a reader
+/// who scrolled back resumes following in one key, which is what the paused
+/// footer hint names: pointing that hint at `PgDn` would promise a single key
+/// for something that moves ten lines per press.
 pub(crate) const fn console_scroll_delta(code: KeyCode) -> Option<(i16, i16)> {
     match code {
+        KeyCode::End => Some((i16::MAX, 0)),
+        KeyCode::Home => Some((i16::MIN, 0)),
         KeyCode::PageDown => Some((10, 0)),
         KeyCode::PageUp => Some((-10, 0)),
         KeyCode::Down => Some((1, 0)),
@@ -1221,6 +1232,13 @@ mod tests {
         assert_eq!(console_scroll_delta(KeyCode::PageUp), Some((-10, 0)));
         assert_eq!(console_scroll_delta(KeyCode::Down), Some((1, 0)));
         assert_eq!(console_scroll_delta(KeyCode::Right), Some((0, 4)));
+        // `End` is the key the paused footer tells the reader to press to
+        // resume following, so it has to reach the bound in one press — which
+        // is what the saturating `i16::MAX` delta buys. Asserted here because
+        // the footer test only pins the wording, and wording for a key that
+        // does nothing reads as coverage while being the opposite.
+        assert_eq!(console_scroll_delta(KeyCode::End), Some((i16::MAX, 0)));
+        assert_eq!(console_scroll_delta(KeyCode::Home), Some((i16::MIN, 0)));
         // Console action keys are NOT scroll keys (they reach on_console_key).
         assert_eq!(console_scroll_delta(KeyCode::Esc), None);
         assert_eq!(console_scroll_delta(KeyCode::Enter), None);
@@ -1973,6 +1991,7 @@ mod tests {
         let llm = crate::llm::LlmConfig {
             base_url: "http://127.0.0.1:8000".into(),
             model: "m".into(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
@@ -2000,6 +2019,7 @@ mod tests {
         let gw = crate::llm::LlmConfig {
             base_url: "https://gw/OpenAI".into(),
             model: "gpt-4o-mini".into(),
+            model_named: true,
             api_key: Some("k".into()),
             auth_header: Some("Ocp-Apim-Subscription-Key".into()),
         };
@@ -2014,7 +2034,8 @@ mod tests {
         assert!(s.chat_detecting && s.chat_detect_dispatch);
 
         // event_loop reports a detected local engine.
-        let local = crate::llm::detected_llm_config("http://localhost:13305/v1", "Llama-3.2-3B");
+        let local =
+            crate::llm::detected_llm_config("http://localhost:13305/v1", Some("Llama-3.2-3B"));
         s.set_detect_result(Some(local.clone()));
         assert!(!s.chat_detecting);
         assert_eq!(s.chat_detect_offer.as_ref(), Some(&local));
@@ -2038,13 +2059,14 @@ mod tests {
         let gw = crate::llm::LlmConfig {
             base_url: "https://gw/OpenAI".into(),
             model: "gpt-4o-mini".into(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
         s.set_chat_config(Some(gw.clone()), false);
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:8000/v1",
-            "x",
+            Some("x"),
         )));
         // Dismiss → offer gone, gateway config + Pending consent intact.
         apply_action(&mut s, KeyAction::ChatDetectDismiss);
@@ -2061,7 +2083,7 @@ mod tests {
         s.active_provider = ChatProvider::Openai;
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:13305/v1",
-            "Llama-3.2-3B",
+            Some("Llama-3.2-3B"),
         )));
         apply_action(&mut s, KeyAction::ChatDetectSave);
         assert_eq!(s.chat_consent, ChatConsent::Accepted);

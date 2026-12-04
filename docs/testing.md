@@ -1402,7 +1402,7 @@ cargo test -p rocm --bin rocm engine_runtime_selection_rejects_ambiguous_default
 cargo test -p rocm --bin rocm permissions_
 ```
 
-Self-hosted GPU CI smoke is intentionally non-mutating. The MI300X job builds
+Self-hosted GPU CI smoke is intentionally non-mutating. The self-hosted jobs build
 the workspace, runs `rocm examine`, then runs `detect` and `capabilities` for
 all first-party engine adapters: Lemonade and vLLM.
 Live serving acceptance remains separate because it needs engine-specific
@@ -1553,7 +1553,12 @@ and `therock-next-19` are the same two shapes for a tarball install;
 newest layout at its newest build that has PyTorch wheels, and a build date on
 either side of the 2026-08-22/2026-08-23 boundary reads the stream that holds
 it; `therock-next-23` is the tarball refusal for a nightly pin before that
-boundary, run together with the wheel install it points to. `update-11` holds
+boundary, run together with the wheel install it points to.
+`therock-next-24` reads a tarball catalog through `HTTP_PROXY`: the catalog is
+named by a host that resolves nowhere, so the preview succeeds only by asking the
+proxy the fixture server plays (the transfer itself is covered by
+`download_goes_through_the_configured_proxy` in
+[download.rs](../crates/rocm-core/src/download.rs)). `update-11` holds
 that an update installs from the layout its runtime recorded: a runtime of the
 earlier release stream recorded with only a family label still updates, instead
 of being refused for an exact arch. The live counterparts, which resolve the real indexes and so run on
@@ -1980,8 +1985,11 @@ cargo xtask e2e -- -n "comfyui-1[5-9]"
 ```
 
 `comfyui-14` is different: it installs ComfyUI into a real, isolated managed
-runtime and checks the ROCm torch stack survives with no `nvidia-*` packages
-added. It carries `@requires-gpu @nightly @requires-os:linux @requires-bare-metal`
+runtime and checks the ROCm torch stack survives and that no `nvidia-*` packages
+were added beyond the runtime's own baseline (it logs the baseline to the console
+and to `runtime-baseline.log` in the uploaded results directory). Where the baseline
+already holds a CUDA torch's `nvidia-*` set, the exact torch-stack version check is
+what catches a CUDA torch. It carries `@requires-gpu @nightly @requires-os:linux @requires-bare-metal`
 and does a real `install sdk --yes` first (system-package consent, and a sudo
 OpenMPI install on vLLM families). Those tags gate it only in a
 harness-selected run, which needs the nightly opt-in and a bare-metal Linux AMD
@@ -2301,6 +2309,55 @@ cargo xtask e2e -- -n 'runtime-lifecycle-31 '
 cargo test -p rocm --bin rocm runtimes_list
 ```
 
+ROCm SDK 10.2.0 on WSL2 copied pageable host memory to the GPU far more slowly than
+10.1.0 on the host it was measured on (issue 1143), so
+activating it, installing it, or serving with it prints a `warning:` naming the
+way back to 10.1.0 ([wsl.md](wsl.md#known-issue-rocm-sdk-1020-loads-models-slowly)).
+`@id:runtime-lifecycle-activate-warns-about-slow-sdk-on-wsl`
+(`runtime-lifecycle-33`) activates a planted 10.2.0 runtime on a simulated WSL2
+host (`/dev/dxg` under `ROCM_CLI_TEST_HOST_ROOT`), expects the warning, then
+follows the command the warning names (`rocm runtimes activate` for a registered
+10.1.0 runtime), expects the warning gone and the 10.1.0 runtime to be the active
+one; the other command it names, `rocm install sdk --version 10.1.0`, is only
+checked to parse, because installing needs a download;
+`@id:runtime-lifecycle-slow-sdk-warning-is-wsl-only` (`runtime-lifecycle-34`) is the
+same activation on a host that is not WSL2 and expects none;
+`@id:runtime-lifecycle-rollback-warns-about-slow-sdk-on-wsl` (`runtime-lifecycle-35`)
+activates the 10.2.0 runtime and then the 10.1.0 one, runs `rocm runtimes rollback`
+on the simulated WSL2 host, expects the warning, and expects the 10.2.0 runtime to
+be the active one again;
+`@id:runtime-lifecycle-serve-warns-about-slow-sdk-on-wsl` (`runtime-lifecycle-36`)
+runs `rocm serve --engine lemonade` on that host with the 10.2.0 runtime active and
+the managed engine scripted to die at startup (the mock lane has no GPU), expects
+the serve plan on stdout to name the 10.2.0 runtime, and expects the warning on
+stderr and not in the plan. The warning is printed before the engine launches, so
+the scripted death does not hide it. `rocm update --apply --activate` and
+`rocm install sdk` cannot run on the mock lane (they install from a download, which
+no scenario here can stand in for, and every update scenario here stops short of a
+real `--apply`), so the advisory's text and the versions, hosts and serve engines it
+applies to are pinned by
+[runtime_advisory.rs](../apps/rocm/src/runtime_advisory.rs)'s unit tests (including
+the lookup from a planted manifest and `advise_serve`'s own output for the runtime
+the serve resolved), the update's activation step by
+`an_update_activation_carries_the_slow_sdk_advisory_on_wsl_only` in
+[update_cmd.rs](../apps/rocm/src/update_cmd.rs) (the advisory is asserted together
+with the runtime that became active), and the install report by
+`a_finalized_slow_sdk_install_report_carries_the_warning_on_wsl` in
+[runtime_install_finalize.rs](../apps/rocm/src/runtime_install_finalize.rs).
+The warning says only that a Lemonade server started directly is stopped on silence,
+because the warning is printed before the serve route is known and the router route
+has no such stop;
+`the_advisory_scopes_the_silence_stop_to_a_directly_started_server` pins that text.
+`runtime-lifecycle-36` is the only test that reaches `serve_cmd.rs`'s call to
+`advise_serve`: deleting that call turns it red, whereas the unit tests drive
+`advise_serve` itself and would stay green. The scenario resolves the runtime
+through the active-runtime marker only:
+
+```bash
+cargo xtask e2e -- -n 'runtime-lifecycle-3[3456] '
+cargo test -p rocm --bin rocm -- runtime_advisory slow_sdk
+```
+
 Activate one validated runtime:
 
 ```bash
@@ -2531,6 +2588,32 @@ Lemonade copies ROCm CLI keeps (ROCMAI-825), all on the mock lane:
   the install on the old-host hooks. It checks that the refusal says the
   installed copy stays as it is rather than "Nothing was downloaded.", and that
   every file of the planted tree is unchanged.
+- `lemonade-installs-10` and `-11` (Linux) plant a managed SDK with the Linux
+  wheel layout (only `libamdhip64.so.7`, as the wheel ships it) and report the
+  drive nearly full, so the install stops before downloading. `-10` plants a
+  version file: it checks that the install says the active ROCm SDK is offered
+  to Lemonade as its ROCm runtime, and that the root staged for it in the data
+  folder's `sdk-root` folder links to the SDK's HIP library and carries its
+  version (the refusal for space leaves that root behind). `-11` plants no
+  version file: it checks that the install does not say the SDK is offered and
+  that no root is staged, because Lemonade would take a version-less root for
+  any ROCm version. That Lemonade then skips its download is its own decision
+  and needs a real backend download, so it is a manual check
+  ([manual-testing.md](manual-testing.md)) and unit-tested as a mirror of
+  its probe in [sdk_root.rs](../engines/lemonade/src/sdk_root.rs).
+- `lemonade-installs-12` (Windows) plants a managed SDK with the Windows wheel
+  layout (`bin\amdhip64_7.dll` and a version file) and reports the drive nearly
+  full, as `-10` does. It checks that the install says the active ROCm SDK is
+  offered to Lemonade and that no root is staged, because Lemonade accepts that
+  SDK root as it is. It runs only on the Windows lane; the Linux mock lane skips it.
+- `lemonade-installs-13` (Linux) plants a tree of the pinned Lemonade larger than the
+  refusal threshold in the data folder, reports a nearly full drive and
+  reinstalls. It checks the reinstall is refused (the old copy's space does not
+  count while the new one is extracted beside it) and that every file of the
+  planted tree is unchanged and no `runtime.staging` or `runtime.previous` was
+  left. That a failed extraction keeps the installed runtime is covered by the
+  unit tests in [install.rs](../engines/lemonade/src/install.rs), because the
+  archive's digest is pinned and no scenario can supply a corrupt one.
 - `lemonade-installs-03` plants a data-folder copy and a copy inside a runtime
   and checks `rocm storage report` lists both and flags the unused one.
 - `lemonade-installs-04` uninstalls that runtime and checks the install record
@@ -2541,6 +2624,17 @@ Lemonade copies ROCm CLI keeps (ROCMAI-825), all on the mock lane:
   removed with it, and uninstall then leaves it). A copy inside a registered
   runtime is never marked reclaimable, because it is reused when that runtime
   becomes active; two registered runtimes are covered by a unit test.
+
+The variables Windows hands a logged `lemond` start are unit-tested in
+[process.rs](../engines/lemonade/src/process.rs): which variables are withheld
+(`the_logged_windows_start_withholds_only_the_sdk_variables`), the arguments and
+variables built (`a_logged_windows_start_is_given_the_pinning_and_not_the_sdk`,
+Linux), and the spawn itself, which runs a script and reads the log
+(`a_logged_lemond_start_on_windows_receives_the_pinning_and_not_the_sdk`, on the
+Windows job). The one line in `spawn_lemond_unchecked` that connects the two
+compiles only on Windows and has no test of its own. The Windows end-to-end job
+is what exercises serving with the start's environment (`serve-07` and the other
+Lemonade serve scenarios there).
 
 Run them alone with `cargo xtask e2e -- -n "lemonade-installs-"`.
 
@@ -2630,7 +2724,10 @@ marker the refusal names is created, planned and really removed (`uninstall-23`)
 dashboard's approved-command path naming `setup.therock_venv`, with the home
 file and config folder left in place (`uninstall-24`); and a data setting naming
 a file through a home-folder link to `/proc`, refused as the system file it
-really is with the config folder left in place (`uninstall-25`).
+really is with the config folder left in place (`uninstall-25`). `uninstall-28` has a
+real `rocm install sdk` on a host with no Python ask a stand-in `uv` for a managed
+Python, checks the interpreter lands inside the data folder, and that `--keep-data`
+keeps it and a full uninstall removes it (Linux, the mock `e2e` job).
 The `uninstall` command does not start the file logger, which would otherwise
 create the data folder's `logs` folder before the plan is built:
 
@@ -2896,6 +2993,35 @@ cargo xtask e2e -- -n "chat-24"
 cargo test -p rocm-dash-tui --lib chat_runtime
 ```
 
+`rocm chat --provider local` without `--model` answers only through the
+built-in assistant, so a ready server serving another model is named instead of
+reported as missing. `chat-26` (`chat-local-ready-other-server-is-named`),
+`chat-27` (`chat-local-no-server-fails`), `chat-28`
+(`chat-local-ready-other-server-with-tools`), `chat-29`
+(`chat-local-unserved-model-lists-ready-servers`) and `chat-30`
+(`chat-local-tools-ignores-a-ready-model`) drive the CLI against a planted
+non-assistant server, no server, the same server with `--tools`, a `--model`
+nothing serves, and `--tools` with `--model` naming the ready server. Each
+requires a non-zero exit with an empty standard
+output and the message on stderr (the ready server listed by its `--model`
+name with the command that uses it, `--tools` left out of that command with the
+reason, or "No local assistant is running yet."). `chat-30` also requires that
+the error says `--tools` uses only the built-in assistant and never says
+"Without --model". `chat-26`, `chat-28`, `chat-29` and `chat-30` also require
+that the served model never received the prompt (its readiness probe is not
+the prompt), and `chat-26` then runs the command it was shown, split as a shell
+would split it, and requires that the reply prints and the model receives the
+prompt, which holds a space and shell metacharacters:
+
+```bash
+cargo xtask e2e -- -n "chat-26"
+cargo xtask e2e -- -n "chat-27"
+cargo xtask e2e -- -n "chat-28"
+cargo xtask e2e -- -n "chat-29"
+cargo xtask e2e -- -n "chat-30"
+cargo test -p rocm --bin rocm chat::turn
+```
+
 Log browser smoke:
 
 ```bash
@@ -2910,7 +3036,13 @@ waiting, with no CLI-side stall limit or deadline (without `--wait`, piped outpu
 stops after 45 seconds and a terminal at a stall or after 30 minutes), until the
 server answers or its engine gives up
 (vLLM and AIM stop after 5 minutes by default, see `ROCM_CLI_VLLM_READY_TIMEOUT_SECS`
-and `ROCM_CLI_AIM_READY_TIMEOUT_SECS`); either way an exit fails the command. `--wait` with `--verbose` is refused (`serve-43`); `--foreground` is refused
+and `ROCM_CLI_AIM_READY_TIMEOUT_SECS`; a vLLM engine that logs a fatal error stops its own wait within a poll of the line, but `--wait` checks that
+the server is still running only between its 45-second readiness passes (`wait_past_readiness_budget` in
+[`apps/rocm/src/service_launch/readiness.rs`](../apps/rocm/src/service_launch/readiness.rs)), so the failure can reach the user up to about 45 seconds
+later; see `serve-72` (the summary), `serve-73` (the `--wait` failure), `serve-74` (the interactive failure) and `serve-75`
+(a `--wait` on a server an earlier launch started, which names no cause) for what
+the failure says and the unit test `a_fatal_engine_error_ends_the_readiness_wait_at_once` for the engine's timing);
+either way an exit fails the command. `--wait` with `--verbose` is refused (`serve-43`); `--foreground` is refused
 by the argument parser, covered by a unit test. Run the log follow above from a
 second terminal to watch the download.
 
@@ -3464,20 +3596,22 @@ That a real vLLM server loads the middleware and refuses keyless calls is
 covered by the `@nightly` GPU scenario `serve-vllm-key-guards-every-route`
 ([model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)),
 which runs in the scheduled nightly runs on Instinct GPUs, where vLLM is the
-serving engine: the MI300X job in [nightly.yml](../.github/workflows/nightly.yml)
-and the shared GPU queue's Instinct lanes, MI350P among them
-([nightly-on-the-queue.md](nightly-on-the-queue.md)). Those run after merge, not
-per PR. It is not tagged `@merge-queue`:
-the merge queue runs no lane where vLLM is the engine (the MI300X lane does not
-run on `merge_group`), so under that tag it would run nowhere. To run it on a
-branch before merge, dispatch `e2e-selfhosted.yml` on the MI300X lane with a
-`name_filter`, which bypasses the harness's tag gates (`@nightly` included), so
-the scenario runs without `include_nightly`:
+serving engine: the shared GPU queue's Instinct lanes, MI300X and MI350P among
+them ([nightly-on-the-queue.md](nightly-on-the-queue.md)). Those run after merge,
+not per PR. It is not tagged `@merge-queue`:
+the merge queue runs no lane where vLLM is the engine (the gfx942 queue lane does
+not run on `merge_group`), so under that tag it would run nowhere. To run it on a
+branch before merge, run it on a gfx942 host with a scenario-name filter, which
+bypasses the harness's tag gates (`@nightly` included), so the scenario runs
+without `E2E_INCLUDE_NIGHTLY`:
 
 ```bash
-gh workflow run e2e-selfhosted.yml --ref <branch> \
-  -f platform=app-dev-gpu -f name_filter='^serve-61 '
+cargo xtask e2e -- --name '^serve-61 '
 ```
+
+`e2e-selfhosted.yml` has no dispatch input for a name filter on gfx942: its
+`gfx942-queue` platform runs the queue's release-channel suite, and `name_filter`
+and `include_nightly` do not reach the queue.
 
 Lemonade backend selection and alignment focused tests (reading the
 `llamacpp` rows out of `lemonade backends` when other recipes have indented
@@ -3495,6 +3629,9 @@ cargo test -p rocm-engine-lemonade llamacpp_backend::tests::a_warning
 cargo test -p rocm-engine-lemonade llamacpp_backend::tests::a_field_wider
 cargo test -p rocm-engine-lemonade backend_alignment::tests::tier2
 cargo test -p rocm-engine-lemonade backend_alignment::tests::align_falls_through_to_tier2
+cargo test -p rocm-engine-lemonade backend_alignment::tests::align_downloads_nothing
+cargo test -p rocm-engine-lemonade backend_alignment::tests::align_goes_straight_to_tier2
+cargo test -p rocm-engine-lemonade backend_alignment::tests::release_ships_asset
 cargo test -p rocm-engine-lemonade backend_alignment::tests::llamacpp_asset_name
 ```
 
@@ -4447,8 +4584,8 @@ User environment even if the read guard regressed: fix-6 writes through
 PowerShell, which cannot start; fix-2 would read both scopes as unset and find
 nothing to clear, so it never reaches its `setx`; and `diagnose-70` is a dry
 run, which never runs `setx`. The fix-9 path that does write is held by the unit
-tests. These three run only on the self-hosted Strix Halo Windows lanes, neither
-of which is a required check: `E2E tests (Strix Halo, Windows, <sdk>)`
+tests. These three run only on the self-hosted Strix Halo Windows lanes,
+neither of which is a required check: `E2E tests (Strix Halo, Windows, <sdk>)`
 (`e2e-gpu-strix-windows` in
 [e2e-selfhosted.yml](../.github/workflows/e2e-selfhosted.yml), on a pull request
 that touches its `serve` paths, on pushes and in the merge queue) and `E2E tests
@@ -4558,7 +4695,7 @@ bad config from failing a `serve` after its launch. The user-visible side is `au
 exit) and `serve-40` in
 [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)
 (GPU lanes: serving with no watcher enabled starts no helper. It pins lemonade, so
-the Strix Halo Windows and Ubuntu lanes and the MI300X lane, whose default
+the Strix Halo Windows and Ubuntu lanes and the Instinct lanes, whose default
 engine is vLLM, all serve it with lemonade, and it has no row in
 [expectations.toml](../tests/e2e-cucumber/expectations.toml): the Linux row it
 carried while lemonade serving there was broken (ROCMAI-898) was deleted once the
@@ -4618,8 +4755,7 @@ It carries `@requires-gpu` and deliberately no `@requires-engine`, because the
 engine is the CLI's to pick here — so the lane that exercises the Lemonade half
 is whichever GPU lane defaults to Lemonade (the Strix Halo lanes, and W7900 on
 the queue nightly only) and the vLLM half falls to the Instinct lane. Of all
-these lanes only gfx942 (two checks: `e2e-gpu-queue`, an MI325X on the shared GPU queue,
-and `e2e-gpu`, a self-hosted MI300X) and the Strix Halo
+these lanes only gfx942 (`e2e-gpu-queue`, an MI325X on the shared GPU queue) and the Strix Halo
 Windows and WSL2 lanes run on pull requests ([e2e-selfhosted.yml](../.github/workflows/e2e-selfhosted.yml), when
 the `serve` path filter matches; W7900 has no per-PR lane any more and runs only
 on the queue nightly), and none of their check names is a required status
@@ -4891,15 +5027,15 @@ that the private download directory is removed. A failed install also exits
 non-zero and removes that directory, and a good download installs once and
 exits zero. It is Unix-only.
 
-The eight native Linux GPU preflights are one script,
+The native Linux GPU preflights (the Strix Halo Ubuntu lanes) are one script,
 [`gpu-preflight.sh`](../.github/scripts/gpu-preflight.sh), which each lane runs
-with its own `GPU_PREFLIGHT_MIN_FREE_GIB` (16 on the discrete lanes, 8 on
-Strix). It applies two gates, because neither sees what the other does: a
+with its own `GPU_PREFLIGHT_MIN_FREE_GIB` (the script's default is 16, for a
+discrete card; the Strix lanes pass 8). It applies two gates, because neither sees what the other does: a
 bounded wait on free memory, and then `reclaim-gpu.sh --assert-clear`. The
 memory floor is a fixed number of GiB against whatever pool `rocm-smi` reports,
 so its sensitivity is set by the pool's size rather than by what a serve holds —
 against a ~62 GiB Strix GTT aperture it trips only past ~54 GiB held, and
-against a 192 GiB MI300X only past ~176 GiB, so a leftover `llama-server`
+against a 192 GiB discrete card only past ~176 GiB, so a leftover `llama-server`
 holding 10–20 GiB clears every lane. The process assertion catches that by
 name. Every external call the script makes is bounded by `timeout 15`, the
 `--assert-clear` scan included: that scan reads `/proc/<pid>/cmdline` for every
@@ -5603,17 +5739,41 @@ cargo test -p rocm --bin rocm an_apostrophe_in_the_failing_line_cannot_break_out
 cargo test -p rocm --bin rocm control_bytes_from_the_log_never_reach_the_printed_command
 ```
 
-The gate that decides whether the note is appended at all:
+The gate that decides whether a cause (the memory note or the fatal-error note)
+is read from the log at all:
 
 ```bash
-cargo test -p rocm --bin rocm append_oom_serve_note_
+cargo test -p rocm --bin rocm launch_ended_cause_
 ```
 
-`append_oom_serve_note_ignores_an_already_running_services_log` is the only
-check that discriminates the `already_running` clause of that gate: it passes a
-log path that *does* contain an OOM signature together with
-`already_running: true`. No E2E scenario can, because the real reuse path
+Three unit tests discriminate the `already_running` clause of that gate, each by
+passing a log that *does* carry a cause together with `already_running: true`:
+`launch_ended_cause_ignores_an_already_running_services_log` (an OOM signature),
+the "a reused service" case of
+`the_fatal_note_applies_only_to_a_vllm_launch_that_failed_to_become_ready` (a
+fatal engine error) and
+`a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log` (the
+`--wait` path). No E2E scenario can for the reuse summary, because that path
 reports no log path at all and the note is withheld on that ground alone.
+
+The cause is read once and everything printed for the launch comes from that one
+value. The renderer prints its note in place of the generic "may still be
+loading" explanation (`a_launch_that_died_of_a_fatal_error_is_not_called_still_loading`,
+`a_launch_that_ran_out_of_memory_is_not_called_still_loading`, and the control
+`a_launch_whose_log_names_no_cause_keeps_the_still_loading_explanation`). Its heading
+and `status` row come from the same value: a launch with a cause reads
+`Deployment summary (failed to start)` and `failed to start`, the same for the memory and the
+fatal-error cause, and one without keeps `not ready yet` and `starting`
+(`assert_failed_to_start` in [`apps/rocm/src/serve_summary.rs`](../apps/rocm/src/serve_summary.rs) is what those three tests share). A `--wait`
+failure appends the cause it is given and reads no log of its own
+(`report_ended_launch_appends_the_cause_it_is_given_and_reads_no_log_of_its_own`),
+and a wait on a server an earlier invocation launched names none
+(`a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log`;
+`serve-75`, `@id:serve-wait-on-reused-server-names-no-cause`, is its end-to-end check).
+`serve-73` (`@id:serve-wait-fatal-startup-error-named`) is the end-to-end check of
+the `--wait` message, with a real child that logs a GPU fault and exits, and `serve-74`
+(`@id:serve-startup-exit-names-fatal-error`) is the same for a launch without `--wait`
+(`settle_ended_launch`), where the failure carries the note and the record is `stopped`.
 
 The fault-injection feature must never reach a shipped binary:
 
@@ -5655,8 +5815,9 @@ a **prebuilt** `ROCM_CLI_BINARY`: the hook is compiled out there, the
 `@requires-oom-fault-injection` skip no longer applies, and the scenario fails
 for the wrong reason instead of being reported as skipped. Do not select it by
 name on that route, nor any other `@requires-oom-fault-injection` scenario
-(`@id:serve-smoke-failure-summary` and `@id:serve-vllm-extension-load-hint` carry
-the same tag). Note also that `-n` matches the scenario *name*
+(`@id:serve-smoke-failure-summary`, `@id:serve-vllm-extension-load-hint`,
+`@id:serve-vllm-fatal-startup-error-named`, `@id:serve-wait-fatal-startup-error-named` and
+`@id:serve-startup-exit-names-fatal-error` carry the same tag). Note also that `-n` matches the scenario *name*
 (`serve-41 - A launch that runs out of GPU memory ...`), not the `@id:` tag, so
 passing an id to it selects nothing and the run fails with
 `0 scenarios executed` (see [E2E runs that test nothing fail](#e2e-runs-that-test-nothing-fail)).
@@ -5685,11 +5846,35 @@ command the scenario asserts are computed by `extension_load_failure_hint` in
 [`engines/vllm/src/startup_diagnostics.rs`](../engines/vllm/src/startup_diagnostics.rs).
 That is the half `@id:diagnose-recognises-a-vllm-extension-load-failure`
 (diagnose-80) cannot reach: it drives `rocm diagnose --symptom` directly and
-never `rocm serve`. No process is spawned, and
+never `rocm serve`. No process is spawned in any of these modes, and
 the seam compiles out entirely without the feature, so a build that does not
 enable it behaves exactly as the shipped binary does.
 
-Only `cargo xtask e2e` enables it, by building the binary under test with
+`@id:serve-vllm-fatal-startup-error-named` (serve-72) arms the hook with
+`ROCM_E2E_SIMULATE_OOM_LAUNCH=gpu-fault`, which plants a startup log whose engine core died
+on a GPU fault; the scenario asserts the summary names that line, does not blame memory, does not also say the
+server "may still be loading", and reads `failed to start` in its heading and `status` row (serve-41
+asserts the same for the memory cause). The other half, that the readiness wait
+stops on the line within a poll instead of at the timeout, is
+`a_fatal_engine_error_ends_the_readiness_wait_at_once` in
+[`engines/vllm/src/process.rs`](../engines/vllm/src/process.rs).
+`@id:serve-wait-fatal-startup-error-named` (serve-73) covers what a `--wait` then
+prints. It does not use this fabrication: the stand-in engine of
+`ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` (see serve-65 above for the plain one) is a real child whose
+log ends in a GPU fault and the engine core giving up, so the death, the settling and the
+failure sentence are the production path. `@id:serve-startup-exit-names-fatal-error`
+(serve-74) runs the same stand-in under a real terminal without `--wait`, which is the path
+`settle_ended_launch` serves: the failure must name the line, not blame memory, and leave the
+record `stopped`.
+`@id:serve-wait-on-reused-server-names-no-cause` (serve-75) is the `--wait` on a server an
+earlier `rocm serve` launched. It needs no hook, so it is not tagged `@requires-oom-fault-injection` and runs on
+every no-GPU Linux lane (the mock lane among them): the record it plants has a live `sleep` behind it that ends mid-wait and a log carrying a
+GPU fault, and the scenario asserts that the failure keeps the readiness-timeout advice and quotes
+neither the fault line nor the fatal-error note. A `--wait` notices the death only when its 45-second readiness
+pass ends, so the scenario takes about that long. Drop the `already_running` clause of `launch_ended_cause`
+([`apps/rocm/src/serve_summary.rs`](../apps/rocm/src/serve_summary.rs)), or pass `reused: false` from `finish_wait_on_existing_service`, and it goes red.
+
+Only `cargo xtask e2e` enables the hook, by building the binary under test with
 `--features "rocm/e2e-test-hooks rocm/e2e-oom-fault-injection"`, and it is the
 only producer of the `ROCM_E2E_OOM_FAULT_INJECTION=1` signal the harness reads.
 This is the one capability the harness **cannot probe for** — no product command
@@ -6078,6 +6263,74 @@ either is ignored. It carries only `@requires-os:linux`:
 cargo xtask e2e -- -n "dash-66"
 ```
 
+## Diagnose: vLLM GPU Memory Fault
+
+`fix-24-vllm-gpu-memory-fault` recognises the fault reported for the KV-cache
+fill on a unified-memory GPU under WSL2 (ROCm/rocm-cli issue 1132). It is
+keyword-only, so the scenarios drive `rocm diagnose --symptom` directly and need
+no GPU. `@id:diagnose-recognises-a-vllm-gpu-memory-fault` (diagnose-95) pastes
+the fault with vLLM's identity on neighbouring lines and asserts the entry clears
+the report's own threshold and that `rocm fix` prints its plan.
+`@id:diagnose-does-not-blame-vllm-for-another-programs-gpu-fault` (diagnose-96)
+pastes the same HSA error with no sign of vLLM and asserts it is not attributed
+to vLLM. `@id:diagnose-named-engine-claims-a-bare-gpu-memory-fault` (diagnose-97)
+pastes that same text and names vLLM with `--engine`, and asserts it is then
+recognised. Run them with
+`cargo xtask e2e -- -n 'diagnose-(95|96|97)'`. The by-hand check is
+[manual-testing.md](manual-testing.md#6c-bis-a-gpu-memory-fault-during-the-kv-cache-fill).
+
+## The Serve Wizard Offers Only What This Host Can Serve
+
+The dash serve wizard used to list every catalogued model and every engine on
+every host, so on native Windows it offered the vLLM-only recipes and the
+vLLM/AIM engines that `rocm serve` then refused — after the approval gate
+(ROCMAI-1546). The bin now decides, in `model_recipe_summaries_on` and
+`unavailable_engines_on` ([dash.rs](../apps/rocm/src/dash.rs)), which recipes
+and engines this host cannot serve, and hands the TUI plain `(engine, reason)`
+strings — `crates/rocm-dash-tui` may not depend on `rocm-core`.
+
+The decision is **not** read off a recipe's `preferred_engines`. It asks
+`select_serve_engine_on` ([serve_engine_select.rs](../apps/rocm/src/serve_engine_select.rs)) which
+engine `rocm serve` would actually resolve, then puts that through
+`engine_ruled_out_by_platform_on` ([model_fit.rs](../apps/rocm/src/model_fit.rs)).
+The distinction is the whole bug: of 49 built-in recipes, 8 resolve to vLLM and
+are refused on native Windows, while 36 list `aim` then `vllm`, fall past both
+there and serve on Lemonade. Reading the list would condemn all 44.
+
+Both of those `_on` functions are new host-injectable variants of existing
+helpers. `runtime_is_windows()` is a `const fn` over the compile target, so a
+`#[cfg(windows)]` test never runs in this repo's Linux CI — the ROCMAI-438
+problem. Taking `windows: bool` as a parameter is what makes both branches
+assertable anywhere: `native_windows_marks_the_vllm_only_recipes_and_no_others`
+names all 8 expected recipes *and* asserts the other 41 are unmarked, so
+over-marking fails as loudly as under-marking.
+
+End to end, `dash-68` and `dash-69` in
+[dash.feature](../tests/e2e-cucumber/features/dash.feature) cover this on
+Linux. `dash-68` fails if the gate ever fires on a host where every engine has
+an adapter, which is the failure mode a Windows-only check could not see.
+`dash-69` pins the key sequence the Engine field's gate depends on — cycling
+right twice lands on vLLM, five Downs reach Launch — by requiring that it
+*stage* a launch here, so an off-by-one in either walk shows up rather than
+being mistaken for a refusal on a host that gates vLLM.
+
+**There is no end-to-end coverage of the marking itself, because no lane can
+run it.** It is only visible on a host missing an adapter, which means the
+Windows lane, and `rocm dash` does not start there: the dashboard spawns, the
+Observe tab never appears, and the suite then hangs until the job is killed —
+`@requires-os:windows` scenarios for this were written, run once in #1239, and
+removed for that reason. The dash TUI has never run on that lane; every other
+scenario in `dash.feature` is `@requires-os:linux`. ROCMAI-949 tracks the dash
+exiting silently on Windows, and is what has to land before these can be added
+back.
+
+So the Windows behaviour rests on the unit tests above, which take the host as
+a parameter and were each mutation-checked, rather than on a scenario:
+
+```bash
+cargo xtask e2e -- -n "dash-6[89]"
+```
+
 ## Diagnose Engine Provenance
 
 `rocm diagnose --engine vllm` (ROCMAI-955) says which engine a symptom came
@@ -6087,7 +6340,9 @@ writing `vllm: ` into the user's text. The vLLM out-of-memory
 entry (`fix-16-vllm-oom`) only scores lines that name vLLM; with the engine
 named, every non-blank line of the symptom counts as vLLM's, as if `vllm` were
 written on each of them (a blank line is dropped, where a prefix would keep it;
-it scores nothing either way). No other entry reads the engine. The JSON
+it scores nothing either way). `fix-24-vllm-gpu-memory-fault` reads it too: naming
+vLLM stands in for the vLLM text that entry otherwise requires, so a bare GPU
+memory fault is recognised (diagnose-97). No other entry reads the engine. The JSON
 diagnosis records the engine and the symptom, verbatim once decoded, under
 `provenance`; without `--engine` the field is absent. The output is otherwise
 unchanged, except that non-ASCII text in `--json` is now written as `\uXXXX`
@@ -6115,13 +6370,14 @@ test runs `diagnose_with_engine` with an accented path, a box-drawing
 character and an emoji, and fails if the escaping is dropped.
 
 The text report (not `--json`) opens with a line naming the engine. Where an
-entry on the examined platform reads it, the line says every non-blank line of
-the symptom was read as that engine's; that is how it was read, not a claim
-that anything matched, so an unrelated or empty paste gets the same line and no
-vLLM cause. Where no entry on the examined platform reads that engine, the line
-says the flag
-changed nothing; that is native Windows today, and a platform the catalog does
-not cover. The answer comes from `reads_engine_here` in
+entry on the examined platform reads it, the line says the entries that read
+it took the symptom as that engine's without looking for the engine in it
+(`fix-16-vllm-oom` counts every non-blank line as vLLM's, and
+`fix-24-vllm-gpu-memory-fault` drops its requirement that the text name vLLM);
+that is how it was read, not a claim that anything matched, so an unrelated or
+empty paste gets the same line and no vLLM cause. Where no entry on the examined
+platform reads that engine, the line says the flag changed nothing; that is
+native Windows today, and a platform the catalog does not cover. The answer comes from `reads_engine_here` in
 [catalog.rs](../crates/rocm-core/src/diagnose/catalog.rs), which reads the same
 `CHECKERS` table and platform family the checks run from, so the line follows
 the catalog rather than a list of operating systems. The answer is not
@@ -7071,6 +7327,28 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   scenario plants the same APU with every VRAM counter taken away and requires a
   verdict against the shared pool rather than that dead end.
 
+  `model-catalog-10` through `-13` plant the same hosts through the same fixture
+  — `plant_single_gpu_with_memory`, with `GFX1151_TARGET_VERSION` and
+  `CARVE_OUT_BYTES` widened to `pub(crate)` for them — because `rocm model` has
+  to reach the same verdict about a machine that `rocm diagnose --model` does.
+  `-12` plants the same host *shape* as `diagnose-91` — an APU with a readable
+  aperture and no VRAM counters at all — at this cluster's own pool size rather
+  than that scenario's. Its presence is what stops the listing's
+  evidence-of-a-GPU test drifting from the one the diagnosis uses: the two
+  commands read that shape of machine and must not disagree about whether its
+  memory was readable.
+
+  All four are `@requires-os:linux` and need no GPU, so their coverage is the
+  ungated Linux lanes, and that is deliberate — the planted root answers every
+  probe, so a lane with real integrated hardware would be reading the same
+  fixture. Do not count the self-hosted `e2e-gpu-strix-ubuntu` lane as the
+  gfx1151 coverage for them: it is not a required check, and its `if:` in
+  `.github/workflows/e2e-selfhosted.yml` excludes `pull_request` and
+  `merge_group` outright, so it never started on the change that added these
+  scenarios and no free runner would have made it. The listing against an APU's
+  own readings is checked by hand instead — section 20 of
+  [manual-testing.md](manual-testing.md).
+
 Scenario `diagnose-51` points `HF_ENDPOINT` at a loopback stand-in that counts
 requests, and shows that `rocm diagnose --report --model owner/repo:QUANT` makes
 none and says on stderr that `--model` was ignored, while the same question
@@ -7086,8 +7364,8 @@ exact), and that a host that measured its GPU gets a comparison while one that
 could not is told why. Which branch runs depends on the lane: the GPU-less
 hosted runners take the "could not compare" one (the text report must then read
 UNDETERMINED), and a lane that measures its GPU takes the compared one, where
-the text report must read ESTIMATED: the MI300X self-hosted lane
-(`E2E tests (MI300X, ...)` in `e2e-selfhosted.yml`) against dedicated VRAM, and
+the text report must read ESTIMATED: the Instinct lanes of the shared
+GPU queue (and `e2e-gpu-queue` on a pull request) against dedicated VRAM, and
 the Linux Strix Halo lanes against the shared pool. The "does not fit" half
 depends on the host's VRAM, so it is covered by the unit tests, not by a
 scenario. Nothing in either runs against a real GPU
@@ -7564,3 +7842,32 @@ There is no Gherkin scenario: the timeout is a dashboard (TUI) behavior that no
 `rocm` command output exposes, and driving it end to end needs a model that
 answers slower than the wait. The manual check is in
 [manual-testing.md](manual-testing.md#4d-dashboard-chat-request-timeout).
+
+## Offline vLLM Companion Recovery
+
+[vllm_companion.feature](../tests/e2e-cucumber/features/vllm_companion.feature)
+covers three Linux scenarios without downloads or a GPU. `vllm-companion-01`
+(SDK 10.1) and `vllm-companion-02` (SDK 10.2) each check that the plain
+`flash-attn` and `amd-aiter` versions are installed with strict `===`
+requirements, the recovery warning is printed, and the SDK
+torch/torchvision/torchaudio stack is retained and realigned from its recorded
+index. `vllm-companion-03` checks that a cross-line companion with no plain
+wheel is refused before any package install.
+The [step definitions](../tests/e2e-cucumber/tests/e2e/vllm_companion_steps.rs)
+use shell stand-ins that record installed versions separately from command arguments.
+Unit tests in [install.rs](../engines/vllm/src/install.rs) cover the recovery and
+refusal decisions directly (`cargo test -p rocm-engine-vllm -- cross_line_recovery
+strict_no_local_requirement_for_cross_line`) and the SDK torch/torchvision/torchaudio
+stack retention and realignment
+(`cargo test -p rocm-engine-vllm -- installed_torch_stack_pins
+install_vllm_rocm10_discover_realigns_the_trio`).
+
+Run against a freshly built CLI:
+
+```bash
+cargo build -p rocm
+ROCM_CLI_BINARY=$PWD/target/debug/rocm cargo xtask e2e -- -n '^vllm-companion-'
+```
+
+The `-n` form selects by scenario name and bypasses the harness's own gating, so it
+needs a Linux host for these scenarios.

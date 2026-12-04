@@ -115,9 +115,9 @@ vllm:num_requests_running{{model=\"mock\"}} {running}
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{{model=\"mock\"}} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{{model=\"mock\"}} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{model=\"mock\"}} 0.25
 # HELP vllm:generation_tokens_total Number of generation tokens processed.
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
@@ -125,10 +125,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
                 ))
             }
@@ -149,10 +149,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {n}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
                 ))
             }
@@ -168,9 +168,9 @@ vllm:num_requests_running{model=\"mock\"} 1
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{model=\"mock\"} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{model=\"mock\"} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{model=\"mock\"} 0.25
 "
                     .to_string(),
                 )
@@ -200,10 +200,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {n}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tick}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tick}
 "
                 ))
             }
@@ -341,6 +341,11 @@ mod scripted_metrics_tests {
 #[derive(Clone)]
 struct ServerState {
     model_name: String,
+    /// Extra ids `/v1/models` lists *before* `model_name`, so a scenario can
+    /// simulate a Lemonade server that lists every model it has downloaded
+    /// rather than the one it has loaded. Empty for every server that does not
+    /// care, which lists `model_name` alone.
+    models_listed_before: Vec<String>,
     /// `Some` only when this server was started via
     /// [`MockServer::start_with_metrics`]; drives the `/metrics` route. Kept as
     /// an `Option` (rather than always registering the route) so a plain
@@ -491,9 +496,9 @@ vllm:num_requests_running{{model=\"mock\"}} 1
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{{model=\"mock\"}} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{{model=\"mock\"}} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{model=\"mock\"}} 0.25
 # HELP vllm:generation_tokens_total Number of generation tokens processed.
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
@@ -501,10 +506,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {ttft_count}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
         )
     }
@@ -539,6 +544,7 @@ impl MockServer {
         let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
             metrics: None,
             scripted_metrics: None,
             last_chat_request: Arc::clone(&last_chat_request),
@@ -585,6 +591,7 @@ impl MockServer {
         let scripted = Arc::new(ScriptedMetrics::new());
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
             metrics: None,
             scripted_metrics: Some(Arc::clone(&scripted)),
             last_chat_request: Arc::clone(&last_chat_request),
@@ -659,6 +666,26 @@ impl MockServer {
         .await
     }
 
+    /// A server that lists `models_listed_before` ahead of `model_name` on
+    /// `/v1/models`, as Lemonade does when the host has several models
+    /// downloaded: the listing is the catalogue on disk, not the loaded model,
+    /// so the served one need not be first.
+    pub async fn start_listing_other_models_first(
+        model_name: &str,
+        models_listed_before: &[&str],
+    ) -> Self {
+        Self::spawn_listing(
+            model_name,
+            models_listed_before
+                .iter()
+                .map(|id| (*id).to_string())
+                .collect(),
+            false,
+            None,
+        )
+        .await
+    }
+
     async fn spawn(model_name: &str, with_metrics: bool) -> Self {
         Self::spawn_with(model_name, with_metrics, None).await
     }
@@ -668,11 +695,21 @@ impl MockServer {
         with_metrics: bool,
         tool_call: Option<Arc<ScriptedToolCall>>,
     ) -> Self {
+        Self::spawn_listing(model_name, Vec::new(), with_metrics, tool_call).await
+    }
+
+    async fn spawn_listing(
+        model_name: &str,
+        models_listed_before: Vec<String>,
+        with_metrics: bool,
+        tool_call: Option<Arc<ScriptedToolCall>>,
+    ) -> Self {
         let last_chat_request = Arc::new(Mutex::new(None));
         let chat_paths = Arc::new(Mutex::new(Vec::new()));
         let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before,
             metrics: with_metrics.then(|| Arc::new(MetricsCounter::new())),
             scripted_metrics: None,
             last_chat_request: Arc::clone(&last_chat_request),
@@ -722,6 +759,7 @@ impl MockServer {
         let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
             metrics: None,
             scripted_metrics: None,
             last_chat_request: Arc::clone(&last_chat_request),
@@ -800,6 +838,7 @@ impl MockServer {
         let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
             metrics: None,
             scripted_metrics: None,
             last_chat_request: Arc::clone(&last_chat_request),
@@ -1082,10 +1121,13 @@ pub fn write_service_record_with(
 }
 
 async fn handle_models(State(state): State<ServerState>) -> Json<Value> {
-    Json(json!({
-        "object": "list",
-        "data": [{"id": state.model_name, "object": "model"}]
-    }))
+    let data = state
+        .models_listed_before
+        .iter()
+        .chain(std::iter::once(&state.model_name))
+        .map(|id| json!({"id": id, "object": "model"}))
+        .collect::<Vec<_>>();
+    Json(json!({"object": "list", "data": data}))
 }
 
 async fn handle_metrics(State(state): State<ServerState>) -> String {

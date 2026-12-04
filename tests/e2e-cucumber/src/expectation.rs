@@ -177,7 +177,7 @@ pub struct ScenarioDecl {
     /// on-demand runs and only runs in the merge queue, which opts in via
     /// `E2E_MERGE_QUEUE`. Keeps the PR feedback loop short while still exercising
     /// the heavy serves before a change lands. Only the Windows Strix and WSL2
-    /// lanes run in the merge queue; the native Linux GPU lanes (MI300X,
+    /// lanes run in the merge queue; the Linux GPU lanes (the gfx942 queue lane,
     /// Strix Ubuntu) do not.
     pub merge_queue: bool,
 }
@@ -382,18 +382,12 @@ impl Expectations {
     }
 
     /// The shortest `serve_timeout_secs` among the conditions matching this host
-    /// for a scenario, if any. A known bug that manifests as a serve which never
-    /// becomes ready should fail fast rather than burn the full cold-start window
-    /// — so the harness applies this per scenario instead of the global default.
-    pub fn serve_timeout_for(
-        &self,
-        id: &str,
-        cap: &HostCapability,
-        effective_engine: &str,
-    ) -> Option<u64> {
-        self.entries_for(id)
-            .iter()
-            .filter(|e| e.when.matches(cap, effective_engine))
+    /// for a scenario ([`Self::applicable_entries`]), if any. A known bug that
+    /// manifests as a serve which never becomes ready should fail fast rather
+    /// than burn the full cold-start window — so the harness applies this per
+    /// scenario instead of the global default.
+    pub fn serve_timeout_for(&self, decl: &ScenarioDecl, cap: &HostCapability) -> Option<u64> {
+        self.applicable_entries(decl, cap)
             .filter_map(|e| e.serve_timeout_secs)
             .min()
     }
@@ -408,23 +402,59 @@ impl Expectations {
     /// `None` for a scenario with no `@id:` tag or with neither, which keeps the
     /// step default.
     pub fn serve_timeout_override(&self, decl: &ScenarioDecl, cap: &HostCapability) -> Option<u64> {
-        let id = decl.id.as_deref()?;
-        self.serve_timeout_for(id, cap, decl.effective_engine(cap))
+        decl.id.as_deref()?;
+        self.serve_timeout_for(decl, cap)
             .or(decl.serve_timeout_secs)
     }
 
-    /// Whether any declared condition for this scenario matches this host — the
-    /// scenario is a known bug here and failing is its expected outcome.
+    /// Whether any row applies to this scenario on this host
+    /// ([`Self::applicable_entries`]) — the scenario is a known bug here and
+    /// failing is its expected outcome.
     ///
     /// This is the same test [`resolve`] applies in its xfail step, exposed on
     /// its own so a step can ask "is this run expected to fail?" without
     /// re-deriving applicability. Steps use it to spend effort where it changes
     /// a result: a serve backing an expect-pass scenario is worth relaunching
     /// after a stall, one backing a known bug is not.
-    pub fn is_xfail(&self, id: &str, cap: &HostCapability, effective_engine: &str) -> bool {
-        self.entries_for(id)
-            .iter()
-            .any(|e| e.when.matches(cap, effective_engine))
+    pub fn is_xfail(&self, decl: &ScenarioDecl, cap: &HostCapability) -> bool {
+        self.applicable_entries(decl, cap).next().is_some()
+    }
+
+    /// The xfail rows that apply to this scenario on this host, in file order:
+    /// the rows declared for its `@id:` whose condition matches `cap` and the
+    /// scenario's effective engine, minus the rows a mock-backed scenario
+    /// exempts.
+    ///
+    /// Where `HostCapability::backs_background_model_with_mock` holds, a
+    /// scenario that starts a model server without `requires-gpu` is served by
+    /// a mock instead of the real engine (see `setup_background_model` in
+    /// tests/e2e/serving_steps.rs), so a bug keyed on the real engine cannot
+    /// manifest: the row would only turn into a stale XPASS. Only rows keyed on
+    /// the engine (`effective_engine`) are dropped; a row on the host (`os`,
+    /// `therock_family`, ...) still applies, and so does every row of a
+    /// `requires-gpu` scenario or of one that starts no server.
+    ///
+    /// This is the one place that decides which rows apply. [`resolve`]'s xfail
+    /// step, [`Self::is_xfail`] and [`Self::serve_timeout_for`] all read the
+    /// matrix through it, so the outcome the scenario is expected to have, the
+    /// retry budget its steps spend and the readiness window they wait cannot
+    /// disagree about whether a row is in force. Empty for a scenario with no
+    /// `@id:` tag.
+    pub fn applicable_entries<'a>(
+        &'a self,
+        decl: &'a ScenarioDecl,
+        cap: &'a HostCapability,
+    ) -> impl Iterator<Item = &'a XfailEntry> + 'a {
+        let engine = decl.effective_engine(cap);
+        let mock_backed = !decl.requires_gpu
+            && decl.starts_a_model_server()
+            && cap.backs_background_model_with_mock();
+        decl.id
+            .as_deref()
+            .into_iter()
+            .flat_map(move |id| self.entries_for(id))
+            .filter(move |e| !(mock_backed && e.when.effective_engine.is_some()))
+            .filter(move |e| e.when.matches(cap, engine))
     }
 }
 
@@ -559,7 +589,8 @@ pub struct Included {
 ///    a scenario whose effective engine can't start, or a vLLM-serving scenario
 ///    on a lane whose pre-warm recorded that vLLM has no build for its SDK
 ///    ([`HostCapability::engine_not_applicable`]).
-/// 2. First matching `expectations.toml` condition → `ExpectXfail`.
+/// 2. First `expectations.toml` row that applies ([`Expectations::applicable_entries`])
+///    → `ExpectXfail`.
 /// 3. Otherwise → `ExpectPass`.
 ///
 /// Which opt-in sets are in play is carried by [`Included`], which documents
@@ -693,17 +724,14 @@ pub fn resolve(
         };
     }
 
-    // (2) xfail override.
-    if let Some(id) = &decl.id {
-        for entry in matrix.entries_for(id) {
-            if entry.when.matches(cap, engine) {
-                return Expectation::ExpectXfail {
-                    bug: entry.bug.clone(),
-                    reason: entry.reason.clone(),
-                    flaky: entry.flaky,
-                };
-            }
-        }
+    // (2) xfail override: the first row that applies, which is the one
+    // `Expectations::is_xfail` and `serve_timeout_for` also see.
+    if let Some(entry) = matrix.applicable_entries(decl, cap).next() {
+        return Expectation::ExpectXfail {
+            bug: entry.bug.clone(),
+            reason: entry.reason.clone(),
+            flaky: entry.flaky,
+        };
     }
 
     // (3) default.
@@ -784,7 +812,7 @@ mod tests {
                 gfx_target: Some("gfx942".into()),
                 has_amd_gpu: true,
                 // A job reaching all eight of an MI300X host's GPUs. This is
-                // not the real MI300X lane, whose job has seen one KFD GPU
+                // not the (retired) self-hosted MI300X lane, whose job had seen one KFD GPU
                 // node (docs/ci-hardware-testing.md, "GPU visibility on the
                 // hardware pool"), so a test resolving `ExpectPass` for a
                 // `@requires-multi-gpu` scenario here does not mean that lane
@@ -2529,21 +2557,26 @@ serve_timeout_secs = 90
         .unwrap();
         // MI300X: effective engine vllm → override applies (fail fast).
         assert_eq!(
-            m.serve_timeout_for("serve-default-engine-inference", &cap("mi300x"), "vllm"),
+            m.serve_timeout_for(
+                &decl(&["id:serve-default-engine-inference"]),
+                &cap("mi300x")
+            ),
             Some(90)
         );
         // Strix Windows: lemonade default → condition doesn't match → no override
         // (full window; the scenario is expected to pass there).
         assert_eq!(
             m.serve_timeout_for(
-                "serve-default-engine-inference",
-                &cap("strix-windows"),
-                "lemonade"
+                &decl(&["id:serve-default-engine-inference"]),
+                &cap("strix-windows")
             ),
             None
         );
         // Unknown id → no override.
-        assert_eq!(m.serve_timeout_for("nope", &cap("mi300x"), "vllm"), None);
+        assert_eq!(
+            m.serve_timeout_for(&decl(&["id:nope"]), &cap("mi300x")),
+            None
+        );
     }
 
     #[test]
@@ -2557,15 +2590,14 @@ reason = "vLLM readiness gap"
 "#,
         )
         .unwrap();
-        assert!(m.is_xfail("serve-default-engine-inference", &cap("mi300x"), "vllm"));
+        let d = decl(&["id:serve-default-engine-inference"]);
+        assert!(m.is_xfail(&d, &cap("mi300x")));
         // A condition that doesn't match this host leaves the scenario expect-pass.
-        assert!(!m.is_xfail(
-            "serve-default-engine-inference",
-            &cap("strix-windows"),
-            "lemonade"
-        ));
+        assert!(!m.is_xfail(&d, &cap("strix-windows")));
         // No entry at all → expect-pass.
-        assert!(!m.is_xfail("nope", &cap("mi300x"), "vllm"));
+        assert!(!m.is_xfail(&decl(&["id:nope"]), &cap("mi300x")));
+        // No `@id:` tag, nothing to look up.
+        assert!(!m.is_xfail(&decl(&[]), &cap("mi300x")));
     }
 
     #[test]
@@ -2581,16 +2613,15 @@ flaky = true
         )
         .unwrap();
 
-        assert!(m.is_xfail(
-            "chat-end-to-end-local-model",
-            &cap("strix-ubuntu"),
-            "lemonade"
-        ));
-        assert!(!m.is_xfail(
-            "chat-end-to-end-local-model",
-            &cap("wsl-no-passthrough"),
-            "lemonade"
-        ));
+        let d = decl(&["id:chat-end-to-end-local-model"]);
+        assert!(m.is_xfail(&d, &cap("strix-ubuntu")));
+        // The condition itself, not the mock exemption `applicable_entries`
+        // also applies on a host with no GPU: its `has_amd_gpu = true` key is
+        // what fails to match here.
+        let row = &m.entries_for("chat-end-to-end-local-model")[0];
+        assert!(row.when.matches(&cap("strix-ubuntu"), "lemonade"));
+        assert!(!row.when.matches(&cap("wsl-no-passthrough"), "lemonade"));
+        assert!(!m.is_xfail(&d, &cap("wsl-no-passthrough")));
     }
 
     /// EAI-7998's row (`examine --json` reporting `has_amd_gpu: false` on a WSL2
@@ -2604,7 +2635,7 @@ flaky = true
         let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
         for host in ["wsl-no-passthrough", "wsl"] {
             assert!(
-                !m.is_xfail("examine-both-forms-agree-on-gpu", &cap(host), "lemonade"),
+                !m.is_xfail(&decl(&["id:examine-both-forms-agree-on-gpu"]), &cap(host)),
                 "examine-08 must run, not xfail, on the {host} host"
             );
         }
@@ -2621,9 +2652,8 @@ flaky = true
     fn hf_checkpoint_serve_has_no_xfail_on_windows_gpu_hosts() {
         let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
         assert!(!m.is_xfail(
-            "serve-hf-checkpoint-inference",
-            &cap("strix-windows"),
-            "lemonade"
+            &decl(&["id:serve-hf-checkpoint-inference"]),
+            &cap("strix-windows")
         ));
     }
 
@@ -2641,12 +2671,15 @@ flaky = true
             "runtime-lemonade-backend-alignment-reported",
             "serve-large-model-inference",
         ] {
-            assert!(m.is_xfail(id, &cap("strix-windows"), "lemonade"), "{id}");
+            let tag = format!("id:{id}");
+            let lemonade = decl(&[&tag, "requires-gpu", "requires-engine:lemonade"]);
+            assert!(m.is_xfail(&lemonade, &cap("strix-windows")), "{id}");
             for linux in ["strix-ubuntu", "mi300x", "wsl2"] {
-                assert!(!m.is_xfail(id, &cap(linux), "lemonade"), "{id} on {linux}");
+                assert!(!m.is_xfail(&lemonade, &cap(linux)), "{id} on {linux}");
             }
             // Same Windows host, other engine: the row is about lemonade.
-            assert!(!m.is_xfail(id, &cap("strix-windows"), "vllm"), "{id} vllm");
+            let vllm = decl(&[&tag, "requires-gpu", "requires-engine:vllm"]);
+            assert!(!m.is_xfail(&vllm, &cap("strix-windows")), "{id} vllm");
             let entries = m.entries_for(id);
             assert_eq!(entries.len(), 1, "{id}");
             assert!(!entries[0].flaky, "{id} is deterministic");
@@ -2681,9 +2714,12 @@ flaky = true
     fn runtime_33_is_expected_to_fail_on_linux_lemonade_hosts_and_nowhere_else() {
         let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
         let id = "runtime-lemonade-backend-alignment-failure-remembered";
-        assert!(m.is_xfail(id, &cap("strix-ubuntu"), "lemonade"));
-        assert!(!m.is_xfail(id, &cap("strix-windows"), "lemonade"));
-        assert!(!m.is_xfail(id, &cap("strix-ubuntu"), "vllm"));
+        let tag = format!("id:{id}");
+        let lemonade = decl(&[&tag, "requires-gpu", "requires-engine:lemonade"]);
+        let vllm = decl(&[&tag, "requires-gpu", "requires-engine:vllm"]);
+        assert!(m.is_xfail(&lemonade, &cap("strix-ubuntu")));
+        assert!(!m.is_xfail(&lemonade, &cap("strix-windows")));
+        assert!(!m.is_xfail(&vllm, &cap("strix-ubuntu")));
         let entries = m.entries_for(id);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].bug, "ROCMAI-1318");
@@ -2796,8 +2832,9 @@ flaky = true
 
     /// The scan itself, split out so the refusals can be driven against a
     /// temporary tree; against the real `features/` they fire only if someone
-    /// breaks the repository. `feature_files_in` in `tests/feature_naming.rs` is
-    /// its twin and must keep the same shape: a `.feature` file with no stem has
+    /// breaks the repository. `feature_files_in` in `tests/feature_naming.rs` and
+    /// `scan_dir` in `tests/escape_steps.rs` are its twins and must keep the same
+    /// shape: a `.feature` file with no stem has
     /// no extension, so the `Path::extension` test below and a `.feature` suffix
     /// test would disagree about it.
     fn feature_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -2807,8 +2844,8 @@ flaky = true
             assert!(
                 !path.is_dir(),
                 "features/ has grown a subdirectory ({}), which this scan does not descend \
-                 into: make it recursive, here and in tests/feature_naming.rs, before moving \
-                 any .feature file into one",
+                 into: make it recursive, here and in tests/feature_naming.rs and \
+                 tests/escape_steps.rs, before moving any .feature file into one",
                 path.display()
             );
             if path.extension().is_some_and(|ext| ext == "feature") {
@@ -3196,5 +3233,118 @@ flaky = true
                 "{id} with requires-gpu serves with the real engine and must be skipped"
             );
         }
+    }
+
+    /// chat-06 has a vLLM-keyed expected-failure row. Where the mock backs the
+    /// scenario the real engine never runs, so the row must not apply (it would
+    /// be a stale XPASS); with a real engine the row still applies. Each clause
+    /// of the guard in `resolve` has a case that fails if it is dropped.
+    #[test]
+    fn engine_keyed_xfail_row_is_ignored_where_the_mock_backs_the_scenario() {
+        let m = Expectations::parse(
+            r#"
+[["chat-tool-definitions-accepted"]]
+when = { effective_engine = "vllm" }
+bug = "EAI-7223"
+reason = "tool definitions rejected"
+serve_timeout_secs = 30
+
+[["chat-host-keyed"]]
+when = { os = "linux" }
+bug = "EAI-1"
+reason = "a bug on this host, whatever the engine"
+serve_timeout_secs = 30
+
+[["examine-engine-keyed"]]
+when = { effective_engine = "vllm" }
+bug = "EAI-2"
+reason = "a row on a scenario that starts no server"
+serve_timeout_secs = 30
+
+[["serve-real-lemonade"]]
+when = { effective_engine = "lemonade" }
+bug = "EAI-3"
+reason = "a real serve with the engine the lane still has"
+serve_timeout_secs = 30
+"#,
+        )
+        .unwrap();
+        let included = Included {
+            nightly: false,
+            lifecycle: false,
+            docker: false,
+            merge_queue: false,
+        };
+        let engine_keyed = decl(&["id:chat-tool-definitions-accepted"]);
+        let host_keyed = decl(&["id:chat-host-keyed"]);
+        let no_server = decl(&["id:examine-engine-keyed"]);
+        assert!(!no_server.starts_a_model_server());
+        let real_serve = decl(&[
+            "id:serve-real-lemonade",
+            "requires-gpu",
+            "requires-engine:lemonade",
+        ]);
+        // Whether `resolve` expects the scenario to fail, with the two other
+        // readers of the same rows held to the same answer: `is_xfail` (the
+        // retry budget the steps spend) and `serve_timeout_for` (the readiness
+        // window; every row above sets one, so a row in force shows as `Some`).
+        let is_xfail = |d: &ScenarioDecl, c: &HostCapability| {
+            let resolved = matches!(resolve(d, c, &m, included), Expectation::ExpectXfail { .. });
+            assert_eq!(
+                m.is_xfail(d, c),
+                resolved,
+                "is_xfail vs resolve for {:?}",
+                d.id
+            );
+            assert_eq!(
+                m.serve_timeout_for(d, c),
+                resolved.then_some(30),
+                "serve_timeout_for vs resolve for {:?}",
+                d.id
+            );
+            resolved
+        };
+
+        // A real engine: every row applies.
+        let mut mi300x = cap("mi300x");
+        assert!(is_xfail(&engine_keyed, &mi300x));
+        assert!(is_xfail(&host_keyed, &mi300x));
+        assert!(is_xfail(&no_server, &mi300x));
+        assert!(is_xfail(&real_serve, &mi300x));
+
+        // The pre-warm recorded vLLM as not applicable: the mock backs the
+        // scenario, and only the row keyed on the engine goes.
+        mi300x.engine_not_applicable = Some("vllm has no build for this SDK".to_owned());
+        assert!(mi300x.backs_background_model_with_mock());
+        assert_eq!(
+            resolve(&engine_keyed, &mi300x, &m, included),
+            Expectation::ExpectPass
+        );
+        // The other two readers of the row agree: the steps give the scenario
+        // the expect-pass retry budget and the full readiness window.
+        assert!(!m.is_xfail(&engine_keyed, &mi300x));
+        assert_eq!(m.serve_timeout_for(&engine_keyed, &mi300x), None);
+        assert!(!is_xfail(&engine_keyed, &mi300x));
+        // Not engine-keyed: `entry.when.effective_engine.is_some()`.
+        assert!(is_xfail(&host_keyed, &mi300x));
+        // Starts no server: `decl.starts_a_model_server()`.
+        assert!(is_xfail(&no_server, &mi300x));
+        // `requires-gpu` serves with the real engine: `!decl.requires_gpu`.
+        assert!(is_xfail(&real_serve, &mi300x));
+
+        // No usable GPU, though the gfx target says vLLM (an empty visibility
+        // mask, a WSL driver that is not ready): the mock backs it too, with
+        // `engine_not_applicable` unset, which is why the guard asks
+        // `backs_background_model_with_mock` and not the field.
+        let mut no_gpu = cap("mi300x");
+        no_gpu.has_amd_gpu = false;
+        assert!(no_gpu.engine_not_applicable.is_none());
+        assert!(no_gpu.backs_background_model_with_mock());
+        assert_eq!(
+            resolve(&engine_keyed, &no_gpu, &m, included),
+            Expectation::ExpectPass
+        );
+        assert!(!is_xfail(&engine_keyed, &no_gpu));
+        assert!(is_xfail(&host_keyed, &no_gpu));
     }
 }
