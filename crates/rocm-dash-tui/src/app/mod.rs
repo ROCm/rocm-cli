@@ -79,7 +79,7 @@ pub use types::{
     MENU_ITEMS, MenuItem, Modal, OPTIONS_TABS, PALETTE_DESTS, PaneFocus, PlannedAction,
     ReplayState, ResolvedArgs, ScrollTarget, UpdateStatus, format_mmss,
 };
-pub(crate) use types::{ChatProvider, PendingApproval, SlashOutcome, SlashToolRequest};
+pub(crate) use types::{ChatProbe, ChatProvider, PendingApproval, SlashOutcome, SlashToolRequest};
 
 /// How many snapshots to keep for sparklines.
 ///
@@ -242,6 +242,42 @@ pub struct AppState {
     /// the same port gets a fresh id, and matching by port lets the endpoint
     /// recover on its own instead of pinning a dead one.
     pub(crate) chat_endpoint_managed: bool,
+    /// What the registry said about the chat endpoint's port at the last
+    /// `refresh_chat_endpoint_health`. `None` when no managed instance was on
+    /// that port at all.
+    ///
+    /// The sibling of `chat_endpoint_managed` that tracks the registry's
+    /// opinion *both* ways, so a change in it can be told from an instance that
+    /// has simply stayed put reporting the same thing. Only a change is the
+    /// registry contradicting a silent verdict; re-asking on mere presence
+    /// would re-probe on every snapshot. Holding the whole opinion rather than
+    /// bare presence is what makes `Starting → Ready` — a model asked while it
+    /// was still loading, and silent for that reason — a contradiction too.
+    pub(crate) chat_endpoint_registered: Option<ChatEndpointHealth>,
+    /// What asking the chat endpoint for its served models last established.
+    ///
+    /// Covers the endpoints `chat_endpoint_managed` cannot: one restored from
+    /// config, or an engine started outside the dashboard. Reset to `Unknown`
+    /// by `forget_chat_probe` — wherever `chat_llm` changes, and on every
+    /// `/provider` switch, which deliberately leaves `chat_llm` alone — so a
+    /// verdict never outlives the endpoint or the provider it was about.
+    pub(crate) chat_probe: ChatProbe,
+    /// True while a liveness request to the chat endpoint is in flight.
+    pub(crate) chat_probing: bool,
+    /// Edge flag: set wherever the endpoint is asked — `on_chat_tab_entered`,
+    /// `on_local_provider_restored`, `recheck_stopped_chat_endpoint` and
+    /// `refresh_chat_endpoint_health` — and consumed once by `event_loop` to
+    /// ask the endpoint for its models off the reducer. Keeps `apply_action`
+    /// I/O-free (it only mutates).
+    pub(crate) chat_probe_dispatch: bool,
+    /// Which question an in-flight liveness answer belongs to.
+    ///
+    /// Advanced by `forget_chat_probe`, so an answer stamped with an earlier
+    /// value is about an endpoint — or a provider — the chat has moved on
+    /// from. `chat_llm`'s `base_url` cannot carry that on its own: a
+    /// `/provider` switch deliberately leaves it pointing at the local
+    /// endpoint it stopped using.
+    pub(crate) chat_probe_epoch: u64,
     /// A locally-detected chat endpoint awaiting the user's use/save/dismiss
     /// choice (the in-TUI "detect a local engine" flow). `None` normally.
     pub chat_detect_offer: Option<crate::llm::LlmConfig>,
@@ -474,6 +510,11 @@ impl AppState {
             chat_model_is_placeholder: false,
             chat_consent: ChatConsent::Unavailable,
             chat_endpoint_managed: false,
+            chat_endpoint_registered: None,
+            chat_probe: ChatProbe::default(),
+            chat_probing: false,
+            chat_probe_dispatch: false,
+            chat_probe_epoch: 0,
             chat_detect_offer: None,
             chat_detecting: false,
             chat_detect_dispatch: false,
@@ -522,6 +563,20 @@ impl AppState {
             update_status: UpdateStatus::Unknown,
             update_status_pending: false,
             update_check_due_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Make `tab` the active one, running whatever arriving at it requires.
+    ///
+    /// The single way a tab becomes active, so that arrival work cannot be
+    /// skipped by whichever route the user took — the tab keys, the command
+    /// palette, and the tab the dashboard opens on all come through here.
+    /// Arriving at Chat asks the endpoint whether it is still serving, since
+    /// the registry alone cannot tell for an endpoint it never registered.
+    pub(crate) fn enter_tab(&mut self, tab: ActiveTab) {
+        self.active_tab = tab;
+        if tab == ActiveTab::Chat {
+            self.on_chat_tab_entered();
         }
     }
 
@@ -733,6 +788,10 @@ impl AppState {
 
     fn remove_instance(&mut self, id: &str) {
         self.instances.remove(id);
+        // Not for the `chat_endpoint_managed` latch, which deliberately never
+        // clears — for `chat_endpoint_registered`, which has to see the
+        // instance leave or the restart that follows is not a change.
+        self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }
 

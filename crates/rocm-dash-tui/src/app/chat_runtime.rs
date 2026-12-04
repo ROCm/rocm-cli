@@ -360,6 +360,14 @@ impl ChatRuntime {
                         // stay consistent (no stale-remote routing under a wrong
                         // label).
                         state.active_provider = previous;
+                        state.forget_chat_probe();
+                        if previous == ChatProvider::Local {
+                            // The revert lands back on the local endpoint with
+                            // no verdict, and the user never left the Chat tab,
+                            // so nothing else would ask — same gap the slash
+                            // handler closes for a deliberate switch back.
+                            state.on_local_provider_restored();
+                        }
                         let hint = if target == ChatProvider::Anthropic {
                             "anthropic requires ANTHROPIC_API_KEY in env or secure store"
                         } else {
@@ -384,8 +392,10 @@ impl ChatRuntime {
     /// routing chat to the cloud gateway (wrong-backend 401 bug). The edge
     /// carries the provider active BEFORE the optimistic switch to `Local`;
     /// on failure we revert `active_provider` to it (mirrors the
-    /// `provider_switch` drain) so the tab never shows `Local` while `agent`
-    /// still points elsewhere. Construction only — no network until submit.
+    /// `provider_switch` drain, including its re-arm of the liveness question
+    /// when the revert lands back on `Local`) so the tab never shows `Local`
+    /// while `agent` still points elsewhere. Construction only — no network
+    /// until submit.
     pub(super) fn drain_endpoint_rebuild(
         &mut self,
         state: &mut AppState,
@@ -397,6 +407,20 @@ impl ChatRuntime {
             // error turn so the tab does not sit on `Local` with the old agent.
             let revert = |state: &mut AppState, msg: String| {
                 state.active_provider = previous;
+                state.forget_chat_probe();
+                if previous == ChatProvider::Local {
+                    // `accept_detect_offer` captures `previous` *before* forcing
+                    // `Local`, so `Local` is reachable here: `/detect` run from a
+                    // chat already on the local provider, then accepted. The
+                    // revert then lands back on `Local` with the verdict
+                    // discarded and the user still on the Chat tab, so nothing
+                    // else asks — and `chat_endpoint_health` falls through to a
+                    // registry that reports `Serving` for any endpoint it never
+                    // tracked, letting a message dispatch against an endpoint
+                    // whose liveness was never established. Same gap
+                    // `drain_provider_switch` closes on its own revert.
+                    state.on_local_provider_restored();
+                }
                 state.chat.push(ChatTurn::error(msg));
             };
             match state.chat_llm.clone() {
@@ -477,7 +501,7 @@ mod tests {
     use super::super::types::Focus;
     use super::*;
     use crate::agent::MockAgentClient;
-    use crate::app::{ChatConsent, ChatRole};
+    use crate::app::{ChatConsent, ChatProbe, ChatRole};
 
     fn mock(reply: &str) -> SharedAgent {
         Arc::new(MockAgentClient::new(reply))
@@ -675,6 +699,49 @@ mod tests {
         );
     }
 
+    /// A failed switch reverts to the provider that was active before it, and
+    /// where that is `Local` the revert lands back on the local endpoint with
+    /// the verdict already discarded. Nothing else asks while the user stays on
+    /// the Chat tab, so without a fresh question the registry-only fallback
+    /// reports an endpoint it never tracked as serving.
+    #[test]
+    fn a_failed_switch_back_to_local_asks_the_endpoint_again() {
+        let (tx, _rx) = channel();
+        let local = mock("local");
+        let mut rt = ChatRuntime {
+            agent: Some(local.clone()),
+            local_agent: Some(local),
+        };
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        // The slash handler optimistically set Anthropic; Local was active.
+        s.active_provider = ChatProvider::Anthropic;
+        s.provider_switch = Some(ProviderSwitch {
+            previous: ChatProvider::Local,
+            target: ChatProvider::Anthropic,
+        });
+        s.chat_probe_dispatch = false;
+        s.chat_probing = false;
+
+        rt.drain_provider_switch(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(s.active_provider, ChatProvider::Local, "precondition");
+        assert!(
+            s.chat_probe_dispatch,
+            "the revert must ask the local endpoint afresh"
+        );
+        assert!(s.chat_probing);
+    }
+
     /// The stand-in travels as a flag on the config, not as a recognisable
     /// string, so a model genuinely called `local-model` is reported as named.
     #[test]
@@ -772,6 +839,74 @@ mod tests {
             Some("gpt-5"),
             "a failed switch still republishes the backend that is serving, so \
              the chat never names one that is not answering"
+        );
+    }
+
+    /// The revert puts the previous provider back, and the liveness verdict
+    /// has to go back with it. The optimistic switch already discarded the
+    /// verdict taken against the local endpoint; a `Down` re-established by an
+    /// answer still in flight, or left over, would report the restored backend
+    /// dead without anything having asked the endpoint it is now using.
+    #[test]
+    fn a_failed_switch_discards_the_liveness_verdict_along_with_the_provider() {
+        let (tx, _rx) = channel();
+        let current = mock("openai-backed");
+        let mut rt = ChatRuntime {
+            agent: Some(current),
+            local_agent: None,
+        };
+        let mut s = st();
+        s.active_provider = ChatProvider::Anthropic; // the optimistic switch
+        s.provider_switch = Some(ProviderSwitch {
+            previous: ChatProvider::Local,
+            target: ChatProvider::Anthropic,
+        });
+        s.chat_probe = ChatProbe::Down;
+        s.chat_probing = true;
+
+        rt.drain_provider_switch(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            s.active_provider,
+            ChatProvider::Local,
+            "precondition: the keyless switch failed and reverted"
+        );
+        assert_eq!(s.chat_probe, ChatProbe::Unknown);
+        assert!(
+            !s.chat_probing,
+            "and the stale question is no longer counted as in flight"
+        );
+    }
+
+    /// Same rule on the other revert path: the detected endpoint could not be
+    /// built, so the provider goes back and the verdict about the endpoint
+    /// that acceptance discarded must not be the one left standing.
+    #[test]
+    fn a_failed_endpoint_rebuild_discards_the_liveness_verdict_along_with_the_provider() {
+        let (tx, _rx) = channel();
+        let stale = mock("cloud");
+        let mut rt = ChatRuntime {
+            agent: Some(stale.clone()),
+            local_agent: Some(stale),
+        };
+        let mut s = st();
+        s.chat_llm = None;
+        s.chat_endpoint_rebuild = Some(ChatProvider::Anthropic);
+        s.active_provider = ChatProvider::Local; // the optimistic switch
+        s.chat_probe = ChatProbe::Down;
+        s.chat_probing = true;
+
+        rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            s.active_provider,
+            ChatProvider::Anthropic,
+            "precondition: the rebuild failed and reverted"
+        );
+        assert_eq!(s.chat_probe, ChatProbe::Unknown);
+        assert!(
+            !s.chat_probing,
+            "and the stale question is no longer counted as in flight"
         );
     }
 
@@ -880,6 +1015,53 @@ mod tests {
             Some("Qwen3-Coder-30B"),
             "the newly accepted engine's model is what the chat now names"
         );
+    }
+
+    /// `accept_detect_offer` captures the provider active *before* it forces
+    /// `Local`, so a `/detect accept` from a chat already on `Local` carries
+    /// `Local` as `previous`. A failed rebuild then reverts to `Local` with the
+    /// verdict discarded and the user still on the Chat tab — the sibling case
+    /// `drain_provider_switch` already re-arms for, and the one
+    /// `drain_endpoint_rebuild`'s own doc comment claimed parity on.
+    ///
+    /// The build is made to fail with a header name `http::HeaderName` rejects.
+    /// That is a stand-in — a detected endpoint is auth-free in practice — but
+    /// it is the only deterministic way into the `Err` arm, and the arm is what
+    /// is under test, not the reason it was taken.
+    #[test]
+    fn a_failed_rebuild_back_onto_local_asks_the_endpoint_again() {
+        let (tx, _rx) = channel();
+        let stale = mock("cloud");
+        let mut rt = ChatRuntime {
+            agent: Some(stale.clone()),
+            local_agent: Some(stale),
+        };
+        let mut s = st();
+        s.chat_consent = crate::app::ChatConsent::Accepted;
+        s.chat_llm = Some(crate::llm::LlmConfig {
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            model: "m".to_string(),
+            model_named: true,
+            api_key: Some("k".to_string()),
+            auth_header: Some("not a header name".to_string()),
+        });
+        s.chat_endpoint_rebuild = Some(ChatProvider::Local);
+        s.active_provider = ChatProvider::Local;
+
+        rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            last_turn(&s).role,
+            ChatRole::Error,
+            "precondition: the rebuild failed and reverted"
+        );
+        assert_eq!(s.active_provider, ChatProvider::Local);
+        assert!(
+            s.chat_probe_dispatch,
+            "a revert onto the local endpoint must ask it whether it serves; \
+             nothing else will while the user stays on the tab"
+        );
+        assert!(s.chat_probing);
     }
 
     #[test]

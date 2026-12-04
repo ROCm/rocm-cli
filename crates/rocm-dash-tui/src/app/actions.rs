@@ -107,7 +107,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
     match action {
         KeyAction::Quit => return request_quit(state),
         KeyAction::SwitchTab(t) => {
-            state.active_tab = t;
+            state.enter_tab(t);
             state.modal = Modal::None;
             // A fresh tab always starts with focus on its Actions list, never
             // stranded in the Details pane from a previous visit.
@@ -322,7 +322,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
             },
             Modal::Palette => {
                 if let Some((_, tab)) = PALETTE_DESTS.get(state.palette_sel) {
-                    state.active_tab = *tab;
+                    state.enter_tab(*tab);
                 }
                 state.modal = Modal::None;
             }

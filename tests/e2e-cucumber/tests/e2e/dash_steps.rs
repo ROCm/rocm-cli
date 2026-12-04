@@ -3351,6 +3351,134 @@ async fn assert_context_overflow_explained(world: &mut E2eWorld) {
     .await;
 }
 
+/// Stop the server backing the chat endpoint, leaving its managed-service
+/// record in place.
+///
+/// Dropping the handle shuts the server down (`ServerHandle`'s `Drop`). The
+/// record deliberately stays: a dashboard that noticed only because the
+/// registry changed would pass this while the reported defect — an endpoint the
+/// registry cannot see going quiet — stayed broken.
+#[when("the served model stops")]
+async fn served_model_stops(world: &mut E2eWorld) {
+    drop(world.mock.take().expect("scenario has no mock server"));
+}
+
+#[when("the user leaves the Chat view and returns to it")]
+async fn leave_and_return_to_chat(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Accepting the endpoint focused the input, so a tab digit would be typed
+    // into the message rather than switching tabs. Esc leaves insert mode, but
+    // it is NOT safe to resend: a second Esc on an unfocused tab opens the Esc
+    // menu. Plain `send` plus a wait, as `open_instance_detail` does for the
+    // same reason. The idle hint is the marker rather than the panel title,
+    // which reads "Message" focused or not. (The title does change once the
+    // endpoint is known silent, but nothing has asked it yet at this point —
+    // leaving the tab and returning is what triggers the question.)
+    tui.send("\u{1b}")
+        .unwrap_or_else(|e| panic!("failed to leave the chat input: {e}"));
+    tui.wait_for_screen("press i to type", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("chat input did not leave insert mode: {e}"));
+    tui.send_until("3", "● Serving", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("failed to leave the Chat tab: {e}"));
+    tui.send_until("5", "● Chat", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("failed to return to the Chat tab: {e}"));
+}
+
+/// Wait until the liveness verdict has actually reached the screen.
+///
+/// The question is asked on arrival and answered off the reducer, so the tab
+/// round-trip returning — which only waits for the `● Chat` marker — does not
+/// mean the endpoint has been found silent yet. Everything that acts on the
+/// verdict waits here first: asserting it, and sending a message that has to
+/// be refused. Without the wait the keystrokes can land while the answer is
+/// still in flight, the send dispatches for real, and the scenario fails on a
+/// timeout that says nothing about the behaviour under test.
+async fn await_stopped_model_notice(world: &mut E2eWorld) {
+    let markers = [squash("Message (model stopped)")];
+    let tui = session(world);
+    wait_for_frame(tui, "the stopped-model notice", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
+/// The input row titles itself for the stopped endpoint and the hint names the
+/// way back, so the user learns the model is gone on arrival rather than from a
+/// failed message.
+#[then("the Chat view reports that the model is no longer served")]
+async fn assert_chat_reports_model_stopped(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
+}
+
+/// Type and submit a message after the round trip away from the tab.
+///
+/// Differs from `send_managed_model_message` twice over. It does not wait for
+/// "No messages yet.", which is gone by now — finding the endpoint silent also
+/// starts a search for a live one, and that search reports itself into the
+/// transcript. And it does press `i`, because leaving the tab required leaving
+/// insert mode first, so the input is no longer focused.
+#[when("the user sends a message to the stopped model")]
+async fn send_message_to_stopped_model(world: &mut E2eWorld) {
+    // The verdict is answered asynchronously; sending before it lands would
+    // dispatch the message for real.
+    await_stopped_model_notice(world).await;
+    let tui = session(world);
+    // A single `i`, not `send_until`: once the endpoint is known down the panel
+    // title is "Message (model stopped)" whether or not the input has focus, so
+    // there is no focus marker to wait on. One press is still deterministic —
+    // the step before this left insert mode, so `i` is read as the focus
+    // gesture, and keys on one stream are handled in order.
+    tui.send("i")
+        .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
+    tui.send(MANAGED_MODEL_PROMPT)
+        .unwrap_or_else(|e| panic!("failed to type the chat message: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the chat message: {e}"));
+}
+
+/// The same send through `/chat <prompt>`, which is a separate dispatch site:
+/// the slash branch returns `Handled` before `submit_chat` reaches its refusal,
+/// so this route had to carry the guard itself. Identical to the step above
+/// except for the leading `/chat `, so the two differ only in the thing under
+/// test.
+#[when("the user sends a message to the stopped model with the /chat command")]
+async fn send_slash_chat_to_stopped_model(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
+    let tui = session(world);
+    tui.send("i")
+        .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
+    tui.send(&format!("/chat {MANAGED_MODEL_PROMPT}"))
+        .unwrap_or_else(|e| panic!("failed to type the /chat command: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the /chat command: {e}"));
+}
+
+/// The refusal replaces the raw transport error the send used to produce, so
+/// both halves matter: the plain-language explanation, and the command that
+/// picks up another engine.
+#[then("the user is told the model is no longer served and how to reconnect")]
+async fn assert_stopped_model_refusal(world: &mut E2eWorld) {
+    let markers = [squash("no longer being served"), squash("/detect")];
+    let tui = session(world);
+    wait_for_frame(tui, "the stopped-endpoint refusal", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
 #[then("none of the provider's wire detail is shown")]
 async fn assert_no_provider_wire_detail(world: &mut E2eWorld) {
     // Waits for the tail of the same explanation rather than reading the

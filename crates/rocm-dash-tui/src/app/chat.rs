@@ -5,8 +5,10 @@
 //! Chat-backend construction, detection, and persistence.
 //!
 //! The provider→agent factory ([`build_chat_agent`]), the local-engine probe
-//! ([`detect_local_chat`] + [`fetch_first_model`]), and the config persistence
-//! for an accepted endpoint ([`persist_chat_endpoint`] + [`config_with_chat`]).
+//! ([`detect_local_chat`] + [`fetch_first_model`]), the liveness question asked
+//! of an endpoint already in use ([`endpoint_answers`]), and the config
+//! persistence for an accepted endpoint ([`persist_chat_endpoint`] +
+//! [`config_with_chat`]).
 //! Split out of `app/mod.rs` to keep the core reducer focused. The one
 //! reducer method here, [`AppState::set_chat_config`], lives with the rest of
 //! the chat-backend resolution group it configures.
@@ -35,6 +37,7 @@ impl AppState {
         // A new endpoint has its own liveness history; carrying the old latch
         // over would report the new one stopped before it is seen.
         self.chat_endpoint_managed = false;
+        self.forget_chat_probe();
     }
 }
 
@@ -406,20 +409,49 @@ pub(super) fn with_discovered_model(
     llm
 }
 
-/// GET `{base}/models` and return the parsed body, or `None`.
-async fn fetch_models_json(base_url: &str) -> Option<serde_json::Value> {
+/// How long a `/v1/models` request waits before the endpoint counts as silent.
+const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// GET `{base}/models`, or `None` when nothing answered.
+///
+/// `None` means the request never produced a response at all — a refused
+/// connection, an unresolvable host, a timeout. Any HTTP reply, whatever its
+/// status, is `Some`.
+async fn get_models(base_url: &str) -> Option<reqwest::Response> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
+        .timeout(MODELS_TIMEOUT)
         .build()
         .ok()?;
-    let resp = client.get(&url).send().await.ok()?;
-    resp.json().await.ok()
+    client.get(&url).send().await.ok()
+}
+
+/// GET `{base}/models` and return the parsed body, or `None`.
+async fn fetch_models_json(base_url: &str) -> Option<serde_json::Value> {
+    get_models(base_url).await?.json().await.ok()
 }
 
 /// GET `{base}/models` and return the first served model id, or `None`.
 pub(super) async fn fetch_first_model(base_url: &str) -> Option<String> {
     crate::llm::pick_first_model(&fetch_models_json(base_url).await?)
+}
+
+/// Whether anything is still listening where the chat endpoint should be.
+///
+/// Asks the same `/v1/models` question [`fetch_first_model`] does, but keeps
+/// only whether a reply came back. Deliberately stronger than a TCP connect:
+/// after a model stops, an unrelated process can take over the port and
+/// complete the handshake while speaking no HTTP at all.
+///
+/// Deliberately weaker than a *successful* reply. The status says what the
+/// server thinks of this request, not whether it is running: a gateway that
+/// 404s this path, one that 405s a GET, and one that 401s without a key are all
+/// running, and telling their user the model stopped would be both wrong and
+/// unactionable. Only silence is absence. Not reading the status is also what
+/// lets the request go out unauthenticated, since no credential could change
+/// the verdict.
+pub(super) async fn endpoint_answers(base_url: &str) -> bool {
+    get_models(base_url).await.is_some()
 }
 
 /// Startup served-model discovery for a *configured* chat endpoint (an explicit
@@ -620,6 +652,13 @@ mod tests {
     /// dev-dependency. The accept loop runs on a detached thread and closes
     /// after the single request.
     fn spawn_models_server(body: &'static str) -> String {
+        spawn_models_server_with_status("200 OK", body)
+    }
+
+    /// As [`spawn_models_server`], with the status line under the caller's
+    /// control so liveness can be checked against what a server answers, not
+    /// only against whether it answers at all.
+    fn spawn_models_server_with_status(status: &'static str, body: &'static str) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
@@ -628,7 +667,8 @@ mod tests {
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
                     body.len(),
                     body
                 );
@@ -637,6 +677,56 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}/v1")
+    }
+
+    /// A loopback URL with nothing listening: bind a port, learn it, drop it.
+    fn dead_endpoint() -> String {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_serving_models_answers() {
+        let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
+        assert!(endpoint_answers(&base).await);
+    }
+
+    /// The reported failure: the service is stopped, so the connection is
+    /// refused. Silence is the only thing that counts as absence.
+    #[tokio::test]
+    async fn a_stopped_endpoint_does_not_answer() {
+        assert!(!endpoint_answers(&dead_endpoint()).await);
+    }
+
+    /// A server that is up and unhappy is still up. Each of these would have
+    /// been reported as a stopped model by a rule that read the status: a
+    /// gateway serving its model list elsewhere, one refusing a GET, one
+    /// wanting a key, and one having a bad day.
+    #[tokio::test]
+    async fn an_endpoint_answering_with_an_error_status_still_answers() {
+        for status in [
+            "404 Not Found",
+            "405 Method Not Allowed",
+            "401 Unauthorized",
+            "500 Internal Server Error",
+        ] {
+            let base = spawn_models_server_with_status(status, "{}");
+            assert!(
+                endpoint_answers(&base).await,
+                "{status} is a running server"
+            );
+        }
+    }
+
+    /// Liveness asks only whether the endpoint is there. A served model list
+    /// this code cannot parse is [`fetch_first_model`]'s problem, not a reason
+    /// to tell the user their model stopped.
+    #[tokio::test]
+    async fn an_endpoint_answering_with_an_unparseable_list_still_answers() {
+        let base = spawn_models_server_with_status("200 OK", "not json");
+        assert!(endpoint_answers(&base).await);
     }
 
     /// A Lemonade server lists every downloaded model, the served one not first.
