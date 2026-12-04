@@ -1013,6 +1013,8 @@ jobs:
   # are not needed for WSL coverage. Same suite as every other platform —
   # scenarios the host cannot satisfy resolve to skip from the capability
   # probe, so nothing is filtered out here.
+  # This host is a WSL host, so the @requires-wsl scenarios whose other needs it
+  # meets run here; nightly.yml's e2e-wsl-nightly runs them too.
   e2e-wsl:
     name: E2E tests (Strix Halo, WSL2, ${{ matrix.sdk_version }})
     # 120min: like the native pool lanes, every job here is cold (fresh distro,
@@ -1324,9 +1326,10 @@ jobs:
       # job (`rocm install driver`), and the @requires-wsl driver scenarios
       # assert on the plan it produces. A lane that pre-installed ROCDXG would
       # hand those scenarios a host that is already in the state the command
-      # under test exists to reach. Leaving the distro bare costs no coverage
-      # today: @requires-gpu scenarios already resolve to skip here, since
-      # `rocm-smi` is absent too (see the GPU preflight below). If this lane
+      # under test exists to reach. The price is that @requires-gpu scenarios
+      # skip here: under WSL the probe also needs `rocm examine` to report
+      # `wsl_rocdxg_ready`, which a bare distro never does (`host_has_usable_gpu`
+      # in tests/e2e-cucumber/src/capability.rs). If this lane
       # ever needs a real GPU, provision it through the CLI as a separate,
       # explicitly-not-under-test step rather than restoring the old script,
       # and flip the job's E2E_EXPECT_GPU to "1".

@@ -1205,6 +1205,8 @@ async fn external_lifecycle_keys_do_nothing(world: &mut E2eWorld) {
     // One Escape closes the list only if neither key staged an approval or a
     // lifecycle console. In either modal, it dismisses that modal instead and
     // leaves the Services overlay open, which the next step then catches.
+    // Ends on a bare ESC without waiting, so `tests/escape_steps.rs` holds the
+    // step after it to the same rule as after `press_escape`.
     tui.send("\u{1b}").expect("close Services list");
 }
 
@@ -1413,6 +1415,13 @@ async fn open_services_manager_caps_lock(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to open the services manager: {e}"));
 }
 
+/// Sends one bare ESC and does not wait. The step after it must wait for the
+/// screen to show the Escape took effect before any further key is sent: an
+/// ESC that reaches the dashboard in the same read as the next key is decoded
+/// together with it (ESC ESC as one Esc, ESC `q` as Alt+`q`), so a key sent
+/// straight after this one can swallow it. `tests/escape_steps.rs` names the
+/// crossterm code that does this, and fails unless the next step in a feature
+/// file is one of the `Then` steps in its `WAITING_THENS` list.
 #[when("the user presses Escape")]
 async fn press_escape(world: &mut E2eWorld) {
     session(world)
@@ -1553,17 +1562,26 @@ async fn type_into_serve_wizard(world: &mut E2eWorld, text: String) {
 
 #[then("the serve wizard is still open with the host unchanged")]
 async fn serve_wizard_still_open_host_unchanged(world: &mut E2eWorld) {
-    let tui = session(world);
-    tui.wait_until_gone("editing host", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("Host edit was not cancelled by Escape: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Serve a model")
-            && screen.contains("[127.0.0.1]")
-            && !screen.contains("editing host"),
-        "Escape did not cleanly cancel the Host edit:\n{screen}"
-    );
+    // Every part is read from the one frame that ended the wait rather than
+    // from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its Host edit cancelled",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("editing host") {
+                missing.push("the Host edit cancelled".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            if !screen.contains("[127.0.0.1]") {
+                missing.push("\"[127.0.0.1]\" (the host unchanged)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
 }
 
 #[when(expr = "the user presses Down {int} times in the serve wizard")]
@@ -1675,19 +1693,23 @@ async fn serve_wizard_stages_launch_on(world: &mut E2eWorld, engine: String) {
 async fn serve_wizard_approval_closes_wizard_stays(world: &mut E2eWorld) {
     // Waiting for the approval to clear between two Escapes keeps them from
     // coalescing into one in the same PTY read, and shows the first one closed
-    // only the approval.
-    let tui = session(world);
-    tui.wait_until_gone(
-        "Port: automatic; endpoint shown after launch",
-        default_timeout(),
+    // only the approval. Both halves are read from the one frame that ended
+    // the wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its approval closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Port: automatic; endpoint shown after launch") {
+                missing.push("the serve approval closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
     )
-    .await
-    .unwrap_or_else(|e| panic!("the serve approval did not close: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Serve a model"),
-        "Escape on the approval closed the whole wizard:\n{screen}"
-    );
+    .await;
 }
 
 #[then(expr = "the serve wizard refuses to launch and says {string}")]
@@ -1701,6 +1723,29 @@ async fn serve_wizard_refuses_to_launch(world: &mut E2eWorld, message: String) {
         screen.contains("Serve a model") && !screen.contains("Port: automatic;"),
         "a refused launch must leave the form open and stage nothing:\n{screen}"
     );
+}
+
+#[then("the model list closes and the serve wizard stays open")]
+async fn model_list_closes_wizard_stays(world: &mut E2eWorld) {
+    // Waiting for the list to clear between two Escapes keeps them from
+    // coalescing into one in the same PTY read, and shows the first one closed
+    // only the list. Both halves are read from the one frame that ended the
+    // wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its model list closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Pick a model recipe") {
+                missing.push("the model list closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
 }
 
 #[then("the serve wizard is closed")]
@@ -3236,6 +3281,39 @@ async fn managed_model_response_displayed(world: &mut E2eWorld) {
         .wait_for_screen("mock response for testing", default_timeout())
         .await
         .unwrap_or_else(|e| panic!("the managed model's response did not appear: {e}"));
+}
+
+/// The transcript panel's title prefix, copied from `TITLE_PREFIX` and the
+/// separator in `transcript_title` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs` because this crate does not
+/// depend on the TUI. Change them together. The separator is an em dash (U+2014)
+/// with a space either side, as the panel renders it.
+const CHAT_TITLE_NAMING: &str = "Chat — ";
+
+#[then("the chat names the model that is answering")]
+async fn chat_names_the_answering_model(world: &mut E2eWorld) {
+    let model = world
+        .model_name
+        .clone()
+        .expect("the scenario's Given must record which model is served");
+    let tui = session(world);
+    // The pre-accept consent gate already prints the bare model id (it echoes
+    // `{base_url}  (model: {model})`), so waiting on the id alone would be
+    // satisfied by a frame drawn *before* the title this scenario is about —
+    // exactly the failure `wait_for_screen`'s own doc comment warns of, since
+    // `accept_local_endpoint` returns without waiting for the gate to go.
+    // So wait the gate out first, then assert on the rendered title, whose
+    // `"Chat — <model>"` shape the gate never produces (its own title is
+    // `"Chat — use this endpoint?"`).
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    let title = format!("{CHAT_TITLE_NAMING}{model}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never named the model it is connected to ({title:?}): {e}")
+        });
 }
 
 /// The sentence the Chat tab shows in place of a provider's context-overflow

@@ -396,12 +396,30 @@ Feature: Chat and endpoint detection
     And the CLI offers a chat command for that model without --tools and says why
     And the served model never received the prompt
 
+  # The model name was only ever on the consent gate, which is gone the moment
+  # the user accepts it — from then on the panel said just "Chat". With
+  # `/detect` and `/provider` both able to swap the backend mid-session, a user
+  # had no way to tell which model answered.
+  #
+  # The unit tests beside the title build its text directly, so nothing held the
+  # real TUI to putting that text on screen once a live backend was attached.
+  # This drives the real terminal and reads the name off the rendered panel.
+  @id:chat-names-the-connected-model @requires-os:linux
+  Scenario: chat-31 - The chat names the model it is connected to
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat names the model that is answering
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
   # `rocm chat --provider` is not applied by the interactive chat, which
   # chooses its own provider. The CLI says so on standard error before the chat
   # takes over the terminal, and `chat_route` in chat_cmd.rs decides it; this
   # drives the real terminal path, which a unit test cannot reach.
   @id:chat-interactive-notes-unapplied-provider-flag @requires-os:linux
-  Scenario: chat-31 - Interactive chat says --provider is not applied and how to switch
+  Scenario: chat-32 - Interactive chat says --provider is not applied and how to switch
     Given interactive chat uses an offline assistant
     When the user opens interactive chat naming the Anthropic provider
     And the user quits interactive chat

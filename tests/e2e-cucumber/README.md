@@ -269,9 +269,8 @@ no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow
 consolidates its own platforms: `ci.yml`'s `e2e-report` the mock platform,
 `e2e-selfhosted.yml`'s `e2e-report` the self-hosted platforms, and
 `nightly.yml`'s `e2e-report-nightly` the nightly lanes below. `e2e-wsl` runs the suite in an
-Ubuntu distro under WSL2 on the Strix Halo box, so it is the only lane that
-exercises `@requires-wsl` scenarios; `@requires-bare-metal` scenarios resolve to
-skip there.
+Ubuntu distro under WSL2 on the Strix Halo box, so `@requires-wsl` scenarios are
+eligible there and `@requires-bare-metal` scenarios resolve to skip.
 
 The nightly workflow runs the Strix Halo hardware from the
 table above as non-blocking lanes (`e2e-gpu-nightly-strix`,
@@ -336,6 +335,17 @@ The `.feature` file is both the spec and the test input — cucumber reads it at
 7. If a step asserts a GPU count, compare it against the GPUs the job can
    reach, not the cards on the PCI bus: see
    [GPU visibility on the hardware pool](../../docs/ci-hardware-testing.md#gpu-visibility-on-the-hardware-pool).
+8. In a dashboard scenario, follow a step that ends on a bare Escape (such as
+   `the user presses Escape`) with a `Then` that waits for the screen to show
+   the Escape took effect. crossterm decodes an ESC that arrives in the same
+   read as the next key together with it (ESC ESC is one Esc, ESC `q` is
+   Alt+`q`), so a key sent straight after it can swallow it.
+   [`tests/escape_steps.rs`](tests/escape_steps.rs) names the crossterm code,
+   lists the steps that end on a bare Escape, and fails unless the next step is
+   a `Then` in its `WAITING_THENS` list; a step goes on that list only if its
+   definition waits for something the Escape changes, which the test cannot
+   check. Inside a step, wait for the Escape to take effect before sending
+   anything else.
 
 ## Design principles
 
