@@ -29,6 +29,8 @@ reqwest = { version = "0.12", default-features = false }
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 tempfile = "3"
+# The tests' scratch directories (`test_scratch::TestRoot`).
+rocm-core = { path = "../rocm-core", features = ["test-support"] }
 wiremock = "0.6"
 
 # ADLX binds dynamically to the AMD driver's bundled amdadlx64.dll at

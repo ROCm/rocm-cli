@@ -487,7 +487,7 @@ pub fn download_file_to_path_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::workspace_test_artifact_dir;
+    use crate::test_support::TestRoot;
     use std::io::{Read, Write};
 
     /// How a scripted download server answers one request.
@@ -629,14 +629,8 @@ mod tests {
             .map(|index| (index % 251) as u8)
             .collect()
     }
-    fn download_scratch(tag: &str) -> PathBuf {
-        let dir = workspace_test_artifact_dir().join(format!(
-            "download-{tag}-{}",
-            crate::test_support::unique_suffix()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("failed to create scratch dir");
-        dir
+    fn download_scratch(tag: &str) -> TestRoot {
+        TestRoot::new(&format!("download-{tag}"))
     }
 
     #[test]
@@ -684,7 +678,6 @@ mod tests {
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .filter(|name| name.to_string_lossy().contains(".part"))
             .collect();
-        fs::remove_dir_all(&dir).ok();
 
         assert_eq!(written, body, "the saved file must match the served bytes");
         assert_eq!(outcome.bytes_written, body.len() as u64);
@@ -710,7 +703,6 @@ mod tests {
         )?;
 
         server.join().expect("server thread")?;
-        fs::remove_dir_all(&dir).ok();
 
         let total = Some(body.len() as u64);
         assert_eq!(
@@ -765,7 +757,6 @@ mod tests {
         )?;
 
         server.join().expect("server thread")?;
-        fs::remove_dir_all(&dir).ok();
 
         let total = Some(body.len() as u64);
         assert!(
@@ -819,7 +810,6 @@ mod tests {
         )?;
 
         let requests = server.join().expect("server thread")?;
-        fs::remove_dir_all(&dir).ok();
 
         let total = Some(body.len() as u64);
         assert_eq!(
@@ -868,7 +858,6 @@ mod tests {
         let entries: Vec<_> = fs::read_dir(&dir)?
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .collect();
-        fs::remove_dir_all(&dir).ok();
 
         assert_eq!(
             requests.len(),
@@ -911,7 +900,6 @@ mod tests {
 
         let written = fs::read(&destination)?;
         let requests = server.join().expect("server thread")?;
-        fs::remove_dir_all(&dir).ok();
 
         assert_eq!(
             written, body,
@@ -961,7 +949,6 @@ mod tests {
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .filter(|name| name.to_string_lossy().contains(".part"))
             .collect();
-        fs::remove_dir_all(&dir).ok();
 
         assert_eq!(
             written, body,
@@ -1008,7 +995,6 @@ mod tests {
 
         let written = fs::read(&destination)?;
         server.join().expect("server thread")?;
-        fs::remove_dir_all(&dir).ok();
 
         assert_eq!(written, body, "the restart must not append onto the prefix");
         Ok(())
@@ -1028,7 +1014,6 @@ mod tests {
 
         let requests = server.join().expect("server thread")?;
         let leftovers = fs::read_dir(&dir)?.count();
-        fs::remove_dir_all(&dir).ok();
 
         assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
         assert!(!destination.exists());
@@ -1056,7 +1041,6 @@ mod tests {
         .expect_err("404 must fail");
 
         let requests = server.join().expect("server thread")?;
-        fs::remove_dir_all(&dir).ok();
 
         assert!(error.to_string().contains("404"), "{error}");
         assert_eq!(requests.len(), 1, "a 404 will not become a 200 on retry");
@@ -1077,7 +1061,6 @@ mod tests {
         let error = download_file_streaming(&request).expect_err("over-limit must fail");
 
         server.join().expect("server thread")?;
-        fs::remove_dir_all(&dir).ok();
 
         assert!(error.to_string().contains("approved limit"), "{error}");
         assert!(!destination.exists());
@@ -1099,7 +1082,6 @@ mod tests {
         let error = download_file_streaming(&request).expect_err("wrong size must fail");
 
         let requests = server.join().expect("server thread")?;
-        fs::remove_dir_all(&dir).ok();
 
         assert!(error.to_string().contains("were expected"), "{error}");
         assert!(!destination.exists());
@@ -1144,12 +1126,10 @@ mod tests {
         // Fail on the download itself before waiting for the proxy thread:
         // with no request ever sent to it, the thread never ends.
         if let Err(error) = result {
-            fs::remove_dir_all(&dir).ok();
             return Err(error.context("the proxy was never asked for the file"));
         }
         let requests = proxy.join().expect("proxy thread")?;
         let written = fs::read(&destination).ok();
-        fs::remove_dir_all(&dir).ok();
 
         assert_eq!(written.as_deref(), Some(body.as_slice()));
         assert!(
@@ -1187,12 +1167,10 @@ mod tests {
         ));
 
         if let Err(error) = result {
-            fs::remove_dir_all(&dir).ok();
             return Err(error.context("the proxy named in the environment was never asked"));
         }
         let requests = proxy.join().expect("proxy thread")?;
         let written = fs::read(&destination).ok();
-        fs::remove_dir_all(&dir).ok();
 
         assert_eq!(written.as_deref(), Some(body.as_slice()));
         assert!(requests[0].starts_with(&format!("GET {url} HTTP/1.1\r\n")));

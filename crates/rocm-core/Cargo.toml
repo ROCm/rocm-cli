@@ -19,8 +19,10 @@ e2e-test-hooks = []
 # (the leftover a killed owner-only store leaves), the examine scenarios'
 # planted `lspci` lines (`rocm_core::examine::TEST_FIXTURE_LSPCI_LINE_*`) and,
 # on Windows, `owner_only_file::owner_only_dacl_mismatch` (reads a file's DACL
-# back). Enabled only from a `[dev-dependencies]` entry; never in a shipped build.
-test-support = []
+# back), and `test_scratch::TestRoot`, the scratch directory tests create outside
+# the checkout. Enabled only from a `[dev-dependencies]` entry; never in a shipped
+# build.
+test-support = ["dep:tempfile"]
 
 [build-dependencies]
 cc = "1"
@@ -41,6 +43,8 @@ sha2.workspace = true
 sysinfo.workspace = true
 toml = "1.1"
 ureq = { version = "2.12", features = ["native-certs"] }
+# Only under `test-support`, for `test_scratch`; see the feature above.
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 # Property-based tests for the path comparison that decides whether a folder
