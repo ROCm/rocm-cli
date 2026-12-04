@@ -689,7 +689,9 @@ fn startup_update_check_disabled() -> bool {
 }
 
 const fn startup_update_check_due(previous_unix_ms: u128, now_unix_ms: u128) -> bool {
-    now_unix_ms.saturating_sub(previous_unix_ms) >= STARTUP_UPDATE_CHECK_INTERVAL_MS
+    // A check recorded after `now` means the clock moved, so it is not a recent check.
+    previous_unix_ms > now_unix_ms
+        || now_unix_ms - previous_unix_ms >= STARTUP_UPDATE_CHECK_INTERVAL_MS
 }
 
 pub(super) fn select_startup_update_manifest<'a>(
@@ -1377,6 +1379,18 @@ mod tests {
         assert!(!paths.cache_dir.exists());
         let _ = fs::remove_dir_all(root);
         Ok(())
+    }
+
+    #[test]
+    fn startup_update_check_due_treats_a_future_timestamp_as_stale() {
+        // A time recorded while the clock was ahead says the clock moved, not that a check
+        // just ran. It must not hold the gate closed until real time catches up.
+        assert!(startup_update_check_due(
+            1_000 + STARTUP_UPDATE_CHECK_INTERVAL_MS,
+            1_000
+        ));
+        assert!(startup_update_check_due(1_001, 1_000));
+        assert!(!startup_update_check_due(1_000, 1_000));
     }
 
     #[test]
