@@ -407,8 +407,15 @@ pub fn managed_service_endpoint_model_ready(
 /// Interactive `rocm serve` startup deadline.
 ///
 /// `rocmd`'s server-recover watcher uses the same bound so it does not restart
-/// a live process that has not opened its port yet.
+/// a live process that has not opened its port yet, and the Lemonade engine's
+/// direct `llama-server` readiness wait uses it as its ceiling.
 pub const SERVE_STARTUP_DEADLINE: Duration = Duration::from_mins(30);
+
+/// How long a starting server may stay silent before a wait calls it stuck.
+///
+/// The interactive `rocm serve` wait and the Lemonade engine's direct readiness
+/// wait both use it; each measures silence its own way.
+pub const SERVE_SILENT_LOAD_LIMIT: Duration = Duration::from_mins(5);
 
 /// How far along a managed service's endpoint is.
 ///
@@ -1208,13 +1215,8 @@ mod tests {
     // be found in when a merge starts: absent, empty, torn, valid but not an
     // object, unreadable, a valid object; plus a patch with nothing to merge.
 
-    fn json_state_dir(tag: &str) -> std::path::PathBuf {
-        let dir = crate::test_support::workspace_test_artifact_dir().join(format!(
-            "json-state-{tag}-{}",
-            crate::test_support::unique_suffix()
-        ));
-        fs::create_dir_all(&dir).expect("create the test directory");
-        dir
+    fn json_state_dir(tag: &str) -> crate::test_support::TestRoot {
+        crate::test_support::TestRoot::new(&format!("json-state-{tag}"))
     }
 
     /// The merge refused `path`, said so naming the file and saying it was left

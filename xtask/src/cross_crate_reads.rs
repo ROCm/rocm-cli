@@ -407,8 +407,10 @@ mod tests {
     }
 
     /// The reads that start at `env!("CARGO_MANIFEST_DIR")` and leave the crate
-    /// directory (through `.parent()`, `.ancestors()` or a `..` segment). Scratch
-    /// directories under `.rocm-work` and `target` are not reads of repo files.
+    /// directory (through `.parent()`, `.ancestors()` or a `..` segment). Build
+    /// output under `target` is not a read of repo files. A path under
+    /// `.rocm-work` is kept: it is a test scratch directory in the checkout,
+    /// which [`checkout_scratch_problem`] rejects.
     fn manifest_reads(text: &str) -> Vec<Read> {
         let needle = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
         let bytes = text.as_bytes();
@@ -455,12 +457,7 @@ mod tests {
                 }
                 i = close + 1;
             }
-            if !escapes
-                || matches!(
-                    segments.first().map(String::as_str),
-                    Some(".rocm-work" | "target")
-                )
-            {
+            if !escapes || matches!(segments.first().map(String::as_str), Some("target")) {
                 continue;
             }
             reads.push(if segments.is_empty() {
@@ -500,6 +497,20 @@ mod tests {
             }
         }
         targets
+    }
+
+    /// A test that makes its scratch directory under the checkout's
+    /// `.rocm-work`. Tests use `rocm_core::test_scratch::TestRoot`, outside the
+    /// checkout and removed when the test ends: a checkout can sit on a
+    /// filesystem that folds case or does not rename atomically, where tests of
+    /// either fail for reasons that are not the code's.
+    fn checkout_scratch_problem(source: &str, target: &str) -> Option<String> {
+        (target == ".rocm-work" || target.starts_with(".rocm-work/")).then(|| {
+            format!(
+                "{source} makes a test scratch path under the checkout ({target}); \
+                 use rocm_core::test_scratch::TestRoot instead"
+            )
+        })
     }
 
     fn repo_root() -> PathBuf {
@@ -942,9 +953,12 @@ mod tests {
     /// `.github/actions/classify-changes/action.yml` (or is `inert`), so CI's
     /// `test` job would skip, or when a crate derives the repo root without
     /// being declared as a reader. Add the path to [`CROSS_CRATE_READS`] (or
-    /// declare the crate), or to the `rust` category, when this fails.
+    /// declare the crate), or to the `rust` category, when this fails. It also
+    /// fails, after the reader checks pass, when a `CARGO_MANIFEST_DIR` chain builds a test path
+    /// under the checkout's `.rocm-work` ([`checkout_scratch_problem`]): make
+    /// the directory with `rocm_core::test_scratch::TestRoot` instead.
     ///
-    /// What it can see is limited, for both checks. A path held in a const
+    /// What the reader checks can see is limited. A path held in a const
     /// (`SHARED_PREFLIGHT` in `workflow_contract.rs`) is not seen at all. An
     /// `include_str!`/`include_bytes!` literal, a
     /// `env!("CARGO_MANIFEST_DIR")` chain that ends in literal `.join("...")`
@@ -991,6 +1005,7 @@ mod tests {
         let inert = ci_filters::paths_filter(&filters, "inert");
 
         let mut problems = Vec::new();
+        let mut scratch_problems = Vec::new();
         let mut root_readers = BTreeSet::new();
         let mut checked = 0usize;
         let mut root_joins = 0usize;
@@ -1029,7 +1044,10 @@ mod tests {
                     Read::Root => {
                         root_readers.insert(reader.to_string());
                     }
-                    Read::Path(target) => check(reader, &source, &target),
+                    Read::Path(target) => match checkout_scratch_problem(&source, &target) {
+                        Some(problem) => scratch_problems.push(problem),
+                        None => check(reader, &source, &target),
+                    },
                 }
             }
         }
@@ -1058,6 +1076,13 @@ mod tests {
             problems.is_empty(),
             "reads whose change would not select the reader's tests:\n{}",
             problems.join("\n")
+        );
+        assert!(
+            scratch_problems.is_empty(),
+            "test scratch paths under the checkout (tests make their scratch directories \
+             with rocm_core::test_scratch::TestRoot, outside it; see docs/testing.md, \
+             \"Test scratch directories\"):\n{}",
+            scratch_problems.join("\n")
         );
     }
 
@@ -1104,17 +1129,30 @@ mod tests {
     }
 
     #[test]
-    fn the_scanner_ignores_scratch_dirs_and_reads_inside_the_crate() {
+    fn the_scanner_ignores_build_output_and_reads_inside_the_crate() {
         let manifest = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
         let chain = |tail: &str| format!("fn p() -> PathBuf {{ PathBuf::from({manifest}){tail} }}");
-        assert!(
-            manifest_reads(&chain(
-                ".join(\"..\").join(\"..\").join(\".rocm-work\").join(\"t\")"
-            ))
-            .is_empty()
-        );
         assert!(manifest_reads(&chain(".join(\"target\").join(\"x\")")).is_empty());
         assert!(manifest_reads(&chain(".join(\"features\")")).is_empty());
+    }
+
+    #[test]
+    fn a_test_scratch_dir_in_the_checkout_is_a_problem() {
+        let manifest = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
+        let text = format!(
+            "fn p() -> PathBuf {{ PathBuf::from({manifest})\
+             .join(\"..\").join(\"..\").join(\".rocm-work\").join(\"tests\") }}"
+        );
+        assert_eq!(
+            manifest_reads(&text),
+            [Read::Path(".rocm-work/tests".to_string())]
+        );
+        let problem = checkout_scratch_problem("apps/rocm/src/x.rs", ".rocm-work/tests")
+            .expect("a scratch path in the checkout is reported");
+        assert!(problem.contains("apps/rocm/src/x.rs"), "{problem}");
+        assert!(problem.contains("TestRoot"), "{problem}");
+        assert_eq!(checkout_scratch_problem("a.rs", "docs/testing.md"), None);
+        assert_eq!(checkout_scratch_problem("a.rs", ".rocm-workshop/x"), None);
     }
 
     #[test]

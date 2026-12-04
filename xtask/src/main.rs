@@ -47,6 +47,7 @@ mod rocm_releases;
 mod rust_source;
 mod signing;
 mod smoke;
+mod test_work_dir;
 mod tpn;
 mod verify_commits;
 mod verify_pinned_keys;
