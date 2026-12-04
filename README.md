@@ -783,6 +783,52 @@ closing line names the first cause listed.
   violation in `MSVCP140.dll` on an older one. `rocm examine --json` shows the
   version it read as `msvc_redist_version`. `rocm fix` only prints the update
   plan, including a `winget install` line; it never runs the install.
+- On Linux, `diagnose` also checks how much system memory an integrated GPU is
+  allowed to use (`fix-25-apu-unified-memory`). An APU has no VRAM of its own,
+  and its share of system memory is capped by three settings: the
+  `amdgpu.gttsize` kernel parameter, the `ttm.pages_limit` kernel parameter
+  (`amdttm.pages_limit` where the out-of-tree `amdgpu-dkms` packages are
+  installed), and the BIOS carve-out. The two kernel parameters are in
+  different units — `gttsize` counts MiB, `pages_limit` counts 4 KiB pages — so
+  a `pages_limit` below `gttsize` x 256 caps the aperture however large
+  `gttsize` reads. `rocm diagnose` names that smaller ceiling specifically and
+  offers both parameters sized to usable RAM (`MemTotal`, which is already net
+  of the carve-out, and is the same figure the kernel derives its own
+  host-memory ceiling from); the carve-out is a firmware setting, so it is
+  given as advice rather than as a command to run. Below about 8 GiB of usable
+  RAM no pair is offered at all, and the plan says which of two reasons
+  applies: below about 6.4 GiB the refusal is forced, because three quarters of
+  that much RAM is arithmetically above the kernel's own ceiling and would be
+  refused; between 6.4 and 8 GiB the share does fit, but by a fraction of a
+  GiB against a ceiling the kernel recomputes from whatever the carve-out and
+  everything else running leave, so declining is a margin judgement and is
+  described as one. The usable-RAM figure is printed to one decimal, because
+  an 8 GiB board commonly reports something like 7.6 GiB after the firmware
+  carve-out and rounding that to "8" would contradict the 8 GiB floor named in
+  the same sentence.
+  `rocm examine --json` shows the values it read as `amdgpu_gttsize_mib`,
+  `ttm_pages_limit` and `system_ram_gib`. The same entry reports the kernel's
+  own `SVM mapping failed, exceeds resident system memory limit` line when it
+  is in the recent kernel log; only a bounded window of that log is read, so
+  its absence is reported as "not in the log that was read", never as "this
+  machine has never failed". A log that could not be read at all is a third
+  answer and not the clean one: with `kernel.dmesg_restrict=1` (the default on
+  Debian, Ubuntu and Fedora) an unprivileged run is refused by both
+  `journalctl -k` and `dmesg`, and the report says the log was not read rather
+  than describing a window it never scanned. It names both ways back in,
+  because `sudo` answers only one of them — a container is refused the host's
+  kernel log even when it runs as root, so there the advice is to read the log
+  on the host. Being unable to read it is recorded on its own
+  `kernel_log_unreadable` field rather than as a probe failure, so it never
+  turns `rocm examine`'s `status` to `degraded`: the probe runs on every Linux
+  host, while only this entry reads what it found. It also keys on the driver's
+  other SVM line, `already allocated by SVM`, but weights it lower and words
+  it differently: that one is an address collision with an existing SVM range
+  rather than a refused reservation, so on its own it is corroboration and
+  does not carry the entry to a verdict. On a machine with a discrete AMD GPU
+  alongside the integrated one the report says so: the two kernel parameters
+  are host-wide and the kernel log is matched by text, so nothing it reads can
+  say which GPU the complaint came from.
 - `--top` caps how many matches are shown in the human-readable output
   (default 5). `--json` always emits the full, untruncated report.
 - `--distro` diagnoses a WSL distribution from the Windows host instead of
@@ -1589,9 +1635,9 @@ Some references are handled specially:
   projector file is not recognized as one; it is read like any other GGUF.
 - A file that exists on this machine is read as that file even when its name
   looks like `owner/repo:QUANT`.
-- A bare `owner/repo`, with no quantization, names a repository instead of a
-  file and is answered like any other model outside the catalog: undetermined,
-  with nothing read.
+- A bare `owner/repo`, with no quantization, names a repository rather than a
+  file, and is answered for every quantization it publishes — see
+  [a whole repository at once](#a-whole-repository-at-once) below.
 
 Instead of a recipe's minimum, `diagnose` reads the file's header, which holds
 the layer count, the KV head count and head width, and the tensor shapes. For a
@@ -1704,6 +1750,47 @@ read, the answer stays `undetermined` but still shows what the file needs.
 Layouts the formula does not describe (a file that is one shard of a split
 model, latent attention, a model with no attention layers) are reported as such
 instead of being estimated.
+
+##### A whole repository at once
+
+A GGUF repository usually publishes the same model at a dozen quantizations,
+and picking one before you know which your GPU can hold is guesswork. Name the
+repository with no `:QUANT` and every quantization in it is answered at once:
+
+```
+rocm diagnose --model owner/repo
+```
+
+The report lists them smallest first, each with its quantization, the size of
+its file and its verdict, so the one a modest machine can run is at the top.
+`--context-size` and `--kv-cache-type` apply to every row, and each row's
+figures are built the same way, from the same parts, as the single-file
+estimate above. What a row does not carry is the breakdown: it gives the
+total, and asking about that quantization by name (`owner/repo:QUANT`) gives
+the parts and the list of what would make it fit.
+
+Each row is read from its own file's header: the weights are a file's size less
+*its* header, so one quantization's header is never reused to size another.
+That costs one request per quantization, so the read is bounded twice — the
+12 smallest quantizations at most, and the same two-minute budget for the
+whole repository. Anything past either is listed as **not estimated**, with the
+reason, and never guessed; naming that quantization on its own reads and sizes
+it, because that asks for the one header this run skipped, on a fresh budget
+and outside the cap. A quantization that was *reached* and could not be read —
+a gated or private repository, a file that is not there, a header that will not
+parse — is listed separately and is **not** offered that remedy: naming it asks
+for the same file again and fails the same way, so the reason on its row is
+what to act on. A row can also be *read* and still not sizeable — one shard of
+a split model carries the metadata and not the weights — and that row says so
+separately too, because naming it alone gives the same answer rather than a
+size.
+The
+header line counts only the quantizations this host's memory produced a verdict
+for, so it never reports as "does not fit" a file that was never read, or one
+whose layout the estimate declines to judge — each of those says so on its own
+row instead. A multimodal
+projector is not a language model and is left out, and a repository whose only
+GGUF files are projectors says so rather than showing an empty list.
 
 ### Curated models
 

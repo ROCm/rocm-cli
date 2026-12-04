@@ -3,12 +3,15 @@
 // SPDX-License-Identifier: MIT
 
 //! The checks that apply on Linux only: the kernel and the amdgpu module, device
-//! node access, the package repositories and the repo-native install, and the
-//! helpers that pick which package manager's commands to print.
+//! node access, the package repositories and the repo-native install, the
+//! GTT/TTM aperture an integrated GPU is given and the amdkfd SVM failures the
+//! kernel log reports against it, and the helpers that pick which package
+//! manager's commands to print.
 
 use super::scoring::{
     KEYWORDS_CONTAINER, KEYWORDS_DPKG_BROKEN, KEYWORDS_IOMMU_HANG, KEYWORDS_KFD_PERMISSION,
-    KEYWORDS_MODULE_NOT_LOADED, KEYWORDS_REPO_BROKEN, amd_gpu_count, finalize, keyword_score, zero,
+    KEYWORDS_MODULE_NOT_LOADED, KEYWORDS_REPO_BROKEN, amd_gpu_count, apu_unified_memory_keywords,
+    finalize, keyword_score, symptom_matches, zero,
 };
 use super::{Diagnosis, Fix};
 use crate::examine::Examination;
@@ -716,6 +719,640 @@ pub(super) fn check_12_repo_native_broken(e: &Examination, symptom: &str) -> Dia
         evidence,
         fix,
     )
+}
+
+/// The stable handle for the unified-memory entry, shared with its recipe in
+/// [`crate::fix`].
+pub const APU_UNIFIED_MEMORY_FIX_ID: &str = "fix-25-apu-unified-memory";
+
+/// What a paste has to name before the two bare parameter-name keywords in
+/// [`KEYWORDS_APU_UNIFIED_MEMORY`](super::scoring::KEYWORDS_APU_UNIFIED_MEMORY)
+/// are scored at all.
+///
+/// Only the two lines that are a refused reservation. `already allocated by
+/// svm` is deliberately absent: the entry's own reasoning, in
+/// [`SVM_ALREADY_ALLOCATED_LOG_SCORE`] and in the keyword table, is that an
+/// address collision is a different fault and corroboration rather than
+/// proof. Letting it anchor the parameter names would hand it 30 + 20 = 50 and
+/// make it proof after all, through a phrase that names no failure -- the same
+/// verdict `svm_evidence` refuses the identical line in the kernel log.
+const APU_UNIFIED_MEMORY_ANCHOR_PATTERN: &str =
+    "svm mapping failed|exceeds resident system memory limit";
+
+/// 4 KiB pages per MiB.
+///
+/// The two kernel parameters this check reads are in different units:
+/// `amdgpu.gttsize` counts MiB and `ttm.pages_limit` counts 4 KiB pages. A
+/// consistent pair therefore satisfies
+/// `pages_limit >= gttsize_mib * TTM_PAGES_PER_MIB`; a smaller `pages_limit`
+/// caps the aperture at `pages_limit / TTM_PAGES_PER_MIB` MiB however large
+/// `gttsize` is, which is the misconfiguration this entry exists to name.
+const TTM_PAGES_PER_MIB: u64 = 256;
+
+/// The share of usable RAM the recommended `amdgpu.gttsize` takes.
+///
+/// Three quarters, and both halves of the reason have to hold.
+///
+/// It has to stay under the kernel's own ceiling on host memory the KFD will
+/// hand out. `amdgpu_amdkfd_gpuvm_init_mem_limits` in
+/// `drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gpuvm.c` sets `max_system_mem_limit`
+/// to `RAM - RAM/64 - 1.5 GiB`, and a reservation refused against that limit is
+/// what prints the `SVM mapping failed` line this check reads. Three quarters is
+/// below `RAM - RAM/64 - 1.5 GiB` whenever RAM is at least 6.4 GiB, which is why
+/// [`MIN_RAM_GIB_FOR_RECOMMENDATION`] exists and sits above that break-even.
+/// `the_recommended_pair_stays_under_the_kernels_own_memory_limit` holds that
+/// arithmetic.
+///
+/// The `RAM` in that formula is `si_meminfo`'s `totalram`, which is what
+/// `/proc/meminfo` prints as `MemTotal` and what
+/// [`Examination::system_ram_gib`](crate::examine::Examination::system_ram_gib)
+/// carries. The share is therefore taken from the same quantity the kernel
+/// measures its own limit against, rather than from the RAM on the board.
+///
+/// The quarter it leaves is the operating system's: the page cache the weights
+/// are read through, the host-side copy the loader makes, and everything else
+/// running. A larger share is a defensible choice on a box that does nothing
+/// else, which is why this entry prints the figure instead of applying it.
+const RECOMMENDED_GTT_SHARE_OF_RAM: f64 = 0.75;
+
+/// The least usable RAM, in GiB, this entry will size a pair against.
+///
+/// Below this it recommends nothing at all, because three quarters would be
+/// advice that cannot work. The kernel's ceiling is `RAM - RAM/64 - 1.5 GiB`,
+/// which three quarters of RAM only clears from about 6.4 GiB upwards; on a
+/// 4 GiB board the ceiling is roughly 2.4 GiB while three quarters is 3 GiB, so
+/// the "fix" would name an aperture above the limit whose refusal prints the
+/// very `SVM mapping failed` line that brought the user here.
+///
+/// The break-even is exactly 6.4 GiB (`0.75 R = R - R/64 - 1.5`), and the floor
+/// is 8, so the two reasons for refusing differ and should not be conflated.
+/// Below 6.4 the refusal is forced: the share is arithmetically above the
+/// ceiling. Between 6.4 and 8 it is a judgement -- the headroom there is a
+/// fraction of a GiB, against a ceiling the kernel recomputes from whatever the
+/// carve-out and everything else running leave, so a figure that close would be
+/// advice to reboot into the same failure. Eight is also the first round number
+/// clear of the break-even, and no APU worth tuning an aperture on ships with
+/// less.
+///
+/// The floor is on usable RAM, so a board with 8 GiB installed and a carve-out
+/// already taken off it can fall below the line -- correctly, since the
+/// carve-out really has left less to hand out.
+/// `a_host_too_small_to_tune_is_told_so_rather_than_given_a_figure` drives
+/// both bands.
+const MIN_RAM_GIB_FOR_RECOMMENDATION: f64 = 8.0;
+
+/// The usable RAM, in GiB, at which three quarters exactly meets the kernel's
+/// own `RAM - RAM/64 - 1.5 GiB` ceiling.
+///
+/// Derived rather than written down, so it cannot drift from
+/// [`RECOMMENDED_GTT_SHARE_OF_RAM`]: solving
+/// `share * R = R - R/64 - KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB` for `R` gives
+/// `1.5 / (1 - 1/64 - 0.75)`, which is 6.4 at the current share.
+///
+/// This is the line the two reasons for recommending nothing fall either side
+/// of, and the summary says which one applies. Below it the refusal is forced
+/// arithmetic; between it and [`MIN_RAM_GIB_FOR_RECOMMENDATION`] a figure
+/// would fit but only by a fraction of a GiB, so declining is a margin
+/// judgement. Stating the forced reason across the whole band would be false
+/// of the upper part of it.
+const RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING: f64 = KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB
+    / (1.0 - KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED - RECOMMENDED_GTT_SHARE_OF_RAM);
+
+/// The fixed part of the kernel's host-memory ceiling, in GiB.
+///
+/// `amdgpu_amdkfd_gpuvm_init_mem_limits` sets `max_system_mem_limit` to
+/// `RAM - RAM/64 - 1.5 GiB`; this is the 1.5.
+const KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB: f64 = 1.5;
+
+/// The RAM-proportional part of that same ceiling: the `RAM/64` term.
+const KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED: f64 = 1.0 / 64.0;
+
+/// The pair to recommend on a host with `ram_gib` of usable memory, as
+/// `(gttsize_mib, pages_limit)`.
+///
+/// Consistent by construction: the page limit is derived from the MiB figure
+/// through [`TTM_PAGES_PER_MIB`], so the advice can never reproduce the
+/// inconsistency it is given to fix. `None` when the figure is not a usable
+/// measurement, or when the host has too little memory for the share to be
+/// safe advice -- see [`MIN_RAM_GIB_FOR_RECOMMENDATION`]. Returning `None`
+/// rather than a clamped figure is deliberate: the honest answer on such a host
+/// is that no aperture setting will help, not a smaller one that still might
+/// not.
+fn recommended_limits(ram_gib: f64) -> Option<(u64, u64)> {
+    // `is_finite` carries NaN and both infinities, so the comparison only has
+    // to decide the ordinary case. A negative or zero reading is below the
+    // floor and so is rejected by the same test.
+    if !ram_gib.is_finite() || ram_gib < MIN_RAM_GIB_FOR_RECOMMENDATION {
+        return None;
+    }
+    // Whole GiB, rounded down, so the printed command line is one a user can
+    // read back against `free -g`.
+    let gib = (ram_gib * RECOMMENDED_GTT_SHARE_OF_RAM).floor() as u64;
+    let mib = gib.checked_mul(1024)?;
+    let pages = mib.checked_mul(TTM_PAGES_PER_MIB)?;
+    (mib > 0).then_some((mib, pages))
+}
+
+/// Why no aperture is recommended for a host with `ram_gib` of usable RAM,
+/// as a sentence without its full stop.
+///
+/// Two reasons, not one, because
+/// [`MIN_RAM_GIB_FOR_RECOMMENDATION`] sits above
+/// [`RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING`] and the gap between them is
+/// deliberate -- the constants' own doc comments say so. Below the break-even
+/// the refusal is forced: three quarters of this host's RAM really is more
+/// than the kernel will hand out, and naming a figure would be naming one the
+/// kernel refuses. Between the break-even and the floor it would fit, by a
+/// fraction of a GiB, against a ceiling the kernel recomputes from whatever is
+/// left after the carve-out and everything else running -- so declining is a
+/// margin judgement and is stated as one. A 7 GiB host told the forced-
+/// arithmetic reason is simply being told something untrue about itself: its
+/// ceiling is 5.39 GiB and the share would be 5.
+///
+/// Only called with a finite, positive reading below
+/// [`MIN_RAM_GIB_FOR_RECOMMENDATION`]; the caller has already decided there is
+/// nothing to recommend.
+fn no_recommendation_reason(ram_gib: f64) -> String {
+    // `RAM - RAM/64 - 1.5`, written as a fused multiply-add because clippy's
+    // `suboptimal_flops` asks for one; the subtraction of the fixed reserve
+    // stays outside it.
+    let kernel_ceiling_gib = ram_gib.mul_add(-KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED, ram_gib)
+        - KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB;
+    let share_gib = ram_gib * RECOMMENDED_GTT_SHARE_OF_RAM;
+    if ram_gib < RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING {
+        format!(
+            "The kernel caps the host memory it will hand out at about RAM - RAM/64 - 1.5 GiB, \
+             which on this host is about {kernel_ceiling_gib:.1} GiB, while the three-quarter \
+             share this entry would otherwise name comes to {share_gib:.1} GiB. There is no \
+             arithmetic here that works: any aperture worth setting would sit above that cap and \
+             be refused anyway -- that refusal being the SVM failure this entry reports"
+        )
+    } else {
+        format!(
+            "The kernel caps the host memory it will hand out at about RAM - RAM/64 - 1.5 GiB, \
+             which on this host is about {kernel_ceiling_gib:.1} GiB. The share this entry would \
+             name, {share_gib:.1} GiB, does fit under that -- but only by \
+             {:.1} GiB, and the kernel recomputes the cap from whatever the BIOS carve-out and \
+             everything else running leave. That is why no figure is offered below \
+             {MIN_RAM_GIB_FOR_RECOMMENDATION:.0} GiB even where the arithmetic permits one: a \
+             margin that thin is advice to reboot into the same failure",
+            kernel_ceiling_gib - share_gib,
+        )
+    }
+}
+
+/// What an `SVM mapping failed` line in the kernel log is worth.
+///
+/// Alone enough to clear [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH),
+/// for the reason the paste table `KEYWORDS_APU_UNIFIED_MEMORY` gives the same
+/// phrase the same 50: nothing else in the kernel prints it, and the one path
+/// that does is a host-memory reservation refused against the ceiling this
+/// entry is about.
+const SVM_MAPPING_FAILED_LOG_SCORE: i32 = 50;
+
+/// What an `already allocated by SVM` line in the kernel log is worth.
+///
+/// Deliberately below [`SVM_MAPPING_FAILED_LOG_SCORE`], and below
+/// [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH), matching the 30 the
+/// paste table gives the identical phrase when a user types it. The line is a
+/// `pr_err` from `kfd_ioctl_alloc_memory_of_gpu` reporting an address
+/// collision between a registered buffer and an existing SVM range -- a
+/// different fault from running out of host memory, and not one the aperture
+/// parameters necessarily explain. It is corroboration, so on its own it must
+/// not carry the entry to a verdict; something else about this host has to
+/// agree first.
+///
+/// The alternative was to stop keying on the line here at all. That was
+/// rejected because the line is real evidence on an APU and the probe already
+/// reserves it a place in the kept window: dropping it would mean reading a
+/// log that holds a genuine amdkfd complaint and reporting nothing. Scoring it
+/// correctly keeps the evidence and removes the false verdict.
+const SVM_ALREADY_ALLOCATED_LOG_SCORE: i32 = 30;
+
+/// The recent kernel log's verdict on SVM, as a score and an evidence line.
+///
+/// The two amdkfd SVM lines are told apart rather than summed into one "SVM
+/// failure": they come from different files at different levels and mean
+/// different things, so they get different weights and different wording. The
+/// causal sentence -- "a reservation was refused against this host's memory
+/// ceiling" -- is true only of `SVM mapping failed` and is said only there.
+///
+/// Every answer is stated, and none of them is "this machine has never failed".
+/// The probe reads the last [`DMESG_LINES_SCANNED`](crate::examine::DMESG_LINES_SCANNED)
+/// lines of the kernel log and keeps at most
+/// [`DMESG_HITS_KEPT`](crate::examine::DMESG_HITS_KEPT) amdgpu matches out of
+/// them, so a failure from an earlier run is simply not in the evidence this
+/// check can see. Saying so is the difference between "it did not happen" and
+/// "it is not in the window that was read".
+///
+/// The third answer is that there was no window: `probe_dmesg_amdgpu` sets
+/// `Examination::kernel_log_unreadable` when neither reader would answer, and a
+/// host whose log nobody could open must not be told what a scan of it found.
+/// That one scores nothing, like the clean log, and differs only in what it
+/// says -- which is the point, because the claim being corrected is a claim
+/// about what was looked at. The flag is read rather than `probe_failures`
+/// searched, so that recording it never re-grades `status` on the hosts this
+/// check does not speak for.
+fn svm_evidence(e: &Examination) -> (i32, String) {
+    // The same classifier the probe reserves a bucket of the window for, so a
+    // line kept because it is an SVM line is a line this reader recognises --
+    // and is sorted into the same two kinds the probe knows about, rather than
+    // re-matched here against a second copy of the phrases.
+    //
+    // Chosen by kind and not by position: a log holding both must report the
+    // refusal, which is the stronger finding and the one this entry is about.
+    // A collision can be a downstream symptom of a pool that is already full,
+    // never the other way round, so taking whichever the kernel happened to
+    // print first would sometimes drop a real cause to corroboration.
+    let kinds = e
+        .dmesg_amdgpu_tail
+        .iter()
+        .filter_map(|line| crate::examine::svm_log_kind(line).map(|kind| (kind, line)));
+    let mut collision = None;
+    let mut hit = None;
+    for (kind, line) in kinds {
+        match kind {
+            crate::examine::SvmLogKind::MappingFailed => {
+                hit = Some((kind, line));
+                break;
+            }
+            crate::examine::SvmLogKind::AlreadyAllocated => {
+                collision.get_or_insert((kind, line));
+            }
+        }
+    }
+    match hit.or(collision) {
+        Some((crate::examine::SvmLogKind::MappingFailed, line)) => (
+            SVM_MAPPING_FAILED_LOG_SCORE,
+            format!(
+                "the kernel log reports an SVM mapping failure, so a reservation was refused \
+                 against this host's memory ceiling: {line}. That ceiling is worked out from the \
+                 RAM the kernel reports as usable rather than from amdgpu.gttsize, so this line \
+                 does not on its own show that the aperture parameters caused it: a model loaded \
+                 by mmap, another process holding KFD memory, or an oversized BIOS carve-out are \
+                 refused the same way"
+            ),
+        ),
+        Some((crate::examine::SvmLogKind::AlreadyAllocated, line)) => (
+            SVM_ALREADY_ALLOCATED_LOG_SCORE,
+            format!(
+                "the kernel log reports an address collision with an existing SVM range, not a \
+                 refused reservation: {line}. This is a different fault from running out of host \
+                 memory -- the driver found the address the application asked to register already \
+                 covered by an SVM range -- so it does not show that the aperture is too small, \
+                 and it is weighted here as corroboration rather than as a cause. A full pool can \
+                 produce it indirectly, which is why it is reported at all; look for an \
+                 `SVM mapping failed` line as well before treating the aperture as the problem"
+            ),
+        ),
+        // Nothing matched. Which of the two reasons for that it was decides the
+        // sentence: a log that was read and held no failure is evidence, while a
+        // log that could not be read at all is the absence of evidence. Both
+        // score nothing, so this changes no verdict -- it changes what the user
+        // is told was looked at, which is the whole of this entry's claim about
+        // absence. `kernel.dmesg_restrict=1` is the Debian/Ubuntu/Fedora
+        // default, so the unreadable case is the common one for an unprivileged
+        // run, not an edge.
+        None if e.kernel_log_unreadable => (
+            0,
+            format!(
+                "the recent kernel log could not be read, so whether this machine has reported an \
+                 SVM mapping failure is not known: {}",
+                crate::examine::KERNEL_LOG_UNREADABLE
+            ),
+        ),
+        None => (
+            0,
+            format!(
+                "no SVM mapping failure in the recent kernel log (the last {} lines, of which at \
+                 most {} amdgpu matches are kept), so an older one would not be seen here",
+                crate::examine::DMESG_LINES_SCANNED,
+                crate::examine::DMESG_HITS_KEPT,
+            ),
+        ),
+    }
+}
+
+pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Diagnosis {
+    const TITLE: &str = "Unified memory GTT/TTM limits on an integrated GPU";
+
+    let gttsize = e.amdgpu_gttsize_mib;
+    let pages_limit = e.ttm_pages_limit;
+    // Every conclusion this entry reaches is about the pool an integrated GPU
+    // shares with the operating system, and its plan rewrites the two kernel
+    // parameters that size that pool. A discrete card allocates from its own
+    // VRAM, so the same parameters on such a host -- set for a different
+    // machine, or left on the cmdline after the APU they were meant for -- say
+    // nothing about it, and an SVM reservation that failed there failed for
+    // another reason.
+    //
+    // Gated once, for the whole entry, rather than per arm: only the
+    // `(None, None)` arm below used to ask, so a discrete host that merely
+    // carried `amdgpu.gttsize` or `ttm.pages_limit` scored and was handed a
+    // full integrated-GPU plan. `a_discrete_host_carrying_the_parameters_is_not_given_an_apu_plan`
+    // drives each of the other three arms on such a host.
+    if !e.has_apu {
+        return zero(APU_UNIFIED_MEMORY_FIX_ID, TITLE);
+    }
+
+    let mut score = 0;
+    let mut evidence = Vec::new();
+
+    let (svm_score, svm_line) = svm_evidence(e);
+    score += svm_score;
+    evidence.push(svm_line);
+
+    // `has_apu` and `has_discrete_amd` are independent scans, not a choice
+    // between two kinds of host: a machine can pair an integrated GPU with a
+    // discrete card and set both, as `examine/linux_gpus.rs`'s own doc comment
+    // warns. Everything this entry reads is host-wide -- the two kernel
+    // parameters come off `/proc/cmdline`, and `dmesg_amdgpu_tail` is a grep of
+    // the kernel log with no device attributed to any line -- so on such a host
+    // the evidence cannot say which GPU the complaint came from.
+    //
+    // Said rather than suppressed. Gating the entry off entirely on
+    // `has_discrete_amd` would silence it on every mixed machine, including the
+    // ones where the APU's aperture really is the problem; and the remedy would
+    // still have been the right one, because `amdgpu.gttsize` and
+    // `ttm.pages_limit` are module parameters that size one host-wide pool
+    // rather than per-device settings. What is genuinely unsafe is letting the
+    // report *read* as a verdict about the integrated GPU when the host has
+    // another AMD GPU that could have produced the same line, so the ambiguity
+    // is disclosed where the user reads the evidence.
+    if e.has_discrete_amd {
+        evidence.push(
+            "this machine has a discrete AMD GPU as well as an integrated one, and nothing read \
+             here is attributed to a device: the two kernel parameters are host-wide, and the \
+             kernel log is matched by text. So a failure above may have come from the discrete \
+             card, which allocates from its own VRAM and is not sized by these parameters -- \
+             check which GPU the workload was running on before acting on this"
+                .to_owned(),
+        );
+    }
+
+    match (gttsize, pages_limit) {
+        (Some(mib), Some(pages)) => {
+            let needed = mib.saturating_mul(TTM_PAGES_PER_MIB);
+            if pages < needed {
+                score += 50;
+                evidence.push(format!(
+                    "amdgpu.gttsize={mib} (MiB) asks for {needed} pages of 4 KiB, but \
+                     ttm.pages_limit={pages} allows only {} MiB: the page limit is the one that \
+                     decides, so the aperture is capped at {} MiB whatever gttsize says",
+                    pages / TTM_PAGES_PER_MIB,
+                    pages / TTM_PAGES_PER_MIB,
+                ));
+            } else {
+                // Scores nothing, and says why rather than leaving the silence
+                // to be read as approval.
+                //
+                // This arm compares the two parameters against each other and
+                // nothing else. A consistent pair that is simply too small --
+                // `gttsize=2048` with a page limit that covers it, on a host
+                // with 128 GiB -- is a real cause of a model failing to load,
+                // and this check does not detect it. Scoring it would mean
+                // picking a threshold below which an aperture is "too small",
+                // and there is no honest one: a deliberately conservative
+                // aperture on a shared machine looks identical to a mistaken
+                // one, so the entry would fire on correctly configured hosts
+                // whose owners chose the figure. What it can do is say which
+                // question it answered, so a user who reads "they agree" does
+                // not take it for "the size is right".
+                //
+                // The size is not unexamined elsewhere: when something did
+                // fail -- an SVM line in the log, or the user's own symptom --
+                // this entry scores on that and prints the pair it would
+                // recommend for this host's memory, which is where a too-small
+                // aperture becomes visible as a comparison.
+                evidence.push(format!(
+                    "amdgpu.gttsize={mib} (MiB) and ttm.pages_limit={pages} agree: the page limit \
+                     covers the aperture. This compares the two parameters with each other only, \
+                     and does not judge whether {} GiB is enough for the model being loaded -- a \
+                     consistent pair that is simply too small is not something this check reports",
+                    mib / 1024,
+                ));
+            }
+        }
+        (Some(mib), None) => {
+            score += 25;
+            // Whichever of the two figures is smaller governs, as the
+            // `(Some, Some)` arm above states outright. So "TTM's default
+            // decides instead" is only true when that default is below the
+            // aperture asked for: a conservative `gttsize` under half of RAM
+            // governs itself, and naming TTM there would send the user to
+            // change the wrong thing. Stated as the bound it is.
+            evidence.push(format!(
+                "amdgpu.gttsize={mib} (MiB) is set but ttm.pages_limit is not, so TTM's default \
+                 of about half of the RAM the kernel reports as usable applies as well, and the \
+                 smaller of the two is what the aperture ends up being"
+            ));
+        }
+        (None, Some(pages)) => {
+            score += 25;
+            evidence.push(format!(
+                "ttm.pages_limit={pages} is set but amdgpu.gttsize is not, so the aperture is \
+                 whatever amdgpu defaults to and the page limit allows at most {} MiB",
+                pages / TTM_PAGES_PER_MIB,
+            ));
+        }
+        // No `if e.has_apu` guard: the entry returned above unless this host
+        // has one.
+        (None, None) => {
+            score += 15;
+            evidence.push(
+                "this machine has an integrated GPU and sets neither amdgpu.gttsize nor \
+                 ttm.pages_limit, so the memory it may be given is whatever the driver defaults \
+                 and the BIOS carve-out leave it"
+                    .to_owned(),
+            );
+        }
+    }
+
+    // The two bare parameter-name keywords are scored only once the paste has
+    // named a refused reservation; see `APU_UNIFIED_MEMORY_ANCHOR_PATTERN`.
+    // Dropping them from 25 to 20 covered only the consistent-pair host, whose
+    // structural score is 0. Every other host carries a non-zero one into this
+    // line -- 15 for an untouched APU, 25 for a single parameter -- and 40
+    // points of parameter names took each of those over the threshold on a
+    // machine with nothing wrong. The gate selects a subset of the table
+    // rather than refusing to score, so the weaker failure lines still surface
+    // as the sub-threshold evidence they are.
+    let anchored = symptom_matches(symptom, APU_UNIFIED_MEMORY_ANCHOR_PATTERN);
+    let (kw_score, kw_ev) = keyword_score(symptom, apu_unified_memory_keywords(anchored));
+    score += kw_score;
+    evidence.extend(kw_ev);
+
+    if score <= 0 {
+        return zero(APU_UNIFIED_MEMORY_FIX_ID, TITLE);
+    }
+
+    let recommended = e.system_ram_gib.and_then(recommended_limits);
+
+    // Three outcomes, not two. A host whose RAM is readable but too small for
+    // the share to be safe advice must not be handed the "could not be read"
+    // text, which would be false, nor a figure above the kernel's own ceiling.
+    //
+    // The third outcome edits nothing, so it owns its whole plan rather than
+    // sharing the GRUB tail: a plan that says no aperture is worth setting and
+    // then walks the user through setting one, asking for sudo and a reboot on
+    // the way, would contradict its own summary.
+    let (summary, commands, edits_grub) = match (recommended, e.system_ram_gib) {
+        // Guarded on `is_finite`: a reading that is not a measurement is not
+        // "a host too small to tune", and printing `NaN GiB of usable RAM`
+        // would be worse than the unknown-RAM plan below, which is what such a
+        // reading honestly deserves.
+        (None, Some(ram_gib)) if ram_gib.is_finite() => (
+            format!(
+                // One decimal, not none. `{:.0}` rounds, so a board with 8 GiB
+                // fitted that reports 7.6 GiB usable after the firmware
+                // carve-out was told it "reports only 8 GiB" -- a figure that
+                // is both wrong and, read against the 8 GiB floor named in the
+                // same breath, self-contradictory.
+                "This host reports only {ram_gib:.1} GiB of usable RAM, and no amdgpu.gttsize is \
+                 recommended for it. {}. Raising the aperture is \
+                 therefore not the fix here: run a smaller or more heavily quantised model, or \
+                 use a machine with more memory. The figure above is what the kernel reports as \
+                 usable, which is already net of the BIOS carve-out, so lowering the carve-out \
+                 in firmware gives some of it back.",
+                // Which of the two reasons applies is a property of the host,
+                // not of the floor: the forced-arithmetic reason is only true
+                // below the break-even, and claiming it across the whole band
+                // under the floor misstates why a 7 GiB host is declined.
+                no_recommendation_reason(ram_gib),
+            ),
+            vec![
+                "# Inspect the current cmdline:".to_owned(),
+                "cat /proc/cmdline".to_owned(),
+                "# Confirm the memory this host actually has to hand out:".to_owned(),
+                "free -g".to_owned(),
+                "# No amdgpu.gttsize or ttm.pages_limit figure is recommended on this".to_owned(),
+                "# host, so there is nothing to edit here. See the summary.".to_owned(),
+            ],
+            false,
+        ),
+        (recommended, _) => {
+            let mut commands = vec![
+                "# Inspect the current cmdline:".to_owned(),
+                "cat /proc/cmdline".to_owned(),
+                "# Edit /etc/default/grub and put BOTH parameters on".to_owned(),
+                "# GRUB_CMDLINE_LINUX_DEFAULT; ttm.pages_limit counts 4 KiB pages, so it"
+                    .to_owned(),
+                format!(
+                    "# must be at least {TTM_PAGES_PER_MIB} x the MiB figure in amdgpu.gttsize:"
+                ),
+            ];
+            let summary = if let Some((mib, pages)) = recommended {
+                commands.push(format!(
+                    "#   amdgpu.gttsize={mib} ttm.pages_limit={pages}   # {} GiB",
+                    mib / 1024
+                ));
+                format!(
+                    "Give the integrated GPU a {} GiB aperture by setting amdgpu.gttsize={mib} \
+                     together with ttm.pages_limit={pages}. Leave the BIOS carve-out alone \
+                     unless the notes below say otherwise. This means editing GRUB and \
+                     rebooting.",
+                    mib / 1024
+                )
+            } else {
+                commands.push("#   amdgpu.gttsize=<MiB> ttm.pages_limit=<MiB x 256>".to_owned());
+                commands.push(
+                    "# Usable RAM could not be read here, so size the pair yourself:".to_owned(),
+                );
+                commands.push("free -g".to_owned());
+                "Set amdgpu.gttsize and ttm.pages_limit as a consistent pair sized to the RAM \
+                 the kernel reports as usable (MemTotal, which is already net of the BIOS \
+                 carve-out). Leave the carve-out alone unless the notes below say otherwise. \
+                 This means editing GRUB and rebooting."
+                    .to_owned()
+            };
+            commands.extend([
+                "sudo $EDITOR /etc/default/grub".to_owned(),
+                "sudo update-grub                # Debian/Ubuntu".to_owned(),
+                "sudo grub2-mkconfig -o /boot/grub2/grub.cfg   # Fedora/RHEL".to_owned(),
+                "# Reboot for the change to take effect, then retry the model load.".to_owned(),
+            ]);
+            (summary, commands, true)
+        }
+    };
+
+    // `verify` and `notes` belong to the GRUB edit as much as `needs_sudo`
+    // does, so the branch that makes no edit does not inherit them. Built once
+    // below the match, the no-edit plan said "there is nothing to edit here"
+    // and then carried "the GTT aperture the commands above set ... is the
+    // figure to raise" (there is no such figure), "if the failure persists
+    // after this change" (no change was made), and a verify step grepping
+    // `/proc/cmdline` for exactly the two parameters it had just told the user
+    // not to set. fix-4 is the precedent for an empty `verify` on a plan with
+    // nothing to check.
+    let (verify, notes) = if edits_grub {
+        (
+            // Reads the parameters back off the live command line rather than
+            // reporting that the editor exited: the only thing that proves the
+            // change took is the kernel having been booted with it.
+            //
+            // Two greps joined by `&&`, not one `grep -o` with `\|`: the
+            // alternation exits 0 when EITHER parameter is present, so a user
+            // whose GRUB edit landed only one of them -- a typo, or a distro
+            // dropping a token -- was shown a check that passed. The plan
+            // tells them to set both, and `(Some, None)` / `(None, Some)` are
+            // conditions this very entry reports, so the verify has to mean
+            // both. `&&` is this project's convention for a multi-condition
+            // verify (`RENDER_GROUP_VERIFY`, fix-12).
+            //
+            // One constant, not a second copy: `fix-25` is print-only, so the
+            // automated "the two plans agree" gate skips it, and a fix applied
+            // to one copy only would pass the whole suite.
+            crate::fix::APU_UNIFIED_MEMORY_VERIFY.to_owned(),
+            // One list, not a second copy. These three notes carry no figure
+            // sized to this host, so there is no reason for the catalog recipe
+            // and this plan to word them differently -- and while they were two
+            // literals, nothing in the suite would have caught a correction
+            // that reached only one of them. See `APU_UNIFIED_MEMORY_NOTES`.
+            crate::fix::APU_UNIFIED_MEMORY_NOTES
+                .iter()
+                .map(|note| (*note).to_owned())
+                .collect(),
+        )
+    } else {
+        (
+            // Nothing was changed, so there is nothing to read back. An empty
+            // `verify` is rendered as absent rather than as a blank step.
+            String::new(),
+            vec![
+                "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look \
+                 for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. It is taken \
+                 from the operating system's RAM for as long as the machine is on, and the \
+                 host-memory ceiling an SVM reservation is checked against is worked out from the \
+                 RAM that is left. On a host with this little memory that makes it the one \
+                 setting worth touching: lowering it to the smallest value the board will boot \
+                 and drive the display with, commonly 512 MiB, returns the difference to the \
+                 ceiling. The carve-out is what the GPU reports as its own VRAM."
+                    .to_owned(),
+                "An SVM mapping failure in the kernel log is a reservation refused against the \
+                 host-memory ceiling, which the kernel works out from MemTotal -- the RAM it \
+                 reports as usable, already net of the BIOS carve-out -- and not from the RAM \
+                 installed on the board. No aperture figure moves that ceiling, which is why none \
+                 is offered here; what is left to look at is what else draws on host memory: a \
+                 model loaded by mmap, another process still holding KFD memory, or a BIOS \
+                 carve-out large enough to shrink the RAM the ceiling is derived from."
+                    .to_owned(),
+            ],
+        )
+    };
+
+    let fix = Fix {
+        summary,
+        commands,
+        // Both are properties of the GRUB edit, so neither is claimed by the
+        // plan that makes no edit.
+        needs_sudo: edits_grub,
+        needs_reboot: edits_grub,
+        fix_id: APU_UNIFIED_MEMORY_FIX_ID.to_owned(),
+        verify,
+        notes,
+        ..Fix::default()
+    };
+    finalize(APU_UNIFIED_MEMORY_FIX_ID, TITLE, score, evidence, fix)
 }
 
 #[cfg(test)]
@@ -2006,5 +2643,1106 @@ mod tests {
             .expect("unsupported kernel triple should be diagnosed");
         assert!(!fix.commands.join("\n").contains("rocm install sdk"));
         assert!(!fix.verify.contains("| head"), "{}", fix.verify);
+    }
+
+    // ── fix-25: unified memory GTT/TTM limits ──────────────────────
+
+    /// A Strix Halo-class APU with 128 GiB of RAM and nothing set.
+    fn apu_host() -> Examination {
+        let mut e = linux_base();
+        e.has_apu = true;
+        e.system_ram_gib = Some(128.0);
+        e.gpus = vec![Gpu {
+            gfx_target: "gfx1151".to_owned(),
+            is_amd: true,
+            is_apu: Some(true),
+            ..Gpu::default()
+        }];
+        e
+    }
+
+    /// The headline finding: the pair is set, and the page limit is the one
+    /// that decides.
+    ///
+    /// Asserted against the arithmetic rather than against a repeated literal:
+    /// 98304 MiB needs 25165824 pages, and 8388608 pages is only 32768 MiB.
+    /// The evidence has to name that capped figure, because "the parameters
+    /// are set" is exactly what the user already believes.
+    #[test]
+    fn an_inconsistent_gttsize_and_pages_limit_pair_is_named_as_the_cap() {
+        let mut e = apu_host();
+        e.amdgpu_gttsize_mib = Some(98_304);
+        e.ttm_pages_limit = Some(8_388_608);
+        let finding = check_25_apu_unified_memory(&e, "");
+        assert!(
+            finding.score >= MIN_SCORE_FOR_MATCH,
+            "an inconsistent pair must match on host state alone: {finding:?}"
+        );
+        let evidence = finding.evidence.join("\n");
+        assert!(
+            evidence.contains("capped at 32768 MiB"),
+            "the evidence must name the ceiling the page limit really imposes: {evidence}"
+        );
+        assert!(
+            evidence.contains("ttm.pages_limit=8388608")
+                && evidence.contains("amdgpu.gttsize=98304"),
+            "both parameters must be quoted as set: {evidence}"
+        );
+
+        // The same host with a pair that agrees is not told anything is wrong.
+        let mut consistent = apu_host();
+        consistent.amdgpu_gttsize_mib = Some(98_304);
+        consistent.ttm_pages_limit = Some(98_304 * TTM_PAGES_PER_MIB);
+        let ok = check_25_apu_unified_memory(&consistent, "");
+        assert_eq!(
+            ok.score, 0,
+            "a consistent pair with a clean log is not a finding: {ok:?}"
+        );
+    }
+
+    /// The recommendation is sized from usable RAM, and the two numbers it
+    /// prints are consistent with each other by construction.
+    #[test]
+    fn the_recommended_pair_is_sized_to_usable_ram_and_is_self_consistent() {
+        let mut e = apu_host();
+        e.amdgpu_gttsize_mib = Some(98_304);
+        e.ttm_pages_limit = Some(8_388_608);
+        let fix = check_25_apu_unified_memory(&e, "")
+            .fix
+            .expect("a matched finding carries a fix");
+        // Three quarters of 128 GiB is 96 GiB = 98304 MiB = 25165824 pages.
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.contains("amdgpu.gttsize=98304 ttm.pages_limit=25165824")),
+            "the plan must print the sized pair: {:?}",
+            fix.commands
+        );
+        assert!(fix.needs_sudo && fix.needs_reboot, "{fix:?}");
+        // The carve-out is firmware, so it is advice and not a command line.
+        assert!(
+            fix.notes
+                .iter()
+                .any(|n| n.contains("UMA Frame Buffer Size")),
+            "the BIOS carve-out belongs in the notes: {:?}",
+            fix.notes
+        );
+        assert!(
+            !fix.commands
+                .iter()
+                .any(|c| c.to_lowercase().contains("bios")),
+            "nothing about the carve-out may look like a command to run: {:?}",
+            fix.commands
+        );
+        // The verify step has to read the parameter back off the booted
+        // kernel, not report that an editor exited.
+        assert!(
+            fix.verify.contains("/proc/cmdline") && fix.verify.contains("gttsize"),
+            "verify must re-read the parameter: {}",
+            fix.verify
+        );
+
+        // A host whose RAM could not be read is told to size the pair itself
+        // rather than given a figure derived from nothing.
+        let mut unknown_ram = e;
+        unknown_ram.system_ram_gib = None;
+        let fix = check_25_apu_unified_memory(&unknown_ram, "")
+            .fix
+            .expect("a matched finding carries a fix");
+        assert!(
+            fix.commands.iter().any(|c| c.trim() == "free -g"),
+            "with no RAM figure the plan must show how to read it: {:?}",
+            fix.commands
+        );
+        assert!(
+            !fix.commands.iter().any(|c| c.contains("gttsize=98304")),
+            "no figure may be invented when RAM is unknown: {:?}",
+            fix.commands
+        );
+    }
+
+    /// The recommendation must never be the thing that trips the kernel limit
+    /// whose refusal prints `SVM mapping failed`.
+    ///
+    /// `amdgpu_amdkfd_gpuvm_init_mem_limits` caps host memory the KFD hands out
+    /// at `RAM - RAM/64 - 1.5 GiB`; this is the arithmetic that
+    /// [`RECOMMENDED_GTT_SHARE_OF_RAM`]'s doc comment claims, run over the RAM
+    /// sizes an APU actually ships with.
+    #[test]
+    fn the_recommended_pair_stays_under_the_kernels_own_memory_limit() {
+        for ram_gib in [8.0, 16.0, 32.0, 64.0, 96.0, 128.0, 256.0] {
+            let (mib, pages) = recommended_limits(ram_gib).expect("a usable RAM figure");
+            let kernel_limit_gib = ram_gib - ram_gib / 64.0 - 1.5;
+            assert!(
+                (mib / 1024) as f64 <= kernel_limit_gib,
+                "{ram_gib} GiB: recommending {} GiB exceeds the kernel's own \
+                 {kernel_limit_gib} GiB limit",
+                mib / 1024
+            );
+            assert_eq!(
+                pages,
+                mib * TTM_PAGES_PER_MIB,
+                "{ram_gib} GiB: the recommended pair must be consistent with itself"
+            );
+        }
+        // Figures that are not a measurement yield no recommendation at all.
+        for bad in [0.0, -1.0, f64::NAN, 0.5] {
+            assert_eq!(recommended_limits(bad), None, "{bad}");
+        }
+    }
+
+    /// The no-recommendation summary has to state the RAM it actually read,
+    /// and the reason that actually applies to this host.
+    ///
+    /// Two defects this pins. `{:.0}` rounded, so a board with 8 GiB fitted
+    /// reporting 7.6 GiB usable was told it "reports only 8 GiB" -- wrong, and
+    /// in flat contradiction with the 8 GiB floor named two sentences later.
+    /// And the forced-arithmetic reason was stated for the whole band below
+    /// the floor, while [`MIN_RAM_GIB_FOR_RECOMMENDATION`]'s own doc comment
+    /// says it holds only below
+    /// [`RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING`]; at 7 GiB the ceiling is
+    /// 5.39 GiB and the share 5.25, so the share does fit and the refusal is a
+    /// margin judgement, not arithmetic.
+    #[test]
+    fn the_no_recommendation_summary_prints_the_ram_read_and_the_reason_that_applies() {
+        // The phrase each band owns, which the other band must not use.
+        const FORCED: &str = "There is no arithmetic here that works";
+        const MARGIN: &str = "does fit under that";
+
+        fn summary_for(ram_gib: f64) -> String {
+            let mut e = apu_host();
+            e.system_ram_gib = Some(ram_gib);
+            e.dmesg_amdgpu_tail = vec![
+                "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                    .to_owned(),
+            ];
+            let finding = check_25_apu_unified_memory(&e, "");
+            assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
+            finding
+                .fix
+                .expect("a matched finding carries a fix")
+                .summary
+        }
+
+        // Below the break-even: forced, and the figures it quotes are this
+        // host's own.
+        for ram_gib in [2.0, 4.0, 6.0] {
+            let summary = summary_for(ram_gib);
+            assert!(
+                summary.contains(&format!("only {ram_gib:.1} GiB of usable RAM")),
+                "{ram_gib}: the summary must state the figure that was read: {summary}"
+            );
+            assert!(
+                summary.contains(FORCED) && !summary.contains(MARGIN),
+                "{ram_gib} GiB is below the break-even, so the refusal is forced arithmetic and \
+                 must be stated as such: {summary}"
+            );
+        }
+
+        // Between the break-even and the floor: a judgement, and it must not
+        // claim the arithmetic forbids what the arithmetic allows.
+        for ram_gib in [6.5, 7.0, 7.6, 7.9] {
+            let summary = summary_for(ram_gib);
+            assert!(
+                summary.contains(&format!("only {ram_gib:.1} GiB of usable RAM")),
+                "{ram_gib}: the summary must state the figure that was read: {summary}"
+            );
+            assert!(
+                summary.contains(MARGIN) && !summary.contains(FORCED),
+                "{ram_gib} GiB clears the break-even, so declining it is a margin judgement and \
+                 saying the arithmetic forbids it would be false: {summary}"
+            );
+        }
+
+        // The rounding defect, stated as itself: 7.6 is not 8, and the floor
+        // named in the same summary is 8.
+        let summary = summary_for(7.6);
+        assert!(
+            !summary.contains("only 8 GiB of usable RAM"),
+            "a 7.6 GiB reading must not be rounded up into the floor it sits below: {summary}"
+        );
+
+        // And the band split is driven off the derived break-even rather than
+        // a literal, so the two constants cannot silently diverge.
+        assert!(
+            (RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING - 6.4).abs() < 1e-9,
+            "0.75 R = R - R/64 - 1.5 solves to 6.4: {RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING}"
+        );
+        const {
+            assert!(
+                RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING < MIN_RAM_GIB_FOR_RECOMMENDATION,
+                "the margin band only exists because the floor sits above the break-even"
+            );
+        }
+    }
+
+    /// The two amdkfd SVM lines are different faults, and the log detector
+    /// has to tell them apart the way the paste table already does.
+    ///
+    /// `already allocated by SVM` is `pr_err` in `kfd_ioctl_alloc_memory_of_gpu`
+    /// reporting an address collision; `SVM mapping failed` is `pr_info` in
+    /// `svm_range_new` reporting a refused reservation. Scored as one, an APU
+    /// whose log held only the collision line reached a verdict on its own and
+    /// was told a reservation had been refused against its memory ceiling --
+    /// a cause it had no evidence for.
+    #[test]
+    fn a_collision_line_in_the_log_corroborates_but_does_not_convict() {
+        const COLLISION: &str =
+            "[ 1234.567890] amdgpu: Address: 0x7f0000000000 already allocated by SVM";
+        const REFUSAL: &str =
+            "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit";
+
+        // The collision line alone, on a host with nothing else wrong beyond
+        // having set neither parameter (15). 30 + 15 is under the threshold.
+        let mut e = apu_host();
+        e.dmesg_amdgpu_tail = vec![COLLISION.to_owned()];
+        let collision_only = check_25_apu_unified_memory(&e, "");
+        assert!(
+            collision_only.score < MIN_SCORE_FOR_MATCH,
+            "an address collision is corroboration, not a verdict: {collision_only:?}"
+        );
+        let evidence = collision_only.evidence.join("\n");
+        assert!(
+            evidence.contains(COLLISION) && evidence.contains("address collision"),
+            "the line is still evidence and must still be quoted and named: {evidence}"
+        );
+        assert!(
+            !evidence.contains("a reservation was refused"),
+            "nothing here shows a reservation was refused against the memory ceiling: {evidence}"
+        );
+
+        // The refusal line on the identical host does convict, and says why.
+        e.dmesg_amdgpu_tail = vec![REFUSAL.to_owned()];
+        let refusal = check_25_apu_unified_memory(&e, "");
+        assert!(
+            refusal.score >= MIN_SCORE_FOR_MATCH,
+            "the driver's own refusal is a cause: {refusal:?}"
+        );
+        assert!(
+            refusal.score > collision_only.score,
+            "the refusal must outweigh the collision, not merely match it: {} vs {}",
+            refusal.score,
+            collision_only.score
+        );
+        assert!(
+            refusal
+                .evidence
+                .join("\n")
+                .contains("a reservation was refused"),
+            "the causal sentence belongs to this line only: {:?}",
+            refusal.evidence
+        );
+
+        // A log holding both reports the stronger one rather than whichever
+        // the probe happened to keep first.
+        e.dmesg_amdgpu_tail = vec![COLLISION.to_owned(), REFUSAL.to_owned()];
+        let both = check_25_apu_unified_memory(&e, "");
+        assert_eq!(
+            both.score, refusal.score,
+            "with both lines present the refusal governs: {both:?}"
+        );
+    }
+
+    /// Below [`MIN_RAM_GIB_FOR_RECOMMENDATION`] there is no pair to recommend,
+    /// and the plan says so instead of inventing one.
+    ///
+    /// Three quarters of a small machine is above the kernel's own ceiling, so
+    /// the figure the old code produced was not merely generous but unusable:
+    /// a 4 GiB host was told to ask for a 3 GiB aperture when
+    /// `RAM - RAM/64 - 1.5 GiB` leaves it about 2.4 GiB, so the reboot would
+    /// have bought the user the same `SVM mapping failed` they came in with.
+    #[test]
+    fn a_host_too_small_to_tune_is_told_so_rather_than_given_a_figure() {
+        // Solving 0.75 * R = R - R/64 - 1.5 gives R = 6.4 exactly, so the
+        // rejections split into two kinds and the test keeps them apart rather
+        // than claiming one reason for both.
+        const BREAK_EVEN_GIB: f64 = 6.4;
+
+        // Below the break-even the floor is forced: three quarters really is
+        // more than the kernel will hand out, so any figure here would be
+        // refused by the very limit the user came in about.
+        for ram_gib in [2.0, 4.0, 6.0] {
+            assert_eq!(
+                recommended_limits(ram_gib),
+                None,
+                "{ram_gib} GiB is below the floor and must yield no pair"
+            );
+            let kernel_limit_gib = ram_gib - ram_gib / 64.0 - 1.5;
+            assert!(
+                ram_gib * RECOMMENDED_GTT_SHARE_OF_RAM > kernel_limit_gib,
+                "{ram_gib} GiB: below the break-even the share must genuinely exceed the \
+                 kernel's {kernel_limit_gib} GiB ceiling"
+            );
+        }
+
+        // Between the break-even and the floor the arithmetic would allow a
+        // figure, and the floor declines anyway. That is a judgement, not a
+        // derivation, so it is asserted as one: the headroom here is a fraction
+        // of a GiB against a ceiling the kernel recomputes from whatever RAM
+        // the carve-out and the rest of the system leave, and a recommendation
+        // that close to the limit would be advice to reboot into the same
+        // failure. Pinned so that moving the floor has to be deliberate.
+        for ram_gib in [BREAK_EVEN_GIB, 7.0, 7.9] {
+            assert_eq!(
+                recommended_limits(ram_gib),
+                None,
+                "{ram_gib} GiB is below the floor and must yield no pair"
+            );
+            let kernel_limit_gib = ram_gib - ram_gib / 64.0 - 1.5;
+            let share_gib = ram_gib * RECOMMENDED_GTT_SHARE_OF_RAM;
+            let headroom = kernel_limit_gib - share_gib;
+            assert!(
+                (0.0..1.0).contains(&headroom),
+                "{ram_gib} GiB: this band is rejected as margin, so the arithmetic must in fact \
+                 permit it but only barely -- headroom was {headroom} GiB"
+            );
+        }
+
+        // And it is a floor, not a ban: the first supported size still works.
+        assert!(recommended_limits(MIN_RAM_GIB_FOR_RECOMMENDATION).is_some());
+
+        // The entry still fires on such a host -- the SVM failure is real --
+        // but the plan it carries must not name an aperture.
+        let mut e = apu_host();
+        e.system_ram_gib = Some(4.0);
+        e.dmesg_amdgpu_tail = vec![
+            "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                .to_owned(),
+        ];
+        let finding = check_25_apu_unified_memory(&e, "");
+        assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
+        let fix = finding.fix.expect("a matched finding carries a fix");
+
+        assert!(
+            !fix.commands.iter().any(|c| c.contains("gttsize=3072"))
+                && !fix
+                    .commands
+                    .iter()
+                    .any(|c| c.contains("ttm.pages_limit=786432")),
+            "three quarters of 4 GiB is above this host's own ceiling and must not be \
+             recommended: {:?}",
+            fix.commands
+        );
+        // Nor may it be passed off as "RAM could not be read": it was read, and
+        // the answer was small.
+        assert!(
+            !fix.commands.iter().any(|c| c.contains("could not be read")),
+            "the RAM was read here, so the unknown-RAM plan must not be used: {:?}",
+            fix.commands
+        );
+        assert!(
+            fix.summary.contains("4.0 GiB of usable RAM")
+                && fix.summary.contains("no amdgpu.gttsize is recommended"),
+            "the plan has to say why it recommends nothing: {}",
+            fix.summary
+        );
+        // A plan that edits nothing must not ask for the things an edit needs,
+        // nor walk the user through making one.
+        assert!(
+            !fix.needs_sudo && !fix.needs_reboot,
+            "nothing is being changed, so neither sudo nor a reboot is required: {fix:?}"
+        );
+        assert!(
+            !fix.commands
+                .iter()
+                .any(|c| c.contains("update-grub") || c.contains("$EDITOR")),
+            "the summary says there is nothing to edit, so the commands must not edit: {:?}",
+            fix.commands
+        );
+    }
+
+    /// The plan that edits nothing carries no verify step and no note that
+    /// describes an edit.
+    ///
+    /// `notes` and `verify` used to be built once below the three-way match,
+    /// for all three outcomes alike, so the branch whose own commands say
+    /// "there is nothing to edit here" went on to describe the edit: a note
+    /// reading "the GTT aperture the commands above set ... is the figure to
+    /// raise for a larger model", when the commands above set no figure; a
+    /// note reading "if the failure persists after this change", when no
+    /// change was made; and a verify step grepping `/proc/cmdline` for exactly
+    /// the two parameters the plan had just told the user not to set.
+    ///
+    /// The edit-GRUB branch is driven in the same test, because the property
+    /// is a difference between the two and asserting it on one side only would
+    /// pass on a plan that carried nothing anywhere.
+    #[test]
+    fn the_no_edit_plan_carries_no_verify_and_no_note_about_an_edit() {
+        // Phrases that are true only of a plan that changes something. Written
+        // out rather than derived from the notes under test: a check that
+        // pulled its needles out of the same strings it inspects passes
+        // whatever those strings say.
+        const DESCRIBES_AN_EDIT: &[&str] = &[
+            "the commands above set",
+            "persists after this change",
+            "the figure to raise for a larger model",
+        ];
+
+        fn plan_for(ram_gib: f64) -> Fix {
+            let mut e = apu_host();
+            e.system_ram_gib = Some(ram_gib);
+            e.dmesg_amdgpu_tail = vec![
+                "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                    .to_owned(),
+            ];
+            let finding = check_25_apu_unified_memory(&e, "");
+            assert!(
+                finding.score >= MIN_SCORE_FOR_MATCH,
+                "{ram_gib}: {finding:?}"
+            );
+            finding.fix.expect("a matched finding carries a fix")
+        }
+
+        // 4 GiB: below the floor, so no figure is offered and nothing is
+        // edited.
+        let no_edit = plan_for(4.0);
+        assert!(
+            no_edit.verify.is_empty(),
+            "nothing was changed, so there is nothing to read back: {}",
+            no_edit.verify
+        );
+        for note in &no_edit.notes {
+            for phrase in DESCRIBES_AN_EDIT {
+                assert!(
+                    !note.contains(phrase),
+                    "the no-edit plan's notes describe an edit it did not make (`{phrase}`): \
+                     {note}"
+                );
+            }
+        }
+        // It is not left with nothing to say, though: the carve-out is the one
+        // lever such a host still has, and the summary points at it.
+        assert!(
+            no_edit
+                .notes
+                .iter()
+                .any(|n| n.contains("UMA Frame Buffer Size")),
+            "the carve-out is still the advice worth giving here: {:?}",
+            no_edit.notes
+        );
+
+        // 128 GiB: a figure is offered, GRUB is edited, and both the verify
+        // step and the edit-describing notes belong.
+        let edits = plan_for(128.0);
+        assert_eq!(
+            edits.verify,
+            crate::fix::APU_UNIFIED_MEMORY_VERIFY,
+            "the editing plan has to tell the user how to check the edit took"
+        );
+        assert!(
+            edits
+                .notes
+                .iter()
+                .any(|n| n.contains("the figure to raise for a larger model")),
+            "the editing plan keeps the note about the figure it set: {:?}",
+            edits.notes
+        );
+    }
+
+    /// fix-25's verify line must mean BOTH parameters, run in `/bin/sh`
+    /// against a planted command line.
+    ///
+    /// It was one `grep -o` with a `\|` alternation, which exits 0 when
+    /// **either** parameter is present. A user whose GRUB edit landed only
+    /// `amdgpu.gttsize` -- a typo, a distro dropping the other token -- ran
+    /// the plan's own check after rebooting and was shown a clean result, with
+    /// nothing distinguishing the one line it printed from the two they were
+    /// told to expect. "Only one of the pair is set" is a fault this very
+    /// entry reports in its `(Some, None)` and `(None, Some)` arms.
+    ///
+    /// Run rather than read: the defect is the exit status of a shell
+    /// pipeline, which an assertion about the string could only restate.
+    /// `/proc/cmdline` is substituted for a temporary file so the line under
+    /// test is otherwise the shipped one, character for character.
+    #[cfg(unix)]
+    #[test]
+    fn the_apu_verify_line_passes_only_when_both_parameters_are_set() {
+        fn exits_zero(cmdline: &str) -> (bool, String) {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let planted = dir.path().join("cmdline");
+            std::fs::write(&planted, format!("{cmdline}\n")).expect("the cmdline is planted");
+            let line = crate::fix::APU_UNIFIED_MEMORY_VERIFY
+                .replace("/proc/cmdline", &planted.display().to_string());
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&line)
+                .output()
+                .expect("/bin/sh runs");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        }
+
+        let (ok, printed) = exits_zero(
+            "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 ro amdgpu.gttsize=24576 \
+             ttm.pages_limit=6291456",
+        );
+        assert!(ok, "both parameters set must pass: {printed}");
+        assert!(
+            printed.contains("amdgpu.gttsize=24576") && printed.contains("ttm.pages_limit=6291456"),
+            "the check prints the figures for the user to read back: {printed}"
+        );
+
+        // The out-of-tree amdgpu-dkms spelling is the same pass.
+        let (ok, printed) =
+            exits_zero("BOOT_IMAGE=/vmlinuz amdgpu.gttsize=24576 amdttm.pages_limit=6291456");
+        assert!(ok, "amdttm.pages_limit is the same parameter: {printed}");
+
+        // Either one alone is the case that used to pass and must not.
+        let (ok, printed) = exits_zero("BOOT_IMAGE=/vmlinuz root=/dev/sda1 amdgpu.gttsize=24576");
+        assert!(
+            !ok,
+            "only amdgpu.gttsize took, so the check must fail rather than report success: \
+             {printed}"
+        );
+        let (ok, printed) =
+            exits_zero("BOOT_IMAGE=/vmlinuz root=/dev/sda1 ttm.pages_limit=6291456");
+        assert!(!ok, "only ttm.pages_limit took: {printed}");
+        let (ok, _) = exits_zero("BOOT_IMAGE=/vmlinuz root=/dev/sda1 quiet splash");
+        assert!(!ok, "neither parameter set must fail");
+    }
+
+    /// The diagnose-side plan and the `rocm fix` recipe check the same thing.
+    ///
+    /// `fix-25` is print-only, so `acting_fix_ids()` does not see it and the
+    /// automated "two copies must agree" gate never looks at it; its
+    /// `commands` legitimately differ by host RAM, so it is correctly absent
+    /// from `SAME_PLAN_IDS` too. `verify` is the one part of the plan that is
+    /// host-independent, and without this a fix applied to one copy only would
+    /// pass the whole suite.
+    #[test]
+    fn the_apu_unified_memory_verify_matches_the_catalog_copy() {
+        let (catalog_verify, _, _) =
+            crate::fix::recipe_verify_notes_and_run_commands(APU_UNIFIED_MEMORY_FIX_ID)
+                .expect("fix-25-apu-unified-memory is in the recipe catalog");
+        let mut e = apu_host();
+        e.amdgpu_gttsize_mib = Some(98_304);
+        e.ttm_pages_limit = Some(8_388_608);
+        let fix = check_25_apu_unified_memory(&e, "")
+            .fix
+            .expect("an inconsistent pair builds a Fix");
+        assert_eq!(
+            fix.verify, catalog_verify,
+            "the verify line for fix-25-apu-unified-memory diverged between `diagnose` and \
+             `rocm fix`"
+        );
+    }
+
+    /// A paste that names only the two parameters cannot diagnose an
+    /// untouched machine, whatever its structural score.
+    ///
+    /// The sibling `a_cmdline_paste_alone_cannot_reach_the_threshold_by_summing`
+    /// drives the one host where the structural score is 0 -- a consistent
+    /// pair -- so lowering the two parameter-name weights from 25 to 20 was
+    /// enough to make it pass while leaving every other host exposed. An
+    /// integrated GPU with neither parameter set is the commonest real state
+    /// and scores 15 before the keyword table is consulted, so the same paste
+    /// reached 15 + 20 + 20 = 55 there and handed a healthy machine the
+    /// GRUB-editing, reboot-requiring plan.
+    #[test]
+    fn an_untuned_apu_given_only_the_parameter_names_is_not_diagnosed() {
+        // Neither parameter set, nothing in the log: the `(None, None)` arm
+        // and nothing else.
+        let untuned = apu_host();
+        // Exactly what a user researching the problem pastes: the entry's own
+        // advice, or a forum post, naming both parameters and no failure.
+        let names_only = "I read that I should set amdgpu.gttsize and ttm.pages_limit -- \
+                          is that right for this box?";
+        let finding = check_25_apu_unified_memory(&untuned, names_only);
+        // The literal is the `(None, None)` arm's own weight, written out
+        // rather than read back from the arm, so that moving either the arm or
+        // the keyword weights has to fail here instead of staying in sync with
+        // itself.
+        assert_eq!(
+            finding.score, 15,
+            "the parameter names must add nothing to a paste that reports no failure: {finding:?}"
+        );
+        assert!(
+            finding.score < MIN_SCORE_FOR_MATCH,
+            "an untouched machine whose owner typed the parameter names must not be diagnosed: \
+             {finding:?}"
+        );
+
+        // The single-parameter arms carry 25, so they were over the line too.
+        let mut one_set = apu_host();
+        one_set.amdgpu_gttsize_mib = Some(24_576);
+        assert!(
+            check_25_apu_unified_memory(&one_set, names_only).score < MIN_SCORE_FOR_MATCH,
+            "25 + 40 cleared the threshold on a host whose paste reports no failure either"
+        );
+
+        // And the anchor opens: the same paste beside a real refusal still
+        // counts the parameter names, so the fix withholds rather than deletes
+        // them. One failure phrase, not two -- `keyword_score` keeps the top
+        // two hits, so a paste naming both refusal lines would fill both slots
+        // itself and prove nothing about the parameter names.
+        let with_failure = format!("{names_only}\namdgpu: SVM mapping failed");
+        let matched = check_25_apu_unified_memory(&untuned, &with_failure);
+        assert!(
+            matched.score >= MIN_SCORE_FOR_MATCH,
+            "a real refusal still matches: {matched:?}"
+        );
+        assert!(
+            matched
+                .evidence
+                .iter()
+                .any(|line| line.contains("kernel parameter")),
+            "behind the anchor the parameter names are still scored as corroboration: {:?}",
+            matched.evidence
+        );
+
+        // The collision line is not an anchor. It is corroboration in the
+        // keyword table and in `svm_evidence` alike, so letting it admit 20
+        // more points would make it proof after all.
+        let collision = format!("{names_only}\namdgpu: Address: 0x7f00 already allocated by SVM");
+        assert!(
+            check_25_apu_unified_memory(&untuned, &collision).score < MIN_SCORE_FOR_MATCH,
+            "an address collision plus the parameter names is not a refused reservation"
+        );
+    }
+
+    /// A consistent pair that is simply too small scores nothing, and the
+    /// entry says which question it answered rather than letting "they agree"
+    /// be read as "the size is right".
+    ///
+    /// See the `(Some, Some)` arm for why this is stated rather than scored:
+    /// there is no honest threshold separating a deliberately conservative
+    /// aperture from a mistaken one, so scoring it would fire on correctly
+    /// configured hosts.
+    #[test]
+    fn a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so() {
+        // 2 GiB of aperture on a 128 GiB machine, and the page limit covers it
+        // exactly. Nothing here is inconsistent, so nothing is reported.
+        let mut e = apu_host();
+        e.amdgpu_gttsize_mib = Some(2048);
+        e.ttm_pages_limit = Some(2048 * TTM_PAGES_PER_MIB);
+        let quiet = check_25_apu_unified_memory(&e, "");
+        assert_eq!(
+            quiet.score, 0,
+            "a self-consistent pair must not fire on its own: {quiet:?}"
+        );
+
+        // When something else does bring the entry up, the evidence has to
+        // carry the limit in its own words rather than imply approval.
+        e.dmesg_amdgpu_tail = vec![
+            "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                .to_owned(),
+        ];
+        let finding = check_25_apu_unified_memory(&e, "");
+        assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
+        let agreed = finding
+            .evidence
+            .iter()
+            .find(|line| line.contains("the page limit covers the aperture"))
+            .unwrap_or_else(|| panic!("the consistent-pair line is missing: {finding:?}"));
+        assert!(
+            agreed.contains("does not judge whether 2 GiB is enough"),
+            "the line must name the size it declined to judge: {agreed}"
+        );
+        assert!(
+            agreed.contains("not something this check reports"),
+            "the line must say a too-small consistent pair is out of scope: {agreed}"
+        );
+    }
+
+    /// The SVM failure reaches the report, and its absence is reported as
+    /// "not in the window that was read" rather than as "it never happened".
+    #[test]
+    fn an_svm_mapping_failure_is_reported_and_its_absence_is_qualified() {
+        let mut e = apu_host();
+        e.dmesg_amdgpu_tail = vec![
+            "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                .to_owned(),
+        ];
+        let finding = check_25_apu_unified_memory(&e, "");
+        assert!(
+            finding.score >= MIN_SCORE_FOR_MATCH,
+            "the kernel's own SVM failure is enough on its own: {finding:?}"
+        );
+        assert!(
+            finding
+                .evidence
+                .iter()
+                .any(|line| line.contains("SVM mapping failed, exceeds resident system memory")),
+            "the matched kernel line must be quoted: {:?}",
+            finding.evidence
+        );
+
+        // This line alone clears the match threshold, so it alone can carry a
+        // plan that rewrites the aperture -- while the ceiling the reservation
+        // was refused against is derived from the RAM the kernel reports as
+        // usable, not from
+        // `amdgpu.gttsize`. The evidence therefore has to say that the
+        // connection is not shown, and name the other things that are refused
+        // the same way, or the report asserts a cause it cannot support.
+        let svm = finding
+            .evidence
+            .iter()
+            .find(|line| line.contains("SVM mapping failure"))
+            .expect("the SVM verdict is always stated");
+        assert!(
+            svm.contains("does not on its own show"),
+            "the attribution to the aperture parameters must be qualified: {svm}"
+        );
+        for other in ["mmap", "holding KFD memory", "BIOS carve-out"] {
+            assert!(
+                svm.contains(other),
+                "the other causes that are refused the same way must be named ({other}): {svm}"
+            );
+        }
+        let notes = &finding.fix.as_ref().expect("a fix").notes;
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("Raising the aperture does not move that ceiling")),
+            "the plan must say what to look at when it does not clear the failure: {notes:?}"
+        );
+
+        // Without it, the finding says where it looked and does not claim the
+        // machine never failed.
+        let mut clean = apu_host();
+        clean.amdgpu_gttsize_mib = Some(98_304);
+        clean.ttm_pages_limit = Some(8_388_608);
+        let qualified = check_25_apu_unified_memory(&clean, "");
+        let window = qualified
+            .evidence
+            .iter()
+            .find(|line| line.contains("SVM mapping failure"))
+            .expect("the log verdict is always stated");
+        assert!(
+            window.contains("recent kernel log")
+                && window.contains(&crate::examine::DMESG_LINES_SCANNED.to_string())
+                && window.contains("would not be seen here"),
+            "the absence has to be bounded by the window that was read: {window}"
+        );
+    }
+
+    /// A host with no integrated GPU, neither parameter set and a clean log is
+    /// not given unified-memory advice at all, and this entry never fires off
+    /// bare-metal Linux.
+    #[test]
+    fn an_ordinary_discrete_linux_host_is_told_nothing_about_unified_memory() {
+        let mut e = linux_base();
+        e.has_discrete_amd = true;
+        e.system_ram_gib = Some(64.0);
+        assert_eq!(check_25_apu_unified_memory(&e, "").score, 0);
+
+        let report = diagnose(&e, "");
+        assert!(
+            report
+                .matched
+                .iter()
+                .all(|d| d.id != crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID),
+            "{:?}",
+            report.matched.iter().map(|d| &d.id).collect::<Vec<_>>()
+        );
+
+        // The same facts on WSL2 reach no unified-memory entry either: the
+        // distro's own kernel command line does not govern a /dev/dxg GPU.
+        let mut wsl = crate::diagnose::test_support::wsl_base();
+        wsl.has_apu = true;
+        wsl.amdgpu_gttsize_mib = Some(98_304);
+        wsl.ttm_pages_limit = Some(8_388_608);
+        let report = diagnose(&wsl, "");
+        assert!(
+            report
+                .matched
+                .iter()
+                .all(|d| d.id != crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID),
+            "{:?}",
+            report.matched.iter().map(|d| &d.id).collect::<Vec<_>>()
+        );
+    }
+
+    /// A paste that only names the two parameters is not a fault report.
+    ///
+    /// `keyword_score` keeps the top two weights and sums them, so two entries
+    /// at 25 reach `MIN_SCORE_FOR_MATCH` exactly. Both of these match the
+    /// output of `cat /proc/cmdline` -- the first command this entry's own plan
+    /// tells the user to run -- so a healthy machine whose owner pasted it
+    /// matched and was handed the GRUB-editing remediation. The same defect
+    /// `KEYWORDS_VLLM_EXTENSION_LOAD` was fixed for, and the same test shape.
+    ///
+    /// This drives the one host where the structural score is 0, so lowering
+    /// the weights to 20 was enough to make it pass. It was not enough for any
+    /// other host, which is why the two entries now also sit behind
+    /// `APU_UNIFIED_MEMORY_ANCHOR_PATTERN` and why
+    /// `an_untuned_apu_given_only_the_parameter_names_is_not_diagnosed` exists
+    /// beside this one.
+    #[test]
+    fn a_cmdline_paste_alone_cannot_reach_the_threshold_by_summing() {
+        let mut healthy = apu_host();
+        // Consistent pair and a clean log: the structural arms contribute 0, so
+        // whatever is left is the keyword table on its own.
+        healthy.amdgpu_gttsize_mib = Some(98_304);
+        healthy.ttm_pages_limit = Some(25_165_824);
+        let cmdline = "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 ro quiet splash \
+                       amdgpu.gttsize=98304 ttm.pages_limit=25165824";
+        let finding = check_25_apu_unified_memory(&healthy, cmdline);
+        assert!(
+            finding.score < MIN_SCORE_FOR_MATCH,
+            "a cmdline paste from a healthy machine must not reach a verdict: {finding:?}"
+        );
+        // Beside something that names an actual failure it still carries.
+        let with_failure = format!(
+            "{cmdline}\namdgpu: SVM mapping failed, exceeds resident \
+             system memory limit"
+        );
+        assert!(
+            check_25_apu_unified_memory(&healthy, &with_failure).score >= MIN_SCORE_FOR_MATCH,
+            "the parameters must still add to a real failure report"
+        );
+    }
+
+    /// Each single-parameter arm, on the host it exists for.
+    ///
+    /// Both were driven only by the discrete-host test, which exists to prove
+    /// they score 0 there -- so neither arm's score or wording was pinned on an
+    /// APU. Driving `(Some, None)` with a `gttsize` below half of usable RAM
+    /// is what shows the message had to change: TTM's default does not "decide
+    /// instead" there, because the smaller of the two figures governs and that
+    /// is `gttsize` itself.
+    #[test]
+    fn each_single_parameter_arm_is_pinned_on_the_apu_it_is_for() {
+        // 128 GiB usable RAM, so TTM's default is about 64 GiB; this asks for 32.
+        let mut gttsize_only = apu_host();
+        gttsize_only.amdgpu_gttsize_mib = Some(32_768);
+        let finding = check_25_apu_unified_memory(&gttsize_only, "");
+        assert_eq!(finding.score, 25, "{finding:?}");
+        let evidence = finding
+            .evidence
+            .iter()
+            .find(|line| line.contains("amdgpu.gttsize=32768"))
+            .expect("the arm states what it found");
+        assert!(
+            evidence.contains("the smaller of the two is what the aperture ends up being"),
+            "a gttsize under half of RAM governs itself, so TTM must not be named as deciding: \
+             {evidence}"
+        );
+
+        let mut pages_only = apu_host();
+        pages_only.ttm_pages_limit = Some(8_388_608);
+        let finding = check_25_apu_unified_memory(&pages_only, "");
+        assert_eq!(finding.score, 25, "{finding:?}");
+        assert!(
+            finding
+                .evidence
+                .iter()
+                .any(|line| line.contains("allows at most 32768 MiB")),
+            "the arm has to convert the page limit it found: {:?}",
+            finding.evidence
+        );
+    }
+
+    /// The parameters on a machine with no integrated GPU say nothing about it.
+    ///
+    /// A discrete card allocates from its own VRAM, so `amdgpu.gttsize` and
+    /// `ttm.pages_limit` left on such a host's cmdline -- copied from another
+    /// machine, or outliving the APU they were set for -- are not a fault of
+    /// its, and an SVM reservation that failed there failed for another reason.
+    /// The sibling above only exercises the host that set *neither*, which the
+    /// early return covered on its own; this drives each of the other three
+    /// `(gttsize, pages_limit)` arms, which scored on any host and handed a
+    /// discrete machine a plan to resize an aperture it does not use.
+    #[test]
+    fn a_discrete_host_carrying_the_parameters_is_not_given_an_apu_plan() {
+        let discrete = |gttsize, pages_limit| {
+            let mut e = linux_base();
+            e.has_discrete_amd = true;
+            e.has_apu = false;
+            e.system_ram_gib = Some(64.0);
+            e.amdgpu_gttsize_mib = gttsize;
+            e.ttm_pages_limit = pages_limit;
+            // The log an APU would be scored 50 for.
+            e.dmesg_amdgpu_tail = vec![
+                "amdgpu: svm_range_new: failed to reserve memory, already allocated by svm"
+                    .to_owned(),
+            ];
+            e
+        };
+        // Inconsistent pair, gttsize alone, pages_limit alone: every arm that
+        // used to score without asking whose GPU it was.
+        for (gttsize, pages_limit) in [
+            (Some(98_304), Some(1_048_576)),
+            (Some(98_304), None),
+            (None, Some(1_048_576)),
+        ] {
+            let e = discrete(gttsize, pages_limit);
+            let diagnosis = check_25_apu_unified_memory(&e, "");
+            assert_eq!(
+                diagnosis.score, 0,
+                "{gttsize:?}/{pages_limit:?}: {diagnosis:?}"
+            );
+            let report = diagnose(&e, "");
+            assert!(
+                report
+                    .matched
+                    .iter()
+                    .all(|d| d.id != crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID),
+                "{gttsize:?}/{pages_limit:?}: {:?}",
+                report.matched.iter().map(|d| &d.id).collect::<Vec<_>>()
+            );
+        }
+        // The same inconsistent pair on an APU is the fault this entry exists
+        // for, so the gate above is scoping and not a blanket silence.
+        let mut apu = discrete(Some(98_304), Some(1_048_576));
+        apu.has_apu = true;
+        apu.has_discrete_amd = false;
+        assert!(
+            check_25_apu_unified_memory(&apu, "").score > 0,
+            "the gate must not silence the host this entry is for"
+        );
+    }
+
+    /// An APU that has set neither parameter is advised, but only advised: the
+    /// entry stays below the match threshold on that alone, because a default
+    /// aperture is a tuning opportunity, not a fault.
+    #[test]
+    fn an_untuned_apu_is_advised_without_being_told_it_is_broken() {
+        let finding = check_25_apu_unified_memory(&apu_host(), "");
+        assert!(
+            finding.score > 0 && finding.score < MIN_SCORE_FOR_MATCH,
+            "an untuned APU is advice, not a diagnosis: {finding:?}"
+        );
+        // The user's own paste of the kernel line is what turns it into one.
+        let matched = check_25_apu_unified_memory(
+            &apu_host(),
+            "amdgpu: SVM mapping failed, exceeds resident system memory limit",
+        );
+        assert!(
+            matched.score >= MIN_SCORE_FOR_MATCH,
+            "the pasted kernel line must carry it over the threshold: {matched:?}"
+        );
+    }
+
+    /// A kernel log nobody could read must not be reported as a kernel log that
+    /// was read and held no failure.
+    ///
+    /// `kernel.dmesg_restrict=1` is the Debian/Ubuntu/Fedora default, so an
+    /// unprivileged run meets this constantly: both readers refuse, the probe
+    /// sets `kernel_log_unreadable`, and `dmesg_amdgpu_tail` is empty --
+    /// exactly as it is on a healthy host whose log was read. That flag is the
+    /// only thing that tells them apart.
+    ///
+    /// The literals are the point. Both sentences are spelled out here rather
+    /// than built from the constants they come from, because a test that
+    /// formats its expectation out of the thing it is pinning passes for every
+    /// wording of it, including one that quietly goes back to claiming the
+    /// window was scanned.
+    #[test]
+    fn an_unreadable_kernel_log_is_not_reported_as_a_log_with_no_failure() {
+        let scanned = check_25_apu_unified_memory(&apu_host(), "");
+        let scanned_evidence = scanned.evidence.join("\n");
+        assert!(
+            scanned_evidence.contains("no SVM mapping failure in the recent kernel log"),
+            "a log that was read and held nothing says so: {scanned_evidence}"
+        );
+
+        let mut restricted = apu_host();
+        restricted.kernel_log_unreadable = true;
+        let unread = check_25_apu_unified_memory(&restricted, "");
+        let unread_evidence = unread.evidence.join("\n");
+        assert!(
+            unread_evidence.contains("the recent kernel log could not be read"),
+            "an unreadable log must say so: {unread_evidence}"
+        );
+        assert!(
+            unread_evidence.contains("kernel.dmesg_restrict=1"),
+            "and must name the usual reason, so the user can act on it: {unread_evidence}"
+        );
+        assert!(
+            unread_evidence.contains("container"),
+            "a container is refused the log even as root, so sudo alone is wrong advice there: \
+             {unread_evidence}"
+        );
+        assert!(
+            !unread_evidence.contains("no SVM mapping failure in the recent kernel log"),
+            "it must not ALSO claim the window was scanned: {unread_evidence}"
+        );
+        // Evidence only: an unread log is the absence of evidence, so it must
+        // not move the verdict in either direction.
+        assert_eq!(
+            unread.score, scanned.score,
+            "an unreadable log scores the same as a clean one; only the wording differs"
+        );
+    }
+
+    /// A machine that pairs an integrated GPU with a discrete AMD card is told
+    /// that nothing read here is attributed to a device.
+    ///
+    /// `has_apu` and `has_discrete_amd` are independent scans, so both are true
+    /// on such a host; the cmdline parameters are host-wide and the kernel log
+    /// is matched by text, so the same `SVM mapping failed` line could have come
+    /// from the discrete card. The entry still runs -- suppressing it would
+    /// silence the machines where the APU's aperture really is the problem --
+    /// but it must disclose that it cannot tell the two apart.
+    #[test]
+    fn a_host_with_both_an_apu_and_a_discrete_card_is_told_the_evidence_is_not_per_device() {
+        let mut mixed = apu_host();
+        mixed.has_discrete_amd = true;
+        mixed.gpus.push(Gpu {
+            gfx_target: "gfx1100".to_owned(),
+            is_amd: true,
+            is_apu: Some(false),
+            ..Gpu::default()
+        });
+        mixed.dmesg_amdgpu_tail =
+            vec!["amdgpu: SVM mapping failed, exceeds resident system memory limit".to_owned()];
+        let finding = check_25_apu_unified_memory(&mixed, "");
+        let evidence = finding.evidence.join("\n");
+        assert!(
+            evidence.contains("discrete AMD GPU as well as an integrated one"),
+            "a mixed host must be told the evidence is not per-device: {evidence}"
+        );
+        assert!(
+            evidence.contains("may have come from the discrete card"),
+            "and what that means for this finding: {evidence}"
+        );
+
+        // The disclosure is for mixed hosts only: an APU-only host has nothing
+        // to disambiguate and must not be handed a caveat about a card it does
+        // not have.
+        let alone = check_25_apu_unified_memory(&apu_host(), "");
+        assert!(
+            !alone
+                .evidence
+                .join("\n")
+                .contains("discrete AMD GPU as well"),
+            "an APU-only host gets no discrete-card caveat: {:?}",
+            alone.evidence
+        );
+    }
+
+    /// The three host-independent notes are one list, read by both the plan this
+    /// module builds and the `rocm fix` recipe.
+    ///
+    /// Not an `assert_eq!` between two literals: the two call sites now read the
+    /// same constant, so the equality is structural. What this pins is that they
+    /// still do -- that neither side has been re-inlined, which is the only way
+    /// they could drift again.
+    #[test]
+    fn the_apu_unified_memory_notes_are_shared_with_the_catalog_copy() {
+        let mut e = apu_host();
+        e.amdgpu_gttsize_mib = Some(98_304);
+        e.ttm_pages_limit = Some(8_388_608);
+        let fix = check_25_apu_unified_memory(&e, "")
+            .fix
+            .expect("an inconsistent pair produces a plan");
+        assert_eq!(
+            fix.notes,
+            crate::fix::APU_UNIFIED_MEMORY_NOTES
+                .iter()
+                .map(|note| (*note).to_owned())
+                .collect::<Vec<_>>(),
+            "the GRUB plan's notes must be the shared list, not a second copy"
+        );
+        let catalog = crate::fix::recipe_verify_notes_and_run_commands(APU_UNIFIED_MEMORY_FIX_ID)
+            .expect("fix-25-apu-unified-memory is in the recipe catalog");
+        assert_eq!(
+            catalog.1,
+            crate::fix::APU_UNIFIED_MEMORY_NOTES,
+            "the catalog recipe reads the same list as the diagnose-side plan"
+        );
     }
 }

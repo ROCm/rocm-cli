@@ -1240,9 +1240,11 @@ file, the workspace root manifest, `clippy.toml`, CI config, or a doc an xtask t
 directory adds `xtask`, which holds the proptest seed guard and which no other
 crate depends on. The selection is then widened by the files tests read from outside their crate
 (`CROSS_CRATE_READS`, described under [Pre-push hook scope](#pre-push-hook-scope)):
-any Rust file adds `xtask`, and `README.md`, `docs/` and `skills/` add `rocm` and
-`xtask`, so a pull request that edits only a doc still runs the tests that read
-it. On `main` and in the merge queue the full workspace always runs.
+any Rust file adds `xtask`, `docs/` and `skills/` add `rocm` and `xtask`, and
+`README.md` adds `rocm`, `rocm-core` and `xtask` (`rocm-core` holds the
+quantization cap the README prints), so a pull request that edits only a doc
+still runs the tests that read it. On `main` and in the merge queue the full
+workspace always runs.
 
 Before any of that, the `changes` job decides which jobs run at all. It sorts
 the changed files into path categories (`rust`, `heavy`, `lint`, `tpn`, `docs`,
@@ -1275,9 +1277,12 @@ pushed (`PRE_COMMIT_FROM_REF..PRE_COMMIT_TO_REF`, the commits the remote does no
 
 The directory-based selection cannot see a crate's tests reading a file from outside the crate,
 so the selection is widened, in the hook and in CI's `test` job alike: any Rust file also selects
-`xtask` (its contract tests scan every source file), `README.md`, `docs/` and `skills/` also select
+`xtask` (its contract tests scan every source file), `docs/` and `skills/` also select
 `rocm` and `xtask` (the advised-commands test reads them and `rocm` compiles in the assistant
-skill), `skills/rocm-doctor/` also selects `e2e-cucumber` (its `skill_reference` test parses the
+skill), `README.md` also selects those two and `rocm-core`
+(`the_readme_spells_the_probe_cap_as_the_constant_sets_it` holds the README's
+quantization-cap figure to `MAX_PROBED_QUANTIZATIONS`),
+`skills/rocm-doctor/` also selects `e2e-cucumber` (its `skill_reference` test parses the
 skill's catalog table; CI runs that test in the `test` job's `cargo nextest` over the selection
 and in the `windows-debug` job's `cargo test --workspace --all-targets`, whose steps run when the
 `heavy` category matches, as every `skills/` change does, while the hook's `test`
@@ -7242,7 +7247,8 @@ produce them on an arbitrary real host.
 ### GGUF estimate (models outside the catalog)
 
 A GGUF reference outside the catalog (a local `.gguf` path, or
-`owner/repo:QUANT`) is estimated from its header instead:
+`owner/repo:QUANT`) is estimated from its header instead, and a bare
+`owner/repo` is answered for every quantization it publishes (`model.quantizations`):
 `rocm diagnose --model <ref> --context-size N --kv-cache-type f16|q8_0|q4_0`.
 The verdict stays `undetermined` (`model_not_curated`); the answer is
 `model.estimate`, with outcome `fits`, `does_not_fit` or `cannot_estimate`, and
@@ -7280,10 +7286,26 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   records the ranges it is asked for, so a read of the weights would show, and
   that also answers with a wrong or missing `Content-Range`, a dropped body, a
   missing size in the listing and in the `HEAD`, a gated repository and a slow
-  reply. [diagnose_model_sends_no_token.rs](../apps/rocm/tests/diagnose_model_sends_no_token.rs)
+  reply. The repository probe is tested against the same server: which files it
+  offers (projectors dropped, the shards of one split model collapsed to the
+  first, smallest first), one header read per quantization and none for the
+  projector, and -- asserted on the server's own request log rather than on the
+  wording -- that the per-command cap and the shared budget each stop the
+  requests being made.
+- [gguf_repo_fit.rs](../crates/rocm-core/src/gguf_repo_fit.rs): the
+  repository-level answer -- each quantization sized from its own file's size,
+  a quantization past the budget reported as not estimated with its reason
+  rather than left out or guessed, the rows rendered smallest first with the
+  label read off the file name (and a family name starting with `Q` not
+  mistaken for one), a repository whose only GGUFs are projectors, a listing
+  that could not be read, a host that none of the quantizations fits, and the
+  guard that leaves every reference naming one file alone.
+- [diagnose_model_sends_no_token.rs](../apps/rocm/tests/diagnose_model_sends_no_token.rs):
   runs `rocm diagnose --model owner/repo:QUANT` against such a server with every
   Hugging Face token variable set, and checks that the listing, `HEAD` and
-  range requests carry no `Authorization` or `Cookie` header.
+  range requests carry no `Authorization` or `Cookie` header. It belongs to the
+  hub reads rather than to `gguf_repo_fit.rs`, whose own tests are the list
+  above.
 - [model_readiness.rs](../crates/rocm-core/src/model_readiness.rs): the
   host-memory states (dedicated, none, unknown, an APU's measured shared pool,
   an APU whose pool could not be read), what is attached to a
@@ -7381,6 +7403,100 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   own readings is checked by hand instead — section 20 of
   [manual-testing.md](manual-testing.md).
 
+  The other half of ROCMAI-912 is the advice, not the measurement: the
+  `fix-25-apu-unified-memory` catalog entry, which reads `amdgpu.gttsize` and
+  `ttm.pages_limit` off `/proc/cmdline` and the amdkfd SVM failures out of the
+  recent kernel log. `diagnose-98`, `diagnose-99` and `diagnose-100`
+  (`@requires-os:linux`; these are Linux kernel parameters) extend the same
+  planted gfx1151 host with a `/proc/cmdline`, a `/proc/meminfo` reporting
+  128 GiB, and a `journalctl` of their own on the CLI's `PATH` — the kernel log
+  is obtained by running a command, not by reading a file, so the host-root seam
+  cannot supply it. `diagnose-98` plants a `ttm.pages_limit` a third of what
+  `amdgpu.gttsize` asks for and requires the smaller ceiling to be named, a
+  consistent pair sized to usable RAM to be offered, and the BIOS carve-out
+  to stay in the notes rather than appear among the commands. `diagnose-99` is
+  the negative: the same host with a page limit that covers its aperture gets no
+  finding, which is what stops the entry firing on the mere presence of the
+  parameters. `diagnose-100` plants the driver's own
+  `SVM mapping failed, exceeds resident system memory limit` line, requires it
+  to be reported as a cause, then removes it and requires the report to say the
+  recent log was read rather than that the machine never failed.
+
+  `diagnose-101` and `diagnose-102` cover the two outcomes the trio above
+  cannot, because both turn on a host it does not plant. `diagnose-101` plants
+  7 GiB of usable RAM and neither parameter, and requires the entry to decline
+  to name an aperture: the figure is quoted back to one decimal, no
+  `amdgpu.gttsize=` appears among the commands, and the plan needs no reboot
+  because it changes nothing. 7 GiB rather than a token small number — it sits
+  below the 8 GiB floor but **above** the break-even where three quarters of
+  RAM would still fit under the kernel's own ceiling, so the entry has a figure
+  it could name and declines it on margin. A host below the break-even is
+  refused by arithmetic and would pass the scenario even if the floor did not
+  exist. The refusal is read off the entry's `fix.summary` rather than its
+  `evidence`: the two are different fields with different jobs — `evidence` is
+  what was read on this host, the summary is what the user is told to do about
+  it — and "no figure is recommended, here is why" is advice, so an assertion
+  aimed at `evidence` matches nothing whatever the entry recommended.
+  `diagnose-102` adds a second GPU carrying a discrete target
+  (gfx1100; only gfx1103 and above in that family are APUs) beside
+  `diagnose-98`'s inconsistent pair, and requires the report to disclose that
+  the complaint may have come from the discrete card. A KFD node on its own is
+  **not** enough, and the way it fails is quiet: `has_discrete_amd` is
+  `gpus.any(is_amd && is_apu == Some(false))`, and a kernel-only entry — a
+  topology node the PCI scan could not match — takes its verdict from
+  `apu_verdict_from_target`, which never concludes *discrete* from a target,
+  because the APU family list is not exhaustive (gfx902 / gfx909 are APUs and
+  are absent from it). A target outside the family therefore leaves the verdict
+  at `None`, not `Some(false)`, so the entry fires while the disclosure stays
+  silent. The fixture plants the card the way a real mixed host presents one:
+  an `lspci` row, which sets `is_apu: Some(false)` from the marketing name,
+  plus a `location_id` on the node so the membership pass matches the two by
+  PCI address instead of dropping the row as unexposed. A second *card* under
+  `/sys/class/drm` is still not planted — this entry reads the two parameters,
+  usable RAM and the two topology flags rather than any memory figure, so one
+  would only trip the sysfs VRAM fallback's ordinal-ambiguity guard without
+  changing what the check sees.
+
+  The `kvm_amd` boot lines that also contain "SVM" are in every one of those
+  planted logs. What they hold is the **line filter** in
+  [examine/host_env.rs](../crates/rocm-core/src/examine/host_env.rs), not the
+  SVM detector: `amdgpu_log_hits` keeps a kernel-log line only when it contains
+  `amdgpu` or `amdkfd`, and that is what excludes `kvm_amd`'s messages about
+  the virtualisation extension. The detector downstream matches the phrase
+  `svm mapping failed`, which those lines never contain, so widening *it*
+  would not admit them; widening the line filter to a bare `svm` would.
+
+  What that widening costs is narrower than it looks, and is worth stating
+  exactly rather than overclaiming. `kvm_amd`'s boot lines would land in
+  `dmesg_amdgpu_tail`, which `rocm examine --json` prints and a problem report
+  carries, so a healthy host's report would carry boot noise. The *verdict*
+  is unaffected: nothing in the SVM phrase list matches those lines, so
+  `an_svm_mapping_failure_is_kept_and_the_virtualisation_lines_are_not` and
+  `diagnose-100` both still pass under that mutation. They pin the phrase gate,
+  not the line filter — so a mutation of the line filter alone is not one this
+  suite kills, and the cost of widening it is the boot noise above rather than
+  a failing test.
+
+  `an_svm_failure_survives_a_later_flood_of_unrelated_amdgpu_lines`, alongside
+  it, pins the other half of that selection: the window keeps at most
+  `DMESG_HITS_KEPT` lines, and SVM matches draw on a reserved share of it, so a
+  burst of `ring`/`psp` chatter from a GPU reset cannot evict an older SVM
+  failure and leave the check reporting a clean log.
+
+  **No APU runs this entry on real hardware**: no CI lane and no development
+  machine has one whose `gttsize` and `pages_limit` are set, so every check of
+  it is simulated. What remains unit-only is the consistent-but-small pair the
+  entry deliberately does not score, in
+  [diagnose/linux.rs](../crates/rocm-core/src/diagnose/linux.rs)'s
+  `a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so`: it is a
+  *negative* on a host shape no e2e fixture plants, and the e2e hosts carry
+  either 128 GiB or, in `diagnose-101`, no parameters at all. The floor itself
+  is no longer unit-only — `diagnose-101` runs it end to end, alongside
+  `a_host_too_small_to_tune_is_told_so_rather_than_given_a_figure`, and the two
+  bands under the floor stay split between them: the unit test pins both
+  wordings, the scenario pins the upper band, where the refusal is a margin
+  judgement rather than forced arithmetic.
+
 Scenario `diagnose-51` points `HF_ENDPOINT` at a loopback stand-in that counts
 requests, and shows that `rocm diagnose --report --model owner/repo:QUANT` makes
 none and says on stderr that `--model` was ignored, while the same question
@@ -7403,17 +7519,60 @@ depends on the host's VRAM, so it is covered by the unit tests, not by a
 scenario. Nothing in either runs against a real GPU
 load; see [manual-testing.md](manual-testing.md) for the check that does.
 
-Scenarios `diagnose-53` to `diagnose-56` cover the refusals, all host-independent:
+Scenarios `diagnose-53` to `diagnose-55` cover the refusals, all host-independent:
 the context options without `--model` (a usage error naming it), a curated model
-asked about a context size (told the options do not apply, no estimate), a
+asked about a context size (told the options do not apply, no estimate), and a
 `.gguf` path that does not exist (named as not opened, no upstream route, and a
 plan to ask again about that path, the path quoted where the platform's shell
-needs it, so the step accepts it bare or quoted), and a bare `owner/repo` with a context size
-(told to add `:QUANT`, with a counting stand-in hub showing nothing was fetched). Scenario `diagnose-57` asks the stand-in hub for a quantization that matches
+needs it, so the step accepts it bare or quoted). Scenario `diagnose-57` asks the stand-in hub for a quantization that matches
 nothing, and the answer lists the model and the projector, marked as one.
 
+Scenarios `diagnose-56` and `diagnose-103` to `diagnose-105` cover the repository
+answer, against a stand-in hub that serves a listing and range requests over the
+same tiny GGUF fixture and counts every connection: a bare `owner/repo` sized at
+the `--context-size` given (`diagnose-56`), one row per quantization smallest
+first with the projector left out, and one header request per quantization —
+the hub's own connection count, which is what shows a header was read per file
+rather than one header's figures repeated (`diagnose-103`); the three differing
+weight figures asserted alongside it show each row is sized from its own file's
+length, which a shared header would also satisfy, so they are not that proof.
+A repository of fifteen quantizations
+whose rows past the cap say why they were not read while the connection count
+shows the requests stopped (`diagnose-104`), and a repository holding only a
+projector, answered from the file list alone (`diagnose-105`). `diagnose-107`
+is that last one's sibling and the likelier case in practice: an ordinary
+repository publishing no GGUF at all, which has to say "no GGUF file" rather
+than name projectors it does not have, and likewise reads no header. Its hub is
+started without a file body to serve, so a build that did fetch one fails the
+scenario rather than passing on the connection count alone.
+
+Two of the three reasons a row carries no figures are deliberately not covered
+end to end. `TooManyQuantizations` is (`diagnose-104`); `BudgetSpent` and
+`HeaderUnreadable` are not, because the stand-in hub serves every file from one
+fixture and has no way to fail or stall one file's header while its siblings
+succeed — injecting that per file is a hub extension this change does not make.
+Both are covered by unit tests in
+[gguf_source.rs](../crates/rocm-core/src/gguf_source.rs), including the
+classifier that tells a hub's own refusal from the budget running out. This is
+a disclosed limitation, not an oversight: a reader comparing the three reasons
+against the feature file would otherwise find two of them missing with nothing
+saying why.
+
+Those five ask in `--json`, and plant no GPU, so on a hosted runner nothing is
+measured, every row of the table reads "not compared", and the two sentences
+only the text report carries — the heading above the table and the plan under
+it — take their other branch. `diagnose-106` is what reaches them.
+It plants a discrete card with 8 GiB of its own beside the fifteen-quantization
+repository and reads the report as a person does: the heading's denominator has
+to be the twelve the cap let it compare rather than the fifteen rows printed,
+and the plan has to offer the largest quantization it *read* that fits, in
+those words, since the files the cap dropped are the large ones and a maximum
+over them would have nothing behind it. It is `@requires-os:linux` for the
+reason `diagnose-81` is — the seam the card is planted through re-roots Linux
+paths only — and otherwise ungated, so the blocking mock lane runs it.
+
 ```bash
-cargo xtask e2e -- -n '(diagnose-49|diagnose-5[0-7])'
+cargo xtask e2e -- -n '(diagnose-49|diagnose-5[0-7]|diagnose-10[3-7])'
 ```
 
 ## Doctor Report Preflight

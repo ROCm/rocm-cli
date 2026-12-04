@@ -13,6 +13,7 @@ use crate::e2e::tui_driver::{TuiSession, default_timeout};
 // renderer prints from.
 use rocm_core::diagnose::SYMPTOM_DID_NOT_CONTRIBUTE_NOTE;
 use rocm_core::gguf_fit::{DEDICATED_VRAM_OPENING, SHARED_POOL_OPENING};
+use rocm_core::gguf_source::MAX_PROBED_QUANTIZATIONS;
 
 /// A symptom string that scores a catalog match on both Linux and Windows. It
 /// keys off `check_1_arch_not_in_wheel` (a `LINUX_AND_WINDOWS` checker), which
@@ -176,6 +177,7 @@ const CATALOG_FIX_IDS: &[&str] = &[
     "info-20-gpu-no-rocm-support",
     "fix-23-vllm-extension-load",
     "fix-24-vllm-gpu-memory-fault",
+    "fix-25-apu-unified-memory",
 ];
 
 /// The fixes the CLI carries out itself **on the host running the suite**.
@@ -255,6 +257,11 @@ const BARE_METAL_ONLY_FIX_IDS: &[&str] = &[
     "fix-10-container",
     "fix-11-iommu",
     "fix-12-installer",
+    // The GTT aperture and the TTM page limit are amdgpu/TTM module parameters
+    // on the distro's own kernel command line, which governs nothing under
+    // WSL2: there the GPU is reached through /dev/dxg and the Windows host
+    // driver.
+    "fix-25-apu-unified-memory",
 ];
 
 /// A catalog entry that cannot apply on the host running the suite, whichever
@@ -5120,10 +5127,14 @@ async fn assert_gguf_text_report_is_labelled(world: &mut E2eWorld) {
 
 /// Start a stand-in Hugging Face endpoint on a loopback port and point the CLI at
 /// it. It counts every connection. A repository listing request
-/// (`/api/models/...`) is answered with `listing` when one is given; every other
-/// request, and a listing when none is given, gets an empty 404. It stops when
-/// the World lets go of its handle, so a scenario leaves no thread behind.
-fn start_stand_in_hub(world: &mut E2eWorld, listing: Option<&'static str>) {
+/// (`/api/models/...`) is answered with `listing` when one is given; a file
+/// request (`.../resolve/main/...`) is answered, when `serve_files` is set, with
+/// the bytes of [`tiny_gguf_bytes`] over the range asked for, padded with zeros
+/// past the end of the fixture so a file the listing declared larger reads as
+/// that size; every other request, and a listing when none is given, gets an
+/// empty 404. It stops when the World lets go of its handle, so a scenario
+/// leaves no thread behind.
+fn start_stand_in_hub(world: &mut E2eWorld, listing: Option<String>, serve_files: bool) {
     use std::io::{Read as _, Write as _};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5134,6 +5145,7 @@ fn start_stand_in_hub(world: &mut E2eWorld, listing: Option<&'static str>) {
     let port = listener.local_addr().expect("hub address").port();
     let requests = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&requests);
+    let fixture = serve_files.then(tiny_gguf_bytes);
     std::thread::spawn(move || {
         while Arc::strong_count(&seen) > 1 {
             match listener.accept() {
@@ -5141,15 +5153,40 @@ fn start_stand_in_hub(world: &mut E2eWorld, listing: Option<&'static str>) {
                     seen.fetch_add(1, Ordering::SeqCst);
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                    // The request line is all that is needed, and it arrives first.
+                    // The request line and its headers are all that is needed,
+                    // and they arrive before any body.
                     let mut buf = [0_u8; 2048];
                     let read = stream.read(&mut buf).unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..read]);
-                    let is_listing = request
-                        .split_whitespace()
-                        .nth(1)
-                        .is_some_and(|path| path.starts_with("/api/models/"));
-                    let response = match listing {
+                    let path = request.split_whitespace().nth(1).unwrap_or("");
+                    let is_listing = path.starts_with("/api/models/");
+                    let range = request.lines().find_map(|line| {
+                        line.strip_prefix("Range: bytes=")
+                            .or_else(|| line.strip_prefix("range: bytes="))
+                            .and_then(|value| value.trim().split_once('-'))
+                            .and_then(|(start, end)| {
+                                Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+                            })
+                    });
+                    if let (Some(bytes), Some((start, end))) = (fixture.as_ref(), range)
+                        && path.contains("/resolve/main/")
+                    {
+                        let body: Vec<u8> = (start..=end)
+                            .map(|at| bytes.get(at).copied().unwrap_or(0))
+                            .collect();
+                        let _ = write!(
+                            stream,
+                            // `*` for the total: the fixture is served for
+                            // every file the listing declares, at whatever size
+                            // it declared, so the server does not know it.
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/*\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(&body);
+                        continue;
+                    }
+                    let response = match listing.as_deref() {
                         Some(body) if is_listing => format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -5172,7 +5209,7 @@ fn start_stand_in_hub(world: &mut E2eWorld, listing: Option<&'static str>) {
 
 #[given("a Hugging Face endpoint that records every request made to it")]
 async fn a_hub_endpoint_that_counts_requests(world: &mut E2eWorld) {
-    start_stand_in_hub(world, None);
+    start_stand_in_hub(world, None, false);
 }
 
 /// A repository holding one model and its multimodal projector, as llama.cpp
@@ -5181,7 +5218,7 @@ const MODEL_AND_PROJECTOR_LISTING: &str = r#"{"siblings":[{"rfilename":"e2e-mode
 
 #[given("a Hugging Face repository that holds a model and its multimodal projector")]
 async fn a_hub_repository_with_a_model_and_a_projector(world: &mut E2eWorld) {
-    start_stand_in_hub(world, Some(MODEL_AND_PROJECTOR_LISTING));
+    start_stand_in_hub(world, Some(MODEL_AND_PROJECTOR_LISTING.to_owned()), false);
 }
 
 #[when("the user asks the CLI whether the projector file would run, naming it exactly")]
@@ -5471,17 +5508,419 @@ async fn user_asks_about_a_bare_repository_with_a_context_size(world: &mut E2eWo
     );
 }
 
-#[then("the answer says the reference names a repository and asks for a quantization")]
-async fn assert_bare_repository_asks_for_a_quantization(world: &mut E2eWorld) {
+/// The three quantizations the repository fixtures publish, and the size the
+/// listing declares for each. The fixture GGUF is about a megabyte, so a
+/// declared size is the window one header read fetches.
+///
+/// Declared **largest first, deliberately**, so that the order the hub serves
+/// and the order the answer must print disagree. Against a fixture already in
+/// size order, a scenario asserting "smallest first" passes whether or not
+/// anything sorts.
+const REPOSITORY_QUANTIZATIONS: [(&str, u64); 3] = [
+    ("e2e-model-Q8_0.gguf", 1_600_000),
+    ("e2e-model-Q2_K.gguf", 1_200_000),
+    ("e2e-model-Q4_K_M.gguf", 1_400_000),
+];
+
+/// A repository listing of `(file, size)` pairs, as the hub returns it.
+fn repository_listing(files: &[(&str, u64)]) -> String {
+    let siblings: Vec<String> = files
+        .iter()
+        .map(|(name, size)| format!(r#"{{"rfilename":"{name}","size":{size}}}"#))
+        .collect();
+    format!(r#"{{"siblings":[{}]}}"#, siblings.join(","))
+}
+
+/// The per-quantization rows of the answer, in the order the CLI put them.
+fn quantization_rows(model: &serde_json::Value) -> Vec<serde_json::Value> {
+    model_field(model, "quantizations")
+        .get("quantizations")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("the answer carries no per-quantization rows: {model:#}"))
+        .clone()
+}
+
+fn row_label(row: &serde_json::Value) -> String {
+    row.get("quantization")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| row["file"].as_str().unwrap_or_default())
+        .to_owned()
+}
+
+/// How long the request count is given to reach the figure expected of it.
+/// Generous, because it is only ever waited out when the count is wrong: a run
+/// that makes the right requests leaves this loop as soon as the last of them
+/// is counted.
+const HUB_COUNT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the count then has to stay there. A request the CLI should not have
+/// made is already on the listener's backlog by the time it exits, so this is a
+/// margin for the accept loop to get to it, not a wait for anything to happen.
+const HUB_COUNT_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Assert the stand-in hub accepted exactly `expected` connections, and no more.
+///
+/// The CLI has exited by the time a `Then` step runs, so every request it made
+/// has been sent; the stand-in hub's accept loop may still be a moment behind
+/// in counting them. Polled rather than slept on: a fixed pause is a guess at
+/// how slow the runner is, and a loaded runner that needed a moment longer
+/// failed the assertion with a count that was merely not in yet. This waits
+/// only as long as the count is still short, up to [`HUB_COUNT_TIMEOUT`], and
+/// says so plainly when it never gets there.
+///
+/// Reaching the figure is not enough on its own -- a count on its way past the
+/// figure passes through it -- so the count also has to hold still for
+/// [`HUB_COUNT_SETTLE`] afterwards. `why` says what the figure means, and is
+/// printed whichever way the check fails.
+fn assert_hub_connections(world: &E2eWorld, expected: usize, why: &str) {
+    let counter = world.hub_requests.as_ref().expect("no stand-in hub");
+    let seen = || counter.load(std::sync::atomic::Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + HUB_COUNT_TIMEOUT;
+    while seen() < expected && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        seen(),
+        expected,
+        "the stand-in hub was asked {} time(s) within {HUB_COUNT_TIMEOUT:?}, not {expected}: \
+         {why}",
+        seen()
+    );
+    std::thread::sleep(HUB_COUNT_SETTLE);
+    assert_eq!(
+        seen(),
+        expected,
+        "the stand-in hub was asked again after it had been asked {expected} time(s): {why}"
+    );
+}
+
+#[given("a Hugging Face repository publishing three quantizations and a multimodal projector")]
+async fn a_hub_repository_with_three_quantizations(world: &mut E2eWorld) {
+    let mut files: Vec<(&str, u64)> = REPOSITORY_QUANTIZATIONS.to_vec();
+    files.push(("mmproj-e2e-model-f16.gguf", 1_100_000));
+    start_stand_in_hub(world, Some(repository_listing(&files)), true);
+}
+
+#[given("a Hugging Face repository publishing fifteen quantizations")]
+async fn a_hub_repository_with_fifteen_quantizations(world: &mut E2eWorld) {
+    let names: Vec<String> = (0..REPOSITORY_QUANTIZATION_COUNT)
+        .map(|index| format!("e2e-model-Q{index:02}_K.gguf"))
+        .collect();
+    let files: Vec<(&str, u64)> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), 1_200_000 + index as u64 * 1000))
+        .collect();
+    start_stand_in_hub(world, Some(repository_listing(&files)), true);
+}
+
+/// More than the CLI reads in one command, so the cap is exercised.
+const REPOSITORY_QUANTIZATION_COUNT: usize = 15;
+
+#[given("a Hugging Face repository that holds only a multimodal projector")]
+async fn a_hub_repository_with_only_a_projector(world: &mut E2eWorld) {
+    start_stand_in_hub(
+        world,
+        Some(repository_listing(&[(
+            "mmproj-e2e-model-f16.gguf",
+            1_100_000,
+        )])),
+        true,
+    );
+}
+
+/// A repository with nothing a GGUF reader would look at: the files an
+/// ordinary Hugging Face model repository carries.
+///
+/// `serve_files` is `false` because nothing here may be fetched, and a hub that
+/// cannot serve a file body is the strongest way to say so -- if the CLI ever
+/// did ask for one, the scenario fails rather than quietly passing on a
+/// connection count the assertion also checks.
+#[given("a Hugging Face repository that publishes no GGUF file at all")]
+async fn a_hub_repository_with_no_gguf_file(world: &mut E2eWorld) {
+    start_stand_in_hub(
+        world,
+        Some(repository_listing(&[
+            ("README.md", 4_096),
+            ("config.json", 1_024),
+            ("tokenizer.json", 2_200_000),
+            ("model.safetensors", 4_000_000_000),
+        ])),
+        false,
+    );
+}
+
+#[when("the user asks the CLI whether that repository would run, in machine-readable form")]
+async fn user_asks_about_a_bare_repository(world: &mut E2eWorld) {
+    run_model_question(
+        world,
+        &["diagnose", "--model", UNCURATED_MODEL_REF, "--json"],
+    );
+}
+
+#[when("the user asks the CLI whether that repository would run, and reads the report")]
+async fn user_asks_about_a_bare_repository_and_reads_it(world: &mut E2eWorld) {
+    run_model_question(world, &["diagnose", "--model", UNCURATED_MODEL_REF]);
+}
+
+/// A machine whose GPU memory is a figure, so a repository answer compares
+/// rather than only reporting what each quantization needs.
+///
+/// The discrete card [`machine_with_a_discrete_card_and_an_aperture`] plants,
+/// named here for the only thing this scenario asks of it. Without a planted
+/// GPU the hosted runner measures nothing, every row of the table is "not
+/// compared", and the heading and the plan this scenario is about are never
+/// reached.
+#[given("a machine whose only GPU is a discrete card with memory of its own")]
+async fn machine_with_a_discrete_card_that_measures(world: &mut E2eWorld) {
+    plant_single_gpu_with_memory(
+        world,
+        GFX1100_TARGET_VERSION,
+        Some(8 * 1024 * 1024 * 1024),
+        Some(APERTURE_BYTES),
+    );
+}
+
+#[then("the heading counts the quantizations that were compared, not every row of the table")]
+async fn assert_the_heading_counts_what_was_compared(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "{:?}", world.cli_stderr);
+    let output = world.cli_output.clone().unwrap_or_default();
+    let heading = output
+        .lines()
+        .find(|line| line.starts_with(&format!("rocm diagnose --model {UNCURATED_MODEL_REF}: ")))
+        .unwrap_or_else(|| panic!("no model header in:\n{output}"))
+        .to_owned();
+    // The premise the assertion rests on: the repository publishes more
+    // quantizations than one command reads, so a heading counting rows and a
+    // heading counting comparisons cannot both say the same number. Asserted
+    // as the rows actually printed, not as the fixture's own constant.
+    let rows = output
+        .lines()
+        .filter(|line| line.starts_with("     Q") && line.contains("_K"))
+        .count();
+    assert_eq!(
+        rows, REPOSITORY_QUANTIZATION_COUNT,
+        "every quantization has to get a row, read or not:\n{output}"
+    );
+    assert!(
+        heading.ends_with(&format!(
+            "ESTIMATED: {MAX_PROBED_QUANTIZATIONS} of {MAX_PROBED_QUANTIZATIONS} quantizations \
+             fit at 4096 tokens (calibrated on one MI300X, not a tested minimum)"
+        )),
+        "the denominator has to be what was compared, not the {rows} rows listed: {heading}"
+    );
+}
+
+#[then("the plan offers the largest quantization it read that fits, and says that is what it is")]
+async fn assert_the_plan_narrows_to_what_was_read(world: &mut E2eWorld) {
+    let output = world.cli_output.clone().unwrap_or_default();
+    // The largest the cap let it read, which is not the largest the repository
+    // publishes -- which is exactly why the wording may not promise a maximum.
+    let largest_read = format!("Q{:02}_K", MAX_PROBED_QUANTIZATIONS - 1);
+    // The model answer's own plan, not the diagnosis's: the causes ranked above
+    // it carry `plan:` lines of their own, and the first one in the report
+    // belongs to whichever cause ranked first on this host.
+    let (_, model_report) = output
+        .split_once(&format!("rocm diagnose --model {UNCURATED_MODEL_REF}: "))
+        .unwrap_or_else(|| panic!("no model header in:\n{output}"));
+    let plan = model_report
+        .lines()
+        .find(|line| line.starts_with("   plan: "))
+        .unwrap_or_else(|| panic!("no plan under the model answer in:\n{output}"))
+        .to_owned();
+    assert!(
+        plan.contains(&format!(
+            "{largest_read} is the largest of those read that fits"
+        )),
+        "a plan over a repository with unread rows may not claim a maximum over them: {plan}"
+    );
+    assert!(
+        output.contains(&format!(
+            "   verify after fix: rocm diagnose --model {UNCURATED_MODEL_REF}:{largest_read}"
+        )),
+        "the plan has to name the command that produces the breakdown:\n{output}"
+    );
+}
+
+#[then(
+    "every quantization is answered in its own right, smallest first, and the projector is not among them"
+)]
+async fn assert_every_quantization_is_answered(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "{:?}", world.cli_stderr);
+    let model = model_section(world);
+    let rows = quantization_rows(&model);
+    let files: Vec<String> = rows
+        .iter()
+        .map(|row| row["file"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    // Sorted here rather than taken in declaration order: the fixture is
+    // declared largest first on purpose, so this is what makes the assertion
+    // name an order the hub did not serve.
+    let mut by_size = REPOSITORY_QUANTIZATIONS;
+    by_size.sort_by_key(|(_, size)| *size);
+    let expected: Vec<String> = by_size.iter().map(|(name, _)| (*name).to_owned()).collect();
+    assert_eq!(
+        files, expected,
+        "smallest first, projector excluded: {model:#}"
+    );
+    assert_eq!(
+        rows.iter().map(row_label).collect::<Vec<String>>(),
+        ["Q2_K", "Q4_K_M", "Q8_0"],
+        "each row is named by its own quantization: {model:#}"
+    );
+    // Each row is sized from its own file's declared length. Deliberately a
+    // weaker claim than "a header was read per file": the hub serves the same
+    // fixture for every range request, so all three headers are identical and
+    // each row's weights are its own listed size less that one shared data
+    // offset -- three different figures would come out even if one header had
+    // been fetched and reused. The request count asserted by
+    // `assert_the_hub_was_asked_once_per_quantization` is what proves the
+    // per-file read; this proves the sizes behind it were not shared.
+    let weights: Vec<u64> = rows
+        .iter()
+        .map(|row| {
+            row["weights_bytes"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("a row carries no weights: {row:#}"))
+        })
+        .collect();
+    assert!(
+        weights[0] < weights[1] && weights[1] < weights[2],
+        "every quantization was sized from one shared header: {weights:?}"
+    );
+}
+
+#[then("the endpoint was asked for the file list and one header per quantization")]
+async fn assert_the_hub_was_asked_once_per_quantization(world: &mut E2eWorld) {
+    assert_hub_connections(
+        world,
+        1 + REPOSITORY_QUANTIZATIONS.len(),
+        "one listing request and one header read per quantization, and nothing for the projector",
+    );
+}
+
+#[then("the quantizations past the cap are reported as not estimated, with the reason")]
+async fn assert_the_quantizations_past_the_cap_say_why(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "{:?}", world.cli_stderr);
+    let model = model_section(world);
+    let rows = quantization_rows(&model);
+    assert_eq!(
+        rows.len(),
+        REPOSITORY_QUANTIZATION_COUNT,
+        "every quantization gets a row, read or not: {model:#}"
+    );
+    let unread: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|row| row["answer"] == "not_estimated")
+        .collect();
+    assert_eq!(
+        unread.len(),
+        REPOSITORY_QUANTIZATION_COUNT - MAX_PROBED_QUANTIZATIONS,
+        "{model:#}"
+    );
+    for row in unread {
+        assert_eq!(row["reason"], "too_many_quantizations", "{row:#}");
+        assert!(
+            row["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("ask about this one by name")),
+            "a row that was not read has to say what to do about it: {row:#}"
+        );
+    }
+    let evidence = evidence_text(&model);
+    assert!(
+        evidence.contains("not read because this command stopped first, for the reason on its row"),
+        "an incomplete answer must not read as a complete one: {model:#}"
+    );
+    // These rows are past the cap, so the remedy genuinely works on them and
+    // has to be offered. The same sentence is withheld from a row the hub
+    // refused, where naming it repeats the refusal -- asserted apart from this
+    // one in `gguf_repo_fit.rs`, which can plant that outcome directly.
+    assert!(
+        evidence.contains("reads and sizes it on its own"),
+        "a row the cap skipped is sized by naming it, and must be told so: {model:#}"
+    );
+}
+
+#[then("the endpoint was asked for no more headers than the cap allows")]
+async fn assert_the_hub_was_asked_no_more_than_the_cap(world: &mut E2eWorld) {
+    assert_hub_connections(
+        world,
+        1 + MAX_PROBED_QUANTIZATIONS,
+        "the cap has to stop the requests, not only the wording",
+    );
+}
+
+#[then("the CLI says the repository holds no language model, and no header was read")]
+async fn assert_a_projector_only_repository_has_nothing_to_size(world: &mut E2eWorld) {
     assert_eq!(world.cli_rc, Some(0), "{:?}", world.cli_stderr);
     let model = model_section(world);
     let evidence = evidence_text(&model);
     assert!(
         evidence.contains(&format!(
-            "`{UNCURATED_MODEL_REF}` names a repository, not a model file: add `:QUANT`"
+            "every GGUF file in `{UNCURATED_MODEL_REF}` is a multimodal projector (mmproj), not \
+             a language model, so there is nothing to size"
         )),
         "{model:#}"
     );
+    assert!(
+        quantization_rows(&model).is_empty(),
+        "a projector was offered as a quantization: {model:#}"
+    );
+    assert_hub_connections(
+        world,
+        1,
+        "only the file list may be asked for when there is no language model to size",
+    );
+}
+
+#[then("the CLI says the repository holds no GGUF file, and no header was read")]
+async fn assert_a_repository_with_no_gguf_has_nothing_to_size(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "{:?}", world.cli_stderr);
+    let model = model_section(world);
+    let evidence = evidence_text(&model);
+    assert!(
+        evidence.contains(&format!(
+            "`{UNCURATED_MODEL_REF}` holds no GGUF file, so there is nothing to size"
+        )),
+        "{model:#}"
+    );
+    // The sibling branch's sentence, asserted absent: the two arms differ by
+    // one predicate, and a report that named projectors here would send the
+    // reader looking for a language-model build of files that are not GGUF at
+    // all.
+    assert!(
+        !evidence.contains("multimodal projector (mmproj)"),
+        "there is no projector in this repository, so it may not be named: {model:#}"
+    );
+    assert!(
+        quantization_rows(&model).is_empty(),
+        "a non-GGUF file was offered as a quantization: {model:#}"
+    );
+    assert_hub_connections(
+        world,
+        1,
+        "only the file list may be asked for when the repository holds no GGUF",
+    );
+}
+
+#[then("every quantization was sized at 8192 tokens")]
+async fn assert_every_quantization_was_sized_at_the_context_asked_for(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "{:?}", world.cli_stderr);
+    let model = model_section(world);
+    assert_eq!(
+        model_field(&model, "quantizations")["context_size"],
+        8192,
+        "{model:#}"
+    );
+    let rows = quantization_rows(&model);
+    assert_eq!(rows.len(), REPOSITORY_QUANTIZATIONS.len(), "{model:#}");
+    for row in &rows {
+        assert_eq!(
+            row["context_size"], 8192,
+            "a row was sized for another context: {row:#}"
+        );
+    }
     assert!(
         model.get("estimate").is_none_or(serde_json::Value::is_null),
         "a repository was estimated as if it were one file: {model:#}"
@@ -6662,6 +7101,357 @@ async fn assert_gguf_text_report_names_its_pool_as_shared(world: &mut E2eWorld) 
     );
 }
 
+// ── An APU's GTT/TTM limits and the kernel's SVM failures (ROCMAI-912) ──
+
+/// Usable RAM for the unified-memory fixtures, in kB as `/proc/meminfo` spells
+/// it: 128 GiB, a Strix Halo configuration.
+///
+/// `MemTotal`, so this is what the kernel reports as usable rather than the RAM
+/// on the board -- the carve-out has already come off it. Comfortably above the
+/// floor below which the entry recommends no pair at all, which is the point:
+/// these scenarios exercise the branch that does size a pair.
+const UNIFIED_MEMORY_RAM_KB: u64 = 128 * 1024 * 1024;
+
+/// Usable RAM for the host that is below the floor the entry will size an
+/// aperture for.
+///
+/// 7 GiB, written as a literal rather than derived from the floor constant:
+/// a value computed from the thing it is pinning would sit below the floor for
+/// every value of that floor, and so could not fail.
+const SMALL_APU_RAM_KB: u64 = 7 * 1024 * 1024;
+
+/// `amdgpu.gttsize` as the fixtures set it, in MiB: 96 GiB.
+///
+/// Equal to three quarters of [`UNIFIED_MEMORY_RAM_KB`] on purpose, so the
+/// aperture the host asked for is already the one the CLI would recommend and
+/// the finding is unambiguously about the *page limit*, not about the aperture
+/// being greedy.
+const UNIFIED_MEMORY_GTTSIZE_MIB: u64 = 96 * 1024;
+
+/// 4 KiB pages per MiB, the conversion the whole finding turns on. Restated
+/// here rather than imported: `rocm-core`'s copy is private to the catalog, and
+/// a test that computed its expectation with the same constant the code uses
+/// could not notice that constant being wrong.
+const PAGES_PER_MIB: u64 = 256;
+
+/// The page limit a host must set for [`UNIFIED_MEMORY_GTTSIZE_MIB`] to mean
+/// anything.
+const UNIFIED_MEMORY_CONSISTENT_PAGES: u64 = UNIFIED_MEMORY_GTTSIZE_MIB * PAGES_PER_MIB;
+
+/// The misconfigured page limit: 32 GiB worth of 4 KiB pages, a third of what
+/// the aperture asks for. This is the number that really decides, which is the
+/// whole point of the finding.
+const UNIFIED_MEMORY_CAPPED_PAGES: u64 = 32 * 1024 * PAGES_PER_MIB;
+
+/// A kernel log with nothing about SVM in it, but with an amdgpu line so the
+/// probe's `journalctl` branch is taken rather than falling through to `dmesg`.
+///
+/// The `kvm_amd` lines are not filler: an AMD host really does print them at
+/// boot, they contain the letters `SVM`, and they are about the virtualisation
+/// extension rather than shared virtual memory. They are here to hold the
+/// *line filter* in `examine/host_env.rs`, which keeps a kernel-log line only
+/// when it says `amdgpu` or `amdkfd`. Widened to a bare `svm`, that filter
+/// would admit these two, and a healthy host would carry boot noise in
+/// `dmesg_amdgpu_tail` -- which `rocm examine --json` prints and a problem
+/// report carries.
+///
+/// It would *not* change this scenario's verdict: the SVM phrase list matches
+/// neither line, so the detector still reports no failure and the scenario
+/// still passes under that mutation. These lines hold the filter against a
+/// reader, not against the suite.
+const KERNEL_LOG_WITHOUT_SVM_FAILURE: &str = "\
+[    3.100000] kvm_amd: SVM: Virtual VMLOAD VMSAVE supported
+[    3.100001] kvm_amd: SVM: LBR virtualization supported
+[    4.200000] amdgpu: amdgpu_device_init completed";
+
+/// The line the amdkfd driver prints when a host-memory reservation is refused
+/// (`pr_info` in `drivers/gpu/drm/amd/amdkfd/kfd_svm.c`'s `svm_range_new`),
+/// with the `amdgpu: ` prefix `amdgpu.h`'s `pr_fmt` puts on it.
+///
+/// Not to be confused with the `already allocated by SVM` line the same driver
+/// can print: that one is `pr_err` in `kfd_chardev.c`'s
+/// `kfd_ioctl_alloc_memory_of_gpu` and reports an address collision, not an
+/// exhausted memory ceiling.
+const KERNEL_SVM_FAILURE_LINE: &str =
+    "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit";
+
+/// A kernel log carrying that failure, among the same boot noise.
+fn kernel_log_with_svm_failure() -> String {
+    format!("{KERNEL_LOG_WITHOUT_SVM_FAILURE}\n{KERNEL_SVM_FAILURE_LINE}")
+}
+
+/// Plant a Strix-Halo-shaped APU whose kernel command line and kernel log are
+/// the scenario's own.
+///
+/// Built on [`plant_single_gpu_with_memory`], which supplies the KFD node and
+/// the DRM card that make `has_apu` true and pushes the one `PATH` entry this
+/// cluster may push (a second would replace it, not extend it). Everything
+/// added here goes under that same simulated root and that same `PATH`
+/// directory: `/proc/cmdline` and `/proc/meminfo` are re-rooted reads, while
+/// the kernel log is not a file at all -- the probe runs `journalctl`, so the
+/// only way to decide what it says is to put a `journalctl` of our own ahead of
+/// the host's.
+fn plant_unified_memory_apu(world: &mut E2eWorld, cmdline: &str, kernel_log: &str) {
+    plant_unified_memory_apu_with_ram(world, cmdline, kernel_log, UNIFIED_MEMORY_RAM_KB);
+}
+
+/// [`plant_unified_memory_apu`] with the planted `MemTotal` chosen by the
+/// caller, for the scenarios that turn on how much RAM the host has.
+fn plant_unified_memory_apu_with_ram(
+    world: &mut E2eWorld,
+    cmdline: &str,
+    kernel_log: &str,
+    ram_kb: u64,
+) {
+    plant_single_gpu_with_memory(
+        world,
+        GFX1151_TARGET_VERSION,
+        Some(CARVE_OUT_BYTES),
+        Some(APERTURE_BYTES),
+    );
+
+    let proc_dir = simulated_host_root(world).join("proc");
+    std::fs::create_dir_all(&proc_dir).expect("failed to create the planted /proc");
+    std::fs::write(proc_dir.join("cmdline"), format!("{cmdline}\n"))
+        .expect("failed to plant /proc/cmdline");
+    std::fs::write(
+        proc_dir.join("meminfo"),
+        format!("MemTotal:       {ram_kb} kB\nMemFree:          524288 kB\n"),
+    )
+    .expect("failed to plant /proc/meminfo");
+
+    plant_fake_journalctl(world, kernel_log);
+}
+
+/// Add a second GPU carrying a *discrete* target, so `has_discrete_amd` becomes
+/// true beside the integrated node the APU fixture already planted.
+///
+/// **A KFD node on its own is not enough, which is the trap here.**
+/// `has_discrete_amd` is `gpus.any(is_amd && is_apu == Some(false))`, and a
+/// kernel-only entry -- a topology node the PCI scan could not match -- takes
+/// its verdict from [`apu_verdict_from_target`], which never concludes
+/// *discrete* from a target: a target outside the APU family leaves the verdict
+/// as it was, which for a kernel-only entry is `None`. That is deliberate in
+/// the production code (gfx902 / gfx909 are APUs and are not on the family
+/// list), so `Some(false)` can only come from a row that actually says so.
+/// A node alone therefore yields `is_apu == None` and leaves
+/// `has_discrete_amd` false -- the entry fires, the disclosure does not, and
+/// the scenario fails having planted a host that looks right.
+///
+/// So the card is planted the way a real mixed host presents one: an `lspci`
+/// row, which sets `is_apu: Some(false)` from the marketing name, plus a
+/// `location_id` on the node so the membership pass matches the two by PCI
+/// address rather than dropping the row as unexposed. The node keeps the
+/// discrete target, which is what the membership pass then stamps on the
+/// matched row.
+///
+/// No DRM card and no `amd-smi` are planted deliberately: this entry reads the
+/// two kernel parameters, usable RAM and the two topology flags, never a memory
+/// figure, so a second *card* under `/sys/class/drm` would only trip the sysfs
+/// VRAM fallback's ordinal-ambiguity guard without changing what this check
+/// sees. The integrated node carries no `location_id` and so stays a
+/// kernel-only entry, keeping `has_apu` exactly as the other scenarios have it.
+fn plant_second_discrete_kfd_node(world: &E2eWorld) {
+    const DISCRETE_TARGET_VERSION: u32 = 110_000;
+    // `pci_dev_id()`: `(bus << 8) | devfn`, so 4352 (0x1100) in domain 0 is
+    // `0000:11:00.0` -- the address the `lspci` row below is given.
+    const DISCRETE_LOCATION_ID: u32 = 4352;
+    const DISCRETE_PCI_ID: &str = "0000:11:00.0";
+
+    let node = simulated_host_root(world).join("sys/class/kfd/kfd/topology/nodes/2");
+    std::fs::create_dir_all(&node).expect("failed to create the planted discrete KFD node");
+    std::fs::write(
+        node.join("properties"),
+        format!(
+            "cpu_cores_count 0\nsimd_count 256\ngfx_target_version {DISCRETE_TARGET_VERSION}\n\
+             domain 0\nlocation_id {DISCRETE_LOCATION_ID}\n"
+        ),
+    )
+    .expect("failed to write the planted discrete KFD node properties");
+
+    // Replaces the empty-bus `lspci` planted by `plant_single_gpu_with_memory`,
+    // which still has to succeed and still has to describe no card but this
+    // one -- the runner's own GPUs must not reach the report. Navi 31 is named
+    // rather than a bare "Device" row because the APU verdict comes off the
+    // name: `classify_amd_marketing_name` matches no APU keyword here and
+    // returns `(no target, false)`, which is the `Some(false)` this needs.
+    rocm_core::fake_executable::write_fake_executable(
+        &shared_pool_bin_dir(world).join("lspci"),
+        format!(
+            "#!/bin/sh\ncat <<'ROCM_E2E_EOF'\n{DISCRETE_PCI_ID} VGA compatible controller \
+             [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX] \
+             [1002:744c]\nROCM_E2E_EOF\n"
+        ),
+    )
+    .expect("failed to write the fake lspci carrying the discrete card");
+}
+
+/// Put a `journalctl` that prints `kernel_log` ahead of the host's own, in the
+/// `PATH` directory [`plant_single_gpu_with_memory`] already prepended.
+fn plant_fake_journalctl(world: &E2eWorld, kernel_log: &str) {
+    let journalctl = shared_pool_bin_dir(world).join("journalctl");
+    rocm_core::fake_executable::write_fake_executable(
+        &journalctl,
+        format!("#!/bin/sh\ncat <<'ROCM_E2E_EOF'\n{kernel_log}\nROCM_E2E_EOF\n"),
+    )
+    .expect("failed to write the fake journalctl");
+}
+
+/// Put the planted machine's environment back on the World for a *second* run.
+///
+/// `run_rocm_with_scenario_env` takes `command_env` rather than borrowing it, so
+/// a scenario that runs the CLI twice gets the real host on the second run
+/// unless it re-states the fixture. That is not a detail worth discovering from
+/// a mysterious result: without this, the second run of diagnose-100 described
+/// the runner instead of the planted APU. diagnose-100 is the only scenario
+/// that runs the CLI twice against one planted machine, and so the only caller
+/// here.
+fn restate_planted_machine_env(world: &mut E2eWorld) {
+    world.command_env.push((
+        "ROCM_CLI_TEST_HOST_ROOT",
+        simulated_host_root(world).into_os_string(),
+    ));
+    let path = std::env::join_paths(std::iter::once(shared_pool_bin_dir(world)).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .expect("PATH entries cannot hold a separator");
+    world.command_env.push(("PATH", path));
+}
+
+/// The kernel command line for a host that set both parameters, with the page
+/// limit given as `pages`.
+fn unified_memory_cmdline(pages: u64) -> String {
+    format!(
+        "BOOT_IMAGE=/boot/vmlinuz root=UUID=00000000-0000-0000-0000-000000000000 ro \
+         amdgpu.gttsize={UNIFIED_MEMORY_GTTSIZE_MIB} ttm.pages_limit={pages} quiet splash"
+    )
+}
+
+/// The `fix-25-apu-unified-memory` entry of the JSON report, or a panic naming
+/// what was reported instead.
+fn unified_memory_finding(world: &E2eWorld) -> serde_json::Value {
+    assert_eq!(world.cli_rc, Some(0), "diagnose is a query and exits 0");
+    let output = world.cli_output.clone().expect("no diagnose output");
+    let report: serde_json::Value = serde_json::from_str(&output)
+        .unwrap_or_else(|e| panic!("diagnose did not print JSON ({e}):\n{output}"));
+    report["matched"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the report carries no matched array:\n{output}"))
+        .iter()
+        .find(|entry| entry["id"] == "fix-25-apu-unified-memory")
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "no unified-memory cause was reported; the report listed {:?}:\n{output}",
+                report["matched"]
+                    .as_array()
+                    .map(|rows| rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>())
+            )
+        })
+}
+
+/// Every evidence line of a finding, joined.
+fn finding_evidence(finding: &serde_json::Value) -> String {
+    finding["evidence"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the finding carries no evidence: {finding:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `fix.summary` of a finding, or a panic naming the finding that had none.
+///
+/// Beside [`finding_evidence`] because the two are routinely confused and the
+/// confusion is silent: `evidence` is what was *read* on this host, `summary`
+/// is what the user is *told to do*, and an assertion aimed at the wrong one
+/// simply never matches. Panicking rather than defaulting to `""` is what makes
+/// that visible -- an empty default turns a missing summary into whichever
+/// `contains` assertion happens to run first.
+fn finding_summary(finding: &serde_json::Value) -> String {
+    finding["fix"]["summary"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the finding carries no fix summary: {finding:#}"))
+        .to_owned()
+}
+
+#[given("an integrated-GPU machine whose GTT aperture and TTM page limit disagree with each other")]
+async fn apu_with_inconsistent_memory_limits(world: &mut E2eWorld) {
+    plant_unified_memory_apu(
+        world,
+        &unified_memory_cmdline(UNIFIED_MEMORY_CAPPED_PAGES),
+        KERNEL_LOG_WITHOUT_SVM_FAILURE,
+    );
+}
+
+#[given("an integrated-GPU machine whose GTT aperture and TTM page limit agree")]
+async fn apu_with_consistent_memory_limits(world: &mut E2eWorld) {
+    plant_unified_memory_apu(
+        world,
+        &unified_memory_cmdline(UNIFIED_MEMORY_CONSISTENT_PAGES),
+        KERNEL_LOG_WITHOUT_SVM_FAILURE,
+    );
+}
+
+/// The RAM floor, which no other scenario reaches: the planted host elsewhere
+/// has 128 GiB.
+///
+/// 7 GiB is chosen rather than a token small number. It sits in the upper of
+/// the two bands below the 8 GiB floor -- above the break-even where three
+/// quarters of RAM would still fit under the kernel's ceiling -- so the entry
+/// has a figure it *could* name and declines anyway. A host below the
+/// break-even is declined by arithmetic and would pass this scenario without
+/// the floor existing at all.
+///
+/// Neither parameter is set, which is the state a small APU is actually in.
+#[given("an integrated-GPU machine with too little RAM to be given an aperture")]
+async fn apu_with_too_little_ram(world: &mut E2eWorld) {
+    plant_unified_memory_apu_with_ram(
+        world,
+        "BOOT_IMAGE=/boot/vmlinuz root=UUID=00000000-0000-0000-0000-000000000000 ro quiet splash",
+        KERNEL_LOG_WITHOUT_SVM_FAILURE,
+        SMALL_APU_RAM_KB,
+    );
+}
+
+/// The same inconsistent pair as diagnose-98, on a host that also carries a
+/// discrete AMD card.
+///
+/// The pair is what makes the entry fire, so the scenario is about the one
+/// thing that differs: the two kernel parameters are host-wide and the kernel
+/// log is matched by text, so neither can say which GPU a complaint came from,
+/// and the report has to disclose that rather than attribute it to the APU.
+#[given("an integrated-GPU machine that also carries a discrete AMD card")]
+async fn apu_beside_a_discrete_card(world: &mut E2eWorld) {
+    plant_unified_memory_apu(
+        world,
+        &unified_memory_cmdline(UNIFIED_MEMORY_CAPPED_PAGES),
+        KERNEL_LOG_WITHOUT_SVM_FAILURE,
+    );
+    plant_second_discrete_kfd_node(world);
+}
+
+#[given("an integrated-GPU machine whose kernel log reports an SVM mapping failure")]
+async fn apu_whose_kernel_log_reports_an_svm_failure(world: &mut E2eWorld) {
+    // The parameters agree, so the only thing left to carry the finding is the
+    // kernel's own line -- without that, this scenario would pass on the
+    // inconsistency instead and prove nothing about SVM.
+    plant_unified_memory_apu(
+        world,
+        &unified_memory_cmdline(UNIFIED_MEMORY_CONSISTENT_PAGES),
+        &kernel_log_with_svm_failure(),
+    );
+}
+
+#[when("the user asks the CLI to diagnose that machine's memory limits, in machine-readable form")]
+async fn user_diagnoses_unified_memory(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
 // ── A device group the machine cannot name ─────────────────────────
 
 /// The remedy a device-permission failure is diagnosed with.
@@ -6803,6 +7593,220 @@ async fn user_diagnoses_device_permission_failure(world: &mut E2eWorld) {
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
+}
+
+#[then("the CLI declines to name an aperture and says the machine is too small")]
+async fn assert_no_aperture_is_offered_below_the_floor(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    // The refusal is the *plan*, so it is read off `fix.summary` and not off
+    // `evidence`. The two are different fields with different jobs: `evidence`
+    // says what was read on this host -- the parameters, the RAM, the kernel
+    // log -- while the summary is what the user is told to do about it, and
+    // "no figure is recommended, here is why" is advice rather than a reading.
+    // Asserting it on `evidence` passed no matter what the entry recommended.
+    let summary = finding_summary(&finding);
+    // One decimal, and the literal the user sees. `{:.0}` would round a 7.6 GiB
+    // host to "8" next to the 8 GiB floor named in the same sentence.
+    assert!(
+        summary.contains("reports only 7.0 GiB of usable RAM"),
+        "the refusal has to name the figure it is refusing on, to one decimal: {summary}"
+    );
+    assert!(
+        summary.contains("no amdgpu.gttsize is recommended"),
+        "and has to say plainly that no figure is offered: {summary}"
+    );
+    // The upper band's reason. A host this size could fit the three-quarter
+    // share under the kernel's ceiling, so telling it the arithmetic forbids
+    // one would be untrue -- the margin is why it is declined.
+    assert!(
+        summary.contains("does fit under that") && summary.contains("only by"),
+        "a 7 GiB host is declined on margin, not on arithmetic that cannot work: {summary}"
+    );
+    let fix = &finding["fix"];
+    let commands = fix["commands"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the fix carries no commands: {fix:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        !commands.iter().any(|line| line.contains("amdgpu.gttsize=")),
+        "a plan that declines to size an aperture must not print one to set: {commands:?}"
+    );
+    assert_eq!(
+        fix["needs_reboot"],
+        serde_json::Value::Bool(false),
+        "nothing is being changed, so nothing needs a reboot: {fix:#}"
+    );
+}
+
+#[then("the report says the discrete card may be the one that is complaining")]
+async fn assert_discrete_card_ambiguity_is_disclosed(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let evidence = finding_evidence(&finding);
+    assert!(
+        evidence.contains("may have come from the discrete card"),
+        "the parameters are host-wide and the log is matched by text, so the report must not \
+         pin the complaint on the integrated GPU: {evidence}"
+    );
+}
+
+#[then("the CLI names the page limit as the ceiling that really applies")]
+async fn assert_page_limit_named_as_the_real_ceiling(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let evidence = finding_evidence(&finding);
+    let capped_mib = UNIFIED_MEMORY_CAPPED_PAGES / PAGES_PER_MIB;
+    assert!(
+        evidence.contains(&format!("capped at {capped_mib} MiB")),
+        "the aperture the host asked for is {UNIFIED_MEMORY_GTTSIZE_MIB} MiB and the page limit \
+         allows {capped_mib} MiB; the evidence has to name the smaller one, because \"both \
+         parameters are set\" is what the user already believes: {evidence}"
+    );
+    assert!(
+        evidence.contains(&format!("ttm.pages_limit={UNIFIED_MEMORY_CAPPED_PAGES}"))
+            && evidence.contains(&format!("amdgpu.gttsize={UNIFIED_MEMORY_GTTSIZE_MIB}")),
+        "both parameters have to be quoted back as the machine has them: {evidence}"
+    );
+}
+
+#[then("the CLI offers a consistent pair sized to usable RAM, needing sudo and a reboot")]
+async fn assert_sized_pair_is_offered(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let fix = &finding["fix"];
+    let commands = fix["commands"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the fix carries no commands: {fix:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Three quarters of the planted 128 GiB, and a page limit derived from it,
+    // so the pair the CLI prints cannot itself be inconsistent.
+    assert!(
+        commands.contains(&format!(
+            "amdgpu.gttsize={UNIFIED_MEMORY_GTTSIZE_MIB} ttm.pages_limit={UNIFIED_MEMORY_CONSISTENT_PAGES}"
+        )),
+        "the plan must offer a pair sized to the machine's {} GiB of RAM: {commands}",
+        UNIFIED_MEMORY_RAM_KB / 1024 / 1024
+    );
+    assert_eq!(fix["needs_sudo"], serde_json::Value::Bool(true), "{fix:#}");
+    assert_eq!(
+        fix["needs_reboot"],
+        serde_json::Value::Bool(true),
+        "{fix:#}"
+    );
+    // A reboot is the only thing that makes the change real, so the check has
+    // to read the parameter back off the booted kernel rather than assert that
+    // an editor exited.
+    let verify = fix["verify"].as_str().unwrap_or_default();
+    assert!(
+        verify.contains("/proc/cmdline") && verify.contains("gttsize"),
+        "the verify step has to re-read the parameter after the reboot: {verify}"
+    );
+}
+
+#[then("the BIOS carve-out is given as advice rather than as a command to run")]
+async fn assert_bios_carve_out_is_advice(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let fix = &finding["fix"];
+    let notes = fix["notes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the fix carries no notes: {fix:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        notes.contains("UMA Frame Buffer Size"),
+        "the carve-out is a firmware setting, so the advice has to name what to look for in the \
+         UEFI setup: {notes}"
+    );
+    let commands = fix["commands"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the fix carries no commands: {fix:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        !commands
+            .iter()
+            .any(|line| line.to_lowercase().contains("bios")
+                || line.to_lowercase().contains("carve-out")),
+        "nobody can run a firmware setting, so it must not appear among the commands: \
+         {commands:?}"
+    );
+}
+
+#[then("no unified-memory cause is reported for that machine")]
+async fn assert_no_unified_memory_cause(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "diagnose is a query and exits 0");
+    let output = world.cli_output.clone().expect("no diagnose output");
+    let report: serde_json::Value = serde_json::from_str(&output)
+        .unwrap_or_else(|e| panic!("diagnose did not print JSON ({e}):\n{output}"));
+    let matched = report["matched"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the report carries no matched array:\n{output}"));
+    assert!(
+        matched
+            .iter()
+            .all(|entry| entry["id"] != "fix-25-apu-unified-memory"),
+        "a machine whose two limits agree, with nothing in its kernel log, is correctly \
+         configured and must not be told otherwise:\n{output}"
+    );
+}
+
+#[then("the CLI reports the kernel's own SVM mapping failure as the cause")]
+async fn assert_svm_failure_is_reported(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let evidence = finding_evidence(&finding);
+    assert!(
+        evidence.contains("SVM mapping failed, exceeds resident system memory limit"),
+        "the kernel line itself is the evidence, so it has to be quoted: {evidence}"
+    );
+    assert!(
+        finding["score"].as_i64().unwrap_or_default() >= 50,
+        "the driver's own refusal is a cause, not a hint: {finding:#}"
+    );
+}
+
+#[when("that machine's kernel log no longer carries the failure, and the CLI is asked again")]
+async fn user_diagnoses_the_same_machine_with_the_failure_gone(world: &mut E2eWorld) {
+    // The same machine, so the two answers are compared on one host rather than
+    // across lanes.
+    plant_fake_journalctl(world, KERNEL_LOG_WITHOUT_SVM_FAILURE);
+    // And a page limit that disagrees, so there is still a finding to read the
+    // log verdict off: with the limits agreeing and the failure gone there is
+    // correctly nothing to report at all.
+    std::fs::write(
+        simulated_host_root(world).join("proc/cmdline"),
+        format!("{}\n", unified_memory_cmdline(UNIFIED_MEMORY_CAPPED_PAGES)),
+    )
+    .expect("failed to rewrite the planted /proc/cmdline");
+    restate_planted_machine_env(world);
+
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the report says only that the recent log was read, not that the machine never failed")]
+async fn assert_absent_svm_failure_is_qualified(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let evidence = finding_evidence(&finding);
+    assert!(
+        !evidence.contains("SVM mapping failed, exceeds resident"),
+        "the failure was removed from the log, so nothing may still quote it: {evidence}"
+    );
+    let verdict = evidence
+        .lines()
+        .find(|line| line.contains("SVM mapping failure"))
+        .unwrap_or_else(|| panic!("the log verdict is always stated: {evidence}"));
+    assert!(
+        verdict.contains("recent kernel log") && verdict.contains("would not be seen here"),
+        "\"no SVM failures\" and \"none in the window that was read\" are different answers, and \
+         only the second one is true: {verdict}"
+    );
 }
 
 #[then("every group named in the remedy exists on the machine")]

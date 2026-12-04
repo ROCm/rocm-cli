@@ -107,6 +107,23 @@ pub(crate) enum Command {
     /// leading `#1`, `#2` are ranking positions for reading order only; `rocm fix`
     /// takes the id, not the position. An established cause that leaves the GPU
     /// unreachable is listed first, and the closing line names the first cause.
+    ///
+    /// On Linux it also sizes an integrated GPU's share of system memory
+    /// (`fix-25-apu-unified-memory`): `amdgpu.gttsize` counts MiB and
+    /// `ttm.pages_limit` counts 4 KiB pages, so a page limit below
+    /// `gttsize x 256` caps the aperture however large `gttsize` reads, and it
+    /// is that smaller ceiling the report names. It also reads the amdkfd
+    /// `SVM mapping failed` line out of the recent kernel log; only a bounded
+    /// window of that log is read, so its absence is reported as such rather
+    /// than as "this machine has never failed", and a log that could not be
+    /// read at all (`kernel.dmesg_restrict=1`, the usual default, without
+    /// `sudo`) is reported as unread rather than as clean. The driver's other
+    /// SVM line, `already allocated by SVM`, is read too but scored lower and
+    /// reported as the address collision it is rather than as a refused
+    /// reservation. On a machine carrying a discrete AMD GPU as well as an
+    /// integrated one the report says so: neither the kernel parameters nor
+    /// the log lines are attributed to a device, so the complaint may have
+    /// come from the discrete card.
     Diagnose {
         /// Raw error text from the user; sharpens keyword scoring. A few failure
         /// modes show only in such text (a vLLM out-of-memory error, for one).
@@ -188,6 +205,12 @@ pub(crate) enum Command {
         ///
         /// Takes a curated model name or alias (see `rocm model`), or a GGUF
         /// model: a local `.gguf` path, or `owner/repo:QUANT` on Hugging Face.
+        /// A bare `owner/repo`, with no quantization, names the repository
+        /// rather than one file and is answered for every quantization it
+        /// publishes - one row each, smallest first, with the file's size and
+        /// its verdict, a header read per file; the 12 smallest at most,
+        /// and only as far as the two-minute budget reaches, with the rest
+        /// listed as not estimated and the reason given rather than guessed.
         /// No weights are downloaded. A curated model is answered from its
         /// recipe and this host's GPU. A GGUF outside the catalog is estimated
         /// from its file header (for a remote file: one repository listing, a
@@ -1651,6 +1674,86 @@ mod tests {
         }
         let over = (rocm_core::gguf_fit::MAX_CONTEXT_SIZE + 1).to_string();
         assert!(parse_diagnose(&["--model", "o/r:Q4_K_M", "--context-size", &over]).is_err());
+    }
+
+    // How many quantizations of one repository `rocm diagnose --model` reads is
+    // `MAX_PROBED_QUANTIZATIONS` in `gguf_source.rs`, and `--model`'s help is
+    // where a user reads it before running the command. A doc comment cannot
+    // interpolate a constant, so nothing but this ties the sentence to the cap
+    // it describes. Mutation: change the constant and this fails on the stale
+    // sentence, which is the one surface a bump would otherwise leave behind.
+    #[test]
+    fn the_model_help_states_the_cap_on_quantizations_read_in_one_command() {
+        let mut command = Cli::command();
+        let model = command
+            .find_subcommand_mut("diagnose")
+            .expect("diagnose subcommand")
+            .get_arguments()
+            .find(|arg| arg.get_id() == "model")
+            .expect("`rocm diagnose` must offer --model");
+        let model_help = model
+            .get_long_help()
+            .or_else(|| model.get_help())
+            .expect("--model must be documented")
+            .to_string();
+        let flat = model_help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cap = format!(
+            "the {} smallest at most",
+            rocm_core::gguf_source::MAX_PROBED_QUANTIZATIONS
+        );
+        assert!(
+            flat.contains(&cap),
+            "`rocm diagnose --help` must state the cap the command actually \
+             applies (`{cap}`):\n{model_help}"
+        );
+    }
+
+    // The other bound on a repository read, and the other figure the same help
+    // sentence states: `TOTAL_BUDGET` in `gguf_source.rs`. The cap above has
+    // this test and the budget did not, so two figures in one sentence were
+    // held to the code to different standards. A doc comment cannot interpolate
+    // a constant, so nothing but this ties the words to the budget they
+    // describe. `docs/manual-testing.md` states the same figure as the
+    // observation a tester checks, so it is pinned here too rather than left as
+    // the one uncovered copy. Mutation: change `TOTAL_BUDGET` and this fails on
+    // the stale sentences.
+    #[test]
+    fn the_model_help_states_the_budget_the_repository_read_shares() {
+        // A literal, for the reason the sibling test in `gguf_source.rs` gives:
+        // a phrase built from the constant would match every value of it.
+        const SPELLED_MINUTES: u64 = 2;
+        const PHRASE: &str = "two-minute budget";
+        assert_eq!(
+            rocm_core::gguf_source::TOTAL_BUDGET.as_secs(),
+            SPELLED_MINUTES * 60,
+            "`rocm diagnose --help` says `{PHRASE}`; TOTAL_BUDGET no longer agrees"
+        );
+        let mut command = Cli::command();
+        let model = command
+            .find_subcommand_mut("diagnose")
+            .expect("diagnose subcommand")
+            .get_arguments()
+            .find(|arg| arg.get_id() == "model")
+            .expect("`rocm diagnose` must offer --model");
+        let model_help = model
+            .get_long_help()
+            .or_else(|| model.get_help())
+            .expect("--model must be documented")
+            .to_string();
+        let flat = model_help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(PHRASE),
+            "`rocm diagnose --help` must state the budget the command actually \
+             applies (`{PHRASE}`):\n{model_help}"
+        );
+        let manual = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manual-testing.md"),
+        )
+        .expect("docs/manual-testing.md at the repo root");
+        assert!(
+            manual.contains("finishes within two minutes"),
+            "docs/manual-testing.md has to state the same budget a tester waits out"
+        );
     }
 
     // `--yes` approves a restart, so on its own it asks for something that was

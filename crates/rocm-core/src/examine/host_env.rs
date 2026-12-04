@@ -69,6 +69,16 @@ pub(super) fn probe_os(e: &mut Examination) {
         if let Some(param) = parse_iommu_param(&e.kernel_cmdline) {
             e.iommu_kernel_param = param;
         }
+        e.amdgpu_gttsize_mib = parse_gttsize_mib(&e.kernel_cmdline);
+        e.ttm_pages_limit = parse_ttm_pages_limit(&e.kernel_cmdline);
+        // Read here rather than in the GPU probes: the figure is the host's
+        // usable RAM -- `MemTotal`, already net of the integrated GPU's BIOS
+        // carve-out, not the RAM on the board -- so it is a property of the
+        // host rather than of any device, and the unified-memory entry in the
+        // catalog sizes its advice against it. `/proc/meminfo` is a re-rooted
+        // read like `/proc/cmdline` above, so a simulated host root supplies
+        // both.
+        e.system_ram_gib = crate::host_gpu::detect_system_ram_gib();
         // One shared answer. This used to be its own predicate, and it differed
         // from the install summary's — so `rocm examine` and `rocm examine
         // --json` could disagree about the platform they were describing.
@@ -118,6 +128,53 @@ pub(super) fn parse_iommu_param(cmdline: &str) -> Option<String> {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
     })
+}
+
+/// The value of the first `<key>=<number>` token on `cmdline`, for the keys in
+/// `keys`.
+///
+/// Decimal only: the amdgpu and TTM module parameters are `uint`/`ulong`
+/// parameters the kernel parses with `kstrtouint`, which accepts `0x`-prefixed
+/// and octal forms as well, but nothing in the wild writes them that way and
+/// accepting a form this function cannot round-trip into advice would be worse
+/// than reporting the parameter as unset. A token that does not parse reads as
+/// absent for the same reason.
+fn parse_u64_kernel_param(cmdline: &str, keys: &[&str]) -> Option<u64> {
+    cmdline.split_whitespace().find_map(|token| {
+        keys.iter()
+            .find_map(|key| token.strip_prefix(&format!("{key}=")))
+            .and_then(|value| value.parse::<u64>().ok())
+    })
+}
+
+/// `amdgpu.gttsize=<MiB>`: the cap the amdgpu driver puts on the GTT aperture,
+/// in **MiB**.
+pub(super) fn parse_gttsize_mib(cmdline: &str) -> Option<u64> {
+    parse_u64_kernel_param(cmdline, &["amdgpu.gttsize"])
+}
+
+/// `ttm.pages_limit=<pages>`: the cap TTM puts on the pages it will hand out,
+/// in **4 KiB pages**.
+///
+/// Two spellings, because the module that owns the parameter depends on how the
+/// driver was installed: the in-tree driver's TTM is `ttm`, while the
+/// out-of-tree `amdgpu-dkms` packages ship their own copy as `amdttm`. A host
+/// that set the parameter under the name its own driver uses must not read as
+/// not having set it at all.
+///
+/// **Both spellings at once: the first token on the command line wins.** That
+/// is plausible after moving between an in-tree driver and `amdgpu-dkms`
+/// without tidying GRUB, and the token that wins is not necessarily the one in
+/// effect -- only the TTM module actually loaded reads its own name, and this
+/// function is handed a string with no way to know which that is. The tie-break
+/// is therefore stated rather than discovered: first in command-line order, and
+/// pinned by `the_first_ttm_spelling_on_the_command_line_wins` so a refactor
+/// cannot quietly reverse it. Resolving it properly would mean reading
+/// `/proc/modules` or `/sys/module`, which is a different probe; until then the
+/// one note this entry already prints -- set the name your own driver uses,
+/// the other has no effect -- is also the advice for this case.
+pub(super) fn parse_ttm_pages_limit(cmdline: &str) -> Option<u64> {
+    parse_u64_kernel_param(cmdline, &["ttm.pages_limit", "amdttm.pages_limit"])
 }
 
 /// Fill the CPU fields from the shared reader's answer. A CPU that could not be
@@ -287,40 +344,299 @@ pub(super) fn probe_container(e: &mut Examination) {
     }
 }
 
-pub(super) fn probe_dmesg_amdgpu(e: &mut Examination) {
-    let (rc, out, _) = run("journalctl", &["-k", "--no-pager", "-n", "400"], MEDIUM);
-    let text = if rc == 0 && !out.is_empty() {
-        out
+/// How many lines of the kernel log [`probe_dmesg_amdgpu`] asks `journalctl`
+/// for.
+///
+/// Published because a reader of a finding has to know how far back the
+/// evidence goes: an amdgpu failure older than this window is simply not in
+/// `dmesg_amdgpu_tail`, and a check that said "no such failure" without saying
+/// where it looked would be reporting the window as the machine's history.
+/// `check_25_apu_unified_memory` in `diagnose/linux.rs` states both figures in
+/// its evidence from these constants.
+pub(crate) const DMESG_LINES_SCANNED: usize = 400;
+
+/// How many matching lines [`probe_dmesg_amdgpu`] keeps in total, the newest
+/// ones.
+///
+/// [`amdgpu_log_hits`] splits this budget across two buckets rather than
+/// applying it to one list. A GPU reset or a firmware load prints `ring` and
+/// `psp` lines by the dozen, and against a single newest-wins list that burst
+/// would push an older `SVM mapping failed` out of the window -- so the one
+/// check that reads those lines would report "no SVM failure in the recent
+/// kernel log" on a machine whose log still held one.
+pub(crate) const DMESG_HITS_KEPT: usize = 15;
+
+/// The kernel log line the amdkfd driver leaves when an SVM range could not be
+/// reserved, lower-cased for matching.
+///
+/// `pr_info("SVM mapping failed, exceeds resident system memory limit\n")` in
+/// `drivers/gpu/drm/amd/amdkfd/kfd_svm.c`'s `svm_range_new` (v6.12, line 339),
+/// reached when `amdgpu_amdkfd_reserve_mem_limit` refuses the registration. The
+/// line is carried through to the user by `check_25_apu_unified_memory`, so the
+/// probe's keyword list and the check's detector read the same constant.
+pub(crate) const SVM_MAPPING_FAILED: &str = "svm mapping failed";
+
+/// The companion line, emitted when a host buffer the application asked the GPU
+/// to use is already covered by an SVM range.
+///
+/// A different file and a louder level than [`SVM_MAPPING_FAILED`], which is
+/// worth keeping straight because the two are easily assumed to share a site:
+/// this one is `pr_err` in `kfd_ioctl_alloc_memory_of_gpu`, in
+/// `drivers/gpu/drm/amd/amdkfd/kfd_chardev.c` (v6.12, lines 1065 and 1078),
+/// under `#if IS_ENABLED(CONFIG_HSA_AMD_SVM)`. It has two spellings there --
+/// `"Address: 0x%llx already allocated by SVM\n"` when the requested virtual
+/// address is already in an SVM range, and
+/// `"User Buffer Address: 0x%llx already allocated by SVM\n"` for the userptr
+/// case -- and the common tail below matches both.
+pub(crate) const SVM_ALREADY_ALLOCATED: &str = "already allocated by svm";
+
+/// Which of the two amdkfd SVM lines a kernel-log line is, if either.
+///
+/// The two are kept apart rather than collapsed into one "SVM failure",
+/// because they are different faults with different fixes -- see the variants
+/// and the constants they name. `check_25_apu_unified_memory` scores and words
+/// them separately, mirroring the split the paste table
+/// `KEYWORDS_APU_UNIFIED_MEMORY` in `diagnose/scoring.rs` already makes for
+/// the same two strings typed by a user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SvmLogKind {
+    /// [`SVM_MAPPING_FAILED`]: a host-memory reservation refused against the
+    /// kernel's own ceiling. The fault this entry is about.
+    MappingFailed,
+    /// [`SVM_ALREADY_ALLOCATED`]: an address collision between a buffer the
+    /// application registered and an existing SVM range. Not a shortage of
+    /// host memory, so the aperture parameters do not necessarily explain it.
+    AlreadyAllocated,
+}
+
+/// Which amdkfd SVM line `line` is, matched case-insensitively, or `None`.
+///
+/// Classifies one line. Which kind wins when a *log* holds both is the
+/// reader's decision, not this function's: `svm_evidence` in `diagnose/linux.rs`
+/// scans for [`SvmLogKind::MappingFailed`] across the whole window before
+/// settling for a collision, because the collision line can be a downstream
+/// symptom of a pool that is already full but never the other way round, and
+/// whichever the kernel printed first says nothing about that.
+pub(crate) fn svm_log_kind(line: &str) -> Option<SvmLogKind> {
+    let lower = line.to_lowercase();
+    if lower.contains(SVM_MAPPING_FAILED) {
+        Some(SvmLogKind::MappingFailed)
+    } else if lower.contains(SVM_ALREADY_ALLOCATED) {
+        Some(SvmLogKind::AlreadyAllocated)
     } else {
-        let (rc2, out2, _) = run("dmesg", &[], SHORT);
-        if rc2 == 0 { out2 } else { String::new() }
-    };
-    if text.is_empty() {
-        return;
+        None
     }
-    let interesting = [
-        "page fault",
-        "ras controller",
-        "vm_fault",
-        "amdgpu_device_init",
-        "out_of_registers",
-        "ring",
-        "gpu reset",
-        "psp",
-        "hw_fault",
-    ];
-    let mut hits: Vec<String> = Vec::new();
+}
+
+/// Whether `line` is one of the amdkfd SVM lines the unified-memory check
+/// reads, matched case-insensitively.
+///
+/// One predicate, shared by [`amdgpu_log_hits`] -- which gives these lines a
+/// bucket of their own so unrelated amdgpu chatter cannot evict them -- and by
+/// `check_25_apu_unified_memory`, which reads them back out of
+/// `dmesg_amdgpu_tail`. Were the two to drift apart, the probe would be
+/// reserving space for lines the check does not recognise while dropping the
+/// ones it does, and the reserved bucket would protect nothing.
+///
+/// Both kinds keep their reserved share of the window. The collision line is
+/// not dropped from the bucket merely because it scores less: it is still
+/// evidence the check prints, and a line that is evicted cannot be read back
+/// at all, which would be a worse answer than a correctly weighted one.
+/// Defined in terms of [`svm_log_kind`] so the bucket and the reader can only
+/// ever recognise the same set of lines.
+pub(crate) fn is_svm_log_line(line: &str) -> bool {
+    svm_log_kind(line).is_some()
+}
+
+/// The phrases that make an amdgpu kernel-log line worth keeping, matched
+/// against the lower-cased line.
+const INTERESTING_DMESG_PHRASES: &[&str] = &[
+    "page fault",
+    "ras controller",
+    "vm_fault",
+    "amdgpu_device_init",
+    "out_of_registers",
+    "ring",
+    "gpu reset",
+    "psp",
+    "hw_fault",
+    SVM_MAPPING_FAILED,
+    SVM_ALREADY_ALLOCATED,
+];
+
+/// The amdgpu lines of `text` worth keeping, newest last, at most
+/// [`DMESG_HITS_KEPT`] of them.
+///
+/// Split out of [`probe_dmesg_amdgpu`] so the selection can be tested against
+/// real kernel-log lines without a kernel log.
+///
+/// The line filter stays `amdgpu`/`amdkfd` rather than widening to `kfd` or
+/// `svm`. The amdkfd sources are compiled into the amdgpu module and include
+/// `amdgpu.h`, which does `#define pr_fmt(fmt) "amdgpu: " fmt`, so every
+/// `pr_*` line those files emit -- `SVM mapping failed, ...` included -- is
+/// prefixed `amdgpu:` and already passes. Widening to a bare `svm` would admit
+/// the unrelated AMD-V lines a host prints at boot (`kvm_amd`'s `SVM` messages
+/// name the virtualisation extension, not shared virtual memory), which is the
+/// flooding this filter exists to prevent.
+///
+/// The budget is split rather than shared. [`is_svm_log_line`] matches get
+/// first call on it, and only what they leave goes to the rest, so an SVM
+/// failure cannot be evicted by `ring` or `psp` chatter that happens to be
+/// newer -- the eviction that would make the unified-memory check say the
+/// recent log holds no failure when it does. The total is still capped at
+/// [`DMESG_HITS_KEPT`], and the survivors are returned in the order the kernel
+/// printed them rather than grouped by bucket, so timestamps still read
+/// forwards.
+fn amdgpu_log_hits(text: &str) -> Vec<String> {
+    // Position in the log, the line, and which bucket it belongs to.
+    let mut hits: Vec<(usize, String, bool)> = Vec::new();
     for line in text.lines() {
         if !line.contains("amdgpu") && !line.contains("amdkfd") {
             continue;
         }
         let lower = line.to_lowercase();
-        if interesting.iter().any(|s| lower.contains(s)) {
-            hits.push(line.trim().chars().take(300).collect());
+        if INTERESTING_DMESG_PHRASES
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+        {
+            let kept: String = line.trim().chars().take(300).collect();
+            // `lower` is already lower-cased, but `is_svm_log_line` is the
+            // predicate the reader uses and must stay the single definition.
+            let is_svm = is_svm_log_line(&kept);
+            hits.push((hits.len(), kept, is_svm));
         }
     }
-    let start = hits.len().saturating_sub(15);
-    e.dmesg_amdgpu_tail = hits.split_off(start);
+
+    let svm_total = hits.iter().filter(|(_, _, is_svm)| *is_svm).count();
+    let mut svm_budget = svm_total.min(DMESG_HITS_KEPT);
+    let mut other_budget = DMESG_HITS_KEPT - svm_budget;
+
+    // Newest first, so that what a full bucket drops is its oldest.
+    let mut selected: Vec<(usize, String)> = Vec::new();
+    for (index, line, is_svm) in hits.into_iter().rev() {
+        let budget = if is_svm {
+            &mut svm_budget
+        } else {
+            &mut other_budget
+        };
+        if *budget == 0 {
+            continue;
+        }
+        *budget -= 1;
+        selected.push((index, line));
+    }
+    selected.sort_by_key(|(index, _)| *index);
+    selected.into_iter().map(|(_, line)| line).collect()
+}
+
+/// Whether a `journalctl` that exited 0 actually handed over any log line.
+///
+/// `journalctl -k` exits **0** with `-- No entries --` on stdout when there is
+/// no system journal to read -- a host that logs only to `dmesg`, or an
+/// unprivileged user who can open nothing but their own journal. Treating a
+/// zero exit as an answer therefore reports an empty window as a clean one and
+/// never asks `dmesg`, which is the reader that would have answered.
+///
+/// journald writes its own notices as `-- ... --` on their own line (`-- No
+/// entries --`, `-- Boot ... --`). A kernel log line always carries a
+/// timestamp and a facility, so it never takes that shape, and discarding the
+/// notices costs nothing even when real lines sit beside them.
+fn journalctl_answered(out: &str) -> bool {
+    out.lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && (!line.starts_with("--") || !line.ends_with("--")))
+}
+
+/// What a check is told when neither reader would open the kernel log.
+///
+/// Named rather than formatted, so the one check that reasons about the kernel
+/// log can say the same thing; see [`probe_dmesg_amdgpu`] for why the
+/// distinction is worth recording at all.
+///
+/// The advice names both ways in, because `sudo` answers only one of them. An
+/// unprivileged user on a `kernel.dmesg_restrict=1` host gains the read by
+/// raising privilege; a process inside a container is commonly **already**
+/// root and still refused, because Docker drops `CAP_SYSLOG` and the image has
+/// no `journalctl`. Telling that second user to re-run with `sudo` sends them
+/// after a permission they already hold.
+pub(crate) const KERNEL_LOG_UNREADABLE: &str = "Neither `journalctl -k` nor `dmesg` could read the kernel log, so the recent \
+     kernel log was not scanned. On a host that is the kernel.dmesg_restrict=1 \
+     default of Debian/Ubuntu/Fedora, re-running with sudo gets the read. In a \
+     container it does not: the kernel log belongs to the host and the \
+     container is refused it even as root, so run `dmesg` on the host instead.";
+
+/// Fill `dmesg_amdgpu_tail` from the recent kernel log, and say so when the log
+/// could not be read at all.
+///
+/// Saying so is the point. `kernel.dmesg_restrict=1` is the default on Debian,
+/// Ubuntu and Fedora, so an unprivileged `dmesg` being refused is the ordinary
+/// case rather than an exotic one -- and without the flag a host whose log
+/// nobody could open produces exactly the same empty `dmesg_amdgpu_tail` as a
+/// host whose log was read and held nothing. `check_25_apu_unified_memory`
+/// then told both of them that the recent log shows no SVM failure, which is a
+/// claim about a window the first host never scanned.
+///
+/// So the three outcomes are kept apart rather than collapsed into "empty": a
+/// reader answered and the log held matches, a reader answered and it held none,
+/// and no reader answered. The third sets
+/// [`Examination::kernel_log_unreadable`](crate::examine::Examination) and
+/// **not** a `probe_failures` entry, which would make `status` `degraded`.
+/// This probe runs on every Linux host and only the APU unified-memory check
+/// reads what it found, so an entry would re-grade a discrete-GPU host and
+/// every default container with a GPU over a fact neither of them uses.
+///
+/// That matches the rest of the file rather than departing from it: `uname -r`
+/// and the unified-memory cmdline parameters deliberately record no entry
+/// either, because a host that cannot answer them is not degraded. The test is
+/// whether a reader would otherwise be told something untrue -- here one would
+/// be, which is why the fact is recorded at all, just not where it changes a
+/// verdict nothing else consults.
+pub(super) fn probe_dmesg_amdgpu(e: &mut Examination) {
+    let lines = DMESG_LINES_SCANNED.to_string();
+    let (status, out, _) = run("journalctl", &["-k", "--no-pager", "-n", &lines], MEDIUM);
+    record_kernel_log(e, (status, out), || {
+        let (status, out, _) = run("dmesg", &[], SHORT);
+        (status, out)
+    });
+}
+
+/// [`probe_dmesg_amdgpu`] with the two readers' answers supplied, so the
+/// decision between the three outcomes can be driven on any host.
+///
+/// Split out for the reason `probe_cpu_windows_with` is: the behaviour worth
+/// pinning is which answer each pair of exit statuses produces, and reaching it
+/// through the real commands would mean planting a fake `journalctl` and a fake
+/// `dmesg` on `PATH` for a decision that is pure. `dmesg` is taken as a closure
+/// so it still does not run when `journalctl` already answered.
+///
+/// Each answer is the `(exit status, stdout)` pair [`run`] returns, with its
+/// stderr dropped: nothing here reads it.
+fn record_kernel_log(
+    e: &mut Examination,
+    journalctl: (i32, String),
+    dmesg: impl FnOnce() -> (i32, String),
+) {
+    let (status, out) = journalctl;
+    if status == 0 && journalctl_answered(&out) {
+        e.dmesg_amdgpu_tail = amdgpu_log_hits(&out);
+        return;
+    }
+    // `journalctl` is absent on a host with no systemd journal, is refused a
+    // restricted read, and exits 0 saying `-- No entries --` when there is no
+    // journal to read; in all three `dmesg` is the second opinion. Its exit
+    // status is what separates "could not read" from "read, and empty": a
+    // permission-denied `dmesg` exits non-zero, where a host that booted
+    // quietly exits 0 with nothing to show.
+    let (status, out) = dmesg();
+    if status != 0 {
+        // Its own field, not a `probe_failures` entry: this probe runs on every
+        // Linux host and only the APU unified-memory check reads it, so a
+        // failure here must not re-grade an unrelated host to `degraded`. See
+        // `Examination::kernel_log_unreadable`.
+        e.kernel_log_unreadable = true;
+        return;
+    }
+    e.dmesg_amdgpu_tail = amdgpu_log_hits(&out);
 }
 
 #[cfg(test)]
@@ -335,6 +651,328 @@ mod tests {
             has_amd_gpu: true,
             ..Examination::default()
         }
+    }
+
+    /// The two unified-memory parameters are lifted out of the cmdline the way
+    /// `iommu=` is, in the units the kernel documents for each, and both
+    /// spellings of the TTM one are read.
+    #[test]
+    fn the_unified_memory_kernel_parameters_are_read_in_their_own_units() {
+        let cmdline = "BOOT_IMAGE=/vmlinuz root=UUID=1234 amdgpu.gttsize=98304 \
+                       ttm.pages_limit=25165824 quiet splash";
+        assert_eq!(parse_gttsize_mib(cmdline), Some(98_304));
+        assert_eq!(parse_ttm_pages_limit(cmdline), Some(25_165_824));
+
+        // The out-of-tree `amdgpu-dkms` driver ships TTM as `amdttm`, and a
+        // host that set it under that name has set it.
+        assert_eq!(
+            parse_ttm_pages_limit("amdttm.pages_limit=16777216"),
+            Some(16_777_216)
+        );
+
+        // Nothing set, a value that is not a number, and a bare key with no
+        // value all read as absent rather than as zero: zero is a real
+        // (catastrophic) setting and must not be invented.
+        for absent in [
+            "quiet splash",
+            "amdgpu.gttsize=huge ttm.pages_limit=",
+            "amdgpu.gttsize ttm.pages_limit",
+        ] {
+            assert_eq!(parse_gttsize_mib(absent), None, "{absent:?}");
+            assert_eq!(parse_ttm_pages_limit(absent), None, "{absent:?}");
+        }
+        // A parameter that merely ends with the key's name is a different
+        // parameter.
+        assert_eq!(parse_gttsize_mib("notamdgpu.gttsize=4096"), None);
+    }
+
+    /// The kernel-log read has three outcomes, and only the unreadable one
+    /// raises the flag.
+    ///
+    /// The pair that matters is the last two: both leave `dmesg_amdgpu_tail`
+    /// empty, and `kernel_log_unreadable` is the only thing that tells a
+    /// reader whether the window was scanned. Without it,
+    /// `check_25_apu_unified_memory` tells a host with
+    /// `kernel.dmesg_restrict=1` -- the Debian/Ubuntu/Fedora default for an
+    /// unprivileged user -- that its recent log holds no SVM failure.
+    ///
+    /// Also pinned: `dmesg` is not run at all when `journalctl` answered, so a
+    /// working host does not pay for a second subprocess.
+    #[test]
+    fn only_a_kernel_log_that_could_not_be_read_raises_the_flag() {
+        let svm = "amdgpu: SVM mapping failed, exceeds resident system memory limit";
+
+        // journalctl answered: its text is used and dmesg never runs.
+        let mut read = linux_host_with_a_gpu();
+        let mut dmesg_ran = false;
+        record_kernel_log(&mut read, (0, format!("{svm}\n")), || {
+            dmesg_ran = true;
+            (0, String::new())
+        });
+        assert!(!dmesg_ran, "journalctl answered; dmesg must not be asked");
+        assert_eq!(read.dmesg_amdgpu_tail, vec![svm.to_owned()]);
+        assert!(!read.kernel_log_unreadable);
+        assert!(read.probe_failures.is_empty(), "{:?}", read.probe_failures);
+
+        // journalctl silent, dmesg answered with an empty log: read, and clean.
+        let mut clean = linux_host_with_a_gpu();
+        record_kernel_log(&mut clean, (1, String::new()), || (0, String::new()));
+        assert!(clean.dmesg_amdgpu_tail.is_empty());
+        assert!(
+            !clean.kernel_log_unreadable,
+            "a log that was read and held nothing was read"
+        );
+        assert!(
+            clean.probe_failures.is_empty(),
+            "a log that was read and held nothing is a healthy host, not a degraded one: {:?}",
+            clean.probe_failures
+        );
+
+        // Neither would answer: the same empty tail, and the flag that says so.
+        let mut restricted = linux_host_with_a_gpu();
+        record_kernel_log(&mut restricted, (1, String::new()), || (1, String::new()));
+        assert!(restricted.dmesg_amdgpu_tail.is_empty());
+        assert!(
+            restricted.kernel_log_unreadable,
+            "an unreadable kernel log must say so, or it reads as a clean one"
+        );
+    }
+
+    /// A log nobody could read must not re-grade the host to `degraded`.
+    ///
+    /// `probe_dmesg_amdgpu` runs on every Linux host, discrete GPUs and
+    /// containers included, while only `check_25_apu_unified_memory` reads
+    /// what it found. `compute_status` turns *any* `probe_failures` entry into
+    /// `degraded`, so recording the unreadable log there re-graded hosts this
+    /// check does not speak for -- including, measurably, a default Docker
+    /// container with a GPU, which is refused the kernel log even as root
+    /// because `CAP_SYSLOG` is dropped and no `journalctl` is installed.
+    ///
+    /// `docs/host-probing.md` declined a `probe_failures` entry for `uname` on
+    /// exactly this reasoning. The status literal is spelled out rather than
+    /// taken from `compute_status`, so this cannot pass by agreeing with
+    /// whatever the code now returns.
+    #[test]
+    fn an_unreadable_kernel_log_does_not_degrade_the_host() {
+        let mut host = linux_host_with_a_gpu();
+        assert_eq!(host.compute_status(), "ok", "baseline");
+
+        record_kernel_log(&mut host, (1, String::new()), || (1, String::new()));
+
+        assert!(host.kernel_log_unreadable);
+        assert!(
+            host.probe_failures.is_empty(),
+            "the unreadable log must not become a probe failure: {:?}",
+            host.probe_failures
+        );
+        assert_eq!(
+            host.compute_status(),
+            "ok",
+            "a host whose kernel log is restricted is not a degraded host"
+        );
+    }
+
+    /// The advice must work for the container, which is already root.
+    ///
+    /// Raising privilege is the fix on a `kernel.dmesg_restrict=1` host and is
+    /// no fix at all inside a container, where the process commonly already
+    /// runs as root and is refused anyway. Telling that user to re-run with
+    /// `sudo` sends them after a permission they hold, so the text has to name
+    /// both ways in. The phrases are literals: built from the constant, this
+    /// would pass for any wording of it, including one that only says `sudo`.
+    #[test]
+    fn the_unreadable_log_advice_covers_the_container_as_well_as_sudo() {
+        assert!(
+            KERNEL_LOG_UNREADABLE.contains("sudo"),
+            "{KERNEL_LOG_UNREADABLE}"
+        );
+        assert!(
+            KERNEL_LOG_UNREADABLE.contains("container"),
+            "the container case is the one sudo cannot answer: {KERNEL_LOG_UNREADABLE}"
+        );
+        assert!(
+            KERNEL_LOG_UNREADABLE.contains("run `dmesg` on the host"),
+            "and it must say what to do there instead: {KERNEL_LOG_UNREADABLE}"
+        );
+    }
+
+    /// `journalctl` exiting 0 with no log in it is not an answer.
+    ///
+    /// On a host with no system journal -- or an unprivileged user who can
+    /// open only their own -- `journalctl -k` exits **0** and prints
+    /// `-- No entries --`. Taking the zero exit as an answer skipped `dmesg`,
+    /// the reader that would have answered, and reported a window that was
+    /// never read as a window that was read and found clean.
+    #[test]
+    fn journalctl_reporting_no_entries_falls_through_to_dmesg() {
+        let svm = "amdgpu: SVM mapping failed, exceeds resident system memory limit";
+
+        // dmesg has the log journalctl could not show.
+        let mut host = linux_host_with_a_gpu();
+        let mut dmesg_ran = false;
+        record_kernel_log(&mut host, (0, "-- No entries --\n".to_owned()), || {
+            dmesg_ran = true;
+            (0, format!("{svm}\n"))
+        });
+        assert!(
+            dmesg_ran,
+            "a journalctl with no entries must not end the read"
+        );
+        assert_eq!(host.dmesg_amdgpu_tail, vec![svm.to_owned()]);
+        assert!(!host.kernel_log_unreadable);
+
+        // And when dmesg is refused too, that is the unreadable case -- not a
+        // clean one, which is what the old zero-exit shortcut reported.
+        let mut refused = linux_host_with_a_gpu();
+        record_kernel_log(&mut refused, (0, "-- No entries --\n".to_owned()), || {
+            (1, String::new())
+        });
+        assert!(
+            refused.kernel_log_unreadable,
+            "no journal and no dmesg means nothing was scanned"
+        );
+
+        // A real line sitting beside journald's own notice is still an answer.
+        let mut mixed = linux_host_with_a_gpu();
+        let mut asked = false;
+        record_kernel_log(&mut mixed, (0, format!("-- Boot 0d9 --\n{svm}\n")), || {
+            asked = true;
+            (0, String::new())
+        });
+        assert!(!asked, "journalctl answered; dmesg must not be asked");
+        assert_eq!(mixed.dmesg_amdgpu_tail, vec![svm.to_owned()]);
+    }
+
+    /// With both TTM spellings on one command line, the first token wins.
+    ///
+    /// A real state after moving between an in-tree driver and `amdgpu-dkms`
+    /// without tidying GRUB. Which module is actually loaded decides which
+    /// parameter is in effect, and this function is handed a string that cannot
+    /// say -- so the behaviour is *chosen* rather than left to fall out of the
+    /// iteration order, and pinned here in both orders so a refactor that
+    /// reversed it would fail rather than silently change which figure the
+    /// advice is sized against.
+    ///
+    /// Distinct literals in each position, so a reversal cannot pass: were the
+    /// two values equal, every ordering would agree.
+    #[test]
+    fn the_first_ttm_spelling_on_the_command_line_wins() {
+        assert_eq!(
+            parse_ttm_pages_limit("ro ttm.pages_limit=1048576 amdttm.pages_limit=2097152 quiet"),
+            Some(1_048_576),
+            "ttm first: ttm's value"
+        );
+        assert_eq!(
+            parse_ttm_pages_limit("ro amdttm.pages_limit=2097152 ttm.pages_limit=1048576 quiet"),
+            Some(2_097_152),
+            "amdttm first: amdttm's value"
+        );
+    }
+
+    /// The amdkfd SVM failure reaches `dmesg_amdgpu_tail`, as the real kernel
+    /// prints it, while the AMD-V boot lines that also say "SVM" do not.
+    #[test]
+    fn an_svm_mapping_failure_is_kept_and_the_virtualisation_lines_are_not() {
+        // Verbatim shapes: `kvm_amd`'s are what an AMD host prints at boot, and
+        // the amdgpu one carries the `amdgpu: ` prefix `amdgpu.h`'s `pr_fmt`
+        // puts on every `pr_*` line the amdkfd sources emit.
+        let log = "\
+[    3.100000] kvm_amd: SVM: Virtual VMLOAD VMSAVE supported
+[    3.100001] kvm_amd: SVM: LBR virtualization supported
+[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit
+[ 1234.567891] amdgpu: User Buffer Address: 0x7a117c0dc000 already allocated by SVM
+[ 1234.600000] systemd[1]: Started something unrelated.
+";
+        let hits = amdgpu_log_hits(log);
+        assert_eq!(
+            hits,
+            vec![
+                "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                    .to_owned(),
+                "[ 1234.567891] amdgpu: User Buffer Address: 0x7a117c0dc000 already allocated by SVM"
+                    .to_owned(),
+            ],
+            "the kfd SVM lines must be kept and the kvm_amd ones dropped"
+        );
+    }
+
+    /// Only the newest [`DMESG_HITS_KEPT`] lines survive, which is why the
+    /// finding that reads them has to say the window is recent rather than
+    /// claiming the machine never failed.
+    #[test]
+    fn the_kept_tail_is_bounded_and_keeps_the_newest_lines() {
+        use std::fmt::Write as _;
+        let mut log = String::new();
+        for n in 0..DMESG_HITS_KEPT + 5 {
+            let _ = writeln!(
+                log,
+                "[{n}.0] amdgpu: SVM mapping failed, exceeds resident system memory limit #{n}"
+            );
+        }
+        let hits = amdgpu_log_hits(&log);
+        assert_eq!(hits.len(), DMESG_HITS_KEPT);
+        assert!(
+            hits[0].ends_with("#5"),
+            "the oldest five must have been dropped, not the newest: {:?}",
+            hits[0]
+        );
+    }
+
+    /// An SVM failure survives a later burst of unrelated amdgpu chatter.
+    ///
+    /// A GPU reset or a firmware load prints `ring` and `psp` lines by the
+    /// dozen. Against one newest-wins list those would evict an older
+    /// `SVM mapping failed`, and `check_25_apu_unified_memory` would then tell
+    /// a user whose kernel log holds a real failure that the recent log holds
+    /// none -- the one answer this evidence must never give wrongly. The
+    /// reserved bucket in [`amdgpu_log_hits`] is what prevents it.
+    #[test]
+    fn an_svm_failure_survives_a_later_flood_of_unrelated_amdgpu_lines() {
+        use std::fmt::Write as _;
+
+        // Oldest line in the log, and the only one that matters.
+        let svm = "[ 100.0] amdgpu: SVM mapping failed, exceeds resident system memory limit";
+        let mut log = format!("{svm}\n");
+        // Comfortably more than the whole budget, all of them newer, all of
+        // them matching `INTERESTING_DMESG_PHRASES` for a different reason.
+        let flood = DMESG_HITS_KEPT + 5;
+        for n in 0..flood {
+            let _ = writeln!(log, "[ 2{n:02}.0] amdgpu: ring gfx_0.0.0 test failed #{n}");
+            let _ = writeln!(log, "[ 3{n:02}.0] amdgpu: psp command failed #{n}");
+        }
+
+        let hits = amdgpu_log_hits(&log);
+        assert!(
+            hits.len() <= DMESG_HITS_KEPT,
+            "the reserved bucket must not raise the overall cap: {}",
+            hits.len()
+        );
+        assert!(
+            hits.iter().any(|line| line == svm),
+            "the SVM line must outrank {flood} newer ring/psp lines, or a real failure goes \
+             unseen: {hits:#?}"
+        );
+        // It is the only SVM line, so it keeps exactly one slot and the rest of
+        // the window is still spent on the newest of everything else.
+        assert_eq!(
+            hits.len(),
+            DMESG_HITS_KEPT,
+            "the remaining budget must still be filled: {hits:#?}"
+        );
+        assert_eq!(
+            hits[0], svm,
+            "chronological order must survive the split, oldest first: {hits:#?}"
+        );
+        assert!(
+            hits.last().is_some_and(|line| line.contains("psp")),
+            "the newest unrelated line must still be kept: {hits:#?}"
+        );
+        // And the predicate the check reads with agrees with the bucket that
+        // saved the line.
+        assert!(is_svm_log_line(svm));
+        assert!(!is_svm_log_line(
+            "[ 200.0] amdgpu: ring gfx_0.0.0 test failed #0"
+        ));
     }
 
     /// The message and the state it describes, asserted together: an

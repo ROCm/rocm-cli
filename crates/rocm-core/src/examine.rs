@@ -33,6 +33,19 @@ mod windows;
 mod wsl;
 
 use framework::probe_framework;
+// The two SVM phrase constants are deliberately not re-exported: the only
+// reader outside `host_env` matched on them by hand, and now shares
+// `svm_log_kind` with the probe instead, so that the lines given a reserved
+// place in the kept window are exactly the lines the check recognises -- and
+// that the check tells the two apart by the same rule the probe used to
+// recognise them, rather than by a second copy of the phrases.
+// `is_svm_log_line` stays private to `host_env`: it is the bucket predicate,
+// and a reader outside wanting to know *which* line it has must ask
+// `svm_log_kind`, which is the question that has two different answers.
+pub(crate) use host_env::{
+    DMESG_HITS_KEPT, DMESG_LINES_SCANNED, KERNEL_LOG_UNREADABLE, SVM_ALREADY_ALLOCATED,
+    SVM_MAPPING_FAILED, SvmLogKind, svm_log_kind,
+};
 use host_env::{
     probe_container, probe_cpu_linux, probe_cpu_windows, probe_dmesg_amdgpu, probe_env, probe_os,
     probe_shared_memory,
@@ -263,6 +276,33 @@ pub struct Examination {
     // hardware
     pub cpu_vendor: String,
     pub cpu_model: String,
+    /// System memory in GiB the kernel reports as usable, from `MemTotal` in
+    /// `/proc/meminfo`.
+    ///
+    /// **Not installed RAM.** `MemTotal` counts what the page allocator was
+    /// given, which is already net of the firmware reservations in the e820
+    /// map -- the integrated GPU's BIOS carve-out among them. So on an APU this
+    /// figure reads lower than the RAM on the board, by roughly the carve-out,
+    /// and calling it installed RAM would overstate it by exactly the amount
+    /// the carve-out took.
+    ///
+    /// Usable RAM is nonetheless the right figure for the unified-memory
+    /// advice, not a second-best one: the kernel's own ceiling on host memory
+    /// the KFD will hand out is derived from the same number.
+    /// `amdgpu_amdkfd_gpuvm_init_mem_limits` takes `si_meminfo`'s `totalram`,
+    /// which is what `MemTotal` prints.
+    ///
+    /// Linux only, and `None` where it could not be read. Collected because an
+    /// integrated GPU allocates out of this memory rather than out of VRAM of
+    /// its own, so it is what the unified-memory advice is sized against; it is
+    /// deliberately **not** read on Windows, where the equivalent query starts
+    /// a PowerShell process that nothing in the catalog would read the answer
+    /// of.
+    ///
+    /// `#[serde(default)]` so an examination from an older CLI still
+    /// deserializes.
+    #[serde(default)]
+    pub system_ram_gib: Option<f64>,
     pub gpus: Vec<Gpu>,
     /// Whether an AMD GPU was found. On bare metal the hardware probes own this
     /// field. WSL skips those probes, so [`Examination::probe_with_interpreter`]
@@ -301,6 +341,29 @@ pub struct Examination {
     pub amdkfd_loaded: Option<bool>,
     pub secure_boot: String,
     pub iommu_kernel_param: String,
+    /// `amdgpu.gttsize=<MiB>` from `/proc/cmdline`, in **MiB**, or `None` when
+    /// the parameter is not set.
+    ///
+    /// Lifted out of `kernel_cmdline` into its own field for the same reason
+    /// `iommu_kernel_param` is: the catalog reasons over the value, and a check
+    /// re-parsing the whole command line would be a second parser to keep
+    /// correct. On an APU this is the ceiling on the system memory the GPU may
+    /// be given as GTT, which is the only memory it has.
+    ///
+    /// `#[serde(default)]` so `rocm remote doctor` still accepts an examination
+    /// produced by a CLI that predates the field.
+    #[serde(default)]
+    pub amdgpu_gttsize_mib: Option<u64>,
+    /// `ttm.pages_limit=<pages>` (or `amdttm.pages_limit=`, the spelling the
+    /// out-of-tree `amdgpu-dkms` driver uses) from `/proc/cmdline`, in **4 KiB
+    /// pages**, or `None` when the parameter is not set.
+    ///
+    /// The units differ from [`Examination::amdgpu_gttsize_mib`] and that is
+    /// the whole point of carrying both: TTM hands out the pages the GTT
+    /// aperture is made of, so a limit below `gttsize * 256` caps the aperture
+    /// no matter what `gttsize` says.
+    #[serde(default)]
+    pub ttm_pages_limit: Option<u64>,
     pub kfd: Option<Device>,
     pub render_devices: Vec<Device>,
 
@@ -451,6 +514,29 @@ pub struct Examination {
 
     // evidence
     pub dmesg_amdgpu_tail: Vec<String>,
+    /// Whether neither `journalctl -k` nor `dmesg` would answer, so
+    /// `dmesg_amdgpu_tail` is empty because nothing was scanned rather than
+    /// because the window was clean.
+    ///
+    /// Its own field rather than a `probe_failures` entry, deliberately.
+    /// `compute_status` turns any `probe_failures` entry into `degraded`, and
+    /// `probe_dmesg_amdgpu` runs on every Linux host while only
+    /// `check_25_apu_unified_memory` reads the result -- so recording it there
+    /// would re-grade a discrete-GPU host, and every default container with a
+    /// GPU, on a fact that says nothing about either. `kernel.dmesg_restrict=1`
+    /// is the Debian/Ubuntu/Fedora default and Docker drops `CAP_SYSLOG`, so
+    /// that is the ordinary container rather than an unlucky one.
+    ///
+    /// [host-probing.md](../../../docs/host-probing.md) declined a
+    /// `probe_failures` entry for `uname` for the same reason: an entry "would
+    /// change `status` to degraded on ... a minimal container, which is a
+    /// bigger change than the pair warrants".
+    ///
+    /// `#[serde(default)]` so `rocm remote doctor` can still read an older
+    /// host's `examine --json`, where the absence of the field is the old
+    /// behaviour: a log nobody said was unreadable.
+    #[serde(default)]
+    pub kernel_log_unreadable: bool,
     pub notes: Vec<String>,
     pub probe_failures: Vec<String>,
 
@@ -474,6 +560,7 @@ impl Default for Examination {
             wsl: None,
             cpu_vendor: "unknown".to_owned(),
             cpu_model: String::new(),
+            system_ram_gib: None,
             gpus: Vec::new(),
             has_amd_gpu: false,
             has_nvidia_gpu: false,
@@ -484,6 +571,8 @@ impl Default for Examination {
             amdkfd_loaded: None,
             secure_boot: "unknown".to_owned(),
             iommu_kernel_param: String::new(),
+            amdgpu_gttsize_mib: None,
+            ttm_pages_limit: None,
             kfd: None,
             render_devices: Vec::new(),
             user_name: String::new(),
@@ -524,6 +613,7 @@ impl Default for Examination {
             shm_total_bytes: None,
             shm_available_bytes: None,
             dmesg_amdgpu_tail: Vec::new(),
+            kernel_log_unreadable: false,
             notes: Vec::new(),
             probe_failures: Vec::new(),
             status: "ok".to_owned(),
@@ -785,6 +875,11 @@ mod tests {
             "wsl",
             "cpu_vendor",
             "cpu_model",
+            // CLI addition beyond examine.py, added deliberately: usable RAM,
+            // which is the pool an integrated GPU allocates from and so what
+            // `fix-25-apu-unified-memory`'s advice is sized against. Usable,
+            // not installed -- see the field's own doc comment.
+            "system_ram_gib",
             "gpus",
             "has_amd_gpu",
             "has_nvidia_gpu",
@@ -795,6 +890,12 @@ mod tests {
             "amdkfd_loaded",
             "secure_boot",
             "iommu_kernel_param",
+            // CLI additions beyond examine.py, added deliberately: the two
+            // amdgpu/TTM kernel parameters that between them cap the memory an
+            // integrated GPU may be given, lifted out of `kernel_cmdline` the
+            // way `iommu_kernel_param` is.
+            "amdgpu_gttsize_mib",
+            "ttm_pages_limit",
             "kfd",
             "render_devices",
             "user_name",
@@ -850,6 +951,13 @@ mod tests {
             "shm_total_bytes",
             "shm_available_bytes",
             "dmesg_amdgpu_tail",
+            // CLI addition beyond examine.py, and an intentional contract
+            // change: an empty `dmesg_amdgpu_tail` alone cannot say whether
+            // the window was scanned, and `fix-25-apu-unified-memory` has to
+            // tell "read and clean" from "never read". Kept out of
+            // `probe_failures` so it does not re-grade `status` -- see the
+            // field's own doc comment.
+            "kernel_log_unreadable",
             "notes",
             "probe_failures",
             "status",

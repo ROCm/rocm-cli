@@ -2601,8 +2601,31 @@ Expected result:
   does choose a window — see the `Context window:` check below — so the size the
   report estimated and the size the model is served with need not agree.
 
-Also check the refusals: `owner/repo` with no `:QUANT` reads nothing and, with a
-`--context-size`, says a quantization is needed; a repository that does not
+Then ask about the repository itself, with no `:QUANT`:
+
+```bash
+rocm diagnose --model <owner>/<repo> --context-size 8192
+```
+
+Expected result:
+
+- The report opens `ESTIMATED: N of M quantizations fit at 8192 tokens` and
+  lists them smallest first, each row naming its quantization, the size of its
+  file and whether it fits.
+- The sizes match what the repository shows on Hugging Face, and the rows
+  carry different totals: one header is read per file, so two quantizations
+  must not report the same figure.
+- A repository publishing more quantizations than one command reads (how many
+  that is, `rocm diagnose --help` says under `--model`) lists the rest as not
+  estimated, saying that only that many smallest are read in one command and to
+  ask about one of them by name.
+- No `mmproj-*.gguf` appears as a quantization.
+- The whole thing finishes within two minutes, or says which quantizations the
+  budget did not reach.
+- Asking about one of the quantizations by name (`<owner>/<repo>:<QUANT>`)
+  gives the full breakdown for it, and its total agrees with that row.
+
+Also check the refusals: a repository that does not
 exist says it was not found; a `.gguf` path that does not exist says it could
 not be opened and does not point at the upstream tracker; and naming a vision
 model's `mmproj-*.gguf` file on Hugging Face (`owner/repo:mmproj-....gguf`) says
@@ -3180,3 +3203,79 @@ server's name from that list, says `--tools` uses only the built-in assistant
 even when `--model` names another model, and does not say "Without --model".
 With no server running at all, the first command prints `No local assistant is
 running yet.` on stderr and exits non-zero.
+
+## 24. An APU's Unified Memory Limits (Linux)
+
+Needs a machine whose only AMD GPU is integrated — a Strix Halo, Strix Point,
+Phoenix or Rembrandt part. Nothing in CI has one, and the e2e scenarios
+(`diagnose-98` to `diagnose-102`) plant a simulated one, so this is the only
+check of `fix-25-apu-unified-memory` against real firmware and a real driver.
+
+First, read what the machine has:
+
+```bash
+cat /proc/cmdline
+rocm examine --json | grep -E 'gttsize|pages_limit|system_ram_gib'
+rocm diagnose --top 20
+```
+
+Expected result: `amdgpu_gttsize_mib`, `ttm_pages_limit` and `system_ram_gib`
+report what `/proc/cmdline` and `free -g` say — `null` for a parameter the
+command line does not carry. On a machine with neither parameter set,
+`rocm diagnose` lists `fix-25-apu-unified-memory` with a WEAK score: an
+untuned aperture is a tuning opportunity, not a fault, so it must not be
+reported as an established cause.
+
+Then make the pair disagree. Add both parameters to
+`GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, with the page limit
+deliberately too small for the aperture (`256` pages per MiB), run
+`sudo update-grub` and reboot:
+
+```text
+amdgpu.gttsize=32768 ttm.pages_limit=2097152
+```
+
+Expected result: `rocm diagnose` reports `fix-25-apu-unified-memory` as a
+match, and its evidence names `capped at 8192 MiB` — the ceiling the page limit
+really imposes, not the 32768 MiB the aperture asks for. The plan offers a pair
+sized to this machine's usable RAM (three quarters of it, rounded down to a
+whole GiB, with the page limit the MiB figure x 256), says it needs sudo and a
+reboot, and leaves the BIOS carve-out in the notes rather than among the
+commands. `rocm fix fix-25-apu-unified-memory` prints the plan and changes
+nothing.
+
+"Usable" rather than "installed" is the figure to check it against: the pair is
+sized from `MemTotal`, which is what `free -g` totals and is already net of the
+BIOS carve-out, so on a board with 32 GiB fitted and a 4 GiB carve-out the plan
+sizes against roughly 28 GiB, not 32. That is deliberate — the kernel derives
+its own host-memory ceiling from the same number. On a machine with less than
+about 8 GiB usable the plan offers no pair at all and says why instead; an APU
+small enough to hit that is unlikely to be on hand, so it is covered by unit
+tests rather than here.
+
+Finally, apply the pair the plan offered, reboot, and run the verify line it
+printed:
+
+```bash
+grep -o 'amdgpu\.gttsize=[0-9]*' /proc/cmdline && grep -o '\(amd\)\?ttm\.pages_limit=[0-9]*' /proc/cmdline
+```
+
+Expected result: it prints both parameters with the values the plan offered,
+and exits 0. Worth checking the other half too, because the point of the `&&`
+is that one parameter is not enough: drop `ttm.pages_limit` from
+`GRUB_CMDLINE_LINUX_DEFAULT`, reboot, and the same line must print only
+`amdgpu.gttsize` and exit non-zero. With both set, `rocm diagnose` no longer
+reports the entry as a match. Then load a model
+larger than the old ceiling but inside the new one (`rocm serve <model>`) and
+check the kernel log:
+
+```bash
+journalctl -k --no-pager -n 400 | grep -i 'svm mapping failed'
+```
+
+Expected result: nothing. Before the change, loading that model prints
+`amdgpu: SVM mapping failed, exceeds resident system memory limit` and
+`rocm diagnose` quotes that line back as the cause. On a machine where the line
+is in an older boot's log rather than this one's, the report must say the
+*recent* kernel log was read — it must never say the machine has had no such
+failure.
