@@ -1246,7 +1246,10 @@ The directory-based selection cannot see a crate's tests reading a file from out
 so the selection is widened, in the hook and in CI's `test` job alike: any Rust file also selects
 `xtask` (its contract tests scan every source file), `README.md`, `docs/` and `skills/` also select
 `rocm` and `xtask` (the advised-commands test reads them and `rocm` compiles in the assistant
-skill), `skills/rocm-doctor/` also selects `e2e-cucumber` (its `skill_reference` test parses the
+skill), `README.md` and the two files of `rocm remote` that hold the installer command
+(`provision.rs`, `bootstrap.rs`) also select `e2e-cucumber` (its `skill_installer_claims` test
+holds the doctor skill's installer text to them, on the path described next),
+`skills/rocm-doctor/` also selects `e2e-cucumber` (its `skill_reference` test parses the
 skill's catalog table; CI runs that test in the `test` job's `cargo nextest` over the selection
 and in the `windows-debug` job's `cargo test --workspace --all-targets`, whose steps run when the
 `heavy` category matches, as every `skills/` change does, while the hook's `test`
@@ -5172,7 +5175,10 @@ local bundle, points the installer at a temporary home, and checks:
   file; `rocm` is never handed the installer's stdin;
 - a profile that cannot be created is reported rather than claimed as updated,
   and not recorded; as a non-root user only, so is one that cannot be written,
-  under both `sh` and `bash`.
+  under both `sh` and `bash`;
+- a macOS target, and an ARM target on Linux, are refused with the reason and
+  before an install folder is created. The doctor skill tells an agent that both
+  installers refuse these hosts, so this holds that claim.
 
 It needs no network or GPU. Set `INSTALL_SH` to run it against another copy of
 the installer. The Linux `build-and-test` job runs it when the change touches
@@ -5181,6 +5187,18 @@ the heavy path (`needs.changes.outputs.heavy == 'true'`):
 ```bash
 sh tests/install-sh/run.sh
 ```
+
+What the doctor skill's Phase 0 says about the installers is held to them by
+[`skill_installer_claims.rs`](../tests/e2e-cucumber/tests/skill_installer_claims.rs),
+a plain test target in the ordinary `cargo test` set. It reads the Phase 0 section of
+[`SKILL.md`](../skills/rocm-doctor/SKILL.md) and checks the two install commands against
+the README, `INSTALLER_URL` in `provision.rs` and the command in `bootstrap.rs`; the
+default install folder, the channel arguments and the refusal of other hosts against
+`install.sh` and `install.ps1`; and that each `ROCM_CLI_` variable it names is read by
+the installers the skill says read it (`ENV_CLAIMS` in that file, which a new variable
+must be added to). On Windows it also runs `install.ps1` with an ARM64 host and expects
+the refusal before the install folder exists; the Linux counterpart is the `run.sh` case
+above. The module doc says which sentences of the skill are read.
 
 The `pr-<number>` channel of `install.sh` (install the bundle CI built for a
 pull request) is covered by
