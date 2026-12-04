@@ -78,8 +78,19 @@ pub const UV_PYTHON_INSTALL_DIR_ENV: &str = "UV_PYTHON_INSTALL_DIR";
 ///
 /// Under the managed root so an isolated `ROCM_CLI_DATA_DIR` is self-contained and deleting it leaves no
 /// interpreter behind (issue #1137).
+///
+/// Resolved through symlinks first, the same way the runtime install root is
+/// (see `resolved_install_root` in `apps/rocm/src/therock.rs`) and for the
+/// same reason: `uv python install` bakes this directory into its own
+/// version-alias symlink (e.g. `cpython-3.14 -> cpython-3.14.10-...`), so a
+/// root reached through a link leaves that symlink naming the route taken to
+/// get there rather than the place the interpreter actually lives. Once the
+/// link goes — a scenario's `TempDir` dropping, in the E2E harness — every
+/// venv created with this interpreter as its base is left with a `bin/python`
+/// that resolves nowhere. See ROCMAI-1591.
 fn managed_python_dir(root: &Path) -> PathBuf {
-    crate::runtime::normalize_runtime_path_for_host(root).join("python")
+    let dir = crate::runtime::normalize_runtime_path_for_host(root).join("python");
+    crate::runtime::resolve_path_through_symlinks(&dir)
 }
 
 /// Where the `uv` cache for a spawned command comes from.
