@@ -1,8 +1,9 @@
 # GPU E2E on the shared queue for one branch of this repository — start a run,
 # wait for it, publish it.
 #
-# Dispatched by the gate job in e2e-selfhosted.yml (for a pull request, a push to
-# main or release/**, or a manual dispatch), on main, with the branch to test. It
+# Dispatched, on main, with the branch to test, by the gate job of a branch whose
+# own e2e-selfhosted.yml still waits for the whole run here (a release/** branch
+# cut before the gate moved to queue-pr-step.yml's short steps). It
 # is queue-run.yml with the pull request preset: the queue side
 # runs one GPU model on the release channel, with a shorter wait and run time than
 # the nightly, and a limited number at once (the queue side sets the limit). A run
