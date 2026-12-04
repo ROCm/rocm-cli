@@ -460,7 +460,7 @@ the default is not added to the request, so it cannot make `rocm serve` refuse
 the running server over "different serve options". Whether the default is added
 is settled from the matching server the launch finds while it holds the launch
 lock, in the same step that decides between reusing a server and spawning one
-(`service_launch/launch_recipe.rs`), and not from an earlier look: a server that
+([launch_recipe.rs](../apps/rocm/src/service_launch/launch_recipe.rs)), and not from an earlier look: a server that
 exits after `rocm serve` starts but before the lock is taken does not cost the
 new launch its default.
 
@@ -500,8 +500,11 @@ a tiny model. ROCm CLI helps in three ways:
   reservation, such as `--gpu-memory-utilization 0.5`, or targeting a less busy
   GPU with `--gpu <index>`. That wording is for a launch on vLLM's own default
   reservation. A launch that carried a reservation is told the fraction it had
-  and to go below it (`rocm-cli` also says so when it applied that fraction
-  itself on a GPU that shares system memory), and `rocm diagnose`, which reads a
+  and to go below it. The summary `rocm serve` prints also says that `rocm-cli`
+  applied the fraction when it did so itself on a GPU that shares system memory;
+  the vLLM engine's own failure message reads only its argv and cannot tell a
+  default from a chosen value, so it states that the launch ran with the fraction
+  and not who chose it. `rocm diagnose`, which reads a
   pasted error and not a launch, adds that on such a GPU `rocm serve` already
   reserves 0.3. It also points to `rocm diagnose --symptom '<the
   error>'` for the full conditional remediation (busy GPU versus a model that

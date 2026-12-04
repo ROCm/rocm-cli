@@ -1139,6 +1139,29 @@ mod tests {
     }
 
     #[test]
+    fn oom_note_for_a_launch_that_carried_a_reservation_states_it_and_points_below_it() {
+        // The `Chosen` branch: a launch that ran with a fraction (the user's
+        // `--gpu-memory-utilization`, or one the caller cannot tell from it) is
+        // told that fact and to go below it, not vLLM's ~90% default, and not
+        // that `rocm-cli` chose it, which only `SharedMemoryDefault` says.
+        let note = oom_memory_note(
+            "starting",
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.",
+            false,
+            rocm_core::VllmMemoryReservation::Chosen(0.6),
+        )
+        .expect("an OOM failure must produce a note");
+        assert!(
+            note.contains("ran vLLM with a 0.6 reservation (`--gpu-memory-utilization 0.6`)"),
+            "{note}"
+        );
+        assert!(note.contains("below 0.6"), "{note}");
+        assert!(!note.contains("reserves ~90%"), "{note}");
+        assert!(!note.contains("rocm-cli already limited"), "{note}");
+        assert!(note.contains("ran out of GPU memory"), "{note}");
+    }
+
+    #[test]
     fn oom_note_names_both_memory_knobs_on_a_failed_serve() {
         let note = oom_memory_note(
             "starting",

@@ -507,7 +507,11 @@ impl VllmMemoryReservation {
     /// `--gpu-memory-utilization <value>` or `--gpu-memory-utilization=<value>`
     /// whose value is a number, [`Self::VllmDefault`] when there is none. Never
     /// [`Self::SharedMemoryDefault`], which a list of flags cannot tell from a
-    /// value somebody chose; the caller that applied the default says so.
+    /// value somebody chose. A surface that only has the flags, such as the vLLM
+    /// engine reading its own argv, therefore cannot say `rocm-cli` applied the
+    /// fraction, and its advice (the [`Self::Chosen`] wording) states only that
+    /// the launch ran with it. Only a caller that applied the default itself
+    /// (`rocm serve`, from its launch report) can build the variant that says so.
     #[must_use]
     pub fn from_launch_flags<S: AsRef<str>>(flags: &[S]) -> Self {
         const FLAG: &str = "--gpu-memory-utilization";
@@ -531,14 +535,15 @@ impl VllmMemoryReservation {
     /// with this reservation: [`VLLM_GPU_MEMORY_UTILIZATION_HINT`] verbatim for
     /// [`Self::VllmDefault`], so every surface that prints it unconditionally
     /// today keeps its wording, and a sentence about the fraction the launch
-    /// actually had otherwise. Neither variant with a fraction repeats the "~90%
+    /// actually had otherwise: [`Self::Chosen`] states the fact without saying who
+    /// chose it, [`Self::SharedMemoryDefault`] says `rocm-cli` did. Neither variant with a fraction repeats the "~90%
     /// by default" claim, which is not what that launch ran with.
     #[must_use]
     pub fn oom_hint(self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::VllmDefault => std::borrow::Cow::Borrowed(VLLM_GPU_MEMORY_UTILIZATION_HINT),
             Self::Chosen(value) => std::borrow::Cow::Owned(format!(
-                "This launch asked vLLM to reserve {value} of the GPU's memory \
+                "This launch ran vLLM with a {value} reservation \
                  (`--gpu-memory-utilization {value}`). If it still ran out, lower the reservation \
                  further with `--gpu-memory-utilization <fraction greater than 0 and below \
                  {value}>`, free GPU memory that other processes hold, or target a less-busy GPU \

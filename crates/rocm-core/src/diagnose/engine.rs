@@ -776,7 +776,10 @@ pub(super) fn check_24_vllm_gpu_memory_fault(
         return zero(ID, TITLE);
     }
     let fix = Fix {
-        summary: "vLLM faulted on the GPU while filling its KV cache. A smaller reservation can avoid it: re-run with --gpu-memory-utilization set well below vLLM's default, which is a workaround, not a fix for the underlying fault. `rocm serve` already reserves 0.3 on a GPU that shares system memory when you chose no value, so if the fault happened there, try a smaller fraction or free memory other applications hold.".to_owned(),
+        summary: format!(
+            "vLLM faulted on the GPU while filling its KV cache. A smaller reservation can avoid it: re-run with --gpu-memory-utilization set well below vLLM's default, which is a workaround, not a fix for the underlying fault. `rocm serve` already reserves {} on a GPU that shares system memory when you chose no value, so if the fault happened there, try a smaller fraction or free memory other applications hold.",
+            crate::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION
+        ),
         commands: vec![
             "# Reserve a smaller share of GPU memory for the KV cache:".to_owned(),
             "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3".to_owned(),
@@ -2507,6 +2510,23 @@ mod tests {
                 assert!(!top.fix.as_ref().expect("a plan").auto_applicable);
             }
         }
+    }
+
+    #[test]
+    fn the_fault_summary_names_the_fraction_rocm_serve_applies() {
+        // Built from the constant the serve transform applies, like the
+        // `fix-24` catalog rationale (tied to it by
+        // `the_static_recipes_name_the_fraction_rocm_serve_applies`), so the
+        // `diagnose` summary cannot keep naming a number nobody applies.
+        let report = diagnose(&linux_base(), FAULT_APERTURE);
+        let top = &report.matched[0];
+        assert_eq!(top.id, "fix-24-vllm-gpu-memory-fault");
+        let summary = &top.fix.as_ref().expect("a plan").summary;
+        let figure = format!(
+            "already reserves {}",
+            crate::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION
+        );
+        assert!(summary.contains(&figure), "{summary}");
     }
 
     #[test]
