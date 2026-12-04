@@ -3019,7 +3019,7 @@ mod tests {
             let dir = scratch_dir("align-hooked-target");
             let path = dir.join("backend_versions.json");
             write_backend_versions_fixture(&path, "10.1.0", "b11580");
-            let mut manifest = test_manifest(dir.clone());
+            let mut manifest = test_manifest(dir.to_path_buf());
             let mut attempted = 0;
             let mut fallback_installs = Vec::new();
 
