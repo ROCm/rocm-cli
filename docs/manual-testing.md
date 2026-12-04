@@ -61,6 +61,15 @@ filesystem: a bind mount is enough to trigger the fallback even when both paths
 resolve to one underlying filesystem. Making `--prefix` do this automatically is
 tracked separately.
 
+The Python interpreters `uv python install` fetches live at `<data-dir>\python`, so
+an isolated data dir is self-contained and deleting it removes them. An ambient
+`UV_PYTHON_INSTALL_DIR` is honoured instead. Nothing in `rocm uninstall` looks for
+it (unlike the `uv` and Hugging Face caches, which its review names), so that
+directory is removed, without a warning, only if it happens to sit inside a folder
+being removed.
+Interpreters installed before this change stay where they were and keep serving
+the installs that use them; they are not migrated or cleaned up.
+
 ## 1. First-Time Setup
 
 Start rocm-cli:
@@ -300,6 +309,17 @@ Expected result:
   running local servers left on the previous runtime. Nothing is serving yet at
   this point, so it must read `services_on_previous_runtime: 0`. A fixed note
   about running services in place of that count means this test fails.
+- On a WSL2 host, activating a ROCm SDK 10.2.0 runtime also prints a one-line
+  `warning:` that names `rocm install sdk --version 10.1.0`; activating a 10.1.0
+  runtime prints none. Elsewhere, no runtime prints it.
+- On a WSL2 host with a ROCm SDK 10.2.0 runtime active, `rocm serve <model>
+  --engine lemonade` prints the same one-line `warning:` on stderr before it
+  launches the server (`rocm serve <model> --engine lemonade 2>/dev/null` shows the
+  plan without it). The warning says a Lemonade server started directly is stopped
+  once its log has been silent for 5 minutes. That holds only for a model `rocm`
+  serves directly (a simple single-GGUF entry on Linux, as the README's "Choosing
+  the model form" describes): for a registered name that goes through Lemonade's
+  router, the warning is the same, and a silent load is not stopped by the engine.
 - `rocm runtimes activate <runtime_key> --restart-services` without `--yes`
   refuses, names `--restart-services --yes` as the way to repeat it, and leaves
   the active runtime alone. Section 4 exercises the same report and the same
@@ -343,9 +363,45 @@ checks, which cannot be made anywhere else:
 
 - `rocm examine` shows `detected_gfx_target: gfx90c` with an empty
   `compatible_therock_family`, plus a `rocm_support` line saying the GPU is
-  detected but not supported by ROCm and that the Vulkan backend can still be
-  used. A `<unknown>` target, or a missing `rocm_support` line, means detection
-  regressed.
+  detected but not supported by ROCm. A `<unknown>` target, or a missing
+  `rocm_support` line, means detection regressed. That line is printed on
+  **every** host, at one of five levels — ROCm/HIP-supported, Vulkan-only,
+  Vulkan-unconfirmed, no-GPU-backend, or unknown — so on a supported card or a
+  machine with no GPU it must still be there, saying the level that host's
+  hardware implies rather than being absent.
+
+  Which of the three middle levels this machine gets is **not** decided by the
+  gfx table: `rocm examine` probes for a Vulkan driver, so the answer depends on
+  what is installed. This is the check that cannot be made in CI, because no
+  lane has this silicon. Walk it in both directions:
+
+  - With the AMD display driver (Windows) or Mesa RADV (Linux) installed, the
+    line says models can still run through Vulkan and **names the driver**, and
+    `rocm examine --json` shows `summary.vulkan.status` as `available` with the
+    device under `summary.vulkan.devices`. Then actually run
+    `rocm serve <model> --engine lemonade` — the point of the claim is that it
+    is true, and this is the only place it can be confirmed against real
+    hardware.
+  - With the driver removed but `vulkaninfo` still installed, expect the
+    *could-not-confirm* wording on Linux rather than a confirmed absence, and it
+    must **not** still name a driver. This is the known gap recorded on
+    examine-62, measured rather than assumed: a real `vulkaninfo` with no
+    reachable driver prints "Found no drivers!" and exits **1**, and the probe
+    counts only an exit-0 run as having answered, so the host is classed
+    inconclusive. Telling "no drivers" apart from "the tool is broken" needs the
+    loader's own message, which the shared capture discards. Seeing "could not
+    confirm" here is correct, not a regression.
+  - With neither installed, the line says the check could not be made — the same
+    level as the bullet above — and tells you to install a Vulkan driver, while
+    pointing at running `vulkaninfo` yourself to see what it reports. It must
+    **not** say the driver is absent, and it must **not** tell you to *install*
+    `vulkaninfo`: on the host above, that tool is already there, so that advice
+    could never clear the state. The absence claim is the Windows-laptop case
+    ROCMAI-550 came from, and declaring absence there is the regression
+    `VulkanUnconfirmed` exists to prevent.
+
+  A software rasteriser (`lavapipe`, `swiftshader`) must never be reported as a
+  GPU path in any of the three.
 - A plain `rocm install sdk`, with no `--family`, gives the same refusal with
   the wording for a *detected* GPU rather than a requested one.
 - `rocm diagnose` reports `info-20-gpu-no-rocm-support`, naming `gfx90c` and
@@ -448,12 +504,29 @@ Lemonade is the default local assistant/server engine. Serve a small assistant
 model with the managed runtime:
 
 ```powershell
-rocm serve qwen --engine lemonade --device gpu_required --foreground --port 11435
+rocm serve qwen --engine lemonade --device gpu_required --port 11435
 ```
 
 Expected result:
 
-- The engine uses its selected supported GPU backend, ROCm or Vulkan.
+- The engine uses its selected supported GPU backend, ROCm or Vulkan. The
+  deployment summary's `device:` row is the engine's own account of the backend
+  it was launched on (Lemonade reads back the `backend_requested` it recorded and
+  reports its family, so a `rocm-stable` or `rocm-nightly` llama.cpp build shows
+  as `rocm`), so check it by reading that row rather than inferring it from the
+  absence of a fallback warning. Every engine reports it in the same
+  `<backend> [gpu <n>] [(<gpu name>)]` shape — so expect something like
+  `rocm gpu 0 (AMD Instinct MI300X)`, with the ordinal omitted when the launch
+  pinned none (no `--gpu`, nothing recorded in the engine's `gpu_indices`) and
+  the name omitted when the host probe could not read one or the machine has
+  more than one AMD GPU (where naming one could name the wrong one). `rocm
+  services` shows the same `device` while it runs. The first word is the half
+  that decides this check.
+- The whole `device:` row may be missing from the deployment summary, and that
+  is not a failure of this check: the engine reports no device until it has
+  verified it can serve, which a model still loading its weights has not. Run
+  `rocm services list` and read the row there instead — the check is on what the
+  row says, not on which surface said it first.
 - The run does not fall back to CPU, and does not select a stale ROCm binary
   when the installed runtime selects Vulkan.
 - If the GPU cannot be used, the command fails with a clear error.
@@ -476,9 +549,16 @@ in `MSVCP140.dll`), the Visual C++ runtime on the machine is probably older than
 fix-21-msvc-redist-outdated` prints the update plan and changes nothing. After
 the update, restart Lemonade and repeat the serve command above.
 
-With that foreground server stopped, check that a catalogued recipe reaches
-Lemonade with a build it can load, from a short name alone — no `--engine`, no
-quantization variant typed by hand:
+That server is in the background — `rocm serve` returns to the shell once it is
+ready — so stop it before continuing, or it keeps the GPU and port 11435:
+
+```powershell
+rocm services stop <service-id> --yes
+```
+
+With it stopped, check that a catalogued recipe reaches Lemonade with a build
+it can load, from a short name alone — no `--engine`, no quantization variant
+typed by hand:
 
 ```powershell
 rocm serve qwen-small --managed
@@ -550,7 +630,9 @@ then `rocm engines install lemonade`. Expected result:
   in [backend_alignment.rs](../engines/lemonade/src/backend_alignment.rs).
 
 To check what a Lemonade install says about its size (no download needed for
-the refusal): with a debug build, set
+the refusal): with a build made with
+`cargo build -p rocm --features rocm/e2e-test-hooks` (without that feature the
+variable is ignored and the install really runs), set
 `ROCM_E2E_LEMONADE_FREE_SPACE_BYTES=1048576` (1 MiB free), then in a fresh data
 folder run `rocm engines install lemonade --yes`. Expected result:
 
@@ -564,6 +646,47 @@ folder run `rocm engines install lemonade --yes`. Expected result:
   warns that only 2.0 GiB is free for a backend of up to about 4.4 GiB and
   carries on: Lemonade picks the backend after this point and a smaller one may
   fit. (Stop it before the download if you do not want one.)
+
+To check that a reinstall keeps the installed Lemonade when it cannot finish:
+with the Lemonade installed in the data folder, run
+`rocm engines install lemonade --reinstall --yes` with
+`ROCM_E2E_LEMONADE_FREE_SPACE_BYTES=1048576` on a build made with
+`cargo build -p rocm --features rocm/e2e-test-hooks` (without that feature the
+variable is ignored and the reinstall really runs). Expected result: the
+same refusal as above, and the `runtime` folder is exactly as it was, with no
+`runtime.staging` or `runtime.previous` beside it. Interrupting a real
+reinstall during extraction (Ctrl+C) must likewise leave `runtime` working. It
+can leave an `extract/<number>` folder, and `runtime.staging` if it was
+interrupted while copying; only a later install that extracts again
+(`--reinstall`, a new Lemonade version, or a missing server binary) clears
+`runtime.staging`, and `rocm storage` counts both.
+
+To check that Lemonade uses the active ROCm SDK instead of downloading a ROCm
+runtime of its own (a GPU host where Lemonade selects `llamacpp:rocm`, with a
+release SDK active that Lemonade's backend is built for, such as 10.1.x against
+the pin in `resources/backend_versions.json`), run
+`rocm engines install lemonade --yes` in a fresh data folder. Expected result:
+
+- The install notice has a line `The active ROCm SDK (<version>) is offered to
+  Lemonade as its ROCm runtime.`
+- Lemonade's backend install shows `[1/1]` with the llama.cpp archive only, no
+  `[2/2]` ROCm runtime step, and `<runtime>/bin` holds `llamacpp` and no
+  `therock` or `therock-wheels` folder.
+- On Linux, `<data>/engines/lemonade/sdk-root/<name>/lib/libamdhip64.so` links to
+  the SDK's `libamdhip64.so.<N>`, and `.info/version` holds the SDK's version.
+- `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` is ready on
+  the GPU, and `/proc/<llama-server pid>/maps` (Linux) names
+  `libamdhip64`, `libhipblas` and `librocblas` from the SDK, not from the
+  Lemonade tree. `Qwen3.5-0.8B-GGUF` serves through the router route the same way.
+- With an SDK of another `major.minor` version (for example 10.2.0 against a 10.1
+  pin that cannot be aligned), the notice says the same, but the backend install
+  shows a `[2/2] ROCm runtime` step: Lemonade downloaded its own.
+- On Windows, the same install shows `[1/1]`. The `lemond` that `rocm serve`
+  starts afterwards is deliberately not given `ROCM_PATH` or the SDK's `PATH`
+  entries (the Environment tab of Process Explorer's properties for
+  `lemond.exe` shows the parent's values, not the SDK's `_rocm_sdk_core`
+  folder), and `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` loads
+  the model.
 
 To check the refusal of a Linux or WSL host too old for the pinned Lemonade
 server (no download needed): the pinned build needs glibc 2.38 and OpenSSL 3
@@ -873,7 +996,19 @@ Expected result:
   server answers or its engine gives up (vLLM and AIM: 5 minutes by default, override
   with `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`). If the server is killed or stopped meanwhile, it exits non-zero
   with `the server exited before it became ready` and a `rocm logs --service`
-  pointer, and the record shows `stopped`.
+  pointer, and the record shows `stopped`. A vLLM engine that logs a fatal error
+  during startup (the lines are listed in
+  [docs/vllm.md](vllm.md#fatal-engine-errors-during-startup)) gives up within seconds
+  of that line, not at the timeout, but `--wait` checks that the server is still
+  running only between its 45-second readiness passes, so the failure can arrive up
+  to about 45 seconds after the line. It names that log line instead of advising a
+  longer timeout.
+  A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies
+  and keeps the readiness-timeout advice.
+  When the deployment summary is printed for such a launch, its heading and `status` row
+  read `failed to start` instead of `not ready yet` and `starting`, it carries the same
+  note, and it does not also say the server "may still be loading". A launch that ran out
+  of GPU memory is framed the same way.
 - The logs command shows the exact service failure or startup output.
 - The log views tell an empty log from one they could not show, and each view
   reads its own files, so check each separately. In a Linux or WSL shell,
@@ -1005,7 +1140,7 @@ and the serve reports the server as it found it.
 
 #### Windows host check
 
-The Windows build-and-test job runs the workspace unit tests, which include two
+The `windows-debug` job runs the workspace unit tests, which include two
 `#[cfg(windows)]` tests in `proc_lifecycle.rs` that stop a real `ping` process
 through the PID hold, the creation-time read and the System32 `taskkill`. It does
 not run any scenario, and nothing there stages the unrun parts: the end-to-end
@@ -1299,6 +1434,15 @@ Expected result:
   still starting, it opens that wizard's own "leave the running serve?"
   confirmation instead, and only answering `y` there leaves — so reaching this
   quit prompt from it takes one extra keystroke.
+- In a short window (shrink the terminal to roughly twelve rows before
+  pressing `q`) the prompt still names the model and still shows the
+  `rocm services stop <service-id> --yes` line under it. It used to paint the
+  `— stop it first:` bullet and cut the command on the row directly beneath,
+  with nothing on screen saying anything had been dropped. Where the body is
+  longer than even a full-height prompt can hold — several models serving at
+  once — the row under the buttons reads `More to read: PgUp/PgDn scroll ·
+  Home/End jump · row N of M`, and those keys move the text without answering
+  the prompt: only `y`/`n`/Enter/Esc decide it.
 - Confirming (`y`/Enter) exits immediately, and `rocm services list --all`
   afterward still shows the model as `ready`/`running` — quitting never
   stops it.
@@ -1625,6 +1769,78 @@ Expected result:
   and `from=0755`; opening it again adds no such line. Restore the setting
   and `rm -r "$d"` afterwards.
 
+### 4f. An Attached Serve That Crashes (ROCMAI-541)
+
+Check that a managed engine dying under `--verbose` is reported rather than
+swallowed. This is the behavior that regressed on Windows, where the child's
+output reached nothing, so run it there if you can.
+
+```powershell
+rocm serve <model> --verbose
+```
+
+Kill the engine from a second shell while the first is still streaming — on
+Windows, end the `rocm` child running `__engine-serve-http` in Task Manager; on
+Linux, `kill -9` that same pid (`rocm services list --all` names it).
+
+Expected result:
+
+- the first shell prints why it stopped, quoting the end of the service log —
+  not a bare `server process exited`;
+- it exits **non-zero** (`$LASTEXITCODE`, or `echo $?`);
+- `rocm services list --all` shows the record as `failed`, and `rocm services
+  logs <service-id>` ends with the engine's own error.
+
+Then repeat, but stop it deliberately from the second shell with `rocm services
+stop <service-id>` instead of killing it. That is the control: the attached
+shell must exit **0** and report a stop rather than a crash.
+
+On the record, expect the stop itself **not** to be what marks it `failed` — but
+do not read a `failed` record here as an automatic bug. The Lemonade and vLLM
+adapters see a SIGTERM'd server as an unsuccessful exit and write `failed` to
+the engine state file themselves, which `refresh_from_engine_state` reads back
+into the record. This is the only place that can be observed at all, since every
+automated stop test uses the scripted engine or a planted record. If you do see
+`failed`, read the service log: an adapter's own error there is the adapter's
+verdict, whereas a *rocm* "exited unexpectedly" line for a stop you asked for is
+the real regression.
+
+### 4g. The Serve Wizard On A Host With No vLLM (ROCMAI-1546)
+
+**Native Windows only.** This checks that the dash serve wizard refuses what the
+CLI refuses, instead of offering it and failing after the approval gate. On
+Linux and WSL every engine is available, so nothing here is marked and the
+section proves nothing — that is the control, not a pass.
+
+```powershell
+rocm dash
+```
+
+Open the Observe tab, press `w` for the serve wizard, and with the Model field
+focused press Enter to open the recipe picker.
+
+Expected result in the picker:
+
+- the recipes this machine can serve are listed **first**;
+- below them, the vLLM-only recipes — `Qwen/Qwen3.6-27B` and
+  `google/gemma-4-31B-it` are the two featured ones — are dimmed and read
+  `unavailable: vllm has no adapter on native Windows; serve it from WSL or
+  Linux` in place of the usual `engine:` column;
+- they are still listed and still findable: typing `gemma` narrows to them
+  rather than hiding them;
+- pressing Enter on one does **not** fill the Model field or stage a launch; the
+  wizard says why and the picker stays open to choose something else.
+
+Then Esc back to the form, expand `Advanced settings`, and cycle Engine to
+`vllm`. Expect the row to read `unavailable: …`, the collapsed summary to say
+`Customized · engine needs attention`, and Launch to refuse with the same
+WSL-or-Linux guidance — for any model, including one Lemonade could serve.
+
+The case worth checking deliberately, because it is the one a careless fix gets
+wrong: a recipe listing AIM first and vLLM second (`meta-llama/Llama-3.3-70B-Instruct`)
+must stay **available** here. On native Windows the CLI falls past both and
+serves it on Lemonade, so marking it would be a false refusal.
+
 ## 5. Reuse Is Exempt From The No-GPU Refusal
 
 **Linux or WSL only.** Unlike the rest of this file, the commands below are
@@ -1796,6 +2012,30 @@ Expected result:
   the loader's own `ImportError` for the extension that failed.
 - A serve that fails for any other reason does not print the paragraph.
 
+### 6c-bis. A GPU memory fault during the KV-cache fill
+
+Needs no GPU: the symptom text alone drives the match. The behaviour is described
+in [GPU memory faults while the KV cache is filled](vllm.md#gpu-memory-faults-while-the-kv-cache-is-filled).
+
+```bash
+rocm diagnose --symptom 'vllm: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>'
+rocm diagnose --symptom 'HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>'
+rocm diagnose --symptom 'HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>' --engine vllm
+rocm fix fix-24-vllm-gpu-memory-fault
+```
+
+Expected result (Linux or WSL2):
+
+- The first command reports `fix-24-vllm-gpu-memory-fault` as a cause that
+  cleared the match threshold.
+- The second, which never names vLLM, does not report it.
+- The third is the same text with `--engine vllm`, which says it is vLLM's, and
+  reports it as the first does.
+- The fourth prints the plan, whose `Commands:` block is a comment line
+  (`$ # Reserve a smaller share of GPU memory for the KV cache:`) followed by
+  `$ rocm serve <model> --engine vllm --gpu-memory-utilization 0.3`, and exits 0
+  without changing anything or starting a server.
+
 ### 6d. The tensorizer upgrade on Python 3.14
 
 Needs a Linux or WSL host with a ROCm 10.1.0 runtime on Python 3.14 (the only
@@ -1876,8 +2116,8 @@ rocm diagnose --symptom '<the line, unedited>' --engine vllm
 ```
 
 Expected result: the first line names the engine. On Linux and WSL it reads
-`Engine: vllm (named with --engine; every non-blank line of the symptom was
-read as vllm's).` and the vLLM out-of-memory cause follows. The line says how
+`Engine: vllm (named with --engine; the entries that read it took the symptom
+as vllm's without looking for vllm in it).` and the vLLM out-of-memory cause follows. The line says how
 the symptom was read, not that anything matched: with an unrelated paste (a
 plain Python traceback) it is the same line and no vLLM cause follows. On native
 Windows it reads `Engine: vllm (named with --engine; no entry for vllm exists
@@ -1912,7 +2152,7 @@ Expected result:
 Stop the service afterwards (`rocm services stop <service-id> --yes`). The
 automated scenario is the `@nightly` `serve-vllm-key-guards-every-route` in
 [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature),
-which runs after merge in the nightly runs on Instinct GPUs (MI300X, and MI350P
+which runs after merge in the nightly runs on Instinct GPUs (MI300X and MI350P,
 on the shared GPU queue).
 
 ## 8. ComfyUI Verification
@@ -2122,6 +2362,19 @@ Expected result:
   (scenario `lifecycle-34`).
 - With `rocm uninstall --keep-binaries`, the review says the `PATH` change and
   fish completions stay too, and they do (scenario `lifecycle-25`).
+- Run from a Python environment (a `pyvenv.cfg` at the environment's root, or a
+  `RECORD` in its `site-packages` listing the executable, as `pip`, `pipx` and
+  `uv tool` leave), `rocm uninstall --dry-run` says `binary removal skipped
+  because <path> sits in a Python environment` and names `pip uninstall
+  rocm-cli`, `pipx uninstall rocm-cli` and `uv tool uninstall rocm-cli`. No
+  binary and no `PATH` change is planned, and `--force-dev-binaries` does not
+  change that (scenario `uninstall-26`). The same binary in an ordinary install
+  folder is still planned for removal (scenario `uninstall-27`). To check it by
+  hand, `python -m venv /tmp/v`, copy `rocm` and `rocmd` into `/tmp/v/bin`
+  (`Scripts` on Windows) and run
+  `/tmp/v/bin/rocm uninstall --dry-run --keep-config --keep-data --keep-cache`.
+  A Windows `pipx` or `uv tool` launcher copied to a folder with no Python
+  environment around it is not recognised ([release-trust.md](release-trust.md)).
 - On a home folder ROCm CLI never touched, the dry run says
   `Nothing managed by rocm-cli would be removed.` and leaves the home folder
   empty (scenario `uninstall-06`): run
@@ -2343,8 +2596,10 @@ Expected result:
   hundred MiB at best. That is one model on one card, not a bound; a different
   model, GPU or build can land elsewhere. At a size well above what loads, the
   report should say `does not fit` and list what would make it fit.
-- `rocm serve` is unchanged: it takes no context-size option, and the report
-  names llama.cpp's options only as llama.cpp's.
+- `rocm serve` still takes no context-size option, and the report names
+  llama.cpp's options only as llama.cpp's. On an integrated GPU the serve itself
+  does choose a window — see the `Context window:` check below — so the size the
+  report estimated and the size the model is served with need not agree.
 
 Also check the refusals: `owner/repo` with no `:QUANT` reads nothing and, with a
 `--context-size`, says a quantization is needed; a repository that does not
@@ -2425,6 +2680,27 @@ HSA_OVERRIDE_GFX_VERSION=11.0.0 rocm diagnose --json
 The e2e scenarios `diagnose-62`, `diagnose-63` and `diagnose-64` run these three
 checks on every lane.
 
+### 15a. A GPU the container cannot reach ranks first
+
+On WSL2 with Docker, start a container without the GPU device, which also
+leaves it Docker's default 64 MiB `/dev/shm`, and diagnose from inside it with
+a Linux `rocm` binary mounted in:
+
+```bash
+docker run --rm -v "$(command -v rocm)":/usr/local/bin/rocm:ro ubuntu:24.04 rocm diagnose
+```
+
+- `#1` is `fix-wsl-1-gpu-not-exposed`, whose evidence says this is a container
+  that was not given `/dev/dxg`, even though `fix-19-shm-too-small` below it
+  scores higher.
+- The closing line tells you to run `rocm fix fix-wsl-1-gpu-not-exposed` and
+  calls it the top-ranked cause; it does not name the shared-memory fix. Before
+  ROCMAI-785 both the ranking and that line put `fix-19-shm-too-small` first.
+
+The e2e scenario `diagnose-90` runs the ranking on a planted host on every
+Linux lane, with a pasted out-of-memory error as the higher-scoring finding,
+because a planted host cannot shrink `/dev/shm`.
+
 ## 16. Dashboard Chat With A Small-Context Local Model
 
 Needs a local OpenAI-compatible endpoint serving a model with a small context
@@ -2460,12 +2736,26 @@ Expected result:
   The model's answer should say the output was partial and point at running the
   command in a terminal — it must not present a cut list as a complete one.
 
-- To see the overflow message, point the Chat tab at a model with a very small
-  context (serve one with `--ctx-size 2048`) and ask the same question. The
-  transcript should read `A ROCm check returned more text than this model can
-  read (N of M tokens). Try a more specific question, or a model with a larger
-  context.` — and `rocm-cli.log` should still carry the provider's own body
-  with `exceed_context_size_error` in it.
+- To see the overflow message, point the Chat tab at an endpoint with a very
+  small context (for example a `llama-server --ctx-size 2048` serving any small
+  GGUF) and send any message. The transcript should read `This request is
+  larger than the model's context window (N of M tokens). The assistant's
+  built-in instructions and any long ROCm check result both count toward it.
+  Try a more specific question, or use a model served with a larger context.`
+  — and `rocm-cli.log` should still carry the provider's own body with
+  `exceed_context_size_error` in it.
+
+- To see the context chosen on an integrated GPU (a Ryzen 4000/5000 laptop on
+  Windows, whose Vega iGPU has no ROCm build, is the case it was written for),
+  serve the built-in assistant (`rocm serve Qwen3-4B-Instruct-2507-GGUF`) and
+  read the service log from `rocm services logs <service-id>`. It should show
+  `Context window: N tokens, chosen from the model file and the X GiB of memory
+  this integrated GPU shares with the operating system.` (N a multiple of 256,
+  no more than 32768, and above the roughly 4,400 tokens the Chat tab's own
+  prompt takes), followed by Lemonade's `n_ctx_slot = N` with the same N, not the
+  4096 it picks when it cannot read memory. A plain greeting in the Chat tab
+  should get an answer rather than the overflow message. On a host with a
+  discrete GPU the `Context window:` line must be absent.
 
 ## 17. Serve Smoke Test Failure
 
@@ -2521,14 +2811,18 @@ them by hand on a release build.
 
 Linux, a helper that never finishes. Stand a hanging `sudo` in for the real
 one, on a `PATH` that holds nothing else (so the run is not as root and changes
-no group):
+no group). The fix reads the owner of `/dev/kfd` and the host's groups before it
+runs anything, so `stat` and `getent` stand-ins answer `render`, and `render`
+and `video`:
 
 ```bash
 ROCM=$(command -v rocm)
 FAKE=$(mktemp -d)
 printf '#!/bin/sh\nexec /bin/sleep 600\n' > "$FAKE/sudo"
 printf '#!/bin/sh\nexit 1\n' > "$FAKE/usermod"
-chmod +x "$FAKE/sudo" "$FAKE/usermod"
+printf '#!/bin/sh\necho "crw-rw----|root|render"\n' > "$FAKE/stat"
+printf '#!/bin/sh\necho render:x:110:\necho video:x:44:\n' > "$FAKE/getent"
+chmod +x "$FAKE/sudo" "$FAKE/usermod" "$FAKE/stat" "$FAKE/getent"
 PATH="$FAKE" "$ROCM" fix fix-4-render-group --yes; echo "exit $?"
 ```
 
@@ -2540,6 +2834,22 @@ Expected result:
 - The exit code is 4. Nothing says `NOT changed`, and there is no
   `Added <user> to render,video.` line.
 - `pgrep -f 'sleep 600'` finds nothing afterwards.
+
+Linux, no group to name. Make `stat` answer `UNKNOWN` (a group with no name)
+and take `render` out of the `getent` stand-in, then preview the fix:
+
+```bash
+printf '#!/bin/sh\necho "crw-rw----|root|UNKNOWN"\n' > "$FAKE/stat"
+printf '#!/bin/sh\necho video:x:44:\nexit 2\n' > "$FAKE/getent"
+PATH="$FAKE" "$ROCM" fix fix-4-render-group --dry-run; echo "exit $?"
+```
+
+Expected result: there is no `Will run:` line, stderr says ``No group to add
+<user> to: /dev/kfd is owned by 'UNKNOWN', which is not a group name, and the
+host has no 'render' group. Nothing was changed.``, and the exit code is 3.
+With the `getent` stand-in removed, stderr instead says ``Could not read the
+current group database: getent could not be started: it was not found; nothing
+was changed.`` and the exit code is 4.
 
 Windows, a read that fails. In a PowerShell window, empty `PATH` for that window
 only and start `rocm.exe` by its full path:
@@ -2650,17 +2960,28 @@ Expected result:
 
 ## 20. Curated Models Narrowed To This Machine
 
-Needs two hosts to be meaningful, **both with discrete GPUs**: one large (an
-MI300X) and one small (a 16 GiB Radeon or similar). The mock lane covers the
-logic with a forced memory figure; what it cannot do is read a real machine.
+Needs three hosts to be meaningful: a large discrete GPU (an MI300X), a small
+discrete GPU (a 16 GiB Radeon or similar), and **an APU** (a Ryzen 7 4700U, a
+Strix Halo, or any integrated part). The mock lane covers the logic against a
+planted host — a simulated APU's sysfs under `ROCM_CLI_TEST_HOST_ROOT`.
 
-An integrated GPU is deliberately *not* one of them yet. `rocm` classifies an
-APU's shared pool as unreadable rather than as a memory figure, so an APU takes
-the unmeasured branch below and its listing is **unchanged** by this check. That
-is the honest current behaviour, not an oversight: reading the pool is
-`rocmai-912` / #1054's `Unified { gtt_total_gib }`, and narrowing an APU on a
-figure nothing measured would be the invented claim this whole area exists to
-remove. Re-point this section at an APU once that lands.
+Do not read the self-hosted `e2e-gpu-strix-ubuntu` lane as covering the APU
+case. It is where these scenarios *would* run on real gfx1151 hardware, but it
+is not a required check and it never starts on a pull request at all: its `if:`
+in `.github/workflows/e2e-selfhosted.yml` excludes `pull_request` and
+`merge_group` outright, leaving `push` to `main`/`release/**`, dispatch and
+nightly. So it did not run on the change that wrote this section, and a free
+runner would not have changed that. Even when it does run it proves less than it
+looks: the planted root answers every probe there too, so the CLI is reading the
+fixture rather than the machine under it. This section is the only check of the
+listing against an APU's *own* readings, and nothing in CI substitutes for it.
+
+The APU case is the one this section was waiting on. `rocm` now reads an
+integrated part's shared pool through `Unified { gtt_total_gib }` (`rocmai-912`
+/ #1054), so an APU is narrowed on that pool rather than taking the unmeasured
+branch. The pool is a ceiling the operating system draws on too, which is why
+the listing qualifies it rather than presenting it as memory set aside for the
+model.
 
 ```bash
 rocm model
@@ -2681,12 +3002,31 @@ Expected result, on the small host:
 - No row says `needs a larger GPU`: a recommendation and a refusal cannot both
   be true of the same row.
 
+Expected result, on the APU host:
+
+- The models listed are ones its shared pool can hold. On a 4700U, whose pool
+  reads around 7.7 GiB, that means the small GGUF recipes and none of the
+  17 GiB-and-larger ones.
+- The closing note names the narrowing *and* says the memory is shared:
+  `That figure is a ceiling on memory this GPU shares with the operating system,
+  not memory set aside for it: how much is free depends on what else is running.`
+- Cross-check the figure it narrowed on -- `rocm model --verbose` prints it as
+  `reason: shared GPU memory pool N GiB`, on each row that declares a minimum;
+  the recipes declaring none say so instead, and the curated listing carries no
+  number at all -- against `rocm diagnose --model <model>` on the same host. Off
+  WSL the two read the pool through the same classifier, so a disagreement is a
+  bug in one of the two call sites. On WSL they are allowed to differ, for the
+  reason `host_model_listing_facts` documents: the listing takes a gfx target as
+  evidence of a GPU, where the diagnosis asks the examination's `rocm_sees_gpu`.
+
 Expected result, on a host whose GPU memory cannot be read (no amd-smi reading,
-a GPU the CLI cannot measure, **or any APU** — see above):
+a GPU the CLI cannot measure, or an APU whose aperture is unreadable — an older
+kernel, a container, a driver that does not report it):
 
 - The list is *not* narrowed, and ends with `This machine's GPU memory could not
   be read, so these are not filtered to what it can run.` An unmeasured machine
-  must not be told its options are narrow.
+  must not be told its options are narrow — and sharing memory is not the same
+  as having a readable amount of it.
 
 Then ask the assistant the same question, which must get the same answer:
 
@@ -2793,3 +3133,50 @@ ROCM_CLI_CACHE_DIR=$SANDBOX/rocm-cache/ \
 
 Expected result: exit 0, `removed cache <sandbox>/rocm-cache`, the link is
 gone, and `real-cache/keep` is still there.
+
+## 22. vLLM SDK 10.1 Retained Stack
+
+On a Linux or WSL host with a supported AMD GPU and an installed ROCm 10.1
+wheel runtime, record that runtime's exact `torch`, `torchvision`, and
+`torchaudio` versions before reinstalling vLLM. Run
+`rocm engines install vllm --runtime-id <runtime_key> --yes --reinstall`.
+Verify the three versions remain unchanged, retain their `+rocm10.1` local
+tags, and are realigned from the wheel index recorded in the runtime manifest
+rather than rediscovered by series. The selection is implemented by
+`torch_stack_pins` and `torch_index_url_for` in
+[install.rs](../engines/vllm/src/install.rs).
+
+If the companion index resolves a wheel tagged for another ROCm line and
+serves the same release as a plain wheel, check that the recovery warning
+names the original pin and strict `===` replacement and the installed
+companion has the plain version. If the plain wheel is absent, expect refusal
+before package installation. Finally, serve a small model with vLLM on that
+runtime and confirm GPU inference succeeds. The offline checks are described
+in [testing.md](testing.md#offline-vllm-companion-recovery); they do not replace
+this live GPU acceptance check.
+
+## 23. One-Shot Local Chat With No Built-In Assistant Running
+
+The automated scenarios (`chat-26` to `chat-30`) cover these against a mock
+server; repeat them by hand with a real one. Start a server for any model that
+is not the built-in assistant, for example
+`rocm serve 'unsloth/Qwen3-0.6B-GGUF:Q4_K_M' --engine lemonade --wait`, and make
+sure the built-in assistant (`Qwen3-4B-Instruct-2507-GGUF`) is not running.
+
+```bash
+rocm chat --provider local --prompt "What is 17*23?"; echo "exit=$?"
+rocm chat --tools --provider local --prompt "What is 17*23?"; echo "exit=$?"
+rocm chat --provider local --model nobody/serves-this --prompt "Hello"; echo "exit=$?"
+rocm chat --tools --provider local --model '<name>' --prompt "What is 17*23?"; echo "exit=$?"
+```
+
+Expected result for each: nothing on standard output, exit non-zero, and an
+error on stderr that says a local server is running and lists it by the name
+`--model` takes. The first prints a `rocm chat --provider local --model <name>
+--prompt …` command, and running that command answers. The second prints the
+same command without `--tools` and says why it is left out. The third says no
+ready server serves `nobody/serves-this`. The fourth, with `<name>` the
+server's name from that list, says `--tools` uses only the built-in assistant
+even when `--model` names another model, and does not say "Without --model".
+With no server running at all, the first command prints `No local assistant is
+running yet.` on stderr and exits non-zero.

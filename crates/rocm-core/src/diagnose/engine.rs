@@ -2,18 +2,18 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The checks on the engine runtime that run on Linux and WSL2: the vLLM
-//! out-of-memory and import failures, a second copy of the code object manager,
-//! a `/dev/shm` too small for a serving workload, and a vLLM compiled extension
-//! that failed to load, with the canonical symptom strings the vLLM engine
-//! falls back to. The classifiers the engine calls
+//! The checks on the engine runtime that run on Linux and WSL2: every
+//! `check_NN_*` function in this file is registered for both families in
+//! `catalog.rs`'s `CHECKERS` table, so the list of what they cover is that
+//! table, not this comment. The file also holds the canonical symptom strings
+//! the vLLM engine falls back to. The classifiers the engine calls
 //! (`vllm_oom_symptom_is_diagnosable` and its siblings) run the whole catalog,
 //! so they live in the module root rather than here.
 
 use super::scoring::{
     KEYWORDS_COMGR_CONFLICT, KEYWORDS_SHM_TOO_SMALL, KEYWORDS_TORCH_DLPACK_CUDA_VARIANT,
-    KEYWORDS_VLLM_OOM, finalize, keyword_score, keyword_score_collapsing_overlaps, symptom_matches,
-    vllm_extension_load_keywords, zero,
+    KEYWORDS_VLLM_GPU_MEMORY_FAULT, KEYWORDS_VLLM_OOM, finalize, keyword_score,
+    keyword_score_collapsing_overlaps, symptom_matches, vllm_extension_load_keywords, zero,
 };
 // Only `check_23_vllm_extension_load`'s tests reach for the whole table; the
 // check itself goes through `vllm_extension_load_keywords`, which is what
@@ -472,9 +472,12 @@ pub(super) fn check_17_torch_dlpack_cuda_variant(_e: &Examination, symptom: &str
 /// The shared-memory allowance below which a serving workload is in trouble.
 ///
 /// Chosen to separate the failure from the healthy majority rather than to
-/// describe what a workload wants. A container's default is 64 MB; an ordinary
-/// Linux host gives `/dev/shm` half its RAM, clearing this on anything with 2 GB
-/// or more. WSL2 ships the same 64 MB default a container does.
+/// describe what a workload wants. An ordinary Linux host, and WSL2 inside its
+/// VM, gives `/dev/shm` half the memory the kernel reports as `MemTotal`; a
+/// container's default is 64 MB. So this fires when `MemTotal` is under 2 GiB
+/// (the kernel keeps part of what it is given, so a machine or VM given about
+/// 2 GB or less is below that), inside a container, or after a remount shrinks
+/// it.
 ///
 /// This deliberately under-reports. A container given 2 GB is still short for a
 /// large model and will not be flagged here. That is the right way to be wrong:
@@ -698,6 +701,95 @@ pub(super) fn check_23_vllm_extension_load(_e: &Examination, symptom: &str) -> D
     finalize(ID, TITLE, score, evidence, fix)
 }
 
+/// A required anchor before [`KEYWORDS_VLLM_GPU_MEMORY_FAULT`] is scored at
+/// all, unless the user named vLLM with `rocm diagnose --engine` (see
+/// [`check_24_vllm_gpu_memory_fault`]).
+///
+/// `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` and `illegal memory access`
+/// are what any ROCm program prints when it faults on the GPU, and the remedy
+/// this entry offers (a smaller vLLM reservation) means nothing for those. So
+/// the paste has to identify vLLM somewhere: the word `vllm`, `EngineCore` (the
+/// process name the real log lines carry as a prefix), or `create_kv_cache_views`,
+/// which is vLLM's own function.
+///
+/// Gated over the whole symptom, not line by line as [`check_16_vllm_oom`] is.
+/// That is the looser choice, made knowingly: the keywords here are generic
+/// text, which is the case [`VLLM_EXTENSION_ANCHOR_PATTERN`] says calls for a
+/// per-line anchor. It is made because the line that carries the deciding
+/// keyword, `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`, is written by the HSA
+/// runtime and need not carry a vLLM prefix (the e2e `GPU_MEMORY_FAULT_SYMPTOM`
+/// has none), so a per-line rule would zero a real report.
+///
+/// The cost is real, not bounded to a rare paste: the aperture keyword scores
+/// 50, which is [`MIN_SCORE_FOR_MATCH`] on its own, so any paste that mentions
+/// `vllm` anywhere (a `pip install vllm` line is enough) and also holds another
+/// program's aperture fault gets this verdict. It is accepted because the plan
+/// is print-only (`fix-24-vllm-gpu-memory-fault` in `fix/catalog.rs` has no
+/// runner, and the diagnosis is never `auto_applicable`), says in terms that it
+/// is a workaround, and its notes tell the reader the match came from keywords.
+/// `a_gpu_fault_that_never_mentions_vllm_is_not_a_vllm_cause` pins the case with
+/// no vLLM text at all, `a_fault_line_that_names_no_engine_is_reported_when_a_neighbour_does`
+/// pins the one this gate exists for, and
+/// `create_kv_cache_views_alone_anchors_the_gpu_memory_fault_to_vllm` pins the
+/// function-name anchor with neither of the other two present.
+///
+/// Naming vLLM with `--engine` stands in for this gate, as it does for
+/// [`check_16_vllm_oom`]'s anchor: the user has said the whole paste is vLLM's,
+/// so no vLLM text is looked for, and the fault line alone is enough.
+/// `naming_vllm_stands_in_for_the_anchor_on_the_gpu_memory_fault` pins both
+/// halves.
+const VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN: &str = r"vllm|enginecore|create_kv_cache_views";
+
+/// A GPU memory fault while vLLM initialises its KV cache, reported for the
+/// large default reservation on a unified-memory APU under WSL2.
+///
+/// Keyword-only, for the reason [`check_17_torch_dlpack_cuda_variant`] gives:
+/// the deciding facts live in the engine's log, not in the `Examination`.
+///
+/// The root cause is not established. It is reported as a fault in the runtime's
+/// memory mapping or the torch/HIP build, not in rocm-cli, and a smaller
+/// reservation changed the outcome in the report that prompted this entry
+/// (3 of 3 failed at the default, 2 of 2 passed at 0.3). The plan therefore
+/// offers lowering the reservation as a way to work around the fault, and says
+/// in terms that it does not fix it.
+///
+/// `engine` is the engine the user named with `rocm diagnose --engine`. Naming
+/// vLLM stands in for the anchor, so a paste with no vLLM text in it is still
+/// scored; without it the anchor is required, as above.
+pub(super) fn check_24_vllm_gpu_memory_fault(
+    _e: &Examination,
+    symptom: &str,
+    engine: Option<SymptomEngine>,
+) -> Diagnosis {
+    const ID: &str = "fix-24-vllm-gpu-memory-fault";
+    const TITLE: &str = "vLLM hit a GPU memory fault while initialising its KV cache";
+
+    if engine != Some(SymptomEngine::Vllm)
+        && !symptom_matches(symptom, VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN)
+    {
+        return zero(ID, TITLE);
+    }
+    let (score, evidence) = keyword_score(symptom, KEYWORDS_VLLM_GPU_MEMORY_FAULT);
+    if score <= 0 {
+        return zero(ID, TITLE);
+    }
+    let fix = Fix {
+        summary: "vLLM faulted on the GPU while filling its KV cache. A smaller reservation can avoid it: re-run with --gpu-memory-utilization set well below vLLM's default, which is a workaround, not a fix for the underlying fault.".to_owned(),
+        commands: vec![
+            "# Reserve a smaller share of GPU memory for the KV cache:".to_owned(),
+            "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3".to_owned(),
+        ],
+        fix_id: ID.to_owned(),
+        verify: "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3   # re-run and watch for a clean startup".to_owned(),
+        notes: vec![
+            "This lowers how much memory vLLM asks for; it does not repair the fault. If it still fails at a small value, or you need the larger cache, the fault is in the GPU runtime or driver stack underneath vLLM (on WSL2, ROCDXG and the host driver), so report it with the runtime version and the full log.".to_owned(),
+            "This entry is keyword-matched from the error text alone; it does not look at this machine's GPU or memory, so pass the failure with --symptom and include the lines around it that name vLLM.".to_owned(),
+        ],
+        ..Fix::default()
+    };
+    finalize(ID, TITLE, score, evidence, fix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,9 +807,9 @@ mod tests {
 
     #[test]
     fn a_tiny_shared_memory_allowance_is_reported_before_the_workload_runs() {
-        // The container default, which is also what WSL2 ships. The point of the
-        // entry is that it fires on machine state alone: the crash this prevents
-        // never names shared memory, so a user who pasted it would get nothing.
+        // The container default. The point of the entry is that it fires on
+        // machine state alone: the crash this prevents never names shared
+        // memory, so a user who pasted it would get nothing.
         let mut e = linux_base();
         e.shm_total_bytes = Some(64 * 1024 * 1024);
         e.shm_available_bytes = Some(64 * 1024 * 1024);
@@ -937,6 +1029,64 @@ mod tests {
             "8 GiB is what the catalog itself tells users to ask for"
         );
     }
+
+    #[test]
+    fn on_wsl2_the_shm_finding_follows_the_measured_allowance_not_a_container_default() {
+        // WSL2 mounts /dev/shm as a tmpfs with no size= option, so it gets the
+        // kernel default of half the VM's memory: 24 GiB on a 48 GiB VM. It is
+        // short only when it has been shrunk -- a small VM, a remount, or a
+        // container inside the distro -- and the checker reads the measured size,
+        // so the reason `rocm fix` prints has to say the same thing.
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let wsl_with = |total: u64| {
+            let mut e = wsl_base();
+            e.shm_total_bytes = Some(total);
+            e.shm_available_bytes = Some(total);
+            diagnose(&e, "")
+        };
+
+        assert!(
+            shm_finding(&wsl_with(24 * GIB)).is_none(),
+            "a WSL2 distro with its usual allowance has nothing to report"
+        );
+        assert!(
+            shm_finding(&wsl_with(GIB / 2)).is_some(),
+            "a shrunk allowance must still be reported on WSL2; the scope stays \
+             [\"linux\", \"wsl\"]"
+        );
+
+        let rationale =
+            crate::fix::recipe_rationale("fix-19-shm-too-small").expect("fix-19 is in the catalog");
+        // A wording pin: it proves what the rationale says, not that it is
+        // true. The reason's only statement about WSL2 has to be the pinned
+        // sentence -- it contains `FIX_19_WSL2_SENTENCE`, and mentions WSL
+        // nowhere else. What shows the sentence true: "half the VM's memory" is
+        // measured on a real distro by the Given of e2e scenario diagnose-88, "a
+        // WSL machine whose shared memory is the usual half of its memory" (df
+        // against /proc/meminfo); "can still be short" is shown by the 0.5 GiB
+        // assertion above and by
+        // `a_tiny_shared_memory_allowance_is_reported_before_the_workload_runs`.
+        // Rewording the rationale means updating `FIX_19_WSL2_SENTENCE` here and
+        // its copy in tests/e2e-cucumber/tests/e2e/diagnose_steps.rs.
+        assert!(
+            rationale.contains(FIX_19_WSL2_SENTENCE),
+            "the reason's only statement about WSL2 has to be the pinned one, half \
+             the VM's memory:\n{FIX_19_WSL2_SENTENCE}\n\n{rationale}"
+        );
+        assert_eq!(
+            rationale.to_lowercase().matches("wsl").count(),
+            FIX_19_WSL2_SENTENCE.to_lowercase().matches("wsl").count(),
+            "the reason's only statement about WSL2 has to be the pinned one, half \
+             the VM's memory; it mentions WSL elsewhere too:\n{rationale}"
+        );
+    }
+
+    /// The sentence of fix-19's rationale that says what WSL2 gives `/dev/shm`.
+    /// A pin, duplicated as `FIX_19_WSL2_SENTENCE` in
+    /// tests/e2e-cucumber/tests/e2e/diagnose_steps.rs; change both together.
+    const FIX_19_WSL2_SENTENCE: &str = "WSL2 normally gives /dev/shm half the VM's memory, \
+        but it can still be short there inside a container, in a VM given little memory, or \
+        after a remount.";
 
     #[test]
     fn a_healthy_managed_installation_raises_no_report() {
@@ -1633,8 +1783,8 @@ mod tests {
         // catalog reads it, but nothing for vLLM is in the paste. The line says
         // how the symptom was read, which is still true, and claims no match --
         // and the report holds no vLLM cause beside it.
-        let read_line = "Engine: vllm (named with --engine; every non-blank line of the symptom \
-                         was read as vllm's).";
+        let read_line = "Engine: vllm (named with --engine; the entries that read it took the \
+                         symptom as vllm's without looking for vllm in it).";
         for (label, paste) in [
             (
                 "unrelated paste",
@@ -1723,6 +1873,13 @@ mod tests {
 
     #[test]
     fn vllm_oom_keyword_diagnosis_is_available_on_wsl() {
+        // A bare `is_wsl` host has no WSL facts, so it also reads as having no
+        // /dev/dxg: fix-wsl-1 fires and, as a GPU the process cannot reach,
+        // ranks first (ROCMAI-785, pinned in `catalog.rs`). What this test is
+        // about is that the out-of-memory entry runs on WSL at all, so it asks
+        // for the entry rather than for the top row; the top row on a healthy
+        // WSL host is
+        // `a_genuine_vllm_oom_match_on_wsl_is_surfaced_not_routed_out_of_scope`.
         let mut e = linux_base();
         e.is_wsl = true;
         let report = diagnose(
@@ -1731,7 +1888,12 @@ mod tests {
         );
         assert!(report.out_of_scope.is_none());
         assert!(report.has_match());
-        assert_eq!(report.matched[0].id, "fix-16-vllm-oom");
+        let oom = report
+            .matched
+            .iter()
+            .find(|d| d.id == "fix-16-vllm-oom")
+            .expect("the out-of-memory entry runs on WSL");
+        assert!(oom.score >= MIN_SCORE_FOR_MATCH, "score was {}", oom.score);
     }
 
     #[test]
@@ -2309,5 +2471,186 @@ mod tests {
                 .iter()
                 .any(|c| c.starts_with('#') && c.contains("YOUR OWN shell"))
         );
+    }
+
+    /// The lines the reported failure (ROCm/rocm-cli issue 1132) wrote while
+    /// filling the KV cache, one per signal, with the timestamps dropped.
+    const FAULT_APERTURE: &str = "(EngineCore pid=4242) :0:rocdevice.cpp:3000: \
+         HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION: The agent attempted to access memory beyond \
+         the largest legal address. code: 0x29 in at::native::FillFunctor<signed char>";
+    const FAULT_STALL: &str = "(EngineCore pid=4242) WARNING GPU stall detected after 30 s, \
+         possible device memory fault";
+    const FAULT_TORCH: &str = "(EngineCore pid=4242) torch.AcceleratorError: illegal memory \
+         access was encountered in create_kv_cache_views";
+
+    #[test]
+    fn a_vllm_gpu_memory_fault_is_reported_on_every_engine_host() {
+        for line in [FAULT_APERTURE, FAULT_TORCH] {
+            for (family, host) in [("linux", linux_base()), ("wsl", wsl_base())] {
+                let report = diagnose(&host, line);
+                let top = &report.matched[0];
+                assert_eq!(
+                    top.id, "fix-24-vllm-gpu-memory-fault",
+                    "{family}: {line}\n{:?}",
+                    report.matched
+                );
+                assert!(
+                    top.score >= MIN_SCORE_FOR_MATCH,
+                    "{family}: score was {} for {line}",
+                    top.score
+                );
+                assert!(!top.fix.as_ref().expect("a plan").auto_applicable);
+            }
+        }
+    }
+
+    #[test]
+    fn the_whole_pasted_fault_cluster_scores_above_its_strongest_single_line() {
+        let all = format!("{FAULT_STALL}\n{FAULT_APERTURE}\n{FAULT_TORCH}");
+        let score_of = |text: &str| {
+            diagnose(&linux_base(), text)
+                .matched
+                .iter()
+                .find(|d| d.id == "fix-24-vllm-gpu-memory-fault")
+                .map_or(0, |d| d.score)
+        };
+        // The aperture line alone is the strongest keyword (50); only a scorer
+        // that adds the next signal in (the scorer sums the top two weights)
+        // gets past it.
+        assert!(
+            score_of(&all) > score_of(FAULT_APERTURE),
+            "{} vs {}",
+            score_of(&all),
+            score_of(FAULT_APERTURE)
+        );
+    }
+
+    #[test]
+    fn a_fault_line_that_names_no_engine_is_reported_when_a_neighbour_does() {
+        // The shape of the report behind the entry: the HSA line carries no vLLM
+        // prefix, and vLLM is named only on the line beside it. A per-line gate
+        // would score nothing here.
+        let paste = format!(
+            "(EngineCore pid=4242) INFO GPU KV cache size: 916,000 tokens\n{}",
+            ":0:rocdevice.cpp:3000: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in \
+             at::native::FillFunctor<signed char>"
+        );
+        let report = diagnose(&linux_base(), &paste);
+        let top = &report.matched[0];
+        assert_eq!(
+            top.id, "fix-24-vllm-gpu-memory-fault",
+            "{:?}",
+            report.matched
+        );
+        assert!(top.score >= MIN_SCORE_FOR_MATCH, "score was {}", top.score);
+    }
+
+    /// The fault line carries no sign of vLLM, which is the shape of the
+    /// aperture violation in the report behind the entry.
+    const BARE_FAULT: &str = ":0:rocdevice.cpp:3000: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION \
+         in at::native::FillFunctor<signed char>";
+
+    /// The user saying the paste is vLLM's stands in for the vLLM text the entry
+    /// otherwise requires, as it does for the out-of-memory entry; without it the
+    /// same paste is still nobody's. Both halves are pinned, so neither a gate
+    /// that ignores the named engine nor one that drops the anchor passes.
+    #[test]
+    fn naming_vllm_stands_in_for_the_anchor_on_the_gpu_memory_fault() {
+        for (family, host) in [("linux", linux_base()), ("wsl", wsl_base())] {
+            let named = diagnose_with_engine(&host, BARE_FAULT, Some(SymptomEngine::Vllm));
+            let hit = named
+                .matched
+                .iter()
+                .find(|d| d.id == "fix-24-vllm-gpu-memory-fault")
+                .unwrap_or_else(|| panic!("{family}: naming vLLM must claim it: {named:?}"));
+            assert!(hit.score >= MIN_SCORE_FOR_MATCH, "{family}: {}", hit.score);
+            assert!(
+                diagnose(&host, BARE_FAULT)
+                    .matched
+                    .iter()
+                    .all(|d| d.id != "fix-24-vllm-gpu-memory-fault"),
+                "{family}: without the engine the bare fault must still not be vLLM's"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gpu_fault_that_never_mentions_vllm_is_not_a_vllm_cause() {
+        // The same HSA error from a llama.cpp or training run: the remedy is a
+        // vLLM flag, so no vLLM text means no vLLM verdict.
+        for line in [
+            "HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>",
+            "torch.AcceleratorError: illegal memory access was encountered",
+            "GPU stall detected after 30 s, possible device memory fault",
+        ] {
+            assert!(
+                diagnose(&linux_base(), line)
+                    .matched
+                    .iter()
+                    .all(|d| d.id != "fix-24-vllm-gpu-memory-fault"),
+                "{line}"
+            );
+        }
+    }
+
+    /// A paste whose only vLLM identifier is `create_kv_cache_views`: no
+    /// `vllm` and no `EngineCore` text, which `FAULT_TORCH` carries as its
+    /// prefix and which would match the anchor first. It is the one fixture
+    /// that isolates the third alternative in
+    /// [`VLLM_GPU_MEMORY_FAULT_ANCHOR_PATTERN`]: the same text without the
+    /// function name is nobody's (see
+    /// `a_gpu_fault_that_never_mentions_vllm_is_not_a_vllm_cause`). The two
+    /// keywords sum to 60, which clears [`MIN_SCORE_FOR_MATCH`] unaided.
+    #[test]
+    fn create_kv_cache_views_alone_anchors_the_gpu_memory_fault_to_vllm() {
+        let paste = "torch.AcceleratorError: illegal memory access was encountered in \
+                     create_kv_cache_views";
+        let lowered = paste.to_lowercase();
+        assert!(
+            !lowered.contains("vllm") && !lowered.contains("enginecore"),
+            "the fixture must not carry another anchor: {paste}"
+        );
+        for (family, host) in [("linux", linux_base()), ("wsl", wsl_base())] {
+            let report = diagnose(&host, paste);
+            let top = &report.matched[0];
+            assert_eq!(
+                top.id, "fix-24-vllm-gpu-memory-fault",
+                "{family}: {:?}",
+                report.matched
+            );
+            assert!(
+                top.score >= MIN_SCORE_FOR_MATCH,
+                "{family}: score was {}",
+                top.score
+            );
+        }
+    }
+
+    #[test]
+    fn an_illegal_memory_access_alone_stays_below_the_match_threshold() {
+        // Any CUDA/HIP program can print it; it needs a corroborating line.
+        let report = diagnose(
+            &linux_base(),
+            "vllm: RuntimeError: HIP error: illegal memory access",
+        );
+        let hit = report
+            .matched
+            .iter()
+            .find(|d| d.id == "fix-24-vllm-gpu-memory-fault")
+            .expect("the keyword registers as a weak signal");
+        assert!(hit.score < MIN_SCORE_FOR_MATCH, "score was {}", hit.score);
+    }
+
+    #[test]
+    fn the_gpu_memory_fault_plan_matches_the_catalog_copy() {
+        let report = diagnose(&linux_base(), FAULT_APERTURE);
+        let fix = report
+            .matched
+            .iter()
+            .find(|d| d.id == "fix-24-vllm-gpu-memory-fault")
+            .and_then(|d| d.fix.as_ref())
+            .expect("the finding must carry a plan");
+        let commands: Vec<&str> = fix.commands.iter().map(String::as_str).collect();
+        crate::fix::assert_plan_matches_the_catalog_copy(&fix.fix_id, &commands);
     }
 }

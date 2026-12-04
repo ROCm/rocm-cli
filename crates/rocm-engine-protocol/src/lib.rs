@@ -55,24 +55,6 @@ pub const DEFAULT_LOG_TAIL_LINES: usize = 80;
 /// (e.g. a loopback bind).
 pub const ENDPOINT_API_KEY_FILE_ENV: &str = "ROCM_SERVE_API_KEY_FILE";
 
-/// Whether `host` names a public (non-loopback) bind, i.e. one that must be
-/// protected by an endpoint API key.
-///
-/// Shared so `rocm` (which decides at `serve` time whether to mint a key) and
-/// `rocmd` (which respawns recorded services during recovery) apply the same
-/// policy to the same `ManagedServiceRecord::host` value.
-///
-/// Deliberately an exact match against the three loopback spellings the CLI
-/// accepts, so anything unrecognized — an IPv6 loopback alias, a differently
-/// cased `localhost`, a hostname that happens to resolve locally — is treated
-/// as public and therefore *requires* a key. Misclassifying a loopback bind as
-/// public costs a key nobody needed; the reverse would open an unauthenticated
-/// network listener.
-#[must_use]
-pub fn is_public_bind_host(host: &str) -> bool {
-    !matches!(host, "127.0.0.1" | "localhost" | "::1")
-}
-
 /// Resolve the endpoint API key an engine adapter must enforce, if any.
 ///
 /// Reads the key file named by [`ENDPOINT_API_KEY_FILE_ENV`]. Returns `None` when
@@ -711,6 +693,80 @@ pub struct LaunchResponse {
     pub state_path: String,
 }
 
+/// The [`HealthcheckResponse::device`] string, in the one shape every engine
+/// reports and the `device:` row of `rocm serve` / `rocm services list` prints
+/// verbatim.
+///
+/// ROCMAI-550 asks those two surfaces for "the llama.cpp backend actually
+/// chosen (`vulkan`/`rocm`) **and the device name**", so both halves are named
+/// arguments here rather than text each engine formats for itself:
+///
+/// | backend | ordinal | name | rendered |
+/// | --- | --- | --- | --- |
+/// | `vulkan` | `Some(0)` | `Some("AMD Radeon Graphics")` | `vulkan gpu 0 (AMD Radeon Graphics)` |
+/// | `vulkan` | `Some(0)` | `None` | `vulkan gpu 0` |
+/// | `vulkan` | `None` | `Some("AMD Radeon Graphics")` | `vulkan (AMD Radeon Graphics)` |
+/// | `vulkan` | `None` | `None` | `vulkan` |
+///
+/// The last row deliberately drops the `gpu` noun rather than printing a
+/// dangling `vulkan gpu`. That bare form is not hypothetical: it is what the
+/// ticket's own host produces. `gpu_indices` comes from
+/// `engines/lemonade`'s `resolve_serve_gpu_indices`, whose probe
+/// (`rocm_core::usable_amd_gpu_indices`) returns `None` off Linux, so a default
+/// `rocm serve` on Windows pins no ordinal and records an empty list — and
+/// Windows on a gfx90c Vega iGPU is exactly the machine ROCMAI-550 was filed
+/// from. `device: vulkan gpu` would answer "which GPU?" with the word "gpu".
+///
+/// The name is whatever the engine recorded for the host at launch; it is not
+/// per-ordinal. On a multi-GPU host the ordinal is the precise half and the
+/// name is context, which is why the ordinal is never dropped in favour of it.
+#[must_use]
+pub fn format_reported_device(
+    backend: &str,
+    gpu_index: Option<u32>,
+    gpu_name: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut device = backend.to_owned();
+    if let Some(index) = gpu_index {
+        let _ = write!(device, " gpu {index}");
+    }
+    if let Some(name) = gpu_name.map(str::trim).filter(|name| !name.is_empty()) {
+        let _ = write!(device, " ({name})");
+    }
+    device
+}
+
+/// The first pinned GPU ordinal recorded in a service state file, if any.
+///
+/// The ordinal half of what [`format_reported_device`] renders, read from the
+/// state file every engine writes at launch. It lives beside that function for
+/// the same reason that one does: `rocm serve`'s `device:` row and
+/// `rocm services list` print whichever engine answered verbatim, so the two
+/// engines that pin ordinals (`engines/lemonade`, `engines/vllm`) have to agree
+/// on *which* ordinal they report, not only on how it is spelled. They had
+/// byte-identical private copies of this, which is one keystroke away from
+/// disagreeing silently — the same duplication `format_reported_device` was
+/// centralized to end.
+///
+/// `None` covers every shape that is not a usable ordinal: no `gpu_indices`
+/// key, a non-array value, an empty list (a launch that pinned nothing, which
+/// is the default on Windows — see `format_reported_device`), a non-integer
+/// entry, and a value too large for `u32`. Those are "no ordinal to report",
+/// not errors: state files are written by engine processes of possibly
+/// different versions, and a row that says less is better than one that
+/// invents an ordinal or refuses to render.
+#[must_use]
+pub fn first_gpu_index_from_state(state: &Value) -> Option<u32> {
+    state
+        .get("gpu_indices")
+        .and_then(Value::as_array)
+        .and_then(|indices| indices.first())
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthcheckResponse {
     /// Engine-reported service state. `ready` is reserved for a service that has
@@ -791,6 +847,94 @@ pub struct LogsResponse {
 
 #[cfg(test)]
 mod tests {
+    /// The `device:` row has to carry a device, not the word "gpu".
+    ///
+    /// The ordinal-less case is the one ROCMAI-550 was filed about: on Windows
+    /// `rocm_core::usable_amd_gpu_indices` cannot probe, so a default
+    /// `rocm serve` records an empty `gpu_indices` and the old formatting
+    /// rendered a bare `vulkan gpu`. The name is what makes that row answer the
+    /// question; with neither, the noun goes too rather than dangling.
+    #[test]
+    fn reported_device_never_renders_a_dangling_gpu_noun() {
+        assert_eq!(
+            super::format_reported_device("vulkan", Some(0), Some("AMD Radeon Graphics")),
+            "vulkan gpu 0 (AMD Radeon Graphics)"
+        );
+        assert_eq!(
+            super::format_reported_device("vulkan", None, Some("AMD Radeon Graphics")),
+            "vulkan (AMD Radeon Graphics)"
+        );
+        assert_eq!(
+            super::format_reported_device("rocm", Some(1), None),
+            "rocm gpu 1"
+        );
+        // The regression this exists to stop: nothing known beyond the backend
+        // must not be padded out with a noun that names no device.
+        assert_eq!(
+            super::format_reported_device("vulkan", None, None),
+            "vulkan"
+        );
+    }
+
+    /// A name the host probe could not fill in arrives as `Some("")` or
+    /// `Some("  ")` just as easily as `None` (the Windows display-adapter probe
+    /// and the Linux DRM read both build it from scraped text), and
+    /// `vulkan ()` is worse than no parenthetical at all.
+    #[test]
+    fn reported_device_treats_a_blank_gpu_name_as_absent() {
+        assert_eq!(
+            super::format_reported_device("vulkan", Some(0), Some("")),
+            "vulkan gpu 0"
+        );
+        assert_eq!(
+            super::format_reported_device("vulkan", None, Some("   ")),
+            "vulkan"
+        );
+        assert_eq!(
+            super::format_reported_device("rocm", Some(2), Some("  MI300X  ")),
+            "rocm gpu 2 (MI300X)"
+        );
+    }
+
+    /// Every shape a state file can carry in `gpu_indices` resolves to "an
+    /// ordinal" or "no ordinal", never to a panic or an invented value.
+    ///
+    /// This used to be two byte-identical private helpers in `engines/lemonade`
+    /// and `engines/vllm`, neither of which tested the shapes below; only the
+    /// happy path was reachable from either engine's own tests. Centralizing it
+    /// is what makes the edge cases testable in one place for both callers.
+    #[test]
+    fn the_first_pinned_ordinal_is_read_and_every_other_shape_is_absent() {
+        use serde_json::json;
+
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": [1, 2]})),
+            Some(1),
+            "the first pinned ordinal is the one reported"
+        );
+        // A launch that pinned nothing — the default on Windows, which is the
+        // host ROCMAI-550 was filed from.
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": []})),
+            None
+        );
+        assert_eq!(super::first_gpu_index_from_state(&json!({})), None);
+        // A state file written by some other version of an engine must degrade
+        // to "no ordinal", not to a wrong one.
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": "0"})),
+            None
+        );
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": [-1]})),
+            None
+        );
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": [u64::from(u32::MAX) + 1]})),
+            None
+        );
+    }
+
     /// A payload whose `Serialize` impl always fails.
     struct Unserializable;
 
@@ -894,26 +1038,22 @@ mod tests {
     #[test]
     fn endpoint_api_key_from_file_reads_and_trims() {
         let dir = unique_temp_dir("endpoint-key");
-        std::fs::create_dir_all(&dir).unwrap();
         let key_file = dir.join("endpoint-api-key");
         std::fs::write(&key_file, "  secret-key-value\n").unwrap();
         assert_eq!(
             endpoint_api_key_from_file(&key_file),
             Some("secret-key-value".to_owned())
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn endpoint_api_key_from_file_none_for_missing_or_empty() {
         let dir = unique_temp_dir("endpoint-key-empty");
-        std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("does-not-exist");
         assert_eq!(endpoint_api_key_from_file(&missing), None);
         let empty = dir.join("empty");
         std::fs::write(&empty, "   \n").unwrap();
         assert_eq!(endpoint_api_key_from_file(&empty), None);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -922,17 +1062,14 @@ mod tests {
         // through, inject extra lines into the raw `Authorization: Bearer` header.
         // Trimming only strips the ends, so the reader must reject it outright.
         let dir = unique_temp_dir("endpoint-key-crlf");
-        std::fs::create_dir_all(&dir).unwrap();
         let key_file = dir.join("endpoint-key");
         std::fs::write(&key_file, "good-key\r\nX-Injected: value\n").unwrap();
         assert_eq!(endpoint_api_key_from_file(&key_file), None);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn endpoint_api_key_file_if_valid_returns_path_only_when_key_present() {
         let dir = unique_temp_dir("endpoint-key-file-if-valid");
-        std::fs::create_dir_all(&dir).unwrap();
         // A file holding a key resolves to that same path — the packaged
         // llama-server fallback hands this to `--api-key-file` instead of writing a
         // copy, so cleanup stays owned by the caller's key file.
@@ -948,22 +1085,22 @@ mod tests {
         let empty = dir.join("empty");
         std::fs::write(&empty, "\n").unwrap();
         assert_eq!(endpoint_api_key_file_if_valid(&empty), None);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn test_app_paths(label: &str) -> rocm_core::AppPaths {
+    fn test_app_paths(label: &str) -> (rocm_core::test_scratch::TestRoot, rocm_core::AppPaths) {
         let root = unique_temp_dir(label);
         std::fs::create_dir_all(root.join("data").join("services")).unwrap();
-        rocm_core::AppPaths {
+        let paths = rocm_core::AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
-        }
+        };
+        (root, paths)
     }
 
     #[test]
     fn endpoint_key_file_path_is_deterministic_per_service_under_services_dir() {
-        let paths = test_app_paths("key-file-path");
+        let (_root, paths) = test_app_paths("key-file-path");
         let path = endpoint_key_file_path(&paths, "svc-1");
         assert_eq!(path, paths.services_dir().join("svc-1.endpoint-key"));
         // Same inputs, same path: callers on both sides of a spawn (writer and
@@ -971,7 +1108,6 @@ mod tests {
         assert_eq!(path, endpoint_key_file_path(&paths, "svc-1"));
         // Different service ids never collide.
         assert_ne!(path, endpoint_key_file_path(&paths, "svc-2"));
-        std::fs::remove_dir_all(&paths.data_dir).ok();
     }
 
     /// A store killed between staging and publishing leaves a staged copy of
@@ -979,7 +1115,7 @@ mod tests {
     /// another service's key and staged copy alone.
     #[test]
     fn remove_endpoint_key_files_takes_the_key_and_its_leftover_staged_copies() {
-        let paths = test_app_paths("key-file-remove");
+        let (_root, paths) = test_app_paths("key-file-remove");
         let key = endpoint_key_file_path(&paths, "svc-a");
         std::fs::create_dir_all(key.parent().unwrap()).unwrap();
         std::fs::write(&key, "published").unwrap();
@@ -994,14 +1130,13 @@ mod tests {
         let left = (key.exists(), staged.exists(), other_staged.exists());
         // A second removal finds nothing and is a no-op.
         remove_endpoint_key_files(&paths, "svc-a");
-        std::fs::remove_dir_all(&paths.data_dir).ok();
 
         assert_eq!(left, (false, false, true));
     }
 
     #[test]
     fn endpoint_key_file_if_present_reflects_existence_only() {
-        let paths = test_app_paths("key-file-if-present");
+        let (_root, paths) = test_app_paths("key-file-if-present");
         let service_id = "svc-present";
         // No file written yet: not present, regardless of what a future key
         // would contain.
@@ -1020,28 +1155,6 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert_eq!(endpoint_key_file_if_present(&paths, service_id), None);
-        std::fs::remove_dir_all(&paths.data_dir).ok();
-    }
-
-    #[test]
-    fn is_public_bind_host_recognizes_only_the_accepted_loopback_spellings() {
-        for host in ["127.0.0.1", "localhost", "::1"] {
-            assert!(!is_public_bind_host(host), "{host} must be loopback");
-        }
-        for host in [
-            "0.0.0.0",
-            "::",
-            "192.168.1.10",
-            "example.test",
-            // Conservative on purpose: an unrecognized spelling of a loopback
-            // address is classified public, so it requires a key rather than
-            // opening an unauthenticated listener.
-            "LOCALHOST",
-            "127.0.0.2",
-            "[::1]",
-        ] {
-            assert!(is_public_bind_host(host), "{host} must be public");
-        }
     }
 
     #[test]
@@ -1403,8 +1516,6 @@ mod tests {
                 .executable_path,
             first_lemonade
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1432,14 +1543,7 @@ mod tests {
         );
     }
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "rocm-engine-protocol-{label}-{}-{unique}",
-            std::process::id()
-        ))
+    fn unique_temp_dir(label: &str) -> rocm_core::test_scratch::TestRoot {
+        rocm_core::test_scratch::TestRoot::new(&format!("rocm-engine-protocol-{label}"))
     }
 }

@@ -139,6 +139,12 @@ pub struct Fix {
     pub needs: Option<String>,
     pub notes: Vec<String>,
     pub verify: String,
+    /// The host cannot take this fix as it stands, so `rocm fix <fix_id>` will
+    /// say why and change nothing (fix-4 when no group can be named). Not
+    /// serialized: it only steers `take_applicability_from_the_catalog`, which
+    /// then reports the class and `auto_applicable` the CLI will honour.
+    #[serde(skip)]
+    pub unavailable_here: bool,
 }
 
 /// A single scored match against the failure-mode catalog.
@@ -180,7 +186,11 @@ pub struct Route {
 /// The full diagnosis output (mirrors `diagnose.py --json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnoseReport {
-    /// All nonzero-score diagnoses, highest score first.
+    /// All nonzero-score diagnoses, ranked: those that cleared
+    /// [`MIN_SCORE_FOR_MATCH`] first, a finding that the process has no working
+    /// path to the GPU ahead of the others, each group by score descending; then
+    /// the rest by score descending. `run_all_checks` in `diagnose/catalog.rs`
+    /// sorts it, from each entry's `Precedence` there.
     ///
     /// Every checker that fired at all lands here, including ones scoring below
     /// [`MIN_SCORE_FOR_MATCH`] — so a non-empty `matched` does NOT mean a cause
@@ -350,12 +360,14 @@ pub fn diagnose(e: &Examination, symptom: &str) -> DiagnoseReport {
 
 /// [`diagnose`], with the engine the symptom came from when the user named it.
 ///
-/// `engine` changes only what an engine-specific entry may score: with
-/// [`SymptomEngine::Vllm`], every non-blank line of `symptom` counts as
-/// vLLM's, as if each of those lines carried the word `vllm` (a blank line is
-/// dropped, where a prefix would keep it; it scores nothing either way). The
-/// symptom itself is never
-/// edited, and it is recorded verbatim in [`DiagnoseReport::provenance`]
+/// `engine` changes only what an engine-specific entry may score, and only
+/// entries that take it (`Check::WithEngine`, `reads_engine_here`). With
+/// [`SymptomEngine::Vllm`], `fix-16-vllm-oom` counts every non-blank line of
+/// `symptom` as vLLM's, as if each of those lines carried the word `vllm` (a
+/// blank line is dropped, where a prefix would keep it; it scores nothing
+/// either way), while `fix-24-vllm-gpu-memory-fault` drops its requirement that
+/// the text name vLLM and scores the symptom as given. The symptom itself is
+/// never edited, and it is recorded verbatim in [`DiagnoseReport::provenance`]
 /// beside the engine.
 #[must_use]
 pub fn diagnose_with_engine(
@@ -367,8 +379,8 @@ pub fn diagnose_with_engine(
     // in the catalog now, with its own entries; what keeps the bare-metal checks
     // off it is `platform_family`, not a special case at this level.
     //
-    // `fix-16-vllm-oom`, `fix-17-torch-dlpack` and `fix-23-vllm-extension-load`
-    // opt into `wsl` in CHECKERS for that reason: they are keyword-only checks
+    // `fix-16-vllm-oom`, `fix-17-torch-dlpack`, `fix-23-vllm-extension-load` and
+    // `fix-24-vllm-gpu-memory-fault` opt into `wsl` in CHECKERS for that reason: they are keyword-only checks
     // whose failure modes are just as real under WSL2, so they still answer
     // there alongside the WSL entries.
     //

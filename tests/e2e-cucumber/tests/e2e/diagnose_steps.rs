@@ -12,6 +12,7 @@ use crate::e2e::tui_driver::{TuiSession, default_timeout};
 // typed again here, so the real binary's output is held to the one string the
 // renderer prints from.
 use rocm_core::diagnose::SYMPTOM_DID_NOT_CONTRIBUTE_NOTE;
+use rocm_core::gguf_fit::{DEDICATED_VRAM_OPENING, SHARED_POOL_OPENING};
 
 /// A symptom string that scores a catalog match on both Linux and Windows. It
 /// keys off `check_1_arch_not_in_wheel` (a `LINUX_AND_WINDOWS` checker), which
@@ -44,6 +45,28 @@ const EXTENSION_LOAD_SYMPTOM: &str = "(EngineCore pid=629513) ERROR 11-16 11:48:
 /// The catalog entry [`EXTENSION_LOAD_SYMPTOM`] must reach.
 const EXTENSION_LOAD_FIX_ID: &str = "fix-23-vllm-extension-load";
 
+/// The lines a vLLM engine writes when it faults on the GPU while filling its KV
+/// cache, from the report behind ROCm/rocm-cli issue 1132 with the timestamps
+/// dropped: vLLM's identity is on the neighbouring lines, as in a pasted log.
+const GPU_MEMORY_FAULT_SYMPTOM: &str = "(EngineCore pid=4242) INFO GPU KV cache size: 916,000 \
+     tokens\n(EngineCore pid=4242) WARNING GPU stall detected after 30 s, possible device \
+     memory fault\n:0:rocdevice.cpp:3000: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in \
+     at::native::FillFunctor<signed char>";
+
+/// The same fault from a program that is not vLLM.
+const OTHER_PROGRAM_GPU_FAULT_SYMPTOM: &str = ":0:rocdevice.cpp:3000: \
+     HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in at::native::FillFunctor<signed char>";
+
+/// The catalog entry [`GPU_MEMORY_FAULT_SYMPTOM`] must reach.
+const GPU_MEMORY_FAULT_FIX_ID: &str = "fix-24-vllm-gpu-memory-fault";
+
+/// The command fix-24 tells the user to run, value included. Typed out rather
+/// than read from the CLI so that changing the recommended reservation is a
+/// deliberate edit here too (see `check_24_vllm_gpu_memory_fault` in
+/// crates/rocm-core/src/diagnose/engine.rs).
+const GPU_MEMORY_FAULT_PLAN_COMMAND: &str =
+    "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3";
+
 /// A print-only recipe (no runner, applies on linux+windows) whose `--dry-run`
 /// is deterministic across environments — used for the preview scenario. Other
 /// recipes gate on host state (e.g. `$USER`) and return non-zero even for a
@@ -66,7 +89,7 @@ const MUTATING_FIX_ID: &str = "fix-9-igpu-dgpu";
 /// `$PATH`, so a scenario-controlled `$PATH` (see `command_fails_bin_dir`) can
 /// stand a fake `usermod`/`sudo` in for it, failing or never finishing, without
 /// needing real root or touching real group membership.
-const COMMAND_FAILURE_FIX_ID: &str = "fix-4-render-group";
+pub(crate) const COMMAND_FAILURE_FIX_ID: &str = "fix-4-render-group";
 
 /// The Windows PATH-repair recipe at the center of ROCMAI-449. Its own e2e
 /// coverage lives here rather than being folded into [`MUTATING_FIX_ID`]'s
@@ -152,6 +175,7 @@ const CATALOG_FIX_IDS: &[&str] = &[
     // nothing. Leaving it out here would let the two published forms drift.
     "info-20-gpu-no-rocm-support",
     "fix-23-vllm-extension-load",
+    "fix-24-vllm-gpu-memory-fault",
 ];
 
 /// The fixes the CLI carries out itself **on the host running the suite**.
@@ -249,6 +273,13 @@ const fn fix_id_for_the_other_os() -> &'static str {
 /// break a working Python environment.
 const COMGR_CONFLICT_FIX_ID: &str = "fix-18-comgr-conflict";
 
+/// The entry for a `/dev/shm` too small for a serving workload.
+const SHM_TOO_SMALL_FIX_ID: &str = "fix-19-shm-too-small";
+
+/// The allowance below which the CLI reports `SHM_TOO_SMALL_FIX_ID` (rocm-core's
+/// `SHM_MIN_BYTES`, which the fix notes publish as "below 1 GiB").
+const SHM_REPORTED_BELOW_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Contents planted in the scenario's own shell rc file. The assertion is that
 /// this survives the run byte for byte.
 const PLANTED_RC: &str = "# planted by the e2e suite; the fix must not touch this\n";
@@ -288,7 +319,7 @@ fn command_fails_bin_dir(world: &E2eWorld) -> std::path::PathBuf {
 
 /// Where the fake `usermod`/`sudo` record each call, one `<name> <args>` line
 /// per call. Outside [`command_fails_bin_dir`] so it is not on the CLI's PATH.
-fn render_group_helper_log(world: &E2eWorld) -> std::path::PathBuf {
+pub(crate) fn render_group_helper_log(world: &E2eWorld) -> std::path::PathBuf {
     world
         .isolated_root
         .as_ref()
@@ -298,7 +329,7 @@ fn render_group_helper_log(world: &E2eWorld) -> std::path::PathBuf {
 }
 
 /// The `$USER` the render-group scenarios run the fix as.
-const RENDER_GROUP_USER: &str = "e2e-test-user";
+pub(crate) const RENDER_GROUP_USER: &str = "e2e-test-user";
 
 /// The line `fix-4-render-group` prints once the user was added. Built from
 /// the same user the scenario sets, and absent from every failure path.
@@ -471,6 +502,21 @@ async fn user_hit_engine_import_failure(world: &mut E2eWorld) {
 #[given("a user who hit a vLLM compiled-extension load failure")]
 async fn user_hit_extension_load_failure(world: &mut E2eWorld) {
     world.model_name = Some(EXTENSION_LOAD_SYMPTOM.to_string());
+}
+
+#[given("a user who hit a vLLM GPU memory fault while the KV cache was filled")]
+async fn user_hit_gpu_memory_fault(world: &mut E2eWorld) {
+    world.model_name = Some(GPU_MEMORY_FAULT_SYMPTOM.to_string());
+}
+
+#[given("a user who hit a GPU memory fault in a program that is not vLLM")]
+async fn user_hit_other_programs_gpu_fault(world: &mut E2eWorld) {
+    world.model_name = Some(OTHER_PROGRAM_GPU_FAULT_SYMPTOM.to_string());
+}
+
+#[given("a user who pasted a GPU memory fault that does not name vLLM")]
+async fn user_pasted_unnamed_gpu_memory_fault(world: &mut E2eWorld) {
+    world.model_name = Some(OTHER_PROGRAM_GPU_FAULT_SYMPTOM.to_string());
 }
 
 #[given("a user who has chosen the fix for the engine-startup import failure")]
@@ -745,7 +791,7 @@ async fn user_approved_fix_that_never_finishes(world: &mut E2eWorld) {
 /// holding nothing else. Each appends `<name> <args>` to
 /// [`render_group_helper_log`] and then runs `tail`, so a scenario can say
 /// both what the CLI reported and what it asked the helper to do.
-fn plant_render_group_helpers(world: &mut E2eWorld, tail: &str) {
+pub(crate) fn plant_render_group_helpers(world: &mut E2eWorld, tail: &str) {
     let bin_dir = command_fails_bin_dir(world);
     std::fs::create_dir_all(&bin_dir).expect("failed to create the scenario's fake PATH dir");
     let log = render_group_helper_log(world);
@@ -761,6 +807,20 @@ fn plant_render_group_helpers(world: &mut E2eWorld, tail: &str) {
         let script = bin_dir.join(name);
         let body = format!("#!/bin/sh\necho \"{name} $*\" >> '{log}'\n{tail}\n");
         rocm_core::fake_executable::write_fake_executable(&script, body)
+            .unwrap_or_else(|e| panic!("failed to write fake {name}: {e}"));
+    }
+    // The fix reads which groups to add before it runs anything: the group
+    // that owns `/dev/kfd` (`stat`) and which groups the host has (`getent`).
+    // On this PATH the answers are `render`, and both `render` and `video`, on
+    // every runner, GPU or not, so the command asked for is `render,video`.
+    for (name, body) in [
+        ("stat", "#!/bin/sh\necho 'crw-rw----|root|render'\n"),
+        (
+            "getent",
+            "#!/bin/sh\necho 'render:x:110:'\necho 'video:x:44:'\n",
+        ),
+    ] {
+        rocm_core::fake_executable::write_fake_executable(&bin_dir.join(name), body)
             .unwrap_or_else(|e| panic!("failed to write fake {name}: {e}"));
     }
     // Restricting `$PATH` to only the fakes above also makes the recipe's
@@ -946,8 +1006,8 @@ async fn assert_text_says_matched_as_vllm(world: &mut E2eWorld) {
     assert_eq!(
         named.lines().next(),
         Some(
-            "Engine: vllm (named with --engine; every non-blank line of the symptom was \
-             read as vllm's)."
+            "Engine: vllm (named with --engine; the entries that read it took the symptom \
+             as vllm's without looking for vllm in it)."
         ),
         "the text report must open by naming the engine it took the symptom as:\n{named}"
     );
@@ -970,8 +1030,8 @@ async fn assert_text_says_read_as_vllm_without_a_match(world: &mut E2eWorld) {
     assert_eq!(
         named.lines().next(),
         Some(
-            "Engine: vllm (named with --engine; every non-blank line of the symptom was \
-             read as vllm's)."
+            "Engine: vllm (named with --engine; the entries that read it took the symptom \
+             as vllm's without looking for vllm in it)."
         ),
         "the text report must open by saying how it read the symptom:\n{named}"
     );
@@ -1336,6 +1396,13 @@ fn find_matched<'a>(
 
 #[then("no vLLM startup OOM is reported")]
 async fn assert_no_vllm_oom_reported(world: &mut E2eWorld) {
+    assert_no_cause_reported(world, "fix-16-vllm-oom", "another engine's OOM");
+}
+
+/// Asserts that diagnose exited 0 and that `fix_id` is not among the causes it
+/// matched. `what` names the other failure the scenario feeds in, which must not
+/// be attributed to vLLM. The counterpart of [`assert_established_cause`].
+fn assert_no_cause_reported(world: &E2eWorld, fix_id: &str, what: &str) {
     assert_eq!(
         world.cli_rc,
         Some(0),
@@ -1347,10 +1414,10 @@ async fn assert_no_vllm_oom_reported(world: &mut E2eWorld) {
         .and_then(serde_json::Value::as_array)
         .unwrap_or_else(|| panic!("report must carry a `matched` array:\n{output}"));
     assert!(
-        !matched.iter().any(|diagnosis| {
-            diagnosis.get("id").and_then(serde_json::Value::as_str) == Some("fix-16-vllm-oom")
-        }),
-        "another engine's OOM must not be attributed to vLLM:\n{output}"
+        !matched
+            .iter()
+            .any(|d| d.get("id").and_then(serde_json::Value::as_str) == Some(fix_id)),
+        "{what} must not be attributed to vLLM ({fix_id}):\n{output}"
     );
 }
 
@@ -1460,9 +1527,9 @@ async fn assert_import_failure_fix_is_runnable_here(world: &mut E2eWorld) {
 }
 
 /// Runs `rocm fix <fix_id>` and checks that it prints its advisory plan rather
-/// than refusing on this platform. Shared by the steps that follow a diagnosis
-/// to the fix it named.
-fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) {
+/// than refusing on this platform, and returns what it printed. Shared by the
+/// steps that follow a diagnosis to the fix it named.
+fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) -> String {
     let (fix_output, fix_stderr, rc) = crate::run_rocm(world, &["fix", fix_id]);
     assert_eq!(
         rc,
@@ -1474,6 +1541,7 @@ fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) {
         fix_output.to_lowercase().contains("print-only"),
         "{fix_id} is advisory, so it must say it only printed a plan:\n{fix_output}"
     );
+    fix_output
 }
 
 #[then("the OOM remedy distinguishes a busy GPU from a model that does not fit")]
@@ -1513,6 +1581,61 @@ async fn assert_extension_load_failure_established(world: &mut E2eWorld) {
         world,
         EXTENSION_LOAD_FIX_ID,
         "vLLM compiled-extension load failure",
+    );
+}
+
+#[then("the CLI reports the vLLM GPU memory fault as an established cause")]
+async fn assert_gpu_memory_fault_established(world: &mut E2eWorld) {
+    assert_established_cause(world, GPU_MEMORY_FAULT_FIX_ID, "vLLM GPU memory fault");
+}
+
+#[then("the CLI can act on the fix named for the vLLM GPU memory fault")]
+async fn assert_gpu_memory_fault_fix_is_printable_here(world: &mut E2eWorld) {
+    let (report, output) = parsed_diagnosis(world);
+    let fix = find_matched(&report, GPU_MEMORY_FAULT_FIX_ID, &output)
+        .get("fix")
+        .unwrap_or_else(|| panic!("the matched cause must carry a fix:\n{output}"));
+    let fix_id = fix
+        .get("fix_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("the matched cause must name a fix id:\n{output}"))
+        .to_owned();
+    // The diagnosis says the remedy is a smaller reservation, so the plan it
+    // hands over has to be the `rocm serve` command that does that, with the
+    // value that makes it small. The literal is deliberate: the CLI carries the
+    // plan twice (`check_24_vllm_gpu_memory_fault` in
+    // crates/rocm-core/src/diagnose/engine.rs and the fix-24 `FixRecipe` in
+    // crates/rocm-core/src/fix/catalog.rs), and a value read back from either
+    // copy would pass whatever number both were changed to.
+    // In the `commands` array, not anywhere in the fix: the same line also
+    // sits in `verify`, and a plan whose actionable list lost it would still
+    // contain it there.
+    let commands = fix
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("the fix must carry a `commands` array:\n{output}"));
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.as_str() == Some(GPU_MEMORY_FAULT_PLAN_COMMAND)),
+        "the diagnosis must hand over `{GPU_MEMORY_FAULT_PLAN_COMMAND}` among its commands:\n{output}"
+    );
+    // And the plan `rocm fix` then prints, which is the one the user is told to
+    // apply with, must carry the same command under `Commands:`, the block
+    // `assert_plan_says_which_shell_each_step_runs_in` reads the same way.
+    let fix_output = assert_fix_is_printable_here(world, &fix_id);
+    assert!(
+        printed_commands(&fix_output).contains(&GPU_MEMORY_FAULT_PLAN_COMMAND),
+        "`rocm fix {fix_id}` must print `{GPU_MEMORY_FAULT_PLAN_COMMAND}` under `Commands:`:\n{fix_output}"
+    );
+}
+
+#[then("no vLLM GPU memory fault is reported")]
+async fn assert_no_gpu_memory_fault_reported(world: &mut E2eWorld) {
+    assert_no_cause_reported(
+        world,
+        GPU_MEMORY_FAULT_FIX_ID,
+        "another program's GPU fault",
     );
 }
 
@@ -1562,18 +1685,24 @@ fn assert_established_cause(world: &E2eWorld, fix_id: &str, what: &str) {
     );
 }
 
-#[then("the printed plan says which shell each step runs in")]
-async fn assert_plan_says_which_shell_each_step_runs_in(world: &mut E2eWorld) {
-    let output = world.cli_output.as_ref().expect("no fix preview output");
-    // The rendered block is a `Commands:` header followed by one `  $ <line>`
-    // per entry; `map_while` stops at the first line that is not one of those,
-    // which is the `Flags:` row underneath.
-    let commands: Vec<&str> = output
+/// The command lines of the `Commands:` block of a printed plan.
+///
+/// The rendered block is a `Commands:` header followed by one `  $ <line>` per
+/// entry; `map_while` stops at the first line that is not one of those, which is
+/// the `Flags:` row underneath, so a line under `Verify:` is never returned.
+fn printed_commands(output: &str) -> Vec<&str> {
+    output
         .lines()
         .skip_while(|line| !line.starts_with("Commands:"))
         .skip(1)
         .map_while(|line| line.strip_prefix("  $ "))
-        .collect();
+        .collect()
+}
+
+#[then("the printed plan says which shell each step runs in")]
+async fn assert_plan_says_which_shell_each_step_runs_in(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no fix preview output");
+    let commands = printed_commands(output);
     assert!(
         !commands.is_empty(),
         "the preview printed no command block at all:\n{output}"
@@ -1805,6 +1934,160 @@ async fn assert_remedy_explained_not_applied(world: &mut E2eWorld) {
     assert!(
         lowered.contains("print-only"),
         "the CLI must say it only printed a plan:\n{output}"
+    );
+}
+
+/// This machine's `/dev/shm` size and its total memory, in bytes, measured with
+/// `df` and `/proc/meminfo` rather than through the CLI under test, so a step
+/// comparing the two is not the CLI agreeing with itself.
+fn measured_shm_and_memory() -> (u64, u64) {
+    let df = std::process::Command::new("df")
+        .args(["-B1", "--output=size", "/dev/shm"])
+        .output()
+        .expect("could not run df to measure /dev/shm");
+    let df_out = String::from_utf8_lossy(&df.stdout);
+    assert!(df.status.success(), "df /dev/shm failed:\n{df_out}");
+    let shm = df_out
+        .lines()
+        .filter_map(|line| line.trim().parse::<u64>().ok())
+        .next_back()
+        .unwrap_or_else(|| panic!("df printed no size for /dev/shm:\n{df_out}"));
+    let meminfo = std::fs::read_to_string("/proc/meminfo").expect("could not read /proc/meminfo");
+    let memory_kib = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| {
+            rest.trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("/proc/meminfo has no MemTotal line:\n{meminfo}"));
+    (shm, memory_kib * 1024)
+}
+
+/// Whether `shm` is the kernel's tmpfs default for a machine with `memory`:
+/// half of it, give or take page rounding. The band is wide on purpose; what it
+/// tells apart is "half the memory" from "a fixed small default".
+fn is_half_of(shm: u64, memory: u64) -> bool {
+    let tenths = shm.saturating_mul(10) / memory.max(1);
+    (4..=5).contains(&tenths)
+}
+
+/// Bytes as a one-decimal GiB figure for an assertion message.
+fn gib_figure(bytes: u64) -> String {
+    format!("{:.1} GiB", gib(bytes))
+}
+
+#[given("a WSL machine whose shared memory is the usual half of its memory")]
+async fn wsl_machine_with_usual_shm(world: &mut E2eWorld) {
+    let (shm, memory) = measured_shm_and_memory();
+    // The premise, checked rather than assumed. A lane whose VM was given about
+    // 2 GB or less in .wslconfig (/dev/shm is half of MemTotal, and the kernel
+    // keeps part of the VM's memory, so that falls under 1 GiB), or whose
+    // /dev/shm was remounted, is not the
+    // machine this scenario is about, and has to say so with the figures
+    // rather than fail later on a finding that is correct for it.
+    assert!(
+        is_half_of(shm, memory) && shm >= SHM_REPORTED_BELOW_BYTES,
+        "this WSL machine's /dev/shm is {} ({shm} bytes) on {} of memory; the \
+         scenario needs WSL2's usual allowance of half the memory, at least {}. \
+         Give the VM more memory in .wslconfig or undo the /dev/shm remount.",
+        gib_figure(shm),
+        gib_figure(memory),
+        gib_figure(SHM_REPORTED_BELOW_BYTES)
+    );
+    world.shm_allowance_before = Some(shm);
+}
+
+#[then("the shared memory allowance is not reported as too small")]
+async fn assert_shm_not_reported_short(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "diagnose is a query and must exit 0:\nstderr:\n{stderr}"
+    );
+    let (report, output) = parsed_diagnosis(world);
+    let matched = report
+        .get("matched")
+        .and_then(|m| m.as_array())
+        .expect("diagnose JSON has no 'matched' array");
+    let reported = matched.iter().any(|entry| {
+        entry.get("id").and_then(serde_json::Value::as_str) == Some(SHM_TOO_SMALL_FIX_ID)
+    });
+    let shm = world.shm_allowance_before.unwrap_or_default();
+    assert!(
+        !reported,
+        "/dev/shm here is {} ({shm} bytes), above the {} the CLI reports below, so \
+         {SHM_TOO_SMALL_FIX_ID} must not be reported:\n{output}",
+        gib_figure(shm),
+        gib_figure(SHM_REPORTED_BELOW_BYTES)
+    );
+}
+
+#[when("the user asks the CLI to apply the fix for a shared memory allowance that is too small")]
+async fn user_applies_shm_fix(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["fix", SHM_TOO_SMALL_FIX_ID]);
+    world.model_name = Some(SHM_TOO_SMALL_FIX_ID.to_string());
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("this machine's shared memory allowance is what it was")]
+async fn assert_shm_unchanged(world: &mut E2eWorld) {
+    let before = world
+        .shm_allowance_before
+        .expect("no Given measured /dev/shm");
+    let (after, _) = measured_shm_and_memory();
+    assert_eq!(
+        after,
+        before,
+        "a fix that only explains itself must leave /dev/shm as it was: {} before, \
+         {} after",
+        gib_figure(before),
+        gib_figure(after)
+    );
+}
+
+/// The sentence of fix-19's rationale that says what WSL2 gives `/dev/shm`.
+/// A pin, duplicated as `FIX_19_WSL2_SENTENCE` in the unit test
+/// `on_wsl2_the_shm_finding_follows_the_measured_allowance_not_a_container_default`
+/// (crates/rocm-core/src/diagnose/engine.rs); change both together.
+const FIX_19_WSL2_SENTENCE: &str = "WSL2 normally gives /dev/shm half the VM's memory, but it \
+    can still be short there inside a container, in a VM given little memory, or after a \
+    remount.";
+
+#[then("the reason the fix gives says WSL2 normally gives half the VM's memory")]
+async fn assert_shm_fix_reason_states_the_wsl2_rule(world: &mut E2eWorld) {
+    let output = world.cli_output.clone().expect("no fix output");
+    let rationale = output
+        .lines()
+        .find_map(|line| line.strip_prefix("Rationale:").map(str::trim))
+        .unwrap_or_else(|| panic!("the fix printed no Rationale: line:\n{output}"));
+    // A wording pin: it proves what the printed reason says, not that it is
+    // true. The reason's only statement about WSL2 has to be the pinned
+    // sentence -- it contains `FIX_19_WSL2_SENTENCE`, and mentions WSL nowhere
+    // else. What shows the sentence true: "half the VM's memory" is measured on
+    // this machine by the scenario's Given, "a WSL machine whose shared memory
+    // is the usual half of its memory" (df against /proc/meminfo); "can still
+    // be short" is shown by the unit test named on `FIX_19_WSL2_SENTENCE` (its
+    // 0.5 GiB assertion) and by rocm-core's
+    // `a_tiny_shared_memory_allowance_is_reported_before_the_workload_runs`.
+    // Rewording the rationale means updating `FIX_19_WSL2_SENTENCE` here and in
+    // that unit test, which holds the catalog text the same way.
+    assert!(
+        rationale.contains(FIX_19_WSL2_SENTENCE),
+        "the reason's only statement about WSL2 has to be the pinned one, half the \
+         VM's memory:\n{FIX_19_WSL2_SENTENCE}\n\n{rationale}"
+    );
+    assert_eq!(
+        rationale.to_lowercase().matches("wsl").count(),
+        FIX_19_WSL2_SENTENCE.to_lowercase().matches("wsl").count(),
+        "the reason's only statement about WSL2 has to be the pinned one, half the \
+         VM's memory; it mentions WSL elsewhere too:\n{rationale}"
     );
 }
 
@@ -2704,9 +2987,9 @@ async fn assert_unmeasured_machine_is_told_why(world: &mut E2eWorld) {
             }
             "unified_memory_unreadable" => {
                 assert!(
-                    evidence.contains("no dedicated VRAM"),
-                    "the APU reason has to name the missing dedicated-VRAM pool, or the user \
-                     reads it as a fact about the model: {model:#}"
+                    evidence.contains("shares with the operating system"),
+                    "the APU reason has to say the pool is shared with the operating system, \
+                     or the user reads it as a fact about the model: {model:#}"
                 );
                 assert!(
                     model_field(&model, "fix").is_null(),
@@ -3694,6 +3977,144 @@ async fn user_diagnoses_planted_machine(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
+// ── A GPU the program cannot reach ranks first (ROCMAI-785) ────────
+
+/// The id of the finding that means a WSL distro or container has no
+/// `/dev/dxg`, so nothing in it can reach the GPU.
+const GPU_NOT_EXPOSED_FIX_ID: &str = "fix-wsl-1-gpu-not-exposed";
+
+/// The id of the vLLM out-of-memory finding.
+const VLLM_OOM_FIX_ID: &str = "fix-16-vllm-oom";
+
+/// The planted host root of diagnose-90.
+fn container_on_wsl_host_root(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("wsl-container-host-root")
+}
+
+#[given("a container on a WSL machine that was started without the GPU")]
+async fn container_on_wsl_without_the_gpu(world: &mut E2eWorld) {
+    // A WSL2 kernel string is what makes the probe read the host as WSL even on
+    // a bare-metal runner (`is_wsl_host` in rocm-core trusts it on its own), and
+    // `/.dockerenv` is the docker marker. No `/dev/dxg` is planted: that absence
+    // is the machine under test. Both are read through the host root
+    // (`hardware_root.rs` lists them), so a WSL lane's real `/dev/dxg` is hidden
+    // too.
+    let host = container_on_wsl_host_root(world);
+    std::fs::create_dir_all(host.join("proc")).expect("failed to create planted /proc");
+    std::fs::write(
+        host.join("proc/version"),
+        "Linux version 6.6.87.2-microsoft-standard-WSL2 (root@builder) #1 SMP\n",
+    )
+    .expect("failed to write planted /proc/version");
+    std::fs::write(host.join(".dockerenv"), "").expect("failed to plant /.dockerenv");
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host.into_os_string()));
+}
+
+#[when("the user asks the CLI to diagnose that symptom on that machine")]
+async fn user_diagnoses_symptom_on_planted_machine(world: &mut E2eWorld) {
+    let symptom = world.model_name.clone().expect("no symptom set");
+    // `--top 20` so the whole ranking is read, not the default five.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &["diagnose", "--symptom", &symptom, "--top", "20"],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// Each ranked row of a text report, in order, as `(id, score)`, read from its
+/// `#N (<id>) [<TIER> score=<n>/100]` header line.
+fn ranked_rows(output: &str) -> Vec<(String, i32)> {
+    output
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .filter_map(|line| {
+            let id = line.split_once(" (")?.1.split_once(')')?.0;
+            let score = line.split_once("score=")?.1.split_once('/')?.0;
+            Some((id.to_owned(), score.parse().ok()?))
+        })
+        .collect()
+}
+
+#[then(
+    "the cause ranked first is that the GPU is not exposed to the container, above the out-of-memory finding that scores higher"
+)]
+async fn assert_unreachable_gpu_ranks_first(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no diagnose output");
+    assert_eq!(world.cli_rc, Some(0), "{output}");
+    let rows = ranked_rows(output);
+    assert_eq!(
+        rows.first().map(|(id, _)| id.as_str()),
+        Some(GPU_NOT_EXPOSED_FIX_ID),
+        "{rows:?}\n{output}"
+    );
+    // The container branch of the finding, not the Windows-driver one: this
+    // machine's host driver was never the problem.
+    assert!(
+        output
+            .contains("this is a container, and containers only see /dev/dxg when it is passed in"),
+        "the finding must say the container was started without the device:\n{output}"
+    );
+    // The premise: the out-of-memory finding is listed below it with the
+    // higher score, so the order is not the score order.
+    let first_score = rows[0].1;
+    let oom = rows
+        .iter()
+        .find(|(id, _)| id == VLLM_OOM_FIX_ID)
+        .unwrap_or_else(|| {
+            panic!("the pasted out-of-memory error must still be listed:\n{output}")
+        });
+    assert!(
+        oom.1 > first_score,
+        "the out-of-memory finding must score higher than the cause ranked above it, or \
+         this scenario no longer shows the ranking puts the GPU first: {rows:?}"
+    );
+}
+
+#[then("the closing advice names that cause, and the CLI accepts the fix it names on that machine")]
+async fn assert_closing_advice_names_the_unreachable_gpu(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no diagnose output");
+    let closing = format!("run `rocm fix {GPU_NOT_EXPOSED_FIX_ID}` (the top-ranked cause)");
+    assert!(output.contains(&closing), "{output}");
+    assert!(
+        !output.contains(&format!("Next step: run `rocm fix {VLLM_OOM_FIX_ID}`")),
+        "the out-of-memory finding scores HIGH but is not the next step:\n{output}"
+    );
+    // The named command, run on the same planted machine: `rocm fix` decides
+    // whether a WSL entry applies by reading `/dev/dxg` and `/proc/version`
+    // through the host root, so off it a bare-metal lane would refuse the id
+    // for a reason unrelated to the advice.
+    let host = container_on_wsl_host_root(world);
+    let (fix_stdout, fix_stderr, rc) = crate::run_rocm_with_env(
+        world,
+        &["fix", GPU_NOT_EXPOSED_FIX_ID],
+        &[("ROCM_CLI_TEST_HOST_ROOT", host.to_string_lossy().as_ref())],
+    );
+    assert_eq!(
+        rc,
+        0,
+        "{}",
+        e2e_cucumber::cli_failure_report(
+            &["fix", GPU_NOT_EXPOSED_FIX_ID],
+            rc,
+            &fix_stdout,
+            &fix_stderr
+        )
+    );
+    assert!(
+        fix_stdout.contains("--device=/dev/dxg"),
+        "the fix the advice names must print how to pass the device in:\n{fix_stdout}"
+    );
+}
+
 // ── Stale repo advice on a simulated Ubuntu host ───────────────────
 
 #[given("an Ubuntu 24.04 machine with two stale ROCm repo files")]
@@ -3776,6 +4197,199 @@ async fn assert_advised_driver_command_exists(world: &mut E2eWorld) {
             "{flag} is advised but not accepted:\n{stdout}"
         );
     }
+}
+
+// ── The render-group cause on a simulated device ───────────────────
+
+/// The groups the simulated host's group database has.
+const SIMULATED_HOST_GROUPS: &[&str] = &["render", "video"];
+
+/// Plants a `/dev/kfd` under the scenario's host root, and stand-ins ahead of
+/// the real tools on `PATH`: `stat` answers every node with `mode` and the
+/// group `owner`; `id` puts [`RENDER_GROUP_USER`] in the `users` group only and
+/// says it is not root; `getent group` knows [`SIMULATED_HOST_GROUPS`] and
+/// exits 2 for any other group, as `getent` does; `sudo` and `usermod` record
+/// their arguments in [`render_group_helper_log`] and fail, so nothing could
+/// change even if a step ran one.
+fn plant_simulated_kfd_host(world: &mut E2eWorld, mode: &str, owner: &str) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let host = root.join("host-root");
+    std::fs::create_dir_all(host.join("dev")).expect("failed to create the planted /dev");
+    std::fs::write(host.join("dev/kfd"), b"").expect("failed to plant /dev/kfd");
+    let bin = root.join("kfd-host-bin");
+    std::fs::create_dir_all(&bin).expect("failed to create the fake PATH dir");
+    let log = render_group_helper_log(world);
+    let log = log.to_str().expect("the scenario root is UTF-8");
+    assert!(
+        !log.contains('\''),
+        "the helper log path is single-quoted in the stand-in script: {log}"
+    );
+    let known = SIMULATED_HOST_GROUPS.join(" ");
+    let scripts = [
+        ("stat", format!("#!/bin/sh\necho '{mode}|root|{owner}'\n")),
+        (
+            "id",
+            "#!/bin/sh\ncase \"$1\" in -u) echo 1000 ;; *) echo users ;; esac\n".to_owned(),
+        ),
+        (
+            "getent",
+            format!(
+                "#!/bin/sh\nshift\nrc=0\nfor g in \"$@\"; do\n  case ' {known} ' in\n    *\" $g \"*) echo \"$g:x:1000:\" ;;\n    *) rc=2 ;;\n  esac\ndone\nexit $rc\n"
+            ),
+        ),
+        (
+            "sudo",
+            format!("#!/bin/sh\necho \"sudo $*\" >> '{log}'\nexit 1\n"),
+        ),
+        (
+            "usermod",
+            format!("#!/bin/sh\necho \"usermod $*\" >> '{log}'\nexit 1\n"),
+        ),
+    ];
+    for (name, body) in scripts {
+        rocm_core::fake_executable::write_fake_executable(&bin.join(name), body)
+            .unwrap_or_else(|e| panic!("failed to write fake {name}: {e}"));
+    }
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("PATH entries cannot hold a separator");
+    world.command_env.push(("PATH", path));
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host.into_os_string()));
+    world.command_env.push(("USER", RENDER_GROUP_USER.into()));
+    world
+        .command_env
+        .push(("LOGNAME", RENDER_GROUP_USER.into()));
+}
+
+#[given(
+    "a machine whose GPU compute device every user can read and write, with the user in no GPU group"
+)]
+async fn machine_with_a_writable_kfd(world: &mut E2eWorld) {
+    plant_simulated_kfd_host(world, "crw-rw-rw-", "render");
+}
+
+#[given("a machine whose GPU compute device belongs to the video group, which the user is not in")]
+async fn machine_with_a_video_owned_kfd(world: &mut E2eWorld) {
+    plant_simulated_kfd_host(world, "crw-rw----", "video");
+}
+
+#[when("the user asks the CLI to diagnose the machine, in machine-readable form")]
+async fn user_diagnoses_simulated_machine_json(world: &mut E2eWorld) {
+    // Each run consumes the scenario's environment, and both have to see the
+    // simulated machine: the inspection is what the Then step checks the
+    // premise against.
+    let env = world.command_env.clone();
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["diagnose", "--json", "--top", "20"]);
+    world.command_env = env;
+    let (examined, _, _) = crate::run_rocm_with_scenario_env(world, &["examine", "--json"]);
+    world.cli_output = Some(stdout);
+    world.cli_outputs = Some(vec![examined]);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[when("the user compares the diagnosis with a preview of the fix it names")]
+async fn user_compares_diagnosis_with_fix_preview(world: &mut E2eWorld) {
+    // Each run consumes the scenario's environment; both are about the
+    // simulated machine.
+    let env = world.command_env.clone();
+    let (diagnosis, _, _) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--top", "20"]);
+    world.command_env = env;
+    let (preview, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["fix", COMMAND_FAILURE_FIX_ID, "--dry-run"]);
+    world.cli_outputs = Some(vec![diagnosis, preview]);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("adding the user to a GPU group is not offered as a cause")]
+async fn assert_render_group_not_offered(world: &mut E2eWorld) {
+    // The premise, from the CLI's own inspection: the device is writable and
+    // the user is in no GPU group, which is the state that used to raise it.
+    let examined = world
+        .cli_outputs
+        .as_ref()
+        .and_then(|outputs| outputs.first())
+        .expect("no inspection output");
+    let examined: serde_json::Value = serde_json::from_str(examined)
+        .unwrap_or_else(|e| panic!("`rocm examine --json` is not JSON ({e}):\n{examined}"));
+    assert_eq!(
+        examined["kfd"]["user_can_write"],
+        serde_json::Value::Bool(true),
+        "the premise: the inspection must see the planted device as writable:\n{examined:#}"
+    );
+    assert_eq!(
+        examined["in_render_group"],
+        serde_json::Value::Bool(false),
+        "the premise: the user must be in no GPU group:\n{examined:#}"
+    );
+    let output = world.cli_output.as_ref().expect("no diagnose output");
+    let report: serde_json::Value = serde_json::from_str(output)
+        .unwrap_or_else(|e| panic!("`rocm diagnose --json` is not JSON ({e}):\n{output}"));
+    let ids: Vec<&str> = report["matched"]
+        .as_array()
+        .expect("the report lists its matches")
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert!(
+        !ids.contains(&COMMAND_FAILURE_FIX_ID),
+        "a writable device was still diagnosed as a group-membership problem: {ids:?}"
+    );
+}
+
+#[then("both propose adding the user to the device's own group, once, in the same command")]
+async fn assert_diagnosis_and_fix_propose_the_same_groups(world: &mut E2eWorld) {
+    let [diagnosis, preview] = world
+        .cli_outputs
+        .as_deref()
+        .expect("no diagnosis and preview output")
+    else {
+        panic!("expected the diagnosis and the preview");
+    };
+    let block = cause_block(diagnosis, COMMAND_FAILURE_FIX_ID);
+    assert!(
+        !block.is_empty(),
+        "the render-group cause was not diagnosed on a device the user cannot open:\n{diagnosis}"
+    );
+    let proposed: Vec<&str> = block
+        .iter()
+        .filter_map(|line| line.trim_start().strip_prefix("$ "))
+        .filter(|line| line.contains("usermod"))
+        .collect();
+    let will_run: Vec<&str> = preview
+        .lines()
+        .filter_map(|line| line.strip_prefix("Will run: "))
+        .collect();
+    // The device's own group, named once: `video`, not `video,video`, and not
+    // the `render,video` the fix used to hard-code.
+    assert_eq!(
+        proposed,
+        ["sudo usermod -a -G video \"$USER\""],
+        "the diagnosis's command:\n{}",
+        block.join("\n")
+    );
+    assert_eq!(
+        will_run,
+        [format!("sudo usermod -a -G video {RENDER_GROUP_USER}")],
+        "the preview's command (exit {:?}, stderr {:?}):\n{preview}",
+        world.cli_rc,
+        world.cli_stderr
+    );
+    assert!(
+        !render_group_helper_log(world).exists(),
+        "a preview ran a helper: {:?}",
+        std::fs::read_to_string(render_group_helper_log(world))
+    );
 }
 
 // ── The verify line `rocm diagnose` prints on Linux ────────────────
@@ -4447,16 +5061,29 @@ async fn assert_gguf_text_report_is_labelled(world: &mut E2eWorld) {
         );
     }
     // Which label is owed depends on whether this host's memory was compared,
-    // and the report says which: a compared estimate names the card it was
-    // compared with. A compared estimate must be labelled ESTIMATED with the
-    // outcome its own figures imply, and one that was not, UNDETERMINED -- so
-    // the label is checked on whichever lane runs this, not only accepted.
-    // A GPU-less hosted runner takes the second branch; a lane that measures
-    // dedicated VRAM (the MI300X self-hosted lane) takes the first.
-    let compared = output.contains("the GPU with the most dedicated VRAM that ROCm can see has");
-    if compared {
+    // and the report says which: a compared estimate names the pool it was
+    // compared with, and names it differently for a card with dedicated VRAM
+    // and for an integrated GPU that allocates from shared system memory
+    // (`evidence_lines` in `gguf_fit.rs`). A compared estimate must be labelled
+    // ESTIMATED with the outcome its own figures imply, and one that was not,
+    // UNDETERMINED -- so the label is checked on whichever lane runs this, not
+    // only accepted. A GPU-less hosted runner takes the second branch; a lane
+    // that measures dedicated VRAM (an Instinct lane of the shared GPU queue) or a shared
+    // pool (the Linux Strix Halo lanes, and the planted APU of diagnose-87 on any
+    // Linux lane, which only ever reaches the "fits" label) takes the first.
+    //
+    // The line is printed whenever a figure was measured, so it stands for "the
+    // estimate was compared" only for a model the estimator can size. The
+    // fixture is a dense one; an estimate that is `CannotEstimate` despite a
+    // measured figure would be labelled UNDETERMINED and fail the label owed
+    // below, which is the right failure for this fixture. The openings are the
+    // ones `evidence_lines` is built from.
+    let offered_marker = [DEDICATED_VRAM_OPENING, SHARED_POOL_OPENING]
+        .into_iter()
+        .find(|marker| output.contains(marker));
+    if let Some(offered_marker) = offered_marker {
         // The label owed follows from the two figures the report prints: the
-        // total it needs ("= about N MiB") and the card's ("has M MiB").
+        // total it needs ("= about N MiB") and the pool's ("has M MiB").
         let number_after = |marker: &str| -> u64 {
             let at = output
                 .find(marker)
@@ -4469,7 +5096,7 @@ async fn assert_gguf_text_report_is_labelled(world: &mut E2eWorld) {
                 .unwrap_or_else(|| panic!("no figure after `{marker}` in:\n{output}"))
         };
         let needed = number_after("= about ");
-        let offered = number_after("can see has ");
+        let offered = number_after(offered_marker);
         let label = if needed <= offered {
             ": ESTIMATED: fits at 2048 tokens"
         } else {
@@ -5156,11 +5783,113 @@ async fn assert_no_cause_marked_without_a_paste(world: &mut E2eWorld) {
     );
 }
 
+// ── Diagnosing before anything has failed (diagnose-89) ────────────
+
+#[when("the user asks how to diagnose this machine")]
+async fn user_asks_for_diagnose_help(world: &mut E2eWorld) {
+    world.cli_output = Some(crate::run_rocm_ok(world, &["diagnose", "--help"]));
+}
+
+#[then(
+    "the help says the machine can be diagnosed before anything has failed, and that only a fix changes it"
+)]
+async fn assert_diagnose_help_runs_before_a_failure(world: &mut E2eWorld) {
+    let help = world.cli_output.as_deref().expect("no diagnose help");
+    // Compared with every run of whitespace made one space: a build that
+    // unifies clap's features with this harness's (`cucumber` enables
+    // `wrap_help`) wraps the help at 100 columns, mid-sentence.
+    let flowed = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The wording of `Command::Diagnose`'s doc comment in apps/rocm/src/cli.rs.
+    // What it promises is held to the command by the two Thens after the
+    // diagnosis below, not by these strings.
+    for claim in [
+        "Nothing has to have failed first",
+        "with no `--symptom` it examines the machine as it is",
+        "A diagnosis applies no fix and installs nothing; `rocm fix` is the step that changes the machine.",
+    ] {
+        assert!(
+            flowed.contains(claim),
+            "`rocm diagnose --help` must say `{claim}`:\n{help}"
+        );
+    }
+}
+
+/// The CLI's settings and data folders of this scenario, where a saved setting
+/// or an installed runtime would land. The cache folder is not one of them: CI
+/// shares it between concurrent scenarios (`cache_dir_for` in `e2e.rs`), so
+/// another scenario's download would read as a change made here. Nor is the
+/// CLI's own log, `AppPaths::client_log_dir`: `logging::init` in
+/// apps/rocm/src/logging.rs opens the day's log file on every command but
+/// `uninstall`, so a run crossing midnight would create one whatever it did.
+fn cli_settings_and_installs(world: &E2eWorld) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path();
+    let log_dir = root.join("data").join("logs");
+    ["config", "data"]
+        .into_iter()
+        .map(|folder| root.join(folder))
+        .filter(|folder| folder.is_dir())
+        .flat_map(|folder| crate::e2e::lemonade_install_steps::tree_files(&folder))
+        .filter(|(path, _)| !path.starts_with(&log_dir))
+        .collect()
+}
+
+#[when("the user diagnoses the machine without describing a failure")]
+async fn user_diagnoses_before_a_failure(world: &mut E2eWorld) {
+    world.planted_tree_snapshot = Some(cli_settings_and_installs(world));
+    run_diagnose(world, None, false);
+}
+
+#[then("the misconfiguration on the machine is reported, with a fix to apply")]
+async fn assert_env_misconfig_reported_with_a_fix(world: &mut E2eWorld) {
+    let output = world.cli_output.as_deref().expect("no diagnose output");
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "diagnose failed:\n{output}\n{stderr}"
+    );
+    let block = cause_block(output, ENV_MISCONFIG_FIX_ID);
+    assert!(
+        !block.is_empty(),
+        "with nothing pasted, the misconfiguration on the machine must still be reported:\n{output}"
+    );
+    let apply = format!("apply with: rocm fix {ENV_MISCONFIG_FIX_ID}");
+    assert!(
+        block.iter().any(|line| line.trim() == apply),
+        "the reported cause must name the `rocm fix` command that applies it:\n{output}"
+    );
+}
+
+#[then("the CLI's own settings and installs are left as they were")]
+async fn assert_cli_settings_and_installs_unchanged(world: &mut E2eWorld) {
+    let before = world
+        .planted_tree_snapshot
+        .clone()
+        .expect("no snapshot - did the diagnosis step run?");
+    let after = cli_settings_and_installs(world);
+    let paths = |files: &[(std::path::PathBuf, Vec<u8>)]| {
+        files
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        after == before,
+        "a diagnosis changed the CLI's settings or data folders.\nbefore: {:?}\nafter: {:?}",
+        paths(&before),
+        paths(&after)
+    );
+}
+
 // ── An integrated GPU's shared memory pool (ROCMAI-912) ────────────
 
 /// `gfx_target_version` for gfx1151 (Strix Halo), in the kernel's decimal
 /// encoding: major 11, minor 5, step 1.
-const GFX1151_TARGET_VERSION: u32 = 110_501;
+pub(crate) const GFX1151_TARGET_VERSION: u32 = 110_501;
 
 /// `gfx_target_version` for gfx1100 (Radeon RX 7900 / PRO W7900), a discrete
 /// part that `gfx_is_apu_family` does not match.
@@ -5176,7 +5905,7 @@ const GFX1100_TARGET_VERSION: u32 = 110_000;
 /// too. An assertion that the carve-out is absent could then not tell the two
 /// apart. `"4.5 GiB"` can only have come from this fixture. See
 /// [`carve_out_as_rendered`].
-const CARVE_OUT_BYTES: u64 = 4 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
+pub(crate) const CARVE_OUT_BYTES: u64 = 4 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
 
 /// A 60 GiB aperture, in bytes: a Strix-Halo-shaped `mem_info_gtt_total`. Far
 /// enough from the carve-out that a verdict reached against the wrong one is
@@ -5197,14 +5926,17 @@ const SECOND_CARD_APERTURE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// makes the scenario describe the same machine on every lane: with no
 /// `/dev/kfd` under the root, the `amd-smi` pre-flight declines, so the CLI
 /// falls back to these sysfs counters instead of the runner's real telemetry.
-/// `mem_info_vram_used` is planted too, because the fallback drops a card whose
-/// occupancy it cannot read rather than guessing it is empty.
+/// `mem_info_vram_used` is planted beside every VRAM total, because the fallback
+/// drops a card whose occupancy it cannot read rather than guessing it is empty.
 ///
-/// `gtt_total` is `None` for the host whose aperture is unreadable.
-fn plant_single_gpu_with_memory(
+/// `gtt_total` is `None` for the host whose aperture is unreadable, and
+/// `vram_total_bytes` is `None` for the host that reports no VRAM telemetry at
+/// all -- the Linux spelling of a Windows APU with no ROCm build, where
+/// `amd-smi` is not installed and nothing else says how much memory the GPU has.
+pub(crate) fn plant_single_gpu_with_memory(
     world: &mut E2eWorld,
     gfx_target_version: u32,
-    vram_total_bytes: u64,
+    vram_total_bytes: Option<u64>,
     gtt_total_bytes: Option<u64>,
 ) {
     let host = simulated_host_root(world);
@@ -5264,25 +5996,31 @@ fn shared_pool_bin_dir(world: &E2eWorld) -> std::path::PathBuf {
 
 /// Plant one amdgpu DRM card under the simulated host root.
 ///
-/// `mem_info_vram_used` is planted for every card, because the sysfs VRAM
+/// `mem_info_vram_used` is planted beside every VRAM total, because the sysfs
 /// fallback drops a card whose occupancy it cannot read rather than guessing it
-/// is empty. `gtt_total` is `None` for the host whose aperture is unreadable.
+/// is empty -- so a card given a total but no use would read as no card at all,
+/// which is not a shape any scenario here means. `gtt_total` is `None` for the
+/// host whose aperture is unreadable, and `vram_total_bytes` is `None` for the
+/// card that reports no VRAM counters at all.
 fn plant_amd_drm_card(
     world: &E2eWorld,
     card: &str,
-    vram_total_bytes: u64,
+    vram_total_bytes: Option<u64>,
     gtt_total_bytes: Option<u64>,
 ) {
     let device = simulated_host_root(world).join(format!("sys/class/drm/{card}/device"));
     std::fs::create_dir_all(&device).expect("failed to create the planted DRM card");
     // The AMD PCI vendor id, which is what marks this as an amdgpu card.
     std::fs::write(device.join("vendor"), "0x1002\n").expect("failed to plant the vendor id");
-    std::fs::write(
-        device.join("mem_info_vram_total"),
-        format!("{vram_total_bytes}\n"),
-    )
-    .expect("failed to plant the VRAM total");
-    std::fs::write(device.join("mem_info_vram_used"), "0\n").expect("failed to plant the VRAM use");
+    if let Some(vram_total) = vram_total_bytes {
+        std::fs::write(
+            device.join("mem_info_vram_total"),
+            format!("{vram_total}\n"),
+        )
+        .expect("failed to plant the VRAM total");
+        std::fs::write(device.join("mem_info_vram_used"), "0\n")
+            .expect("failed to plant the VRAM use");
+    }
     if let Some(gtt) = gtt_total_bytes {
         std::fs::write(device.join("mem_info_gtt_total"), format!("{gtt}\n"))
             .expect("failed to plant the GTT aperture");
@@ -5334,7 +6072,7 @@ async fn machine_with_a_readable_shared_pool(world: &mut E2eWorld) {
     plant_single_gpu_with_memory(
         world,
         GFX1151_TARGET_VERSION,
-        CARVE_OUT_BYTES,
+        Some(CARVE_OUT_BYTES),
         Some(APERTURE_BYTES),
     );
 }
@@ -5343,7 +6081,22 @@ async fn machine_with_a_readable_shared_pool(world: &mut E2eWorld) {
 async fn machine_with_an_unreadable_shared_pool(world: &mut E2eWorld) {
     // Same machine, minus `mem_info_gtt_total`: the shape an older kernel or a
     // container with no DRM device passed through presents.
-    plant_single_gpu_with_memory(world, GFX1151_TARGET_VERSION, CARVE_OUT_BYTES, None);
+    plant_single_gpu_with_memory(world, GFX1151_TARGET_VERSION, Some(CARVE_OUT_BYTES), None);
+}
+
+#[given("a machine whose only GPU shares system memory and reports no memory telemetry")]
+async fn machine_with_a_shared_pool_and_no_memory_telemetry(world: &mut E2eWorld) {
+    // The same APU and the same readable pool as
+    // `machine_with_a_readable_shared_pool`, with every VRAM counter taken
+    // away and no `amd-smi` planted either, so nothing on this host reports how
+    // much memory the GPU has. That is the Windows shape -- `amd-smi` ships
+    // inside the ROCm SDK, and an integrated GPU with no ROCm build has no SDK
+    // -- spelled on Linux, where the sysfs counters are the only other source.
+    //
+    // The pool the GPU shares is readable without any of that (it is a
+    // different counter), and the kernel topology still names the part, which
+    // is what says the pool is this GPU's to allocate from.
+    plant_single_gpu_with_memory(world, GFX1151_TARGET_VERSION, None, Some(APERTURE_BYTES));
 }
 
 #[given("a machine whose integrated GPU shares system memory beside a second AMD card")]
@@ -5354,7 +6107,7 @@ async fn machine_with_two_amd_cards(world: &mut E2eWorld) {
     plant_single_gpu_with_memory(
         world,
         GFX1151_TARGET_VERSION,
-        CARVE_OUT_BYTES,
+        Some(CARVE_OUT_BYTES),
         Some(APERTURE_BYTES),
     );
     // The second AMD card, with an aperture of its own. A different figure from
@@ -5364,7 +6117,7 @@ async fn machine_with_two_amd_cards(world: &mut E2eWorld) {
     plant_amd_drm_card(
         world,
         "card1",
-        8 * 1024 * 1024 * 1024,
+        Some(8 * 1024 * 1024 * 1024),
         Some(SECOND_CARD_APERTURE_BYTES),
     );
     // And `amd-smi` answering for one GPU, which is what makes this host reach
@@ -5469,7 +6222,7 @@ async fn machine_with_a_discrete_card_and_an_aperture(world: &mut E2eWorld) {
     plant_single_gpu_with_memory(
         world,
         GFX1100_TARGET_VERSION,
-        8 * 1024 * 1024 * 1024,
+        Some(8 * 1024 * 1024 * 1024),
         Some(APERTURE_BYTES),
     );
 }
@@ -5491,6 +6244,34 @@ async fn assert_the_verdict_used_the_shared_pool(world: &mut E2eWorld) {
         gib(APERTURE_BYTES),
         measured,
         gib(CARVE_OUT_BYTES)
+    );
+}
+
+#[then("the memory the answer was reached against is the pool the GPU shares")]
+async fn assert_the_verdict_used_the_shared_pool_without_telemetry(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "diagnose is a query and exits 0");
+    let model = model_section(world);
+    // The answer this replaced, asserted as absent by name: a host whose only
+    // remedy was "run `amd-smi` again" on a machine that has no `amd-smi` at
+    // all. A bare check that some figure is present would still pass if the
+    // report carried both.
+    assert_eq!(
+        model_field(&model, "undetermined_reason")
+            .as_str()
+            .unwrap_or_default(),
+        "",
+        "the pool is readable without any VRAM telemetry, so this is a measurement -- answering \
+         that the memory could not be read sends the user to run telemetry this host does not \
+         ship: {model:#}"
+    );
+    let measured = measured_gpu_gib(&model).unwrap_or_else(|| {
+        panic!("a readable pool must reach the answer as a figure, not as nothing: {model:#}")
+    });
+    assert!(
+        (measured - gib(APERTURE_BYTES)).abs() < 0.01,
+        "the verdict must be reached against the {} GiB this GPU shares with the operating \
+         system; {measured} GiB came from somewhere else: {model:#}",
+        gib(APERTURE_BYTES)
     );
 }
 
@@ -5553,8 +6334,7 @@ async fn assert_unreadable_shared_pool_claims_no_figure(world: &mut E2eWorld) {
     // `UnifiedMemoryUnreadable` branch really emits; the branch does not use
     // the "...and this host offers {}" template the old guard was written
     // against at all.
-    let said_so = "the figure for the memory pool its engine allocates from could not be read \
-                   here";
+    let said_so = "the figure for that pool could not be read here";
     assert!(
         evidence.iter().any(|line| line.contains(said_so)),
         "the report must say the pool could not be read, in its own words, or everything below \
@@ -5780,7 +6560,7 @@ async fn assert_cpu_only_recipe_is_untouched_by_the_pool(world: &mut E2eWorld) {
     assert!(
         !evidence
             .iter()
-            .any(|line| line.contains("no dedicated VRAM")),
+            .any(|line| line.contains("shares with the operating system")),
         "the report volunteered GPU evidence for a recipe whose engine allocates from system \
          memory: {model:#}"
     );
@@ -5833,11 +6613,227 @@ async fn assert_gguf_estimate_names_its_pool_as_shared(world: &mut E2eWorld) {
     // figures is told which kind of number sits beside them. Both are asserted
     // because a renderer that dropped the note would still set the flag.
     assert!(
-        notes.iter().any(|note| note
-            .contains("the ceiling on a pool it shares with the operating system")
-            && note.contains("how much is free depends on what else is running")),
+        notes
+            .iter()
+            .any(|note| note.contains(
+                "the ceiling on a pool this integrated GPU shares with the operating system"
+            ) && note.contains("how much is free depends on what else is running")),
         "a bare \"fits\" against a shared ceiling reads as \"this much memory is waiting for \
          it\", and nothing here measured how much of the pool is free, so the estimate has to \
          say so: {notes:#?}"
+    );
+}
+
+#[then(
+    "the text report compares the estimate with the shared pool's ceiling and says the pool is shared"
+)]
+async fn assert_gguf_text_report_names_its_pool_as_shared(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "diagnose is a query and exits 0");
+    let output = world.cli_output.clone().expect("no diagnose output");
+    // Non-vacuity, as for the machine-readable half: a host that fell back to
+    // `cannot_estimate` prints no pool sentence at all, and the label step that
+    // runs beside this would then be vacuously satisfied by UNDETERMINED.
+    let pool = SHARED_POOL_OPENING;
+    let at = output.find(pool).unwrap_or_else(|| {
+        panic!(
+            "this APU's pool is readable, so the report must name the shared pool it compared \
+             against; the fixture never reached the shared-pool branch:\n{output}"
+        )
+    }) + pool.len();
+    let offered: f64 = output[at..]
+        .split_whitespace()
+        .next()
+        .and_then(|mib| mib.parse().ok())
+        .unwrap_or_else(|| panic!("no figure after `{pool}` in:\n{output}"));
+    let expected_mib = gib(APERTURE_BYTES) * 1024.0;
+    assert!(
+        (offered - expected_mib).abs() < 1.0,
+        "the report must compare against the {expected_mib} MiB pool; {offered} MiB is the \
+         carve-out or something else entirely:\n{output}"
+    );
+    assert!(
+        !output.contains(DEDICATED_VRAM_OPENING),
+        "a shared pool was described as dedicated VRAM:\n{output}"
+    );
+    assert!(
+        output.contains("a ceiling it shares with the operating system"),
+        "a bare \"fits\" against a shared ceiling reads as free memory, so the report has to \
+         say the pool is shared:\n{output}"
+    );
+}
+
+// ── A device group the machine cannot name ─────────────────────────
+
+/// The remedy a device-permission failure is diagnosed with.
+const DEVICE_PERMISSION_FIX_ID: &str = "fix-4-render-group";
+
+/// A symptom that makes the device-permission cause score on any bare-metal
+/// Linux host, so the diagnosis never depends on what is wrong with the runner.
+const DEVICE_PERMISSION_SYMPTOM: &str = "unable to open /dev/kfd";
+
+/// The group `stat` prints for an owning id with no entry in the group database,
+/// which is the state a container inherits when the device's group exists on the
+/// host but not inside it.
+#[cfg(unix)]
+const UNNAMEABLE_GROUP: &str = "UNKNOWN";
+
+/// The group database the scenario's machine has: the only groups the stand-in
+/// `getent` knows, and so the only ones the diagnosis may name. Fixed rather than
+/// read from the runner's `/etc/group`, which the scenario's simulated host root
+/// does not replace and a lane without a `render` group would otherwise change.
+const PLANTED_GROUPS: [(&str, u32); 2] = [("render", 110), ("video", 44)];
+
+/// The text of a stand-in `getent` for `getent group <names>`: print the
+/// [`PLANTED_GROUPS`] entries among the names and exit `0` when every name was
+/// found, `2` otherwise, as `getent(1)` does. It answers nothing else.
+#[cfg(unix)]
+fn stand_in_getent_script() -> String {
+    use std::fmt::Write as _;
+
+    let mut script =
+        String::from("#!/bin/sh\nrc=0\nshift\nfor name in \"$@\"; do\n  case \"$name\" in\n");
+    for (name, gid) in PLANTED_GROUPS {
+        let _ = writeln!(script, "    {name}) echo '{name}:x:{gid}:' ;;");
+    }
+    script.push_str("    *) rc=2 ;;\n  esac\ndone\nexit $rc\n");
+    script
+}
+
+/// Plant a host whose `/dev/kfd` belongs to [`UNNAMEABLE_GROUP`].
+///
+/// The device is a plain file under the scenario's simulated host root, and a
+/// stand-in `stat` answers for that one path, so the premise holds on any Linux
+/// lane, GPU or not, and WSL2 included. A stand-in `getent` answers the group
+/// lookups from [`PLANTED_GROUPS`], because the diagnosis asks the group database
+/// through `PATH` and not through the host root. Every `rocm` call that follows carries
+/// the host root through `command_env`; the one made here to prove the premise
+/// carries it explicitly.
+#[cfg(unix)]
+fn plant_device_in_unnameable_group(world: &mut E2eWorld) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let host = root.join("host-root");
+    let device = host.join("dev").join("kfd");
+    std::fs::create_dir_all(device.parent().expect("the device has a parent"))
+        .expect("failed to create the planted /dev");
+    std::fs::write(&device, "").expect("failed to plant the device node");
+
+    let real_stat = ["/usr/bin/stat", "/bin/stat"]
+        .into_iter()
+        .map(std::path::Path::new)
+        .find(|candidate| candidate.is_file())
+        .expect("no real `stat` binary to hand other calls to");
+    let bin = root.join("stat-stand-in");
+    std::fs::create_dir_all(&bin).expect("failed to create the stand-in directory");
+    rocm_core::fake_executable::write_fake_executable(
+        &bin.join("stat"),
+        e2e_cucumber::stand_in_stat::stand_in_stat_script(
+            &device,
+            "crw-rw----",
+            "root",
+            UNNAMEABLE_GROUP,
+            real_stat,
+        ),
+    )
+    .expect("failed to plant the stand-in stat");
+    rocm_core::fake_executable::write_fake_executable(
+        &bin.join("getent"),
+        stand_in_getent_script(),
+    )
+    .expect("failed to plant the stand-in getent");
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("PATH entries cannot hold a separator");
+
+    // Prove the premise through the CLI's own inspection before relying on it:
+    // a stand-in that is not reached, or a binary that ignores the host root,
+    // would otherwise let the scenario pass on the runner's real device.
+    let host_str = host.to_str().expect("the host root is not UTF-8");
+    let path_str = path.to_str().expect("PATH is not UTF-8");
+    let (report, _, _) = crate::run_rocm_with_env(
+        world,
+        &["examine", "--json"],
+        &[("ROCM_CLI_TEST_HOST_ROOT", host_str), ("PATH", path_str)],
+    );
+    let json: serde_json::Value = serde_json::from_str(&report)
+        .unwrap_or_else(|e| panic!("`examine --json` did not emit valid JSON ({e}):\n{report}"));
+    let stated = json
+        .get("kfd")
+        .and_then(|device| device.get("owner_group"))
+        .and_then(serde_json::Value::as_str);
+    assert_eq!(
+        stated,
+        Some(UNNAMEABLE_GROUP),
+        "the inspection does not report /dev/kfd as owned by group {UNNAMEABLE_GROUP:?}, so the \
+         planted premise did not take:\n{report}"
+    );
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host.into_os_string()));
+    world.command_env.push(("PATH", path));
+}
+
+#[cfg(not(unix))]
+fn plant_device_in_unnameable_group(_world: &mut E2eWorld) {
+    unreachable!("the stand-in stat is only reached by @requires-os:linux scenarios");
+}
+
+#[given("a machine whose GPU device belongs to a group the machine cannot name")]
+async fn machine_with_gpu_device_in_unnameable_group(world: &mut E2eWorld) {
+    plant_device_in_unnameable_group(world);
+}
+
+#[when("the user diagnoses a device-permission failure on that machine")]
+async fn user_diagnoses_device_permission_failure(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "diagnose",
+            "--symptom",
+            DEVICE_PERMISSION_SYMPTOM,
+            "--top",
+            "20",
+        ],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("every group named in the remedy exists on the machine")]
+async fn assert_named_groups_exist(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no diagnose output");
+    let cause = cause_block(output, DEVICE_PERMISSION_FIX_ID).join("\n");
+    assert!(
+        !cause.is_empty(),
+        "the symptom did not produce the `{DEVICE_PERMISSION_FIX_ID}` cause:\n{output}"
+    );
+    let command = e2e_cucumber::usermod_groups::usermod_line(&cause)
+        .unwrap_or_else(|| panic!("the diagnosis proposed no group command:\n{cause}"));
+    let proposed = e2e_cucumber::usermod_groups::groups_in_usermod_command(command);
+    // An empty either side makes the check below vacuous: no proposed groups
+    // means nothing is tested, and no known groups means everything is reported
+    // unknown. Both are harness read failures, not a verdict on the product.
+    assert!(
+        !proposed.is_empty(),
+        "no group names could be read out of the proposed command, so nothing was checked:\n  \
+         {command}"
+    );
+    let known: Vec<&str> = PLANTED_GROUPS.iter().map(|(name, _)| *name).collect();
+    let unknown: Vec<&String> = proposed
+        .iter()
+        .filter(|group| !known.contains(&group.as_str()))
+        .collect();
+    // A command naming a group that does not exist cannot work, and gives the
+    // user no way to see why.
+    assert!(
+        unknown.is_empty(),
+        "the remedy tells the user to join {unknown:?}, which the planted group database \
+         ({known:?}) does not hold:\n  {command}"
     );
 }

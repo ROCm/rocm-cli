@@ -152,7 +152,6 @@ repository.
 | directories | 6.0.0 | MIT OR Apache-2.0 |
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
-| dispatch2 | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
 | displaydoc | 0.2.6 | MIT OR Apache-2.0 |
 | document-features | 0.2.12 | MIT OR Apache-2.0 |
 | downcast-rs | 1.2.1 | MIT/Apache-2.0 |
@@ -307,12 +306,8 @@ repository.
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
 | num_cpus | 1.17.0 | MIT OR Apache-2.0 |
 | num_threads | 0.1.7 | MIT OR Apache-2.0 |
-| objc2 | 0.6.4 | MIT |
 | objc2-core-foundation | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
-| objc2-encode | 4.1.0 | MIT |
-| objc2-foundation | 0.3.2 | MIT |
 | objc2-io-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
-| objc2-open-directory | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | object | 0.37.3 | Apache-2.0 OR MIT |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 |
@@ -470,7 +465,7 @@ repository.
 | synthez | 0.4.0 | BlueOak-1.0.0 |
 | synthez-codegen | 0.4.0 | BlueOak-1.0.0 |
 | synthez-core | 0.4.0 | BlueOak-1.0.0 |
-| sysinfo | 0.39.6 | MIT |
+| sysinfo | 0.40.1 | MIT |
 | system-configuration | 0.7.0 | MIT OR Apache-2.0 |
 | system-configuration-sys | 0.6.0 | MIT OR Apache-2.0 |
 | tar | 0.4.46 | MIT OR Apache-2.0 |
@@ -716,8 +711,10 @@ to the rocm-cli managed data directory and is reused for subsequent
 distribution; no Python packages are installed for Lemonade by rocm-cli.
 On Linux/WSL and Windows, `rocm engines install lemonade` may also list
 `https://api.github.com/repos/lemonade-sdk/llama.cpp/releases` (the 30 newest
-releases, one unauthenticated call) while aligning Lemonade's `llamacpp:rocm`
-backend to the active ROCm SDK version; see
+releases, one unauthenticated call, plus one more for the release at
+`.../releases/tags/<tag>` when Lemonade's pinned build is older than those 30)
+while aligning Lemonade's `llamacpp:rocm` backend to the active ROCm SDK
+version; see
 [Lemonade backend alignment on engine install](docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install).
 Lemonade itself then downloads the llama.cpp backend it installs from the
 `lemonade-sdk/llama.cpp` GitHub releases, and the ROCm runtime that backend

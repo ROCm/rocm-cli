@@ -299,8 +299,8 @@ pub struct ContextEstimate {
     /// note in `notes` and the evidence line in [`evidence_lines`] both have to
     /// describe the same figure, and when they derived it separately they
     /// disagreed in one report -- "the GPU with the most dedicated VRAM ... has
-    /// 24576 MiB" a few lines above "this host's integrated GPU has no
-    /// dedicated VRAM".
+    /// 24576 MiB" a few lines above a note calling the same figure a shared
+    /// ceiling.
     #[serde(default)]
     pub available_is_shared_pool: bool,
     /// The largest context that fits at `kv_cache_type`: a multiple of 256, or
@@ -853,9 +853,9 @@ pub fn estimate_fit(
             ),
             AcceleratorMemory::UnifiedMemoryUnreadable => (
                 CannotEstimateReason::UnifiedMemoryUnreadable,
-                "this host has no dedicated VRAM, and the figure for the memory pool its engine \
-                 allocates from could not be read here, so there is nothing to compare the \
-                 figures against",
+                "this host's GPU allocates from a pool it shares with the operating system, \
+                 and the figure for that pool could not be read here, so there is nothing to \
+                 compare the figures against",
             ),
             // `Dedicated` and `Unified` both carry a figure, so neither reaches
             // this branch; the arm exists because the match is exhaustive.
@@ -879,8 +879,8 @@ pub fn estimate_fit(
     if memory.is_shared_pool() {
         estimate.available_is_shared_pool = true;
         estimate.notes.push(
-            "this host's integrated GPU has no dedicated VRAM: the memory compared against is \
-             the ceiling on a pool it shares with the operating system, so how much is free \
+            "the memory compared against is the ceiling on a pool this integrated GPU shares \
+             with the operating system, not memory set aside for it, so how much is free \
              depends on what else is running"
                 .to_owned(),
         );
@@ -1125,6 +1125,18 @@ const fn whole_mib_offered(gib: f64) -> f64 {
     gib.mul_add(1024.0, 1e-6).floor()
 }
 
+/// How [`evidence_lines`] opens the memory line for a shared pool.
+///
+/// The line gives the memory an estimate was compared with, for an integrated
+/// GPU that allocates from a shared pool. The figure in MiB follows it directly.
+/// Public so the end-to-end label check reads the report with the same text the
+/// report is built from.
+pub const SHARED_POOL_OPENING: &str = "the pool this host's integrated GPU allocates from has ";
+
+/// As [`SHARED_POOL_OPENING`], for a card with dedicated VRAM.
+pub const DEDICATED_VRAM_OPENING: &str =
+    "the GPU with the most dedicated VRAM that ROCm can see has ";
+
 /// The evidence lines for an estimate, in the report's own voice.
 #[must_use]
 pub fn evidence_lines(estimate: &ContextEstimate) -> Vec<String> {
@@ -1167,15 +1179,15 @@ pub fn evidence_lines(estimate: &ContextEstimate) -> Vec<String> {
         let offered = whole_mib_offered(available);
         lines.push(if estimate.available_is_shared_pool {
             format!(
-                "the pool this host's integrated GPU allocates from has {offered} MiB ({}) in \
-                 total; that is a ceiling it shares with the operating system, and memory other \
-                 processes already hold is not subtracted",
+                "{SHARED_POOL_OPENING}{offered} MiB ({}) in total; that is a ceiling it shares \
+                 with the operating system, and memory other processes already hold is not \
+                 subtracted",
                 format_gib(available)
             )
         } else {
             format!(
-                "the GPU with the most dedicated VRAM that ROCm can see has {offered} MiB ({}) \
-                 in total; memory other processes already hold is not subtracted",
+                "{DEDICATED_VRAM_OPENING}{offered} MiB ({}) in total; memory other processes \
+                 already hold is not subtracted",
                 format_gib(available)
             )
         });
@@ -1221,19 +1233,33 @@ pub const ESTIMATE_CAVEAT: &str = "these are estimates from the file's metadata,
 
 /// The standing note about `rocm serve` when there are suggestions.
 ///
-/// The options they name are the engine's, and `rocm serve` does not pass them
-/// through today. `serve_takes_no_estimate_options_yet` in `apps/rocm/src/cli.rs` fails
-/// when `rocm serve` gains one of them, so this text cannot go stale unnoticed.
-pub const SERVE_OPTIONS_NOTE: &str = "`rocm serve` does not take a context size, KV cache type or \
-     GPU layer count yet, and passes none to the engine, so a model it serves gets the engine's \
-     own default context; the options named above are llama.cpp's own llama-server flags";
+/// The options they name are the engine's, and `rocm serve` has no flag for any
+/// of them today — which is a statement about its command line, not about what
+/// reaches the engine. On a host whose integrated GPU shares its memory with the
+/// operating system, `rocm serve` computes a llama.cpp context window itself and
+/// passes it on both serving routes (`context_size` in `engines/lemonade`), so
+/// these notes say the *option* is missing and name that sizing, rather than
+/// claiming nothing is passed.
+///
+/// Two tests keep them from going stale, because neither can see both halves:
+/// `serve_takes_no_estimate_options_yet` in `apps/rocm/src/cli.rs` fails when
+/// `rocm serve` gains one of the options, and
+/// `the_serve_notes_do_not_deny_the_window_this_module_passes` in
+/// `engines/lemonade/src/context_size.rs` fails when this text goes back to
+/// denying that a computed window reaches the engine.
+pub const SERVE_OPTIONS_NOTE: &str = "`rocm serve` has no context-size, KV cache type or GPU \
+     layer count option yet, so a model it serves gets the engine's own default context -- \
+     except on an integrated GPU, where the load is sized automatically from the memory the GPU \
+     shares with the operating system; the options named above are llama.cpp's own llama-server \
+     flags";
 
 /// The same fact for an estimate with no suggestions: the context size it was
-/// sized for is not one `rocm serve` would use. Pinned by the same test as
+/// sized for is not one `rocm serve` would use. Pinned by the same tests as
 /// [`SERVE_OPTIONS_NOTE`].
-pub const SERVE_CONTEXT_NOTE: &str = "`rocm serve` does not take a context size yet and passes \
-     none to the engine, so a model it serves gets the engine's own default context, which can \
-     differ from the size estimated here";
+pub const SERVE_CONTEXT_NOTE: &str = "`rocm serve` has no context-size option yet, so a model it \
+     serves gets the engine's own default context -- or, on an integrated GPU, a window sized \
+     automatically from the memory the GPU shares with the operating system; either can differ \
+     from the size estimated here";
 
 #[cfg(test)]
 mod tests {
@@ -1652,18 +1678,32 @@ mod tests {
     // The three memory states the readiness check distinguishes. In each the
     // figures the file allows are still reported, and in none is anything
     // compared.
+    //
+    // The third element is a fragment of `detail`, not only of the reason: the
+    // enum tells a caller which state this is, the detail is what a reader is
+    // shown, and the two can drift. Each fragment is chosen to be absent from
+    // the wording that site used to carry -- the unreadable-pool arm in
+    // particular said "this host has no dedicated VRAM", which is false of an
+    // integrated GPU that reports a BIOS carve-out, so a fragment shared with
+    // that sentence would let it come back unnoticed.
     #[test]
     fn memory_that_cannot_be_compared_still_reports_what_the_model_needs() {
         let (header, size) = llama(GIB_U as usize / 1024);
-        for (memory, reason) in [
-            (AcceleratorMemory::None, CannotEstimateReason::NoGpu),
+        for (memory, reason, detail_fragment) in [
+            (
+                AcceleratorMemory::None,
+                CannotEstimateReason::NoGpu,
+                "no GPU is visible to ROCm",
+            ),
             (
                 AcceleratorMemory::Unknown,
                 CannotEstimateReason::AcceleratorMemoryUnknown,
+                "the GPU memory on this host could not be read",
             ),
             (
                 AcceleratorMemory::UnifiedMemoryUnreadable,
                 CannotEstimateReason::UnifiedMemoryUnreadable,
+                "allocates from a pool it shares with the operating system",
             ),
         ] {
             let result = estimate(&header, size, 4096, KvCacheType::F16, memory);
@@ -1673,6 +1713,14 @@ mod tests {
                 "{memory:?}"
             );
             assert_eq!(result.cannot_estimate_reason, Some(reason));
+            let detail = result
+                .detail
+                .as_deref()
+                .unwrap_or_else(|| panic!("{memory:?}: nothing was said about why"));
+            assert!(
+                detail.contains(detail_fragment),
+                "{memory:?}: the detail must say {detail_fragment:?}, got {detail:?}"
+            );
             assert!(
                 result.total_gib.is_some(),
                 "{memory:?}: the need was not reported"
@@ -1710,8 +1758,8 @@ mod tests {
     /// two places, and `model_readiness` prints both in one report -- evidence
     /// bullets first, then the estimate's notes. While they derived the
     /// shared-pool fact separately, an APU got "the GPU with the most dedicated
-    /// VRAM ... has 24576 MiB" a few lines above "this host's integrated GPU
-    /// has no dedicated VRAM". Asserted as a relation between the two renderers
+    /// VRAM ... has 24576 MiB" a few lines above a note calling the same figure
+    /// a shared ceiling. Asserted as a relation between the two renderers
     /// rather than as two literal strings, so rewording either cannot quietly
     /// restore the contradiction.
     #[test]
@@ -1734,9 +1782,17 @@ mod tests {
             let evidence = evidence_lines(&estimate).join("\n");
             let says_dedicated = evidence.contains("dedicated VRAM");
             let notes = estimate.notes.join("\n");
-            let denies_dedicated = notes.contains("no dedicated VRAM");
+            // Anchored on the fragment that names the subject, the way
+            // `model_readiness.rs` is. The sentence this note used to carry --
+            // "this host's integrated GPU has no dedicated VRAM: ... the
+            // ceiling on a pool it shares with the operating system ..." --
+            // contained the shorter "shares with the operating system" too, so
+            // an anchor on that alone matched the retired denial just as
+            // happily as the wording that replaced it.
+            let names_shared_pool =
+                notes.contains("a pool this integrated GPU shares with the operating system");
             assert!(
-                !(says_dedicated && denies_dedicated),
+                !(says_dedicated && names_shared_pool),
                 "shared={shared}: one report called the same figure dedicated VRAM and not \
                  dedicated VRAM.\nevidence:\n{evidence}\nnotes:\n{notes}"
             );
@@ -1744,12 +1800,86 @@ mod tests {
                 says_dedicated, !shared,
                 "shared={shared}: the evidence line names the wrong kind of memory:\n{evidence}"
             );
+            // The anchor above only discriminates if its absence is also an
+            // error: narrowing it without this turns a reworded note into a
+            // silently satisfied `!(false && false)`.
+            assert_eq!(
+                names_shared_pool, shared,
+                "shared={shared}: the note must describe the figure as a shared pool on exactly \
+                 the host that has one:\nnotes:\n{notes}"
+            );
+            // The claim retired from this note, kept here as its own check so
+            // it cannot come back under a reworded anchor: an integrated GPU
+            // usually does report VRAM -- the BIOS carve-out -- so denying the
+            // hardware is false where describing the figure is true.
+            assert!(
+                !notes.contains("no dedicated VRAM"),
+                "shared={shared}: the note may say what the figure is, not that the part has no \
+                 VRAM:\nnotes:\n{notes}"
+            );
+        }
+    }
+
+    /// The end-to-end label check recognises a compared estimate by the
+    /// opening of the memory line, and reads the figure that follows it. It
+    /// does so through the public opening constants, so this pins what the
+    /// check relies on: the real renderer is built from those constants (not
+    /// from a literal that could drift), the figure follows the opening
+    /// directly, and the other kind of opening is absent. The wording itself
+    /// is deliberately not pinned; it lives in one place, the constants.
+    ///
+    /// The line is printed whenever a figure was measured, including when the
+    /// estimate then reports `CannotEstimate` (the second half): a reader that
+    /// takes the line as proof of a compared estimate has to rely on the
+    /// estimate being one that can be sized, which a dense model is.
+    #[test]
+    fn the_memory_line_is_built_from_the_shared_openings_and_the_figure_follows() {
+        let (header, size) = llama(GIB_U as usize / 1024);
+        for (memory, opening, other) in [
+            (
+                AcceleratorMemory::Unified {
+                    gtt_total_gib: 24.0,
+                },
+                SHARED_POOL_OPENING,
+                DEDICATED_VRAM_OPENING,
+            ),
+            (
+                AcceleratorMemory::Dedicated(24.0),
+                DEDICATED_VRAM_OPENING,
+                SHARED_POOL_OPENING,
+            ),
+        ] {
+            let mut estimate = estimate(&header, size, 4096, KvCacheType::F16, memory);
+            assert_ne!(
+                estimate.outcome,
+                EstimateOutcome::CannotEstimate,
+                "premise: a dense model is sized, so the line means it was compared"
+            );
+            let evidence = evidence_lines(&estimate).join("\n");
+            assert!(!evidence.contains(other), "{evidence}");
+            let at = evidence
+                .find(opening)
+                .unwrap_or_else(|| panic!("no `{opening}` in:\n{evidence}"))
+                + opening.len();
+            let figure = evidence[at..].split_whitespace().next();
+            assert_eq!(figure, Some("24576"), "{evidence}");
+
+            estimate.outcome = EstimateOutcome::CannotEstimate;
+            let evidence = evidence_lines(&estimate).join("\n");
+            assert!(
+                evidence.contains(opening),
+                "the line is printed for an undetermined estimate too:\n{evidence}"
+            );
         }
     }
 
     #[test]
     fn a_shared_pool_is_compared_against_its_ceiling_and_said_to_be_shared() {
-        const SHARED: &str = "shares with the operating system";
+        // Names the subject, for the reason given on the anchor in
+        // `the_evidence_line_and_the_note_cannot_disagree_about_what_the_figure_is`:
+        // the retired denial carried the bare "shares with the operating
+        // system" as well, so only the longer fragment tells the two apart.
+        const SHARED: &str = "a pool this integrated GPU shares with the operating system";
         let (header, size) = llama(GIB_U as usize / 1024);
 
         let shared = estimate(

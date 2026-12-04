@@ -60,6 +60,7 @@ mod update_check;
 pub(crate) use actions::request_quit;
 pub use actions::{KeyAction, handle_mouse, tab_bar_hit};
 pub use event_loop::run;
+pub(crate) use scroll::TailViewport;
 pub use terminal::{PreExitHookGuard, set_pre_exit_hook, spawn_termination_watcher};
 pub(crate) use terminal::{
     SHUTTING_DOWN, exit_on_ctrl_c, is_ctrl_c, lock_terminal_writer, restore_terminal,
@@ -74,9 +75,9 @@ pub use scrollbar::{FooterChip, ScrollDrag, ScrollbarHandle};
 #[cfg(test)]
 pub(crate) use terminal::restore_after_session;
 pub use types::{
-    ActiveTab, ChatConsent, ChatKeyCtx, ChatRole, ChatTurn, ConnState, Focus, MENU_ITEMS, MenuItem,
-    Modal, OPTIONS_TABS, PALETTE_DESTS, PaneFocus, PlannedAction, ReplayState, ResolvedArgs,
-    ScrollTarget, UpdateStatus, format_mmss,
+    ActiveTab, ChatConsent, ChatEndpointHealth, ChatKeyCtx, ChatRole, ChatTurn, ConnState, Focus,
+    MENU_ITEMS, MenuItem, Modal, OPTIONS_TABS, PALETTE_DESTS, PaneFocus, PlannedAction,
+    ReplayState, ResolvedArgs, ScrollTarget, UpdateStatus, format_mmss,
 };
 pub(crate) use types::{ChatProvider, PendingApproval, SlashOutcome, SlashToolRequest};
 
@@ -156,6 +157,22 @@ pub struct AppState {
     /// Horizontal scroll offset (columns) of the active job console — log lines
     /// drawn wider than the console wrap off-screen, so the wheel/H-wheel pans.
     pub console_hscroll: u16,
+    /// Last-measured upper bound for `console_scroll`, written back by the
+    /// renderer each frame (see `ui::job_console::draw_job_console`), mirroring
+    /// `chat_max_scroll`. Measured against the viewport, so it is the offset at
+    /// which the newest output line is the last row on screen.
+    pub console_max_scroll: u16,
+    /// Whether the job console keeps itself pinned to the newest output line as
+    /// the job streams. True while an overlay's console is at the tail — which
+    /// is where it opens — and false from the moment the user scrolls back,
+    /// until they return to the bottom.
+    pub console_follow: bool,
+    /// The job id *and run* the console view above currently describes, so a
+    /// manager that swaps or restarts its own `active_job` without reopening
+    /// the overlay gets a reset view rather than the previous run's scroll
+    /// position. The run is what makes a re-run under a stable id (Examine's
+    /// `r`) count as a change. Maintained by `sync_console_to_job`.
+    pub console_job: Option<(String, u64)>,
     /// Monotonic UI repaint counter, incremented once per tick (~250ms). Drives
     /// frame-based animation (e.g. the job-console braille progress spinner)
     /// without threading a clock through the render path.
@@ -195,8 +212,36 @@ pub struct AppState {
     /// Resolved chat endpoint (base_url + model + env api_key). `None` when no
     /// endpoint was detected. `api_key` is never rendered or logged.
     pub chat_llm: Option<crate::llm::LlmConfig>,
+    /// The model id the live chat backend actually sends, mirrored off the
+    /// agent whenever one is built or swapped. `None` when no backend is built.
+    ///
+    /// Not derived from `chat_llm` at render time: a `/provider` switch leaves
+    /// `chat_llm` on the endpoint it replaced, and a backend may resolve a
+    /// default model of its own that never reaches this struct.
+    pub chat_active_model: Option<String>,
+    /// Whether `chat_active_model` is the resolver's stand-in rather than an id
+    /// anything actually named.
+    ///
+    /// Carried rather than recovered by comparing the id against
+    /// `DEFAULT_CHAT_MODEL`: a user may legitimately configure a model whose
+    /// real name is that string, and the comparison alone cannot tell the two
+    /// apart.
+    pub chat_model_is_placeholder: bool,
     /// One-time consent gate for using the detected endpoint.
     pub chat_consent: ChatConsent,
+    /// Whether a managed instance has ever been seen serving the chat
+    /// endpoint's loopback port.
+    ///
+    /// Stopping a service removes its record, so the instance does not turn
+    /// `Stopped` — it vanishes (`Event::InstanceGone`). An absent instance is
+    /// therefore ambiguous on its own: it means "stopped" only for an endpoint
+    /// we once saw registered, and "never ours to watch" for a local engine
+    /// started outside the dashboard. This remembers which.
+    ///
+    /// Deliberately a flag rather than a container id: a service restarted on
+    /// the same port gets a fresh id, and matching by port lets the endpoint
+    /// recover on its own instead of pinning a dead one.
+    pub(crate) chat_endpoint_managed: bool,
     /// A locally-detected chat endpoint awaiting the user's use/save/dismiss
     /// choice (the in-TUI "detect a local engine" flow). `None` normally.
     pub chat_detect_offer: Option<crate::llm::LlmConfig>,
@@ -296,6 +341,9 @@ pub struct AppState {
     /// Built-in model recipes for the serve wizard's picker. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub model_recipes: Vec<crate::ui::model_picker::ModelRecipeSummary>,
+    /// Serve engines this host has no adapter for, as `(engine, reason)`. Set
+    /// from `ResolvedArgs` in the event loop; empty by default.
+    pub unavailable_engines: Vec<(String, String)>,
     /// Registered ROCm runtimes for the runtime manager. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub runtimes: Vec<crate::ui::runtime_manager::RuntimeSummary>,
@@ -330,6 +378,18 @@ pub struct AppState {
     /// `Some` ⇒ the confirm-before-quit prompt is open and owns keyboard
     /// focus, the same way `approval` does.
     pub(crate) quit_confirm: Option<crate::ui::approval::ApprovalChoice>,
+    /// Rows the quit-confirm body is scrolled down. A short terminal can leave
+    /// the prompt taller than the screen even after it claims every row it can
+    /// (`ui::approval`), and the remediation it hides is the command that stops
+    /// the model — so the body scrolls rather than being silently cut.
+    pub(crate) quit_confirm_scroll: u16,
+    /// Last-measured upper bound for `quit_confirm_scroll`, written back by the
+    /// renderer each frame — only the draw knows how many rows the body
+    /// actually needed. A [`Cell`] rather than a plain `u16` because the
+    /// launcher renders this same prompt from a `&AppState`
+    /// (`ui::launcher::draw`), the way `examine_manager` holds its own
+    /// approval's bound.
+    pub(crate) quit_confirm_max_scroll: std::cell::Cell<u16>,
     /// The chat LLM backend currently selected (Phase 8). Defaults to `Local`.
     pub(crate) active_provider: ChatProvider,
     /// Edge: a pending `/provider` switch. Raised by `handle_slash_command`,
@@ -393,6 +453,9 @@ impl AppState {
             instance_detail_max_scroll: 0,
             console_scroll: 0,
             console_hscroll: 0,
+            console_max_scroll: 0,
+            console_follow: true,
+            console_job: None,
             tick_count: 0,
             dock_logs_scroll: 0,
             last_dock_area: None,
@@ -407,7 +470,10 @@ impl AppState {
             chat_max_scroll: 0,
             chat_follow: true,
             chat_llm: None,
+            chat_active_model: None,
+            chat_model_is_placeholder: false,
             chat_consent: ChatConsent::Unavailable,
+            chat_endpoint_managed: false,
             chat_detect_offer: None,
             chat_detecting: false,
             chat_detect_dispatch: false,
@@ -439,6 +505,7 @@ impl AppState {
             config_manager: None,
             bench_run: None,
             model_recipes: Vec::new(),
+            unavailable_engines: Vec::new(),
             runtimes: Vec::new(),
             automations: Vec::new(),
             tool_executor: None,
@@ -448,6 +515,8 @@ impl AppState {
             plan_request: None,
             approval: None,
             quit_confirm: None,
+            quit_confirm_scroll: 0,
+            quit_confirm_max_scroll: std::cell::Cell::new(0),
             active_provider: ChatProvider::default(),
             provider_switch: None,
             update_status: UpdateStatus::Unknown,
@@ -604,6 +673,7 @@ impl AppState {
             self.instances
                 .insert(inst.container_id.clone(), inst.clone());
         }
+        self.refresh_chat_endpoint_health();
         self.push_history_and_latest(snap);
     }
 
@@ -637,6 +707,7 @@ impl AppState {
             live.into_iter()
                 .map(|inst| (inst.container_id.clone(), inst)),
         );
+        self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }
 
@@ -656,6 +727,7 @@ impl AppState {
 
     fn upsert_instance(&mut self, inst: Instance) {
         self.instances.insert(inst.container_id.clone(), inst);
+        self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }
 

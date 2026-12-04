@@ -1,5 +1,5 @@
 /target
-# Crate-local target/ dirs (the Lemonade tests write scratch trees there).
+# Crate-local target/ dirs.
 **/target/
 /target-codex-*
 /target-rocm-*
@@ -28,3 +28,6 @@ __pycache__/
 # Sphinx docs: _toc.yml is generated from _toc.yml.in at build time
 docs/rocm-docs/sphinx/_toc.yml
 docs/rocm-docs/_build/
+
+# macOS Finder metadata
+.DS_Store

@@ -28,6 +28,7 @@
 use super::summaries::managed_service_running_state;
 use crate::automations::{render_automations_text, render_daemon_text};
 use crate::engine_runtime_select::rocm_child_app_path_env;
+use crate::examine_report_text::host_gpu_support_level;
 use crate::freeform_planner::{format_structured_tool_call, plan_freeform_request_with_context};
 use crate::managed_service_status::{load_managed_services, managed_service_is_live};
 use crate::rocm_argv::{chat_cli_arg_value, chat_cli_has_flag};
@@ -187,13 +188,9 @@ pub(crate) fn run_internal_mcp_call(
                 serde_json::json!(gpu),
             ))
         }
-        "engines" => {
-            let engines = builtin_codex_bridge_engine_inventory();
-            Ok(internal_mcp_tool_success(
-                format!("Found {} engine entries.", engines.len()),
-                serde_json::json!({ "engines": engines }),
-            ))
-        }
+        "engines" => Ok(internal_mcp_engines_tool_result(host_gpu_support_level(
+            Some(paths),
+        ))),
         "services" => {
             let services = load_managed_services(paths)?;
             Ok(internal_mcp_tool_success(
@@ -394,6 +391,24 @@ pub(crate) fn run_internal_mcp_call(
     }
 }
 
+/// The `engines` MCP tool result for a host at `gpu_support_level`.
+///
+/// Split from the match arm above only so the GPU-aware branch is reachable
+/// from a test: the arm's own argument is a live host probe, and no CI runner
+/// has a GPU that is detected *and* confirmed to have no ROCm build, so the
+/// Vulkan-only wording a bridge client would render could not otherwise be
+/// asserted on. Nothing else moved — the summary text, the `engines` key and
+/// the entries themselves are what the arm built inline.
+fn internal_mcp_engines_tool_result(
+    gpu_support_level: rocm_core::GpuSupportLevel,
+) -> serde_json::Value {
+    let engines = builtin_codex_bridge_engine_inventory(gpu_support_level);
+    internal_mcp_tool_success(
+        format!("Found {} engine entries.", engines.len()),
+        serde_json::json!({ "engines": engines }),
+    )
+}
+
 /// The validated tool call `run_internal_mcp_call` executes for `arguments`.
 ///
 /// `arguments` is used exactly as given: it is the object the dash approval
@@ -574,11 +589,11 @@ pub(crate) fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -
         [command]
             if command.eq_ignore_ascii_case("model") || command.eq_ignore_ascii_case("models") =>
         {
-            let (gpu_gib, host_ram_gib) = crate::model_fit::host_model_listing_facts();
+            let facts = crate::model_fit::host_model_listing_facts();
             Ok(render_model_registry_text_with_context_and_host(
                 Some(paths),
-                gpu_gib,
-                host_ram_gib,
+                facts.gpu,
+                facts.host_ram_gib,
             ))
         }
         [command, flag]
@@ -586,11 +601,11 @@ pub(crate) fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -
                 || command.eq_ignore_ascii_case("models"))
                 && flag.eq_ignore_ascii_case("--verbose") =>
         {
-            let (gpu_gib, host_ram_gib) = crate::model_fit::host_model_listing_facts();
+            let facts = crate::model_fit::host_model_listing_facts();
             Ok(render_model_registry_verbose_text_with_context_and_host(
                 Some(paths),
-                gpu_gib,
-                host_ram_gib,
+                facts.gpu,
+                facts.host_ram_gib,
             ))
         }
         [command] if command.eq_ignore_ascii_case("daemon") => {
@@ -1381,6 +1396,73 @@ mod tests {
         assert!(text.lines().any(|line| line == version_line), "{text}");
     }
 
+    /// The bridge's `engines` tool carries the same claim `rocm engines` and
+    /// `rocm examine` carry, so it gets the same pair of tests. These assert on
+    /// the serialized payload because `structuredContent.engines[].summary` is
+    /// the exact string an MCP client renders to the operator.
+    #[test]
+    fn engines_mcp_tool_names_vulkan_for_a_gpu_with_no_rocm_support() {
+        let result = internal_mcp_engines_tool_result(rocm_core::GpuSupportLevel::VulkanOnly);
+
+        let summary = engines_tool_lemonade_summary(&result);
+        assert!(
+            summary.contains("no ROCm/HIP support") && summary.contains("Vulkan llama.cpp backend"),
+            "the MCP client must be handed the real backend: {summary}"
+        );
+        assert!(
+            !summary.contains("with ROCm llama.cpp backend"),
+            "the stale ROCm claim must not reach an MCP client: {summary}"
+        );
+        assert!(mcp_tool_result_text(&result).contains("engine entries"));
+    }
+
+    #[test]
+    fn engines_mcp_tool_keeps_rocm_note_for_a_rocm_capable_gpu() {
+        let result = internal_mcp_engines_tool_result(rocm_core::GpuSupportLevel::RocmHip);
+
+        assert_eq!(
+            engines_tool_lemonade_summary(&result),
+            "default embedded Lemonade server with ROCm llama.cpp backend"
+        );
+    }
+
+    /// Pins the wiring the two tests above cannot see: that the tool reaches
+    /// the host-aware inventory through the live probe rather than a level
+    /// nailed to a constant. A hard-coded level that disagrees with this host
+    /// fails here.
+    #[test]
+    fn engines_mcp_tool_answers_for_the_host_it_runs_on() {
+        let (_root, paths) = test_paths("mcp-engines-host-probe");
+
+        let result = run_internal_mcp_call(&paths, "engines", serde_json::json!({}), false)
+            .expect("the engines mcp tool is read-only and should run");
+
+        assert_eq!(
+            result.get("isError").and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            result.get("structuredContent"),
+            internal_mcp_engines_tool_result(host_gpu_support_level(Some(&paths)))
+                .get("structuredContent"),
+            "the `engines` tool must report this host's support level"
+        );
+    }
+
+    /// The lemonade `summary` as an MCP client reads it out of the tool result.
+    fn engines_tool_lemonade_summary(result: &serde_json::Value) -> String {
+        result
+            .pointer("/structuredContent/engines")
+            .and_then(serde_json::Value::as_array)
+            .expect("the engines tool must return an `engines` array")
+            .iter()
+            .find(|engine| engine.get("id").and_then(serde_json::Value::as_str) == Some("lemonade"))
+            .and_then(|engine| engine.get("summary"))
+            .and_then(serde_json::Value::as_str)
+            .expect("the engines tool must carry a lemonade summary")
+            .to_owned()
+    }
+
     /// What the chat `model` tool hands back has to be what `rocm model`
     /// prints, not the `--verbose` diagnostics. The verbose dump is every
     /// recipe with its aliases, engine recipes, flags and policy notes; on a
@@ -1414,9 +1496,12 @@ mod tests {
         // no GPU for, both sides are the unnarrowed listing and this still
         // passes. `model-catalog-09` is the guard for the narrowing itself, on
         // a lane that can plant a capacity.
-        let (gpu_gib, host_ram_gib) = crate::model_fit::host_model_listing_facts();
-        let curated =
-            render_model_registry_text_with_context_and_host(Some(&paths), gpu_gib, host_ram_gib);
+        let facts = crate::model_fit::host_model_listing_facts();
+        let curated = render_model_registry_text_with_context_and_host(
+            Some(&paths),
+            facts.gpu,
+            facts.host_ram_gib,
+        );
         assert!(
             text.contains(curated.trim()),
             "the tool must return what `rocm model` prints:\n{text}"
