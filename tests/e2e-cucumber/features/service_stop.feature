@@ -24,6 +24,13 @@ Feature: Stopping a managed service
   # The `Local server stopped` header follows the stop's own verdict, so this
   # is the confirmed half; service-stop-03 and -04 below are the unconfirmed
   # one.
+  #
+  # Two stops have no scenario. The attached Ctrl-C stop needs a real `rocm
+  # serve` launch, which the mock lane cannot make; the `attached_ctrl_c_` unit
+  # tests cover everything after the stop answers. And the `self` row a stop puts
+  # in `pid_outcomes` names the stopping process's own PID, which a scenario
+  # cannot plant before that process exists; `a_stop_reports_its_own_pid_as_self`
+  # covers it.
 
   @id:service-stop-yes-stops-a-running-service
   Scenario: service-stop-01 - `rocm services stop <id> --yes` stops a running managed service
@@ -164,6 +171,15 @@ Feature: Stopping a managed service
   # token was recorded: the case where the PID cannot be refuted, which the tree
   # kill and the cleared record exist for. service-stop-08 below is the same stop
   # with a token that does not match.
+  #
+  # No CI job runs this scenario; "Windows host check" in
+  # docs/manual-testing.md says how to run it and what no test reaches on
+  # Windows. Select the Linux scenarios with `-n "service-stop-(0[1-689]|1[01])"`,
+  # not `-n "service-stop"`, which would run this one on Linux, where it fails
+  # for want of PowerShell. No scenario records a matching token before the tree
+  # kill, the path a record written by this version takes; it rests on
+  # `what_a_stop_does_for_each_recorded_and_live_token` and the
+  # `#[cfg(windows)]` unit tests in `rocm-core`'s `proc_lifecycle.rs`.
 
   @id:service-stop-takes-down-the-whole-process-tree-on-windows
   @requires-os:windows

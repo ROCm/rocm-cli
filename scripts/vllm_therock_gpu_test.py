@@ -3,7 +3,21 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""End-to-end vLLM ROCm GPU smoke test for rocm-cli managed TheRock runtimes."""
+"""End-to-end vLLM ROCm GPU smoke test for rocm-cli managed TheRock runtimes.
+
+Run it on Linux or WSL with vLLM installed in the active managed TheRock venv:
+
+    python3 scripts/vllm_therock_gpu_test.py \\
+      --engine <target dir>/debug/rocm-engine-vllm --model facebook/opt-125m
+
+It uses the active exact runtime key unless `--runtime-id` names an exact
+runtime key or an unambiguous runtime id. It requires `gpu_required`, rejects
+external vLLM command overrides, checks `/health` and `/v1/completions`, and
+checks that the loaded ROCm libraries came from the managed TheRock SDK wheel
+directories. On native Windows it prints a JSON skip result. Building vLLM
+from source needs `rocm install sdk --devel` and, on TheRock 7.13, the GPTQ
+patch in docs/vllm.md. `--self-test` needs no GPU.
+"""
 
 from __future__ import annotations
 

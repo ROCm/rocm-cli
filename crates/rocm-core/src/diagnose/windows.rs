@@ -334,6 +334,13 @@ pub(super) fn check_22_display_driver_old(e: &Examination, _symptom: &str) -> Di
     finalize(id, TITLE, DISPLAY_DRIVER_OLD_SCORE, vec![evidence], fix)
 }
 
+// These checks are gated to Windows, so the e2e suite cannot run them on a
+// Linux lane: the tests below are their only automated coverage. On Linux,
+// `check_13_hip_sdk_missing` returns early, so a Linux scenario asserting "no
+// cause tells this user to install the HIP SDK" would pass with the gate
+// deleted. `fix-21-msvc-redist-outdated` on a real old runtime needs a Windows
+// host with one installed; `diagnose-48` runs the fix-13 gate on the Windows
+// GPU lanes, and manual-testing.md's Ryzen 4000/5000 section checks it by hand.
 #[cfg(test)]
 mod tests {
     use super::*;

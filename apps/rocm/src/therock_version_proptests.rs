@@ -15,7 +15,18 @@
 //! interesting region — ties, duplicate timestamps, shared `runtime_id`s and
 //! near-miss versions have to occur on nearly every draw for these properties
 //! to be worth running. `generator_reach_report` measures that and prints the
-//! rates.
+//! rates (run it with `-- --nocapture`), and fails if a hard case stops being
+//! generated.
+//!
+//! The PEP 440 order (`7.9` < `7.10.0`, `7.0.0b1` < `7.0.0rc1` < `7.0.0` <
+//! `7.0.0.post1`, `7.2.4.70204` above `7.2.4`) does not decide every pick on
+//! its own: tarball builds are picked by upload time first, and the release
+//! channel only considers a strict `X.Y.Z` version, so `7.2.4.70204` is never
+//! picked there. Two spellings of one version (`7.0.0-rc1`, `7.0.0rc1`) are not
+//! an update for a tarball runtime, but a wheel runtime for an exact device
+//! target installed under one spelling can still report `repair_available`
+//! against an index that publishes the other, because its runtime key and
+//! package specs carry the index's spelling.
 
 use std::cmp::Ordering;
 

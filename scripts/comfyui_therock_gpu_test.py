@@ -11,6 +11,16 @@ endpoint, checks rocm-cli status/log output, then stops the process it started
 unless --keep-running is set. With --generate-cat, it also places a checkpoint
 in ComfyUI's model folder when needed and submits a real cat image workflow
 through ComfyUI's HTTP API. It never uses CPU fallback.
+
+    python scripts/comfyui_therock_gpu_test.py --self-test   # offline harness check
+    python scripts/comfyui_therock_gpu_test.py               # live, after first-time setup
+    python scripts/comfyui_therock_gpu_test.py --skip-install
+    python scripts/comfyui_therock_gpu_test.py --generate-cat --output-dir .rocm-work/tests/comfyui-cat
+    # isolated state, reusing only the existing runtime records (removed afterwards)
+    python scripts/comfyui_therock_gpu_test.py --temp-state --copy-runtime-state-from %USERPROFILE%\\.rocm
+
+On WSL, build and run from the WSL filesystem, not `/mnt`, with
+`CARGO_TARGET_DIR` there too, and pass that build with `--rocm`.
 """
 
 from __future__ import annotations

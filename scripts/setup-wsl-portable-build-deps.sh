@@ -3,6 +3,13 @@
 #
 # SPDX-License-Identifier: MIT
 
+# Run this before a build on a host without `libcap-dev` or `libssl-dev`. It
+# downloads the Ubuntu development packages into
+# `.rocm-work/tools/wsl-build-deps`, extracts only the headers, libraries and
+# pkg-config metadata there, and points `PKG_CONFIG_PATH` and
+# `PKG_CONFIG_SYSROOT_DIR` at that copy, with no sudo. `--self-test` checks the
+# sysroot normalization without apt, the network or a real package download.
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

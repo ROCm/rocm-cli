@@ -43,6 +43,10 @@ Feature: Runtime lifecycle state machine
     When the user dry-runs an uninstall of that runtime
     Then the dry run reports the plan without confirming or changing anything
 
+  # Only the import has a scenario. `rocm runtimes adopt` needs a Python
+  # environment to probe, and the recovery of the runtime `rocm setup` created
+  # needs a setup, so the unit tests assert each path's file set instead; all of
+  # them write through `write_runtime_manifest`.
   @id:runtime-lifecycle-import-rejects-duplicate-unless-replacing
   Scenario: runtime-lifecycle-06 - Importing a runtime, then rejecting a duplicate unless replacing
     Given a runtime manifest to import
@@ -92,7 +96,10 @@ Feature: Runtime lifecycle state machine
   # keys that differ only in case are two registry files, so they can only
   # coexist on a case-sensitive filesystem — which Linux does not guarantee,
   # since the scenario's root follows $TMPDIR. Linux-only, and skipped where
-  # that temp root folds case.
+  # that temp root folds case. Two surfaces do not refuse yet: ComfyUI's
+  # installer (`comfyui install --runtime-id`) keeps its own lookup and takes the
+  # first case-insensitive match, and `config set-default-runtime` and
+  # `config set-engine --runtime-id` store a selector without resolving it.
   @id:runtime-lifecycle-case-twin-selector-refused @requires-os:linux @requires-case-sensitive-fs
   Scenario: runtime-lifecycle-09 - A selector matching two runtimes only by letter case is refused with both named
     Given two registered runtimes whose keys differ only in letter case
@@ -333,7 +340,11 @@ Feature: Runtime lifecycle state machine
   # one JSON document and nothing else; diagnostics belong on stderr. The active
   # and rollback flags are the facts the text marks with `*` and `-`, so the
   # scenario also lists the same state as text and checks that both forms mark
-  # the same runtimes.
+  # the same runtimes. No scenario checks the listing's order: these runtimes
+  # share one install time and the registry is read in filesystem order, which
+  # can match key order by chance. `registry_sort_is_newest_install_first_then_by_key`
+  # and `runtimes_list_json_has_exactly_the_documented_fields_newest_install_first`
+  # pin it.
   @id:runtime-lifecycle-list-json-marks-active-and-rollback
   Scenario: runtime-lifecycle-23 - A script reads the runtime list as JSON
     Given two registered runtimes with the second active after the first
@@ -519,6 +530,8 @@ Feature: Runtime lifecycle state machine
   # launch: the engine is scripted to die at startup, and the warning is printed
   # before that launch. The warning has to be about the runtime the serve resolved
   # (the plan names it) and has to go to stderr, which leaves stdout the plan.
+  # This is the only test that reaches `serve_cmd.rs`'s call to `advise_serve`:
+  # the unit tests drive `advise_serve` itself and stay green without the call.
   @id:runtime-lifecycle-serve-warns-about-slow-sdk-on-wsl @requires-os:linux
   Scenario: runtime-lifecycle-36 - Serving with Lemonade on ROCm SDK 10.2.0 on WSL2 warns on stderr that loading a model can be slow
     Given a WSL2 host

@@ -1424,6 +1424,12 @@ mod tests {
         )
     }
 
+    // The Linux fallback from a failed router load to direct serving has no
+    // Gherkin scenario: forcing the router to reject a model needs a real
+    // `lemond` failure that no safe, deterministic e2e hook produces. These
+    // tests and `only_a_load_or_verification_failure_is_eligible_for_direct_fallback`
+    // in router_serve.rs cover it; `serve-57` stays the real-hardware check of
+    // the router route.
     #[cfg(target_os = "linux")]
     fn marked_load_failure() -> anyhow::Error {
         anyhow::Error::msg("load exploded").context(crate::router_serve::RouterLoadFailure(

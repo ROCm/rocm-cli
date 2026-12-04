@@ -1354,6 +1354,11 @@ mod tests {
     /// The variables that name the managed SDK are dropped and every other one is
     /// kept, in order: the pinning and the key are what the start gains by being
     /// given an environment at all.
+    ///
+    /// The one line in `spawn_lemond_unchecked` that connects this to the spawn
+    /// compiles only on Windows and has no test of its own; the Windows
+    /// end-to-end job's Lemonade serve scenarios (`serve-07` and others) are what
+    /// exercise serving with that environment.
     #[test]
     fn the_logged_windows_start_withholds_only_the_sdk_variables() {
         let vars: EnvironmentVars = vec![
@@ -1538,7 +1543,9 @@ mod tests {
     }
 
     /// Build the real backend-install command for a console state and report
-    /// whether the window was hidden, along with the command itself.
+    /// whether the window was hidden, along with the command itself. Whether the
+    /// progress then reaches a real Windows console is a manual check
+    /// (docs/manual-testing.md, the Windows Lemonade install in section 3).
     fn backend_install_for(consoles: OutputConsoles) -> (ProcessCommand, bool) {
         let mut hidden = false;
         let root = crate::test_support::scratch_dir("backend-install-command");

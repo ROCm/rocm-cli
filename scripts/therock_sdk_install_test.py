@@ -11,6 +11,33 @@ TheRock SDK venv with `python -m rocm_sdk` commands.
 
 It downloads TheRock wheels and can take a while, so it is not part of the
 default smoke suite.
+
+Beyond `python -m rocm_sdk version` and `targets`, it checks the runtime
+manifest; the pip cache at `<install-root>/pip-cache` inside the runtime folder
+(for managed folders and `--prefix` alike), which neither a dry run nor setup
+creates; a single TheRock-index plan pinning `rocm`, `torch`, `torchvision` and
+`torchaudio` with exactly one `device-<gfx-target>` extra and no toolchain
+unless `--devel`; the newest ROCm build suffix common to the SDK and the
+PyTorch stack; runtime-only discovery through
+`rocm_sdk.find_libraries("amdhip64", "hipblas")`; and vLLM adapter discovery of
+the managed runtime. On a host with no AMD GPU the preview reports
+`device_target: undetermined` and a real install refuses.
+
+    # full live run, GPU family auto-detected
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --fresh
+    # resolver and harness only, no SDK wheel download
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --dry-run --check-windows-tools
+    # first-time-setup style explicit folder, no download
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --dry-run --prefix .rocm-work/tests/rocm-folder
+    # fixed package selection, for developer tests only
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --fresh --family gfx1200
+
+`--check-windows-tools` reports the source-build tools TheRock's Windows guide
+installs with winget or by hand (MSVC, Git, CMake, Ninja, Python, Strawberry
+Perl, DVC; https://github.com/ROCm/TheRock/blob/main/docs/development/windows_support.md#install-tools).
+They are for information only: a wheel install must not need any of them, nor a
+global Python or curl, since rocm-cli downloads natively and bootstraps a managed
+Python when no usable one is found.
 """
 
 from __future__ import annotations

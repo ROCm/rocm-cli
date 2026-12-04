@@ -1194,6 +1194,12 @@ mod tests {
     /// WSL, and touches nothing otherwise. Driven with the gate supplied, so both
     /// branches run on every Unix host; the real gate is tested in
     /// `runtime_rocdxg::tests` through a simulated host root (hooks lane).
+    ///
+    /// Known gaps: deleting the `report_runtime_librocdxg_link` call in
+    /// `install_wheel_runtime` is caught only by clippy's dead-code lint, not by
+    /// a test, and a different directory list passed to the core entry from
+    /// inside the wrapper is caught by nothing. The install side has no e2e
+    /// scenario because it needs a real wheel download.
     #[cfg(unix)]
     #[test]
     fn the_install_report_links_only_the_probes_library_directories_when_wsl() {

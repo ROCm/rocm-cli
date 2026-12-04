@@ -13,7 +13,9 @@ Feature: Release install lifecycle
   #
   # Scenarios are independent: each packages its own bundle, generates its own
   # signing key, and installs into its own directory rooted in the scenario's
-  # temp dir, so ordering never affects the outcome. Cargo's release build cache
+  # temp dir, so ordering never affects the outcome. No scenario holds the
+  # production private key; lifecycle-03, -17 and -36 use the pinned production
+  # public key only to show it rejects a locally signed archive. Cargo's release build cache
   # is shared naturally. The exception is the Windows user PATH, one registry
   # value for the whole machine: the scenarios that change it are @serial, so
   # none captures it while another has it changed.
@@ -441,6 +443,7 @@ Feature: Release install lifecycle
     And the fish config is back to the user's own settings
     And uninstall leaves the user's own fish completions in place and says why
 
+  # Makes the completions folder read-only, so it needs a runner that is not root.
   @id:lifecycle-linux-fish-completions-removal-failure-warns @lifecycle @requires-os:linux
   Scenario: lifecycle-34 - Linux - fish completions that cannot be removed are a warning, and the rest of the uninstall still happens
     Given a freshly built release tree
@@ -470,6 +473,10 @@ Feature: Release install lifecycle
     And the user's own fish completions are untouched
 
   # ── Default trust: the pinned release key with no signature requested ──
+  #
+  # Both are Linux only. On Windows this default path (no key supplied, no
+  # signature asked for) has no scenario: lifecycle-17 covers a no-key install
+  # only with the requirement set.
   #
   # Every other install here asks for a signature (ROCM_CLI_REQUIRE_SIGNATURE=1),
   # so lifecycle-03 and -06 stay green under a regression that only bites when
@@ -521,6 +528,13 @@ Feature: Release install lifecycle
   # its checksum alone and says so. `fake-gh` stands in for the signed-in GitHub
   # CLI the real channel needs: it reports three CI runs for the pull request,
   # the newest with an expired build, and serves the bundle packaged here.
+  #
+  # `tests/install-sh/pr_channel.sh` covers more of `install.sh`'s channel than
+  # these do. `install.ps1` has no hermetic script of its own, so the cases only
+  # that script covers have no Windows test yet: an empty head commit, a run
+  # whose artifact list cannot be read, a bundle without its `.sha256`, and
+  # `ROCM_CLI_ARCHIVE` or `ROCM_CLI_DOWNLOAD_ONLY` with the channel (which
+  # `install.ps1` has no variable for).
 
   @id:lifecycle-linux-pr-channel-installs-ci-build @lifecycle @requires-os:linux
   Scenario: lifecycle-38 - Linux - the pr channel installs the newest unexpired CI build of a pull request on its checksum alone

@@ -32,6 +32,28 @@
 //! `HIP_VISIBLE_DEVICES=…`) are never picked up. Contributor tooling
 //! (`xtask/`, `crates/e2e-report/`, `tests/`) is not scanned: it is not shown to
 //! users of the CLI.
+//!
+//! When it fails, fix the advice (or the CLI). Add to [`NOT_INVOCATIONS`] only
+//! text that starts with `rocm` but is not advice to run anything (a log line,
+//! an error naming the command). `dump_advised_invocations` (ignored; run with
+//! `-- --ignored --nocapture`) prints every command found and its verdict.
+//!
+//! Known gaps of the text scanner — advice written these ways is not checked,
+//! or not as written:
+//! - a raw string (`r#"…"#`), or a literal spanning lines without a trailing
+//!   `\`, is not read as one literal, and a backtick span wrapped across lines
+//!   in Rust source is not seen (Markdown and `--help` join wrapped spans);
+//! - a `--help` EXAMPLES row an author breaks onto a second line is checked
+//!   only up to the break (clap is built without `wrap_help`);
+//! - a `{` or `}` inside a string in a `#[cfg(test)]` item can end the skipped
+//!   item early or late;
+//! - advice whose verb is a format argument (`{action}` in `service_hints.rs`,
+//!   `{command}` in `runtime_services.rs`) is excluded and checked through the
+//!   functions that build it; advice assembled at run time (the uninstall
+//!   refusals' `Try:` line, from `uninstall_command_line`) has no literal and
+//!   is checked by the `uninstall_*_advice_parses_and_clears_the_refusal` tests;
+//! - separate optional groups are tried one at a time, never together (they
+//!   can be mutually exclusive), so a failure only in combination is missed.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

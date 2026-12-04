@@ -1918,6 +1918,11 @@ mod tests {
         // recorded process gone and so kept the record, its stop request and
         // the endpoint key. The answer now carries the stop's own verdict: the
         // message, the exit and the state on disk are checked together here.
+        // In the `stop_server` answer (here and from `rocmd sandbox-tool`) the
+        // verdict is `status` and `result.stopped`: `result.status` is the
+        // record's own status, which a liveness refresh may already have read
+        // as `stopped`. `sandbox-run` exits 0 either way; only `rocm services
+        // stop` turns an unconfirmed stop into exit 1.
         let (root, paths) = test_paths("services-stop-unconfirmed");
         paths.ensure().unwrap();
         let service_id = "svc-services-stop-unconfirmed";

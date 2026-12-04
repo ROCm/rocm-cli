@@ -454,6 +454,12 @@ fn command_available(name: &str) -> bool {
         .is_ok()
 }
 
+// These tests cover the read-only tools on canned output. To smoke the real
+// commands on native Windows, run `rocmd sandbox-run check_updates
+// --allow-native-fallback` and `rocmd sandbox-run driver_plan
+// --allow-native-fallback`: each prints JSON with `mutating: false` and the
+// captured `rocm update` (or `rocm install driver --dkms --dry-run`) output, and
+// applies nothing.
 #[cfg(test)]
 mod tests {
     use super::*;

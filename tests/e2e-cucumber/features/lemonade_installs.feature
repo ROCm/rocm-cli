@@ -21,6 +21,13 @@ Feature: Lemonade installs on disk
   # -12 need it for the nearly full drive again, which stops them before
   # anything is downloaded, and lemonade-installs-13 needs it to report a
   # nearly full drive for a reinstall.
+  #
+  # Room for Lemonade but not for its multi-gigabyte ROCm backend only warns;
+  # the unit tests cover that, because a scenario would have to start the
+  # download. A copy inside a registered runtime is never marked reclaimable,
+  # since it is reused when that runtime becomes active; two registered runtimes
+  # are covered by a unit test. Run them alone with
+  # `cargo xtask e2e -- -n "lemonade-installs-"`.
 
   @id:lemonade-installs-refused-without-space
   Scenario: lemonade-installs-01 - A Lemonade install the drive cannot hold is refused before downloading

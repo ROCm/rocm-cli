@@ -8900,9 +8900,9 @@ fi
     /// `run: |` body, since the selection lives in `env:`) and pins the id list
     /// exactly, so dropping the env var, narrowing the list or growing it
     /// without updating this test fails here. It also holds the PowerShell
-    /// copy of the list in docs/testing.md equal to the ci.yml one; the
-    /// "19/20/21"-style shorthand in docs/testing.md's prose and in
-    /// tests/e2e-cucumber/README.md is not checked.
+    /// copy of the list in tests/e2e-cucumber/README.md equal to the ci.yml
+    /// one; the "19/20/21"-style shorthand in that README's prose is not
+    /// checked.
     #[test]
     fn ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios() {
         let ci = read_workflow("ci.yml");
@@ -8951,23 +8951,24 @@ fi
             ],
             "the Windows lifecycle lane's env.E2E_ALSO_RUN_IDS must select exactly the \
              hermetic comfyui-01/02/03, serve-33/34/35 and runtime-lifecycle-19/20/21 \
-             scenarios; update this list, docs/testing.md and \
-             tests/e2e-cucumber/README.md together with ci.yml:\n{step}"
+             scenarios; update this list and tests/e2e-cucumber/README.md \
+             together with ci.yml:\n{step}"
         );
 
-        // docs/testing.md shows the same selection as a PowerShell line to run
-        // the lane locally; it must not drift from what CI selects.
-        let testing = std::fs::read_to_string(repo_root().join("docs/testing.md"))
-            .expect("docs/testing.md must be readable")
+        // tests/e2e-cucumber/README.md shows the same selection as a
+        // PowerShell line to run the lane locally; it must not drift from what
+        // CI selects.
+        let readme = std::fs::read_to_string(repo_root().join("tests/e2e-cucumber/README.md"))
+            .expect("tests/e2e-cucumber/README.md must be readable")
             .replace("\r\n", "\n");
-        let documented: Vec<&str> = testing
+        let documented: Vec<&str> = readme
             .lines()
             .filter_map(|line| line.trim().strip_prefix("$env:E2E_ALSO_RUN_IDS = "))
             .collect();
         assert_eq!(
             documented.len(),
             1,
-            "docs/testing.md must show the Windows lane's E2E_ALSO_RUN_IDS once"
+            "tests/e2e-cucumber/README.md must show the Windows lane's E2E_ALSO_RUN_IDS once"
         );
         let documented: Vec<&str> = documented[0]
             .trim_matches('"')
@@ -8976,7 +8977,7 @@ fi
             .collect();
         assert_eq!(
             documented, selected,
-            "docs/testing.md's $env:E2E_ALSO_RUN_IDS line must list exactly the ids \
+            "tests/e2e-cucumber/README.md's $env:E2E_ALSO_RUN_IDS line must list exactly the ids \
              ci.yml's Windows lifecycle lane selects, in the same order"
         );
     }

@@ -892,6 +892,10 @@ Feature: Model serving
     Then the response contains a tool_use content block
     And the tool_use block names a tool and arguments from the request
 
+  # The stream's failure cases (a stream that ends early, an engine refusal
+  # before the first byte, and the refusal of a streaming request that offers
+  # `tools`) have no scenario; `apps/rocmd/src/anthropic_proxy.rs`'s unit tests
+  # cover them against a stand-in engine.
   @id:serve-anthropic-messages-streaming @requires-gpu
   Scenario: serve-54 - A served model streams responses via the Anthropic Messages API
     Given a managed runtime is active
@@ -1010,6 +1014,13 @@ Feature: Model serving
   # `ready` mode, pointed at a mock engine that fails every chat request. The
   # unit and provider tests prove the rendering and the failure classes; this
   # proves `serve()` carries the smoke test's failure into the summary.
+  # What the other steps prove: the exit code 0 is asserted in the `When` step;
+  # "exactly one chat request" and "the record is left as ready" pass with the
+  # fix reverted (they show no retry, and back the README's "ROCm CLI does not
+  # stop the server"); "the engine's own reason" also pins rocm's wording around
+  # the HTTP status; the daemon step is hygiene only, since no watcher is
+  # enabled in the isolated config, so it does not discriminate the
+  # `if !e2e_simulate_oom_launch()` guard in `serve_cmd.rs`.
   @id:serve-smoke-failure-summary @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-60 - A launch whose first chat request fails is not presented as ready
     Given a managed vLLM launch that becomes ready but whose engine fails its first chat request
@@ -1035,7 +1046,15 @@ Feature: Model serving
   # lanes (MI300X and MI350P among them).
   # Not `@merge-queue`: the merge queue runs no lane where vLLM is the engine
   # (the gfx942 queue lane does not run on `merge_group`), so under that tag it
-  # skipped everywhere.
+  # skipped everywhere. To run it on a branch before merge, run
+  # `cargo xtask e2e -- --name '^serve-61 '` on a gfx942 host: a name filter
+  # bypasses the tag gates, `@nightly` included. `e2e-selfhosted.yml` cannot do
+  # it, since its `gfx942-queue` platform runs the queue's release-channel suite
+  # and its `name_filter` input does not reach the queue.
+  # Only vLLM (here) and AIM (serve-63) have a scenario showing the running
+  # server refuse a keyless request; no test does that for Lemonade or a direct
+  # llama-server. The one call no unit test reaches is `spawn_vllm_server`
+  # handing the key to `vllm_server_command`: it probes the host first.
   @id:serve-vllm-key-guards-every-route @requires-gpu @requires-engine:vllm @nightly
   Scenario: serve-61 - A key-protected vLLM endpoint refuses keyless requests outside the OpenAI API
     Given a managed runtime is active
@@ -1109,6 +1128,9 @@ Feature: Model serving
   # binaries, so @requires-oom-fault-injection keeps this off the self-hosted
   # lanes. The log command the failure names is run, and the record is checked,
   # so the message cannot claim a log or a settled launch that is not there.
+  # The stall, deadline and engine-failed branches of the wait need an engine
+  # the test controls, so the `decide_serve_startup` and
+  # `wait_for_serve_startup` tests in serve_progress.rs are their state matrix.
   @id:serve-startup-exit-names-log @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-65 - An engine that exits during interactive startup fails the serve and names its log
     Given a managed engine will exit while it starts
