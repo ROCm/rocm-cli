@@ -277,7 +277,8 @@ jobs:
           set -euo pipefail
           # The switch for the queue side: the gate does nothing until the
           # repository variable QUEUE_PR_GATE is `true`, which is set once the queue
-          # side (the runner's allow-list and the pull request run kind) is
+          # side (the runner's allow-list and the pull request run kind, and what
+          # the steps need of it: docs/nightly-on-the-queue.md, "Merge order") is
           # deployed. A switched-off lane is a skipped one, and a skipped lane is
           # never a pass, so while it is off every pull request's gfx942 check
           # (`gfx942-gate.sh`) is red: the switch records that the queue side is

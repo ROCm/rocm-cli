@@ -13181,7 +13181,7 @@ permissions:
         // pick its own by the whole caller.
         std::fs::write(
             state.join("listing.json"),
-            r#"[{"databaseId":111,"displayTitle":"Pull request step status (caller 99-1-1; branch a)"},{"databaseId":112,"displayTitle":"Pull request step start (caller 7-1-100; branch c)"},{"databaseId":113,"displayTitle":"Pull request step start (caller 7-10-1; branch d)"}]"#,
+            r#"[{"databaseId":111,"displayTitle":"Pull request step status (caller 99-1-1; branch a)"},{"databaseId":112,"displayTitle":"Pull request step start (caller 7-1-100; branch c)"},{"databaseId":113,"displayTitle":"Pull request step start (caller 7-10-1; branch d)"},{"databaseId":114,"displayTitle":"Pull request step start (caller 17-1-1; branch e)"}]"#,
         )
         .expect("write listing");
         // `bump KEY` counts the calls of one kind; the answers below follow it.
@@ -13466,7 +13466,7 @@ esac
                 run.calls
             );
         }
-        for id in [111, 112, 113] {
+        for id in [111, 112, 113, 114] {
             assert!(
                 !run.calls.iter().any(|c| c.contains(&format!(" {id} "))),
                 "{id}: {:?}",
@@ -14324,7 +14324,13 @@ esac
         assert_eq!(never.code, 0, "{}", never.log);
         assert_eq!(never.calls_starting("run list"), 36, "{:?}", never.calls);
         assert_eq!(never.calls_starting("run cancel"), 0);
-        // The whole caller: 7-1-1 is not the neighbour's 7-1-100.
+        // The whole caller, both ends: 9-1-1 is not the neighbour's 99-1-1.
+        let left = cancel(Gate {
+            caller_file: Some("9-1-1"),
+            ..Gate::default()
+        });
+        assert_eq!(left.calls_starting("run cancel"), 0, "{:?}", left.calls);
+        // And 7-1-1 is not the neighbour's 7-1-100.
         let prefix = cancel(Gate {
             caller_file: Some("7-1-1"),
             ..Gate::default()

@@ -123,7 +123,9 @@ without one ends skipped). A tip it cannot read fails the job instead. A push's
 run carries no pull request number, so nothing supersedes it: the gate job runs
 one at a time per pushed branch (a job concurrency group that keeps every
 waiting gate, `queue: max`), so pushes to `main` hold one place under the
-queue's pull request cap, not one each. A newer push's gate waits for the older
+queue's pull request cap, not one each, while each gate follows its run to the
+end; a push gate that fails or is cancelled leaves its run to its budgets
+beside the next one. A newer push's gate waits for the older
 one's, then starts and skips if the branch has moved on since. A dispatch's gate
 is not grouped.
 A pull request from a fork gets no queue run, since
