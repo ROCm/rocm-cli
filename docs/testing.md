@@ -4963,9 +4963,25 @@ cargo test -p rocm --bin rocm wsl_rocdxg_generated_steps_install_exactly_the_ver
 cargo test -p rocm --bin rocm wsl_doc_manual_steps_stop_before_the_check_when_the_download_fails
 python scripts/release_readiness.py --self-test
 python scripts/build_wheel.py --self-test
+python scripts/reproducible_build_check.py --self-test
 bash scripts/setup-wsl-portable-build-deps.sh --self-test
 bash scripts/reclaim-gpu.sh --self-test
 ```
+
+The build-twice check for the Linux release binaries runs in
+[reproducible-build.yml](../.github/workflows/reproducible-build.yml), not in
+`ci.yml`; [release-trust.md](release-trust.md#linux-build-inputs-and-the-build-twice-check)
+says what it compares and when it runs. Its comparator's self-test is the
+`reproducible_build_check.py` line above, and the test that keeps the
+workflow's container build identical to the release's (and its two layouts
+different from each other) is `cargo test -p xtask reproducible_build`;
+`cargo test -p xtask release_cargo_commands_are_locked` checks that every cargo
+command in release.yml passes `--locked`. To repeat the check by hand, run the
+two builds that workflow's `build` job runs (any host with Docker), write a
+manifest from each with
+`python scripts/reproducible_build_check.py manifest --bin-dir target/release --name rocm --name rocmd --out <layout>.sha256`,
+and compare them with
+`python scripts/reproducible_build_check.py compare --name rocm --name rocmd release.sha256 relocated.sha256`.
 
 The nightly stream canary has its own self-test, which checks each rule
 against a fixture plan without the network:

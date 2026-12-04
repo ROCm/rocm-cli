@@ -1,0 +1,170 @@
+name: Reproducible build
+
+# Builds the Linux release binaries twice, the way release.yml's "Build release
+# binaries" step does, and fails if `rocm` or `rocmd` differ by a single byte.
+# The two builds run on separate runners in the same pinned manylinux container,
+# with CARGO_HOME and RUSTUP_HOME at different paths inside it, so a binary that
+# embeds where its dependency sources or toolchain lived fails here. The source
+# tree is NOT varied as the compiler sees it: both builds, like the release,
+# mount the checkout at /work (the checkout directories on the runners differ,
+# but the mount hides that). Both start from empty Cargo and rustup homes.
+# What it does not cover: the Windows build, the archive `cargo xtask package`
+# makes around the binaries, a build with the source somewhere other than
+# /work, and a build on a different host or container image. See
+# docs/release-trust.md.
+#
+# The container invocation below must stay the release's own: the parity test
+# `reproducible_build_matches_the_release_build` in xtask/src/workflow_contract.rs
+# fails if the image, the variables passed in and their values, the source
+# mount and working directory, or the script run inside the container differ
+# from release.yml's, and `reproducible_build_layouts_differ` fails if the two
+# matrix rows below stop differing.
+#
+# When it runs: daily, on a manual dispatch, and on a pull request that changes
+# the release build or this check. Two cold release builds cost about as much
+# runner time as one release, so it does not run on every pull request; a
+# dependency bump that breaks reproducibility shows up in the next daily run.
+
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/workflows/reproducible-build.yml"
+      - "scripts/reproducible_build_check.py"
+      - "rust-toolchain.toml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Only a newer push to the same pull request cancels a run; a manual dispatch
+  # waits for the scheduled run on the same branch instead of cancelling it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The same workflow-level values release.yml builds with; the parity test
+  # compares them.
+  RUSTFLAGS: -D warnings
+  AWS_LC_SYS_USE_SYSTEM: "0"
+
+jobs:
+  build:
+    name: Build (${{ matrix.layout }} layout)
+    runs-on: ubuntu-24.04 # one LTS: the binaries are built in the manylinux container, not on the image
+    # A cold containerised release build: image pull, rustup install, then
+    # `cargo build --release` for three crates.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The paths release.yml uses.
+          - layout: release
+            checkout: rocm-cli
+            cargo_home: /host-cargo
+            rustup_home: /host-cargo/rustup
+          # Both homes somewhere else, RUSTUP_HOME outside CARGO_HOME. The
+          # checkout directory differs too, but is mounted at /work all the
+          # same.
+          - layout: relocated
+            checkout: elsewhere/src
+            cargo_home: /relocated/cargo
+            rustup_home: /relocated/toolchains
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: ${{ matrix.checkout }}
+
+      - name: Build release binaries
+        working-directory: ${{ matrix.checkout }}
+        env:
+          CARGO_HOME_IN_CONTAINER: ${{ matrix.cargo_home }}
+          RUSTUP_HOME_IN_CONTAINER: ${{ matrix.rustup_home }}
+        run: |
+          # One host directory holds both homes, mounted at the parent of
+          # CARGO_HOME; owned by the runner user for the reason release.yml
+          # gives.
+          host_homes="${RUNNER_TEMP}/homes"
+          mkdir -p "${host_homes}"
+          mount_point="$(dirname "${CARGO_HOME_IN_CONTAINER}")"
+          if [ "${mount_point}" = "/" ]; then
+            mount_point="${CARGO_HOME_IN_CONTAINER}"
+          fi
+
+          # SOURCE_DATE_EPOCH as release.yml sets it. ROCM_CLI_RELEASE_REF is
+          # a fixed tag-shaped value, the same in both builds, so the binaries
+          # take the release-version path through apps/rocm/build.rs.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e CARGO_HOME="${CARGO_HOME_IN_CONTAINER}" \
+            -e RUSTUP_HOME="${RUSTUP_HOME_IN_CONTAINER}" \
+            -e ROCM_CLI_RELEASE_REF=v0.0.0-reproducibility-check \
+            -e AWS_LC_SYS_USE_SYSTEM \
+            -e RUSTFLAGS \
+            -e SOURCE_DATE_EPOCH \
+            -v "${host_homes}":"${mount_point}" \
+            -v "$PWD":/work \
+            -w /work \
+            quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551 \
+            /bin/bash -lc '
+              set -euo pipefail
+              if [ ! -f "$CARGO_HOME/bin/cargo" ]; then
+                curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+              fi
+              export PATH="$CARGO_HOME/bin:$PATH"
+              export RUSTFLAGS="${RUSTFLAGS} --remap-path-prefix=${CARGO_HOME}=/cargo-home --remap-path-prefix=${RUSTUP_HOME}=/rustup-home"
+              cargo build --locked --release -p rocm -p rocmd -p xtask
+            '
+
+      - name: Record digests
+        working-directory: ${{ matrix.checkout }}
+        env:
+          LAYOUT: ${{ matrix.layout }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/out"
+          cp target/release/rocm target/release/rocmd "${RUNNER_TEMP}/out/"
+          python3 scripts/reproducible_build_check.py manifest \
+            --bin-dir target/release \
+            --name rocm \
+            --name rocmd \
+            --out "${RUNNER_TEMP}/out/${LAYOUT}.sha256"
+
+      # The binaries travel with the digests so a mismatch can be diffed
+      # (diffoscope) without rebuilding.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reproducible-build-${{ matrix.layout }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    name: Compare the two builds
+    runs-on: ubuntu-24.04 # one LTS: compares two digest files
+    timeout-minutes: 10
+    needs: build
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: reproducible-build-*
+          path: builds
+
+      - name: Binaries are byte-identical
+        run: |
+          python3 scripts/reproducible_build_check.py --self-test
+          python3 scripts/reproducible_build_check.py compare \
+            --name rocm \
+            --name rocmd \
+            builds/reproducible-build-release/release.sha256 \
+            builds/reproducible-build-relocated/relocated.sha256
