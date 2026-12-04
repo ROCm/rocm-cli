@@ -1606,11 +1606,10 @@ jobs:
 
     /// Each nightly DevLab Dispatch lane's `runs-on` must track its per-PR
     /// counterpart's, byte for byte: both jobs in each pair claim to run on
-    /// the same pool host (the nightly job's header comment,
-    /// docs/ci-hardware-testing.md), and nothing else pins that claim --
-    /// reverting a nightly job to its old static `native`/`wsl` labels would
-    /// leave every other assertion in this file green while the doc and the
-    /// comment both quietly went false again.
+    /// the same pool host (the nightly job's header comment), and nothing else
+    /// pins that claim -- reverting a nightly job to its old static
+    /// `native`/`wsl` labels would leave every other assertion in this file
+    /// green while the comment quietly went false again.
     #[test]
     fn nightly_devlab_dispatch_lanes_share_the_per_pr_pool_labels() {
         let sh = read_workflow("e2e-selfhosted.yml");
@@ -7088,97 +7087,8 @@ fi
         );
     }
 
-    /// The hardware-testing doc is a map of the self-hosted lanes, so every
-    /// expectation here is DERIVED from the workflows rather than restated in
-    /// the test source. A list copied into the test only proves the test and the
-    /// doc agree with each other; it says nothing about the YAML they describe,
-    /// and both can go stale together while the guard stays green.
     #[test]
-    fn hardware_testing_docs_cover_all_self_hosted_platforms() {
-        let self_hosted = read_workflow("e2e-selfhosted.yml");
-        let lanes = self_hosted_e2e_jobs(&self_hosted);
-        assert!(
-            !lanes.is_empty(),
-            "expected at least one self-hosted job in e2e-selfhosted.yml (extractor sanity check)"
-        );
-
-        let docs = std::fs::read_to_string(repo_root().join("docs/ci-hardware-testing.md"))
-            .expect("read hardware testing docs");
-        let documented: Vec<Vec<String>> = markdown_table_rows(
-            &docs,
-            "| Job | Workflow | Platform | Runner labels | GPU declared (`E2E_EXPECT_GPU`) |",
-        )
-        .into_iter()
-        .filter(|row| {
-            row.get(1)
-                .is_some_and(|workflow| workflow == "`e2e-selfhosted.yml`")
-        })
-        .collect();
-
-        let documented_jobs: Vec<String> = documented.iter().map(|row| row[0].clone()).collect();
-        let declared_jobs: Vec<String> = lanes.iter().map(|(job, _)| format!("`{job}`")).collect();
-        assert_eq!(
-            documented_jobs, declared_jobs,
-            "the hardware testing table must have one row per self-hosted job in \
-             e2e-selfhosted.yml, in workflow order"
-        );
-
-        for (row, (job, runs_on)) in documented.iter().zip(&lanes) {
-            assert!(
-                !row[2].is_empty(),
-                "the Platform cell for `{job}` describes the hardware in prose (it is not \
-                 derivable from the workflow), so it must at least be non-empty"
-            );
-            let cell = &row[3];
-            let quoted = backticked_items(cell);
-            assert_eq!(
-                quoted.len(),
-                1,
-                "the Runner labels cell for `{job}` must quote exactly one label list: `{cell}`"
-            );
-            assert_eq!(
-                flattened_list_items(&quoted[0]),
-                flattened_list_items(runs_on),
-                "the documented runner labels for `{job}` must match its actual runs-on"
-            );
-            let declared = job_mapping(job_block(&self_hosted, job), "env")
-                .get(e2e_report::EXPECT_GPU_ENV)
-                .map(|value| format!("`{value}`"));
-            assert_eq!(
-                row.get(4),
-                declared.as_ref(),
-                "the GPU declared cell for `{job}` must match its job-level {}",
-                e2e_report::EXPECT_GPU_ENV
-            );
-        }
-
-        // Derived from the same scan `every_uploaded_e2e_artifact_has_a_name_the_report_can_label`
-        // asserts on, so a new lane's artifact has to reach the doc too. The
-        // consolidated artifacts are report outputs, not per-platform inputs.
-        let mut declared_artifacts: Vec<String> = ["ci.yml", "e2e-selfhosted.yml", "nightly.yml"]
-            .into_iter()
-            .flat_map(|workflow| {
-                crate::e2e_report::uploaded_e2e_artifacts(
-                    &repo_root().join(".github/workflows").join(workflow),
-                )
-            })
-            .filter(|name| !name.starts_with("e2e-consolidated-report"))
-            .map(|name| crate::e2e_report::without_channel_matrix_segment(&name))
-            .collect();
-        declared_artifacts.sort();
-        declared_artifacts.dedup();
-        let mut documented_artifacts = backticked_list_between(
-            &docs,
-            "The lane artifacts are named canonically (",
-            ") in `ci.yml` and",
-        );
-        // Sorted, not deduplicated: a name listed twice must still fail.
-        documented_artifacts.sort();
-        assert_eq!(
-            documented_artifacts, declared_artifacts,
-            "the canonical artifact list must enumerate every uploaded report artifact exactly once"
-        );
-
+    fn nightly_channel_matrix_names_the_suffixes_the_report_strips() {
         // ponytail: brittle literal-text match, not a YAML matrix parse — it exists only
         // to keep this hardcoded literal in sync with
         // `consolidated::descriptor::parse_descriptor`'s hardcoded "release"/"nightly"
@@ -7192,54 +7102,25 @@ fi
              `consolidated::descriptor::parse_descriptor` strips as artifact-name suffixes; \
              if this literal ever changes, `parse_descriptor` must change with it"
         );
+    }
 
-        let platform_input = nested_block(
-            &top_level_block(&self_hosted, "on"),
-            "      platform:", // workflow_dispatch.inputs.platform
+    /// The E2E README's lane lists (its nightly lane sentence and its CI job
+    /// table) are checked against the lanes the workflows declare, not against
+    /// a copy in the test source that could go stale together with the README.
+    /// Whitespace is normalized first so a reflow of the sentence does not fail
+    /// it.
+    #[test]
+    fn e2e_readme_lane_lists_match_the_workflows() {
+        let lanes = self_hosted_e2e_jobs(&read_workflow("e2e-selfhosted.yml"));
+        assert!(
+            !lanes.is_empty(),
+            "expected at least one self-hosted job in e2e-selfhosted.yml (extractor sanity check)"
         );
-        let mut options = flattened_values(&platform_input, "options");
-        assert_eq!(
-            options.len(),
-            1,
-            "the dispatch `platform` input declares exactly one options list"
-        );
-        let declared_options = flattened_list_items(&options.pop().expect("length just asserted"));
-        assert_eq!(
-            backticked_list_between(&docs, "- `platform` (choice: ", ") — which job(s) to run",),
-            declared_options,
-            "the documented dispatch choices must match workflow_dispatch.inputs.platform.options"
-        );
-
-        // Prose enumerations of the lanes. Nothing read these before, so adding
-        // a lane and updating only the table left them quietly wrong.
-        let declared_ids: Vec<String> = lanes.iter().map(|(job, _)| job.clone()).collect();
-        for (prefix, suffix) in [
-            ("The self-hosted jobs (", ") run on AMD GPU systems"),
-            ("The self-hosted jobs — ", " — all run with"),
-        ] {
-            assert_eq!(
-                backticked_list_between(&docs, prefix, suffix),
-                declared_ids,
-                "the `{prefix}…{suffix}` sentence must name every self-hosted lane, in \
-                 workflow order"
-            );
-        }
-
-        // The README's own lane lists were the one hand-copied hole in this
-        // otherwise derived net: the nightly sentence was asserted by literal
-        // string match against a copy in this test source, so both could go
-        // stale together while the guard stayed green — which is exactly what
-        // happened when the R9700 lane landed. Derive both from the YAML.
-        //
-        // Whitespace is normalized first because these are prose sentences and
-        // a table, wrapped for readability; the lane lists must survive a
-        // reflow that does not change what the doc says.
         let readme = std::fs::read_to_string(repo_root().join("tests/e2e-cucumber/README.md"))
             .expect("read E2E README");
         let readme_flat = normalized_whitespace(&readme);
 
-        let nightly = read_workflow("nightly.yml");
-        let nightly_lanes = self_hosted_e2e_jobs(&nightly);
+        let nightly_lanes = self_hosted_e2e_jobs(&read_workflow("nightly.yml"));
         assert!(
             !nightly_lanes.is_empty(),
             "expected at least one self-hosted job in nightly.yml (extractor sanity check)"
@@ -11157,9 +11038,8 @@ jobs:
                 !gate.contains("merge_group") && !gate.contains("'pull_request'"),
                 "`{job}` must keep running in the merge queue (gate: `{gate}`)"
             );
-            // And it must opt into the heavy serves there, for merge_group only,
-            // so the docs' "Windows Strix Halo and WSL2 run the merge-queue
-            // serves" stays true of the workflow.
+            // And its job-level `E2E_MERGE_QUEUE` env must opt into the
+            // @merge-queue scenarios for merge_group only.
             assert_eq!(
                 job_mapping(job_block(&sh, job), "env")
                     .get("E2E_MERGE_QUEUE")
