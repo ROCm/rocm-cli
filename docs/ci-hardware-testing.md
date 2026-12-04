@@ -54,8 +54,9 @@ lanes, `mi300x` among them (see [nightly-on-the-queue.md](nightly-on-the-queue.m
 The decommissioning of the runners themselves is separate.
 
 A pull request runs on one Linux GPU target (gfx942) and one Windows GPU pool.
-The Linux target is `e2e-gpu-queue`, which dispatches `queue-pr-run.yml` on the
-shared GPU queue, where the run is on an MI325X, and publishes the queue run's
+The Linux target is `e2e-gpu-queue`, which follows a run on the shared GPU queue,
+on an MI325X, in short steps of
+[`queue-pr-step.yml`](../.github/workflows/queue-pr-step.yml), and publishes the queue run's
 release report as the `e2e-gpu-report` cell. The report labels that cell MI300X:
 an MI325X lane probes as `mi300x`.
 
@@ -259,8 +260,9 @@ the lane simply passes on the wrong GPU and reports under the label it was
 named for.
 
 No workflow other than [`queue-run.yml`](../.github/workflows/queue-run.yml),
-[`nightly-queue.yml`](../.github/workflows/nightly-queue.yml) and
-[`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml) may name the
+[`nightly-queue.yml`](../.github/workflows/nightly-queue.yml),
+[`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml) and
+[`queue-pr-step.yml`](../.github/workflows/queue-pr-step.yml) may name the
 `queue-report` label.
 The shared-queue publishing runner carries that label alone, without GitHub's
 default `self-hosted`, OS and architecture labels, so a job reaches it only by
@@ -908,7 +910,7 @@ against branches and PRs within the repository (and on `workflow_dispatch`,
 which requires write access to trigger), unless a maintainer approves a fork
 run (see below). A same-repo PR's token can be granted write scopes, and only the
 GitHub-hosted queue lane `e2e-gpu-queue` holds one (`actions: write`, to dispatch
-the queue run) in `e2e-selfhosted.yml`; the self-hosted jobs, which run PR code,
+the queue run's steps) in `e2e-selfhosted.yml`; the self-hosted jobs, which run PR code,
 hold read scopes only. Whether GitHub requires approval for every fork run or only a first-time
 contributor's is a repository setting, not something these workflows control.
 
