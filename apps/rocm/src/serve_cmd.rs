@@ -2,11 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm serve` command handler and the AIM pre-flight that runs inside it.
+//! `rocm serve` command handler. The AIM pre-flight it runs lives in `serve_aim.rs`.
 //!
 //! The engine-recipe overrides `serve()` applies to the launch hint
 //! (`--tool-call-parser`, `--gpu-memory-utilization`, generation defaults and
-//! `--engine-env`) live in `serve_recipe.rs`; this file imports them by name.
+//! `--engine-env`) live in `serve_recipe.rs`; this file imports them by name. The
+//! one default `rocm serve` adds itself, vLLM's smaller memory reservation on a GPU
+//! that shares system memory, is *wanted* here (a fact about the host) but
+//! *decided* in `service_launch/launch_recipe.rs`, under the launch lock, from the
+//! services the launch transaction finds there.
 //!
 //! Originally a mechanical relocation from `main.rs` with no behavior change —
 //! the `dispatch()` call site stays byte-identical (`serve(ServeArgs { .. })`,
@@ -41,15 +45,13 @@
 //! to `service_launch.rs`, along with its test module;
 //! this file's `use` list below points there now instead of at the crate root.
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use rocm_core::{
-    AppPaths, GfxSupport, ModelRecipeRecord, RocmCliConfig, detect_host_gfx_target,
-    detect_host_gpu_summary, engine_recipe_gfx_support, generate_service_id,
+    AppPaths, RocmCliConfig, detect_host_gfx_target, detect_host_gpu_summary, generate_service_id,
     normalize_therock_family, resolve_model_recipe,
 };
 use rocm_engine_protocol::{
-    DevicePolicy, EngineMethod, EngineRecipeHint, GpuSelection, ResolveModelRequest,
-    ResolveModelResponse,
+    DevicePolicy, EngineMethod, GpuSelection, ResolveModelRequest, ResolveModelResponse,
 };
 
 use crate::DevicePolicyArg;
@@ -61,11 +63,13 @@ use crate::engine_runtime_select::{
 };
 use crate::engines_cmd::ensure_self_managed_engine_ready;
 use crate::gpu_policy::{
-    GpuVramUsage, active_visibility_mask, detect_gpu_count, gpu_vram_usage, parse_device_policy,
-    parse_gpu_selection, pinned_index_bound, select_gpu_indices_under_launch_lock,
-    serve_gpu_low_memory_warning, validate_pinned_gpu_index, write_unchecked_index_warning,
+    GpuVramUsage, active_visibility_mask, detect_gpu_count, gpu_vram_usage,
+    host_gpu_shares_system_memory, parse_device_policy, parse_gpu_selection, pinned_index_bound,
+    select_gpu_indices_under_launch_lock, serve_gpu_low_memory_warning, validate_pinned_gpu_index,
+    write_unchecked_index_warning,
 };
 use crate::managed_service_status::{find_live_managed_service, live_managed_services_for_model};
+use crate::serve_aim::{aim_board_note, aim_engine_record, aim_gpu_preflight, ensure_aim_hf_token};
 use crate::serve_device_probe::serve_device_after_launch;
 use crate::serve_engine_select::{
     model_recipe_supports_engine, select_serve_engine, serve_engine_selection_line,
@@ -77,199 +81,22 @@ use crate::serve_recipe::{
     ServeGenerationDefaults, engine_env_ignored_note, engine_recipe_enables_tool_choice,
     engine_recipe_with_extra_env, engine_recipe_with_generation_defaults,
     engine_recipe_with_gpu_memory_utilization_override, engine_recipe_with_tool_call_override,
-    parse_gpu_memory_utilization, protocol_engine_recipe_hint, render_serve_engine_recipe_lines,
+    launch_reservation, parse_gpu_memory_utilization, protocol_engine_recipe_hint,
+    render_serve_engine_recipe_lines, shared_memory_default_can_apply, shared_memory_default_note,
 };
 use crate::serve_summary;
 use crate::service_control::run_internal_sandbox_tool;
 use crate::service_launch::{
-    drop_orphaned_endpoint_key_on_already_running, e2e_simulate_oom_launch,
+    RequestedRecipe, drop_orphaned_endpoint_key_on_already_running, e2e_simulate_oom_launch,
     ensure_background_helper_running_quiet, ensure_public_bind_engine_supported,
-    managed_service_reuse_refusal, no_usable_gpu_refusal, print_managed_launch_plain,
-    resolve_endpoint_auth, run_attached_service, scripted_managed_engine_startup_failure,
-    start_managed_service, validate_bind_host, wait_begin_client_config,
+    no_usable_gpu_refusal, print_managed_launch_plain, resolve_endpoint_auth, run_attached_service,
+    scripted_managed_engine_startup_failure, start_managed_service, validate_bind_host,
+    wait_begin_client_config,
 };
 use crate::{
     GatedEngineAction, SandboxToolArg, cli_progress, device_policy_name,
     ensure_engine_allowed_on_os, ensure_engine_allowed_on_platform,
 };
-
-/// For AIM, refuses a GPU the catalog has no profile for and pins the catalog's
-/// `AIM_PROFILE_ID` for the detected GPU family. `host_family` is a normalized
-/// TheRock family, `None` when it could not be detected (nothing is enforced
-/// then). Runs before `--engine-env`, so an explicit override still wins.
-fn engine_recipe_with_aim_gfx_profile(
-    engine: &str,
-    recipe: Option<&ModelRecipeRecord>,
-    hint: Option<EngineRecipeHint>,
-    host_family: impl FnOnce() -> Option<String>,
-) -> Result<Option<EngineRecipeHint>> {
-    let Some(aim) = recipe
-        .filter(|_| engine.eq_ignore_ascii_case("aim"))
-        .and_then(|recipe| {
-            recipe
-                .engine_recipes
-                .iter()
-                .find(|record| record.engine.eq_ignore_ascii_case("aim"))
-                .map(|record| (recipe, record))
-        })
-        .filter(|(_, record)| !record.supported_gfx_families.is_empty())
-    else {
-        return Ok(hint);
-    };
-    let (recipe, record) = aim;
-    let family = host_family();
-    match engine_recipe_gfx_support(record, family.as_deref()) {
-        GfxSupport::Unrestricted => Ok(hint),
-        GfxSupport::Unsupported => bail!(
-            "the AIM image for `{}` has no profile for this GPU ({}); it supports: {}. Choose a model \
-             or engine that supports this GPU (`rocm model --verbose`)",
-            recipe.canonical_model_id,
-            family.as_deref().unwrap_or("unknown"),
-            record.supported_gfx_families.join(", ")
-        ),
-        GfxSupport::Supported(profile) => Ok(match (hint, profile) {
-            (Some(mut hint), Some(profile)) => {
-                hint.extra_env
-                    .insert("AIM_PROFILE_ID".to_owned(), profile.to_owned());
-                Some(hint)
-            }
-            (hint, _) => hint,
-        }),
-    }
-}
-
-/// The AIM checks that depend on the host GPU, in the order `serve` applies
-/// them: refuse a family the image has no profile for, pin the profile the
-/// catalog names for the detected family, then refuse an image that needs more
-/// than one GPU. The host is only probed for an AIM record that restricts GPU
-/// families, and not at all for `--device cpu_only`, since these checks are about
-/// the GPU the container would use. An undetected family enforces nothing.
-fn aim_gpu_preflight(
-    engine: &str,
-    model: &str,
-    recipe: Option<&ModelRecipeRecord>,
-    hint: Option<EngineRecipeHint>,
-    cpu_only: bool,
-    detect_family: impl FnOnce() -> Option<String>,
-) -> Result<Option<EngineRecipeHint>> {
-    let family = aim_engine_record(engine, recipe)
-        .filter(|record| !record.supported_gfx_families.is_empty() && !cpu_only)
-        .and_then(|_| detect_family());
-    let hint = engine_recipe_with_aim_gfx_profile(engine, recipe, hint, || family.clone())?;
-    if let Some(needed) = aim_min_gpu_count(engine, recipe, family.as_deref()) {
-        ensure_aim_multi_gpu_supported(model, needed)?;
-    }
-    Ok(hint)
-}
-
-fn aim_engine_record<'a>(
-    engine: &str,
-    recipe: Option<&'a ModelRecipeRecord>,
-) -> Option<&'a rocm_core::ModelRecipeEngineRecord> {
-    recipe
-        .filter(|_| engine.eq_ignore_ascii_case("aim"))?
-        .engine_recipes
-        .iter()
-        .find(|record| record.engine.eq_ignore_ascii_case("aim"))
-}
-
-/// Refuses to launch a gated AIM image before the container is pulled when no
-/// Hugging Face token will reach it: `--engine-env HF_TOKEN=<value>`, or the bare
-/// `--engine-env HF_TOKEN` with `HF_TOKEN` exported (the form that is never
-/// stored). `hint` carries the `--engine-env` entries.
-fn ensure_aim_hf_token(
-    engine: &str,
-    recipe: Option<&ModelRecipeRecord>,
-    hint: Option<&EngineRecipeHint>,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<()> {
-    if !aim_engine_record(engine, recipe).is_some_and(|record| record.requires_hf_token) {
-        return Ok(());
-    }
-    let supplied = hint
-        .and_then(|hint| hint.extra_env.get("HF_TOKEN"))
-        .is_some_and(|value| {
-            !value.trim().is_empty() || env("HF_TOKEN").is_some_and(|v| !v.trim().is_empty())
-        });
-    if supplied {
-        return Ok(());
-    }
-    let model = recipe.map_or("<model>", |r| r.canonical_model_id.as_str());
-    bail!(
-        "`{model}` is a gated model and needs a Hugging Face token. Export it and pass the \
-         bare name so it is forwarded and never stored: `export HF_TOKEN=<token>`, then \
-         `rocm serve {model} --engine aim --engine-env HF_TOKEN`"
-    )
-}
-
-/// GPUs an AIM image needs on `family`, when more than one (see
-/// `min_gpu_counts`). `None` when it needs one, or the family is unknown.
-fn aim_min_gpu_count(
-    engine: &str,
-    recipe: Option<&ModelRecipeRecord>,
-    family: Option<&str>,
-) -> Option<u32> {
-    let family = family?;
-    aim_engine_record(engine, recipe)?
-        .min_gpu_counts
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(family))
-        .map(|(_, count)| *count)
-}
-
-/// Refuses an AIM image that needs `needed` GPUs before anything is pulled:
-/// `rocm serve` selects a single GPU, so the container would start with too few
-/// devices and fail inside the image.
-fn ensure_aim_multi_gpu_supported(model: &str, needed: u32) -> Result<()> {
-    bail!(
-        "`{model}` needs {needed} GPUs for this GPU family, but `rocm serve` runs an engine on \
-         one GPU and does not support multi-GPU serving yet, so this model cannot be started \
-         here however many GPUs the host has. Choose a model with a single-GPU profile \
-         (`rocm model --verbose`)"
-    )
-}
-
-/// Note shown when the AIM profile that was pinned for this serve targets boards
-/// other than the detected GPU (a gfx family can cover cards the profile was not
-/// built for). `hint` is the final engine hint: the note needs the catalog's
-/// profile to be what will actually run, so it stays quiet when no profile was
-/// pinned (GPU family undetected, `--device cpu_only`) or `--engine-env
-/// AIM_PROFILE_ID` replaced it.
-fn aim_board_note(
-    engine: &str,
-    recipe: Option<&ModelRecipeRecord>,
-    gpu_name: Option<&str>,
-    hint: Option<&EngineRecipeHint>,
-) -> Option<String> {
-    let record = aim_engine_record(engine, recipe)?;
-    let name = gpu_name?;
-    if record.supported_boards.is_empty() {
-        return None;
-    }
-    let pinned = hint?.extra_env.get("AIM_PROFILE_ID")?;
-    if !record.profile_ids.values().any(|id| id == pinned) {
-        return None;
-    }
-    let squash = |value: &str| {
-        value
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
-    let name_key = squash(name);
-    if record
-        .supported_boards
-        .iter()
-        .any(|board| name_key.contains(&squash(board)))
-    {
-        return None;
-    }
-    Some(format!(
-        "the pinned AIM profile `{pinned}` targets {}; `{name}` is not one of them, so it may not run well. Override with `--engine-env AIM_PROFILE_ID=<id>`",
-        record.supported_boards.join(" / ")
-    ))
-}
 
 /// Whether the reuse pre-gate may run its engine/runtime probe.
 ///
@@ -409,7 +236,8 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     let mut config = RocmCliConfig::load(&paths)?;
     // Host GPU detection can involve sysfs/WSL probing, so only run it when engine
     // selection would actually consult it: no explicit `--engine` and no non-empty
-    // configured `default_engine`.
+    // configured `default_engine`. With an engine named, `host_gpu_shares_system_memory`
+    // below detects the gfx target itself, and only for vLLM with no memory value set.
     let host_gpu_summary = if engine
         .as_deref()
         .is_some_and(|value| !value.trim().is_empty())
@@ -577,6 +405,19 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     // "could not probe on this platform", not "no GPU", so it does not open
     // either one.
     let host_has_no_usable_gpu = host_has_no_usable_gpu(visible_gpu_indices.as_deref());
+    // Whether vLLM's smaller memory reservation may be added to this request: the
+    // host's GPU shares system memory and nothing chose a reservation. Only the
+    // part that does not change while the launch waits is decided here; whether a
+    // running server makes the default unwanted is settled under the launch lock,
+    // from the services the transaction reads there (`service_launch::launch_recipe`).
+    // The cheap request check goes first, so a request the default cannot apply to
+    // probes nothing.
+    let shared_memory_default_wanted =
+        shared_memory_default_can_apply(&selected_engine, engine_recipe.as_ref())
+            && host_gpu_shares_system_memory(
+                host_gpu_summary.as_ref(),
+                visible_gpu_indices.as_deref(),
+            );
     // Reusing an already-running managed service launches nothing and pins no
     // GPU, so it must bypass the GPU-required pre-flight below — the reused
     // service was already vetted at its own launch, and this invocation does no
@@ -664,15 +505,13 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             //
             // Every argument here is load-bearing, and each has a scenario that
             // fails if it is dropped: serve-30 for `require_api_key`, serve-32
-            // for `requested_recipe_json`. The device policy cannot be dropped
+            // for the requested recipe. The device policy cannot be dropped
             // at all — the predicate takes it by value, so passing nothing is a
             // compile error (see `managed_service_reuse_refusal`). A `cpu_only`
             // service must not buy a `gpu_required` serve a bypass of the bail.
-            let requested_recipe_json = engine_recipe
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .context("failed to encode engine recipe hint")?;
+            let recipes =
+                RequestedRecipe::new(engine_recipe.as_ref(), shared_memory_default_wanted)
+                    .encode(&selected_engine)?;
             // Over the records the pre-gate already loaded and liveness-refreshed,
             // not a second scan of the same directory.
             reuse_existing = find_live_managed_service(
@@ -681,13 +520,9 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 &probe.canonical_model_id,
             )
             .is_some_and(|existing| {
-                managed_service_reuse_refusal(
-                    existing,
-                    requested_recipe_json.as_deref(),
-                    require_api_key,
-                    &device_policy,
-                )
-                .is_none()
+                recipes
+                    .for_reuse(existing, require_api_key, &device_policy)
+                    .is_ok()
             });
             resolved_model = Some(probe);
         }
@@ -1054,7 +889,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             &gpu_indices,
             managed_runtime_id.as_deref(),
             managed_env_id.as_deref(),
-            resolve.engine_recipe.as_ref(),
+            RequestedRecipe::new(resolve.engine_recipe.as_ref(), shared_memory_default_wanted),
             endpoint_auth.as_deref(),
             launch_lock,
             require_api_key,
@@ -1171,13 +1006,19 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
 
             let device = serve_device_after_launch(&paths, &selected_engine, &report);
 
+            // Built from the transaction's own decision, made under the launch lock,
+            // so it names a default only for a server that has one.
+            let shared_memory_default_note =
+                report.shared_memory_default.map(shared_memory_default_note);
             let mut notes = collect_serve_notes(
                 cpu_only,
                 &gpu_selection,
                 rocr_visible_devices_set,
                 &gpu_indices,
                 gpu_vram.as_deref(),
-                gpu_memory_utilization_note.as_deref(),
+                gpu_memory_utilization_note
+                    .as_deref()
+                    .or(shared_memory_default_note.as_deref()),
                 host_gpu_summary.as_ref(),
                 engine_serves_vllm,
             );
@@ -1226,6 +1067,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 report.already_running,
                 &report.status,
                 report.log_path.as_deref(),
+                launch_reservation(report.shared_memory_default, resolve.engine_recipe.as_ref()),
             );
             let summary = serve_summary::DeploymentSummary {
                 engine: selected_engine.clone(),
@@ -1250,6 +1092,9 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             print!("{}", serve_summary::render_summary(&summary));
         } else {
             spinner.clear();
+            if let Some(value) = report.shared_memory_default {
+                println!("  note: {}", shared_memory_default_note(value));
+            }
             print_managed_launch_plain(&report, launched_key.as_deref());
         }
         return Ok(());
@@ -1266,6 +1111,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         &gpu_indices,
         resolved_selection.runtime_id.as_deref(),
         resolved_selection.env_id.as_deref(),
+        shared_memory_default_wanted,
         endpoint_auth.as_deref(),
         launch_lock,
         require_api_key,
@@ -1295,9 +1141,11 @@ fn collect_serve_notes(
     engine_is_vllm: bool,
 ) -> Vec<String> {
     let mut notes = Vec::new();
-    // An engine-scoped flag the selected engine cannot honor must be reported here
-    // too: the summary path is what an interactive `rocm serve` actually prints, so
-    // a note only emitted on the plan path would never reach that user.
+    // A note about an engine-scoped flag must be reported here too: one the
+    // selected engine cannot honor, or the memory reservation `rocm serve` chose
+    // itself (`shared_memory_default_note`, from the launch's own decision). The
+    // summary path is what an interactive `rocm serve` actually prints, so a note
+    // only emitted on the plan path would never reach that user.
     if let Some(note) = engine_flag_note {
         notes.push(note.to_owned());
     }
@@ -1362,7 +1210,6 @@ fn supervise_after_launch_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rocm_core::resolve_builtin_model_recipe;
 
     /// Regression coverage for the pre-gate's ordering (ROCMAI-419 review).
     ///
@@ -1428,277 +1275,6 @@ mod tests {
         // reachable `serve()` input — see the `cpu_only` binding in `serve`.
         assert!(
             reuse_pregate_opens(true, host_has_no_usable_gpu(Some(&[])), || Some(())).is_none()
-        );
-    }
-
-    #[test]
-    fn catalog_profile_pin_reaches_the_aim_hint_and_engine_env_overrides_it() {
-        let recipe = resolve_builtin_model_recipe("aim-qwen3.5-9b").expect("aim catalog entry");
-        let hint = protocol_engine_recipe_hint(&recipe, "aim");
-        let pinned = |family: &'static str| {
-            engine_recipe_with_aim_gfx_profile("aim", Some(&recipe), hint.clone(), || {
-                Some(family.to_owned())
-            })
-            .unwrap()
-            .unwrap()
-        };
-        let w7900 = pinned("gfx110X-all");
-        assert_eq!(
-            w7900.extra_env.get("AIM_PROFILE_ID").map(String::as_str),
-            Some("vllm-w7900-bf16-tp1-latency")
-        );
-        assert_eq!(
-            pinned("gfx120X-all")
-                .extra_env
-                .get("AIM_PROFILE_ID")
-                .map(String::as_str),
-            Some("vllm-r9700-bf16-tp1-latency")
-        );
-
-        let overridden = engine_recipe_with_extra_env(
-            "aim",
-            Some(w7900),
-            &[
-                "AIM_PROFILE_ID=vllm-other".to_owned(),
-                "HF_TOKEN".to_owned(),
-            ],
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            overridden
-                .extra_env
-                .get("AIM_PROFILE_ID")
-                .map(String::as_str),
-            Some("vllm-other"),
-            "`--engine-env` must beat the catalog's value"
-        );
-        assert_eq!(overridden.extra_env.get("HF_TOKEN"), Some(&String::new()));
-    }
-
-    #[test]
-    fn aim_serve_refuses_a_gpu_the_image_has_no_profile_for() {
-        let radeon = resolve_builtin_model_recipe("aim-qwen3.5-9b").expect("radeon aim entry");
-        let hint = protocol_engine_recipe_hint(&radeon, "aim");
-        let err = engine_recipe_with_aim_gfx_profile("aim", Some(&radeon), hint, || {
-            Some("gfx94X-dcgpu".to_owned())
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("no profile for this GPU (gfx94X-dcgpu)"),
-            "{err}"
-        );
-        assert!(err.contains("gfx110X-all, gfx120X-all"), "{err}");
-
-        // Strix Halo has no AIM profile either.
-        let hint = protocol_engine_recipe_hint(&radeon, "aim");
-        assert!(
-            engine_recipe_with_aim_gfx_profile("aim", Some(&radeon), hint, || Some(
-                "gfx1151".to_owned()
-            ))
-            .is_err()
-        );
-
-        // Instinct images serve on Instinct without pinning a profile (AIM
-        // auto-selects), and are refused on a Radeon.
-        let instinct = resolve_builtin_model_recipe("Qwen/Qwen3-32B").expect("instinct aim entry");
-        let hint = protocol_engine_recipe_hint(&instinct, "aim");
-        let served =
-            engine_recipe_with_aim_gfx_profile("aim", Some(&instinct), hint.clone(), || {
-                Some("gfx94X-dcgpu".to_owned())
-            })
-            .unwrap()
-            .unwrap();
-        assert!(!served.extra_env.contains_key("AIM_PROFILE_ID"));
-        assert!(
-            engine_recipe_with_aim_gfx_profile("aim", Some(&instinct), hint, || Some(
-                "gfx110X-all".to_owned()
-            ))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn gated_aim_model_needs_an_hf_token_before_launch() {
-        let gated = resolve_builtin_model_recipe("meta-llama/Llama-3.2-3B-Instruct")
-            .expect("gated aim entry");
-        let hint = |engine_env: &[&str]| {
-            engine_recipe_with_extra_env(
-                "aim",
-                protocol_engine_recipe_hint(&gated, "aim"),
-                &engine_env
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap()
-        };
-        let no_env = |_: &str| None;
-        let exported = |_: &str| Some("hf_x".to_owned());
-
-        // Without the flag, or with the bare flag but nothing exported, refuse and
-        // name the command that clears it.
-        for env in [&no_env as &dyn Fn(&str) -> Option<String>, &exported] {
-            let err = ensure_aim_hf_token("aim", Some(&gated), hint(&[]).as_ref(), env)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("--engine-env HF_TOKEN"), "{err}");
-        }
-        assert!(
-            ensure_aim_hf_token("aim", Some(&gated), hint(&["HF_TOKEN"]).as_ref(), no_env).is_err()
-        );
-        // The advised form (bare flag with the variable exported) or an explicit
-        // value clears it, and other engines are never checked.
-        assert!(
-            ensure_aim_hf_token("aim", Some(&gated), hint(&["HF_TOKEN"]).as_ref(), exported)
-                .is_ok()
-        );
-        assert!(
-            ensure_aim_hf_token(
-                "aim",
-                Some(&gated),
-                hint(&["HF_TOKEN=hf_y"]).as_ref(),
-                no_env
-            )
-            .is_ok()
-        );
-        assert!(ensure_aim_hf_token("vllm", Some(&gated), None, no_env).is_ok());
-        let open = resolve_builtin_model_recipe("Qwen/Qwen3-32B").expect("ungated aim entry");
-        assert!(ensure_aim_hf_token("aim", Some(&open), None, no_env).is_ok());
-    }
-
-    #[test]
-    fn multi_gpu_aim_image_is_refused_before_launch() {
-        let id = "deepseek-ai/DeepSeek-R1";
-        let r1 = resolve_builtin_model_recipe(id).expect("multi-gpu aim entry");
-        assert_eq!(
-            aim_min_gpu_count("aim", Some(&r1), Some("gfx94X-dcgpu")),
-            Some(8)
-        );
-        assert_eq!(aim_min_gpu_count("aim", Some(&r1), Some("gfx1151")), None);
-        assert_eq!(aim_min_gpu_count("aim", Some(&r1), None), None);
-        assert_eq!(
-            aim_min_gpu_count("vllm", Some(&r1), Some("gfx94X-dcgpu")),
-            None
-        );
-        // A single-GPU image has no requirement.
-        let small = resolve_builtin_model_recipe("Qwen/Qwen3-32B").expect("single-gpu entry");
-        assert_eq!(
-            aim_min_gpu_count("aim", Some(&small), Some("gfx94X-dcgpu")),
-            None
-        );
-        // Radeon needs differ per family.
-        let flash = resolve_builtin_model_recipe("zai-org/GLM-4.7-Flash").expect("flash entry");
-        assert_eq!(
-            aim_min_gpu_count("aim", Some(&flash), Some("gfx110X-all")),
-            Some(2)
-        );
-        assert_eq!(
-            aim_min_gpu_count("aim", Some(&flash), Some("gfx120X-all")),
-            Some(4)
-        );
-
-        let err = ensure_aim_multi_gpu_supported(id, 8)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("needs 8 GPUs") && err.contains("does not support multi-GPU"));
-    }
-
-    #[test]
-    fn aim_board_note_only_fires_when_the_catalog_profile_is_what_runs() {
-        let radeon = resolve_builtin_model_recipe("aim-qwen3.5-9b").expect("radeon aim entry");
-        // The hint the serve path ends up with once a GPU family was detected.
-        let pinned = engine_recipe_with_aim_gfx_profile(
-            "aim",
-            Some(&radeon),
-            protocol_engine_recipe_hint(&radeon, "aim"),
-            || Some("gfx110X-all".to_owned()),
-        )
-        .unwrap();
-        let note = |gpu: Option<&str>, hint: Option<&EngineRecipeHint>| {
-            aim_board_note("aim", Some(&radeon), gpu, hint)
-        };
-        assert!(note(Some("AMD Radeon PRO W7900"), pinned.as_ref()).is_none());
-        assert!(note(Some("AMD Radeon AI PRO R9700"), pinned.as_ref()).is_none());
-        let other = note(Some("AMD Radeon RX 7900 XTX"), pinned.as_ref()).expect("warns");
-        assert!(
-            other.contains("vllm-w7900-bf16-tp1-latency")
-                && other.contains("W7900 / R9700")
-                && other.contains("--engine-env AIM_PROFILE_ID"),
-            "{other}"
-        );
-        assert!(note(None, pinned.as_ref()).is_none());
-
-        // No pin applied (family undetected, or `--device cpu_only`): no claim about it.
-        let unpinned = engine_recipe_with_aim_gfx_profile(
-            "aim",
-            Some(&radeon),
-            protocol_engine_recipe_hint(&radeon, "aim"),
-            || None,
-        )
-        .unwrap();
-        assert!(note(Some("AMD Radeon RX 7900 XTX"), unpinned.as_ref()).is_none());
-        assert!(note(Some("AMD Radeon RX 7900 XTX"), None).is_none());
-        // An explicit AIM_PROFILE_ID replaced the catalog's: its board is the user's call.
-        let overridden =
-            engine_recipe_with_extra_env("aim", pinned, &["AIM_PROFILE_ID=vllm-other".to_owned()])
-                .unwrap();
-        assert!(note(Some("AMD Radeon RX 7900 XTX"), overridden.as_ref()).is_none());
-        // Instinct images pin no profile, so there is nothing to mismatch.
-        let instinct = resolve_builtin_model_recipe("Qwen/Qwen3-32B").expect("instinct entry");
-        assert!(aim_board_note("aim", Some(&instinct), Some("anything"), None).is_none());
-    }
-
-    #[test]
-    fn aim_gpu_preflight_probes_only_for_a_restricted_aim_record_off_cpu_only() {
-        let radeon = resolve_builtin_model_recipe("aim-qwen3.5-9b").expect("radeon aim entry");
-        let hint = protocol_engine_recipe_hint(&radeon, "aim");
-        let preflight = |engine: &str, cpu_only: bool, family: fn() -> Option<String>| {
-            aim_gpu_preflight(engine, "m", Some(&radeon), hint.clone(), cpu_only, family)
-        };
-        let no_probe = || -> Option<String> { panic!("host GPU must not be probed") };
-
-        // An undetected family enforces nothing.
-        assert_eq!(preflight("aim", false, || None).unwrap(), hint);
-        // The probe runs for AIM off `cpu_only`, and the result is enforced.
-        assert!(preflight("aim", false, || Some("gfx94X-dcgpu".to_owned())).is_err());
-        // Neither a different engine nor `--device cpu_only` reaches the probe,
-        // so an unsupported family cannot refuse them.
-        assert_eq!(preflight("vllm", false, no_probe).unwrap(), hint);
-        assert_eq!(preflight("aim", true, no_probe).unwrap(), hint);
-    }
-
-    #[test]
-    fn aim_gpu_preflight_pins_the_profile_and_then_refuses_multi_gpu_images() {
-        let radeon = resolve_builtin_model_recipe("aim-qwen3.5-9b").expect("radeon aim entry");
-        let pinned = aim_gpu_preflight(
-            "aim",
-            "m",
-            Some(&radeon),
-            protocol_engine_recipe_hint(&radeon, "aim"),
-            false,
-            || Some("gfx110X-all".to_owned()),
-        )
-        .unwrap()
-        .expect("hint");
-        assert_eq!(
-            pinned.extra_env.get("AIM_PROFILE_ID").map(String::as_str),
-            Some("vllm-w7900-bf16-tp1-latency")
-        );
-
-        // The multi-GPU refusal comes from the same pre-flight, and only for a
-        // family whose count exceeds one.
-        let multi = resolve_builtin_model_recipe("zai-org/GLM-4.7-Flash").expect("multi-GPU entry");
-        let hint = || protocol_engine_recipe_hint(&multi, "aim");
-        let err = aim_gpu_preflight("aim", "m", Some(&multi), hint(), false, || {
-            Some("gfx120X-all".to_owned())
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("multi-GPU serving yet"), "{err:#}");
-        assert!(
-            aim_gpu_preflight("aim", "m", Some(&multi), hint(), true, || None).is_ok(),
-            "cpu_only skips the multi-GPU check"
         );
     }
 

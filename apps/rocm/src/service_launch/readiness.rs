@@ -345,12 +345,15 @@ fn launch_ended_cause_on_disk(
     reused: bool,
 ) -> Option<EndedLaunchCause> {
     let record = ManagedServiceRecord::read_manifest(paths, service_id).ok()?;
+    // From the recipe the record carries, which cannot say whether the fraction
+    // was chosen or defaulted: the advice names it either way.
     crate::serve_summary::launch_ended_cause(
         &[],
         &record.engine,
         reused,
         "starting",
         Some(&record.log_path),
+        crate::serve_recipe::reservation_of_recorded_recipe(record.engine_recipe_json.as_deref()),
     )
 }
 
@@ -649,7 +652,13 @@ fn simulate_extension_load_launch_failure(record: &mut ManagedServiceRecord) -> 
     }
     anyhow!(
         "{}",
-        rocm_engine_vllm::e2e_exited_before_ready_message("exit status: 1", &record.log_path)
+        rocm_engine_vllm::e2e_exited_before_ready_message(
+            "exit status: 1",
+            &record.log_path,
+            crate::serve_recipe::reservation_of_recorded_recipe(
+                record.engine_recipe_json.as_deref(),
+            ),
+        )
     )
 }
 
@@ -742,6 +751,7 @@ pub(super) fn simulate_oom_managed_launch(
     gpu_indices: &[u32],
     runtime_id: Option<&str>,
     env_id: Option<&str>,
+    engine_recipe: super::launch_recipe::RequestedRecipe<'_>,
 ) -> Result<ManagedLaunchReport> {
     paths.ensure()?;
     std::fs::create_dir_all(paths.services_dir())?;
@@ -760,6 +770,16 @@ pub(super) fn simulate_oom_managed_launch(
         Some(device_policy_name(device_policy).to_owned()),
     );
     record.gpu_indices = gpu_indices.to_vec();
+    // Recorded as `spawn_managed_engine_child` records it, so a scenario can read
+    // the flags the engine would have been started with.
+    //
+    // Settled the way the real launch settles it, but with no live service to be
+    // reused: this fabricated launch always spawns, so it gets the default
+    // whenever the host and the request allow one.
+    let recipes = engine_recipe.encode(engine)?;
+    let launch_recipe = recipes.for_new_launch();
+    record.engine_recipe_json.clone_from(&launch_recipe.json);
+    let reservation = launch_recipe.reservation();
     if e2e_simulate_ready_launch() {
         // The `ready` mode: a launch that came up. The record is what the local
         // provider needs to send the smoke test to `host:port`; no log is written
@@ -777,6 +797,7 @@ pub(super) fn simulate_oom_managed_launch(
             child_pid: None,
             log_path: None,
             manifest_path: Some(record.manifest_path),
+            shared_memory_default: launch_recipe.shared_memory_default,
         });
     }
     if e2e_simulate_extension_load_failure() {
@@ -814,7 +835,7 @@ pub(super) fn simulate_oom_managed_launch(
              For conditional remediation, run `{} 'vllm: {real_line}'`.\n",
             rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES,
             rocm_core::VLLM_OOM_DETECTED_PREFIX,
-            rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT,
+            reservation.oom_hint(),
             rocm_core::VLLM_OOM_DIAGNOSE_COMMAND,
         )
     };
@@ -828,6 +849,7 @@ pub(super) fn simulate_oom_managed_launch(
         child_pid: None,
         log_path: Some(record.log_path),
         manifest_path: Some(record.manifest_path),
+        shared_memory_default: launch_recipe.shared_memory_default,
     })
 }
 
@@ -2398,6 +2420,7 @@ mod tests {
             child_pid: None,
             log_path: None,
             manifest_path: None,
+            shared_memory_default: None,
         };
         let mut no_tick = |_: Duration| panic!("must not probe");
 
@@ -2686,6 +2709,7 @@ mod tests {
             child_pid: None,
             log_path: None,
             manifest_path: None,
+            shared_memory_default: None,
         };
         let Err(error) = finish_wait_on_existing_service(
             &paths,

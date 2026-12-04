@@ -1848,6 +1848,17 @@ total video RAM, or VRAM) and `--tool-call-parser` (for example `hermes`,
 `llama3_json`, or `mistral`, which also turns on automatic tool choice) apply to
 vLLM only. Lower
 the memory fraction when a small model shouldn't reserve most of a large card.
+Without `--gpu-memory-utilization`, vLLM applies its own default, except on an
+APU whose GPU shares system memory (such as Strix Halo), where `rocm serve`
+asks for 0.3 and prints a `note:` saying so. That default is not applied on a
+host with more than one usable GPU (counted after `HIP_VISIBLE_DEVICES` and
+`ROCR_VISIBLE_DEVICES`), nor when the model's catalog recipe already sets
+`--gpu-memory-utilization` (that value is kept), nor when a running server of the
+model was started without it and is reused as it is, provided the rest of its
+recorded options match the request
+([details](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#apus-whose-gpu-shares-system-memory)).
+Pass the flag to choose another value, for example
+`--gpu-memory-utilization 0.8`.
 
 `--require-api-key` makes a loopback endpoint require an API key too, which
 matters when something else republishes the port. A public bind generates a key
@@ -2202,7 +2213,11 @@ it (`--gpu-memory-utilization <fraction greater than 0 and at most 1>` and
 `--gpu <index>`), warning that lowering the reservation will not help if the
 model does not fit, and printing a
 `rocm diagnose --symptom '<your failing line>'` command for the full
-busy-GPU-versus-model-too-large breakdown. A failing line that cannot be placed
+busy-GPU-versus-model-too-large breakdown. That advice follows what the launch
+ran with. It is written for vLLM's own default reservation (about 90% of the
+GPU's memory); for a launch that carried a `--gpu-memory-utilization`, including
+the 0.3 `rocm serve` applies on a GPU that shares system memory, it names that
+fraction, says when `rocm serve` chose it, and points below it instead. A failing line that cannot be placed
 in a shell-quoted argument intact (one containing an apostrophe, for instance)
 is replaced by a canonical vLLM OOM symptom, which reports the same cause.
 

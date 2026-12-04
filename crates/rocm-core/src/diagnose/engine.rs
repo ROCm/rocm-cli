@@ -193,7 +193,7 @@ pub(super) fn check_16_vllm_oom(
         "{} If instead the model genuinely does not fit in this GPU's VRAM, lowering the \
          reservation will not help - use a smaller or quantized model (rocm-cli serves one \
          model on a single GPU; it does not shard a model across GPUs).",
-        crate::VLLM_GPU_MEMORY_UTILIZATION_HINT
+        crate::vllm_oom_hint_without_launch_context()
     );
     let fix = Fix {
         summary,
@@ -205,6 +205,8 @@ pub(super) fn check_16_vllm_oom(
             "# or steer vLLM onto a less-busy device:".to_owned(),
             "rocm serve <model> --gpu-memory-utilization 0.5".to_owned(),
             "rocm serve <model> --gpu <index>".to_owned(),
+            "# (A GPU that shares system memory is already reserved at 0.3 by `rocm serve`:".to_owned(),
+            "# use a smaller value there, or free memory other applications hold.)".to_owned(),
             "# Case 2 -- the model genuinely does not fit: the reservation is not the".to_owned(),
             "# problem; pick a smaller or quantized model (single-GPU serving only).".to_owned(),
         ],
@@ -774,10 +776,13 @@ pub(super) fn check_24_vllm_gpu_memory_fault(
         return zero(ID, TITLE);
     }
     let fix = Fix {
-        summary: "vLLM faulted on the GPU while filling its KV cache. A smaller reservation can avoid it: re-run with --gpu-memory-utilization set well below vLLM's default, which is a workaround, not a fix for the underlying fault.".to_owned(),
+        summary: "vLLM faulted on the GPU while filling its KV cache. A smaller reservation can avoid it: re-run with --gpu-memory-utilization set well below vLLM's default, which is a workaround, not a fix for the underlying fault. `rocm serve` already reserves 0.3 on a GPU that shares system memory when you chose no value, so if the fault happened there, try a smaller fraction or free memory other applications hold.".to_owned(),
         commands: vec![
             "# Reserve a smaller share of GPU memory for the KV cache:".to_owned(),
             "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3".to_owned(),
+            "# `rocm serve` already reserves 0.3 on a GPU that shares system memory, when you".to_owned(),
+            "# chose no value. If the fault persists there, try a smaller fraction:".to_owned(),
+            "rocm serve <model> --engine vllm --gpu-memory-utilization <fraction below 0.3>".to_owned(),
         ],
         fix_id: ID.to_owned(),
         verify: "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3   # re-run and watch for a clean startup".to_owned(),

@@ -5738,6 +5738,79 @@ hardware:
   helper, not the call site, and the four no-GPU scenarios above run where the
   gate opens either way.
 
+## Serve APU Memory Default
+
+On an APU whose GPU shares system memory, `rocm serve` starts vLLM with
+`--gpu-memory-utilization 0.3` when nothing else chose a value, and prints a
+note saying so (see [vllm.md](vllm.md#apus-whose-gpu-shares-system-memory)).
+Whether a running server makes the default unwanted (it is reused as it is) is
+decided under the launch lock, in the same step that chooses between reusing a
+server and spawning one, so the default does not depend on an earlier look at the
+running services. Scenarios in
+[model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature);
+serve-76 to serve-78 and serve-80 to serve-83 read the engine recipe the launch
+recorded, not only the screen, and serve-79 asserts that the running server was
+reused. The test-only `ready` hook of the managed-launch fixture records that
+recipe, and the planted host root stands in for the GPU the mock lane does not
+have. Every one is `@requires-no-gpu` and Linux only, and every one but serve-79
+is also `@requires-oom-fault-injection`: it needs the test-only fault-injection
+build, so selecting one by name on a prebuilt-binary route fails for the wrong
+reason instead of skipping (the hazard is described under
+[Serve OOM Guidance](#serve-oom-guidance), and the e2e README's tag table says what
+each tag resolves to):
+
+- `serve-76` (`@id:serve-apu-vllm-reserves-a-smaller-share`): an APU launch is
+  given 0.3 and the summary says so.
+- `serve-77` (`@id:serve-apu-vllm-keeps-the-users-reservation`): an explicit
+  `--gpu-memory-utilization 0.8` is never replaced.
+- `serve-78` (`@id:serve-discrete-gpu-vllm-keeps-its-own-default`): a discrete
+  GPU keeps vLLM's own reservation.
+- `serve-79` (`@id:serve-apu-reuses-a-server-started-without-the-default`): a
+  running vLLM server started without the default is still reused rather than
+  refused over "different serve options"; the `Then` asserts the "already
+  running" heading whole and that the refusal's wording is absent.
+- `serve-80` (`@id:serve-apu-vllm-reserves-a-smaller-share-when-the-gpu-count-is-unreadable`):
+  the set of usable GPUs is read from the kernel's compute topology under the
+  visibility mask (`rocm_core::usable_amd_gpu_indices`); a `HIP_VISIBLE_DEVICES`
+  that names a GPU by UUID is one that probe cannot interpret, so the set is
+  unknown, which counts as one GPU, and the APU is still given 0.3. Nothing in the
+  scenario asks `amd-smi` anything: the decision is asserted from the recorded
+  recipe and the note, so it fails when the unknown case is treated as "more than
+  one GPU".
+- `serve-81` (`@id:serve-apu-vllm-keeps-its-own-default-beside-a-second-gpu`):
+  two usable GPUs in the topology (the APU and a discrete card) make the APU
+  target unattributable, so no `--gpu-memory-utilization` is passed and no note is
+  printed.
+- `serve-82` (`@id:serve-apu-vllm-reserves-a-smaller-share-when-a-mask-leaves-only-the-apu`):
+  the same two GPUs with `HIP_VISIBLE_DEVICES=0` leave one usable GPU, so 0.3 is
+  applied again. It also keeps serve-81 from passing for the wrong reason: the host
+  still reads as an APU there, and only the mask differs.
+- `serve-83` (`@id:serve-oom-on-the-apu-default-says-it-was-already-limited`): a
+  fabricated launch that runs out of memory on the APU, with the reservation
+  recorded, is advised that `rocm-cli` already limited it to 0.3 and to go below
+  that, and not told vLLM's ~90% default. serve-41 is its other half: on a
+  discrete card the advice still describes vLLM's own default.
+
+serve-41 and serve-72 to serve-74 plant the discrete card of serve-78 as well.
+Their assertions look for the out-of-memory guidance (or the lack of it) in the
+summary, and on an APU host the default-reservation note names the same flag, so
+without the planted card their result would depend on the machine that runs them.
+
+Unit coverage, including the multi-GPU exemption, a catalog recipe's own value
+(kept, in both spellings), the decision made in the launch transaction and the
+hint chosen for what a launch carried:
+
+```bash
+cargo test -p rocm --bin rocm the_apu_default_needs_an_apu_target_and_an_attributable_count
+cargo test -p rocm --bin rocm a_second_usable_gpu_makes_the_apu_target_unattributable
+cargo test -p rocm --bin rocm the_apu_default_reads_the_target_from_the_summary_when_there_is_one
+cargo test -p rocm --bin rocm the_default_never_overrides_a_value_the_user_or_recipe_chose
+cargo test -p rocm --bin rocm launch_recipe
+cargo test -p rocm --bin rocm a_matching_service_that_goes_away_before_the_lock_still_gets_the_default
+cargo test -p rocm-core a_launch_that_carried_a_reservation_is_not_told_about_the_default_it_did_not_run_with
+cargo test -p rocm-engine-vllm an_out_of_memory_launch_that_carried_a_reservation
+```
+
 ## Serve OOM Guidance
 
 The `rocm serve` interactive deployment summary's out-of-memory note is checked
@@ -5847,9 +5920,9 @@ a **prebuilt** `ROCM_CLI_BINARY`: the hook is compiled out there, the
 `@requires-oom-fault-injection` skip no longer applies, and the scenario fails
 for the wrong reason instead of being reported as skipped. Do not select it by
 name on that route, nor any other `@requires-oom-fault-injection` scenario
-(`@id:serve-smoke-failure-summary`, `@id:serve-vllm-extension-load-hint`,
-`@id:serve-vllm-fatal-startup-error-named`, `@id:serve-wait-fatal-startup-error-named` and
-`@id:serve-startup-exit-names-fatal-error` carry the same tag). Note also that `-n` matches the scenario *name*
+(`grep -n requires-oom-fault-injection tests/e2e-cucumber/features/*.feature`
+finds each scenario carrying the tag, along with comments that mention it).
+Note also that `-n` matches the scenario *name*
 (`serve-41 - A launch that runs out of GPU memory ...`), not the `@id:` tag, so
 passing an id to it selects nothing and the run fails with
 `0 scenarios executed` (see [E2E runs that test nothing fail](#e2e-runs-that-test-nothing-fail)).

@@ -53,10 +53,10 @@ const UNRELATED_LIVE_MODEL: &str = "e2e/unrelated-live-model";
 /// [`REUSE_REFUSAL_MODEL`] picked it, so this aliases that constant rather than
 /// repeating the literal.
 const LEMONADE_SERVE_TARGET: &str = REUSE_REFUSAL_MODEL;
-/// Model id for the fabricated-launch scenarios (`@id:serve-oom-launch-memory-guidance`
-/// and `@id:serve-smoke-failure-summary`), kept
-/// distinct from every other e2e serve model so their service records can never
-/// collide with another scenario's.
+/// Model id for the fabricated-launch scenarios: those that serve through a
+/// stand-in engine (one that exits, writes an OOM log, or answers from a mock
+/// server) rather than a real model. Kept distinct from every other e2e serve
+/// model so their service records can never collide with another scenario's.
 const OOM_LAUNCH_MODEL: &str = "e2e/oom-launch-model";
 /// How long to wait for a freshly served model's endpoint to become ready.
 ///
@@ -801,7 +801,12 @@ async fn arm_startup_exit_stand_in(world: &mut E2eWorld) {
 
 #[when("the user serves a model with that engine under a real terminal")]
 async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
-    let mut session = TuiSession::spawn(
+    // No backtrace under the error. CI sets `RUST_BACKTRACE`, and `rocm` prints
+    // `Error: {e:?}`, so the failure is followed by one row per stack frame on a
+    // 24-row screen: the failure's own first row scrolls off by however many
+    // frames the build happens to keep (a frame inlined away or not decides it),
+    // and the assertions below read that row. What they check is the message.
+    let mut session = TuiSession::spawn_with_env(
         world,
         &[
             "serve",
@@ -811,6 +816,7 @@ async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
             "--env-id",
             "e2e-startup-exit",
         ],
+        &[("RUST_BACKTRACE", "0")],
     )
     .unwrap_or_else(|e| panic!("failed to spawn `rocm serve` under a pty: {e}"));
     let code = session
@@ -3753,9 +3759,20 @@ async fn assert_reused_running_service(world: &mut E2eWorld) {
     // Whitespace-insensitive: the heading is rendered onto an 80-column PTY
     // grid, so a soft wrap falling between "already" and "running" would break a
     // literal `contains`.
+    //
+    // The heading is asserted whole, and the refusal absent by name, because a
+    // bare "already running" is in both: the reuse heading
+    // (`serve_summary.rs`'s "Deployment summary (already running)") and the
+    // refusal `service_launch/spawn.rs` raises for a recipe mismatch ("... is
+    // already running for engine ... with different serve options").
+    let flattened = screen_without_whitespace(&screen);
     assert!(
-        screen_without_whitespace(&screen).contains("alreadyrunning"),
+        flattened.contains("Deploymentsummary(alreadyrunning)"),
         "expected the summary to reflect the reused live service:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("differentserveoptions"),
+        "a reused service must not be refused as running with different serve options:\n{screen}"
     );
 }
 
@@ -4309,6 +4326,185 @@ async fn open_summary_against_failing_engine(world: &mut E2eWorld) {
         .await
         .unwrap_or_else(|error| panic!("interactive serve summary failed: {error}"));
     world.tui = Some(session);
+}
+
+/// A managed vLLM launch that becomes ready against a mock engine that answers
+/// every request, so the summary is the healthy one and carries only the notes
+/// the launch itself produced. The `ready` mode of the hook the smoke-failure
+/// scenario arms; its consumer is `e2e_simulate_oom_launch` in
+/// `apps/rocm/src/service_launch/readiness.rs`, spelled out on both sides because
+/// the binary's crate cannot depend on this harness.
+#[given("a managed vLLM launch that becomes ready and whose engine answers")]
+async fn plant_ready_launch_with_answering_engine(world: &mut E2eWorld) {
+    world.mock = Some(MockServer::start(OOM_LAUNCH_MODEL).await);
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_OOM_LAUNCH", "ready".into()));
+}
+
+/// Opens the interactive serve summary against the planted engine, with any
+/// `extra` flags the user typed after the model. The step without extra flags is
+/// the smoke-failure scenario's (`open_summary_against_failing_engine`), which
+/// serves the same model the same way and so works against either engine.
+async fn open_summary_against_answering_engine(world: &mut E2eWorld, extra: &[&str]) {
+    let port = world
+        .mock
+        .as_ref()
+        .expect("no mock engine was started")
+        .port()
+        .to_string();
+    let mut args = vec![
+        "serve",
+        OOM_LAUNCH_MODEL,
+        "--engine",
+        "vllm",
+        "--env-id",
+        "e2e-memory-reservation",
+        "--port",
+        &port,
+    ];
+    args.extend_from_slice(extra);
+    let mut session = TuiSession::spawn(world, &args)
+        .unwrap_or_else(|error| panic!("failed to open interactive serve summary: {error}"));
+    session
+        .wait_for_exit(interactive_summary_timeout())
+        .await
+        .unwrap_or_else(|error| panic!("interactive serve summary failed: {error}"));
+    world.tui = Some(session);
+}
+
+#[when(
+    "the user opens the interactive serve summary against that engine asking for a 0.8 memory reservation"
+)]
+async fn open_summary_asking_for_a_reservation(world: &mut E2eWorld) {
+    open_summary_against_answering_engine(world, &["--gpu-memory-utilization", "0.8"]).await;
+}
+
+/// The `--gpu-memory-utilization` values among the launched service's recorded
+/// engine-recipe flags, in order. What the engine is started with, read from the
+/// record the launch wrote rather than from anything printed.
+fn recorded_memory_reservations(world: &E2eWorld) -> Vec<String> {
+    let record = launched_service_record(world);
+    let Some(recipe) = record["engine_recipe_json"].as_str() else {
+        return Vec::new();
+    };
+    let recipe: serde_json::Value =
+        serde_json::from_str(recipe).expect("the recorded engine recipe is JSON");
+    let flags: Vec<&str> = recipe["required_flags"]
+        .as_array()
+        .map(|flags| flags.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    flags
+        .windows(2)
+        .filter(|pair| pair[0] == "--gpu-memory-utilization")
+        .map(|pair| pair[1].to_owned())
+        .collect()
+}
+
+#[then("the deployment summary says vLLM was given a smaller memory reservation")]
+async fn assert_summary_names_the_default_reservation(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    // Whitespace-free, so a soft-wrapped row cannot split the phrase. The note is
+    // only this line, so a summary that merely contains the flag name elsewhere
+    // would not satisfy it.
+    let screen_text = screen_without_whitespace(&screen);
+    assert!(
+        screen_text.contains("thisGPUsharessystemmemory"),
+        "the summary must say the GPU shares system memory:\n{screen}"
+    );
+    assert!(
+        screen_text.contains("reserving0.3instead(--gpu-memory-utilization0.3)"),
+        "the summary must say which reservation was used:\n{screen}"
+    );
+}
+
+#[then(regex = r"^the launched vLLM server was started with a (\d\.\d) memory reservation$")]
+async fn assert_launch_was_given_reservation(world: &mut E2eWorld, fraction: String) {
+    assert_eq!(
+        recorded_memory_reservations(world),
+        vec![fraction],
+        "the engine must be started with exactly the one reservation the summary names"
+    );
+}
+
+#[then("the launched vLLM server was left on vLLM's own memory reservation")]
+async fn assert_launch_was_left_on_vllm_default(world: &mut E2eWorld) {
+    assert_eq!(
+        recorded_memory_reservations(world),
+        Vec::<String>::new(),
+        "no --gpu-memory-utilization may be passed when no default applies to this host"
+    );
+}
+
+#[then("the out-of-memory advice describes vLLM's own default reservation")]
+async fn assert_oom_advice_describes_the_vllm_default(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    assert!(
+        screen_without_whitespace(&screen).contains("vLLMreserves~90%"),
+        "a launch on vLLM's own default is told what that default is:\n{screen}"
+    );
+    assert_eq!(
+        recorded_memory_reservations(world),
+        Vec::<String>::new(),
+        "this launch carried no reservation, which is what makes that advice true of it"
+    );
+}
+
+#[then(
+    regex = r"^the out-of-memory advice says rocm-cli had already limited the reservation to (\d\.\d)$"
+)]
+async fn assert_oom_advice_says_the_reservation_was_limited(
+    world: &mut E2eWorld,
+    fraction: String,
+) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    assert!(
+        flattened.contains(&format!("rocm-clialreadylimitedvLLMto{fraction}")),
+        "the advice must say what rocm-cli had already done:\n{screen}"
+    );
+    assert!(
+        flattened.contains(&format!("and below {fraction}").replace(' ', "")),
+        "and point below that reservation, not above it:\n{screen}"
+    );
+}
+
+#[then("the out-of-memory advice does not describe vLLM's own default reservation")]
+async fn assert_oom_advice_omits_the_vllm_default(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    assert!(
+        !screen_without_whitespace(&screen).contains("vLLMreserves~90%"),
+        "a launch limited to a smaller reservation was told vLLM's default is ~90%:\n{screen}"
+    );
+}
+
+#[then("the deployment summary does not mention a default memory reservation")]
+async fn assert_summary_has_no_default_reservation_note(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    assert!(
+        !screen_without_whitespace(&screen).contains("sharessystemmemory"),
+        "no default-reservation note may appear when no default was applied:\n{screen}"
+    );
 }
 
 #[then("the deployment summary says the smoke test failed and does not call the service ready")]
