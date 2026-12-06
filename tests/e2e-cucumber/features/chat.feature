@@ -58,8 +58,10 @@ Feature: Chat and endpoint detection
     When the user lists running services
     Then the served model endpoint is listed
 
-  # Runs on every lane: on a GPU host `a model is served in the background` does a
-  # real `rocm serve`, on the no-GPU mock lane it's backed by MockServer. The
+  # Runs on every lane: `a model is served in the background` does a real
+  # `rocm serve` on a GPU host, and is backed by MockServer where
+  # `HostCapability::backs_background_model_with_mock` holds (no GPU, or the
+  # lane's engine not applicable). The
   # assertion (a tools-bearing request is accepted) is engine-agnostic, so no GPU
   # is required — dropping @requires-gpu gives this per-PR mock-lane coverage.
   @id:chat-tool-definitions-accepted
@@ -69,8 +71,8 @@ Feature: Chat and endpoint detection
     When a chat request with tool definitions is sent
     Then the chat response is successful
 
-  # Runs on every lane (see chat-06): real serve on a GPU host, MockServer on
-  # the no-GPU mock lane. Asserts only that a served model returns a non-empty
+  # Runs on every lane (see chat-06): real serve on a GPU host, MockServer where
+  # the background model is mock-backed. Asserts only that a served model returns a non-empty
   # reply, which is engine-agnostic — real generation is covered by the
   # @requires-gpu serve-*-inference scenarios.
   @id:chat-end-to-end-local-model
@@ -150,3 +152,264 @@ Feature: Chat and endpoint detection
     Then the planning assistant was asked exactly once
     And the plan text returned is the one the planning assistant gave
     And the action returned is the one the planning assistant gave
+
+  # A `serve` the planning assistant proposes is held to the same four rules as
+  # one the chat assistant proposes: no CPU device, no public bind, loopback host
+  # only, and managed serving. The CLI does not show an unsafe plan from the
+  # assistant, it falls back to its own plan and says why, and nothing is run.
+  # The message is asserted with the plan shown, which is the behavior it
+  # describes: the assistant's serve names a model the CLI's own plan never
+  # would, so that model must not appear anywhere in the output.
+  @id:chat-planning-assistant-cpu-serve-refused
+  Scenario: chat-13 - A plan that serves on the CPU is refused, not shown
+    Given a local planning assistant that suggests serving a model with "--device cpu --managed"
+    When the user asks the CLI to plan a vague request
+    Then the planning assistant was asked exactly once
+    And the CLI plans the request itself and says the planning assistant's plan "cannot request CPU execution; ROCm GPU execution is required"
+
+  @id:chat-planning-assistant-public-bind-serve-refused
+  Scenario: chat-14 - A plan that binds the server publicly is refused, not shown
+    Given a local planning assistant that suggests serving a model with "--allow-public-bind --managed"
+    When the user asks the CLI to plan a vague request
+    Then the planning assistant was asked exactly once
+    And the CLI plans the request itself and says the planning assistant's plan "cannot request public network binding"
+
+  @id:chat-planning-assistant-non-local-host-serve-refused
+  Scenario: chat-15 - A plan that binds a non-local host is refused, not shown
+    Given a local planning assistant that suggests serving a model with "--host 0.0.0.0 --managed"
+    When the user asks the CLI to plan a vague request
+    Then the planning assistant was asked exactly once
+    And the CLI plans the request itself and says the planning assistant's plan "cannot request non-local host `0.0.0.0`"
+
+  @id:chat-planning-assistant-unmanaged-serve-refused
+  Scenario: chat-16 - A plan that serves in the foreground is refused, not shown
+    Given a local planning assistant that suggests serving a model with "--foreground"
+    When the user asks the CLI to plan a vague request
+    Then the planning assistant was asked exactly once
+    And the CLI plans the request itself and says the planning assistant's plan "must request managed serving with --managed"
+
+  # The approval card is the user's only say over what an assistant tool call
+  # does, so the card and the command its approval runs must be the same one.
+  # A tool call carrying a second set of arguments nested inside the first is
+  # ambiguous about which it means: it is refused before any card is shown,
+  # and the model is told why, instead of showing one command and running the
+  # other.
+  @id:chat-ambiguous-tool-call-refused-before-approval @requires-os:linux
+  Scenario: chat-17 - A tool call carrying two sets of arguments is refused before any approval prompt
+    Given a running managed model answers a request to start a server with a tool call carrying two sets of arguments
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the user asks the managed model to start a model server
+    Then the model is told the tool call was refused
+    And no tool approval prompt is displayed
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # `rocm mcp-call` is how a tool-using client runs a ROCm tool directly. A
+  # client may hand over the tool-call request it was given whole, with the
+  # tool's name beside its arguments; the CLI then runs the tool that request
+  # names, with the arguments inside it.
+  @id:chat-mcp-call-runs-a-whole-tool-call-request
+  Scenario: chat-18 - A whole tool-call request handed to the CLI runs the tool it names
+    When a tool-using client hands the CLI a whole tool-call request to check a path that exists
+    Then the tool reports that path as an existing directory
+
+  # The same refusal as chat-17, on the direct path: a request holding a
+  # second set of arguments nested beside the first is refused rather than
+  # run with either set.
+  @id:chat-mcp-call-refuses-two-sets-of-arguments
+  Scenario: chat-19 - A direct tool request carrying two sets of arguments is refused and runs nothing
+    When a tool-using client asks the CLI to check a path with a second set of arguments nested inside the first
+    Then the CLI refuses the request for its nested arguments
+    And no tool result is printed
+
+  # PR #1041 pointed the chat `model` tool at the curated `rocm model` listing
+  # instead of the 58k-token `--verbose` dump, which was right: the dump was
+  # more than a locally served model's whole context. The deterministic "ROCm
+  # CLI summary" block was gated on a string only the dump printed, so it
+  # silently stopped appearing for model questions — and the curated listing is
+  # grouped by hardware target and names only large models, so on a small GPU
+  # the answer named nothing that fits. The block names the ~4 GiB local
+  # assistant by name, and this drives the real `rocm chat` turn end to end:
+  # the CLI's own fallback runs the model tool, so a regression in either the
+  # tool's renderer or the summary's gate shows up here.
+  @id:chat-model-question-shows-the-rocm-cli-summary
+  Scenario: chat-20 - Asking what models this machine can run shows the deterministic ROCm CLI summary
+    Given a local chat assistant that answers a model question in words
+    When the user asks in one-shot chat which models this machine can run
+    Then the chat shows a ROCm CLI summary naming the low-VRAM local assistant
+
+  # A reply is model output, and model output is not trusted: it may carry
+  # terminal escape sequences that conceal part of a line, retitle the window
+  # or write the clipboard. `rocm chat --prompt` prints the reply to a terminal,
+  # so what reaches it must be what the user sees: the concealed part shown in
+  # plain text, the sequences and their payloads gone, and a sequence left
+  # open costing only the rest of its own line. Runs on mock (no GPU).
+  @id:chat-cli-reply-escapes-stripped
+  Scenario: chat-21 - The chat CLI shows a reply's hidden text instead of passing on its escape sequences
+    Given a local chat assistant whose reply hides part of itself with terminal escape sequences
+    When the user sends a one-shot chat prompt through the CLI
+    Then the CLI output carries no terminal escape sequence
+    And the hidden part of the reply is shown in plain text
+
+  # The command lines the chat prints for the user to approve or paste are
+  # POSIX-quoted, which Windows shells do not read the same way: `cmd.exe`
+  # gives `&` its meaning even inside single quotes. So a value the assistant
+  # chose may not carry one, and the user is told to supply it themselves; the
+  # same folder from the user is theirs to use, and the install preview they
+  # run keeps it as one argument. The pip index fixture and the installed `uv`
+  # are therock-next-15's (an unpinned preview reads the ROCm 10 index, which
+  # needs a `uv` to resolve), so the preview resolves without network or GPU.
+  # Runs on mock (no GPU).
+  @id:chat-assistant-value-unsafe-to-paste-refused
+  Scenario: chat-22 - A folder the chat assistant chose that a Windows shell would split is refused, not offered to paste
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a uv is already installed
+    And a local chat assistant that asks to install ROCm into a folder whose name holds an ampersand
+    When the user asks the chat assistant with ROCm tools a question in one-shot chat
+    Then the CLI refuses the assistant's folder and tells the user to supply it themselves
+    And no command line holding that folder is offered to paste
+    When the user previews that install into the same folder themselves
+    Then the dry-run command line names the folder with an ampersand as a single argument
+
+  # The plan `natural_language_plan` returns for a request the assistant wrote
+  # turns words of that request into the values on its `tool_call:` lines,
+  # which are offered to paste, so the plan is held to the rule chat-22's call
+  # is: a folder with an ampersand in it is refused before the plan is shown.
+  # Planning runs no install, so no pip index is needed. Runs on mock (no GPU).
+  @id:chat-assistant-plan-unsafe-to-paste-refused
+  Scenario: chat-23 - A plan for the chat assistant's request that names a folder a Windows shell would split is refused, not shown
+    Given a local chat assistant that asks for a plan to install ROCm into a folder whose name holds an ampersand
+    When the user asks the chat assistant with ROCm tools a question in one-shot chat
+    Then the CLI refuses the plan for the assistant's request
+    And no command line holding that folder is offered to paste
+
+  # What the user is told when their turn does not fit the window the model was
+  # served with. The transcript used to show the provider's raw refusal -- a
+  # status line, an error type and two token counts -- which says nothing about
+  # what happened or what to do next. The window is often the engine's own
+  # small default, and the assistant's built-in instructions and tool
+  # definitions fill it before any tool result is added, so the replacement
+  # names both causes and blames neither.
+  #
+  # The unit tests beside that sentence fabricate the provider's body, so
+  # nothing held the Chat tab to actually reaching the rewrite against an
+  # endpoint that returns one; the whole rewrite could be bypassed with every
+  # test still green. This drives the real TUI against a mock endpoint that
+  # refuses the way a llama.cpp-backed server does.
+  @id:chat-context-overflow-is-explained-in-plain-language @requires-os:linux
+  Scenario: chat-24 - A request larger than the model's context window is explained in plain language
+    Given a running managed model that refuses a request larger than its context window
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the user sends a message to the managed model
+    Then the user is told the request is larger than the model's context window and what counts toward it
+    And none of the provider's wire detail is shown
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # A Lemonade server lists every model downloaded on the host, not the one it
+  # has loaded, so the first id on `/v1/models` is whichever sorts first on disk.
+  # Asking for that one makes Lemonade evict the served model and load it
+  # instead, at whatever context window it picks for itself — on a host whose
+  # memory it cannot read, 4096 tokens, which is smaller than the Chat tab's own
+  # opening prompt. The window `rocm serve` sized is then gone and the first turn
+  # fails.
+  #
+  # The unit tests beside the picker drive it directly, so nothing held the real
+  # TUI to putting the served model's id on the wire. This asserts on the body
+  # the endpoint actually received.
+  @id:chat-talks-to-the-served-model-not-the-first-listed @requires-os:linux
+  Scenario: chat-25 - The chat talks to the served model, not the first one the server lists
+    Given a running managed model whose server lists another model first
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the user sends a message to the managed model
+    Then the chat request names the model the service was launched with
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # `rocm chat --provider local` without `--model` answers only through the
+  # built-in assistant, so a ready server serving another model used to be
+  # reported as "no local assistant is running" and the command exited 0 with
+  # nothing sent. Now the CLI fails, says a server is running, lists each ready
+  # server by the name `--model` accepts and prints the command that uses it.
+  # The scenario asserts the message together with the state it describes: the
+  # served model received no request. Runs on mock (no GPU).
+  @id:chat-local-ready-other-server-is-named
+  Scenario: chat-26 - A ready server that is not the built-in assistant is named, with the command that uses it
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt through the CLI without naming a model
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says a local server is running and prints the chat command naming that model
+    And the served model never received the prompt
+    When the user runs the chat command the CLI printed
+    Then the CLI prints the assistant's reply
+    And the served model received the prompt
+
+  # With no server at all the guidance to start one stays, but the command now
+  # fails like any other that could not do what was asked, with the message on
+  # stderr. Runs on mock (no GPU).
+  @id:chat-local-no-server-fails
+  Scenario: chat-27 - With no local server running the chat CLI fails and says no local assistant is running
+    When the user sends a one-shot chat prompt through the CLI without naming a model
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says on stderr that no local assistant is running yet
+
+  # `--tools` always talks to the built-in assistant, so the command offered for
+  # the ready server cannot keep it; the message says why rather than dropping
+  # the flag silently. Runs on mock (no GPU).
+  @id:chat-local-ready-other-server-with-tools
+  Scenario: chat-28 - With ROCm tools and a ready server that is not the built-in assistant, the advice drops --tools and says why
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt with ROCm tools through the CLI without naming a model
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI offers a chat command for that model without --tools and says why
+    And the served model never received the prompt
+
+  # A `--model` no ready server serves used to read as a missing server too.
+  # The error now lists what is ready. Runs on mock (no GPU).
+  @id:chat-local-unserved-model-lists-ready-servers
+  Scenario: chat-29 - Naming a model no ready server serves lists the servers that are ready
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt through the CLI naming a model no server serves
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says no ready server serves that model and lists the ready one
+    And the served model never received the prompt
+
+  # `--tools` uses the built-in assistant even when `--model` names a ready
+  # server, so the request fails; the message must say so rather than tell a
+  # user who passed `--model` that they passed none. Runs on mock (no GPU).
+  @id:chat-local-tools-ignores-a-ready-model
+  Scenario: chat-30 - With ROCm tools and --model naming a ready server, the advice says --tools uses only the built-in assistant
+    Given a model is being served
+    And the model is registered with the CLI
+    When the user sends a one-shot chat prompt with ROCm tools through the CLI naming the served model
+    Then the CLI fails and nothing is printed to standard output
+    And the CLI says --tools uses only the built-in assistant, not that no model was given
+    And the CLI offers a chat command for that model without --tools and says why
+    And the served model never received the prompt
+
+  # The model name was only ever on the consent gate, which is gone the moment
+  # the user accepts it — from then on the panel said just "Chat". With
+  # `/detect` and `/provider` both able to swap the backend mid-session, a user
+  # had no way to tell which model answered.
+  #
+  # The unit tests beside the title build its text directly, so nothing held the
+  # real TUI to putting that text on screen once a live backend was attached.
+  # This drives the real terminal and reads the name off the rendered panel.
+  @id:chat-names-the-connected-model @requires-os:linux
+  Scenario: chat-31 - The chat names the model it is connected to
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat names the model that is answering
+    When the user quits interactive chat
+    Then interactive chat exits successfully

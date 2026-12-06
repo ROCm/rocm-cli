@@ -6,9 +6,7 @@
 //! their output, and the assembly of one inventory from several sources.
 
 #[cfg(windows)]
-use super::capture::{
-    OPTIONAL_COMMAND_TIMEOUT, capture_optional_command, capture_optional_command_with_timeout,
-};
+use super::capture::{capture_optional_command, capture_optional_command_with_timeout};
 use super::os_facts::{bytes_text_to_gib, normalize_cpu_model};
 use crate::gfx_target::{
     amd_pci_device_id_from_pnp_id, gfx_target_from_amd_marketing_name,
@@ -20,12 +18,20 @@ use std::time::Duration;
 
 pub(super) const WINDOWS_INVENTORY_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What the system query (CPU model and RAM) is allowed: the same 5 s every
+/// other inventory query gets, for the summary's inventory and the
+/// examination's CPU read alike. It was the 1.5 s of an optional command in
+/// the summary and 8 s in the examination's own CPU query. One limit sits
+/// between the two: a CIM query on a PowerShell that has not started yet can
+/// outlast 1.5 s, so the summary's read waits longer than it did, and the
+/// examination's gives up 3 s sooner.
+const WINDOWS_SYSTEM_INVENTORY_TIMEOUT: Duration = WINDOWS_INVENTORY_QUERY_TIMEOUT;
+
 pub(super) const WINDOWS_VIDEO_CONTROLLER_INVENTORY_SCRIPT: &str = r#"$gpus = Get-CimInstance -ClassName Win32_VideoController -Property Name,DriverVersion,DriverDate,PNPDeviceID,AdapterCompatibility | Where-Object { $_.PNPDeviceID -match 'VEN_1002' -or $_.AdapterCompatibility -match 'AMD|Advanced Micro Devices' -or $_.Name -match 'AMD|Radeon|Instinct' }; foreach ($gpu in $gpus) { $date = ''; if ($gpu.DriverDate) { $date = $gpu.DriverDate.ToUniversalTime().ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) }; "GPU`t$($gpu.Name)`t$($gpu.DriverVersion)`t$($gpu.PNPDeviceID)`t$date" }"#;
 
 #[cfg(windows)]
 pub(super) const WINDOWS_PNP_ENTITY_INVENTORY_SCRIPT: &str = r#"$displayGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'; $gpus = Get-CimInstance -ClassName Win32_PnPEntity -Property Name,DeviceID,PNPClass,ClassGuid,Manufacturer | Where-Object { (($_.PNPClass -eq 'Display' -or $_.ClassGuid -eq $displayGuid) -and ($_.DeviceID -match 'VEN_1002' -or $_.Name -match 'AMD|Radeon|Instinct|Graphics' -or $_.Manufacturer -match 'AMD|Advanced Micro Devices')) -or ($_.DeviceID -match 'PCI\\VEN_1002' -and $_.Name -match 'Radeon|Instinct|Graphics') }; foreach ($gpu in $gpus) { "GPU`t$($gpu.Name)`t`t$($gpu.DeviceID)" }"#;
 
-#[cfg(windows)]
 const WINDOWS_SYSTEM_INVENTORY_SCRIPT: &str = r#"$cpu = Get-CimInstance -ClassName Win32_Processor -Property Name | Select-Object -First 1 -ExpandProperty Name; if ($cpu) { "CPU`t$cpu" }; $ram = Get-CimInstance -ClassName Win32_ComputerSystem -Property TotalPhysicalMemory | Select-Object -First 1 -ExpandProperty TotalPhysicalMemory; if ($ram) { "RAM`t$ram" }"#;
 
 #[cfg(windows)]
@@ -132,6 +138,25 @@ impl WindowsExamineInventory {
                 self.displays.push(display);
             }
         }
+    }
+
+    /// How many listed rows are AMD GPUs, by the stricter test the driver and
+    /// GPU-name picks use (`preferred_amd_display`), not the loose name match
+    /// `pnputil`'s rows are filtered with. The CIM sources do not filter by
+    /// vendor, so the rows also hold devices like "AMD Bluetooth Capture Audio
+    /// Device" and "Intel(R) UHD Graphics". A row counts only with an AMD PCI
+    /// device id (`PCI\VEN_1002`) or a marketing name `rocm examine` recognizes.
+    pub(crate) fn amd_display_count(&self) -> usize {
+        self.displays
+            .iter()
+            .filter(|display| {
+                display
+                    .pnp_device_id
+                    .as_deref()
+                    .is_some_and(|id| id.to_ascii_uppercase().starts_with("PCI\\VEN_1002"))
+                    || gfx_target_from_amd_marketing_name(&display.name).is_some()
+            })
+            .count()
     }
 
     pub(super) fn amd_display_driver_detail(&self) -> Option<String> {
@@ -299,6 +324,11 @@ impl InventoryScope {
         system: true,
         driver_facts: true,
     };
+    /// `rocm serve --gpu <index>`, which only counts the AMD adapters.
+    const DISPLAYS_ONLY: Self = Self {
+        system: false,
+        driver_facts: false,
+    };
     /// `rocm diagnose`, which needs the driver but not the CPU or RAM.
     pub(super) const DRIVER_ONLY: Self = Self {
         system: false,
@@ -396,6 +426,23 @@ pub(super) fn detect_windows_examine_inventory_with_driver_facts() -> Option<Win
     assemble_windows_inventory(&mut LiveWindowsInventorySources, InventoryScope::SUMMARY)
 }
 
+/// How many AMD display adapters the Windows inventory lists, for
+/// `rocm serve --gpu <index>`. Asks only `pnputil` and, when it lists none, the
+/// CIM queries: no CPU, RAM or driver fact the index check never reads. `None`
+/// when no source answered or none listed an AMD adapter, since that does not
+/// prove the host has no GPU.
+#[cfg(windows)]
+pub(super) fn detect_windows_amd_display_count() -> Option<usize> {
+    if !runtime_is_windows() {
+        return None;
+    }
+    let inventory = assemble_windows_inventory(
+        &mut LiveWindowsInventorySources,
+        InventoryScope::DISPLAYS_ONLY,
+    )?;
+    Some(inventory.amd_display_count()).filter(|&count| count > 0)
+}
+
 /// The inventory for a caller that needs the display driver but not the CPU
 /// or RAM.
 #[cfg(windows)]
@@ -465,6 +512,13 @@ fn detect_windows_system_inventory_from_cim() -> Option<WindowsExamineInventory>
     if !runtime_is_windows() {
         return None;
     }
+    windows_system_inventory_with(run_windows_system_query)
+}
+
+/// Run the system query's `script` under PowerShell for at most `timeout`, and
+/// answer with its stdout, or `None` when it could not run, failed or timed out.
+#[cfg(windows)]
+pub(crate) fn run_windows_system_query(script: &str, timeout: Duration) -> Option<String> {
     capture_optional_command_with_timeout(
         "powershell",
         &[
@@ -472,9 +526,29 @@ fn detect_windows_system_inventory_from_cim() -> Option<WindowsExamineInventory>
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            WINDOWS_SYSTEM_INVENTORY_SCRIPT,
+            script,
         ],
-        OPTIONAL_COMMAND_TIMEOUT,
+        timeout,
+    )
+}
+
+/// Off Windows there is no PowerShell to run the system query.
+#[cfg(not(windows))]
+pub(crate) const fn run_windows_system_query(_script: &str, _timeout: Duration) -> Option<String> {
+    None
+}
+
+/// The system inventory (CPU model and installed RAM) from one query, with the
+/// query injected so a test on any host can drive it. `query` is handed the
+/// script and the time [`WINDOWS_SYSTEM_INVENTORY_TIMEOUT`] allows it, and
+/// answers with what the script printed, or `None` when it could not run,
+/// failed or timed out.
+pub(super) fn windows_system_inventory_with(
+    query: impl FnOnce(&str, Duration) -> Option<String>,
+) -> Option<WindowsExamineInventory> {
+    query(
+        WINDOWS_SYSTEM_INVENTORY_SCRIPT,
+        WINDOWS_SYSTEM_INVENTORY_TIMEOUT,
     )
     .map(|output| parse_windows_examine_inventory(&output))
 }
@@ -611,6 +685,19 @@ pub(super) fn parse_windows_pnputil_display_inventory(text: &str) -> WindowsExam
     inventory
 }
 
+/// Whether a Windows display adapter is AMD: an AMD PCI vendor id, or "AMD",
+/// "Radeon" or "Instinct" as a word of its name.
+#[cfg(any(windows, test))]
+fn is_amd_windows_display(name: &str, pnp_device_id: Option<&str>) -> bool {
+    let has_amd_id =
+        pnp_device_id.is_some_and(|value| value.to_ascii_uppercase().contains("VEN_1002"));
+    let has_amd_name = name
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .any(|token| matches!(token, "amd" | "radeon" | "instinct"));
+    has_amd_id || has_amd_name
+}
+
 #[cfg(any(windows, test))]
 fn push_windows_pnputil_display(
     inventory: &mut WindowsExamineInventory,
@@ -621,14 +708,7 @@ fn push_windows_pnputil_display(
     let pnp = instance_id.take();
     let display_name = name.take().unwrap_or_default();
     let driver = driver_version.take();
-    let has_amd_id = pnp
-        .as_deref()
-        .is_some_and(|value| value.to_ascii_uppercase().contains("VEN_1002"));
-    let has_amd_name = display_name
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .any(|token| matches!(token, "amd" | "radeon" | "instinct"));
-    if !has_amd_id && !has_amd_name {
+    if !is_amd_windows_display(&display_name, pnp.as_deref()) {
         return;
     }
     inventory.displays.push(WindowsDisplayAdapter {
@@ -830,6 +910,49 @@ Class Name:                Display
     }
 
     #[test]
+    fn the_gpu_index_check_counts_amd_adapters_from_the_cheapest_source() {
+        // ROCMAI-824: `rocm serve --gpu <index>` on Windows. `pnputil` lists the
+        // adapter, so no PowerShell query starts for a CPU, RAM or driver fact
+        // the index check never reads.
+        let mut sources = pnputil_host();
+        let inventory = assemble_windows_inventory(&mut sources, InventoryScope::DISPLAYS_ONLY)
+            .expect("an inventory");
+        assert_eq!(sources.calls, vec!["pnputil"]);
+        assert_eq!(inventory.amd_display_count(), 1);
+    }
+
+    #[test]
+    fn the_gpu_index_check_does_not_count_an_amd_named_non_gpu_device() {
+        // The CIM rows are not vendor-filtered: this is the noisy fixture
+        // `windows_examine_inventory_prefers_real_gpu_over_noisy_amd_pnp_entries`
+        // reads, where an "AMD" audio device and driver entry sit beside the
+        // one real GPU. Only the GPU may count, or `--gpu 1` would pass.
+        let inventory = parse_windows_examine_inventory(
+            "GPU\tAMD Bluetooth Capture Audio Device\t\t{2101C4C0-2C15-4035-A0D0-EEC3C2277B11}\\CAPTURE&CP_111215637\nGPU\tAMD-OpenGL User Mode Driver\t\tSWD\\DRIVERENUM\\AMDOGL&5&BAA66E4&0\nGPU\tAMD Radeon 780M Graphics\t\tPCI\\VEN_1002&DEV_1900&SUBSYS_50EE17AA&REV_D0\\4&EB5E2B6&0&0041\n",
+        );
+        assert_eq!(inventory.displays.len(), 3);
+        assert_eq!(inventory.amd_display_count(), 1);
+    }
+
+    #[test]
+    fn the_gpu_index_check_does_not_count_another_vendors_adapter() {
+        // The Plug and Play fallback matches any display device named
+        // "...Graphics", so an Intel iGPU can reach the inventory beside the
+        // AMD one. Counting it would let `--gpu 1` through on a one-AMD-GPU host.
+        let mut sources = CountingSources {
+            pnp_entity: Some(
+                "GPU\tAMD Radeon(TM) 8060S Graphics\t\tPCI\\VEN_1002&DEV_1586\n\
+                 GPU\tIntel(R) UHD Graphics\t\tPCI\\VEN_8086&DEV_9A49\n",
+            ),
+            ..CountingSources::default()
+        };
+        let inventory = assemble_windows_inventory(&mut sources, InventoryScope::DISPLAYS_ONLY)
+            .expect("an inventory");
+        assert_eq!(inventory.displays.len(), 2);
+        assert_eq!(inventory.amd_display_count(), 1);
+    }
+
+    #[test]
     fn the_diagnose_path_gets_the_driver_without_the_cpu_and_ram_query() {
         let mut sources = pnputil_host();
         let inventory = assemble_windows_inventory(&mut sources, InventoryScope::DRIVER_ONLY)
@@ -883,6 +1006,33 @@ Class Name:                Display
         assert_eq!(
             info.date.map(|d| d.to_string()).as_deref(),
             Some("2026-05-02")
+        );
+    }
+
+    #[test]
+    fn the_windows_display_count_counts_amd_adapters_only() {
+        let inventory = WindowsExamineInventory {
+            cpu_model: None,
+            system_ram_gib: None,
+            displays: vec![
+                WindowsDisplayAdapter {
+                    name: "Intel(R) UHD Graphics".to_owned(),
+                    driver_version: None,
+                    driver_date: None,
+                    pnp_device_id: Some("PCI\\VEN_8086&DEV_9A49".to_owned()),
+                },
+                WindowsDisplayAdapter {
+                    name: "AMD Radeon(TM) Graphics".to_owned(),
+                    driver_version: None,
+                    driver_date: None,
+                    pnp_device_id: Some("PCI\\VEN_1002&DEV_15BF".to_owned()),
+                },
+            ],
+        };
+        assert_eq!(inventory.amd_display_count(), 1);
+        assert_eq!(
+            inventory.amd_display_name(),
+            Some("AMD Radeon(TM) Graphics".to_owned())
         );
     }
 }

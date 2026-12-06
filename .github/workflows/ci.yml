@@ -77,17 +77,22 @@ env:
 # prompt, legible failure. Raise a value if a job legitimately grows into it.
 jobs:
   # Decide which file categories a change touches so unaffected jobs can skip
-  # their expensive work. Filtering runs ONLY on pull_request; on push and in the
-  # merge queue every category is forced true, so post-merge `main` and queued
-  # PRs always run the full suite. That keeps the skip from ever starving a
-  # required check in the merge queue (a never-produced required check stalls the
-  # queue forever — see the `commit-signatures` note below). Each path-filter
-  # output folds in `.github/workflows/**`, so any change to CI itself triggers a
-  # full run; the `windows` output is not a path filter, but it is true on every
-  # event except a manual dispatch that did not ask for binaries, so a change to CI
-  # always runs the Windows jobs too.
+  # their expensive work. The categories and their path globs live in the
+  # shared .github/actions/classify-changes action, which e2e-selfhosted.yml's
+  # `changes` job uses too. Filtering narrows ONLY a pull_request run; on push
+  # and in the merge queue every category is forced true, so post-merge `main`
+  # and queued PRs always run the full suite. That keeps the skip from ever
+  # starving a required check in the merge queue (a never-produced required
+  # check stalls the queue forever — see the `commit-signatures` note below). A
+  # pull request that changes a file no category names, and that the action's
+  # `inert` list (files no gated job reads) does not name either, is forced to
+  # the full suite too, with a notice naming the file. Every path category includes
+  # `.github/workflows/**` and `.github/actions/**`, so any change to CI itself
+  # triggers a full run; the `windows` output is not a path filter, but it is
+  # true on every event except a manual dispatch that did not ask for binaries,
+  # so a change to CI always runs the Windows jobs too.
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: path filter only, nothing here depends on the image
     timeout-minutes: 20
     # paths-filter reads the PR's changed-file list from the API on
     # pull_request events; that needs pull-requests:read on top of the
@@ -97,156 +102,29 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      # `<filter> || <fallback>`: the filter result on PRs (empty string when the
-      # filter step is skipped off-PR), otherwise the forced 'true'.
-      rust: ${{ steps.filter.outputs.rust || steps.all.outputs.forced }}
-      heavy: ${{ steps.filter.outputs.heavy || steps.all.outputs.forced }}
-      lint: ${{ steps.filter.outputs.lint || steps.all.outputs.forced }}
-      tpn: ${{ steps.filter.outputs.tpn || steps.all.outputs.forced }}
-      docs: ${{ steps.filter.outputs.docs || steps.all.outputs.forced }}
-      skills: ${{ steps.filter.outputs.skills || steps.all.outputs.forced }}
+      # Each is the string 'true' or 'false' (see the action's outputs).
+      # Compared with `== 'true'`, never `||`-chained: the string 'false' is
+      # truthy in an expression.
+      rust: ${{ steps.classify.outputs.rust == 'true' }}
+      heavy: ${{ steps.classify.outputs.heavy == 'true' }}
+      lint: ${{ steps.classify.outputs.lint == 'true' }}
+      tpn: ${{ steps.classify.outputs.tpn == 'true' }}
+      docs: ${{ steps.classify.outputs.docs == 'true' }}
+      skills: ${{ steps.classify.outputs.skills == 'true' }}
       # Whether the Windows jobs run at all: every event except a manual dispatch
       # that did not ask for PR-style binaries. Both Windows work jobs gate on this
       # and the `windows-build-and-test` aggregator derives its expected skip from
       # it, so "skipped on purpose" has one spelling and cannot drift between them.
       windows: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.build_binaries == 'true' }}
     steps:
+      # The local action below is read from the checked-out workspace.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Filter changed paths (pull requests only)
-        id: filter
-        if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
-          filters: |
-            # Rust-only checks (fmt, clippy, coverage).
-            rust:
-              - '**/*.rs'
-              - '**/Cargo.toml'
-              - 'Cargo.lock'
-              # `cargo xtask eval-fixtures --check` compares these recordings with
-              # what the compiled catalog says, and `cargo test -p xtask` runs the
-              # eval hook's own tests. A hand edit to a recording, to the hook, to
-              # its tests or to the dataset must run them, though no *.rs file moved.
-              - 'skills/rocm-doctor/evals/**'
-              # The examination every replayed diagnosis runs over: an edit to it
-              # changes what `eval-fixtures --check` expects.
-              - 'tests/remote-ssh/examination.json'
-              - 'rust-toolchain*'
-              # clippy runs `cargo xtask manifest --check` against this file;
-              # pinned_tool_versions_match_across_docs_and_workflows (xtask)
-              # also reads its cargo-about pin.
-              - 'MANIFEST.md'
-              # The committed per-crate coverage floors. Listed so that lowering
-              # a floor re-runs the gate that floor controls, instead of being
-              # the one edit the coverage job never sees.
-              - 'coverage-floors.toml'
-              # rocm-deps compiles the pins into constants, so a pin change is a
-              # source change even though no *.rs file moved.
-              - 'runtime-deps.toml'
-              # pinned_tool_versions_match_across_docs_and_workflows (xtask) reads
-              # this file's hawkeye/cargo-about pins. This entry only gates
-              # whether the rust-flagged jobs run at all; `cargo xtask affected`
-              # treats Markdown as ignorable by default and would otherwise skip
-              # the `Test (nextest)` step for a pin-only edit here (the coverage
-              # job isn't affected-narrowed, so it alone would still catch a
-              # drift, but invisibly). CONTRIBUTING.md is listed in
-              # `forces_full_workspace` (xtask/src/affected.rs) for the same
-              # reason MANIFEST.md already is, so nextest runs too.
-              - 'CONTRIBUTING.md'
-              # hardware_testing_docs_cover_all_self_hosted_platforms (xtask)
-              # reads this file and the one below it; same
-              # `Selection::Empty`/invisible-coverage gap as CONTRIBUTING.md
-              # above, so both are in `forces_full_workspace` too and need the
-              # same rust-filter entry. tests/e2e-cucumber/README.md also
-              # matches `heavy` below, so the Windows lane's full workspace
-              # run backstops this entry on its own; it's listed here anyway
-              # so the Linux `test` job (which is `rust`-gated, not
-              # `heavy`-gated) doesn't silently skip the test that reads it.
-              - 'docs/ci-hardware-testing.md'
-              - 'tests/e2e-cucumber/README.md'
-              # license_headers_hook_has_no_file_type_filter (xtask) reads this
-              # file's license-headers hook config; an edit here that reopens the
-              # file-type-filter gap must still run that test on the PR.
-              - '.pre-commit-config.yaml'
-              - '.github/workflows/**'
-            # build-and-test runs cargo AND the python/shell smoke steps plus the
-            # install-lifecycle E2E (`cargo xtask package` + the real installer),
-            # so it depends on the Rust set, the packaging xtask, the lifecycle
-            # feature/steps, and the installer inputs.
-            heavy:
-              - '**/*.rs'
-              - '**/Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain*'
-              - 'runtime-deps.toml'
-              - 'scripts/**'
-              - 'xtask/**'
-              - 'engines/**'
-              - '**/*.py'
-              - '**/*.sh'
-              - '**/*.ps1'
-              - '**/*.feature'
-              - 'tests/e2e-cucumber/**'
-              # The containerised control-channel lane; its Dockerfile matches
-              # none of the extension globs above.
-              - 'tests/remote-ssh/**'
-              # skills/rocm-doctor/reference.md is an e2e FIXTURE: the
-              # rocm_doctor_skill.feature scenarios parse its catalog table and
-              # compare it to `rocm fix`. A skill-only edit must therefore run
-              # the E2E job, which gates on `heavy`.
-              - 'skills/**'
-              - 'install*'
-              # Pinned-key consistency compares docs/keys/* against the installers,
-              # so a canonical-key-only change must trigger the heavy job that runs
-              # `cargo xtask verify-pinned-keys`.
-              - 'docs/keys/**'
-              - '.github/workflows/**'
-            # THIRD_PARTY_NOTICES.txt staleness gate: anything that changes the
-            # dependency tree, the cargo-about config/template, the generator, or
-            # the generated file itself.
-            tpn:
-              - 'Cargo.lock'
-              - '**/Cargo.toml'
-              - 'about.toml'
-              - 'about.hbs'
-              - 'THIRD_PARTY_NOTICES.txt'
-              - 'xtask/**'
-              - '.github/workflows/**'
-            # Python / Shell / PowerShell lint job.
-            lint:
-              - 'scripts/**'
-              - 'engines/**'
-              - '**/*.py'
-              - '**/*.sh'
-              - '**/*.ps1'
-              - 'ruff.toml'
-              - 'PSScriptAnalyzerSettings.psd1'
-              - '.github/workflows/**'
-            # Sphinx docs site: the doc sources themselves, plus README.md,
-            # CONTRIBUTING.md, docs/vllm.md and docs/wsl.md, which pages
-            # single-source via MyST `{include}` directives, plus the build
-            # config/toolchain pins.
-            docs:
-              - 'docs/rocm-docs/**'
-              - 'README.md'
-              - 'CONTRIBUTING.md'
-              - 'docs/vllm.md'
-              - 'docs/wsl.md'
-              - '.readthedocs.yaml'
-              - '.github/workflows/**'
+          persist-credentials: false
 
-            # Published Agent Skills, graded by skillscope. The dataset and the
-            # skill's prose are one unit — a prompt can stop matching because the
-            # description changed — so any edit under skills/ re-runs the check.
-            skills:
-              - 'skills/**'
-              - '.github/workflows/**'
-
-      - name: Force full run off pull requests
-        id: all
-        if: github.event_name != 'pull_request'
-        run: echo "forced=true" >> "$GITHUB_OUTPUT"
+      - name: Classify changed paths
+        id: classify
+        uses: ./.github/actions/classify-changes
 
   # Advisory nudge: if a PR references a bug that still has an expected-failure
   # (xfail) row in expectations.toml, remind the author to clear it. Otherwise a
@@ -255,7 +133,7 @@ jobs:
   # advisory only, and deliberately NOT a required check.
   xfail-hint:
     name: Stale xfail hint (advisory)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: advisory text check, nothing here depends on the image
     timeout-minutes: 20
     if: github.event_name == 'pull_request'
     steps:
@@ -263,6 +141,7 @@ jobs:
         with:
           # Need the PR range to read its commit messages.
           fetch-depth: 0
+          persist-credentials: false
       - name: Warn on referenced bugs that still have xfail rows
         # Title/body are passed via env (never interpolated into the shell) so a
         # crafted PR description can't inject commands.
@@ -279,7 +158,15 @@ jobs:
             --commits-file /tmp/pr-commits.txt >> "$GITHUB_STEP_SUMMARY"
 
   build-and-test:
-    runs-on: ubuntu-latest
+    # Runs on both Ubuntu LTS images. The 24.04 leg keeps the bare name,
+    # which is what branch protection requires; the 26.04 leg reports as
+    # "build-and-test (ubuntu-26.04)".
+    name: ${{ matrix.os == 'ubuntu-24.04' && 'build-and-test' || format('build-and-test ({0})', matrix.os) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     # sccache caches each rustc invocation (keyed by source + deps + flags) in an
     # Azure blob container, so unchanged workspace crates are restored instead of
@@ -325,15 +212,28 @@ jobs:
       SCCACHE_AZURE_BLOB_CONTAINER: cache
       # Namespaced so the Linux and Windows lanes cannot collide, and so the
       # container stays legible if it is ever shared with another consumer.
-      SCCACHE_AZURE_KEY_PREFIX: rocm-cli/build-and-test
+      # Per image too: sccache keys on the compiler binary, which is the same
+      # rustup download on every image, so a proc macro linked against one
+      # Ubuntu release's glibc would otherwise be served to the other.
+      SCCACHE_AZURE_KEY_PREFIX: rocm-cli/build-and-test/${{ matrix.os }}
       SCCACHE_AZURE_RW_MODE: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && 'READ_WRITE' || 'READ_ONLY' }}
-    # Don't spend a Linux build/test cycle until the cheap lint gate is green.
-    needs: [changes, clippy, prek]
+    # Waits for `prek`, the cheap hygiene gate (no compile), but deliberately not
+    # for `clippy`: clippy compiles the workspace, which takes minutes where prek
+    # takes seconds, and this job heads the critical path (build, then E2E), so
+    # waiting for it delayed the whole run behind a check that rarely fails. The
+    # two run in parallel instead. That is acceptable because `clippy` stays a required
+    # check, so a lint failure still blocks the merge; what a clippy-red run loses
+    # is only the early skip of this job, which spends its runner time before the
+    # failure is known. The E2E job does wait for `clippy` and skips its scenarios
+    # when lint is red (see its gate step), so that cost stops here.
+    needs: [changes, prek]
     # A manual E2E dispatch skips this heavy job for a fast loop; the E2E jobs
     # tolerate a skipped build-and-test in their own `if:` guards.
     if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install native build deps
         if: needs.changes.outputs.heavy == 'true'
@@ -408,8 +308,12 @@ jobs:
             disable
           fi
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         if: needs.changes.outputs.heavy == 'true'
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ${{ matrix.os }}
 
       # Build the runtime binaries the smoke + acceptance steps below need (every
       # engine binary; smoke hard-fails on a missing one). Unit/integration tests
@@ -434,7 +338,7 @@ jobs:
 
       - name: Local no-fallback smoke
         if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/smoke_local.py --skip-build
+        run: cargo xtask smoke --skip-build
 
       - name: Acceptance harness self-tests
         if: needs.changes.outputs.heavy == 'true'
@@ -467,9 +371,35 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         run: python scripts/release_readiness.py --self-test
 
+      - name: Wheel builder self-test
+        if: needs.changes.outputs.heavy == 'true'
+        run: python scripts/build_wheel.py --self-test
+
+      - name: Nightly canary self-test
+        if: needs.changes.outputs.heavy == 'true'
+        run: python scripts/nightly_canary.py --self-test
+
+      - name: Issue triage self-test
+        if: needs.changes.outputs.heavy == 'true'
+        run: python scripts/triage_issue.py --self-test
+
       - name: Pinned key consistency check
         if: needs.changes.outputs.heavy == 'true'
         run: cargo xtask verify-pinned-keys
+
+      # Hermetic: a signed local bundle and a stub `rocm`, no network and no
+      # GPU, so a fish-profile regression fails in this fast step instead of
+      # only inside a full release install.
+      - name: Installer fish profile checks
+        if: needs.changes.outputs.heavy == 'true'
+        run: sh tests/install-sh/run.sh
+
+      # Hermetic: a stub `gh` serves a local bundle, so the `pr-<number>`
+      # channel's choice of CI run, its checksum-only trust and its refusals
+      # are checked without GitHub access.
+      - name: Installer PR channel checks
+        if: needs.changes.outputs.heavy == 'true'
+        run: sh tests/install-sh/pr_channel.sh
 
       - name: Acceptance install lifecycle
         if: needs.changes.outputs.heavy == 'true'
@@ -482,17 +412,22 @@ jobs:
 
   # Fine-grained test selection (the second half of smarter CI; the path-based
   # job skip is the `changes` job above). Runs cargo's unit + integration tests
-  # for only the crates a change can reach — the changed crates plus their
-  # transitive dependents, computed by `cargo xtask affected` from the workspace
+  # for only the crates a change can reach — the changed crates, the crates
+  # whose tests read a changed file from outside their own directory (any Rust
+  # file adds xtask; README.md, docs/ and skills/ add rocm and xtask; see
+  # CROSS_CRATE_READS in xtask/src/cross_crate_reads.rs), plus their transitive
+  # dependents, computed by `cargo xtask affected` from the workspace
   # dependency graph — instead of the whole workspace.
   #
   # Merge-queue safety: the narrowing happens ONLY on pull_request. On push and
   # in the merge queue the selection is forced to `--workspace`, so post-merge
   # `main` and every queued PR run the full suite — a required check is never
-  # starved and the queue cannot stall. The full Windows suite
-  # (the windows-debug job) also runs the whole workspace on every change, so it
-  # backstops any crate a graph-based selection could miss (e.g. an integration
-  # test that drives another crate only at runtime).
+  # starved and the queue cannot stall. The full Windows suite (the
+  # windows-debug job, which runs when `windows` is true, as it is on every
+  # event but a dispatch that asks for no binaries) also runs the whole
+  # workspace whenever the `heavy` category matches (every Rust change does), so
+  # it backstops any crate a graph-based selection could miss (e.g. an
+  # integration test that drives another crate only at runtime).
   #
   # This job is deliberately left off sccache, unlike the other compile-heavy
   # jobs. On pull requests it compiles a crate subset, and a subset resolves Cargo
@@ -502,12 +437,19 @@ jobs:
   # rust-cache lane (`cache-key` above) for the same reason. Revisit if this job
   # becomes a bottleneck.
   test:
-    name: Test (affected crates)
-    runs-on: ubuntu-latest
+    # Runs on both Ubuntu LTS images. The 24.04 leg keeps the bare name,
+    # which is what branch protection requires; the 26.04 leg reports as
+    # "Test (affected crates) (ubuntu-26.04)".
+    name: ${{ matrix.os == 'ubuntu-24.04' && 'Test (affected crates)' || format('Test (affected crates) ({0})', matrix.os) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    # Same lint gate as the Linux build job: don't spend a test cycle until the
-    # cheap checks are green. (The Windows jobs deliberately do not wait; see
-    # windows-debug.)
+    # Don't spend a test cycle until the cheap lint checks (clippy and prek) are
+    # green. (build-and-test waits only for prek and the Windows jobs wait for
+    # neither; see build-and-test and windows-debug.)
     needs: [changes, clippy, prek]
     # A manual E2E dispatch only exercises the E2E jobs; skip the rest.
     if: github.event_name != 'workflow_dispatch'
@@ -518,23 +460,26 @@ jobs:
           # base history and the real PR head (not the synthetic merge ref).
           fetch-depth: 0
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+          persist-credentials: false
 
       - name: Install native build deps
         if: needs.changes.outputs.rust == 'true'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libcap-dev
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         if: needs.changes.outputs.rust == 'true'
         with:
           # Keep the PR (subset) and push/merge (`--workspace`) builds in separate
           # cache lanes. A subset build resolves Cargo features differently than
           # the whole workspace, so a shared cache would make the two evict and
           # recompile each other's artifacts on every alternation.
-          cache-key: ${{ github.event_name == 'pull_request' && 'affected-pr' || 'full' }}
+          # The runner image is part of the lane too, for the reason the other
+          # rust-cache keys in this workflow give.
+          cache-key: ${{ matrix.os }}-${{ github.event_name == 'pull_request' && 'affected-pr' || 'full' }}
 
       - name: Install cargo-nextest
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
         with:
           tool: nextest
 
@@ -545,8 +490,8 @@ jobs:
           # The `cargo xtask` alias builds xtask in release (target/release), so
           # computing the selection doesn't perturb the debug feature resolution
           # the nextest build below uses.
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            sel=$(cargo xtask affected --base "origin/${{ github.base_ref }}")
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            sel=$(cargo xtask affected --base "origin/${GITHUB_BASE_REF}")
           else
             sel="--workspace"
           fi
@@ -579,7 +524,11 @@ jobs:
         # fields and the distro name, in
         # `os_release_reads_follow_the_simulated_host_root` and, for the
         # `/usr/lib/os-release` fallback, in
-        # `os_release_reads_fall_back_to_usr_lib_when_etc_is_absent`). The other routed
+        # `os_release_reads_fall_back_to_usr_lib_when_etc_is_absent`), and the
+        # driver-presence reads `/sys/class/kfd/kfd`, `/dev/kfd` and
+        # `/sys/bus/pci/drivers/amdgpu` (`kfd_present_on_host`,
+        # `amdgpu_present_on_host`, `driver_states` and the three
+        # `probe_modules_reports_*` tests). The other routed
         # reads (`/dev/dri`, `/sys/class/drm`, `/sys/module/amdgpu`, the other
         # `/proc` files, the modprobe directories, the `/usr/lib/wsl/lib` and
         # ROCDXG checks) have no planted-root unit assertion; they are covered
@@ -610,12 +559,13 @@ jobs:
   # Neither job waits for `clippy` or `prek`. Those stay required checks in their
   # own right, so a lint failure still blocks the merge. What this trades is about
   # two and a half minutes of wall clock on every run, paid for with Windows runner
-  # time on pushes that turn out lint-red (the Linux jobs still wait). Windows runs
-  # its own clippy as its first compile step, so a clippy failure surfaces within
-  # minutes there; a `prek` failure (rustfmt, ruff, shellcheck, hygiene hooks) does
-  # not. A manual dispatch only exercises the E2E jobs, so both Windows jobs skip it
-  # — unless the dispatch asked for PR-style binaries, in which case both run, as on
-  # a pull request.
+  # time on pushes that turn out lint-red (`test`, `pr-linux-binaries` and
+  # `remote-ssh` still wait for both lint jobs; `build-and-test` waits for `prek`
+  # only). Windows runs its own clippy as its first compile step, so a clippy
+  # failure surfaces within minutes there; a `prek` failure (rustfmt, ruff,
+  # shellcheck, hygiene hooks) does not. A manual dispatch only exercises the E2E
+  # jobs, so both Windows jobs skip it — unless the dispatch asked for PR-style
+  # binaries, in which case both run, as on a pull request.
   windows-debug:
     name: Windows build and test (debug)
     runs-on: windows-latest
@@ -643,6 +593,8 @@ jobs:
     if: needs.changes.outputs.windows == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Installs sccache. Runs BEFORE setup-rust-toolchain, whose rust-cache step
       # runs `cargo metadata` and honours RUSTC_WRAPPER. `version` is pinned so
@@ -702,7 +654,7 @@ jobs:
           }
           exit 0
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         if: needs.changes.outputs.heavy == 'true'
         with:
           cache-on-failure: true
@@ -740,6 +692,16 @@ jobs:
       - name: Test
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
+        # Test scratch directories (rocm_core::test_scratch::TestRoot) go in the
+        # system temp dir unless ROCM_TEST_WORK_DIR says otherwise. On this
+        # runner that is %TEMP% on the system drive; with the scratch there, the
+        # rocm binary's tests took 221 s in one run against 143-175 s on main,
+        # and the wall-clock bound in service_control.rs's
+        # restart_gives_up_on_a_stuck_launch_lock_and_says_the_service_is_stopped
+        # tipped over. runner.temp is on the work drive, where the scratch was
+        # before it moved out of the checkout.
+        env:
+          ROCM_TEST_WORK_DIR: ${{ runner.temp }}
         run: cargo test --workspace --all-targets
 
       # Surface the cache hit rate for the workspace build/test so the effect is
@@ -755,7 +717,7 @@ jobs:
       - name: Local no-fallback smoke
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
-        run: python .\scripts\smoke_local.py --skip-build
+        run: cargo xtask smoke --skip-build
 
       # One command per step: pwsh carries on past a failing native command and
       # the step reports only the last command's exit code, so a multi-line
@@ -817,6 +779,8 @@ jobs:
     if: needs.changes.outputs.windows == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Installs sccache. Runs BEFORE setup-rust-toolchain, whose rust-cache step
       # runs `cargo metadata` and honours RUSTC_WRAPPER. `version` is pinned so
@@ -876,7 +840,7 @@ jobs:
           }
           exit 0
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         if: needs.changes.outputs.heavy == 'true'
         with:
           cache-on-failure: true
@@ -904,6 +868,11 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
         run: python .\scripts\release_readiness.py --self-test
+
+      - name: Wheel builder self-test
+        if: needs.changes.outputs.heavy == 'true'
+        shell: pwsh
+        run: python .\scripts\build_wheel.py --self-test
 
       - name: Pinned key consistency check
         if: needs.changes.outputs.heavy == 'true'
@@ -952,10 +921,15 @@ jobs:
         # serve-33/serve-34/serve-35 (the native-Windows vLLM refusal for `serve` and
         # `engines install`) are folded in the same way: `@requires-os:windows`,
         # hermetic, and otherwise run only on the optional self-hosted lane.
+        #
+        # runtime-lifecycle-19/20/21 (runtimes installed before and after the ROCm
+        # 10 layout, side by side) are folded in for the same reason: planted
+        # runtimes, no GPU or network, and their Windows paths are what this
+        # lane proves.
         env:
           E2E_INCLUDE_LIFECYCLE: "1"
           E2E_ONLY_LIFECYCLE: "1"
-          E2E_ALSO_RUN_IDS: "comfyui-uv-install-failure-names-log,comfyui-uv-install-progress-streamed,comfyui-ambiguous-runtime-actionable,serve-vllm-refused-on-native-windows,serve-vllm-install-refused-on-native-windows,serve-vllm-install-with-runtime-refused-on-native-windows"
+          E2E_ALSO_RUN_IDS: "comfyui-uv-install-failure-names-log,comfyui-uv-install-progress-streamed,comfyui-ambiguous-runtime-actionable,serve-vllm-refused-on-native-windows,serve-vllm-install-refused-on-native-windows,serve-vllm-install-with-runtime-refused-on-native-windows,runtime-lifecycle-side-by-side-across-packaging-change,runtime-lifecycle-side-by-side-uninstall-keeps-the-others,runtime-lifecycle-side-by-side-shared-name-refused"
         run: |
           # Derive from CARGO_TARGET_DIR when it is set, falling back to the
           # default target dir, so a future job-level CARGO_TARGET_DIR cannot
@@ -991,25 +965,34 @@ jobs:
           needs.changes.outputs.heavy == 'true' &&
           (github.event_name == 'pull_request' || github.event.inputs.build_binaries == 'true')
         shell: pwsh
+        # The install command is only printed for a pull request: a manually
+        # dispatched build has no number, and the channel needs one.
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          @'
+          $summary = @'
           ## Try this PR's build (Windows x86_64)
 
-          Download `rocm-cli-pr-windows-amd64` from this run's **Artifacts**
-          section below, then:
+          '@
+          $install = @'
+          With the [GitHub CLI](https://cli.github.com) signed in
+          (`gh auth login`), install the build of the PR's latest commit:
 
           ```powershell
-          Expand-Archive rocm-cli-pr-windows-amd64.zip -DestinationPath pr-artifact   # GitHub's wrapper zip
-          Expand-Archive pr-artifact\rocm-cli-pr-windows-amd64.zip -DestinationPath rocm-cli-pr
-          $dest = "$env:LOCALAPPDATA\rocm-cli\bin"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          Copy-Item rocm-cli-pr\rocm-cli-pr-windows-amd64\bin\rocm.exe,rocm-cli-pr\rocm-cli-pr-windows-amd64\bin\rocmd.exe $dest
-          $env:Path = "$dest;$env:Path"
-          rocm --version
+          $env:ROCM_CLI_CHANNEL = "pr-PR_NUMBER"
+          irm https://raw.githubusercontent.com/ROCm/rocm-cli/main/install.ps1 | iex
+          Remove-Item Env:ROCM_CLI_CHANNEL   # later installs go back to the release channel
           ```
 
+          '@
+          $artifact = @'
+          You can also download `rocm-cli-pr-windows-amd64` from this run's
+          **Artifacts** section below.
+
           Unsigned build for manual testing only — not for production use.
-          '@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '@
+          if ($env:PR_NUMBER) { $summary += $install.Replace('PR_NUMBER', $env:PR_NUMBER) }
+          ($summary + $artifact) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload PR bundle
         if: >-
@@ -1036,7 +1019,7 @@ jobs:
   # `failure`, `cancelled`, and an unexpected `skipped` all fail this job. A skipped
   # required check reads as passing, so skipping this one is never the failure path.
   windows-build-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: only checks the Windows jobs' results, nothing here depends on the image
     timeout-minutes: 5
     needs: [changes, windows-debug, windows-release]
     if: ${{ !cancelled() }}
@@ -1074,7 +1057,7 @@ jobs:
   # per-run artifacts for manual testing, not a publication.
   pr-linux-binaries:
     name: Build Linux PR binaries
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: the binaries are built in the manylinux container, not on the image
     # 30min: a cold containerised release build (image pull, yum install,
     # rustup install, then `cargo build --release` for 3 crates) plus none of
     # its steps below are individually bounded -- see the convention comment
@@ -1099,8 +1082,14 @@ jobs:
       && needs.changes.outputs.heavy == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
 
       - name: Cache Cargo home and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1148,24 +1137,34 @@ jobs:
           cargo xtask package rocm-cli-pr-linux-amd64
 
       - name: Add install instructions to job summary
+        # The install command is only printed for a pull request: a manually
+        # dispatched build has no number, and the channel needs one.
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          {
+          cat <<'EOF'
           ## Try this PR's build (Linux x86_64)
 
-          Download `rocm-cli-pr-linux-amd64` from this run's **Artifacts**
-          section below, then:
+          EOF
+          if [ -n "$PR_NUMBER" ]; then
+          sed "s/PR_NUMBER/$PR_NUMBER/" <<'EOF'
+          With the [GitHub CLI](https://cli.github.com) signed in
+          (`gh auth login`), install the build of the PR's latest commit:
 
           ```sh
-          unzip rocm-cli-pr-linux-amd64.zip   # GitHub wraps the artifact in a zip
-          tar -xzf rocm-cli-pr-linux-amd64.tar.gz
-          dest="$HOME/rocm-cli-pr/bin"
-          install -Dm0755 rocm-cli-pr-linux-amd64/bin/rocm rocm-cli-pr-linux-amd64/bin/rocmd -t "$dest"
-          export PATH="$dest:$PATH"
-          rocm --version
+          curl -fsSL https://raw.githubusercontent.com/ROCm/rocm-cli/main/install.sh | sh -s -- pr-PR_NUMBER
           ```
+
+          EOF
+          fi
+          cat <<'EOF'
+          You can also download `rocm-cli-pr-linux-amd64` from this run's
+          **Artifacts** section below.
 
           Unsigned build for manual testing only — not for production use.
           EOF
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1182,22 +1181,24 @@ jobs:
     # + Shell (shellcheck) + cargo fmt (rustfmt only, no compile).
     # `--no-group local-tools` skips the hooks that need a full Rust compile,
     # hawkeye, lychee, PowerShell, or commit-history/signing access — those have
-    # their own jobs (clippy, build-and-test, license-headers, docs-links,
-    # powershell-lint, commit-signatures).
+    # their own jobs (clippy, test, windows-debug, license-headers, docs-links,
+    # powershell-lint, third-party-notices, commit-signatures).
     name: prek (lint / hygiene)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: lint/hygiene only, nothing here depends on the image
     timeout-minutes: 20
     # Always-on: prek is the cheapest gate (no compile) and its hygiene hooks run
-    # on every file type, so it is relevant to any change — including docs-only
-    # PRs that match no `changes` category. Like license-headers and
-    # commit-signatures, it is not gated.
+    # on every file type, so it is relevant to any change — including one whose
+    # only files are in the `changes` action's `inert` category. Like
+    # license-headers, docs-links and commit-signatures, it is not gated.
     # Exception: a manual E2E dispatch only exercises the E2E jobs; skip the rest.
     if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # cargo-fmt hook needs rustfmt (no build).
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           components: rustfmt
           cache: false
@@ -1229,20 +1230,31 @@ jobs:
     #
     # No GPU, no ROCm, no tailnet: the remote's `rocm` and `tailscale` are
     # stand-ins that answer in the shapes the real tools do.
-    name: remote control channel (containerised)
-    runs-on: ubuntu-latest
+    # Runs on both Ubuntu LTS images. The 24.04 leg keeps the bare name, the
+    # one this check has always reported under; the 26.04 leg reports as
+    # "remote control channel (containerised) (ubuntu-26.04)". Neither leg is
+    # a required check today.
+    name: ${{ matrix.os == 'ubuntu-24.04' && 'remote control channel (containerised)' || format('remote control channel (containerised) ({0})', matrix.os) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    # Gated like the other heavy Linux jobs here (the Windows jobs deliberately do
-    # not wait; see `windows-debug`): a fast lint failure should short-circuit
-    # before this spends 30 minutes on a container and a cold cargo build, and a
-    # manual dispatch should stay a fast loop.
+    # Gated like `test` and `pr-linux-binaries` (`build-and-test` waits for `prek`
+    # only and the Windows jobs deliberately do not wait; see those jobs): a fast
+    # lint failure should short-circuit before this spends 30 minutes on a
+    # container and a cold cargo build, and a manual dispatch should stay a fast
+    # loop.
     needs: [changes, clippy, prek]
     if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.heavy == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # Docker and the OpenSSH client are both present on ubuntu-latest; jq is
-      # the only extra, and only for asserting on JSON contracts.
+      # Docker and the OpenSSH client are both present on the hosted Ubuntu
+      # images; jq is the only extra, and only for asserting on JSON contracts.
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
 
@@ -1253,7 +1265,11 @@ jobs:
       # other cargo job in this workflow uses. Without it this lane builds the
       # whole workspace cold against a different compiler from the rest of CI,
       # inside a 30-minute timeout.
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ${{ matrix.os }}
 
       # The same container, driven by the real binary this time: discover a
       # target, probe it, serve, publish, reconcile status, re-publish after an
@@ -1268,7 +1284,7 @@ jobs:
         run: tests/remote-ssh/run-e2e.sh
 
   clippy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: compile-only lint with the pinned toolchain; the image does not change its result
     timeout-minutes: 20
     # sccache caches each rustc invocation across runs (see build-and-test for the
     # choice of backend and the probe). clippy compiles the whole workspace with
@@ -1281,19 +1297,24 @@ jobs:
     # `--emit=link`, which gives most of them a different cache key than the
     # build job's, and workspace crates go through clippy-driver, whose hash
     # differs from rustc's. Crates that must be fully linked for both (proc
-    # macros, and anything a build script needs) do hit. Sharing cannot poison
-    # either job: the compiler binary is part of every key.
+    # macros, and anything a build script needs) do hit. The two jobs run in
+    # parallel, so on a cold cache each compiles those crates itself and the
+    # sharing pays off from the next run on. Sharing cannot poison either job:
+    # the compiler binary is part of every key. It is the 24.04 leg's prefix
+    # specifically, since this job runs on that image.
     env:
       RUSTC_WRAPPER: sccache
       SCCACHE_AZURE_CONNECTION_STRING: ${{ secrets.CACHE_AZURE_CONNECTION_STRING }}
       SCCACHE_AZURE_BLOB_CONTAINER: cache
-      SCCACHE_AZURE_KEY_PREFIX: rocm-cli/build-and-test
+      SCCACHE_AZURE_KEY_PREFIX: rocm-cli/build-and-test/ubuntu-24.04
       SCCACHE_AZURE_RW_MODE: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && 'READ_WRITE' || 'READ_ONLY' }}
     needs: changes
     # A manual E2E dispatch only exercises the E2E jobs; skip the rest.
     if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Installs sccache. Runs BEFORE setup-rust-toolchain, whose rust-cache step
       # runs `cargo metadata` and honours RUSTC_WRAPPER. `version` is pinned so
@@ -1340,8 +1361,12 @@ jobs:
             disable
           fi
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         if: needs.changes.outputs.rust == 'true'
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
 
       - name: Clippy
         if: needs.changes.outputs.rust == 'true'
@@ -1363,6 +1388,10 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask check-crate-edges
 
+      - name: Every production source file has an entry in docs/architecture.md
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo xtask check-architecture-doc
+
       - name: Published Doctor catalog is current
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask catalog --check
@@ -1370,6 +1399,14 @@ jobs:
       - name: Recorded rocm output the skill evals replay is current
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask eval-fixtures --check
+
+      # Blocking: a source file over the limit fails this job, which is a required
+      # check. `merge_group` runs it too (`changes` forces `rust` on every event
+      # but a pull request), so two PRs that each pass alone cannot together
+      # push a file over the limit.
+      - name: Source files are within the module-size limit
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo xtask check-module-size
 
       # Surface the cache hit rate for the clippy compile so the effect is visible
       # in the logs, on the local-only path too — see build-and-test for why this
@@ -1382,16 +1419,22 @@ jobs:
 
   third-party-notices:
     name: Third-party notices current
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: generated-manifest check, nothing here depends on the image
     timeout-minutes: 20
     needs: changes
     # A manual E2E dispatch only exercises the E2E jobs; skip the rest.
     if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         if: needs.changes.outputs.tpn == 'true'
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
 
       # Pin the cargo-about version so the check compares against the exact same
       # generator contributors use; a different version can format the notices
@@ -1405,11 +1448,18 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-about
-          key: ${{ runner.os }}-cargo-about-0.9.1
+          # The image is in the key: this caches a binary `cargo install` linked
+          # against the image's glibc.
+          key: ${{ runner.os }}-ubuntu-24.04-cargo-about-0.9.1
 
+      # `--force`: this step runs when the `Cache cargo-about` key misses, but
+      # the setup-rust-toolchain step's rust-cache (`cache-bin` defaults on) can
+      # leave a cargo-about in ~/.cargo/bin, and without `--force` the install
+      # can then fail with "binary `cargo-about` already exists in
+      # destination". `--force` makes the install idempotent.
       - name: Install cargo-about
         if: needs.changes.outputs.tpn == 'true' && steps.cache-cargo-about.outputs.cache-hit != 'true'
-        run: cargo install cargo-about@0.9.1 --locked --features cli
+        run: cargo install cargo-about@0.9.1 --locked --features cli --force
 
       - name: THIRD_PARTY_NOTICES.txt is current
         if: needs.changes.outputs.tpn == 'true'
@@ -1423,7 +1473,7 @@ jobs:
     # request waiting on a check that can no longer report. Rename and update
     # protection together, as their own change.
     name: Coverage (rocm-dash crates, ratcheted)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: one measurement against the committed floors; Test (affected crates) runs the tests on both LTSes
     # Raised from 20: the gate now instruments the whole workspace rather than
     # four crates, so the build it waits on is several times larger.
     timeout-minutes: 45
@@ -1432,6 +1482,8 @@ jobs:
     if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install native build deps
         if: needs.changes.outputs.rust == 'true'
@@ -1444,7 +1496,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
         with:
           tool: cargo-llvm-cov
 
@@ -1456,9 +1508,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-cov-${{ hashFiles('**/Cargo.lock') }}
+          # The image is in the key: target/ holds build scripts and proc macros
+          # linked against the image's glibc.
+          key: ${{ runner.os }}-ubuntu-24.04-cargo-cov-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-cov-
+            ${{ runner.os }}-ubuntu-24.04-cargo-cov-
 
       # Per-crate floors over every workspace crate, pinned in
       # `coverage-floors.toml` and enforced by the xtask. The crate list lives
@@ -1486,8 +1540,10 @@ jobs:
     if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         if: needs.changes.outputs.lint == 'true'
 
       - name: Install PSScriptAnalyzer (PowerShell 7)
@@ -1511,11 +1567,11 @@ jobs:
         if: needs.changes.outputs.lint == 'true'
         run: cargo xtask powershell-lint --shell powershell
 
-  # Grades the published Agent Skills under skills/ with AMD's skillscope
+  # Grades the published Agent Skills under skills/ with AMD's skillgauge
   # harness. Only the `structural` command runs: it needs no agent, no API key
   # and no network beyond the install, so a red run is never wrong for a
   # reason of its own. It is advisory today, not blocking: `Skill checks
-  # (skillscope)` (this job's `name:`, not the `skill-evals` job id) is not a
+  # (skillgauge)` (this job's `name:`, not the `skill-evals` job id) is not a
   # required status check in branch protection, so a failing run does not
   # stop a merge. An admin must add that exact context to make it blocking.
   # It checks the frontmatter an agent runtime
@@ -1531,21 +1587,23 @@ jobs:
   # fires, so this job is not a substitute for them.
   #
   # skills/rocm-cli-assistant/ is deliberately out of scope. Despite its path it
-  # is not a published skill: apps/rocm/src/main.rs embeds it verbatim into the
+  # is not a published skill: apps/rocm/src/chat/turn.rs embeds it verbatim into the
   # chat assistant's system prompt with include_str!, so giving it the YAML
   # frontmatter this check requires would inject that frontmatter into a live
   # prompt.
   skill-evals:
-    name: Skill checks (skillscope)
-    runs-on: ubuntu-latest
+    name: Skill checks (skillgauge)
+    runs-on: ubuntu-24.04 # one LTS: lint/hygiene only, nothing here depends on the image
     timeout-minutes: 10
     needs: changes
     # A manual E2E dispatch only exercises the E2E jobs; skip the rest.
     if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.skills == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # The `skillscope` step below names skills/rocm-doctor explicitly, so a
+      # The `skillgauge` step below names skills/rocm-doctor explicitly, so a
       # third skills/<name>/ folder added later would pass this job green
       # while never being graded -- the same silent-non-grading failure this
       # job exists to catch, just one level deeper. Fail loudly instead: any
@@ -1568,7 +1626,7 @@ jobs:
             case " $known " in
               *" $name "*) ;;
               *)
-                echo "::error::skills/$name is neither graded by skill-evals nor excluded by design ($known). Add it to the skillscope step's 'skills:' input, or add it to this guard's exclusion list with the reason, before merging." >&2
+                echo "::error::skills/$name is neither graded by skill-evals nor excluded by design ($known). Add it to the skillgauge step's 'skills:' input, or add it to this guard's exclusion list with the reason, before merging." >&2
                 exit 1
                 ;;
             esac
@@ -1576,16 +1634,16 @@ jobs:
 
       # The action is only a launcher: it sets up Python and uv, resolves which
       # build of the harness to run, and execs it. It imports nothing from
-      # skillscope, so pinning it to a release SHA cannot break on a payload
+      # skillgauge, so pinning it to a release SHA cannot break on a payload
       # version it predates. What the pin does NOT cover: the composite's own
       # steps (setup-python, setup-uv, setup-node) are on their own moving
       # tags, and the harness itself is resolved at runtime via
-      # `uvx --from git+.../skillscope@<ref>` with no lockfile. Unlike this
+      # `uvx --from git+.../skillgauge@<ref>` with no lockfile. Unlike this
       # repo's usual SHA pin (AGENTS.md #6), this one does not reach the code
       # that actually runs. install-claude stays off; structural needs no
       # agent.
       - name: Check skill structure, dataset, and references
-        uses: amd/skillscope@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
+        uses: amd/skillgauge@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
         with:
           command: structural
           skills: skills/rocm-doctor
@@ -1594,7 +1652,7 @@ jobs:
 
   license-headers:
     name: License header check (hawkeye)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: lint/hygiene only, nothing here depends on the image
     timeout-minutes: 20
     env:
       # Install a pinned prebuilt hawkeye binary instead of pulling the
@@ -1612,6 +1670,8 @@ jobs:
     if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache hawkeye binary
         id: cache-hawkeye
@@ -1634,11 +1694,11 @@ jobs:
 
       - name: Check license headers
         run: |
-          "${HAWKEYE_INSTALL_DIR}/hawkeye" check
+          "${HAWKEYE_INSTALL_DIR}/hawkeye" check --fail-on-unknown
 
   docs-links:
     name: Markdown links resolve (lychee)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: lint/hygiene only, nothing here depends on the image
     timeout-minutes: 20
     # Deliberately NOT gated by the `changes` path filter: a markdown link can
     # go stale when the file or heading it points at moves, without the
@@ -1648,6 +1708,8 @@ jobs:
     if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check markdown links
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
@@ -1660,14 +1722,17 @@ jobs:
 
   docs-build:
     name: Sphinx docs build (-W)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: docs build only, nothing here depends on the image
     timeout-minutes: 20
     needs: [changes]
-    # A manual E2E dispatch only exercises the E2E jobs; skip the rest. Off a
-    # dispatch, `needs.changes` never ran, so short-circuit on event_name first.
+    # A manual E2E dispatch only exercises the E2E jobs; skip the rest. `changes`
+    # forces every category on for a dispatch, so `docs` is 'true' there and the
+    # event check is what skips this job.
     if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.docs == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache pip packages
         id: cache-pip
@@ -1691,7 +1756,7 @@ jobs:
 
   commit-signatures:
     name: Commit signatures + sign-off
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: commit metadata check, nothing here depends on the image
     timeout-minutes: 20
     # Runs on pull requests and in the merge queue. Both define a base that
     # bounds the commit range. Handling `merge_group` matters once this is a
@@ -1711,8 +1776,13 @@ jobs:
           # so these are normal commits that preserve their Signed-off-by trailer
           # and are GitHub "Verified" (web-flow signed).
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
 
       - name: Verify commits are signed and signed-off
         # `--require-verified` shells out to the `gh` CLI; pass the job token so
@@ -1726,12 +1796,14 @@ jobs:
         run: cargo xtask verify-commits --base "$BASE" --require-verified
 
   # Hardware (real AMD GPU) smoke tests run on dedicated self-hosted runners in a
-  # SEPARATE workflow, e2e-selfhosted.yml (jobs e2e-gpu, e2e-gpu-strix-ubuntu,
-  # e2e-gpu-strix-windows). They live there — not here — so a job queued on an
+  # SEPARATE workflow, e2e-selfhosted.yml (jobs e2e-gpu-strix-ubuntu,
+  # e2e-gpu-strix-windows, e2e-wsl). They live there — not here — so a job queued on an
   # offline self-hosted runner (which GitHub cannot cancel) can never hold this
   # workflow's concurrency group and stall its merge-required checks (EAI-7548).
-  # They are non-blocking (continue-on-error) and fork-safe (self-hosted runners
-  # do not execute untrusted fork PRs). See docs/ci-hardware-testing.md.
+  # They are non-blocking (none is a required check) and fork-restricted: GitHub does
+  # not start self-hosted jobs from an external fork's pull_request run without
+  # approval (whether that is every fork run or only a first-time contributor's
+  # is a repository setting). See docs/ci-hardware-testing.md.
 
   # ── E2E tests (cucumber-rs) ───────────────────────────────────────────────
   #
@@ -1747,34 +1819,77 @@ jobs:
   # scenarios resolve to skip here; known bugs resolve to xfail from
   # expectations.toml.
   e2e:
-    name: E2E tests
     timeout-minutes: 15
-    runs-on: ubuntu-latest
-    needs: [changes, build-and-test]
+    # Runs on both Ubuntu LTS images. The 24.04 leg keeps the bare name,
+    # which is what branch protection requires; the 26.04 leg reports as
+    # "E2E tests (ubuntu-26.04)".
+    name: ${{ matrix.os == 'ubuntu-24.04' && 'E2E tests' || format('E2E tests ({0})', matrix.os) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    needs: [changes, clippy, build-and-test]
     # This is a REQUIRED check, so — like every sibling required job — the job
     # itself must always run (except on a manual dispatch that didn't select the
     # mock platform), and the actual work is gated at the STEP level. Gating
     # `heavy` at the job level would SKIP the job on a non-heavy PR, and a required
     # check that is never produced stalls the merge queue. `merge_group` forces
-    # heavy=true, so the mock gate always executes there as a backstop.
+    # heavy=true, so the mock gate always executes there as a backstop. (A
+    # fixed-name job skipped by `if:` still reports its name, as `skipped`, which
+    # branch protection counts as satisfied; a skipped templated matrix job like
+    # this one reports its raw `name:` expression instead, so the required name is
+    # never produced.)
     if: >-
       always()
       && needs.changes.result == 'success'
       && (github.event_name != 'workflow_dispatch'
           || inputs.platform == 'all' || inputs.platform == 'mock')
+    # Whether this lane executed scenarios, published for the consolidated
+    # report so it never downloads artifacts a no-op run did not produce. Both
+    # matrix legs compute the same value from the same inputs.
+    outputs:
+      ran: ${{ steps.gate.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Whether the real work runs this time. On push/PR/merge_group: only when
-      # build-and-test succeeded and the change is heavy. On workflow_dispatch:
-      # build-and-test is skipped, so tolerate that and rely on the job-level
-      # platform gate above.
+      # `clippy` passed, build-and-test ran to a verdict, and the change is
+      # heavy. On workflow_dispatch: clippy and build-and-test are skipped, so
+      # tolerate that and rely on the job-level platform gate above.
+      #
+      # "Ran to a verdict", not "succeeded": build-and-test is a matrix over
+      # both images and its result is the aggregate, so a failure on one image
+      # would otherwise skip this job's work on the other too — and the required
+      # 24.04 leg would report green without having run a scenario.
+      #
+      # `clippy` is different: it must have succeeded. It is a required check
+      # of its own, so a red one blocks the merge whatever E2E says, and running
+      # the scenarios first would only spend runner time on a change that
+      # cannot merge. `clippy` runs on every event but a dispatch (handled
+      # first), so anything but `success` here is red or cancelled. The skip
+      # makes this required check report green without having run a scenario,
+      # the same shape as the build-and-test case above, which is harmless only
+      # while `clippy` is itself required. The notice says on the run page that no
+      # scenario ran and what to re-run, rather than leaving a silent pass. It does
+      # not say the merge is blocked: a `cancelled` clippy is not red, so only a
+      # `failure` blocks anything, and the notice has to be true for both.
       - name: Decide whether to run
         id: gate
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
-          elif [ "${{ needs.build-and-test.result }}" = "success" ] \
+          elif [ "${{ needs.changes.outputs.heavy }}" = "true" ] \
+            && [ "${{ needs.clippy.result }}" != "success" ]; then
+            # Deliberately stricter than pr-linux-binaries' `success || skipped`:
+            # clippy is skipped only on a dispatch, which the first branch
+            # already handled.
+            echo "::notice title=E2E scenarios not run::clippy did not succeed (result: ${{ needs.clippy.result }}), so no scenario ran and this check reports success without one. Fix clippy if it is red, then re-run the workflow so that clippy and this job run again."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          elif { [ "${{ needs.build-and-test.result }}" = "success" ] \
+              || [ "${{ needs.build-and-test.result }}" = "failure" ]; } \
             && [ "${{ needs.changes.outputs.heavy }}" = "true" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -1785,8 +1900,12 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libcap-dev
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         if: steps.gate.outputs.run == 'true'
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ${{ matrix.os }}
 
       # The workspace test job selects only affected crates and runs the cucumber
       # harness, not the library's own unit tests — run the capability/expectation
@@ -1807,17 +1926,34 @@ jobs:
           E2E_INCLUDE_DOCKER: "1"
         run: cargo xtask e2e
 
+      # One upload step per image rather than one templated `name:`, as in
+      # e2e-selfhosted.yml: the artifact-name contract in `xtask::e2e_report`
+      # reads `name: e2e-*` lines literally. Artifact names are unique per run.
+      # The 24.04 leg keeps `e2e-report`, which the consolidated report below
+      # picks up through its `*-report` glob. The 26.04 leg's artifact is named
+      # outside both that glob and the `e2e-` namespace: the report has one
+      # mock platform, and two inputs labelled as it would collide. It is
+      # uploaded for inspection only.
       - name: Upload E2E report
-        if: always() && steps.gate.outputs.run == 'true'
+        if: always() && steps.gate.outputs.run == 'true' && matrix.os == 'ubuntu-24.04'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-report
           path: tests/e2e-cucumber/results/
 
+      - name: Upload E2E results (ubuntu-26.04)
+        if: always() && steps.gate.outputs.run == 'true' && matrix.os == 'ubuntu-26.04'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ubuntu-26.04-e2e-results
+          path: tests/e2e-cucumber/results/
+
   # Consolidate the mock (GitHub-hosted) platform's report into the cross-platform
   # report: a platform × tier matrix in the run Summary plus a single merged HTML
   # artifact. `if: always()` so a failing platform still appears; runs on
-  # GitHub-hosted ubuntu (no GPU needed — it only parses report.json).
+  # GitHub-hosted ubuntu (no GPU needed — it parses report.json and reads the run's job list). It is also
+  # a required check, so its last step fails unless the required `E2E tests` job
+  # passed (see that step).
   #
   # The self-hosted GPU platforms are consolidated by e2e-selfhosted.yml's own
   # report job (they moved there so an offline runner can't stall this workflow's
@@ -1825,23 +1961,52 @@ jobs:
   # glob still auto-includes any new GitHub-hosted platform added here.
   e2e-report:
     name: E2E consolidated report
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: merges report.json files and reads the job list
     # Bound the job (like every E2E job) so a stalled artifact download can't hang
     # a hosted runner indefinitely.
     timeout-minutes: 15
+    # `actions: read` lets the verdict step list this run's jobs. Job-level
+    # permissions replace the workflow-wide set, so contents:read is repeated
+    # for checkout.
+    permissions:
+      contents: read
+      actions: read
+    # `e2e` has to be a need: the verdict step reads that job's conclusion from
+    # the API, which is only final once the job has finished.
     needs:
       - changes
       - e2e
-    # Consolidate whatever ran. On dispatch `heavy` is unset, so also run when the
-    # trigger was manual; `always()` still lets it collect partial/failed tiers.
+    # This is a REQUIRED check, so it must be produced whenever the `e2e` job
+    # is. Branch protection treats a SKIPPED required check as satisfied, so a
+    # clause narrowing this condition stops the check gating anything on the
+    # runs it skips. The condition therefore
+    # mirrors `e2e`'s exactly, and which work happens is decided per step;
+    # `consolidated_e2e_report_cannot_be_skipped_and_carries_the_required_legs_verdict`
+    # in xtask/src/workflow_contract.rs pins both. `always()` is kept so a
+    # failing platform still gets a rendered report.
     if: >-
       always()
-      && (needs.changes.outputs.heavy == 'true'
-        || github.event_name == 'workflow_dispatch')
+      && needs.changes.result == 'success'
+      && (github.event_name != 'workflow_dispatch'
+          || inputs.platform == 'all' || inputs.platform == 'mock')
     steps:
+      # The report is only built when the lane executed scenarios (`e2e`'s
+      # `ran` output). The lane is a no-op, and there is nothing to render, when
+      # its gate decides not to run: a pull request touching no heavy path,
+      # `clippy` not succeeding, or `build-and-test` reaching no verdict. The
+      # verdict step at the end does not need the checkout or the toolchain, and
+      # runs either way.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.e2e.outputs.ran == 'true'
+        with:
+          persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        if: needs.e2e.outputs.ran == 'true'
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
 
       # Pull every e2e artifact matching the glob. `xtask e2e-report` turns each
       # into one labeled platform and the `*-report` glob makes new platforms
@@ -1853,12 +2018,14 @@ jobs:
       # layout is the norm here; `discover()` handles both (labeling the root
       # file from platform.json's slug).
       - name: Download all E2E reports
+        if: needs.e2e.outputs.ran == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*-report'
           path: e2e-artifacts
 
       - name: Build consolidated report + step summary
+        if: needs.e2e.outputs.ran == 'true'
         run: |
           mkdir -p consolidated
           cargo xtask e2e-report \
@@ -1866,8 +2033,78 @@ jobs:
             --html-out consolidated/index.html >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload consolidated report
-        if: always()
+        if: always() && needs.e2e.outputs.ran == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-consolidated-report
           path: consolidated/
+
+      # Rendering the report says nothing about whether the scenarios passed: it
+      # succeeds just as happily on a run in which every one failed. This job is
+      # a required check named after the E2E lane, so it carries that lane's
+      # verdict, and it runs last so the report above is still produced for a
+      # failing run. `E2E tests` is a required check too, so a failing lane is
+      # already blocked there; this makes the report an honest second signal and
+      # keeps it gating if `E2E tests` ever leaves the required list. A cancelled
+      # run is not covered: the step is skipped and the job concludes success
+      # (job-level `always()` still starts it), which is not a merge hole while
+      # `E2E tests`, `build-and-test` and `clippy` are required.
+      #
+      # The verdict is the conclusion of the `E2E tests` job, the 24.04 leg that
+      # is the required check, and NOT `needs.e2e.result`: `e2e` is a matrix over
+      # both Ubuntu images and its result aggregates both legs, so a failure on
+      # the 26.04 leg, which is not a required check, would fail this one. The
+      # run's job list is the only place the legs are told apart, so it is read
+      # from the API. REQUIRED_JOB must stay equal to the 24.04 leg's name
+      # (the bare one in `e2e`'s `name:`); xtask's
+      # `consolidated_e2e_report_cannot_be_skipped_and_carries_the_required_legs_verdict`
+      # ties the two, and `e2e_verdict_follows_the_required_leg_and_fails_closed`
+      # runs this script against stubbed job lists and pins its exits.
+      #
+      # It fails CLOSED. A job list that cannot be read, no job of that name
+      # (renamed, or not created), more than one, or any conclusion but
+      # `success` all fail the check: a verdict that could not be established
+      # must not read as a pass. When the lane's gate decides not to run (a pull
+      # request touching no heavy path, a `clippy` that did not succeed, a
+      # `build-and-test` with no verdict) `E2E tests` still runs and concludes
+      # `success` without executing a scenario, exactly as it does for its own
+      # required check, so this reports success there and gates nothing more than
+      # that check does. `!cancelled()` as in the other report job: a superseded
+      # run is not a failure.
+      - name: Require the required E2E tests job to have passed
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUIRED_JOB: E2E tests
+          RAN: ${{ needs.e2e.outputs.ran }}
+        run: |
+          jobs=
+          for attempt in 1 2 3; do
+            jobs=$(gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=100") && break
+            jobs=
+            [ "$attempt" -lt 3 ] && sleep "${RETRY_DELAY_SECS:-5}"
+          done
+          if [ -z "$jobs" ]; then
+            echo "::error::could not list this run's jobs, so the '$REQUIRED_JOB' verdict could not be established"
+            exit 1
+          fi
+          conclusions=$(jq -r --arg job "$REQUIRED_JOB" \
+            '.jobs[] | select(.name == $job) | .conclusion // "none"' <<<"$jobs") || {
+            echo "::error::could not read this run's job list, so the '$REQUIRED_JOB' verdict could not be established"
+            exit 1
+          }
+          count=$(grep -c . <<<"$conclusions" || true)
+          if [ "$count" != 1 ]; then
+            echo "::error::expected exactly one job named '$REQUIRED_JOB' in this run, found $count; it was renamed, was not created, or is no longer the only one, so the verdict could not be established"
+            exit 1
+          fi
+          if [ "$conclusions" != success ]; then
+            echo "::error::the required '$REQUIRED_JOB' job concluded '$conclusions'; failing the consolidated report"
+            exit 1
+          fi
+          if [ "$RAN" = true ]; then
+            echo "'$REQUIRED_JOB' concluded success"
+          else
+            echo "'$REQUIRED_JOB' concluded success without running any scenario (see its 'Decide whether to run' step), so there is no report to render"
+          fi

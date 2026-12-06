@@ -108,6 +108,12 @@ fn mail_to(destination: &str, report: &Report) -> String {
     // `expect` rather than a fallible return: every field of `Report` is a
     // `String`, a `u32` or a `bool`, so this has no failing case to handle,
     // and inventing one would add a branch no test could ever reach.
+    #[expect(
+        clippy::expect_used,
+        reason = "every `Report` field serializes (see the comment above); \
+                  `the_link_body_is_the_report_the_user_was_shown_and_nothing_more` \
+                  serializes one on every test run"
+    )]
     let body = serde_json::to_string_pretty(report).expect("a report has no unserializable field");
     // The address is not escaped. RFC 6068 allows `@` and `.` unescaped in the
     // address part, and a percent-escaped `@` there is handled poorly by some
@@ -171,13 +177,15 @@ fn choose(url: String, sending: bool, env: &dyn Fn(&str) -> Option<String>) -> D
     }
 }
 
-/// Percent-encode for a query-string value.
+/// Percent-encode for a query-string value or one URL path segment.
 ///
 /// Written out rather than taken from a crate: this is the only encoding this
 /// binary needs, and a signed artifact is not worth a dependency for fifteen
 /// lines. Everything outside the unreserved set of RFC 3986 is escaped, which
-/// is stricter than necessary and wrong in no case.
-fn percent_encode(value: &str) -> String {
+/// is stricter than necessary and wrong in no case; that also makes it right
+/// for a path segment, where `/` must be escaped too. The GGUF header reader
+/// sends hub file names through it, one segment at a time.
+pub(crate) fn percent_encode(value: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -225,7 +233,7 @@ mod tests {
     }
 
     fn report_of(entry: Option<&str>) -> Report {
-        prepare_report(&reportable_machine(), entry, false)
+        prepare_report(&reportable_machine(), entry, false, "0.0.0-dev")
             .expect("a released machine must produce a report")
     }
 

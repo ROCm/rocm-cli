@@ -13,8 +13,8 @@ use crate::ui;
 use super::AppState;
 use super::summary::summarize_json_value;
 use super::types::{
-    ActiveTab, ChatConsent, ChatKeyCtx, MENU_ITEMS, Modal, OPTIONS_TABS, PALETTE_DESTS, PaneFocus,
-    ScrollTarget,
+    ActiveTab, ChatConsent, ChatKeyCtx, MENU_ITEMS, MenuItem, Modal, OPTIONS_TABS, PALETTE_DESTS,
+    PaneFocus, ScrollTarget,
 };
 #[cfg(test)]
 use super::types::{ChatProvider, ChatRole};
@@ -219,7 +219,10 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
         }
         KeyAction::OpenServeWizard => {
             state.close_overlays();
-            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState::default());
+            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState {
+                unavailable_engines: state.unavailable_engines.clone(),
+                ..Default::default()
+            });
         }
         KeyAction::OpenEngineManager => {
             state.close_overlays();
@@ -284,7 +287,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
         }
         KeyAction::MenuMove(d) => match state.modal {
             Modal::Menu => {
-                state.menu_sel = wrap_cursor(state.menu_sel, d, MENU_ITEMS);
+                state.menu_sel = wrap_cursor(state.menu_sel, d, MENU_ITEMS.len());
             }
             Modal::Palette => {
                 state.palette_sel = wrap_cursor(state.palette_sel, d, PALETTE_DESTS.len());
@@ -297,12 +300,12 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
             }
         }
         KeyAction::MenuActivate => match state.modal {
-            Modal::Menu => match state.menu_sel {
-                0 => {
+            Modal::Menu => match MENU_ITEMS.get(state.menu_sel) {
+                Some(MenuItem::Options) => {
                     state.modal = Modal::Options;
                     state.options_tab = 0;
                 }
-                1 => {
+                Some(MenuItem::Help) => {
                     state.modal = Modal::GlobalHelp;
                 }
                 // Issue #145: this must share `KeyAction::Quit`'s own gate —
@@ -312,7 +315,10 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
                 // `open_quit_confirm` closes the Esc menu itself when a
                 // prompt opens, so a decline doesn't strand the user back in
                 // it (same as every other row here already does on success).
-                _ => return request_quit(state),
+                Some(MenuItem::Quit) => return request_quit(state),
+                // Never set by `OpenMenu` or `MenuMove`, which keep the
+                // selection in range; do nothing rather than quit.
+                None => {}
             },
             Modal::Palette => {
                 if let Some((_, tab)) = PALETTE_DESTS.get(state.palette_sel) {
@@ -554,7 +560,7 @@ pub(crate) fn handle_key(
                 }
                 // Not focused: `i`/`Enter` enter insert mode; other keys fall
                 // through to the global hotkeys below.
-                if let KeyCode::Char('i') | KeyCode::Enter = k.code {
+                if let KeyCode::Char('i') | KeyCode::Enter = ui::widgets::shortcut_key(k.code) {
                     return KeyAction::ChatFocus;
                 }
             }
@@ -583,9 +589,18 @@ pub(crate) fn handle_key(
             }
         }
     }
+    // Letter shortcuts ignore case, so Caps Lock does not disable them. `G` is
+    // the exception: it has its own binding (select last, beside `g` select
+    // first), so it is kept as typed. With Caps Lock on, `g` therefore arrives
+    // as `G`; on Unix the terminal cannot tell the two apart.
+    let code = if k.code == KeyCode::Char('G') {
+        k.code
+    } else {
+        ui::widgets::shortcut_key(k.code)
+    };
     // ThemePicker is a navigable modal — j/k/g/G move the cursor, Enter applies.
     if *modal == Modal::ThemePicker {
-        return match k.code {
+        return match code {
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Esc | KeyCode::Char('t') => KeyAction::CloseModal,
             KeyCode::Enter => KeyAction::ApplyThemePick,
@@ -598,7 +613,7 @@ pub(crate) fn handle_key(
     }
     // Detail modal: vertical scroll keys, plus quit/close.
     if *modal == Modal::Detail {
-        return match k.code {
+        return match code {
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') => KeyAction::CloseModal,
             KeyCode::Char('j') | KeyCode::Down => KeyAction::ScrollModal(1),
@@ -613,7 +628,7 @@ pub(crate) fn handle_key(
     // Help absorbs everything except quit / close / ? toggle — the popup is
     // always sized to fit its content, so there's nothing to scroll.
     if *modal == Modal::Help {
-        return match k.code {
+        return match code {
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') => KeyAction::CloseModal,
             _ => KeyAction::Nothing,
@@ -621,7 +636,7 @@ pub(crate) fn handle_key(
     }
     // Warnings popup: absorbs everything except quit / close, like Help.
     if *modal == Modal::Warnings {
-        return match k.code {
+        return match code {
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('!') => KeyAction::CloseModal,
             _ => KeyAction::Nothing,
@@ -630,7 +645,7 @@ pub(crate) fn handle_key(
     // Global help overlay (opened from the Esc menu): close, same as the
     // contextual Help above.
     if *modal == Modal::GlobalHelp {
-        return match k.code {
+        return match code {
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') => KeyAction::CloseModal,
             _ => KeyAction::Nothing,
@@ -638,7 +653,7 @@ pub(crate) fn handle_key(
     }
     // Esc main menu: ↑↓ cycle Options/Help/Quit, Enter activates, Esc closes.
     if *modal == Modal::Menu {
-        return match k.code {
+        return match code {
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Esc => KeyAction::CloseModal,
             KeyCode::Char('j') | KeyCode::Down => KeyAction::MenuMove(1),
@@ -649,7 +664,7 @@ pub(crate) fn handle_key(
     }
     // Command palette: ↑↓ choose destination, Enter goes, Esc closes.
     if *modal == Modal::Palette {
-        return match k.code {
+        return match code {
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Esc => KeyAction::CloseModal,
             KeyCode::Char('j') | KeyCode::Down => KeyAction::MenuMove(1),
@@ -660,7 +675,7 @@ pub(crate) fn handle_key(
     }
     // Options panel: ←→ switch settings tab, Esc closes.
     if *modal == Modal::Options {
-        return match k.code {
+        return match code {
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Esc => KeyAction::CloseModal,
             KeyCode::Char('h') | KeyCode::Left | KeyCode::BackTab => KeyAction::OptionsTab(-1),
@@ -668,7 +683,7 @@ pub(crate) fn handle_key(
             _ => KeyAction::Nothing,
         };
     }
-    match k.code {
+    match code {
         KeyCode::Char('q') => KeyAction::Quit,
         // Esc opens the main menu when idle — managers/approval are routed
         // upstream, and Chat-focused Esc is handled by the short-circuit above.
@@ -754,6 +769,29 @@ pub(crate) fn handle_key(
     }
 }
 
+/// Map a navigation key to a job-console pan delta `(lines, cols)` while a
+/// console is showing. `None` for non-scroll keys so they fall through to the
+/// console's own action handler (Ctrl+C / q / Esc / Enter). A page is 10 lines.
+///
+/// `End`/`Home` jump to the end/start, the meaning they already carry in the
+/// modal scroller and the row lists. On the console `End` is also how a reader
+/// who scrolled back resumes following in one key, which is what the paused
+/// footer hint names: pointing that hint at `PgDn` would promise a single key
+/// for something that moves ten lines per press.
+pub(crate) const fn console_scroll_delta(code: KeyCode) -> Option<(i16, i16)> {
+    match code {
+        KeyCode::End => Some((i16::MAX, 0)),
+        KeyCode::Home => Some((i16::MIN, 0)),
+        KeyCode::PageDown => Some((10, 0)),
+        KeyCode::PageUp => Some((-10, 0)),
+        KeyCode::Down => Some((1, 0)),
+        KeyCode::Up => Some((-1, 0)),
+        KeyCode::Right => Some((0, 4)),
+        KeyCode::Left => Some((0, -4)),
+        _ => None,
+    }
+}
+
 /// Translate a `MouseEvent` into the existing `KeyAction` vocabulary.
 ///
 /// The caller is responsible for the surrounding state context:
@@ -765,21 +803,6 @@ pub(crate) fn handle_key(
 /// We only translate the parts of mouse handling that are tab-agnostic:
 /// the scroll wheel, and (in the event loop) the tab-bar click. Per-tab
 /// click is handled in tab modules.
-/// Map a navigation key to a job-console pan delta `(lines, cols)` while a
-/// console is showing. `None` for non-scroll keys so they fall through to the
-/// console's own action handler (Ctrl+C / q / Esc / Enter). A page is 10 lines.
-pub(crate) const fn console_scroll_delta(code: KeyCode) -> Option<(i16, i16)> {
-    match code {
-        KeyCode::PageDown => Some((10, 0)),
-        KeyCode::PageUp => Some((-10, 0)),
-        KeyCode::Down => Some((1, 0)),
-        KeyCode::Up => Some((-1, 0)),
-        KeyCode::Right => Some((0, 4)),
-        KeyCode::Left => Some((0, -4)),
-        _ => None,
-    }
-}
-
 pub fn handle_mouse(ev: MouseEvent, modal: &Modal, tab: ActiveTab) -> KeyAction {
     // Domain-tab (ROCm/Serving) and overlay/console scroll is resolved in
     // `resolve_mouse` (it needs `&AppState` for hit-testing and overlay state).
@@ -1209,6 +1232,13 @@ mod tests {
         assert_eq!(console_scroll_delta(KeyCode::PageUp), Some((-10, 0)));
         assert_eq!(console_scroll_delta(KeyCode::Down), Some((1, 0)));
         assert_eq!(console_scroll_delta(KeyCode::Right), Some((0, 4)));
+        // `End` is the key the paused footer tells the reader to press to
+        // resume following, so it has to reach the bound in one press — which
+        // is what the saturating `i16::MAX` delta buys. Asserted here because
+        // the footer test only pins the wording, and wording for a key that
+        // does nothing reads as coverage while being the opposite.
+        assert_eq!(console_scroll_delta(KeyCode::End), Some((i16::MAX, 0)));
+        assert_eq!(console_scroll_delta(KeyCode::Home), Some((i16::MIN, 0)));
         // Console action keys are NOT scroll keys (they reach on_console_key).
         assert_eq!(console_scroll_delta(KeyCode::Esc), None);
         assert_eq!(console_scroll_delta(KeyCode::Enter), None);
@@ -1465,6 +1495,54 @@ mod tests {
         // Options tab cycles and wraps.
         apply_action(&mut s, KeyAction::OptionsTab(-1));
         assert_eq!(s.options_tab, OPTIONS_TABS.len() - 1);
+    }
+
+    #[test]
+    fn esc_menu_selection_wraps_over_its_three_rows_and_each_row_runs_its_own_action() {
+        let mut s = st();
+        apply_action(&mut s, KeyAction::OpenMenu);
+        assert_eq!(s.menu_sel, 0, "the menu opens on its first row");
+        // Up from the first row wraps to the last; down from the last wraps
+        // back to the first.
+        apply_action(&mut s, KeyAction::MenuMove(-1));
+        assert_eq!(s.menu_sel, 2);
+        apply_action(&mut s, KeyAction::MenuMove(1));
+        assert_eq!(s.menu_sel, 0);
+        // A full lap of down-presses visits every row once and comes back.
+        let mut lap = Vec::new();
+        for _ in 0..3 {
+            apply_action(&mut s, KeyAction::MenuMove(1));
+            lap.push(s.menu_sel);
+        }
+        assert_eq!(lap, [1, 2, 0]);
+        assert_eq!(s.modal, Modal::Menu, "moving never closes the menu");
+
+        // Row 0 opens Options on its first tab; row 1 opens the global help;
+        // row 2 is Quit, which exits at once when nothing is being served.
+        s.options_tab = 3;
+        s.menu_sel = 0;
+        assert!(!apply_action(&mut s, KeyAction::MenuActivate));
+        assert_eq!(s.modal, Modal::Options);
+        assert_eq!(s.options_tab, 0);
+        s.modal = Modal::Menu;
+        s.menu_sel = 1;
+        assert!(!apply_action(&mut s, KeyAction::MenuActivate));
+        assert_eq!(s.modal, Modal::GlobalHelp);
+        s.modal = Modal::Menu;
+        s.menu_sel = 2;
+        assert!(apply_action(&mut s, KeyAction::MenuActivate));
+    }
+
+    #[test]
+    fn esc_menu_selection_past_the_last_row_does_nothing() {
+        // Nothing sets `menu_sel` out of range (`OpenMenu` resets it and
+        // `MenuMove` wraps it). If it ever were, activating must not take the
+        // destructive Quit path: no quit request, and the menu stays open.
+        let mut s = st();
+        s.modal = Modal::Menu;
+        s.menu_sel = MENU_ITEMS.len() + 4;
+        assert!(!apply_action(&mut s, KeyAction::MenuActivate));
+        assert_eq!(s.modal, Modal::Menu);
     }
 
     #[test]
@@ -1767,6 +1845,86 @@ mod tests {
     }
 
     #[test]
+    fn caps_lock_letters_trigger_the_same_shortcuts() {
+        // Caps Lock delivers the uppercase letter (with SHIFT on Unix, where
+        // it is indistinguishable from Shift+letter).
+        let caps = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT);
+        let on = |c, tab, modal: &Modal| handle_key(caps(c), tab, modal, ChatKeyCtx::default());
+        let none = &Modal::None;
+        assert_eq!(on('Q', ActiveTab::Home, none), KeyAction::Quit);
+        assert_eq!(on('T', ActiveTab::Home, none), KeyAction::OpenThemePicker);
+        assert_eq!(on('J', ActiveTab::Home, none), KeyAction::Move(1));
+        assert_eq!(on('K', ActiveTab::Home, none), KeyAction::Move(-1));
+        for (letter, expected) in [
+            ('S', KeyAction::OpenServices),
+            ('W', KeyAction::OpenServeWizard),
+            ('E', KeyAction::OpenEngineManager),
+            ('D', KeyAction::OpenExamine),
+            ('U', KeyAction::OpenUpdate),
+            ('I', KeyAction::OpenInstall),
+            ('L', KeyAction::OpenLogs),
+            ('B', KeyAction::OpenBenchRun),
+            ('R', KeyAction::OpenRuntimes),
+            ('N', KeyAction::OpenOnboarding),
+            ('A', KeyAction::OpenAutomations),
+            ('C', KeyAction::OpenCommand),
+            ('P', KeyAction::OpenConfig),
+        ] {
+            assert_eq!(on(letter, ActiveTab::Observe, none), expected, "{letter}");
+        }
+        assert_eq!(on('Q', ActiveTab::Home, &Modal::Menu), KeyAction::Quit);
+        for modal in [Modal::Help, Modal::Warnings, Modal::GlobalHelp] {
+            assert_eq!(
+                on('Q', ActiveTab::Home, &modal),
+                KeyAction::Quit,
+                "{modal:?}"
+            );
+        }
+        assert_eq!(
+            on('J', ActiveTab::Home, &Modal::Palette),
+            KeyAction::MenuMove(1)
+        );
+        assert_eq!(
+            on('L', ActiveTab::Home, &Modal::Options),
+            KeyAction::OptionsTab(1)
+        );
+        assert_eq!(
+            on('K', ActiveTab::Home, &Modal::Detail),
+            KeyAction::ScrollModal(-1)
+        );
+        assert_eq!(
+            on('T', ActiveTab::Home, &Modal::ThemePicker),
+            KeyAction::CloseModal
+        );
+        // `I` enters chat insert mode like `i`.
+        let accepted = ChatKeyCtx {
+            focused: false,
+            consent: ChatConsent::Accepted,
+            offer_pending: false,
+        };
+        assert_eq!(
+            handle_key(caps('I'), ActiveTab::Chat, none, accepted),
+            KeyAction::ChatFocus
+        );
+    }
+
+    #[test]
+    fn uppercase_g_keeps_its_own_binding() {
+        // `G` is the one letter bound separately from its lowercase form, so
+        // folding must not turn it into `g`.
+        let shift_g = KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT);
+        let with =
+            |modal: &Modal| handle_key(shift_g, ActiveTab::Home, modal, ChatKeyCtx::default());
+        assert_eq!(with(&Modal::None), KeyAction::SelectLast);
+        assert_eq!(with(&Modal::ThemePicker), KeyAction::SelectLast);
+        assert_eq!(with(&Modal::Detail), KeyAction::ScrollModal(i16::MAX));
+        assert_eq!(
+            hk(KeyCode::Char('g'), ActiveTab::Home),
+            KeyAction::SelectFirst
+        );
+    }
+
+    #[test]
     fn chat_insert_mode_captures_text_and_shortcircuits_hotkeys() {
         let accepted_focused = ChatKeyCtx {
             focused: true,
@@ -1778,6 +1936,8 @@ mod tests {
         assert_eq!(focused(KeyCode::Char('h')), KeyAction::ChatInput('h'));
         assert_eq!(focused(KeyCode::Char('q')), KeyAction::ChatInput('q'));
         assert_eq!(focused(KeyCode::Char('5')), KeyAction::ChatInput('5'));
+        // Text entry keeps the case the user typed; only shortcuts fold it.
+        assert_eq!(focused(KeyCode::Char('Q')), KeyAction::ChatInput('Q'));
         assert_eq!(focused(KeyCode::Backspace), KeyAction::ChatBackspace);
         assert_eq!(focused(KeyCode::Enter), KeyAction::ChatSubmit);
         assert_eq!(focused(KeyCode::Esc), KeyAction::ChatBlur);
@@ -1831,6 +1991,7 @@ mod tests {
         let llm = crate::llm::LlmConfig {
             base_url: "http://127.0.0.1:8000".into(),
             model: "m".into(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
@@ -1858,6 +2019,7 @@ mod tests {
         let gw = crate::llm::LlmConfig {
             base_url: "https://gw/OpenAI".into(),
             model: "gpt-4o-mini".into(),
+            model_named: true,
             api_key: Some("k".into()),
             auth_header: Some("Ocp-Apim-Subscription-Key".into()),
         };
@@ -1872,7 +2034,8 @@ mod tests {
         assert!(s.chat_detecting && s.chat_detect_dispatch);
 
         // event_loop reports a detected local engine.
-        let local = crate::llm::detected_llm_config("http://localhost:13305/v1", "Llama-3.2-3B");
+        let local =
+            crate::llm::detected_llm_config("http://localhost:13305/v1", Some("Llama-3.2-3B"));
         s.set_detect_result(Some(local.clone()));
         assert!(!s.chat_detecting);
         assert_eq!(s.chat_detect_offer.as_ref(), Some(&local));
@@ -1896,13 +2059,14 @@ mod tests {
         let gw = crate::llm::LlmConfig {
             base_url: "https://gw/OpenAI".into(),
             model: "gpt-4o-mini".into(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
         s.set_chat_config(Some(gw.clone()), false);
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:8000/v1",
-            "x",
+            Some("x"),
         )));
         // Dismiss → offer gone, gateway config + Pending consent intact.
         apply_action(&mut s, KeyAction::ChatDetectDismiss);
@@ -1919,7 +2083,7 @@ mod tests {
         s.active_provider = ChatProvider::Openai;
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:13305/v1",
-            "Llama-3.2-3B",
+            Some("Llama-3.2-3B"),
         )));
         apply_action(&mut s, KeyAction::ChatDetectSave);
         assert_eq!(s.chat_consent, ChatConsent::Accepted);

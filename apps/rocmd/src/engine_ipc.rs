@@ -2,23 +2,36 @@
 //
 // SPDX-License-Identifier: MIT
 
-use anyhow::{Context, Result, bail};
+use crate::daemon_host::DaemonHost;
+use anyhow::Result;
 use rocm_core::AppPaths;
 use rocm_engine_protocol::{
-    EngineMethod, EngineRequestEnvelope, EngineResponseEnvelope, HealthcheckRequest,
-    HealthcheckResponse,
+    EngineMethod, EngineStdioOptions, HealthcheckRequest, HealthcheckResponse,
+    decode_engine_response, engine_request_envelope, run_engine_stdio,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::io::Write;
-use std::process::{Command as ProcessCommand, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 
 pub(crate) fn engine_healthcheck_response(
     paths: &AppPaths,
     engine: &str,
     service_id: &str,
 ) -> Result<HealthcheckResponse> {
-    engine_request::<_, HealthcheckResponse>(
+    engine_healthcheck_response_on(&DaemonHost::detect()?, paths, engine, service_id)
+}
+
+/// [`engine_healthcheck_response`] on a given host. The supervisor polls
+/// through the host it started its engine on, so a test can supply both.
+pub(crate) fn engine_healthcheck_response_on(
+    daemon_host: &DaemonHost,
+    paths: &AppPaths,
+    engine: &str,
+    service_id: &str,
+) -> Result<HealthcheckResponse> {
+    engine_request_on::<_, HealthcheckResponse>(
+        daemon_host,
         paths,
         engine,
         service_id,
@@ -40,73 +53,61 @@ pub(crate) fn healthcheck_response_recoverable(response: &HealthcheckResponse) -
     )
 }
 
-/// Re-thread the endpoint key file (public bind only) onto an engine child's
-/// environment, mirroring the initial `rocm serve` spawn. A loopback service
-/// with no stored key leaves the command's environment untouched, matching the
-/// unauthenticated default.
+/// Re-thread the service's endpoint key file onto an engine child's
+/// environment, mirroring the initial `rocm serve` spawn. A service with no
+/// usable stored key leaves the command's environment untouched, which is
+/// right only for a service that does not need one: a loopback bind that did
+/// not ask for `--require-api-key`, the unauthenticated default.
 ///
 /// Returns whether a key was applied. Callers that spawn a *listener* must
-/// check it against the service's host — a public bind with no key would come
-/// up anonymous (see [`ensure_public_service_has_endpoint_key`]). Callers that
-/// only make a stdio plugin call can ignore it.
+/// check it against the service's record — a service that needs a key (a public
+/// bind, or one launched with `--require-api-key`) and has none would come up
+/// anonymous (see [`rocm_core::ensure_public_service_has_endpoint_key`], which
+/// refuses it). Callers that only make a stdio plugin call can ignore it.
 ///
 /// The file must hold a *usable* key, not merely exist: the engine adapters
 /// resolve it with `endpoint_api_key_from_file` and enforce nothing when that
 /// yields `None`, so treating an empty or malformed file as "protected" would
 /// let the guard pass while the endpoint served anonymously.
+///
+/// `key_file_of` answers which key file the service has: production passes
+/// [`usable_endpoint_key_file`], and the supervisor takes it as a parameter so a
+/// test can change the answer between its two guard checks.
 #[must_use]
 pub(crate) fn apply_endpoint_key_env(
     command: &mut ProcessCommand,
     paths: &AppPaths,
     service_id: &str,
+    key_file_of: impl FnOnce(&AppPaths, &str) -> Option<PathBuf>,
 ) -> bool {
-    if let Some(key_file) = rocm_engine_protocol::endpoint_key_file_if_present(paths, service_id)
-        .and_then(|path| rocm_engine_protocol::endpoint_api_key_file_if_valid(&path))
-    {
+    if let Some(key_file) = key_file_of(paths, service_id) {
         command.env(rocm_engine_protocol::ENDPOINT_API_KEY_FILE_ENV, key_file);
         return true;
     }
     false
 }
 
-/// Refuse to respawn a recorded service on a public host without its endpoint
-/// API key, so daemon recovery cannot reopen a protected endpoint anonymously.
-///
-/// Mirrors the guard of the same name in `rocm`; the shared
-/// [`rocm_engine_protocol::is_public_bind_host`] keeps the two classifications
-/// identical for a given `ManagedServiceRecord::host`.
-pub(crate) fn ensure_public_service_has_endpoint_key(
-    host: &str,
-    key_present: bool,
-    requires_api_key: bool,
-) -> Result<()> {
-    // The bind address is not the whole story. A service bound to loopback is
-    // only private until something republishes the port, and a tailnet publish
-    // outlives both the process and this daemon. The requirement is recorded on
-    // the service precisely so recovery can honour it without re-deriving it
-    // from an address that no longer answers the question.
-    if requires_api_key && !key_present {
-        bail!(
-            "refusing to recover a service that was launched with an endpoint API key but no \
-             longer has one: it would come back up without authentication, and something \
-             outside this machine may still be publishing its port. Relaunch it with `{}` {} to \
-             issue a new key.",
-            rocm_engine_protocol::relaunch_command(host, true),
-            rocm_engine_protocol::RELAUNCH_KEY_CHOICE
-        );
-    }
-    if rocm_engine_protocol::is_public_bind_host(host) && !key_present {
-        bail!(
-            "refusing to respawn a service bound to the public host `{host}` without an endpoint \
-             API key: it would come back up without authentication. Relaunch it with `{}` {} to \
-             issue a new key.",
-            rocm_engine_protocol::relaunch_command(host, false),
-            rocm_engine_protocol::RELAUNCH_KEY_CHOICE
-        );
-    }
-    Ok(())
+/// Whether the service has a *usable* endpoint key on disk: a file that exists
+/// and holds a key the engine adapters will enforce. This is the one answer
+/// every recovery path gives the respawn guard as its `key_present`, so the
+/// supervisor, the recovery watcher and the spawn-site check cannot disagree
+/// about what "has a key" means.
+pub(crate) fn has_usable_endpoint_key(paths: &AppPaths, service_id: &str) -> bool {
+    usable_endpoint_key_file(paths, service_id).is_some()
 }
 
+/// The service's endpoint key file, when it exists and holds a usable key.
+pub(crate) fn usable_endpoint_key_file(paths: &AppPaths, service_id: &str) -> Option<PathBuf> {
+    rocm_engine_protocol::endpoint_key_file_if_present(paths, service_id)
+        .and_then(|path| rocm_engine_protocol::endpoint_api_key_file_if_valid(&path))
+}
+
+/// Ask an engine a question about a managed service, through the stdio client
+/// `rocmd` shares with `rocm`.
+///
+/// The engine is reached by running the `rocm` executable as
+/// `__engine-stdio <engine>`, the verb `rocm` serves for its built-in engines
+/// ([`DaemonHost::rocm_binary`] says which executable that is).
 pub(crate) fn engine_request<T, R>(
     paths: &AppPaths,
     engine: &str,
@@ -118,20 +119,49 @@ where
     T: Serialize,
     R: DeserializeOwned,
 {
-    let envelope = EngineRequestEnvelope {
+    engine_request_on(
+        &DaemonHost::detect()?,
+        paths,
+        engine,
+        service_id,
         method,
-        payload: serde_json::to_value(request).context("failed to serialize engine request")?,
-    };
-    let engine_binary =
-        std::env::current_exe().context("failed to resolve current rocm executable path")?;
-    let mut command = ProcessCommand::new(&engine_binary);
-    command
-        .arg("__engine-stdio")
-        .arg(engine)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // A protected public endpoint enforces its key on every request, including
+        request,
+    )
+}
+
+/// [`engine_request`] on a given host, so a test can supply the binary that
+/// answers. The stdio command is `rocm`'s alone, so the daemon runs it on the
+/// `rocm` binary, not on whatever it is itself.
+fn engine_request_on<T, R>(
+    daemon_host: &DaemonHost,
+    paths: &AppPaths,
+    engine: &str,
+    service_id: &str,
+    method: EngineMethod,
+    request: &T,
+) -> Result<R>
+where
+    T: Serialize,
+    R: DeserializeOwned,
+{
+    let envelope = engine_request_envelope(method, request)?;
+    let engine_binary = daemon_host.rocm_binary()?;
+    engine_request_via(&engine_binary, paths, engine, service_id, &envelope)
+}
+
+/// [`engine_request`] with the executable that serves `__engine-stdio` named by
+/// the caller, so a test can point it at a stand-in.
+fn engine_request_via<R>(
+    engine_binary: &Path,
+    paths: &AppPaths,
+    engine: &str,
+    service_id: &str,
+    envelope: &rocm_engine_protocol::EngineRequestEnvelope,
+) -> Result<R>
+where
+    R: DeserializeOwned,
+{
+    // A protected endpoint enforces its key on every request, including
     // this stdio-transported healthcheck — without the carrier the engine
     // adapter's HTTP probe is unauthenticated and the endpoint looks
     // unreachable, which would misclassify a healthy protected service as
@@ -139,50 +169,38 @@ where
     //
     // No host to check here: this is a stdio plugin call, not a listener, so a
     // missing key only weakens this probe rather than opening a port.
-    let _ = apply_endpoint_key_env(&mut command, paths, service_id);
-    let mut child = command.spawn().with_context(|| {
-        format!(
-            "failed to spawn engine stdio process {}",
-            engine_binary.display()
-        )
-    })?;
+    let key_file = usable_endpoint_key_file(paths, service_id);
+    let options = stdio_options(paths, key_file.as_deref());
+    decode_engine_response(run_engine_stdio(
+        engine_binary,
+        ["__engine-stdio", engine],
+        &options,
+        envelope,
+    )?)
+}
 
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .context("engine stdio child did not expose stdin")?;
-        serde_json::to_writer(&mut *stdin, &envelope).context("failed to write engine request")?;
-        stdin.write_all(b"\n")?;
+/// What `rocmd` asks of the shared stdio client; see [`engine_request`].
+///
+/// The child runs on the daemon's own app paths and carries the service's
+/// endpoint key file when there is a usable one. Its stderr is kept for the
+/// error, not forwarded: nobody watches a daemon's terminal, and a healthcheck
+/// asks for no progress.
+const fn stdio_options<'a>(
+    paths: &'a AppPaths,
+    endpoint_key_file: Option<&'a Path>,
+) -> EngineStdioOptions<'a> {
+    EngineStdioOptions {
+        app_paths: Some(paths),
+        env_root: None,
+        endpoint_key_file,
+        // `None` here means "this loopback service needs no key", not "this
+        // child may not see one" — these are the daemon's own children, and
+        // clearing would change what they inherit.
+        withhold_inherited_key_file: false,
+        request_progress: false,
+        forward_stderr: false,
+        note_failing_exit_after_answer: true,
     }
-
-    let output = child
-        .wait_with_output()
-        .context("failed waiting for engine stdio response")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if stderr.is_empty() {
-            bail!("engine stdio process exited with status {}", output.status);
-        }
-        bail!(
-            "engine stdio process exited with status {}: {}",
-            output.status,
-            stderr
-        );
-    }
-    let envelope: EngineResponseEnvelope =
-        serde_json::from_slice(&output.stdout).context("failed to parse engine response")?;
-    if !envelope.ok {
-        let detail = envelope.error.map_or_else(
-            || "unknown engine error".to_owned(),
-            |error| format!("{}: {}", error.code, error.message),
-        );
-        bail!(detail);
-    }
-    let data = envelope
-        .data
-        .context("engine response did not include data")?;
-    serde_json::from_value(data).context("failed to deserialize engine response data")
 }
 
 #[cfg(test)]
@@ -192,57 +210,41 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn recovery_refuses_a_service_that_lost_a_key_it_was_launched_with() {
-        // The daemon keeps its own copy of this guard, and it only knew about
-        // public binds. A loopback service that something republishes — a
-        // tailnet publish outlives this daemon, let alone the process — would
-        // be recovered without authentication, and the rebuilt record would
-        // then disarm `rocm services restart` too.
-        for host in ["127.0.0.1", "localhost", "::1"] {
-            let error = ensure_public_service_has_endpoint_key(host, false, true)
-                .expect_err("a service launched with a key must not be recovered without one");
-            let rendered = format!("{error:#}");
-            assert!(rendered.contains("without authentication"), "{rendered}");
-            assert!(
-                rendered.contains(&format!("rocm serve <model> --host {host} --port <port>")),
-                "the relaunch command must be one that can be run: {rendered}"
+    fn a_key_file_is_a_key_only_when_the_engine_adapters_would_enforce_it() {
+        // The respawn guard's `key_present` is this answer. The engine adapters
+        // enforce nothing for an empty, blank or control-character key file, so
+        // counting any of them as "has a key" would let the guard pass while the
+        // endpoint served anonymously.
+        let (_root, paths) = temp_app_paths("has-usable-endpoint-key");
+        let service_id = "svc-usable-key";
+        let key_path = rocm_engine_protocol::endpoint_key_file_path(&paths, service_id);
+        fs::create_dir_all(paths.services_dir()).unwrap();
+
+        assert!(!has_usable_endpoint_key(&paths, service_id), "no file");
+        for (contents, usable) in [
+            ("", false),
+            ("  \n", false),
+            ("bad\r\nkey", false),
+            ("a-usable-key", true),
+            ("a-usable-key\n", true),
+        ] {
+            fs::write(&key_path, contents).unwrap();
+            assert_eq!(
+                has_usable_endpoint_key(&paths, service_id),
+                usable,
+                "{contents:?}"
             );
-            assert!(
-                rendered.contains("--require-api-key"),
-                "a service launched with a key must be told to relaunch with one: {rendered}"
+            // The key an engine child is given is the same file, so what recovery
+            // reports as present is exactly what it threads onto the child.
+            let mut command = ProcessCommand::new("true");
+            assert_eq!(
+                apply_endpoint_key_env(&mut command, &paths, service_id, usable_endpoint_key_file),
+                usable,
+                "{contents:?}"
             );
         }
-        // With the key still present, recovery proceeds.
-        ensure_public_service_has_endpoint_key("127.0.0.1", true, true).unwrap();
-        // And a service that never had one is untouched.
-        ensure_public_service_has_endpoint_key("127.0.0.1", false, false).unwrap();
-    }
-
-    #[test]
-    fn recovery_respawn_fails_closed_for_a_public_service_without_a_key() {
-        // Daemon recovery re-execs `rocmd supervise` for the recorded host. With
-        // the key gone the child would listen on that public host anonymously,
-        // so the spawn must be refused instead.
-        let error = ensure_public_service_has_endpoint_key("0.0.0.0", false, false).unwrap_err();
-        let rendered = format!("{error:#}");
-        assert!(rendered.contains("without authentication"), "{rendered}");
-        // The command it names must be the public-bind one: `--allow-public-bind`
-        // and no `--require-api-key`, which this branch never asked for.
-        assert!(
-            rendered
-                .contains("rocm serve <model> --host 0.0.0.0 --port <port> --allow-public-bind`"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(rocm_engine_protocol::RELAUNCH_KEY_CHOICE),
-            "{rendered}"
-        );
-
-        ensure_public_service_has_endpoint_key("0.0.0.0", true, false).unwrap();
-        for host in ["127.0.0.1", "localhost", "::1"] {
-            ensure_public_service_has_endpoint_key(host, false, false)
-                .unwrap_or_else(|error| panic!("{host} must not require a key: {error:#}"));
-        }
+        // Another service's key is not this one's.
+        assert!(!has_usable_endpoint_key(&paths, "svc-other"));
     }
 
     #[test]
@@ -253,7 +255,12 @@ mod tests {
         // Loopback service: no key file has ever been written, so the child's
         // environment must be left untouched.
         let mut command = ProcessCommand::new("true");
-        assert!(!apply_endpoint_key_env(&mut command, &paths, service_id));
+        assert!(!apply_endpoint_key_env(
+            &mut command,
+            &paths,
+            service_id,
+            usable_endpoint_key_file
+        ));
         assert!(
             command
                 .get_envs()
@@ -268,7 +275,12 @@ mod tests {
         fs::create_dir_all(paths.services_dir()).unwrap();
         fs::write(&key_path, "secret-key").unwrap();
         let mut command = ProcessCommand::new("true");
-        assert!(apply_endpoint_key_env(&mut command, &paths, service_id));
+        assert!(apply_endpoint_key_env(
+            &mut command,
+            &paths,
+            service_id,
+            usable_endpoint_key_file
+        ));
         let env_value = command
             .get_envs()
             .find_map(|(key, value)| {
@@ -281,10 +293,15 @@ mod tests {
 
         // An empty (or otherwise unusable) key file is not a key: the engine
         // adapters would enforce nothing, so reporting `true` here would let the
-        // respawn guard pass and still open an anonymous public listener.
+        // respawn guard pass and still open an anonymous listener.
         fs::write(&key_path, "   \n").unwrap();
         let mut command = ProcessCommand::new("true");
-        assert!(!apply_endpoint_key_env(&mut command, &paths, service_id));
+        assert!(!apply_endpoint_key_env(
+            &mut command,
+            &paths,
+            service_id,
+            usable_endpoint_key_file
+        ));
         assert!(
             command
                 .get_envs()
@@ -359,5 +376,307 @@ mod tests {
             tokens_per_sec: None,
         };
         assert!(!healthcheck_response_ready(&listing_only));
+    }
+
+    // ---- What `rocmd` asks of the shared stdio client. ----
+    //
+    // The conversation itself (framing, SIGPIPE guard, exit status and answer
+    // handling) is the client's, tested in `rocm-engine-protocol`. These tests
+    // run `rocmd`'s entry point against a stand-in engine child and pin what
+    // `rocmd` chooses: the verb, the environment and the stderr handling. The
+    // other caller's choices are pinned in `apps/rocm/src/engine_ipc.rs`.
+
+    #[test]
+    fn rocmd_runs_the_child_on_its_own_paths_keeps_stderr_and_asks_for_no_progress() {
+        let (_root, paths) = temp_app_paths("stdio-options");
+        let key_file = Path::new("/keys/svc.endpoint-key");
+
+        let options = stdio_options(&paths, Some(key_file));
+        assert_eq!(
+            options.app_paths.map(|p| &p.data_dir),
+            Some(&paths.data_dir)
+        );
+        assert_eq!(options.endpoint_key_file, Some(key_file));
+        // A healthcheck has no install to report progress on, and nobody watches
+        // a daemon's terminal.
+        assert!(!options.request_progress);
+        assert!(!options.forward_stderr);
+        // A daemon's stderr is its log, so a failing exit after an answer leaves a note there.
+        assert!(options.note_failing_exit_after_answer);
+        assert_eq!(options.env_root, None);
+
+        assert_eq!(stdio_options(&paths, None).endpoint_key_file, None);
+    }
+
+    #[cfg(unix)]
+    mod stdio_child {
+        use super::*;
+        use rocm_engine_protocol::EngineRequestEnvelope;
+        use rocm_engine_protocol::fake_engine::FakeEngine;
+        use serde_json::{Value, json};
+        use std::os::unix::process::ExitStatusExt as _;
+
+        const SERVICE_ID: &str = "svc-stdio-child";
+        const STOPPED: &str = r#"{"ok":true,"data":{"stopped":true}}"#;
+
+        fn healthcheck_envelope() -> EngineRequestEnvelope {
+            EngineRequestEnvelope::new(EngineMethod::Healthcheck, json!({"service_id": SERVICE_ID}))
+        }
+
+        fn request(engine: &FakeEngine, paths: &AppPaths) -> Result<Value> {
+            engine_request_via::<Value>(
+                engine.path(),
+                paths,
+                "vllm",
+                SERVICE_ID,
+                &healthcheck_envelope(),
+            )
+        }
+
+        fn ambient(key: &str) -> Option<String> {
+            std::env::var(key).ok()
+        }
+
+        #[test]
+        fn the_child_is_asked_to_serve_the_engine_over_stdio_with_one_line_of_request() {
+            let (_root, paths) = temp_app_paths("stdio-framing");
+            let engine = FakeEngine::answering("rocmd-framing", STOPPED, 0);
+            let answer = request(&engine, &paths).unwrap();
+
+            assert_eq!(answer, json!({"stopped": true}));
+            assert_eq!(engine.argv(), ["__engine-stdio", "vllm"]);
+            assert_eq!(
+                engine.stdin(),
+                format!(
+                    "{{\"protocol_version\":\"{}\",\"method\":\"healthcheck\",\
+                     \"payload\":{{\"service_id\":\"svc-stdio-child\"}}}}\n",
+                    rocm_engine_protocol::ENGINE_PROTOCOL_VERSION
+                )
+            );
+        }
+
+        #[test]
+        fn the_endpoint_key_file_reaches_the_child_only_when_it_holds_a_usable_key() {
+            let (_root, paths) = temp_app_paths("stdio-endpoint-key");
+            let key_env = rocm_engine_protocol::ENDPOINT_API_KEY_FILE_ENV;
+
+            let keyless = FakeEngine::answering("rocmd-keyless", STOPPED, 0);
+            request(&keyless, &paths).unwrap();
+            assert_eq!(keyless.env(key_env), ambient(key_env));
+
+            let key_path = rocm_engine_protocol::endpoint_key_file_path(&paths, SERVICE_ID);
+            fs::create_dir_all(paths.services_dir()).unwrap();
+            fs::write(&key_path, "   \n").unwrap();
+            let unusable = FakeEngine::answering("rocmd-unusable-key", STOPPED, 0);
+            request(&unusable, &paths).unwrap();
+            assert_eq!(unusable.env(key_env), ambient(key_env));
+
+            fs::write(&key_path, "secret-key").unwrap();
+            let keyed = FakeEngine::answering("rocmd-keyed", STOPPED, 0);
+            request(&keyed, &paths).unwrap();
+            assert_eq!(keyed.env(key_env).as_deref(), key_path.to_str());
+        }
+
+        #[test]
+        fn the_child_runs_on_the_daemons_app_paths() {
+            let (_root, paths) = temp_app_paths("stdio-app-paths");
+            let engine = FakeEngine::answering("rocmd-app-paths", STOPPED, 0);
+            request(&engine, &paths).unwrap();
+            assert_eq!(
+                engine.env("ROCM_CLI_CONFIG_DIR").as_deref(),
+                paths.config_dir.to_str()
+            );
+            assert_eq!(
+                engine.env("ROCM_CLI_DATA_DIR").as_deref(),
+                paths.data_dir.to_str()
+            );
+            assert_eq!(
+                engine.env("ROCM_CLI_CACHE_DIR").as_deref(),
+                paths.cache_dir.to_str()
+            );
+        }
+
+        #[test]
+        fn a_nonzero_exit_that_still_answered_is_decoded_not_discarded() {
+            let (_root, paths) = temp_app_paths("stdio-nonzero");
+            let answered = FakeEngine::answering("rocmd-answers-then-fails", STOPPED, 2);
+            assert_eq!(
+                request(&answered, &paths).unwrap(),
+                json!({"stopped": true})
+            );
+
+            let failed = FakeEngine::answering(
+                "rocmd-error-then-fails",
+                r#"{"ok":false,"error":{"code":"stop_failed","message":"it broke"}}"#,
+                1,
+            );
+            assert_eq!(
+                request(&failed, &paths).unwrap_err().to_string(),
+                "stop_failed: it broke"
+            );
+        }
+
+        #[test]
+        fn a_crash_with_no_answer_reports_the_status_and_stderr() {
+            let (_root, paths) = temp_app_paths("stdio-crash");
+            let crash = FakeEngine::new("rocmd-crash", true, "echo boom >&2\nexit 3");
+            assert_eq!(
+                request(&crash, &paths).unwrap_err().to_string(),
+                "engine stdio process exited with code 3: boom"
+            );
+        }
+
+        #[test]
+        fn an_unparseable_answer_carries_the_childs_stderr() {
+            let (_root, paths) = temp_app_paths("stdio-garbage");
+            let garbage =
+                FakeEngine::new("rocmd-garbage", true, "printf 'not json'\necho oops >&2");
+            assert_eq!(
+                request(&garbage, &paths).unwrap_err().to_string(),
+                "failed to parse engine response envelope: the engine's stdout is not JSON \
+                 (expected ident at line 1 column 2), starting with `not json` (an engine \
+                 writes only its JSON answer to stdout; logs go to stderr); stderr: oops"
+            );
+        }
+
+        /// A request to a child that has already exited is an ordinary error
+        /// wherever SIGPIPE stands: ignored (Rust's startup default, which the
+        /// test harness keeps) or at its default action, which is how `rocm`
+        /// runs and so how `rocm daemon` runs this code. Re-executes this
+        /// test in a fresh process for each case, since changing the disposition
+        /// process-wide would race sibling tests.
+        #[test]
+        #[allow(unsafe_code)] // libc::signal, to restore the default action in the child
+        fn a_request_to_a_child_that_already_exited_is_an_error_whatever_the_sigpipe_disposition() {
+            if let Some(arm) = std::env::var_os("ROCMD_TEST_ENGINE_SIGPIPE_ARM") {
+                if arm == "default-action" {
+                    // SAFETY: installing a signal disposition is always safe.
+                    unsafe {
+                        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                    }
+                }
+                let (_root, paths) = temp_app_paths("stdio-sigpipe");
+                let engine = FakeEngine::new("rocmd-sigpipe", false, "exit 3");
+                // Larger than a pipe buffer, so the write reaches the closed read end.
+                let big = "x".repeat(1 << 20);
+                let envelope =
+                    EngineRequestEnvelope::new(EngineMethod::Healthcheck, json!({ "blob": big }));
+                let result = engine_request_via::<Value>(
+                    engine.path(),
+                    &paths,
+                    "vllm",
+                    SERVICE_ID,
+                    &envelope,
+                );
+                let error = result.expect_err("the engine never answered");
+                assert!(
+                    format!("{error:#}").contains("failed to write engine request"),
+                    "{error:#}"
+                );
+                return;
+            }
+
+            let run_arm = |arm: &str| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "engine_ipc::tests::stdio_child::a_request_to_a_child_that_already_exited_is_an_error_whatever_the_sigpipe_disposition",
+                        "--exact",
+                        "--nocapture",
+                    ])
+                    .env("ROCMD_TEST_ENGINE_SIGPIPE_ARM", arm)
+                    .status()
+                    .unwrap()
+            };
+
+            let ignored = run_arm("ignored");
+            assert!(ignored.success(), "{ignored:?}");
+
+            let default_action = run_arm("default-action");
+            assert_eq!(
+                default_action.signal(),
+                None,
+                "SIGPIPE killed the process instead of surfacing as an error: {default_action:?}"
+            );
+            assert!(default_action.success(), "{default_action:?}");
+        }
+    }
+
+    /// The stdio command is `rocm`'s alone: a daemon run as `rocmd` asks the
+    /// engine through the `rocm` beside it, which `rocmd` answered with an
+    /// unrecognised-subcommand error, so its readiness checks and its engine
+    /// stops could never succeed.
+    ///
+    /// The stand-in `rocm` records its arguments, reads the request line and
+    /// answers with an `ok` envelope.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn engine_request_runs_the_stdio_command_on_the_rocm_beside_rocmd() -> Result<()> {
+        use crate::test_support::{lock_script_tests, script_tools, write_executable_script};
+
+        let _serial = lock_script_tests();
+        let tools = script_tools();
+        let (root, paths) = temp_app_paths("engine-request-on-rocm");
+        let seen = root.join("rocm-args.txt");
+        write_executable_script(
+            &root.join("rocm"),
+            &tools,
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nread -r _request\n{}\n",
+                seen.display(),
+                r#"printf '%s\n' '{"ok":true,"data":{"status":"ready"}}'"#
+            ),
+        )?;
+        let daemon_host = DaemonHost::new(root.join("rocmd"), false);
+
+        // The first exec of a new file can lose a race with an unrelated fork
+        // (ETXTBSY); the spawn then fails at once, and one more try is enough.
+        let mut outcome = Err(anyhow::anyhow!("not attempted"));
+        for _ in 0..10 {
+            outcome = engine_request_on::<_, serde_json::Value>(
+                &daemon_host,
+                &paths,
+                "vllm",
+                "svc-engine-request",
+                EngineMethod::Healthcheck,
+                &serde_json::json!({ "service_id": "svc-engine-request" }),
+            );
+            match &outcome {
+                Err(error) if format!("{error:#}").contains("Text file busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        let args = fs::read_to_string(&seen).unwrap_or_default();
+        fs::remove_dir_all(&root).ok();
+
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["__engine-stdio", "vllm"],
+            "the engine must be asked through `rocm __engine-stdio <engine>`"
+        );
+        assert_eq!(outcome?, serde_json::json!({ "status": "ready" }));
+        Ok(())
+    }
+
+    /// With no `rocm` beside `rocmd` the request fails, and says what it looked
+    /// for, instead of running a command `rocmd` does not have.
+    #[test]
+    fn engine_request_without_a_rocm_beside_rocmd_names_it() {
+        let (root, paths) = temp_app_paths("engine-request-no-rocm");
+        let error = engine_request_on::<_, serde_json::Value>(
+            &DaemonHost::new(root.join("rocmd"), false),
+            &paths,
+            "vllm",
+            "svc-engine-request",
+            EngineMethod::Healthcheck,
+            &serde_json::json!({ "service_id": "svc-engine-request" }),
+        )
+        .expect_err("no rocm to ask");
+        fs::remove_dir_all(root).ok();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("no engine commands"), "{text}");
+        assert!(text.contains("unable to locate sibling binary"), "{text}");
     }
 }

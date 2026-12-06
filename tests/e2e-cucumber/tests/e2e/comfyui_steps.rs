@@ -34,6 +34,21 @@
 //! (`crates/rocm-dash-tui/src/app/tool_approval.rs`) asserts that envelope is collapsed
 //! out of the chat.
 //!
+//! `comfyui-15` to `comfyui-19` cover the other half of that selection: with
+//! nothing chosen, the install recovers the runtime `rocm setup` created before
+//! it counts the ready ones, as `rocm serve` does, so a runtime the registry
+//! lost is found. They plant a ready runtime and the setup folder that names it,
+//! but no registry entry. `comfyui-15` previews the install with `--dry-run`,
+//! which prints the `--runtime-id` of the runtime it chose and writes nothing,
+//! so the registry still has no entry afterwards; `comfyui-16` runs the install
+//! against an existing checkout and finds the entry written back; `comfyui-17`
+//! runs the command the preview printed, from the state the preview left, and
+//! finds the same entry written back. `comfyui-18` runs that command with a
+//! registry that cannot be written and finds the failure to restore the entry
+//! reported. `comfyui-19` plants a setup folder whose runtime is no longer
+//! usable next to one ready registered runtime and finds the preview using the
+//! registered one without registering the unusable one.
+//!
 //! `comfyui-04` covers the source-archive download spinner under a real PTY,
 //! mirroring `download_progress_pty.feature`'s tarball scenario but for
 //! `download_and_extract_source`'s in-process `GzDecoder`/`tar` unpack, which
@@ -72,9 +87,29 @@
 //!
 //! `comfyui-14` is the GPU-only EAI-8051 guard: it installs ComfyUI into a real,
 //! isolated managed runtime and asserts the runtime's torch stack is unchanged, no
-//! `nvidia-*` distributions appeared, and the install really added packages. It
-//! reuses `comfyui-03`'s argument-less `comfyui install` When step.
+//! `nvidia-*` distributions appeared beyond the runtime's baseline, and the install
+//! really added packages. On a host whose baseline already holds the `nvidia-*` set
+//! a CUDA 13 torch wheel declares (gfx942/gfx950, issue #1154), the `nvidia-*` check
+//! cannot see that torch arrive; `assert_torch_unchanged`'s exact version comparison
+//! is what catches it there. It reuses `comfyui-03`'s argument-less `comfyui
+//! install` When step.
+//!
+//! `comfyui-20` and `comfyui-21` cover a saved record of the ComfyUI
+//! rocm-cli started that cannot be parsed: they plant a `running.json` cut
+//! off mid-write. `comfyui-20` also plants the layout an install leaves: a
+//! manifest under the data dir naming a `source` folder under the runtime,
+//! and a run log in the `logs` folder beside that `source` folder, where
+//! `start` writes it. `comfyui-22` plants no record at all. All three point
+//! the default address `status` and `stop` check at a port the scenario
+//! chooses (`ROCM_CLI_COMFYUI_DEFAULT_ADDRESS_PORT_OVERRIDE`, read only by
+//! `e2e-test-hooks` builds): `comfyui-20` at a free one, so `stop` moves the
+//! record aside; `comfyui-21` at one it holds open, so `stop` keeps it until
+//! the listener is dropped; and `comfyui-22` at one it holds open with no
+//! record. `comfyui-21` and `comfyui-22` also run a chat turn with tools on
+//! and no assistant model running, which the CLI answers from its own
+//! read-only `comfyui status` call, and read its "ROCm CLI summary".
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -194,6 +229,21 @@ fn rocm_library_filename(shortname: &str) -> String {
 /// confusing downstream assertion instead of on the fixture. If this step starts
 /// failing after an edit here, suspect the manifest shape first.
 fn plant_ready_runtime(data: &Path, key: &str) {
+    let manifest = plant_ready_runtime_tree(data, key);
+    let registry = data.join("runtimes").join("registry");
+    std::fs::create_dir_all(&registry)
+        .unwrap_or_else(|e| panic!("failed to create {}: {e}", registry.display()));
+    std::fs::write(
+        registry.join(format!("{key}.json")),
+        serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
+    )
+    .unwrap_or_else(|e| panic!("failed to write the planted runtime manifest: {e}"));
+}
+
+/// The on-disk half of [`plant_ready_runtime`]: the install root and what the
+/// readiness check needs under it. Returns the manifest JSON that describes it,
+/// leaving it to the caller whether the registry gets an entry.
+fn plant_ready_runtime_tree(data: &Path, key: &str) -> serde_json::Value {
     let install_root = data.join("runtimes").join("roots").join(key);
     let sdk_root = install_root.join("sdk");
     let sdk_bin = sdk_root.join("bin");
@@ -208,7 +258,7 @@ fn plant_ready_runtime(data: &Path, key: &str) {
     write_fixture(&amdhip, "stub");
     write_fixture(&hipblas, "stub");
 
-    let manifest = serde_json::json!({
+    serde_json::json!({
         "runtime_key": key,
         "runtime_id": key,
         "channel": "release",
@@ -229,16 +279,7 @@ fn plant_ready_runtime(data: &Path, key: &str) {
             ],
         },
         "installed_at_unix_ms": 1,
-    });
-
-    let registry = data.join("runtimes").join("registry");
-    std::fs::create_dir_all(&registry)
-        .unwrap_or_else(|e| panic!("failed to create {}: {e}", registry.display()));
-    std::fs::write(
-        registry.join(format!("{key}.json")),
-        serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
-    )
-    .unwrap_or_else(|e| panic!("failed to write the planted runtime manifest: {e}"));
+    })
 }
 
 /// Combined stdout+stderr of the recorded `rocm` invocation. The refusal is an
@@ -443,7 +484,7 @@ async fn install_folder_line_names_source_checkout(world: &mut E2eWorld) {
 
 #[when("the user checks ComfyUI status")]
 async fn user_checks_comfyui_status(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "status"]);
+    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -478,6 +519,34 @@ async fn plant_two_ready_runtimes(world: &mut E2eWorld) {
 #[when("the user installs ComfyUI without choosing a runtime")]
 async fn install_comfyui_without_runtime(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "install"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// Runs the `install command:` line of the preview in `world.cli_output`, as a
+/// user would copy it: every word after `rocm` is an argument. The runtime key
+/// planted for these scenarios needs no shell quoting, so splitting on
+/// whitespace is the whole parse; the first word is checked so a line in
+/// another shape fails here rather than running something else.
+#[when("the user runs the install command the preview printed")]
+async fn run_the_install_command_the_preview_printed(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let line = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("install command:"))
+        .unwrap_or_else(|| panic!("the preview printed no install command:\n{stdout}"));
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(
+        words.first().copied(),
+        Some("rocm"),
+        "the printed command should start with `rocm`: {line}"
+    );
+    assert!(
+        words.contains(&"--runtime-id") && !words.contains(&"--dry-run"),
+        "the printed command should name its runtime and not preview: {line}"
+    );
+    let (stdout, stderr, rc) = crate::run_rocm(world, &words[1..]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -534,6 +603,251 @@ async fn refusal_lists_both_keys(world: &mut E2eWorld) {
             "refusal should list runtime key `{key}`, got:\n{text}"
         );
     }
+}
+
+// --- comfyui-15: the install finds the runtime setup created ---
+
+/// The one runtime `comfyui-15` plants. Not in [`RUNTIME_KEYS`], which are the
+/// two the ambiguity scenario needs.
+const SETUP_RUNTIME_KEY: &str = "e2e-setup-created-runtime";
+
+fn registry_dir(world: &E2eWorld) -> PathBuf {
+    data_dir(world).join("runtimes").join("registry")
+}
+
+#[given("a ready ROCm runtime that setup created and the registry has forgotten")]
+async fn plant_runtime_setup_created_and_registry_forgot(world: &mut E2eWorld) {
+    let data = data_dir(world);
+    let manifest = plant_ready_runtime_tree(&data, SETUP_RUNTIME_KEY);
+    let install_root = data.join("runtimes").join("roots").join(SETUP_RUNTIME_KEY);
+    // The install tree's own copy of its manifest is what makes the registry
+    // entry recoverable. Without it recovery finds nothing to restore and the
+    // scenario would pass or fail for the wrong reason.
+    write_fixture(
+        &install_root.join(".rocm-cli-runtime.json"),
+        &serde_json::to_string_pretty(&manifest).expect("manifest serialises"),
+    );
+    // Black-box: plain JSON matching the CLI's on-disk config schema. `setup`
+    // naming the folder is what lets recovery find the tree; there is no
+    // registry entry, and that is the state under test.
+    write_fixture(
+        &root(world).join("config").join("config.json"),
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "setup": { "therock_venv": install_root.display().to_string() },
+        }))
+        .expect("config serialises"),
+    );
+    assert!(
+        !registry_dir(world)
+            .join(format!("{SETUP_RUNTIME_KEY}.json"))
+            .exists(),
+        "the registry must start without the runtime for this scenario to mean anything"
+    );
+}
+
+#[when("the user previews a ComfyUI install without choosing a runtime")]
+async fn preview_comfyui_install_without_runtime(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "install", "--dry-run"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the preview selects that runtime")]
+async fn preview_selects_setup_runtime(world: &mut E2eWorld) {
+    let text = refusal_text(world);
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the preview should succeed, got:\n{text}"
+    );
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    assert!(
+        stdout.lines().any(|line| line.contains("install command:")
+            && line.contains(&format!("--runtime-id {SETUP_RUNTIME_KEY}"))),
+        "the preview should name the runtime setup created in its install command, got:\n{text}"
+    );
+}
+
+#[then("the runtime registry has an entry for it again")]
+async fn registry_has_the_setup_runtime_again(world: &mut E2eWorld) {
+    let entry = registry_dir(world).join(format!("{SETUP_RUNTIME_KEY}.json"));
+    assert!(
+        entry.is_file(),
+        "selecting the runtime setup created should have written {} back",
+        entry.display()
+    );
+}
+
+/// A preview promises not to change files, and the registry entry is a file: the
+/// runtime it named is not registered by having been previewed.
+#[then("the runtime registry still has no entry for it")]
+async fn registry_still_lacks_the_setup_runtime(world: &mut E2eWorld) {
+    let entry = registry_dir(world).join(format!("{SETUP_RUNTIME_KEY}.json"));
+    assert!(
+        !entry.exists(),
+        "a `--dry-run` preview must not write {}",
+        entry.display()
+    );
+}
+
+#[given("a ComfyUI checkout that needs nothing beyond the runtime's torch stack")]
+async fn comfyui_checkout_needing_no_dependencies(world: &mut E2eWorld) {
+    let source_dir = data_dir(world)
+        .join("runtimes")
+        .join("roots")
+        .join(SETUP_RUNTIME_KEY)
+        .join("apps")
+        .join("comfyui")
+        .join("source");
+    // Every ComfyUI release has a `main.py`. The requirements name only the
+    // torch stack the runtime provides, which the install filters out, so it
+    // reaches no package index.
+    write_fixture(&source_dir.join("main.py"), "");
+    write_fixture(
+        &source_dir.join("requirements.txt"),
+        "torch==2.4.0\ntorchvision==0.19.0\ntorchaudio==2.4.0\n",
+    );
+}
+
+/// What stands where the registry directory should be for `comfyui-18`. A plain
+/// file stops every user, an administrator included, from creating the registry,
+/// where a read-only directory would not stop `root`.
+const UNWRITABLE_REGISTRY_CONTENTS: &str = "not a directory";
+
+#[given("the runtime registry cannot be written")]
+async fn runtime_registry_cannot_be_written(world: &mut E2eWorld) {
+    let registry = registry_dir(world);
+    assert!(
+        !registry.exists(),
+        "the registry must not exist yet for this step to mean anything"
+    );
+    write_fixture(&registry, UNWRITABLE_REGISTRY_CONTENTS);
+}
+
+/// The failing install names the entry it could not restore, so the user learns
+/// why, and is not told that setup left no runtime: the runtime exists, and the
+/// preview just named it.
+#[then("the install is refused because the runtime's registry entry could not be restored")]
+async fn install_refused_for_the_registry_entry(world: &mut E2eWorld) {
+    let text = refusal_text(world);
+    assert!(
+        world.cli_rc.is_some_and(|rc| rc != 0),
+        "the install should fail when the registry cannot take the runtime back, got:\n{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "failed to restore setup runtime `{SETUP_RUNTIME_KEY}`"
+        )),
+        "the failure should name the runtime whose entry could not be restored, got:\n{text}"
+    );
+    assert!(
+        !text.contains("Install ROCm first"),
+        "the failure must not tell the user to install ROCm when setup left a runtime, got:\n{text}"
+    );
+}
+
+#[then("the runtime registry is as it was")]
+async fn runtime_registry_is_as_it_was(world: &mut E2eWorld) {
+    let registry = registry_dir(world);
+    assert_eq!(
+        std::fs::read_to_string(&registry).ok().as_deref(),
+        Some(UNWRITABLE_REGISTRY_CONTENTS),
+        "a failed restore must leave {} as it found it",
+        registry.display()
+    );
+}
+
+#[then("the install uses the runtime setup created")]
+async fn install_uses_the_setup_runtime(world: &mut E2eWorld) {
+    let text = refusal_text(world);
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the install should succeed, got:\n{text}"
+    );
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    assert!(
+        stdout.contains("action: install") && stdout.contains("ROCm runtime: 7.13.0"),
+        "the install should report the runtime setup created, got:\n{text}"
+    );
+}
+
+// --- comfyui-19: an unusable setup runtime beside a ready registered one ---
+
+/// The setup runtime `comfyui-19` plants and breaks. Not [`SETUP_RUNTIME_KEY`],
+/// so the two scenarios cannot be mistaken for each other in a failure.
+const STALE_SETUP_RUNTIME_KEY: &str = "e2e-stale-setup-runtime";
+
+#[given("a ready ROCm runtime in the registry")]
+async fn plant_one_registered_ready_runtime(world: &mut E2eWorld) {
+    plant_ready_runtime(&data_dir(world), RUNTIME_KEY);
+}
+
+#[given("a setup folder whose runtime is no longer usable")]
+async fn plant_setup_folder_with_an_unusable_runtime(world: &mut E2eWorld) {
+    let data = data_dir(world);
+    let manifest = plant_ready_runtime_tree(&data, STALE_SETUP_RUNTIME_KEY);
+    let install_root = data
+        .join("runtimes")
+        .join("roots")
+        .join(STALE_SETUP_RUNTIME_KEY);
+    write_fixture(
+        &install_root.join(".rocm-cli-runtime.json"),
+        &serde_json::to_string_pretty(&manifest).expect("manifest serialises"),
+    );
+    write_fixture(
+        &root(world).join("config").join("config.json"),
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "setup": { "therock_venv": install_root.display().to_string() },
+        }))
+        .expect("config serialises"),
+    );
+    // The interpreter is what the readiness check needs and what goes missing
+    // when a setup folder goes stale. Without removing it this runtime would be
+    // a second ready one and the scenario would assert the wrong thing.
+    let python = manifest["python_executable"]
+        .as_str()
+        .expect("the planted manifest records an interpreter");
+    std::fs::remove_file(python).unwrap_or_else(|e| panic!("failed to remove {python}: {e}"));
+}
+
+#[then("the preview selects the registered runtime")]
+async fn preview_selects_the_registered_runtime(world: &mut E2eWorld) {
+    let text = refusal_text(world);
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the preview should succeed, got:\n{text}"
+    );
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    assert!(
+        stdout.lines().any(|line| line.contains("install command:")
+            && line.contains(&format!("--runtime-id {RUNTIME_KEY}"))),
+        "the preview should name the registered runtime in its install command, got:\n{text}"
+    );
+    // The recovery error names the runtime ("setup runtime `<key>` ... is not
+    // usable"); other output can say "not usable" about something else, such as
+    // the Python the install prepares.
+    assert!(
+        !text.contains(STALE_SETUP_RUNTIME_KEY),
+        "the unusable setup runtime must not be reported while another runtime is ready, got:\n{text}"
+    );
+}
+
+#[then("the runtime registry holds only the registered runtime")]
+async fn registry_holds_only_the_registered_runtime(world: &mut E2eWorld) {
+    let mut names: Vec<String> = std::fs::read_dir(registry_dir(world))
+        .unwrap_or_else(|e| panic!("the registry should be readable: {e}"))
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![format!("{RUNTIME_KEY}.json")],
+        "the unusable setup runtime must not be written into the registry"
+    );
 }
 
 /// Pacing knobs for `comfyui-04`'s download server, mirroring
@@ -602,6 +916,11 @@ async fn paced_comfyui_source_archive_fixture(world: &mut E2eWorld) {
         "ROCM_CLI_COMFYUI_SOURCE_ARCHIVE_URL_OVERRIDE",
         format!("{base}/archive/comfyui-source.tar.gz").into(),
     ));
+    // This planted runtime would otherwise make the install's startup update
+    // check run first, ahead of the download this scenario observes: on the
+    // Strix Halo WSL2 lane the check's `uv` and Python downloads sometimes
+    // outlast `PTY_SCREEN_TIMEOUT`, so the spinner is never reached.
+    disable_startup_update_check(world);
 }
 
 #[when("the user installs ComfyUI under a real terminal")]
@@ -746,13 +1065,29 @@ async fn used_comfyui_install(world: &mut E2eWorld) {
     {
         write_fixture(&source.join(relative), contents);
     }
-    // With a runtime installed, a scenario's first `rocm` call otherwise runs
-    // the CLI's startup update check for this planted runtime: a real `uv`
-    // download, a managed-Python setup and a package-index query, 10-15s on a
-    // hosted runner. Nothing here is about updates, and while that call runs
-    // it blocks the thread cucumber polls every other scenario from (#661).
-    // Every command these scenarios run goes through
-    // `run_keeping_scenario_env`, so this reaches all of them.
+    disable_startup_update_check(world);
+}
+
+/// Keeps the CLI's startup update check from running in this scenario.
+///
+/// With a runtime installed, a scenario's first `rocm` call otherwise runs the
+/// check for the planted runtime: a real `uv` download, a managed-Python setup
+/// and a package-index query. That takes 10-15s on a hosted runner and
+/// unbounded time on a slow network, it prints its progress on the terminal of
+/// the command that triggered it, and while it runs it blocks the thread
+/// cucumber polls every other scenario from (#661). A scenario that waits for
+/// the install's own output under a deadline (`comfyui-04`'s download spinner)
+/// would spend that deadline inside the check instead. Nothing here is about
+/// updates.
+///
+/// This is `command_env`, so it reaches the two ways these scenarios run `rocm`
+/// that apply it: `run_keeping_scenario_env` (through
+/// `run_rocm_with_scenario_env` in `tests/e2e.rs`, which reads `command_env`;
+/// the wrapper restores it afterwards) and `TuiSession::spawn` in
+/// `tests/e2e/tui_driver.rs` (through `spawn_binary_with_env`, which overlays
+/// `command_env` onto the child and leaves it in place). It does not reach
+/// plain `run_rocm` or `run_rocm_ok`, which ignore `command_env`.
+pub(crate) fn disable_startup_update_check(world: &mut E2eWorld) {
     world
         .command_env
         .push(("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", "1".into()));
@@ -1272,6 +1607,9 @@ async fn stop_comfyui(world: &mut E2eWorld) {
         rc, 0,
         "`rocm comfyui stop` failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
 }
 
 /// Leaves the installed folder as a reinstall killed part-way through
@@ -1468,30 +1806,418 @@ async fn answer_clear_of_interruption(world: &mut E2eWorld) {
     }
 }
 
-#[given("rocm-cli's saved record of the ComfyUI it started cannot be read")]
+/// The note `status`, `stop` and a reinstall print over the unreadable
+/// record, up to the parse error that follows the path.
+fn unreadable_state_note_prefix(world: &E2eWorld) -> String {
+    format!(
+        "rocm-cli's record of the ComfyUI it started cannot be parsed ({}: ",
+        running_state_path(world).display()
+    )
+}
+
+/// What the unreadable-record fixture plants: a record cut off mid-write.
+const UNREADABLE_RECORD: &str = "{\"app_id\": \"comfy";
+
+/// Where `stop` moves an unreadable record it sets aside.
+fn unreadable_record_aside_path(world: &E2eWorld) -> PathBuf {
+    running_state_path(world).with_file_name("running.json.unreadable")
+}
+
+/// Points the address `status`, the chat's status answer and `stop` check for
+/// a ComfyUI rocm-cli has no readable record of at `port`, instead of
+/// ComfyUI's default port, which a host may be using itself.
+fn check_default_address_on(world: &mut E2eWorld, port: u16) {
+    world.command_env.push((
+        "ROCM_CLI_COMFYUI_DEFAULT_ADDRESS_PORT_OVERRIDE",
+        port.to_string().into(),
+    ));
+}
+
+fn default_address_url(world: &E2eWorld) -> String {
+    let port = world
+        .command_env
+        .iter()
+        .rev()
+        .find(|(key, _)| *key == "ROCM_CLI_COMFYUI_DEFAULT_ADDRESS_PORT_OVERRIDE")
+        .map(|(_, port)| port.to_string_lossy().into_owned())
+        .expect("the scenario chose what answers on ComfyUI's default address");
+    format!("http://127.0.0.1:{port}")
+}
+
+#[given("rocm-cli's saved record of the ComfyUI it started cannot be parsed")]
 async fn unreadable_saved_state(world: &mut E2eWorld) {
+    write_fixture(&running_state_path(world), UNREADABLE_RECORD);
+}
+
+/// What `rocm comfyui install` into a managed runtime leaves for `status`,
+/// the chat's status answer and `logs` to read: a manifest under rocm-cli's
+/// own app folder naming a `source` folder under the runtime, as a real
+/// install does. Nothing here runs it.
+#[given("ComfyUI is installed into a ROCm runtime rocm-cli manages")]
+async fn comfyui_is_installed(world: &mut E2eWorld) {
+    let data = data_dir(world);
+    let app = data.join("apps").join("comfyui");
+    let source = comfyui_source_dir(world);
+    let runtime_root = data.join("runtimes").join("roots").join(RUNTIME_KEY);
+    let manifest = serde_json::json!({
+        "app_id": "comfyui",
+        "runtime_key": RUNTIME_KEY,
+        "runtime_id": RUNTIME_KEY,
+        "runtime_version": "7.0.0",
+        "runtime_root": runtime_root,
+        "python_executable": runtime_root.join("bin").join("python3"),
+        "source_url": "https://example.invalid/comfyui.tar.gz",
+        "source_path": source,
+        "requirements_path": source.join("requirements.txt"),
+        "pip_cache_dir": null,
+        "log_path": comfyui_run_log_path(world).with_file_name("install-e2e.log"),
+        "torch_version": null,
+        "torch_cuda_available": true,
+        "installed_at_unix_ms": 1,
+    });
     write_fixture(
-        &data_dir(world)
-            .join("apps")
-            .join("comfyui")
-            .join("state")
-            .join("running.json"),
-        "{\"app_id\": \"comfy",
+        &app.join("manifests").join("current.json"),
+        &serde_json::to_string_pretty(&manifest).expect("manifest serializes"),
+    );
+    disable_startup_update_check(world);
+}
+
+/// The lines the run log `start` saved holds.
+const COMFYUI_RUN_LOG: &str = "Starting server\nTo see the GUI go to: http://127.0.0.1:8188\n";
+
+/// Where `start` writes its log for the managed-runtime install above:
+/// beside the runtime's `source` folder, outside rocm-cli's own app folder.
+fn comfyui_run_log_path(world: &E2eWorld) -> PathBuf {
+    comfyui_source_dir(world)
+        .with_file_name("logs")
+        .join("start-e2e.log")
+}
+
+#[given("a run log saved when rocm-cli started that ComfyUI")]
+async fn comfyui_run_log_saved_by_start(world: &mut E2eWorld) {
+    write_fixture(&comfyui_run_log_path(world), COMFYUI_RUN_LOG);
+}
+
+#[then("the logs show that run log")]
+async fn comfyui_logs_show_the_run_log(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let mut expected = format!(
+        "Run log\n  saved file: {}\n  latest output:\n",
+        comfyui_run_log_path(world).display()
+    );
+    for line in COMFYUI_RUN_LOG.lines() {
+        let _ = writeln!(expected, "    {line}");
+    }
+    assert!(
+        stdout.contains(&expected),
+        "expected:\n{expected}\ngot:\n{stdout}"
+    );
+}
+
+/// A loopback port that was free a moment ago and has nothing bound to it.
+#[given("nothing answers on ComfyUI's default address")]
+async fn nothing_answers_on_the_default_address(world: &mut E2eWorld) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("failed to find a free loopback port")
+        .port();
+    check_default_address_on(world, port);
+}
+
+#[given("something answers on ComfyUI's default address")]
+async fn something_answers_on_the_default_address(world: &mut E2eWorld) {
+    let port = hold_answering_port(world);
+    check_default_address_on(world, port);
+}
+
+#[given("what answered on ComfyUI's default address has stopped")]
+async fn what_answered_has_stopped(world: &mut E2eWorld) {
+    world.comfyui_port_listener = None;
+}
+
+#[then("status says it cannot tell whether the ComfyUI rocm-cli started is running")]
+async fn status_says_running_state_unknown(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "`rocm comfyui status` must not fail over an unreadable record\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("Running\n  status: unknown\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("  note: {}", unreadable_state_note_prefix(world))),
+        "status must name the unreadable record, got:\n{stdout}"
+    );
+    // The next step it names is the one the scenario runs next.
+    assert!(
+        stdout.contains(
+            "  next step: run `rocm comfyui stop`, which moves the unreadable record aside and stops \
+             no process\n"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("comfyui start"), "{stdout}");
+    // Reading the status changed nothing.
+    assert!(running_state_path(world).is_file());
+}
+
+/// What `status` and `stop` advise over an unreadable record while something
+/// answers on the default address. The scenario takes the first way out it
+/// names; the second, moving the record aside by hand, is proved by the unit
+/// test `stop_over_an_unreadable_record_keeps_it_while_something_answers` in
+/// `apps/rocm/src/comfyui/process.rs`.
+fn what_answers_next_step(world: &E2eWorld) -> String {
+    let url = default_address_url(world);
+    format!(
+        "stop what answers at {url} yourself, then run `rocm comfyui stop` again; if what \
+         answers there is not the ComfyUI rocm-cli started, move {} aside yourself instead",
+        running_state_path(world).display()
+    )
+}
+
+#[then("status says something answers there and advises stopping it before running stop again")]
+async fn status_says_something_answers(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let url = default_address_url(world);
+    assert_eq!(world.cli_rc, Some(0), "{stdout}");
+    assert!(stdout.contains("Running\n  status: unknown\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "  url: {url}\n  note: something answers at {url}, the only address rocm-cli \
+             checked; it cannot tell whether that is the ComfyUI it started\n  next step: {}\n",
+            what_answers_next_step(world)
+        )),
+        "{stdout}"
+    );
+}
+
+#[then("the answer says it cannot tell whether ComfyUI is running and does not advise starting it")]
+async fn answer_says_running_state_unknown(world: &mut E2eWorld) {
+    let answer = world.cli_output.clone().unwrap_or_default();
+    assert!(answer.contains("ComfyUI: installed\n"), "{answer}");
+    assert!(answer.contains("Running: unknown\n"), "{answer}");
+    assert!(
+        answer.contains(&format!("Note: {}", unreadable_state_note_prefix(world))),
+        "{answer}"
+    );
+    assert!(
+        answer.contains(
+            "Next step: run `rocm comfyui stop`, which moves the unreadable record aside and stops no \
+             process.\n"
+        ),
+        "{answer}"
+    );
+    assert!(!answer.contains("comfyui start"), "{answer}");
+}
+
+/// Runs the command `status`'s next step names, as printed: the words of its
+/// first backtick span.
+#[when("the user runs the stop that status advised")]
+async fn run_the_stop_status_advised(world: &mut E2eWorld) {
+    let (status, _, _) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let line = status
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("next step:"))
+        .unwrap_or_else(|| panic!("status names no next step:\n{status}"));
+    let command = line.split('`').nth(1).unwrap_or_default();
+    let words: Vec<&str> = command.split_whitespace().collect();
+    assert_eq!(
+        words.first(),
+        Some(&"rocm"),
+        "the next step is not a rocm command: {line}"
+    );
+    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &words[1..]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// Records what `stop` printed without judging its exit code, which over an
+/// unreadable record depends on what answers on the default address; the
+/// `Then` steps judge it.
+#[when("the user stops ComfyUI while its record cannot be parsed")]
+async fn stop_comfyui_over_unreadable_record(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "stop"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("stop says it stopped nothing and set the unreadable record aside")]
+async fn stop_set_the_unreadable_record_aside(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    let aside = unreadable_record_aside_path(world);
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("  status: unknown\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("  note: {}", unreadable_state_note_prefix(world))),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("  moved aside to: {}\n", aside.display())),
+        "{stdout}"
+    );
+    // This pins the wording only: the scenario starts no process. That stop
+    // ends none over an unreadable record is proved by the unit test
+    // `stop_sets_an_unreadable_record_aside_and_stops_no_process` in
+    // `apps/rocm/src/comfyui/process.rs`, whose record names the test's own
+    // process.
+    assert!(
+        stdout.contains(&format!(
+            "  note: no process was stopped; rocm-cli checked only {}, where nothing answers, \
+             so a ComfyUI started on another address is not covered; the moved-aside record is \
+             kept at {}\n",
+            default_address_url(world),
+            unreadable_record_aside_path(world).display()
+        )),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("status: stopped"), "{stdout}");
+    // What it says it did: the record moved, unchanged, to the place named.
+    assert!(!running_state_path(world).exists(), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&aside).ok().as_deref(),
+        Some(UNREADABLE_RECORD)
+    );
+}
+
+#[then("stop fails, keeps the record and says to stop what answers there first")]
+async fn stop_kept_the_unreadable_record(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    let url = default_address_url(world);
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "  note: no process was stopped, and the record was left in place\n  next step: {}\n",
+            what_answers_next_step(world)
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(&format!("something answers at {url}")),
+        "{stderr}"
+    );
+    // What it says it did: the record is where it was, and nothing was moved.
+    assert_eq!(
+        std::fs::read_to_string(running_state_path(world))
+            .ok()
+            .as_deref(),
+        Some(UNREADABLE_RECORD)
+    );
+    assert!(!unreadable_record_aside_path(world).exists());
+}
+
+/// A chat turn with tools on and the local provider, which has no model
+/// running here, so the CLI answers from its own read-only `comfyui status`
+/// call and prints its deterministic "ROCm CLI summary" of it.
+#[when("the user asks the assistant about ComfyUI while no assistant model is running")]
+async fn ask_the_assistant_about_comfyui(world: &mut E2eWorld) {
+    disable_startup_update_check(world);
+    let (stdout, stderr, rc) = run_keeping_scenario_env(
+        world,
+        &[
+            "chat",
+            "--tools",
+            "--provider",
+            "local",
+            "--prompt",
+            "Is ComfyUI running?",
+        ],
+    );
+    assert_eq!(rc, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// The lines under the chat's "ROCm CLI summary" heading.
+fn assistant_summary(world: &E2eWorld) -> String {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let summary: Vec<&str> = stdout
+        .lines()
+        .skip_while(|line| *line != "ROCm CLI summary")
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .collect();
+    assert!(!summary.is_empty(), "no ROCm CLI summary in:\n{stdout}");
+    summary.join("\n")
+}
+
+#[then("the assistant's summary says ComfyUI is running but was not started by rocm-cli")]
+async fn assistant_summary_running_outside(world: &mut E2eWorld) {
+    let summary = assistant_summary(world);
+    assert!(
+        summary.contains("  Running: running (not started by rocm-cli)."),
+        "{summary}"
+    );
+    assert!(!summary.contains("not running"), "{summary}");
+    // The status the summary was read from names the address the scenario
+    // holds open, so the line is about that listener.
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let url = default_address_url(world);
+    assert!(stdout.contains(&format!("  url: {url}\n")), "{stdout}");
+}
+
+#[then("the assistant's summary says it cannot tell whether ComfyUI is running and why")]
+async fn assistant_summary_unknown(world: &mut E2eWorld) {
+    let summary = assistant_summary(world);
+    assert!(summary.contains("  Running: unknown."), "{summary}");
+    assert!(
+        summary.contains(&format!("  Note: {}", unreadable_state_note_prefix(world))),
+        "{summary}"
+    );
+    assert!(
+        summary.contains(&format!("  Next step: {}.", what_answers_next_step(world))),
+        "{summary}"
+    );
+    // Asking changed nothing: the record is still where it was.
+    assert_eq!(
+        std::fs::read_to_string(running_state_path(world))
+            .ok()
+            .as_deref(),
+        Some(UNREADABLE_RECORD)
+    );
+}
+
+#[then("ComfyUI status no longer reports an unreadable record")]
+async fn status_no_longer_reports_unreadable_record(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    assert_eq!(rc, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!stdout.contains("status: unknown"), "{stdout}");
+    assert!(!stdout.contains("cannot be parsed"), "{stdout}");
+    // `NOT_STARTED_BY_ROCM_CLI_STATUS` in `apps/rocm/src/comfyui.rs`; the
+    // `rocm` crate is a binary with no library, so it cannot be imported here.
+    assert!(
+        stdout.contains("  status: not started by rocm-cli\n"),
+        "{stdout}"
     );
 }
 
 #[then("the reinstall says it could not tell whether ComfyUI was running")]
 async fn reinstall_notes_unreadable_state(world: &mut E2eWorld) {
     let stdout = world.cli_output.clone().unwrap_or_default();
-    let state = data_dir(world)
-        .join("apps")
-        .join("comfyui")
-        .join("state")
-        .join("running.json");
-    let prefix = format!("Note: failed to parse {}", state.display());
+    let prefix = format!("Note: {}", unreadable_state_note_prefix(world));
     let suffix = format!(
-        "; whether a ComfyUI started by rocm-cli is running from {} is unknown, so the \
-         reinstall is not refused for it",
+        "so whether that ComfyUI is running is unknown; it names no process `rocm comfyui stop` \
+         could stop, so the reinstall of {} is not refused for it, and a ComfyUI still running \
+         from there may have its code replaced under it",
         comfyui_source_dir(world).display()
     );
     assert!(
@@ -1689,13 +2415,6 @@ fn installed_distributions(python: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The `nvidia-*` CUDA distributions installed in the interpreter's environment.
-/// A ROCm runtime should have none; ComfyUI's install dragging any in is the
-/// EAI-8051 defect.
-fn nvidia_distributions(python: &Path) -> Vec<String> {
-    nvidia_only(installed_distributions(python))
-}
-
 fn nvidia_only(distributions: Vec<String>) -> Vec<String> {
     distributions
         .into_iter()
@@ -1717,7 +2436,7 @@ async fn setup_isolated_runtime(world: &mut E2eWorld) {
     crate::run_rocm_ok(world, &["install", "sdk", "--yes"]);
 }
 
-#[given("the runtime has torch and no CUDA packages")]
+#[given("the runtime has torch")]
 async fn assert_baseline_torch_present(world: &mut E2eWorld) {
     let python = sole_runtime_python(world);
     let stack = torch_stack_versions(&python);
@@ -1728,13 +2447,26 @@ async fn assert_baseline_torch_present(world: &mut E2eWorld) {
         python.display()
     );
     let distributions = installed_distributions(&python);
-    let nvidia = nvidia_only(distributions.clone());
-    assert!(
-        nvidia.is_empty(),
-        "runtime already has nvidia-* distributions before ComfyUI install; premise \
-         absent: {}",
-        nvidia.join(", ")
+    // The runtime's own SDK/engine install may already carry `nvidia-*` wheels on some
+    // hosts (gfx942/gfx950 lanes show 15 before ComfyUI runs, issue #1154), so the
+    // guard measures only what the ComfyUI install adds. The baseline goes to two
+    // places because they reach different readers: stderr is the job's live console
+    // log (xtask's `e2e` runs the test binary with inherited stdio), while only the
+    // results directory is uploaded as the artifact, where
+    // `e2e_cucumber::runtime_baseline::record` writes it to `runtime-baseline.log`.
+    let baseline_line = e2e_cucumber::runtime_baseline::describe(
+        &python,
+        distributions.len(),
+        &nvidia_only(distributions.clone()),
     );
+    eprintln!("{baseline_line}");
+    if let Err(error) = e2e_cucumber::runtime_baseline::record(
+        &crate::results_path(),
+        world.current_scenario.as_deref().unwrap_or("scenario"),
+        &baseline_line,
+    ) {
+        eprintln!("runtime baseline not archived: {error}");
+    }
     // Record the exact baseline torch stack so the post-install step can require it to
     // be unchanged (see `assert_torch_unchanged`), and the baseline package set so
     // it can require the install to have actually added something (see
@@ -1771,7 +2503,7 @@ async fn assert_install_succeeded(world: &mut E2eWorld) {
 async fn assert_dependencies_installed(world: &mut E2eWorld) {
     // Closes the last vacuity path a zero exit code leaves open. `comfyui::install`
     // guards the whole `uv` install with `if !packages.is_empty()`
-    // (`apps/rocm/src/comfyui.rs`), so an empty filtered requirement list skips it
+    // (`apps/rocm/src/comfyui/install.rs`), so an empty filtered requirement list skips it
     // and still exits 0 — leaving the runtime untouched and every invariant below
     // passing having installed nothing.
     //
@@ -1813,13 +2545,36 @@ async fn assert_torch_unchanged(world: &mut E2eWorld) {
     );
 }
 
+// Compares `nvidia-*` NAMES against the baseline, so it only sees a name the runtime
+// did not already have. On a host whose baseline already holds the `nvidia-*` set a
+// CUDA 13 torch wheel declares (the 15 names on the gfx942/gfx950 lanes, issue
+// #1154), a CUDA torch pulling in those same names adds none, and this assertion
+// passes. `assert_torch_unchanged` compares the exact `torch`/`torchvision`/
+// `torchaudio` version strings, including the local `+rocm...` label, and is what
+// catches that regression there. On a baseline without `nvidia-*` wheels (the
+// gfx1100 lane) both checks catch it.
 #[then("no nvidia-* packages were added to the runtime")]
 async fn assert_no_nvidia_packages(world: &mut E2eWorld) {
     let python = sole_runtime_python(world);
-    let nvidia = nvidia_distributions(&python);
+    let baseline = world
+        .comfyui_baseline_distributions
+        .as_ref()
+        .expect("no baseline distribution set was captured");
+    let after = installed_distributions(&python);
+    let added = nvidia_added(baseline, &after);
     assert!(
-        nvidia.is_empty(),
-        "ComfyUI install added CUDA nvidia-* distributions to the ROCm runtime: {}",
-        nvidia.join(", ")
+        added.is_empty(),
+        "ComfyUI install added CUDA nvidia-* distributions to the ROCm runtime: {} \
+         (python: {})",
+        added.join(", "),
+        python.display()
     );
+}
+
+/// The `nvidia-*` distributions in `after` that `baseline` did not have.
+fn nvidia_added(baseline: &[String], after: &[String]) -> Vec<String> {
+    nvidia_only(after.to_vec())
+        .into_iter()
+        .filter(|name| !baseline.contains(name))
+        .collect()
 }

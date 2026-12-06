@@ -9,10 +9,9 @@
 //! Mechanically relocated from `main.rs` with no behavior change — the
 //! `dispatch()` call site stays `automations(command)`, re-imported with
 //! `render_daemon_text` via
-//! `use crate::automations::{automations, render_daemon_text};`. As of
-//! Phase 6f (ROCMAI-210, see `docs/architecture.md`) this module also owns the
-//! rendering/classification
-//! helpers behind `render_automations_text` (the `rocm automations` status
+//! `use crate::automations::{automations, render_daemon_text};`. This
+//! module also owns the rendering/classification helpers behind
+//! `render_automations_text` (the `rocm automations` status
 //! report: watcher status/policy lines, recent automation activity, and
 //! plain-language proposal/audit summaries) and `render_daemon_text` (the
 //! `rocm daemon --status` summary) — both folded in from `main.rs` alongside
@@ -28,11 +27,11 @@
 //! `watcher_plain_trigger`, `watcher_plain_action`, `watcher_policy_note`),
 //! and `render_daemon_text`. `render_automations_text` and
 //! `render_daemon_text` are `pub(crate)`: `main.rs`'s `dispatch()` calls
-//! `render_daemon_text` directly (via the re-import above), and `chat.rs`'s
-//! deterministic tool summaries call both. Everything else here has no
-//! caller outside this module (including `watcher_policy_note`, now that the
-//! `automations()` handler above reaches it locally rather than through a
-//! crate-root re-import) and stays private.
+//! `render_daemon_text` directly (via the re-import above), and `chat/mcp_bridge.rs`'s
+//! read-only command runner calls both. Everything else here has no
+//! caller outside this module (including `watcher_policy_note`, which the
+//! `automations()` handler and `render_automations_text` both reach locally
+//! rather than through a crate-root re-import) and stays private.
 //!
 //! The cluster's regression tests live in this module's own `mod tests`,
 //! reaching the shared `test_paths` fixture through `crate::tests::` the
@@ -52,22 +51,27 @@ use crate::{AutomationsCommand, format_bytes};
 
 pub(crate) fn automations(command: Option<AutomationsCommand>) -> Result<()> {
     let paths = AppPaths::discover()?;
-    let mut config = RocmCliConfig::load(&paths)?;
     match command.unwrap_or(AutomationsCommand::List) {
         AutomationsCommand::List => {
+            let config = RocmCliConfig::load(&paths)?;
             print!("{}", render_automations_text(&paths, &config)?);
         }
         AutomationsCommand::Enable { watcher, mode } => {
+            // Loaded, changed and saved under the config lock (see
+            // `RocmCliConfig::update`), so a concurrent settings change survives.
+            // Refused before the lock is taken, so a refusal writes nothing.
             let Some(spec) = builtin_watcher(&watcher) else {
                 bail!("unknown watcher: {watcher}");
             };
-            let entry = config.watcher_config_mut(spec.id);
-            entry.enabled = true;
-            if let Some(mode) = mode {
-                entry.mode = Some(mode.into());
-            }
-            config.automations.daemon_enabled = true;
-            config.save(&paths)?;
+            let config = RocmCliConfig::update(&paths, |config| {
+                let entry = config.watcher_config_mut(spec.id);
+                entry.enabled = true;
+                if let Some(mode) = mode {
+                    entry.mode = Some(mode.into());
+                }
+                config.automations.daemon_enabled = true;
+                Ok(config.clone())
+            })?;
             println!("automation watcher enabled");
             println!("  watcher: {}", spec.id);
             println!("  mode: {}", config.effective_watcher_mode(spec).as_str());
@@ -82,17 +86,19 @@ pub(crate) fn automations(command: Option<AutomationsCommand>) -> Result<()> {
             let Some(spec) = builtin_watcher(&watcher) else {
                 bail!("unknown watcher: {watcher}");
             };
-            let entry = config.watcher_config_mut(spec.id);
-            entry.enabled = false;
-            if !config
-                .automations
-                .watchers
-                .values()
-                .any(|watcher| watcher.enabled)
-            {
-                config.automations.daemon_enabled = false;
-            }
-            config.save(&paths)?;
+            RocmCliConfig::update(&paths, |config| {
+                let entry = config.watcher_config_mut(spec.id);
+                entry.enabled = false;
+                if !config
+                    .automations
+                    .watchers
+                    .values()
+                    .any(|watcher| watcher.enabled)
+                {
+                    config.automations.daemon_enabled = false;
+                }
+                Ok(())
+            })?;
             println!("automation watcher disabled");
             println!("  watcher: {}", spec.id);
             println!("  config: {}", paths.config_path().display());
@@ -436,7 +442,7 @@ pub(crate) fn render_daemon_text(paths: &AppPaths, config: &RocmCliConfig) -> St
     let _ = writeln!(output, "Startup: on demand");
     let _ = writeln!(
         output,
-        "Why it runs: automation checks and local model servers use it when needed."
+        "Why it runs: enabled automation checks (server recovery is one) need it; it stops on its own when none is on."
     );
     let _ = writeln!(
         output,

@@ -2,12 +2,17 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Local-server log rendering, the `rocm services` status/log surfaces, and
-//! the internal sandbox-tool execution (stop/restart/list) behind the
-//! chat/LLM tool-calling path and the daemon-free managed-service lifecycle.
+//! Local-server log rendering and the `rocm services` status/log surfaces,
+//! plus the managed-service record reads and the `stop_server` answer shape the
+//! stop and restart paths build on.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change — Phase 6f
-//! (ROCMAI-209) of the `main.rs` modularization (see `docs/architecture.md`).
+//! Mechanically relocated from `main.rs` with no behavior change, and later
+//! narrowed twice: the process-control cluster (stop, restart and the internal
+//! sandbox-tool runner) lives in `service_control.rs`, and the `--follow` tail
+//! (`follow_service_logs`, `FollowCursor`, `FollowFooter`) in
+//! `service_log_follow.rs` (see `docs/architecture.md`). The log *views* here
+//! read a bounded tail (`rocm_core::LogTail`), which is not what a
+//! `FollowCursor` does.
 //!
 //! This module owns: the CLI/TUI logs browser (`render_logs_text`,
 //! `render_logs_browser_text`, `render_logs_browser_page_text`,
@@ -18,112 +23,81 @@
 //! status surfaces (`render_services_text`, `render_services_json`,
 //! `render_service_logs_text`, `render_service_logs_text_with_options`,
 //! `render_service_action_result`, `read_managed_service_manifest`,
-//! `load_managed_service`), the internal `rocmd`-compatible status/sandbox
-//! surface (`render_internal_status_text`, `run_internal_sandbox_tool`), and
-//! the managed-service stop/restart implementation behind both the sandbox
-//! tool and `rocm services stop|restart` (`terminate_recorded_service_pids`,
-//! the `MANAGED_STOP_GRACE` constant, `stop_internal_managed_service`,
-//! `stop_internal_managed_service_with`,
-//! `stop_internal_managed_service_confirmed_with`,
-//! `unload_lemonade_service_model`, `apply_restart_runtime_pin`,
-//! `load_service_for_restart`, `restart_child_argv`,
-//! `restart_internal_managed_service`, `restart_internal_managed_service_with`,
-//! `update_restarting_record`, `record_restarted_child`,
-//! `record_restart_readiness`), plus `validate_service_id`, `list_log_files`,
-//! `read_optional_tail_lines`, and the CLI-lifecycle-log tail formatting
-//! helpers (`format_cli_lifecycle_tail_line`, `lifecycle_event_label`,
-//! `humanize_log_label`, `lifecycle_field`, `read_tail_lines`).
+//! `load_managed_service`), the internal `rocmd`-compatible
+//! status surface (`render_internal_status_text`), the `stop_server` answer shape
+//! (`internal_stop_server_value`, `service_stop_unconfirmed`) and its renderer
+//! (`render_unconfirmed_service_stop`, `process_check_command`), plus
+//! `validate_service_id`, `list_log_files`, `read_optional_tail_lines`, and the
+//! CLI-lifecycle-log tail formatting helpers (`format_cli_lifecycle_tail_line`,
+//! `lifecycle_event_label`, `humanize_log_label`, `lifecycle_field`,
+//! `read_log_tail`).
 //!
-//! Two items physically interleaved in this span in `main.rs` moved with it
-//! rather than staying behind, since neither has a caller outside this
-//! cluster: the `LogBrowserEntry` struct (used only by
-//! `collect_log_browser_entries`/`filter_log_browser_entries`) and the
-//! `MANAGED_STOP_GRACE` constant (used by
-//! `stop_internal_managed_service_confirmed_with` and the uninstall gate).
-//! `LogBrowserEntry` stays private; the constant is `pub(crate)`.
+//! The `LogBrowserEntry` struct moved here with the logs browser and stays
+//! private.
 //!
 //! `dispatch()` calls directly into this module at several points —
-//! `render_internal_status_text`, `run_internal_sandbox_tool`,
-//! `render_service_logs_text`, `render_logs_browser_text`, and
-//! `render_logs_text` — re-imported via `use crate::services_text::{...};`.
-//! `services_cmd.rs`'s `services()` calls `render_services_text`,
-//! `render_services_json` and `render_service_logs_text` through its own
-//! imports, and its `run_approved_service_action` also reads
-//! `render_service_action_result`, `run_internal_sandbox_tool`, and
-//! `validate_service_id`. `service_records.rs` reads `validate_service_id`
-//! (in `service_record_artifacts` and `remove_managed_service_record`) and
+//! `render_internal_status_text`, `render_service_logs_text`,
+//! `render_logs_browser_text`, and `render_logs_text` — re-imported via
+//! `use crate::services_text::{...};`. `services_cmd.rs`'s `services()` calls
+//! `render_services_text`, `render_services_json` and
+//! `render_service_logs_text` through its own imports, and its
+//! `run_approved_service_action` and
+//! `finish_service_action` also read `render_service_action_result`,
+//! `service_stop_unconfirmed` and `validate_service_id`. `service_records.rs`
+//! reads `validate_service_id` (in `service_record_artifacts` and
+//! `remove_managed_service_record`) and
 //! `load_managed_service` (in `remove_managed_service_record` and
 //! `apply_service_prune_plan`).
-//! `load_managed_service` and `restart_internal_managed_service` are
-//! `pub(crate)` and read from `runtime_services.rs` (reconciling live servers
-//! against a runtime activation) and from `managed_service_status.rs`'s own
-//! test module; `read_tail_lines`, `render_logs_text`, `render_logs_browser_text`,
-//! `render_services_text`, `render_service_logs_text`, and
-//! `validate_service_id` are also `pub(crate)` and read from `chat.rs`'s
-//! deterministic tool-output summaries; `read_optional_tail_lines` and
+//! `load_managed_service` is `pub(crate)` and read from `runtime_services.rs`
+//! (reconciling live servers against a runtime activation), from
+//! `service_control.rs` and from `managed_service_status.rs`'s own test module;
+//! `read_managed_service_manifest`, `internal_stop_server_value` and
+//! `process_check_command` are `pub(crate)` for `service_control.rs` (the last
+//! one only for its tests); `load_managed_service` and
+//! `render_service_logs_text` are also what `service_log_follow.rs` calls back
+//! into this module for (the liveness re-read and the snapshot it prints before
+//! the follow starts); `read_log_tail`, `render_logs_text`,
+//! `render_logs_browser_text`, `render_services_text` and
+//! `render_service_logs_text` are also `pub(crate)` and read from
+//! `chat/mcp_bridge.rs`'s read-only command runner; `validate_service_id` is also
+//! `pub(crate)` and read from `tool_policy.rs`'s service-tool validation,
+//! `services_cmd.rs` and `service_records.rs`; `read_optional_tail_lines` and
 //! `render_service_action_result` are also `pub(crate)` and read from
 //! `service_launch.rs`'s managed-spawn/attach path. Every other item in this
-//! list has no caller outside this module and stays private — including
-//! `restart_internal_managed_service_with`, `restart_child_argv`,
-//! `load_service_for_restart`, `apply_restart_runtime_pin`,
-//! `unload_lemonade_service_model`, `record_restarted_child`, and
-//! `record_restart_readiness`: only this module's own wrappers and tests call
-//! them, even though `main.rs`'s doc comments on sibling modules
-//! (`engine_runtime_select.rs`, `gpu_policy.rs`) still name them as callers of
-//! *those* modules' functions.
+//! list has no caller outside this module and stays private.
 //!
-//! The cluster's regression tests live in this module's own `mod tests`,
-//! reaching shared fixtures (`test_paths`, `plant_service_record_on_runtime`,
-//! `OLD_RUNTIME_KEY`, `NEW_RUNTIME_KEY`) through `crate::tests::` the same way
-//! other mechanically relocated modules do, and `runtime_services::` through
-//! its own `use crate::runtime_services;` for the handful of tests that drive
-//! this cluster's restart/stop behavior through `runtime_services`'s public
-//! entry points rather than calling it directly. Two tests that call this
-//! cluster's `load_managed_service` only incidentally — their primary subject
-//! is `runtime_services::pin_service_record_to_runtime`/
+//! The regression tests for what stays here live in this module's own
+//! `mod tests`, reaching shared fixtures (`test_paths`) through `crate::tests::`
+//! the same way other mechanically relocated modules do. The tests that drive
+//! the stop and restart paths moved to `service_control.rs` and the ones that
+//! drive the `--follow` tail to `service_log_follow.rs`; `assert_no_retry_line`
+//! stays here as a `pub(crate)` helper because it checks this module's
+//! unconfirmed-stop rendering and `service_launch.rs`'s tests read it too. Two
+//! tests that call `load_managed_service` only incidentally — their primary
+//! subject is `runtime_services::pin_service_record_to_runtime`/
 //! `restore_service_record_pin` and
 //! `runtime_services::restart_service_onto_runtime_with`'s outcome
 //! classification respectively — stay in `main.rs`'s shared `mod tests`
 //! instead.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
-#[cfg(not(windows))]
-use std::process::Stdio;
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rocm_core::{AppPaths, EndpointReadiness, ManagedServiceRecord};
-use rocm_engine_protocol::{DEFAULT_LOG_TAIL_LINES, EngineMethod, StopRequest, StopResponse};
+use rocm_core::{AppPaths, ManagedServiceRecord};
+use rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES;
 
-use crate::endpoint_keys;
-use crate::engine_ipc::{builtin_engine_serve_http_args, engine_request};
-#[cfg(not(windows))]
-use crate::engine_runtime_select::apply_app_path_env;
-#[cfg(windows)]
-use crate::engine_runtime_select::{app_path_env_var_refs, app_path_env_var_values};
-use crate::engine_runtime_select::{
-    http_post_local_service_json, managed_service_launcher_path, parse_engine_recipe_json_arg,
-    wait_for_service_http_ready,
-};
-use crate::engines_cmd::env_root_for_service;
-use crate::gpu_policy::parse_device_policy;
+use crate::engine_ipc::fetch_service_devices;
 use crate::managed_service_status::{
     load_managed_services, local_server_sidebar_status, managed_service_is_live,
     managed_service_sidebar_counts, refresh_managed_service_runtime_liveness,
 };
 use crate::service_hints::{self, service_action_past_tense};
-use crate::service_launch::ensure_public_service_has_endpoint_key;
-#[cfg(not(windows))]
-use crate::service_launch::{
-    attach_background_stdio, detach_background_command, managed_engine_startup_failure_detail,
-    managed_service_process_command,
-};
-use crate::{SandboxToolArg, cli_lifecycle_log_path, status_for_readiness};
+use crate::shell_quote::shell_quote;
+use crate::{SandboxToolArg, cli_lifecycle_log_path};
 
 pub(crate) fn render_logs_text(paths: &AppPaths) -> String {
     render_logs_browser_text(paths, None)
@@ -204,16 +178,22 @@ fn render_logs_browser_page_text_with_options(
     if query.is_some() {
         let _ = writeln!(output, "Recent activity: filtered by search");
     } else {
-        let recent_lines = read_optional_tail_lines(&lifecycle_path, 8, "CLI lifecycle log");
-        if recent_lines.is_empty() {
+        let recent = read_optional_log_tail(&lifecycle_path, 8, "CLI lifecycle log");
+        if recent.newest_line_exceeds_the_read_bound() {
+            let _ = writeln!(
+                output,
+                "Recent activity: none shown; {}",
+                rocm_core::newest_line_exceeds_bound_notice()
+            );
+        } else if recent.lines.is_empty() {
             let _ = writeln!(output, "Recent activity: no activity yet");
         } else {
             let _ = writeln!(
                 output,
                 "Recent activity: last {} line(s)",
-                recent_lines.len()
+                recent.lines.len()
             );
-            for line in recent_lines {
+            for line in recent.lines {
                 let _ = writeln!(output, "  {}", format_cli_lifecycle_tail_line(&line));
             }
         }
@@ -277,7 +257,15 @@ struct LogBrowserEntry {
 fn collect_log_browser_entries(paths: &AppPaths) -> Vec<LogBrowserEntry> {
     let lifecycle_path = cli_lifecycle_log_path(paths);
     let mut entries = Vec::new();
-    for line in read_optional_tail_lines(&lifecycle_path, 8, "CLI lifecycle log") {
+    let lifecycle = read_optional_log_tail(&lifecycle_path, 8, "CLI lifecycle log");
+    if lifecycle.newest_line_exceeds_the_read_bound() {
+        // Not a lifecycle record, so it is not formatted as one.
+        entries.push(LogBrowserEntry {
+            source: "lifecycle".to_owned(),
+            line: omitted_output_placeholder("CLI lifecycle log"),
+        });
+    }
+    for line in lifecycle.lines {
         entries.push(LogBrowserEntry {
             source: "lifecycle".to_owned(),
             line: format_cli_lifecycle_tail_line(&line),
@@ -377,12 +365,67 @@ fn write_past_attempts_hint(output: &mut String, past_attempts: usize, newest_id
     );
     let _ = writeln!(output, "  See them: rocm services list --all");
     if let Some(id) = newest_id {
-        let _ = writeln!(output, "  Read the newest: rocm services logs {id}");
+        // Quoted like every other `rocm services … <id>` hint, so the line is
+        // the argv it names even for an id that is not one inert word.
+        let _ = writeln!(
+            output,
+            "  Read the newest: rocm services logs {}",
+            shell_quote(id)
+        );
     }
     let _ = writeln!(output, "  Reclaim the space: rocm services prune");
 }
 
+/// The `anthropic endpoint:` row of a service listing.
+///
+/// Only a service that reports `ready` is probed: the endpoint is published when
+/// the engine first lists its model and is gone with the process, so for any
+/// other status the answer would say nothing the status does not. The probe is
+/// the same cheap `/v1/models` listing the OpenAI endpoint is judged by.
+fn anthropic_endpoint_line(paths: &AppPaths, record: &ManagedServiceRecord, url: &str) -> String {
+    let responding = record.status != "ready"
+        || rocm_core::anthropic_endpoint_ready(
+            url,
+            Some(record.served_model_name()),
+            crate::endpoint_keys::endpoint_api_key(paths, &record.service_id).as_deref(),
+            Duration::from_millis(750),
+        );
+    format_anthropic_endpoint_line(url, responding)
+}
+
+fn format_anthropic_endpoint_line(url: &str, responding: bool) -> String {
+    if responding {
+        format!("  anthropic endpoint: {url}")
+    } else {
+        format!("  anthropic endpoint: {url} (not responding)")
+    }
+}
+
+/// `rocm services list`, and `rocm chat`'s `services` command, which runs this
+/// in process and renders the same text. Not the MCP tool of the same name,
+/// which has its own renderer and no `device:` row.
+///
+/// **No longer a pure local read.** Since ROCMAI-550 it makes one live
+/// `Healthcheck` RPC per *ready* service to fill the `device:` row, bounded in
+/// aggregate by `engine_ipc::SERVICE_DEVICE_PROBE_BUDGET` — see that constant
+/// for the ~18s worst case and for which `services` surface pays it. The chat
+/// command pays it too, rather than show a device-less view of the same list.
 pub(crate) fn render_services_text(paths: &AppPaths, all: bool) -> Result<String> {
+    render_services_text_with_devices(paths, all, |ready| fetch_service_devices(paths, ready))
+}
+
+/// [`render_services_text`] with the live device probe injected.
+///
+/// Split out because the probe is the one thing a unit test cannot have: in
+/// default CI it answers nothing, so deleting the `device:` row would stay
+/// green outside the GPU lanes. The seam takes only the probe — which services
+/// are offered to it and where the row lands stay in the shared body, so a
+/// test can pin both.
+fn render_services_text_with_devices(
+    paths: &AppPaths,
+    all: bool,
+    probe_devices: impl FnOnce(Vec<(&str, &str)>) -> HashMap<String, String>,
+) -> Result<String> {
     // Counts describe the WHOLE registry, not the rows this view keeps. The
     // default view hides records that are not live, and counting the filtered
     // list made the header say "none ready" on a host whose only local servers
@@ -396,7 +439,7 @@ pub(crate) fn render_services_text(paths: &AppPaths, all: bool) -> Result<String
         .iter()
         .find(|record| !managed_service_is_live(record))
         .map(|record| record.service_id.clone());
-    let records = all_records
+    let mut records = all_records
         .into_iter()
         .filter(|record| all || managed_service_is_live(record))
         .collect::<Vec<_>>();
@@ -411,11 +454,9 @@ pub(crate) fn render_services_text(paths: &AppPaths, all: bool) -> Result<String
         } else {
             writeln!(output, "No local servers are running.")
         };
-        // Gate the separator on the same condition as the hint, not just on
-        // `!all`: `write_past_attempts_hint` early-returns at zero, so a host
-        // that has never served would otherwise gain a blank line between "No
-        // local servers are running." and the next line - a visible change to
-        // the one output this PR is not meant to touch.
+        // Gated on the same condition as the hint, not just `!all`:
+        // `write_past_attempts_hint` early-returns at zero, so a host that has
+        // never served would otherwise gain a stray blank line here.
         if !all && counts.past_attempts > 0 {
             write_past_attempts_hint(
                 &mut output,
@@ -431,14 +472,44 @@ pub(crate) fn render_services_text(paths: &AppPaths, all: bool) -> Result<String
         return Ok(output);
     }
 
+    // Queried live from each engine's `Healthcheck` RPC, not persisted on the
+    // record: a persisted value would go stale across a restart or backend
+    // realignment, and the whole point is that this matches what the server
+    // actually reports right now. Only asked of engines ready to answer, the
+    // same gate `rocm serve`'s summary uses, and capped in aggregate by
+    // `fetch_service_devices` so a long list (or one unresponsive server)
+    // cannot turn what used to be a local-only render into a long wait.
+    let devices = probe_devices(
+        records
+            .iter()
+            .filter(|record| record.status == "ready")
+            .map(|record| (record.service_id.as_str(), record.engine.as_str()))
+            .collect(),
+    );
+    refresh_published_anthropic_endpoints(&mut records);
+
     let _ = writeln!(output, "Servers");
-    for record in records {
+    for record in &records {
         let _ = writeln!(output, "- {}", record.service_id);
         let _ = writeln!(output, "  status: {}", record.status);
         let _ = writeln!(output, "  engine: {}", record.engine);
+        if let Some(device) = devices.get(&record.service_id) {
+            let _ = writeln!(output, "  device: {device}");
+        }
         let _ = writeln!(output, "  model: {}", record.model_ref);
         let _ = writeln!(output, "  endpoint: {}", record.endpoint_url);
-        let _ = writeln!(output, "  logs: rocm services logs {}", record.service_id);
+        if let Some(anthropic) = &record.anthropic_endpoint_url {
+            let _ = writeln!(
+                output,
+                "{}",
+                anthropic_endpoint_line(paths, record, anthropic)
+            );
+        }
+        let _ = writeln!(
+            output,
+            "  logs: rocm services logs {}",
+            shell_quote(&record.service_id)
+        );
         if matches!(
             record.status.as_str(),
             "ready" | "running" | "starting" | "recovering"
@@ -466,6 +537,49 @@ pub(crate) fn render_services_text(paths: &AppPaths, all: bool) -> Result<String
         );
     }
     Ok(output)
+}
+
+/// Re-read each live record's published Anthropic endpoint from the engine
+/// state file, after the device probe and before anything is printed.
+///
+/// [`render_services_text_with_devices`] snapshots every record once, up front,
+/// via `load_managed_services`. That was a local read, so the snapshot was
+/// effectively taken at print time. Since ROCMAI-550 the device probe sits
+/// between the two and can spend seconds (up to
+/// `engine_ipc::SERVICE_DEVICE_PROBE_BUDGET`) on live `Healthcheck` RPCs, and
+/// the serving process publishes the Anthropic endpoint at roughly the moment
+/// the engine first lists its model — the same moment the device probe starts
+/// getting an answer. So the gap this PR opened is exactly the window in which
+/// a freshly ready service renders with no `anthropic endpoint:` row, from a
+/// snapshot that predates the publication.
+///
+/// `serve_cmd.rs`'s post-launch summary hit the same race and answers it with
+/// `rocm_core::wait_for_published_anthropic_endpoint`; this is the same read,
+/// with no wait. A wait is right there — that command has just launched the
+/// server and is standing by for it — and wrong here: `rocm services list`
+/// reports on whatever exists, and must not start blocking on a service that
+/// has not published yet and may never. Reading once restores the timing the
+/// listing had before the probe existed.
+///
+/// Gated on the same statuses as `ManagedServiceRecord::refresh_from_engine_state`,
+/// which is what put the field on the snapshot in the first place: for anything
+/// else the state file is a finished run's leftovers and the record's own value
+/// is the one to keep.
+fn refresh_published_anthropic_endpoints(records: &mut [ManagedServiceRecord]) {
+    for record in records {
+        if !matches!(
+            record.status.as_str(),
+            "starting" | "running" | "recovering" | "ready"
+        ) {
+            continue;
+        }
+        if let Some(url) = rocm_core::wait_for_published_anthropic_endpoint(
+            &record.engine_state_path,
+            Duration::ZERO,
+        ) {
+            record.anthropic_endpoint_url = Some(url);
+        }
+    }
 }
 
 /// The machine-readable counterpart to [`render_services_text`].
@@ -497,8 +611,7 @@ fn render_service_logs_text_with_options(
     show_file_locations: bool,
 ) -> Result<String> {
     let record = load_managed_service(paths, service_id)?;
-    let recent_lines =
-        read_optional_tail_lines(&record.log_path, DEFAULT_LOG_TAIL_LINES, "service log");
+    let recent = read_optional_log_tail(&record.log_path, DEFAULT_LOG_TAIL_LINES, "service log");
 
     let mut output = String::new();
     let _ = writeln!(output, "Service Log");
@@ -524,25 +637,60 @@ fn render_service_logs_text_with_options(
         let _ = writeln!(output, "  Choose Show file locations to see exact paths.");
     }
     let _ = writeln!(output);
-    if recent_lines.is_empty() {
+    if recent.newest_line_exceeds_the_read_bound() {
+        let _ = writeln!(
+            output,
+            "Recent output: none shown; {}",
+            rocm_core::newest_line_exceeds_bound_notice()
+        );
+    } else if recent.lines.is_empty() {
         let _ = writeln!(output, "Recent output: no output yet");
     } else {
-        let _ = writeln!(output, "Recent output: last {} line(s)", recent_lines.len());
-        for line in recent_lines {
+        let _ = writeln!(output, "Recent output: last {} line(s)", recent.lines.len());
+        for line in recent.lines {
             let _ = writeln!(output, "  {line}");
         }
     }
     Ok(output)
 }
 
+/// [`render_service_action_result`], plus — for a stop — the note about the
+/// background automation helper when it outlives the stopped service.
+pub(crate) fn render_service_action_result_with_helper_note(
+    paths: &AppPaths,
+    tool: &str,
+    value: &serde_json::Value,
+) -> String {
+    let mut text = render_service_action_result(tool, value);
+    if tool == "stop_server"
+        && let Some(note) = crate::background_helper::background_helper_note(paths)
+    {
+        let _ = writeln!(text, "  note: {}", note.text);
+    }
+    text
+}
+
 pub(crate) fn render_service_action_result(tool: &str, value: &serde_json::Value) -> String {
     let output = value.get("output").unwrap_or(value);
+    if tool == "stop_server" && service_stop_unconfirmed(value) {
+        return render_unconfirmed_service_stop(output);
+    }
     let action = service_action_past_tense(tool);
-    let service = output.get("service").or_else(|| {
-        output
-            .get("result")
-            .and_then(|result| result.get("service"))
-    });
+    // Restart nests the record under `service`; the in-process stop report
+    // ([`stop_internal_managed_service`]) is itself the record's summary, with
+    // `service_id` and `status` directly on `result`.
+    let service = output
+        .get("service")
+        .or_else(|| {
+            output
+                .get("result")
+                .and_then(|result| result.get("service"))
+        })
+        .or_else(|| {
+            output
+                .get("result")
+                .filter(|result| result.get("service_id").is_some())
+        });
     let mut text = String::new();
     let _ = writeln!(text, "Local server {action}");
     if let Some(service) = service {
@@ -573,9 +721,186 @@ pub(crate) fn render_service_action_result(tool: &str, value: &serde_json::Value
     text
 }
 
+/// A `stop_server` answer whose stop could not confirm that every recorded
+/// process is gone. The stop kept the record's processes, its stop request and
+/// any endpoint key (see `stop_internal_managed_service_confirmed_with` in
+/// `service_control.rs`), so this says so instead of claiming a stop, with a
+/// line for each reason it found:
+///
+/// - a process that was signalled and that, or a process under it, outlived
+///   the deadline (`timed_out`);
+/// - a process that is gone, with the separate kill of the processes under it
+///   not completed (`descendants_unconfirmed`, Windows): this stop saw the
+///   recorded process exit, so it does not say anything outlived a deadline, but
+///   one of the processes under it may still be running;
+/// - a recorded process that exited by itself before the processes under it
+///   could be taken down (`exited_before_tree_kill`, Windows), with no other
+///   recorded process confirmed gone to vouch for what was under it: nothing
+///   was signalled, and one of them may still be running;
+/// - a process that was not signalled because its identity could not be
+///   verified (`unverified`), with how to look at it. There are two routes to
+///   it: a recorded start-time that can no longer be read back from a running
+///   process, and, on Windows, a PID that cannot be queried at all. It may have
+///   exited meanwhile: the identity read can fail because the process is going
+///   away;
+/// - the record changed while the stop ran, typically because a restart
+///   recorded new processes, so the stop's verdict says nothing about what the
+///   record names now.
+///
+/// It names no command to run the stop again, like `rocmd`'s MCP answer: a
+/// second stop cannot be relied on to finish the job. When the recorded
+/// process is gone and only a process under it survived, the second stop finds
+/// the recorded one gone and confirms without reaching the survivor.
+fn render_unconfirmed_service_stop(output: &serde_json::Value) -> String {
+    let result = output.get("result");
+    let service_id = result
+        .and_then(|result| result.get("service_id"))
+        .and_then(serde_json::Value::as_str);
+    let outcomes = result
+        .and_then(|result| result.get("pid_outcomes"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let with_outcome = |label: &str| -> Vec<(u64, &str)> {
+        outcomes
+            .iter()
+            .filter(|entry| entry.get("outcome").and_then(serde_json::Value::as_str) == Some(label))
+            .filter_map(|entry| {
+                Some((
+                    entry.get("pid").and_then(serde_json::Value::as_u64)?,
+                    entry
+                        .get("role")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("process"),
+                ))
+            })
+            .collect()
+    };
+    let timed_out = with_outcome(rocm_core::TerminationOutcome::TimedOut.as_str());
+    let descendants_unconfirmed =
+        with_outcome(rocm_core::TerminationOutcome::DescendantsUnconfirmed.as_str());
+    let exited_before_tree_kill =
+        with_outcome(rocm_core::TerminationOutcome::ExitedBeforeTreeKill.as_str());
+    let unverified = with_outcome(rocm_core::TerminationOutcome::Unverified.as_str());
+
+    let mut text = String::new();
+    let _ = writeln!(text, "Local server stop not confirmed");
+    if let Some(service_id) = service_id {
+        let _ = writeln!(text, "  service: {service_id}");
+    }
+    // No `status:` line: a record the liveness refresh already read as
+    // `stopped` keeps that status through a stop that confirmed nothing, so
+    // printing it here would contradict the header.
+    if let Some(count) = result
+        .and_then(|result| result.get("signaled_pids"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+    {
+        let _ = writeln!(text, "  signaled processes: {count}");
+    }
+    for (pid, role) in &timed_out {
+        let _ = writeln!(
+            text,
+            "  still running: process {pid} ({role}) or a process under it did not exit after it was signaled"
+        );
+    }
+    for (pid, role) in &descendants_unconfirmed {
+        let _ = writeln!(
+            text,
+            "  not confirmed: process {pid} ({role}) exited, but a process under it may still be running, because taking the processes under it down did not complete; rocm does not keep this warning, so a later stop or listing will find the process gone and report the stop confirmed"
+        );
+    }
+    for (pid, role) in &exited_before_tree_kill {
+        let _ = writeln!(
+            text,
+            "  not confirmed: process {pid} ({role}) was already gone when the processes under it were to be taken down, and nothing else the server recorded vouches for them, so one of them may still be running; rocm does not keep this warning, so a later stop or listing will find the process gone and report the stop confirmed"
+        );
+    }
+    for (pid, role) in &unverified {
+        let _ = writeln!(
+            text,
+            "  not signaled: process {pid} ({role}) could not be verified as this server's; it may still be running"
+        );
+    }
+    let record_changed = result
+        .and_then(|result| result.get("record_changed"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if record_changed {
+        let _ = writeln!(
+            text,
+            "  note: the record changed while the stop ran, so it may now name processes this stop did not handle"
+        );
+    }
+    if result
+        .and_then(|result| result.get("engine_stop_unconfirmed"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        let why = result
+            .and_then(|result| result.pointer("/engine_stop/error"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("it did not answer");
+        let _ = writeln!(text, "  not confirmed: the engine's own stop failed: {why}");
+    }
+    let endpoint_key_kept = result
+        .and_then(|result| result.get("endpoint_key_kept"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if endpoint_key_kept {
+        let _ = writeln!(
+            text,
+            "  kept: the server record, which still names its processes, and its endpoint key, which the server may still be enforcing"
+        );
+    } else {
+        let _ = writeln!(
+            text,
+            "  kept: the server record, which still names its processes"
+        );
+    }
+    for (pid, _) in &unverified {
+        let _ = writeln!(
+            text,
+            "  check: `{}` shows whether process {pid} is still running; stop it yourself only if it belongs to this server",
+            process_check_command(*pid)
+        );
+    }
+    if record_changed {
+        let _ = writeln!(
+            text,
+            "  check: `rocm services` lists what the record names now"
+        );
+    }
+    text
+}
+
+/// A stock OS command that shows whether `pid` is running, for a process a
+/// stop left alone because it could not verify it. Not a `rocm` command: the
+/// CLI deliberately does not act on that process, so the user decides.
+///
+/// Linux and Windows can both produce that outcome, by two routes. On both, a
+/// recorded start-time that can no longer be read back from a running process
+/// (`rocm_core::process_start_ticks` records one on both). On Windows also, a PID
+/// that cannot be queried at all, such as a live process this one may not open,
+/// which reads as unverifiable with or without a recorded token. So the command
+/// is the one the host has: `ps` on Linux, `tasklist` on Windows.
+pub(crate) fn process_check_command(pid: u64) -> String {
+    process_check_command_for(cfg!(windows), pid)
+}
+
+/// [`process_check_command`] for a chosen platform, so a test reads both forms
+/// on every host.
+fn process_check_command_for(windows: bool, pid: u64) -> String {
+    if windows {
+        format!("tasklist /FI \"PID eq {pid}\"")
+    } else {
+        format!("ps -p {pid} -o pid,args")
+    }
+}
+
 /// A managed service's record exactly as it is on disk, without the engine-state
 /// and liveness refresh [`load_managed_service`] applies (and may persist).
-fn read_managed_service_manifest(
+pub(crate) fn read_managed_service_manifest(
     paths: &AppPaths,
     service_id: &str,
 ) -> Result<(ManagedServiceRecord, PathBuf)> {
@@ -620,564 +945,36 @@ pub(crate) fn render_internal_status_text(paths: &AppPaths) -> Result<String> {
     Ok(output)
 }
 
-pub(crate) fn run_internal_sandbox_tool(
-    paths: &AppPaths,
-    tool: SandboxToolArg,
-    service_id: Option<String>,
-    allow_native_fallback: bool,
-) -> Result<serde_json::Value> {
-    if !allow_native_fallback {
-        bail!(
-            "isolated sandbox runner is unavailable in the single-binary build; pass --allow-native-fallback to run the restricted internal tool API"
-        );
-    }
-    let output = match tool {
-        SandboxToolArg::ListServers => {
-            let services = load_managed_services(paths)?;
-            serde_json::json!({
-                "tool": tool.as_cli_value(),
-                "status": "listed",
-                "mutating": false,
-                "count": services.len(),
-                "services": services,
-            })
-        }
-        SandboxToolArg::StopServer => {
-            let service_id = service_id.context("stop_server requires --service-id")?;
-            let result = stop_internal_managed_service(paths, &service_id)?;
-            serde_json::json!({
-                "tool": tool.as_cli_value(),
-                "status": "stopped",
-                "mutating": true,
-                "result": result,
-            })
-        }
-        SandboxToolArg::RestartServer => {
-            let service_id = service_id.context("restart_server requires --service-id")?;
-            let service = restart_internal_managed_service(paths, &service_id, None)?;
-            serde_json::json!({
-                "tool": tool.as_cli_value(),
-                "status": "restarted",
-                "mutating": true,
-                "service": service,
-            })
-        }
-    };
-    Ok(serde_json::json!({
-        "protocol": "rocmd-sandbox-run-v0",
-        "tool": tool.as_cli_value(),
-        "ok": true,
-        "ok_meaning": "sandbox wrapper completed; inspect output.status for the restricted tool result",
-        "isolation": "native_restricted",
-        "output": output,
-    }))
+/// Whether a `stop_internal_managed_service` report (see `service_control.rs`)
+/// confirms that every recorded process is gone. A report without the verdict
+/// counts as unconfirmed, so a missing field can never read as a completed
+/// stop. Same rule as `rocmd`'s `stop_report_confirmed`.
+fn stop_report_confirmed(report: &serde_json::Value) -> bool {
+    report.get("stopped").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
-/// How long a managed stop waits for each recorded process to actually exit
-/// after `SIGTERM` before escalating to `SIGKILL` and then reporting a timeout.
-pub(crate) const MANAGED_STOP_GRACE: Duration = Duration::from_secs(10);
-
-/// Terminate the processes recorded for a managed service, verifying each PID's
-/// identity first so a recycled PID never causes an unrelated process tree to be
-/// killed.
-///
-/// The supervisor (launcher) and the engine server are distinct processes, so
-/// each PID is paired with **its own** start-time token (`supervisor_start_ticks`
-/// vs `engine_start_ticks`). When they resolve to the same PID (e.g. before the
-/// engine state has been refreshed) the entry is de-duplicated, preferring a
-/// known token. Returns the PIDs actually signalled and whether every recorded
-/// process is confirmed no longer running.
-fn terminate_recorded_service_pids(record: &ManagedServiceRecord) -> (Vec<u32>, bool) {
-    // The same (pid, own-token) list the uninstall gate pre-checks.
-    let entries = crate::uninstall_gate::recorded_pid_identities(record);
-
-    let mut signaled_pids = Vec::new();
-    let mut all_stopped = true;
-    for (pid, ticks) in entries {
-        let identity = rocm_core::ProcessIdentity::new(pid, ticks);
-        // The managed stop contract is definitive: after the adapter gets its
-        // graceful opportunity, this cleanup pass forces any verified survivor
-        // so the command does not report success while a GPU worker remains.
-        let outcome = rocm_core::terminate_verified(
-            &identity,
-            rocm_core::KillScope::Tree,
-            MANAGED_STOP_GRACE,
-            true,
-        );
-        if !outcome.stopped() {
-            all_stopped = false;
-        }
-        // Report every PID that received a signal. TimedOut belongs here because
-        // signalling was attempted even though the process was not confirmed
-        // stopped; `all_stopped` separately carries the truthful completion state.
-        if matches!(
-            outcome,
-            rocm_core::TerminationOutcome::Graceful
-                | rocm_core::TerminationOutcome::Forced
-                | rocm_core::TerminationOutcome::TimedOut
-        ) {
-            signaled_pids.push(pid);
-        }
-    }
-    (signaled_pids, all_stopped)
-}
-
-fn stop_internal_managed_service(paths: &AppPaths, service_id: &str) -> Result<serde_json::Value> {
-    stop_internal_managed_service_with(paths, service_id, terminate_recorded_service_pids)
-}
-
-/// [`stop_internal_managed_service`], also returning whether the stop is
-/// confirmed. Uninstall decides on this flag, not on the report's `status`: a
-/// record that already read `stopped` keeps that status through a stop that
-/// confirmed nothing.
-pub(crate) fn stop_internal_managed_service_confirmed(
-    paths: &AppPaths,
-    service_id: &str,
-) -> Result<(serde_json::Value, bool)> {
-    stop_internal_managed_service_confirmed_with(paths, service_id, terminate_recorded_service_pids)
-}
-
-/// [`stop_internal_managed_service`], with the termination of the recorded
-/// processes supplied by the caller. Production passes
-/// [`terminate_recorded_service_pids`]; a test passes a stand-in that observes
-/// what is on disk at the moment the processes would be signalled. Everything
-/// else — the engine stop, the manifest writes, the key cleanup — runs for real.
-fn stop_internal_managed_service_with(
-    paths: &AppPaths,
-    service_id: &str,
-    terminate: impl FnOnce(&ManagedServiceRecord) -> (Vec<u32>, bool),
-) -> Result<serde_json::Value> {
-    stop_internal_managed_service_confirmed_with(paths, service_id, terminate)
-        .map(|(report, _)| report)
-}
-
-/// [`stop_internal_managed_service_with`], also returning whether the stop is
-/// confirmed: every process it handled is gone and the record still names
-/// them. The report's `status` cannot carry that on its own — a record that
-/// already read `stopped` keeps that status through a stop that confirmed
-/// nothing.
-pub(crate) fn stop_internal_managed_service_confirmed_with(
-    paths: &AppPaths,
-    service_id: &str,
-    terminate: impl FnOnce(&ManagedServiceRecord) -> (Vec<u32>, bool),
-) -> Result<(serde_json::Value, bool)> {
-    let mut stopping = load_managed_service(paths, service_id)?;
-    // Record the request on disk before anything is stopped, not only after.
-    // From the engine `Stop` below until the last recorded process is confirmed
-    // gone, the record still reads `ready`/`running` while its endpoint stops
-    // answering — exactly what the daemon's `server-recover` watcher restarts.
-    // That watcher skips a record carrying this marker, so it has to be on disk
-    // for the whole stop. Same order as `rocmd`'s `stop_managed_service_with`.
-    let requested_at = rocm_core::unix_time_millis();
-    stopping.stop_requested_unix_ms = Some(requested_at);
-    stopping.write()?;
-    let engine_stop = if stopping.engine == "lemonade" {
-        unload_lemonade_service_model(&stopping).map(|()| StopResponse {
-            stopped: true,
-            graceful: true,
-        })
+/// The `stop_server` sandbox tool's answer for a stop report: `stopped` only
+/// when the stop confirmed it, `stop_unconfirmed` otherwise — the same status
+/// `rocmd`'s `stop_server` tool reports, taken from the same verdict that
+/// decided what the stop wrote to the record.
+pub(crate) fn internal_stop_server_value(report: serde_json::Value) -> serde_json::Value {
+    let status = if stop_report_confirmed(&report) {
+        "stopped"
     } else {
-        engine_request::<_, StopResponse>(
-            Some(paths),
-            &stopping.engine,
-            EngineMethod::Stop,
-            &StopRequest {
-                service_id: stopping.service_id.clone(),
-                force: true,
-            },
-        )
+        "stop_unconfirmed"
     };
-    let (signaled_pids, terminated_all) = terminate(&stopping);
-    // Re-read the record rather than write back the copy loaded before the
-    // stop, which can be some forty seconds old by now: `write` replaces the
-    // whole file, and a supervisor, the daemon's restart or another stop may
-    // have written in the meantime. Only this stop's own changes are applied to
-    // what is there now — the same discipline as `rocmd`'s
-    // `stop_managed_service_with`. Read as-is: `load_managed_service`'s
-    // liveness refresh would act on this stop's own marker before the verdict
-    // below has been reached.
-    let (mut record, _) = read_managed_service_manifest(paths, service_id)?;
-    // Only claim "stopped" when every recorded process is confirmed gone, and
-    // only for the processes this stop handled. If the record names different
-    // ones now — a restart recorded its new supervisor while the stop ran —
-    // the verdict says nothing about them, and claiming the service stopped or
-    // dropping the key it serves with would both be false.
-    //
-    // When a stop cannot confirm termination (rare: SIGKILL-resistant or
-    // unverifiable PID), leave the status so the standard liveness refresh
-    // reconciles it to "stopped" once the process actually dies — rather than
-    // asserting a stop that did not happen.
-    // A container engine is stopped by its engine `Stop`, not by the PID of the
-    // supervisor that follows it, so a failed `Stop` leaves the stop unconfirmed.
-    let engine_stop_confirms =
-        !rocm_core::engine_stop_decides_confirmation(&stopping.engine) || engine_stop.is_ok();
-    let all_stopped =
-        terminated_all && stopping.names_same_processes(&record) && engine_stop_confirms;
-    if all_stopped {
-        record.status = "stopped".to_owned();
-        record.stop_requested_unix_ms = None;
-    } else {
-        // The marker records that a stop was *asked for* even though it could
-        // not be confirmed. `refresh_managed_service_runtime_liveness` needs it
-        // to tell a service the operator stopped from one that merely crashed:
-        // only the former should lose its endpoint key once its processes are
-        // gone. Re-stamped, because a restart that ran meanwhile clears it.
-        record.stop_requested_unix_ms = Some(requested_at);
-    }
-    record.write()?;
-    // Drop the endpoint key with the service by deleting its 0600 key file.
-    // Best-effort — a stopped service must not fail to stop just because key
-    // cleanup did.
-    //
-    // Gated on `all_stopped` for the same reason the status is: an unconfirmed
-    // stop may have left the engine alive and still enforcing the key, and
-    // discarding our only copy would lock the CLI's own probes, chat, and
-    // service discovery out of a service that is otherwise fine. The marker
-    // written above hands that cleanup to the liveness refresh instead.
-    if all_stopped {
-        endpoint_keys::clear_endpoint_api_key(paths, &record.service_id);
-    }
-    let engine_stop = match engine_stop {
-        Ok(response) => serde_json::json!({
-            "attempted": true,
-            "stopped": response.stopped,
-            "graceful": response.graceful,
-        }),
-        Err(error) => serde_json::json!({
-            "attempted": true,
-            "error": error.to_string(),
-        }),
-    };
-    let report = serde_json::json!({
-        "service_id": service_id,
-        "status": record.status,
-        "engine_stop": engine_stop,
-        "signaled_pids": signaled_pids,
-    });
-    Ok((report, all_stopped))
-}
-
-fn unload_lemonade_service_model(record: &ManagedServiceRecord) -> Result<()> {
-    let body = serde_json::json!({
-        "model_name": record.canonical_model_id,
-    });
-    let (status, response_body) = http_post_local_service_json(
-        &record.host,
-        record.port,
-        "/v1/unload",
-        &body,
-        Duration::from_secs(5),
-    )?;
-    if status == 200 {
-        thread::sleep(Duration::from_millis(500));
-        Ok(())
-    } else {
-        bail!("lemonade unload returned HTTP {status}: {response_body}");
-    }
-}
-
-/// Re-apply a caller's runtime pin to a record that was just loaded for a
-/// restart, in the same shape `pin_service_record_to_runtime` writes it: the
-/// exact runtime key, and no env pin.
-///
-/// Split out from [`restart_internal_managed_service`] so the pin can be
-/// asserted without launching an engine — see
-/// `pinning_the_record_is_what_puts_the_new_runtime_in_the_restart_argv`.
-fn apply_restart_runtime_pin(record: &mut ManagedServiceRecord, runtime_pin: Option<&str>) {
-    if let Some(runtime_key) = runtime_pin {
-        record.runtime_id = Some(runtime_key.to_owned());
-        record.env_id = None;
-    }
-}
-
-/// Load the record a restart relaunches from, with the caller's runtime pin
-/// applied after the load's own refresh.
-///
-/// Everything a restart can say about WHICH runtime the child comes back on is
-/// decided here and in [`restart_child_argv`], and neither spawns anything, so
-/// `restart_internal_managed_service` is only the stop, the spawn and the
-/// readiness wait around them. That split is what lets a test reach the part of
-/// a restart that matters for a move without an engine: dropping the pin from
-/// this function, or from the caller that supplies it, changes the argv a test
-/// reads off [`restart_child_argv`].
-fn load_service_for_restart(
-    paths: &AppPaths,
-    service_id: &str,
-    runtime_pin: Option<&str>,
-) -> Result<ManagedServiceRecord> {
-    let mut record = load_managed_service(paths, service_id)?;
-    apply_restart_runtime_pin(&mut record, runtime_pin);
-    Ok(record)
-}
-
-/// The argv a restarted child is launched with, read entirely off the record.
-///
-/// Every field comes from the record rather than from a parameter on purpose: a
-/// restart's runtime is whatever the record says after
-/// [`load_service_for_restart`], and an input here that bypassed it would let a
-/// test assert a runtime the restart never uses.
-fn restart_child_argv(record: &ManagedServiceRecord) -> Result<Vec<String>> {
-    let policy = parse_device_policy(record.device_policy.as_deref())?;
-    let recipe = parse_engine_recipe_json_arg(record.engine_recipe_json.clone())?;
-    builtin_engine_serve_http_args(
-        &record.engine,
-        &record.service_id,
-        &record.canonical_model_id,
-        &record.host,
-        record.port,
-        &policy,
-        &record.gpu_indices,
-        record.runtime_id.as_deref(),
-        record.env_id.as_deref(),
-        recipe.as_ref(),
-        &record.engine_state_path,
-        Some(&record.log_path),
-    )
-}
-
-/// Stop a managed service and bring it back up.
-///
-/// `runtime_pin` is for callers whose whole reason for restarting is to MOVE the
-/// service — `runtime_services::restart_service_onto_runtime`. Passing the key
-/// here is not a convenience over writing the record first: `load_managed_service`
-/// below refreshes the record from the engine state file written by the process
-/// being replaced, which re-adopts THAT process's `runtime_id` and `env_id`. For
-/// a plain restart that is correct, since the record should describe what is
-/// actually running. For a move it silently undoes the re-pin — the previous
-/// `env_id` comes back, and `builtin_engine_serve_http_args` omits `--runtime-id`
-/// whenever `env_id` is set, so the child would resolve a runtime for itself and
-/// come back up on the one it was already using while the record claimed the new
-/// key. `None` leaves the refreshed record exactly as it was.
-pub(crate) fn restart_internal_managed_service(
-    paths: &AppPaths,
-    service_id: &str,
-    runtime_pin: Option<&str>,
-) -> Result<ManagedServiceRecord> {
-    restart_internal_managed_service_with(
-        paths,
-        service_id,
-        runtime_pin,
-        terminate_recorded_service_pids,
-    )
-}
-
-/// [`restart_internal_managed_service`], with the termination of the recorded
-/// processes supplied by the caller — see [`stop_internal_managed_service_with`].
-fn restart_internal_managed_service_with(
-    paths: &AppPaths,
-    service_id: &str,
-    runtime_pin: Option<&str>,
-    terminate: impl FnOnce(&ManagedServiceRecord) -> (Vec<u32>, bool),
-) -> Result<ManagedServiceRecord> {
-    let record = load_service_for_restart(paths, service_id, runtime_pin)?;
-    // Preserve the endpoint key across the restart: `stop_internal_managed_service`
-    // deletes the key file (correct on a real stop), but a restart must bring the
-    // service back on the same public host with the same auth. Capture it first and
-    // re-store it after the stop so the spawn below hands the child the same key.
-    let preserved_endpoint_key = endpoint_keys::endpoint_api_key(paths, service_id);
-    // Checked before the stop, so a refused restart leaves a running service
-    // running instead of stopping it and then failing to bring it back.
-    ensure_public_service_has_endpoint_key(
-        &record.host,
-        preserved_endpoint_key.is_some(),
-        record.requires_api_key,
-    )?;
-    let (stop_report, stopped) =
-        stop_internal_managed_service_confirmed_with(paths, service_id, terminate)
-            .with_context(|| format!("failed to stop `{service_id}` before restarting it"))?;
-    // Starting a new engine is only safe once the old one is confirmed gone: a
-    // survivor still holds the port and the GPU, so the new child would fail to
-    // bind or contend for the device, and recording it would hide the survivor
-    // from the next stop. The unconfirmed stop has already re-stamped its
-    // marker and kept the endpoint key, so the liveness refresh finishes the
-    // stop once the process does exit.
-    if !stopped {
-        bail!(
-            "did not restart `{service_id}`: its stop could not confirm that every recorded \
-             process exited (signalled pids: {}), so no new engine was started; the stop \
-             request stays recorded on the service",
-            stop_report["signaled_pids"]
-        );
-    }
-    if let Some(key) = preserved_endpoint_key.as_deref() {
-        endpoint_keys::store_endpoint_api_key(paths, service_id, key)?;
-    }
-    // What the confirmed stop left on disk. Every later write is applied to the
-    // record as it is then, guarded on it still being this — never a write-back
-    // of the copy loaded before the stop, which would erase a stop marker or
-    // anything else written while this restart ran. The confirmed stop cleared
-    // its own marker, so a restart supersedes every stop asked for before it;
-    // one asked for since is someone else's, and none of the writes below
-    // touches it.
-    let (stopped_record, _) = read_managed_service_manifest(paths, service_id)?;
-    // Still after the stop, like the device-policy refusal inside it always was:
-    // the callers' "stopped by the attempt" report and pin restore both cover a
-    // restart that gets this far and fails.
-    let serve_args = restart_child_argv(&record)?;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&record.log_path)
-        .with_context(|| format!("failed to open {}", record.log_path.display()))?;
-    if let Some(parent) = record.engine_state_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let current_exe = managed_service_launcher_path()
-        .context("failed to resolve current rocm executable path")?;
-    let engine_envs_root = env_root_for_service(
-        paths,
-        &record.engine,
-        record.runtime_id.as_deref(),
-        record.env_id.as_deref(),
-    )?;
-    // A restarted public service comes back authenticated: its 0600 key file
-    // persists across restarts (removed only on stop), so hand the child the same
-    // file and reuse the key for the readiness probe.
-    let endpoint_key_file = endpoint_keys::endpoint_key_file_if_present(paths, &record.service_id);
-    let endpoint_api_key = endpoint_keys::endpoint_api_key(paths, &record.service_id);
-    #[cfg(windows)]
-    let child_pid = {
-        let env_values = app_path_env_var_values(paths, engine_envs_root.as_deref());
-        let mut env_refs = app_path_env_var_refs(&env_values);
-        if let Some(key_file) = endpoint_key_file.as_deref() {
-            env_refs.push((rocm_engine_protocol::ENDPOINT_API_KEY_FILE_ENV, key_file));
-        }
-        rocm_core::spawn_detached_no_inherit(&current_exe, &serve_args, &env_refs)
-            .context("failed to restart managed engine process")?
-    };
-    #[cfg(not(windows))]
-    let child_pid = {
-        let mut command = managed_service_process_command(&current_exe, &serve_args);
-        command.stdin(Stdio::null());
-        attach_background_stdio(&mut command, Some(&record.log_path))?;
-        detach_background_command(&mut command);
-        apply_app_path_env(&mut command, paths);
-        if let Some(engine_envs_root) = engine_envs_root.as_deref() {
-            command.env("ROCM_CLI_ENGINE_ENVS_ROOT", engine_envs_root);
-        }
-        if let Some(key_file) = endpoint_key_file.as_deref() {
-            command.env(rocm_engine_protocol::ENDPOINT_API_KEY_FILE_ENV, key_file);
-        }
-        let mut child = command
-            .spawn()
-            .context("failed to restart managed engine process")?;
-        thread::sleep(Duration::from_millis(200));
-        if let Some(status) = child
-            .try_wait()
-            .context("failed to check restarted engine startup state")?
-        {
-            update_restarting_record(paths, &stopped_record, |current| {
-                current.status = "failed".to_owned();
-            })?;
-            bail!(
-                "{}",
-                managed_engine_startup_failure_detail(status, &record.log_path)
-            );
-        }
-        child.id()
-    };
-    #[cfg(windows)]
-    thread::sleep(Duration::from_millis(200));
-    // Recorded before the readiness wait, so a stop issued during it finds the
-    // new child rather than the processes already stopped.
-    let started = record_restarted_child(paths, &stopped_record, runtime_pin, child_pid)?;
-    let readiness = wait_for_service_http_ready(
-        &started.engine,
-        &started.host,
-        started.port,
-        started.served_model_name(),
-        endpoint_api_key.as_deref(),
-        Duration::from_secs(45),
-    );
-    record_restart_readiness(paths, &started, readiness)
-}
-
-/// Apply one of a restart's own changes to the record as it is on disk now,
-/// rather than writing back a copy the restart holds. `write` replaces the
-/// whole file, and a stop records `stop_requested_unix_ms` before it signals
-/// anything — the same hazard `rocmd`'s `update_supervised_record` guards
-/// against for the supervisor's writes.
-///
-/// Nothing is written, and `None` returned, when the record no longer reads
-/// as `expected` left it — it is gone, names other processes, or has another
-/// status: whoever wrote since holds a truer view than this restart. `update`
-/// never touches the stop marker, so a stop asked for meanwhile survives.
-fn update_restarting_record(
-    paths: &AppPaths,
-    expected: &ManagedServiceRecord,
-    update: impl FnOnce(&mut ManagedServiceRecord),
-) -> Result<Option<ManagedServiceRecord>> {
-    if !paths.service_manifest_path(&expected.service_id).exists() {
-        return Ok(None);
-    }
-    let (mut current, _) = read_managed_service_manifest(paths, &expected.service_id)?;
-    if !current.names_same_processes(expected) || current.status != expected.status {
-        return Ok(None);
-    }
-    update(&mut current);
-    current.write()?;
-    Ok(Some(current))
-}
-
-/// Record the child a restart just started, over the record its confirmed
-/// stop left (`stopped`). Fails when that record has changed since: the child
-/// is then running but unrecorded, and the caller has to hear that rather than
-/// a claim that the service restarted.
-///
-/// `runtime_pin` is re-applied here because the record on disk does not carry
-/// it: the restart's own load refreshed the record from the outgoing process's
-/// engine state and persisted that, re-adopting the previous `runtime_id` and
-/// `env_id` over the pin `runtime_services::pin_service_record_to_runtime`
-/// wrote. The child was launched with the pin (see [`restart_child_argv`]), so
-/// the record that names it has to say the same runtime.
-fn record_restarted_child(
-    paths: &AppPaths,
-    stopped: &ManagedServiceRecord,
-    runtime_pin: Option<&str>,
-    child_pid: u32,
-) -> Result<ManagedServiceRecord> {
-    update_restarting_record(paths, stopped, |current| {
-        apply_restart_runtime_pin(current, runtime_pin);
-        current.status = "running".to_owned();
-        // Both roles move to the restarted child, each with its own token —
-        // see `spawn_managed_engine_child`.
-        current.record_supervisor_identity(child_pid);
-        current.record_engine_identity(child_pid);
-        // Counts the restart and drops the previous run's inference
-        // verification — the new child has an unloaded model, so the old
-        // verdict says nothing about it.
-        current.reset_for_restart();
-    })?
-    .with_context(|| {
-        format!(
-            "service `{}` changed on disk while it was restarting, so the restarted engine \
-             (pid {child_pid}) was not recorded on it",
-            stopped.service_id
-        )
+    serde_json::json!({
+        "tool": SandboxToolArg::StopServer.as_cli_value(),
+        "status": status,
+        "mutating": true,
+        "result": report,
     })
 }
 
-/// The restart's last write: what the readiness wait found. Applied only while
-/// the record still reads as [`record_restarted_child`] left it; otherwise a
-/// stop or another restart has written since, and the record as it is now is
-/// returned untouched.
-fn record_restart_readiness(
-    paths: &AppPaths,
-    started: &ManagedServiceRecord,
-    readiness: EndpointReadiness,
-) -> Result<ManagedServiceRecord> {
-    let updated = update_restarting_record(paths, started, |current| {
-        current.status = status_for_readiness(readiness).to_owned();
-        if readiness == EndpointReadiness::Serving {
-            current.inference_verified_at_unix_ms = Some(rocm_core::unix_time_millis() as u64);
-        }
-    })?;
-    match updated {
-        Some(record) => Ok(record),
-        None => Ok(read_managed_service_manifest(paths, &started.service_id)
-            .map_or_else(|_| started.clone(), |(record, _)| record)),
-    }
+/// Whether a `stop_server` tool answer reports a stop it could not confirm.
+pub(crate) fn service_stop_unconfirmed(value: &serde_json::Value) -> bool {
+    let output = value.get("output").unwrap_or(value);
+    output.get("status").and_then(serde_json::Value::as_str) == Some("stop_unconfirmed")
 }
 
 pub(crate) fn validate_service_id(service_id: &str) -> Result<()> {
@@ -1202,13 +999,42 @@ fn list_log_files(dir: &Path, limit: usize) -> Vec<PathBuf> {
     paths.into_iter().take(limit).collect()
 }
 
+/// The last `limit` lines of a log that may not exist. A log that has content
+/// but none of it fits the read budget comes back as one
+/// [`omitted_output_placeholder`] line, like a read error comes back as one
+/// `<failed to read ...>` line, so a caller that lists the lines never takes a
+/// log with content for an empty one. A missing or empty log is an empty list.
 pub(crate) fn read_optional_tail_lines(path: &Path, limit: usize, label: &str) -> Vec<String> {
-    if !path.is_file() {
-        return Vec::new();
+    let tail = read_optional_log_tail(path, limit, label);
+    if tail.newest_line_exceeds_the_read_bound() {
+        vec![omitted_output_placeholder(label)]
+    } else {
+        tail.lines
     }
-    match read_tail_lines(path, limit, label) {
-        Ok(lines) => lines,
-        Err(error) => vec![format!("<failed to read {label}: {error}>")],
+}
+
+/// The line that stands in for a log whose newest line is longer than the
+/// budget a log view reads, so nothing of it could be shown.
+fn omitted_output_placeholder(label: &str) -> String {
+    format!(
+        "<no output shown from {label}: {}>",
+        rocm_core::newest_line_exceeds_bound_notice()
+    )
+}
+
+/// [`read_optional_tail_lines`], keeping what the byte budget left unread so
+/// a caller that describes an empty result can tell an empty log from one
+/// whose newest line is too long to show.
+pub(crate) fn read_optional_log_tail(path: &Path, limit: usize, label: &str) -> rocm_core::LogTail {
+    if !path.is_file() {
+        return rocm_core::LogTail::default();
+    }
+    match read_log_tail(path, limit, label) {
+        Ok(tail) => tail,
+        Err(error) => rocm_core::LogTail {
+            lines: vec![format!("<failed to read {label}: {error}>")],
+            skipped_bytes: 0,
+        },
     }
 }
 
@@ -1274,160 +1100,166 @@ fn lifecycle_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-pub(crate) fn read_tail_lines(path: &Path, limit: usize, label: &str) -> Result<Vec<String>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-
-    let file = fs::File::open(path)
-        .with_context(|| format!("failed to open {label} {}", path.display()))?;
-    let reader = io::BufReader::new(file);
-    let mut lines = VecDeque::with_capacity(limit);
-    for line in reader.lines() {
-        let line = line.with_context(|| format!("failed to read {label} {}", path.display()))?;
-        if lines.len() == limit {
-            lines.pop_front();
-        }
-        lines.push_back(line);
-    }
-    Ok(lines.into_iter().collect())
+/// The last `limit` lines of a log, read through the shared bounded tail
+/// routine, with what the byte budget left unread; `label` names the log in the
+/// error ("service log", "CLI action log").
+pub(crate) fn read_log_tail(path: &Path, limit: usize, label: &str) -> Result<rocm_core::LogTail> {
+    rocm_core::tail_log_decoded(
+        path,
+        limit,
+        rocm_core::LOG_VIEW_MAX_TAIL_READ,
+        rocm_core::LogDecode::PLAIN,
+    )
+    .with_context(|| format!("failed to read {label} {}", path.display()))
 }
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cell::RefCell;
+    use std::thread;
+    use std::time::Duration;
 
     use super::*;
     use crate::providers;
-    use crate::runtime_services;
-    use crate::tests::{
-        NEW_RUNTIME_KEY, OLD_RUNTIME_KEY, ScopedTestEnv, plant_service_record_on_runtime,
-        test_paths,
-    };
+    use crate::service_control::run_internal_sandbox_tool;
+    use crate::test_support::TestRoot;
+    use crate::tests::test_paths;
+
+    /// The lines of [`read_log_tail`], for the tests that only look at those.
+    fn read_tail_lines(path: &Path, limit: usize, label: &str) -> Result<Vec<String>> {
+        Ok(read_log_tail(path, limit, label)?.lines)
+    }
+
+    /// A log holding `bytes`, in a root the caller holds while it reads it.
+    fn tail_fixture(name: &str, bytes: &[u8]) -> Result<(TestRoot, PathBuf)> {
+        let (root, _paths) = test_paths(name);
+        let path = root.join("service.log");
+        fs::write(&path, bytes)?;
+        Ok((root, path))
+    }
+
+    /// 5 MiB: a marked first line, 5120 lines of 1 KiB, a marked last line.
+    fn large_log_with_head_marker() -> Vec<u8> {
+        let mut bytes = b"HEAD-MARKER\n".to_vec();
+        let filler = format!("{}\n", "x".repeat(1023));
+        for _ in 0..5120 {
+            bytes.extend_from_slice(filler.as_bytes());
+        }
+        bytes.extend_from_slice(b"TAIL-MARKER\n");
+        bytes
+    }
 
     #[test]
-    fn lemonade_stop_unloads_selected_model_over_http() -> Result<()> {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::mpsc;
+    fn read_tail_lines_a_large_file_is_read_through_a_bounded_window() -> Result<()> {
+        // A line far outside the tail window is not returned however large the
+        // limit: the log is not streamed whole.
+        let (_log_root, log) = tail_fixture("services-tail-large", &large_log_with_head_marker())?;
 
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let port = listener.local_addr()?.port();
-        let (sender, receiver) = mpsc::channel();
-        let handle = thread::spawn(move || -> Result<()> {
-            let (mut stream, _) = listener.accept()?;
-            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 512];
-            loop {
-                let read = stream.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                let text = String::from_utf8_lossy(&request);
-                if let Some((headers, body)) = text.split_once("\r\n\r\n") {
-                    let expected = headers
-                        .lines()
-                        .find_map(|line| line.strip_prefix("Content-Length: "))
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if body.len() >= expected {
-                        break;
-                    }
-                }
-            }
-            let text = String::from_utf8(request).context("request was not utf-8")?;
-            sender.send(text).ok();
-            stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 35\r\nConnection: close\r\n\r\n{\"status\":\"success\",\"message\":\"ok\"}",
-            )?;
-            Ok(())
-        });
+        let lines = read_tail_lines(&log, 10_000, "service log")?;
+        fs::remove_file(&log)?;
 
-        let (_root, paths) = test_paths("lemonade-stop-unload");
-        let record = ManagedServiceRecord::new(
-            &paths,
-            "svc-qwen",
-            "lemonade",
-            "qwen",
-            "Qwen3-0.6B-GGUF",
-            "127.0.0.1",
-            port,
-            "managed",
-            123,
-            Some("therock-release".to_owned()),
-            Some("lemonade-embeddable-10.6.0".to_owned()),
-            Some("gpu_required".to_owned()),
-        );
-        unload_lemonade_service_model(&record)?;
-        handle.join().expect("listener thread panicked")?;
-        let request = receiver.recv_timeout(Duration::from_secs(1))?;
-        assert!(request.starts_with("POST /v1/unload HTTP/1.1"));
-        assert!(request.contains("\"model_name\":\"Qwen3-0.6B-GGUF\""));
+        assert!(!lines.iter().any(|line| line == "HEAD-MARKER"));
+        assert_eq!(lines.last().map(String::as_str), Some("TAIL-MARKER"));
+        assert!(lines.len() < 5122, "got {} lines", lines.len());
+        assert!(lines.len() > 3500, "the window holds about 4 MiB of lines");
         Ok(())
     }
 
     #[test]
-    fn lemonade_stop_unload_is_bounded_by_the_request_timeout() -> Result<()> {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::time::Instant;
+    fn read_tail_lines_shows_a_sixteen_bit_log_as_lossy_text_instead_of_failing() -> Result<()> {
+        // Service logs are the child's own bytes, read as UTF-8; a UTF-16 log
+        // is not detected here (only the ComfyUI log view does that), but it no
+        // longer aborts the view.
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in "[INFO] one\r\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let (_log_root, log) = tail_fixture("services-tail-utf16", &bytes)?;
 
-        // Regression test for the stall this PR fixes: a peer that trickles the
-        // response one byte at a time, never framing or closing, used to stall
-        // `read_tcp_stream_to_string`'s read-to-EOF loop indefinitely. That hung
-        // `unload_lemonade_service_model` past its 5s timeout during scenario
-        // teardown, showing up as an unexplained multi-minute gap. The unload
-        // call must now return an error at (not far past) its 5s budget.
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let port = listener.local_addr()?.port();
-        thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            let mut buffer = [0_u8; 512];
-            let _ = stream.read(&mut buffer);
-            let body = b"{\"status\":\"success\",\"message\":\"ok\"}";
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(header.as_bytes());
-            // One byte every 300ms never finishes framing the 35-byte body
-            // inside the 5s unload timeout below, so the bound under test is
-            // the deadline firing, not the response completing early.
-            for byte in body {
-                if stream.write_all(&[*byte]).is_err() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(300));
-            }
-        });
+        let lines = read_tail_lines(&log, 5, "service log")?;
 
-        let (_root, paths) = test_paths("lemonade-stop-unload-dribble");
-        let record = ManagedServiceRecord::new(
-            &paths,
-            "svc-qwen",
-            "lemonade",
-            "qwen",
-            "Qwen3-0.6B-GGUF",
-            "127.0.0.1",
-            port,
-            "managed",
-            123,
-            Some("therock-release".to_owned()),
-            Some("lemonade-embeddable-10.6.0".to_owned()),
-            Some("gpu_required".to_owned()),
-        );
-        let started = Instant::now();
-        assert!(unload_lemonade_service_model(&record).is_err());
-        let elapsed = started.elapsed();
         assert!(
-            elapsed >= Duration::from_secs(4),
-            "bounded BY the 5s deadline, not failing early: {elapsed:?}"
+            lines[0].starts_with("\u{FFFD}\u{FFFD}["),
+            "the byte order mark is replaced, the rest kept: {lines:?}"
         );
-        assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_keeps_ansi_colour_codes() -> Result<()> {
+        let (_log_root, log) = tail_fixture("services-tail-ansi", b"\x1b[32mgreen\x1b[0m done\n")?;
+
+        assert_eq!(
+            read_tail_lines(&log, 5, "service log")?,
+            vec!["\u{1b}[32mgreen\u{1b}[0m done"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_decodes_invalid_eight_bit_text_lossily() -> Result<()> {
+        let (_log_root, log) = tail_fixture("services-tail-invalid", b"ok\nbad\xffbyte\nlast\n")?;
+
+        let expected = vec![
+            "ok".to_owned(),
+            "bad\u{FFFD}byte".to_owned(),
+            "last".to_owned(),
+        ];
+        assert_eq!(read_tail_lines(&log, 5, "service log")?, expected);
+        // The optional reader shows the same lines, not a failure placeholder.
+        assert_eq!(read_optional_tail_lines(&log, 5, "service log"), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_missing_file_is_a_labelled_error_naming_the_path() {
+        let (root, _paths) = test_paths("services-tail-missing");
+        let missing = root.join("absent.log");
+
+        let error =
+            read_tail_lines(&missing, 5, "service log").expect_err("a missing log must not read");
+
+        assert_eq!(
+            error.to_string(),
+            format!("failed to read service log {}", missing.display())
+        );
+        assert!(
+            format!("{error:#}").contains(&format!("failed to open {}", missing.display())),
+            "the cause names the failing step: {error:#}"
+        );
+        // read_optional_tail_lines guards on is_file first and stays quiet.
+        assert!(read_optional_tail_lines(&missing, 5, "service log").is_empty());
+    }
+
+    #[test]
+    fn read_tail_lines_limit_zero_returns_nothing_without_opening_the_file() {
+        let (root, _paths) = test_paths("services-tail-zero");
+
+        let lines = read_tail_lines(&root.join("absent.log"), 0, "service log")
+            .expect("limit 0 returns before the file is opened");
+
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn read_tail_lines_returns_every_line_when_fewer_than_the_limit() -> Result<()> {
+        let (_log_root, log) = tail_fixture("services-tail-few", b"a\nb\n")?;
+
+        assert_eq!(read_tail_lines(&log, 50, "service log")?, vec!["a", "b"]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_keeps_a_final_line_without_a_trailing_newline() -> Result<()> {
+        let (_log_root, log) = tail_fixture("services-tail-no-newline", b"a\nb\nc")?;
+
+        assert_eq!(read_tail_lines(&log, 2, "service log")?, vec!["b", "c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_strips_crlf_line_endings() -> Result<()> {
+        let (_log_root, log) = tail_fixture("services-tail-crlf", b"a\r\nb\r\n")?;
+
+        assert_eq!(read_tail_lines(&log, 5, "service log")?, vec!["a", "b"]);
         Ok(())
     }
 
@@ -1629,10 +1461,10 @@ pub(crate) mod tests {
             );
             // anyhow appends a backtrace when RUST_BACKTRACE is set, as CI does.
             let rendered = format!("{error:?}");
-            let rendered = rendered
-                .split_once("\n\nStack backtrace:")
-                .map_or(rendered.as_str(), |(message, _)| message);
-            assert_eq!(rendered, expected);
+            assert_eq!(
+                rocm_core::recovery_hint::without_backtrace(&rendered),
+                expected
+            );
         }
         assert!(!paths.service_manifest_path("nope").exists());
         let _ = fs::remove_dir_all(root);
@@ -1683,6 +1515,240 @@ pub(crate) mod tests {
         assert!(rendered.contains("entry-090"));
 
         let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// What `rocm services logs` prints for a service whose log holds `bytes`
+    /// (or has no file when `None`), with the log's size on disk, so a message
+    /// is asserted together with the state it describes.
+    fn render_service_log_with(name: &str, bytes: Option<&[u8]>) -> Result<(String, Option<u64>)> {
+        let (root, paths) = test_paths(name);
+        paths.ensure()?;
+        let record = ManagedServiceRecord::new(
+            &paths,
+            "svc_tail_notice",
+            "vllm",
+            "qwen3.5",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11435,
+            "managed",
+            std::process::id(),
+            Some("therock-release".to_owned()),
+            None,
+            Some("gpu_preferred".to_owned()),
+        );
+        record.write()?;
+        let size = match bytes {
+            Some(bytes) => {
+                fs::write(&record.log_path, bytes)?;
+                Some(fs::metadata(&record.log_path)?.len())
+            }
+            None => None,
+        };
+        let rendered = render_service_logs_text(&paths, "svc_tail_notice")?;
+        let _ = fs::remove_dir_all(root);
+        Ok((rendered, size))
+    }
+
+    #[test]
+    fn service_logs_say_no_output_only_for_an_empty_log_and_name_the_bound_otherwise() -> Result<()>
+    {
+        let bound = rocm_core::LOG_VIEW_MAX_TAIL_READ;
+        assert_eq!(
+            bound,
+            4 * 1024 * 1024,
+            "the notice below names this many MiB"
+        );
+        let notice =
+            "Recent output: none shown; the newest line is longer than the 4 MiB a log view reads";
+        let over_the_bound = usize::try_from(bound)? + 1024;
+
+        // No log file and an empty one: nothing was written, and it says so.
+        let (rendered, size) = render_service_log_with("service-logs-none", None)?;
+        assert_eq!(size, None);
+        assert!(
+            rendered.contains("Recent output: no output yet"),
+            "{rendered}"
+        );
+        let (rendered, size) = render_service_log_with("service-logs-empty", Some(b""))?;
+        assert_eq!(size, Some(0));
+        assert!(
+            rendered.contains("Recent output: no output yet"),
+            "{rendered}"
+        );
+
+        // One line longer than the bound, with and without a final newline:
+        // the file has content, so "no output yet" would be false.
+        let one_line = "x".repeat(over_the_bound).into_bytes();
+        let mut with_newline = one_line.clone();
+        with_newline.push(b'\n');
+        for (name, bytes) in [
+            ("service-logs-long-line", one_line),
+            ("service-logs-long-line-newline", with_newline),
+        ] {
+            let (rendered, size) = render_service_log_with(name, Some(&bytes))?;
+            assert!(size.is_some_and(|size| size > bound), "{name}: {size:?}");
+            assert!(rendered.contains(notice), "{name}: {rendered}");
+            assert!(!rendered.contains("no output yet"), "{name}: {rendered}");
+            assert!(!rendered.contains("last 0 line(s)"), "{name}: {rendered}");
+        }
+
+        // A big log whose newest lines are short is shown, not described.
+        let (rendered, size) =
+            render_service_log_with("service-logs-big", Some(&large_log_with_head_marker()))?;
+        assert!(size.is_some_and(|size| size > bound));
+        assert!(rendered.contains("TAIL-MARKER"), "{rendered}");
+        assert!(!rendered.contains(notice), "{rendered}");
+        Ok(())
+    }
+
+    /// One newline-terminated line longer than the budget a log view reads.
+    fn line_longer_than_the_read_bound() -> Result<Vec<u8>> {
+        let mut bytes = vec![b'x'; usize::try_from(rocm_core::LOG_VIEW_MAX_TAIL_READ)? + 1024];
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    #[test]
+    fn read_optional_tail_lines_names_a_log_it_could_not_show_instead_of_returning_nothing()
+    -> Result<()> {
+        let (_over_root, over) = tail_fixture(
+            "services-optional-over",
+            &line_longer_than_the_read_bound()?,
+        )?;
+        let (_empty_root, empty) = tail_fixture("services-optional-empty", b"")?;
+
+        assert_eq!(
+            read_optional_tail_lines(&over, 5, "CLI action log"),
+            vec![
+                "<no output shown from CLI action log: the newest line is longer than the 4 MiB a log view reads>"
+            ]
+        );
+        // An empty log has nothing to show and stays an empty list.
+        assert!(read_optional_tail_lines(&empty, 5, "CLI action log").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_logs_browser_does_not_call_a_log_with_an_oversized_line_absent() -> Result<()> {
+        let over = line_longer_than_the_read_bound()?;
+        // Each log holds the one oversized line and nothing else, in turn.
+        for (name, relative) in [
+            ("logs-over-action", "logs/cli/probe-action.log"),
+            ("logs-over-screen", "logs/tui/probe-screen.log"),
+        ] {
+            let (root, paths) = test_paths(name);
+            let path = paths.data_dir.join(relative);
+            fs::create_dir_all(path.parent().expect("a log has a directory"))?;
+            fs::write(&path, &over)?;
+
+            let rendered = render_logs_text(&paths);
+            let _ = fs::remove_dir_all(root);
+
+            let label = if relative.contains("cli") {
+                "CLI action log"
+            } else {
+                "screen command log"
+            };
+            assert!(
+                !rendered.contains("No logs found yet."),
+                "{name}: {rendered}"
+            );
+            assert!(
+                rendered.contains("  Lines: 1 of 1 recent line(s)"),
+                "{name}: {rendered}"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "<no output shown from {label}: the newest line is longer than the 4 MiB a log view reads>"
+                )),
+                "{name}: {rendered}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_recent_activity_summary_does_not_call_an_oversized_lifecycle_entry_no_activity()
+    -> Result<()> {
+        let (root, paths) = test_paths("logs-over-lifecycle");
+        let lifecycle = cli_lifecycle_log_path(&paths);
+        fs::create_dir_all(lifecycle.parent().expect("a log has a directory"))?;
+        fs::write(&lifecycle, line_longer_than_the_read_bound()?)?;
+
+        let rendered = render_logs_text(&paths);
+        let _ = fs::remove_dir_all(root);
+
+        assert!(!rendered.contains("no activity yet"), "{rendered}");
+        assert!(
+            rendered.contains("  Lines: 1 of 1 recent line(s)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "Recent activity: none shown; the newest line is longer than the 4 MiB a log view reads"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("No logs found yet."), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_startup_failure_detail_does_not_call_a_log_with_an_oversized_line_empty() -> Result<()> {
+        let (_over_root, over) =
+            tail_fixture("startup-detail-over", &line_longer_than_the_read_bound()?)?;
+        let (_empty_root, empty) = tail_fixture("startup-detail-empty", b"")?;
+
+        let detail =
+            crate::service_launch::managed_engine_startup_failure_detail(" with status 1", &over);
+        assert!(
+            detail.ends_with(
+                "recent startup log output:\n<no output shown from service log: the newest line is longer than the 4 MiB a log view reads>"
+            ),
+            "{detail}"
+        );
+        // A log that really is empty still gets the short form.
+        let detail =
+            crate::service_launch::managed_engine_startup_failure_detail(" with status 1", &empty);
+        assert_eq!(
+            detail,
+            format!(
+                "managed engine exited immediately with status 1; inspect {}",
+                empty.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_endpoint_row_says_when_the_endpoint_is_not_responding() {
+        assert_eq!(
+            format_anthropic_endpoint_line("http://127.0.0.1:41000", true),
+            "  anthropic endpoint: http://127.0.0.1:41000"
+        );
+        assert_eq!(
+            format_anthropic_endpoint_line("http://127.0.0.1:41000", false),
+            "  anthropic endpoint: http://127.0.0.1:41000 (not responding)"
+        );
+    }
+
+    #[test]
+    fn services_listing_shows_the_published_anthropic_endpoint_without_probing_a_stopped_service()
+    -> Result<()> {
+        let (_guard, paths) = test_paths("services-anthropic-row");
+        let mut record = crate::tests::plant_service_record(&paths, "svc-anthropic", "stopped", 0)?;
+        record.anthropic_endpoint_url = Some("http://127.0.0.1:1".to_owned());
+        record.anthropic_endpoint_mode = Some("proxy".to_owned());
+        record.write()?;
+
+        let rendered = render_services_text(&paths, true)?;
+
+        assert!(
+            rendered.contains("\n  anthropic endpoint: http://127.0.0.1:1\n"),
+            "{rendered}"
+        );
         Ok(())
     }
 
@@ -1768,10 +1834,213 @@ pub(crate) mod tests {
         );
         assert!(rendered.contains("- svc-ready"));
         assert!(rendered.contains("  stop: rocm services stop svc-ready --yes"));
+        // No real engine state file backs this record, so the engine's own
+        // Healthcheck reports `device: "unknown"` - not more informative than
+        // omitting the line, so it must not appear.
+        assert!(!rendered.contains("device:"), "{rendered}");
         assert!(!rendered.contains("- svc-failed"));
         assert!(all.contains("- svc-failed"));
         assert!(all.contains("  restart: rocm services restart svc-failed --yes"));
         assert!(!rendered.contains("running servers"));
+        Ok(())
+    }
+
+    /// The *positive* half of the `device:` row, which nothing in default CI
+    /// could assert before: it needs a running engine to answer a `Healthcheck`,
+    /// and this suite has none, so the row rendered nowhere and deleting the
+    /// `if let` that writes it stayed green off the GPU lanes.
+    ///
+    /// Three things are pinned here, all of which a plausible edit could undo
+    /// while the rest of the suite stayed green: that only `ready` services are
+    /// probed at all (a `starting` server has nothing to report and probing it
+    /// would spend the shared budget on a certain miss), that a device that
+    /// *is* known reaches the output, and that it lands between `engine:` and
+    /// `model:` rather than merely appearing somewhere in the text.
+    #[test]
+    fn render_services_text_shows_the_device_a_ready_engine_reports() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (root, paths) = test_paths("services-list-device");
+        paths.ensure()?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let ready_port = listener.local_addr()?.port();
+        let server = thread::spawn(move || -> Result<()> {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut request = [0_u8; 512];
+                let read = stream.read(&mut request)?;
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let body = if request.starts_with("POST /v1/chat/completions ") {
+                    r#"{"choices":[{"message":{"content":"ok"}}]}"#
+                } else {
+                    r#"{"data":[{"id":"Qwen/Qwen3.5"}]}"#
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )?;
+            }
+            Ok(())
+        });
+        let current_pid = std::process::id();
+        for (service_id, status, port) in [
+            ("svc-ready", "ready", ready_port),
+            ("svc-starting", "starting", 11438_u16),
+        ] {
+            let mut record = ManagedServiceRecord::new(
+                &paths,
+                service_id,
+                "vllm",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                current_pid,
+                Some("therock-release".to_owned()),
+                None,
+                Some("gpu_required".to_owned()),
+            );
+            record.status = status.to_owned();
+            record.write()?;
+        }
+
+        let mut offered: Vec<(String, String)> = Vec::new();
+        let rendered = render_services_text_with_devices(&paths, false, |ready| {
+            offered = ready
+                .iter()
+                .map(|(id, engine)| ((*id).to_owned(), (*engine).to_owned()))
+                .collect();
+            HashMap::from([(
+                "svc-ready".to_owned(),
+                "rocm gpu 0 (AMD Instinct MI300X)".to_owned(),
+            )])
+        })?;
+        server
+            .join()
+            .expect("fake models server should not panic")?;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(
+            offered,
+            [("svc-ready".to_owned(), "vllm".to_owned())],
+            "only a service ready to answer may be probed"
+        );
+        assert!(
+            rendered.contains("  device: rocm gpu 0 (AMD Instinct MI300X)\n"),
+            "the device the engine reported must reach the list:\n{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("  engine: vllm\n  device: rocm gpu 0 (AMD Instinct MI300X)\n  model: "),
+            "the device belongs with the engine that selected it, above the \
+             model:\n{rendered}"
+        );
+        // The service the probe said nothing about keeps no row of its own.
+        assert_eq!(
+            rendered.matches("  device: ").count(),
+            1,
+            "only the service with a reported device gets a row:\n{rendered}"
+        );
+        Ok(())
+    }
+
+    /// The `anthropic endpoint:` row must survive the device probe's gap.
+    ///
+    /// `render_services_text_with_devices` snapshots every record once, up
+    /// front. That used to be a local read taken effectively at print time;
+    /// since the device probe went in between, the snapshot can be seconds old
+    /// by the time a row is written. The serving process publishes the
+    /// Anthropic endpoint to the engine state file at about the moment the
+    /// engine first lists its model — the same moment the probe starts getting
+    /// an answer — so that gap is precisely the window in which a freshly
+    /// ready service renders with no `anthropic endpoint:` row at all.
+    ///
+    /// The probe closure here *is* that window: it publishes the endpoint
+    /// while it runs. Rendering from the pre-probe snapshot therefore shows no
+    /// row and this test fails; only a re-read after the probe passes it. The
+    /// fixture cannot be "the endpoint is simply on the record", which the
+    /// stopped-service test above already covers and which passes either way.
+    #[test]
+    fn services_listing_shows_an_anthropic_endpoint_published_while_the_probe_ran() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (root, paths) = test_paths("services-anthropic-after-probe");
+        paths.ensure()?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let ready_port = listener.local_addr()?.port();
+        let server = thread::spawn(move || -> Result<()> {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut request = [0_u8; 512];
+                let read = stream.read(&mut request)?;
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let body = if request.starts_with("POST /v1/chat/completions ") {
+                    r#"{"choices":[{"message":{"content":"ok"}}]}"#
+                } else {
+                    r#"{"data":[{"id":"Qwen/Qwen3.5"}]}"#
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )?;
+            }
+            Ok(())
+        });
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-anthropic-late",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            ready_port,
+            "managed",
+            std::process::id(),
+            Some("therock-release".to_owned()),
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        record.write()?;
+        // Nothing is published when the snapshot is taken: no state file exists,
+        // so `refresh_from_engine_state` has nothing to adopt.
+        assert!(!record.engine_state_path.exists());
+        let state_path = record.engine_state_path;
+
+        let rendered = render_services_text_with_devices(&paths, false, |_ready| {
+            // What the serving process does while the probe is in flight.
+            if let Some(parent) = state_path.parent() {
+                fs::create_dir_all(parent).expect("engine state dir");
+            }
+            fs::write(
+                &state_path,
+                r#"{"status": "ready", "anthropic_endpoint_url": "http://127.0.0.1:1", "anthropic_endpoint_mode": "proxy"}"#,
+            )
+            .expect("publish the anthropic endpoint mid-probe");
+            HashMap::new()
+        })?;
+        server
+            .join()
+            .expect("fake models server should not panic")?;
+        let _ = fs::remove_dir_all(root);
+
+        // Port 1 is closed, so the row says "(not responding)". What is pinned
+        // is that the row exists and names the published URL — the five Strix
+        // Halo scenarios that regressed look for exactly this prefix.
+        assert!(
+            rendered.contains("  anthropic endpoint: http://127.0.0.1:1"),
+            "an endpoint published during the device probe must still reach the \
+             row, not be lost to the pre-probe snapshot:\n{rendered}"
+        );
         Ok(())
     }
 
@@ -1843,6 +2112,57 @@ pub(crate) mod tests {
         assert!(all.contains("Status: 2 not running"), "{all}");
         assert!(all.contains("- svc-newest"), "{all}");
         assert!(!all.contains("Past attempts:"), "{all}");
+        Ok(())
+    }
+
+    /// Both `rocm services logs <id>` lines the list prints — the per-row
+    /// `logs:` line and the default view's "Read the newest" pointer — are
+    /// commands a user is told to paste, so each must split back to exactly
+    /// that argv whatever the id holds. Mutation: interpolating the id bare in
+    /// either line fails this.
+    #[test]
+    fn render_services_text_logs_hints_denote_the_argv_they_name() -> Result<()> {
+        let service_id = "svc 'a b'";
+        let (root, paths) = test_paths("services-logs-hint-awkward-id");
+        paths.ensure()?;
+        // Not live, so no endpoint probe or pid check runs.
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            service_id,
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11500,
+            "managed",
+            999_999_999,
+            None,
+            None,
+            None,
+        );
+        record.status = "failed".to_owned();
+        record.write()?;
+
+        let default_view = render_services_text(&paths, false);
+        let all_view = render_services_text(&paths, true);
+        let _ = fs::remove_dir_all(root);
+        let (default_view, all_view) = (default_view?, all_view?);
+
+        let expected = Some(
+            ["rocm", "services", "logs", service_id]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        let newest = default_view
+            .lines()
+            .find_map(|line| line.strip_prefix("  Read the newest: "))
+            .expect("the default view points at the newest past attempt");
+        assert_eq!(shlex::split(newest), expected, "{default_view}");
+        let row = all_view
+            .lines()
+            .find_map(|line| line.strip_prefix("  logs: "))
+            .expect("the --all view lists the record with its logs command");
+        assert_eq!(shlex::split(row), expected, "{all_view}");
         Ok(())
     }
 
@@ -2054,864 +2374,45 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn restarting_a_keyless_public_service_names_the_public_bind_not_the_key_flag() -> Result<()> {
-        // The same defect at a real call site rather than through the guard's own
-        // arguments. `restart` reads `requires_api_key` off the record on disk, so
-        // a record written by an ordinary public-bind launch must not claim the
-        // service asked for `--require-api-key` — the branch order means a record
-        // that claims it wins, and its remediation drops `--allow-public-bind`.
-        let (root, paths) = test_paths("restart-public-no-key");
-        paths.ensure()?;
-        let mut record = ManagedServiceRecord::new(
-            &paths,
-            "vllm-public-2000",
-            "vllm",
-            "qwen",
-            "qwen-canonical",
-            "0.0.0.0",
-            12000,
-            "managed",
-            std::process::id(),
-            None,
-            None,
-            None,
-        );
-        // What a plain `--host 0.0.0.0 --allow-public-bind` launch records: the
-        // bind is public, and the flag was never passed.
-        record.requires_api_key = false;
-        record.write()?;
-
-        // No key file: the situation after a stop, which drops it.
-        let error = restart_internal_managed_service(&paths, "vllm-public-2000", None)
-            .expect_err("a keyless public service must not be restarted");
-        let rendered = format!("{error:#}");
+    /// No line of an unconfirmed-stop report offers a command to run the stop
+    /// again — no `retry:` line, and no `services stop` anywhere: a second stop
+    /// can confirm without reaching a surviving process under the recorded one.
+    pub(crate) fn assert_no_retry_line(rendered: &str) {
         assert!(
-            rendered.contains("--allow-public-bind"),
-            "the refusal must name the command that brings it back public: {rendered}"
+            !rendered.lines().any(|line| {
+                line.trim_start().starts_with("retry:") || line.contains("services stop")
+            }),
+            "an unconfirmed stop names no stop command: {rendered}"
         );
-        assert!(
-            !rendered.contains("--require-api-key"),
-            "a service that never passed the flag must not be told it did: {rendered}"
-        );
-
-        // The refusal happens before the stop, so the service is left alone.
-        assert!(
-            load_managed_service(&paths, "vllm-public-2000").is_ok(),
-            "a refused restart must not have removed the record"
-        );
-        let _ = fs::remove_dir_all(root);
-        Ok(())
     }
 
     #[test]
-    fn restart_refuses_a_public_service_without_a_key_before_stopping_it() {
-        // The guard runs before the stop, so a refused restart must leave the
-        // record exactly as it was rather than taking down a running service.
-        let (root, paths) = test_paths("restart-public-no-key");
-        let service_id = "svc-public-nokey";
-        let mut record = ManagedServiceRecord::new(
-            &paths,
-            service_id,
-            "vllm",
-            "model-ref",
-            "canonical/model",
-            "0.0.0.0",
-            11435,
-            "managed",
-            std::process::id(),
-            None,
-            None,
-            Some("gpu_required".to_owned()),
-        );
-        record.status = "running".to_owned();
-        record.write().unwrap();
-
-        let error = restart_internal_managed_service(&paths, service_id, None).unwrap_err();
-        assert!(
-            error.to_string().contains("without authentication"),
-            "{error:#}"
-        );
-
-        // Proves the *ordering*, not just the refusal: had the guard run after
-        // `stop_internal_managed_service`, the stop would have written
-        // "stopped". It reaches that state here because the record's only pid is
-        // the test's own (`engine_pid` is None and `terminate_recorded_service_pids`
-        // skips the caller's pid), so the stop confirms termination trivially.
-        let after = load_managed_service(&paths, service_id).unwrap();
-        assert_ne!(
-            after.status, "stopped",
-            "a refused restart must not stop the service"
-        );
-        let _ = fs::remove_dir_all(root);
+    fn services_stop_reports_a_report_without_a_verdict_as_unconfirmed() {
+        let answer = internal_stop_server_value(serde_json::json!({
+            "service_id": "svc-legacy",
+            "status": "ready",
+            "signaled_pids": [],
+        }));
+        assert_eq!(answer["status"], "stop_unconfirmed", "{answer}");
     }
 
+    /// The check a stop that could not verify a process tells the user to run
+    /// is a command the host has: `ps` on Linux, `tasklist` on Windows, where a
+    /// Windows record now carries a creation time that can fail to read back.
+    /// The wording is pinned here; that the Windows form shows whether a PID is
+    /// running is what the `service-stop-07` steps rely on, which look a PID up
+    /// with the same `tasklist /FI "PID eq <pid>"` filter.
     #[test]
-    fn stop_records_its_marker_on_disk_before_any_process_is_signalled() {
-        // The daemon's `server-recover` watcher restarts a managed service whose
-        // endpoint stops answering unless the record carries a stop marker. A
-        // stop that wrote the marker only after terminating the processes would
-        // leave that whole window — the engine `Stop`, then up to the grace
-        // period per PID — open for the daemon to bring the service back. So at
-        // the moment the processes are signalled the marker must already be on
-        // disk, not just in the stop's in-memory copy.
-        let (root, paths) = test_paths("stop-marker-before-signal");
-        paths.ensure().unwrap();
-        let service_id = "svc-stop-marker-order";
-        // A port nothing listens on, so the lemonade unload fails fast instead
-        // of reaching a real server.
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut record = ManagedServiceRecord::new(
-            &paths,
-            service_id,
-            "lemonade",
-            "model-ref",
-            "canonical/model",
-            "127.0.0.1",
-            port,
-            "managed",
-            999_999_999,
-            None,
-            None,
-            None,
-        );
-        record.status = "ready".to_owned();
-        record.write().unwrap();
-
-        // Read the file as-is: `load_managed_service` runs the liveness refresh,
-        // which would consume the marker of a record whose PIDs are dead.
-        let on_disk = || {
-            serde_json::from_slice::<ManagedServiceRecord>(
-                &fs::read(paths.service_manifest_path(service_id)).unwrap(),
-            )
-            .unwrap()
-        };
-        let seen_at_signal = std::cell::Cell::new(None);
-        let report = stop_internal_managed_service_with(&paths, service_id, |_| {
-            let on_disk = on_disk();
-            seen_at_signal.set(Some(on_disk.stop_requested_unix_ms));
-            (Vec::new(), false)
-        })
-        .unwrap();
-
-        assert!(
-            matches!(seen_at_signal.get(), Some(Some(_))),
-            "the stop marker must be persisted before the processes are signalled, \
-             saw {:?}",
-            seen_at_signal.get()
-        );
-        // The final-state gating is unchanged: an unconfirmed stop keeps the
-        // marker it wrote up front.
-        assert!(on_disk().stop_requested_unix_ms.is_some());
-        assert_eq!(report["signaled_pids"], serde_json::json!([]));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// A stopped-lemonade record on a port nothing listens on, so the stop's
-    /// unload fails fast instead of reaching a real server.
-    fn stop_test_record(paths: &AppPaths, service_id: &str) -> ManagedServiceRecord {
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut record = ManagedServiceRecord::new(
-            paths,
-            service_id,
-            "lemonade",
-            "model-ref",
-            "canonical/model",
-            "127.0.0.1",
-            port,
-            "managed",
-            999_999_999,
-            None,
-            None,
-            None,
-        );
-        record.status = "ready".to_owned();
-        record
-    }
-
-    /// The manifest as it is on disk, without `load_managed_service`'s refresh.
-    fn raw_manifest(paths: &AppPaths, service_id: &str) -> ManagedServiceRecord {
-        serde_json::from_slice(&fs::read(paths.service_manifest_path(service_id)).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn stop_does_not_confirm_when_a_restart_recorded_new_processes_meanwhile() {
-        // A stop's verdict covers the processes it read and signalled. A restart
-        // landing while it ran records a new supervisor and clears the marker;
-        // claiming that service stopped, or deleting the key it serves with,
-        // would be false. Here every process the stop handled is confirmed gone,
-        // so only the re-read can tell.
-        let (root, paths) = test_paths("stop-restart-meanwhile");
-        paths.ensure().unwrap();
-        let service_id = "svc-stop-restart-meanwhile";
-        stop_test_record(&paths, service_id).write().unwrap();
-        endpoint_keys::store_endpoint_api_key(&paths, service_id, "key-123").unwrap();
-
-        let report = stop_internal_managed_service_with(&paths, service_id, |_| {
-            let mut restarted = raw_manifest(&paths, service_id);
-            restarted.status = "recovering".to_owned();
-            restarted.supervisor_pid = 4_242_424;
-            restarted.supervisor_start_ticks = Some(7);
-            restarted.stop_requested_unix_ms = None;
-            restarted.write().unwrap();
-            (Vec::new(), true)
-        })
-        .unwrap();
-
-        let on_disk = raw_manifest(&paths, service_id);
-        let key = endpoint_keys::endpoint_api_key(&paths, service_id);
-        let _ = fs::remove_dir_all(root);
-        assert_eq!(report["status"], "recovering", "{report}");
-        assert_eq!(on_disk.status, "recovering");
-        assert_eq!(on_disk.supervisor_pid, 4_242_424, "the restart's PID stays");
-        assert!(
-            on_disk.stop_requested_unix_ms.is_some(),
-            "an unconfirmed stop re-stamps the marker the restart cleared"
-        );
-        assert_eq!(key.as_deref(), Some("key-123"), "the key is kept");
-    }
-
-    #[test]
-    fn stop_of_a_container_engine_is_unconfirmed_when_the_engine_stop_fails() {
-        // For `aim` the recorded PID is only the supervisor; killing it says
-        // nothing about the container. With no aim engine to answer `Stop`, the
-        // PID verdict alone must not mark the service stopped or drop its key.
-        let (root, paths) = test_paths("stop-aim-engine-stop-fails");
-        paths.ensure().unwrap();
-        // The built-in aim engine answers `Stop` through `docker`; a dead daemon
-        // address makes that fail the same way on a host with or without docker.
-        let mut env = ScopedTestEnv::new();
-        env.set("DOCKER_HOST", "unix:///nonexistent/rocm-test-docker.sock");
-        let service_id = "svc-stop-aim-engine-stop-fails";
-        let mut record = stop_test_record(&paths, service_id);
-        record.engine = "aim".to_owned();
-        record.write().unwrap();
-        endpoint_keys::store_endpoint_api_key(&paths, service_id, "key-123").unwrap();
-
-        let report =
-            stop_internal_managed_service_with(&paths, service_id, |_| (Vec::new(), true)).unwrap();
-        drop(env);
-
-        let on_disk = raw_manifest(&paths, service_id);
-        let key = endpoint_keys::endpoint_api_key(&paths, service_id);
-        let _ = fs::remove_dir_all(root);
-        assert!(report["engine_stop"]["error"].is_string(), "{report}");
-        // Unconfirmed: the marker is re-stamped and the key kept for the liveness
-        // refresh to settle, rather than cleared as for a confirmed stop.
-        assert!(on_disk.stop_requested_unix_ms.is_some());
-        assert_eq!(key.as_deref(), Some("key-123"), "the key is kept");
-    }
-
-    #[test]
-    fn stop_final_write_keeps_what_others_wrote_while_it_ran() {
-        // The stop's last write applies its own fields to the record as it is
-        // now, not to the copy it loaded before the engine stop and the wait.
-        let (root, paths) = test_paths("stop-final-write-rereads");
-        paths.ensure().unwrap();
-        let service_id = "svc-stop-final-write-rereads";
-        stop_test_record(&paths, service_id).write().unwrap();
-        endpoint_keys::store_endpoint_api_key(&paths, service_id, "key-123").unwrap();
-
-        let report = stop_internal_managed_service_with(&paths, service_id, |_| {
-            let mut meanwhile = raw_manifest(&paths, service_id);
-            meanwhile.restart_count = 7;
-            meanwhile.write().unwrap();
-            (Vec::new(), true)
-        })
-        .unwrap();
-
-        let on_disk = raw_manifest(&paths, service_id);
-        let key = endpoint_keys::endpoint_api_key(&paths, service_id);
-        let _ = fs::remove_dir_all(root);
-        assert_eq!(report["status"], "stopped", "{report}");
-        assert_eq!(on_disk.status, "stopped");
-        assert_eq!(on_disk.stop_requested_unix_ms, None);
-        assert_eq!(on_disk.restart_count, 7, "a concurrent write survives");
-        assert_eq!(key, None, "a confirmed stop drops the key");
-    }
-
-    #[test]
-    fn restart_does_not_start_an_engine_over_an_unconfirmed_stop() {
-        // A restart used to discard its stop's result and start the new engine
-        // regardless, next to a survivor still holding the port and the GPU.
-        // Here the stop cannot confirm termination: the restart must say so,
-        // start nothing, and leave the stop's own state standing.
-        let (root, paths) = test_paths("restart-unconfirmed-stop");
-        paths.ensure().unwrap();
-        let service_id = "svc-restart-unconfirmed-stop";
-        let record = stop_test_record(&paths, service_id);
-        record.write().unwrap();
-        endpoint_keys::store_endpoint_api_key(&paths, service_id, "key-123").unwrap();
-
-        let result = restart_internal_managed_service_with(&paths, service_id, None, |_| {
-            (vec![999_999_999], false)
-        });
-
-        let on_disk = raw_manifest(&paths, service_id);
-        let key = endpoint_keys::endpoint_api_key(&paths, service_id);
-        let log_created = record.log_path.exists();
-        let _ = fs::remove_dir_all(root);
-        let error = result.expect_err("an unconfirmed stop must not be restarted over");
-        let rendered = format!("{error:#}");
-        assert!(rendered.contains("could not confirm"), "{rendered}");
-        assert!(rendered.contains("no new engine was started"), "{rendered}");
-        assert!(rendered.contains("999999999"), "names the pids: {rendered}");
-        // The claims in that message, checked against the state they describe.
-        assert!(
-            !log_created,
-            "nothing was started: the restart never opened the new run's log"
-        );
-        assert_eq!(on_disk.restart_count, 0, "no restart was recorded");
+    fn the_process_check_command_is_the_one_the_host_has() {
+        assert_eq!(process_check_command_for(false, 42), "ps -p 42 -o pid,args");
         assert_eq!(
-            on_disk.supervisor_pid, 999_999_999,
-            "the record still names the survivor"
-        );
-        assert!(
-            on_disk.stop_requested_unix_ms.is_some(),
-            "the stop request stays recorded on the service"
+            process_check_command_for(true, 42),
+            "tasklist /FI \"PID eq 42\""
         );
         assert_eq!(
-            key.as_deref(),
-            Some("key-123"),
-            "the key stays with the survivor"
+            process_check_command(42),
+            process_check_command_for(cfg!(windows), 42),
+            "production picks by the host it runs on"
         );
-    }
-
-    /// A record as a restart's confirmed stop leaves it, on disk.
-    fn stopped_restart_record(paths: &AppPaths, service_id: &str) -> ManagedServiceRecord {
-        let mut record = stop_test_record(paths, service_id);
-        record.status = "stopped".to_owned();
-        record.write().unwrap();
-        raw_manifest(paths, service_id)
-    }
-
-    #[test]
-    fn restart_readiness_write_keeps_a_stop_asked_for_while_it_waited() {
-        // The restart's last write lands after a readiness wait of up to 45
-        // seconds. A stop asked for in that window persists its marker before
-        // it signals anything; writing the restart's own copy back erased it.
-        let (root, paths) = test_paths("restart-readiness-keeps-marker");
-        paths.ensure().unwrap();
-        let service_id = "svc-restart-readiness-keeps-marker";
-        let stopped = stopped_restart_record(&paths, service_id);
-        let started = record_restarted_child(&paths, &stopped, None, std::process::id()).unwrap();
-
-        let mut stopping = raw_manifest(&paths, service_id);
-        stopping.stop_requested_unix_ms = Some(1_234);
-        stopping.write().unwrap();
-
-        let returned =
-            record_restart_readiness(&paths, &started, EndpointReadiness::Unreachable).unwrap();
-        let on_disk = raw_manifest(&paths, service_id);
-        let _ = fs::remove_dir_all(root);
-        assert_eq!(
-            on_disk.stop_requested_unix_ms,
-            Some(1_234),
-            "the stop survives"
-        );
-        assert_eq!(on_disk.supervisor_pid, std::process::id());
-        assert_eq!(on_disk.restart_count, 1);
-        assert_eq!(returned.stop_requested_unix_ms, Some(1_234));
-    }
-
-    #[test]
-    fn restart_readiness_write_leaves_a_stop_that_finished_meanwhile() {
-        // A stop that confirmed the new child gone during the wait wrote
-        // "stopped"; the restart's verdict on a process that no longer exists
-        // must not overwrite it.
-        let (root, paths) = test_paths("restart-readiness-after-stop");
-        paths.ensure().unwrap();
-        let service_id = "svc-restart-readiness-after-stop";
-        let stopped = stopped_restart_record(&paths, service_id);
-        let started = record_restarted_child(&paths, &stopped, None, std::process::id()).unwrap();
-
-        let mut finished = raw_manifest(&paths, service_id);
-        finished.status = "stopped".to_owned();
-        finished.write().unwrap();
-
-        let returned =
-            record_restart_readiness(&paths, &started, EndpointReadiness::Serving).unwrap();
-        let on_disk = raw_manifest(&paths, service_id);
-        let _ = fs::remove_dir_all(root);
-        assert_eq!(on_disk.status, "stopped");
-        assert_eq!(on_disk.inference_verified_at_unix_ms, None);
-        assert_eq!(
-            returned.status, "stopped",
-            "the caller sees the record as it is"
-        );
-    }
-
-    #[test]
-    fn restarted_child_record_names_the_runtime_the_restart_was_pinned_to() {
-        // A move (`rocm runtimes activate --restart-services`) launches the
-        // child on the pinned runtime, but the restart's own load re-adopted the
-        // outgoing process's `runtime_id`/`env_id` from its engine state and
-        // persisted them over the pin. The record the restart writes for its
-        // child is built from disk, so it has to carry the pin again or it
-        // names the runtime the service just left.
-        let (root, paths) = test_paths("restart-child-runtime-pin");
-        paths.ensure().unwrap();
-        let service_id = "svc-restart-child-runtime-pin";
-        let mut stopped = stop_test_record(&paths, service_id);
-        stopped.status = "stopped".to_owned();
-        stopped.runtime_id = Some("runtime-old".to_owned());
-        stopped.env_id = Some("env-old".to_owned());
-        stopped.write().unwrap();
-        let stopped = raw_manifest(&paths, service_id);
-
-        let started =
-            record_restarted_child(&paths, &stopped, Some("runtime-new"), std::process::id())
-                .unwrap();
-        let on_disk = raw_manifest(&paths, service_id);
-        let _ = fs::remove_dir_all(root);
-        assert_eq!(on_disk.runtime_id.as_deref(), Some("runtime-new"));
-        assert_eq!(
-            on_disk.env_id, None,
-            "the pin drops the env, as a move does"
-        );
-        assert_eq!(started.runtime_id.as_deref(), Some("runtime-new"));
-        assert_eq!(on_disk.supervisor_pid, std::process::id());
-    }
-
-    #[test]
-    fn restart_reports_a_child_it_could_not_record_and_writes_nothing() {
-        // Between the restart's stop and its spawn, another restart recorded
-        // its own processes. Writing this child over them would hide theirs;
-        // the restart has to report its child unrecorded instead.
-        let (root, paths) = test_paths("restart-child-unrecorded");
-        paths.ensure().unwrap();
-        let service_id = "svc-restart-child-unrecorded";
-        let stopped = stopped_restart_record(&paths, service_id);
-
-        let mut other = raw_manifest(&paths, service_id);
-        other.status = "running".to_owned();
-        other.supervisor_pid = 4_242_424;
-        other.supervisor_start_ticks = Some(7);
-        other.write().unwrap();
-
-        let result = record_restarted_child(&paths, &stopped, None, std::process::id());
-        let on_disk = raw_manifest(&paths, service_id);
-        let _ = fs::remove_dir_all(root);
-        let rendered = format!(
-            "{:#}",
-            result.expect_err("a changed record must be reported")
-        );
-        assert!(rendered.contains("was not recorded"), "{rendered}");
-        assert!(
-            rendered.contains(&std::process::id().to_string()),
-            "{rendered}"
-        );
-        assert_eq!(
-            on_disk.supervisor_pid, 4_242_424,
-            "the other restart's PID stays"
-        );
-        assert_eq!(on_disk.restart_count, 0, "nothing was written");
-    }
-
-    /// The value following `flag` in an argv, or `None` when the flag is absent.
-    fn argv_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-        let index = args.iter().position(|arg| arg == flag)?;
-        args.get(index + 1).map(String::as_str)
-    }
-
-    /// The runtime pin a `--restart-services` restart moves a server with, at
-    /// the only place it is observable without launching an engine: the argv the
-    /// restarted child is given.
-    ///
-    /// The sibling test above asserts the record's fields; that is not the same
-    /// claim. `builtin_engine_serve_http_args` omits `--runtime-id` whenever
-    /// `env_id` is set, so what the record says and what the child is told can
-    /// differ — and it is the child's argv that decides which runtime comes back
-    /// up.
-    ///
-    /// The setup is what makes this non-vacuous, and it is the state a live
-    /// restart really sees rather than an invented one. The service being moved is
-    /// still running when the restart loads its record, so its engine state file
-    /// still describes it, and `refresh_from_engine_state` re-adopts that
-    /// process's `runtime_id` and `env_id` over the pin
-    /// `pin_service_record_to_runtime` had just written. The `None` load at the
-    /// end is that load: the argv carries no `--runtime-id` at all because the
-    /// revived `env_id` suppresses it.
-    ///
-    /// The restart is the production `restart_service_onto_runtime_with`, handed
-    /// a stand-in that does what `restart_internal_managed_service` does up to
-    /// the spawn — `load_service_for_restart`, then `restart_child_argv` — and
-    /// then fails. Two things are guarded:
-    ///
-    /// - that `load_service_for_restart` applies the pin it is given: removing
-    ///   the `apply_restart_runtime_pin` call inside it leaves the revived
-    ///   `env_id` in place, and the `--runtime-id` and `--env-id` assertions
-    ///   fail;
-    /// - that `restart_service_onto_runtime_with` hands the key to the restart:
-    ///   passing `None` instead of `Some(runtime_key)` fails the assertion on the
-    ///   pin the stand-in was given, and with it the `--runtime-id` assertion.
-    ///
-    /// The failing stand-in also drives the restore path, so the record on disk
-    /// is read back to be on the runtime it ran on.
-    ///
-    /// What it does not reach is that a real child launched with this argv loads
-    /// the runtime, which needs a GPU: `runtime-lifecycle-12` observes that.
-    #[test]
-    fn pinning_the_record_is_what_puts_the_new_runtime_in_the_restart_argv() -> Result<()> {
-        let (root, paths) = test_paths("service-runtime-pin-argv");
-        paths.ensure()?;
-        let planted = plant_service_record_on_runtime(
-            &paths,
-            "svc-argv",
-            "vllm",
-            "starting",
-            std::process::id(),
-            Some(OLD_RUNTIME_KEY),
-            Some("custom-env"),
-        )?;
-        // The outgoing process's own state, in the shape vLLM writes it: the
-        // exact key it was launched with, the family form it resolved that to,
-        // and an `env_id` it records on every launch whether or not the user
-        // asked for one.
-        fs::write(
-            &planted.engine_state_path,
-            serde_json::to_vec(&serde_json::json!({
-                "status": "starting",
-                "requested_runtime_id": OLD_RUNTIME_KEY,
-                "runtime_id": "therock-release:gfx120X-all",
-                "env_id": "custom-env",
-            }))?,
-        )?;
-        let handed_pin = RefCell::new(None::<String>);
-        let observed_argv = RefCell::new(None::<Vec<String>>);
-
-        let error = runtime_services::restart_service_onto_runtime_with(
-            &paths,
-            "svc-argv",
-            NEW_RUNTIME_KEY,
-            |restart_paths, service_id, pin| -> Result<ManagedServiceRecord> {
-                *handed_pin.borrow_mut() = pin.map(ToOwned::to_owned);
-                let record = load_service_for_restart(restart_paths, service_id, pin)?;
-                *observed_argv.borrow_mut() = Some(restart_child_argv(&record)?);
-                bail!("stop here: the argv is what is under test");
-            },
-        )
-        .expect_err("the stand-in restart always fails");
-        let handed_pin = handed_pin.into_inner();
-        let observed_argv = observed_argv.into_inner();
-        // Read the file itself: a load would refresh the record from the engine
-        // state again and hide what the restore wrote.
-        let on_disk: ManagedServiceRecord =
-            serde_json::from_slice(&fs::read(paths.service_manifest_path("svc-argv"))?)?;
-        let unpinned = load_service_for_restart(&paths, "svc-argv", None)?;
-        let unpinned_argv = restart_child_argv(&unpinned)?;
-        let _ = fs::remove_dir_all(&root);
-
-        assert!(
-            format!("{error:#}").contains("stop here"),
-            "the stand-in's own failure must reach the caller:\n{error:#}"
-        );
-        assert_eq!(
-            handed_pin.as_deref(),
-            Some(NEW_RUNTIME_KEY),
-            "the key has to be passed to the restart as well as written to the \
-             record: the restart's own load refreshes the record from the \
-             outgoing process's state and undoes the write"
-        );
-        let argv = observed_argv.context("the stand-in restart never built an argv")?;
-        assert_eq!(
-            argv_flag_value(&argv, "--runtime-id"),
-            Some(NEW_RUNTIME_KEY),
-            "re-applying the pin after the refresh is what makes the restarted \
-             child load the runtime that was just activated: {argv:?}"
-        );
-        assert_eq!(
-            argv_flag_value(&argv, "--env-id"),
-            None,
-            "clearing `env_id` is half the pin, not tidying: leaving it set \
-             would suppress the `--runtime-id` asserted above: {argv:?}"
-        );
-        assert_eq!(
-            argv_flag_value(&unpinned_argv, "--runtime-id"),
-            None,
-            "without the pin the same record is restarted with no `--runtime-id`, \
-             because the outgoing process's `env_id` is restored over it; this is \
-             what makes the assertions above mean something: {unpinned_argv:?}"
-        );
-        assert_eq!(
-            argv_flag_value(&unpinned_argv, "--env-id"),
-            Some("custom-env"),
-            "which is the engine's own env coming back, not the user's: {unpinned_argv:?}"
-        );
-        assert_eq!(
-            on_disk.runtime_id.as_deref(),
-            Some(OLD_RUNTIME_KEY),
-            "the failed restart must put the record back on the runtime it ran on"
-        );
-        assert_eq!(on_disk.env_id.as_deref(), Some("custom-env"));
-        Ok(())
-    }
-
-    #[test]
-    fn a_refused_service_restart_leaves_the_record_on_the_runtime_it_ran_on() -> Result<()> {
-        let (root, paths) = test_paths("service-restart-refused");
-        paths.ensure()?;
-        let mut record = plant_service_record_on_runtime(
-            &paths,
-            "svc-public",
-            "vllm",
-            "starting",
-            std::process::id(),
-            Some(OLD_RUNTIME_KEY),
-            Some("custom-env"),
-        )?;
-        // A public bind with no endpoint key is refused by
-        // `restart_internal_managed_service` before it stops anything, which
-        // makes the failure branch reachable without spawning a process — and,
-        // just as importantly, without signalling the pid the planted record
-        // carries, which is this test process.
-        record.host = "0.0.0.0".to_owned();
-        record.write()?;
-        endpoint_keys::clear_endpoint_api_key(&paths, "svc-public");
-
-        let error =
-            runtime_services::restart_service_onto_runtime(&paths, "svc-public", NEW_RUNTIME_KEY)
-                .expect_err("a refused restart must fail the move");
-        let after = load_managed_service(&paths, "svc-public")?;
-        let _ = fs::remove_dir_all(&root);
-
-        assert!(
-            format!("{error:#}").contains("endpoint API key"),
-            "the restart's own refusal must survive to the caller:\n{error:#}"
-        );
-        assert_eq!(
-            after.runtime_id.as_deref(),
-            Some(OLD_RUNTIME_KEY),
-            "a service that did not move must not be described by a runtime it \
-             never loaded"
-        );
-        assert_eq!(after.env_id.as_deref(), Some("custom-env"));
-        Ok(())
-    }
-
-    #[test]
-    fn a_restart_that_fails_after_the_stop_leaves_the_server_stopped_and_repinned() -> Result<()> {
-        let (root, paths) = test_paths("service-restart-fails-after-stop");
-        paths.ensure()?;
-        let mut record = plant_service_record_on_runtime(
-            &paths,
-            "svc-cpu-policy",
-            "vllm",
-            "starting",
-            // Skipped by `terminate_recorded_service_pids`, which never
-            // signals this process — so the stop runs for real without the
-            // test killing itself.
-            std::process::id(),
-            Some(OLD_RUNTIME_KEY),
-            None,
-        )?;
-        // A device policy the managed serve path refuses. It is parsed AFTER
-        // `restart_internal_managed_service` has already stopped the service,
-        // which is the failure the report's "stopped by the attempt" claim and
-        // the pin restore are both written for — and which the pre-stop
-        // refusal test deliberately does not reach.
-        record.device_policy = Some("cpu_only".to_owned());
-        record.write()?;
-
-        let error = runtime_services::restart_service_onto_runtime(
-            &paths,
-            "svc-cpu-policy",
-            NEW_RUNTIME_KEY,
-        )
-        .expect_err("a refused device policy must fail the move");
-        let after = load_managed_service(&paths, "svc-cpu-policy")?;
-        let _ = fs::remove_dir_all(&root);
-
-        let error = format!("{error:#}");
-        assert!(
-            error.contains("CPU mode is not a fallback path"),
-            "moving a server onto a new runtime goes through the same managed \
-             serve path as a fresh launch, so it must refuse CPU execution \
-             exactly as that path does:\n{error}"
-        );
-        assert_eq!(
-            after.runtime_id.as_deref(),
-            Some(OLD_RUNTIME_KEY),
-            "the restart got past the stop but never came back up, so the \
-             record must not describe a runtime the server never loaded"
-        );
-        assert_eq!(
-            after.status, "stopped",
-            "the report and the docs both tell the user a failed restart left \
-             the server down; if the stop had not happened that sends them \
-             away from a server that is still serving"
-        );
-        Ok(())
-    }
-
-    /// Assert `child` exits within a bounded grace, and reap it either way.
-    ///
-    /// NOT `wait()`. These tests spawn a stand-in that exits on its own after a
-    /// minute, so an unbounded `wait()` blocks until that happens and then finds
-    /// the process gone — passing whether or not anything killed it. The only
-    /// symptom of a total regression would be the suite taking a minute. Polling
-    /// against a deadline asserts it died *now*, which is the actual claim.
-    ///
-    /// The grace exceeds the stop path's own per-process wait but stays far
-    /// below the stand-in's lifetime, or this goes back to measuring nothing.
-    ///
-    /// Shared with `crate::uninstall`'s tests rather than duplicated there: two
-    /// near-identical copies of this, with near-identical comments, is what made
-    /// it easy to believe both process-based tests were bounded when only one
-    /// of them was.
-    #[cfg(unix)]
-    pub(crate) const STOP_ASSERTION_GRACE: Duration = Duration::from_secs(30);
-
-    #[cfg(unix)]
-    pub(crate) fn assert_stopped_within_grace(child: &mut std::process::Child, message: &str) {
-        let deadline = std::time::Instant::now() + STOP_ASSERTION_GRACE;
-        let exited = loop {
-            match child.try_wait().expect("poll the stand-in") {
-                Some(_) => break true,
-                None if std::time::Instant::now() >= deadline => break false,
-                None => thread::sleep(Duration::from_millis(50)),
-            }
-        };
-        if !exited {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        assert!(exited, "{message}");
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn managed_record_for_pid(
-        paths: &AppPaths,
-        pid: u32,
-        start_ticks: Option<u64>,
-    ) -> ManagedServiceRecord {
-        managed_record_named(paths, "svc-managed-stop", pid, start_ticks)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn managed_record_named(
-        paths: &AppPaths,
-        service_id: &str,
-        pid: u32,
-        start_ticks: Option<u64>,
-    ) -> ManagedServiceRecord {
-        let mut record = ManagedServiceRecord::new(
-            paths,
-            service_id,
-            "vllm",
-            "m",
-            "m",
-            "127.0.0.1",
-            // Port 0 is never served, so the gate's probe cannot meet a listener.
-            0,
-            "managed",
-            pid,
-            None,
-            None,
-            None,
-        );
-        record.engine_pid = Some(pid);
-        record.supervisor_pid = pid;
-        record.supervisor_start_ticks = start_ticks;
-        record
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_stop_refuses_recycled_pid() {
-        // A live process whose recorded identity does not match: this is exactly
-        // what a recycled PID looks like. The stop must NOT signal it.
-        let mut child = crate::test_support::bare_command("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn child");
-        let pid = child.id();
-        let (root, paths) = test_paths("managed-stop-recycled");
-        let real = rocm_core::process_start_ticks(pid).expect("start-ticks");
-        let record = managed_record_for_pid(&paths, pid, Some(real.wrapping_add(1)));
-
-        let (signaled, all_stopped) = terminate_recorded_service_pids(&record);
-
-        assert!(signaled.is_empty(), "must not signal a mismatched identity");
-        // A recycled PID means the recorded service process itself is gone.
-        assert!(all_stopped);
-        assert!(
-            rocm_core::process_is_running(pid),
-            "the unrelated live process must survive"
-        );
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_stop_verifies_distinct_supervisor_and_engine_pids() {
-        // The launcher and the engine server are different processes; each PID
-        // must be verified with its OWN start-time token and terminated.
-        let sup = crate::test_support::bare_command("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn supervisor");
-        let eng = crate::test_support::bare_command("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn engine");
-        let (sup_pid, eng_pid) = (sup.id(), eng.id());
-        let (root, paths) = test_paths("managed-stop-distinct");
-        let mut record =
-            managed_record_for_pid(&paths, sup_pid, rocm_core::process_start_ticks(sup_pid));
-        record.engine_pid = Some(eng_pid);
-        record.engine_start_ticks = rocm_core::process_start_ticks(eng_pid);
-
-        let (mut signaled, all_stopped) = terminate_recorded_service_pids(&record);
-        signaled.sort_unstable();
-        let mut expected = vec![sup_pid, eng_pid];
-        expected.sort_unstable();
-
-        assert_eq!(signaled, expected);
-        assert!(all_stopped);
-        let (mut sup, mut eng) = (sup, eng);
-        let _ = sup.wait();
-        let _ = eng.wait();
-        assert!(!rocm_core::process_is_running(sup_pid));
-        assert!(!rocm_core::process_is_running(eng_pid));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_stop_terminates_verified_pid() {
-        // Correct identity: the recorded process is really ours, so it is stopped.
-        let child = crate::test_support::bare_command("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn child");
-        let pid = child.id();
-        let (root, paths) = test_paths("managed-stop-verified");
-        let real = rocm_core::process_start_ticks(pid).expect("start-ticks");
-        let record = managed_record_for_pid(&paths, pid, Some(real));
-
-        let (signaled, all_stopped) = terminate_recorded_service_pids(&record);
-
-        assert_eq!(signaled, vec![pid]);
-        assert!(all_stopped);
-        // Bounded, and our own child, so this pins that the terminate killed it
-        // rather than that it outlived the test.
-        let mut child = child;
-        assert_stopped_within_grace(&mut child, "the verified process must be terminated");
-        assert!(
-            !rocm_core::process_is_running(pid),
-            "the verified process must be terminated"
-        );
-        let _ = fs::remove_dir_all(root);
     }
 }

@@ -542,10 +542,9 @@ fn prom_latency(
 /// ever handled — earlier ramp cells and other clients included — so writing it
 /// into this cell's immutable CSV row would describe a different population than
 /// the row names, with nothing to flag it. A blank column therefore honestly
-/// means "not measured for this cell". (This is narrower than the telemetry
-/// daemon's `avg_ms_from_histogram`, which *does* fall back: it is a repeated
-/// live poll with a rolling baseline that self-corrects on the next tick and
-/// persists nothing, so the trade-offs differ.)
+/// means "not measured for this cell". (The telemetry daemon's live TTFT/TPOT
+/// follow the same rule: only a window with new requests yields a value, and
+/// it is held for a bounded time and then cleared.)
 fn latency_ms(
     sum_before: Option<f64>,
     count_before: Option<f64>,
@@ -894,8 +893,8 @@ mod tests {
              vllm:num_requests_waiting {waiting}\n\
              vllm:time_to_first_token_seconds_sum {ttft_sum}\n\
              vllm:time_to_first_token_seconds_count {ttft_count}\n\
-             vllm:time_per_output_token_seconds_sum 0\n\
-             vllm:time_per_output_token_seconds_count 0\n"
+             vllm:inter_token_latency_seconds_sum 0\n\
+             vllm:inter_token_latency_seconds_count 0\n"
         )
     }
 
@@ -1874,8 +1873,8 @@ mod tests {
              vllm:num_requests_waiting {waiting}\n\
              vllm:time_to_first_token_seconds_sum {ttft_sum}\n\
              vllm:time_to_first_token_seconds_count {ttft_count}\n\
-             vllm:time_per_output_token_seconds_sum {tpot_sum}\n\
-             vllm:time_per_output_token_seconds_count {tpot_count}\n"
+             vllm:inter_token_latency_seconds_sum {tpot_sum}\n\
+             vllm:inter_token_latency_seconds_count {tpot_count}\n"
         )
     }
 

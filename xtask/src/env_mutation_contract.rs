@@ -21,7 +21,7 @@
 //!
 //! "the Linux lanes use nextest" would be too strong: `coverage`
 //! (`cargo llvm-cov`, no `--nextest`) and `e2e` (`cargo test -p e2e-cucumber
-//! --lib`) are threaded single-process harnesses on `ubuntu-latest` too. They
+//! --lib`) are threaded single-process harnesses on the hosted Ubuntu runners too. They
 //! happen not to reach the crates that raced, which is luck rather than
 //! design — so this guard covers the whole tree rather than one crate.
 //!
@@ -40,6 +40,7 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::rust_source::strip_literals_and_comments;
     use std::path::{Path, PathBuf};
 
     fn repo_root() -> PathBuf {
@@ -106,13 +107,33 @@ mod tests {
     /// an offense. Both directions have fixtures.
     /// `RestoredEnvVar::set(` is here because the guard matches TEXT, and a
     /// mutation spelled as a method on a restoring wrapper contains neither
-    /// direct call. The two tests that use it are the sanctioned exception this
-    /// change documents, and before this entry existed they sat outside the
-    /// guard entirely — deleting their lock acquisition left the scan green,
-    /// which is the opposite of what their comments told the next contributor.
+    /// direct call. The tests that use it are the sanctioned exception, and
+    /// before this entry existed they sat outside the guard entirely —
+    /// deleting their lock acquisition left the scan green, which is the
+    /// opposite of what their comments told the next contributor.
     /// Listing the helper keeps the escape hatch narrow: it is still the lock
     /// that is required, the wrapper just stops hiding the requirement.
-    const MUTATIONS: [&str; 3] = ["set_var(", "remove_var(", "RestoredEnvVar::set("];
+    ///
+    /// `UnsetKeyOnExit::arm(` (`crates/rocm-core/src/test_env.rs`) is here
+    /// for the same reason, from the other side: `UnsetKeyOnExit` is a guard
+    /// whose `Drop` removes a variable, so the mutation happens in an impl the
+    /// scan never enters. What the test body does contain is the call that
+    /// builds the guard, and that call is what is listed. A guard constructed
+    /// directly from its type, rather than through that call, would leave
+    /// nothing for this list's text to match; build such a guard only through
+    /// the listed call.
+    ///
+    /// `EnvVarGuard::set(` (`crates/rocm-core/src/examine/framework.rs`) is the
+    /// same shape: its constructor sets the variable and its `Drop` restores
+    /// it, both in impls the scan never enters, so the test that builds one
+    /// shows neither call.
+    const MUTATIONS: [&str; 5] = [
+        "set_var(",
+        "remove_var(",
+        "RestoredEnvVar::set(",
+        "UnsetKeyOnExit::arm(",
+        "EnvVarGuard::set(",
+    ];
 
     /// Named helpers that serialize env mutation for their whole scope.
     ///
@@ -216,219 +237,6 @@ mod tests {
             }
         }
         out
-    }
-
-    /// Replace the CONTENTS of string literals, char literals and comments with
-    /// spaces, preserving line structure and everything outside them.
-    ///
-    /// The scan below counts braces and looks for call text, and both are
-    /// wrong if a literal can contribute either. Two real files in this repo
-    /// break the naive version:
-    ///
-    /// * `engines/lemonade/src/lib.rs` contains
-    ///   `ensure_cached_archive("test://archive", ..., |_, destination| {`.
-    ///   Truncating the line at `//` throws away the closure's opening brace,
-    ///   so the enclosing test module reads as closed hundreds of lines early
-    ///   and every mutation after it becomes invisible.
-    /// * `tests/e2e-cucumber/src/mock_server.rs` contains format strings such
-    ///   as `vllm:num_requests_running{{model=...}}`. Those braces inflate the
-    ///   depth, which drags PRODUCTION code into the scanned region and makes
-    ///   the guard fail a build for a mutation it should not be watching.
-    ///
-    /// Both directions are silent, which is the one failure mode a permanent
-    /// guard must not have, so literals are tokenized rather than approximated.
-    fn strip_literals_and_comments(text: &str) -> String {
-        #[derive(Clone, Copy)]
-        enum State {
-            Code,
-            LineComment,
-            BlockComment(usize),
-            Str,
-            RawStr(usize),
-            Char,
-        }
-
-        let mut out = String::with_capacity(text.len());
-        let mut state = State::Code;
-        let chars: Vec<char> = text.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            let c = chars[i];
-            let next = chars.get(i + 1).copied();
-            match state {
-                State::Code => {
-                    // A raw string opener: `r"`, `r#"`, `br##"` and so on. Checked
-                    // before the plain-string case so the hashes are counted.
-                    if (c == 'r' || c == 'b')
-                        && let Some((hashes, consumed)) = raw_string_opener(&chars, i)
-                    {
-                        out.extend(std::iter::repeat_n(' ', consumed));
-                        state = State::RawStr(hashes);
-                        i += consumed;
-                        continue;
-                    }
-                    if c == '/' && next == Some('/') {
-                        state = State::LineComment;
-                        out.push_str("  ");
-                        i += 2;
-                        continue;
-                    }
-                    if c == '/' && next == Some('*') {
-                        state = State::BlockComment(1);
-                        out.push_str("  ");
-                        i += 2;
-                        continue;
-                    }
-                    if c == '"' {
-                        state = State::Str;
-                        out.push(' ');
-                        i += 1;
-                        continue;
-                    }
-                    // A lifetime (`'a`) is not a char literal. A char literal is
-                    // `'x'` or `'\n'`, so require a closing quote nearby.
-                    if c == '\'' && is_char_literal(&chars, i) {
-                        state = State::Char;
-                        out.push(' ');
-                        i += 1;
-                        continue;
-                    }
-                    out.push(c);
-                    i += 1;
-                }
-                State::LineComment => {
-                    if c == '\n' {
-                        state = State::Code;
-                        out.push('\n');
-                    } else {
-                        out.push(' ');
-                    }
-                    i += 1;
-                }
-                State::BlockComment(depth) => {
-                    if c == '*' && next == Some('/') {
-                        state = if depth == 1 {
-                            State::Code
-                        } else {
-                            State::BlockComment(depth - 1)
-                        };
-                        out.push_str("  ");
-                        i += 2;
-                        continue;
-                    }
-                    if c == '/' && next == Some('*') {
-                        state = State::BlockComment(depth + 1);
-                        out.push_str("  ");
-                        i += 2;
-                        continue;
-                    }
-                    out.push(if c == '\n' { '\n' } else { ' ' });
-                    i += 1;
-                }
-                State::Str => {
-                    if c == '\\' {
-                        // The escaped character cannot close the literal, so
-                        // it is consumed here. When it is a NEWLINE -- a line
-                        // continuation, which several strings in this tree use,
-                        // including this file's own assertion message -- the
-                        // newline is not part of the string's value but it is
-                        // part of the file's line structure. Replacing it with
-                        // a space merges two source lines and shifts the line
-                        // number of every offense reported after it, which is
-                        // the `file:line` the assertion promises.
-                        out.push(' ');
-                        out.push(if next == Some('\n') { '\n' } else { ' ' });
-                        i += 2;
-                        continue;
-                    }
-                    if c == '"' {
-                        state = State::Code;
-                    }
-                    out.push(if c == '\n' { '\n' } else { ' ' });
-                    i += 1;
-                }
-                State::RawStr(hashes) => {
-                    if c == '"' && closing_hashes(&chars, i + 1) >= hashes {
-                        state = State::Code;
-                        out.extend(std::iter::repeat_n(' ', hashes + 1));
-                        i += hashes + 1;
-                        continue;
-                    }
-                    out.push(if c == '\n' { '\n' } else { ' ' });
-                    i += 1;
-                }
-                State::Char => {
-                    if c == '\\' {
-                        out.push_str("  ");
-                        i += 2;
-                        continue;
-                    }
-                    if c == '\'' {
-                        state = State::Code;
-                    }
-                    out.push(' ');
-                    i += 1;
-                }
-            }
-        }
-        out
-    }
-
-    /// `Some((hash_count, chars_consumed))` when a raw-string literal opens at
-    /// `i` (`r"`, `r#"`, `br##"`, ...).
-    fn raw_string_opener(chars: &[char], i: usize) -> Option<(usize, usize)> {
-        let mut j = i;
-        // Accepting the byte-string `b` here is cosmetic, and deliberately has
-        // no fixture: removing it only means the caller declines at the `b` and
-        // matches one character later at the `r`, which opens the same literal
-        // and strips the same span. The single character of difference is the
-        // `b` itself, emitted as code rather than as a space. Four things read
-        // the stripped text — the brace counter, the names in `MUTATIONS`,
-        // [`serializer_column`] and [`has_test_attribute`] — and a `b` whose only
-        // neighbour on the right is the stripped literal's run of spaces cannot
-        // complete a brace, a `set_var(`, a `_TEST_LOCK`/`ScopedTestEnv`, or a
-        // `#[`. Equivalent on every path that reads it, so a test for it would
-        // assert nothing.
-        if chars.get(j) == Some(&'b') {
-            j += 1;
-        }
-        if chars.get(j) != Some(&'r') {
-            return None;
-        }
-        j += 1;
-        let hash_start = j;
-        while chars.get(j) == Some(&'#') {
-            j += 1;
-        }
-        if chars.get(j) == Some(&'"') {
-            Some((j - hash_start, j - i + 1))
-        } else {
-            None
-        }
-    }
-
-    fn closing_hashes(chars: &[char], mut i: usize) -> usize {
-        let start = i;
-        while chars.get(i) == Some(&'#') {
-            i += 1;
-        }
-        i - start
-    }
-
-    /// Distinguish `'x'` from a lifetime such as `'a` in `&'a str`.
-    fn is_char_literal(chars: &[char], i: usize) -> bool {
-        match chars.get(i + 1) {
-            // `'\n'`, `'\''`, `'\\'` -- always a literal.
-            Some('\\') => true,
-            Some(_) => chars.get(i + 2) == Some(&'\''),
-            // A `'` as the final character of the file. Deliberately untested:
-            // the two answers are indistinguishable, because the caller's loop
-            // ends on the next step either way and the one character of output
-            // that differs (`'` versus a space) is neither a brace nor part of
-            // a mutating call's name. Flipping this arm is an equivalent
-            // mutant, so a fixture for it would assert nothing.
-            None => false,
-        }
     }
 
     /// Whether `code` carries a test attribute.
@@ -701,6 +509,41 @@ mod tests {
         );
     }
 
+    /// Every entry in [`MUTATIONS`] still names a call made somewhere in the
+    /// tree.
+    ///
+    /// The entries are text, so renaming a wrapper or guard leaves its entry
+    /// matching nothing: the scan stays green while the renamed call is
+    /// outside it, which is the silent failure this module is written
+    /// against. Matched on code with literals and comments stripped, so a
+    /// mention in a doc comment or a string does not keep a dead entry alive.
+    /// That stripping is also what lets this file be scanned with the rest:
+    /// `MUTATIONS` and the fixtures below spell the calls only inside string
+    /// literals, so nothing here can keep an entry alive either.
+    #[test]
+    fn every_listed_mutation_is_still_called_in_the_tree() {
+        let code: Vec<String> = workspace_rust_sources()
+            .iter()
+            .map(|path| {
+                let text = std::fs::read_to_string(path)
+                    .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+                strip_literals_and_comments(&text)
+            })
+            .collect();
+
+        let stale: Vec<&str> = MUTATIONS
+            .iter()
+            .copied()
+            .filter(|call| !code.iter().any(|text| text.contains(call)))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "MUTATIONS lists calls nothing in the tree makes any more, so the \
+             scan no longer covers whatever replaced them -- rename the entry \
+             with the symbol, or drop it: {stale:?}"
+        );
+    }
+
     /// A mutating call, assembled at runtime.
     ///
     /// Spelling `env::set_var` literally in a fixture would make this file's own
@@ -728,6 +571,15 @@ mod tests {
     /// file match its own scan.
     fn delegated_mutation_call(path: &str) -> String {
         format!("let _restore = crate::test_env::{path}(\"KEY\", &value);")
+    }
+
+    /// A guard whose `Drop` mutates, armed by a test that never calls a
+    /// mutation itself.
+    ///
+    /// Assembled rather than written out for the same reason as
+    /// [`mutation_call`].
+    fn held_mutating_guard(constructor: &str) -> String {
+        format!("let _held = {constructor}(&lock);")
     }
 
     fn unguarded_test(body: &str) -> String {
@@ -758,14 +610,15 @@ mod tests {
     /// `remove_var` inside a `#[test]` was flagged at all.
     ///
     /// The length assertion is what stops the next entry arriving untested: a
-    /// third call added to the const fails here until it gains a case.
+    /// new call added to the const fails here until it gains a case.
     #[test]
     fn every_mutating_call_is_flagged_inside_an_unguarded_test() {
         let kinds = ["set_var", "remove_var"];
         let delegated = ["RestoredEnvVar::set"];
+        let held = ["UnsetKeyOnExit::arm", "EnvVarGuard::set"];
         assert_eq!(
             MUTATIONS.len(),
-            kinds.len() + delegated.len(),
+            kinds.len() + delegated.len() + held.len(),
             "a call was added to MUTATIONS without a case here"
         );
         for kind in kinds {
@@ -782,6 +635,14 @@ mod tests {
                 env_mutations_in_unserialized_tests(&source).len(),
                 1,
                 "an unguarded {path} inside a #[test] must be flagged"
+            );
+        }
+        for name in held {
+            let source = unguarded_test(&held_mutating_guard(name));
+            assert_eq!(
+                env_mutations_in_unserialized_tests(&source).len(),
+                1,
+                "a test holding an unguarded {name} must be flagged"
             );
         }
     }
@@ -806,6 +667,33 @@ mod tests {
 
         let guarded = unguarded_test(&format!(
             "let _guard = SOME_TEST_LOCK.lock().unwrap();\n        {call}"
+        ));
+        assert!(
+            env_mutations_in_unserialized_tests(&guarded).is_empty(),
+            "the lock above is what makes this shape acceptable"
+        );
+    }
+
+    /// A guard whose `Drop` mutates does not exempt the test that holds it.
+    ///
+    /// The mirror of
+    /// [`a_mutation_delegated_to_a_restoring_wrapper_still_needs_the_lock`]
+    /// for a guard: the test body only calls the guard's constructor, so the
+    /// scan enforces the lock only while that call is in [`MUTATIONS`].
+    /// Unguarded is an offense, guarded is not.
+    #[test]
+    fn holding_a_mutating_guard_still_needs_the_lock() {
+        let held = held_mutating_guard("UnsetKeyOnExit::arm");
+
+        let hits = env_mutations_in_unserialized_tests(&unguarded_test(&held));
+        assert_eq!(hits.len(), 1, "holding the guard mutates on drop: {hits:?}");
+        assert_eq!(
+            hits[0].call, "UnsetKeyOnExit::arm",
+            "the offender is named by the constructor call"
+        );
+
+        let guarded = unguarded_test(&format!(
+            "let lock = SOME_TEST_LOCK.lock().unwrap();\n        {held}"
         ));
         assert!(
             env_mutations_in_unserialized_tests(&guarded).is_empty(),

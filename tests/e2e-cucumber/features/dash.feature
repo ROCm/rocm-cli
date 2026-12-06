@@ -75,7 +75,13 @@ Feature: Interactive dashboard
     When the user opens the dashboard
     And the user opens the Observe view
     Then the managed model is displayed
-    When the user quits the dashboard
+    When the user opens the managed services overlay
+    Then the Services overlay lists the managed model with its port
+    When the user asks to stop the listed service
+    Then a stop approval prompt names the managed model and its port
+    When the user declines the approval prompt
+    And the user closes the managed services overlay
+    And the user quits the dashboard
     Then the dashboard exits successfully
 
 
@@ -623,13 +629,16 @@ Feature: Interactive dashboard
   # placeholder shown before the first snapshot arrives at all, is not covered
   # here (the unit test `gpu_telemetry_pending_while_connected_but_no_snapshot_yet`
   # pins it): it closes in well under a second and there's no hook to freeze the daemon
-  # mid-handshake, so asserting on it would be asserting on a race.
+  # mid-handshake, so asserting on it would be asserting on a race. Nothing is
+  # served either, so the T/S row must read "—" too: an empty sum of rates is
+  # -0.0 in Rust, which used to render as "-0".
   @id:dash-reports-no-gpu-telemetry @requires-os:linux
   Scenario: dash-37 - The hero shows placeholders, not fake zeros, when no GPU is detected
     Given a machine with no GPU
     When the user opens the dashboard
     Then the dashboard home view is displayed
     And the hero reports no GPU telemetry available
+    And the hero reports no generation throughput
     When the user quits the dashboard
     Then the dashboard exits successfully
 
@@ -689,5 +698,610 @@ Feature: Interactive dashboard
     And the backdrop behind the popup is dimmed
     When the user presses Escape
     Then the warning text is no longer displayed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # #771: the Services manager painted every row's status in the "ok" color, so
+  # a stopped or failed service looked as healthy as a running one. A recording
+  # supplies one service per lifecycle state, so the scenario needs no daemon
+  # and no GPU. The scenario compares the colors the user sees rather than
+  # naming a theme's RGB values: running, starting and stopped must all differ,
+  # and stopped and failed, which are both errors, must match. A status cell
+  # is read only from a row that also carries its model name, and every such
+  # row must agree, because the Instances tab behind the overlay can show the
+  # same words; so no layout order can hide a wrong color. The mapping from
+  # every status to its tone is covered by the unit tests in
+  # `crates/rocm-dash-tui/src/ui/theme.rs`.
+  @id:dash-services-status-colored-by-state @requires-os:linux
+  Scenario: dash-40 - The Services manager colors each service's status by its state
+    When the user opens the dashboard replaying a recording with running, starting, stopped and failed services
+    And the user opens the Observe view
+    And the user opens the services manager
+    Then the services manager is displayed
+    And each service's status is colored by its state
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # The Home "Running" tile counts a service that is still coming up and shows
+  # its stage, so a fresh serve is visible before the readiness probe passes.
+  # The seeded record is the one dash-03 uses (`starting` / `loading`).
+  @id:dash-home-lists-starting-service @requires-os:linux
+  Scenario: dash-41 - Home counts a still-loading model as running and shows its stage
+    Given a managed model is still loading
+    When the user opens the dashboard
+    Then the Home view counts the managed model as running and shows it as loading
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # ROCMAI-196: the instance detail modal's "recent throughput" panel is
+  # fed from the dashboard's snapshot history. The scripted-metrics managed
+  # model gives real scraped ticks, so this scenario asserts only a populated
+  # row. The idle and no-data placeholders and the short-terminal collapse
+  # are pinned by render tests in `ui/instance_detail.rs`.
+  @id:dash-instance-detail-recent-throughput @requires-os:linux
+  Scenario: dash-42 - Instance detail lists recent throughput samples for a serving model
+    Given a managed model exposes scripted serving metrics
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then positive generation throughput is displayed for the managed model
+    When the user opens instance detail
+    Then instance details are displayed
+    And the instance detail lists recent throughput samples
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # The dashboard follows the managed-service registry on a timer. A pass that
+  # cannot read the registry says nothing about the services in it, so it must
+  # not retire the model that is on screen: the header warns that the registry
+  # is not being read, and the model stays. The registry is made unreadable by
+  # adding one record that cannot be opened (a link to itself), in a single step
+  # that leaves the model's own record in place, so no poll of the registry can
+  # see it empty or absent, and no permission setup of the runner (running as
+  # root) can make it readable. A registry that reads but is empty does retire
+  # a service; that contrast, the recovery path and the once-per-streak log
+  # line are asserted by the daemon's own tests in
+  # `crates/rocm-dash-daemon/tests/`, where the loop runs without a terminal.
+  @id:dash-managed-model-survives-unreadable-registry @requires-os:linux
+  Scenario: dash-43 - A managed model stays on screen while its registry cannot be read
+    Given a running managed model is available locally
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then the managed model is displayed
+    When the managed-service registry becomes unreadable
+    Then the header warns that the registry is not being read
+    And the managed model stays displayed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # The same registry failure, from the other side: a service whose record can be
+  # read is still added while some other record cannot be opened. The dashboard
+  # reads what it can and retires nothing, so a model that is started beside a
+  # stale unreadable record appears on screen (and the first model stays). The
+  # daemon's own tests in `crates/rocm-dash-daemon/tests/` assert the rest of the
+  # matrix: a record removed during the failure is not retired until the registry
+  # reads in full, and a record that becomes unreadable is not announced again
+  # when it reads again.
+  @id:dash-new-model-appears-beside-unreadable-record @requires-os:linux
+  Scenario: dash-44 - A newly served model appears while another record in the registry cannot be read
+    Given a running managed model is available locally
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then the managed model is displayed
+    When the managed-service registry becomes unreadable
+    And another managed model is served
+    Then the other managed model is displayed
+    And the managed model stays displayed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+
+  @id:dash-serve-wizard-opens-collapsed @requires-os:linux
+  Scenario: dash-45 - Opening the serve wizard shows only the model, Advanced settings, and Launch
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    Then the serve wizard shows only the model, Advanced settings, and Launch
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  @id:dash-serve-wizard-escape-cancels-edit-without-closing @requires-os:linux
+  Scenario: dash-46 - Escape cancels an in-progress host edit without closing the serve wizard
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user expands the serve wizard's Advanced settings
+    And the user starts editing the serve wizard's Host field
+    And the user types "nope" into the serve wizard
+    And the user presses Escape
+    Then the serve wizard is still open with the host unchanged
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  @id:dash-serve-wizard-automatic-form-stages-bare-serve @requires-os:linux
+  Scenario: dash-47 - An automatic serve form stages a bare serve command with an automatic port
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user types "demo-model" into the serve wizard
+    And the user presses Down 2 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    Then the serve wizard asks to approve "serve demo-model" with an automatic port
+    When the user presses Escape
+    Then the serve wizard approval closes and the wizard stays open
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  @id:dash-serve-wizard-refuses-custom-host-with-automatic-port @requires-os:linux
+  Scenario: dash-48 - A custom host with an automatic port is refused in the form
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user types "demo-model" into the serve wizard
+    And the user presses Down 1 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    And the user presses Down 3 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    And the user types "localhost" into the serve wizard
+    And the user presses Enter in the serve wizard
+    And the user presses Down 3 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    Then the serve wizard refuses to launch and says "set Port to Custom"
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  @id:dash-serve-wizard-refuses-public-host @requires-os:linux
+  Scenario: dash-49 - A public host is refused in the form with the CLI pointer
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user types "demo-model" into the serve wizard
+    And the user presses Down 1 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    And the user presses Down 3 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    And the user types "0.0.0.0" into the serve wizard
+    And the user presses Enter in the serve wizard
+    And the user presses Down 3 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    Then the serve wizard refuses to launch and says "Dash serves on loopback only"
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # #796: on an idle host the Observe CPU panel drew a few scattered dots
+  # instead of a graph. Any sample whose fill rounded below one braille dot row
+  # was dropped, which on an idle machine is nearly every sample. The widget
+  # tests pin the dot maths; this scenario pins what the user sees, since the
+  # regression was only ever visible as a picture. The recording reports 2%
+  # overall and 1% per core, the idle host the demo generator never produces:
+  # that generator oscillates around 28%, far above the rounding that caused
+  # the bug. Sixty entries two seconds apart outlast the scenario, the
+  # recording technique dash-39 introduced.
+  #
+  # Observe gives its CPU slot about four rows, too few for the separate
+  # per-core box, so the dashboard keeps the box carrying history and folds the
+  # core count into its title. Both halves of that are asserted here: the count
+  # survived the dropped box, and the idle trace is a line rather than a gap.
+  @id:dash-idle-cpu-graph-is-continuous @requires-os:linux
+  Scenario: dash-50 - The CPU graph stays a line when the host is idle
+    When the user opens the dashboard replaying an idle host
+    When the user opens the Observe view
+    Then the CPU graph is drawn as a continuous line
+    And the CPU box reports the host's core count
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # The other half of #796's layout change. dash-50 replays a 64-core host,
+  # which leaves the slot too narrow to split, so the per-core box is dropped
+  # and nothing there exercises the side-by-side layout.
+  #
+  # The core count decides this, not the terminal: the split wants two columns
+  # per core on each half, and widening does not help, because Observe grows
+  # side docks past a certain width and its centre column comes out *narrower*
+  # than at the detail geometry. So this replays a 16-core host at the same
+  # geometry dash-50 uses.
+  @id:dash-cpu-boxes-side-by-side @requires-os:linux
+  Scenario: dash-51 - A modest core count puts the CPU graph beside the per-core strip
+    When the user opens the dashboard replaying an idle 16-core host
+    When the user opens the Observe view
+    Then the CPU graph and the per-core strip sit side by side
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  @id:dash-lemonade-managed-inference-journey @requires-os:linux @requires-gpu @requires-engine:lemonade
+  Scenario: dash-52 - A real managed Lemonade GPU model responds to inference and appears in the dashboard
+    Given a managed runtime is active
+    And the dashboard watches only managed services
+    And a GGUF model is being served on lemonade
+    Then the model responds to inference requests
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then the real managed Lemonade model is displayed
+    When the user opens instance detail
+    Then the managed model's instance detail shows it ready on the port it was served on
+    When the user closes instance detail
+    And the user selects engine status in the Serving view
+    Then Lemonade is shown as a managed runtime installation
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+    And the model responds to inference requests
+
+  @id:dash-lemonade-external-protocol-discovery @requires-os:linux
+  Scenario: dash-53 - External Lemonade protocol discovery displays every loaded model without adopting the service
+    Given an external Lemonade server has two models loaded
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then both loaded models are displayed with throughput shown as unknown
+    When the user opens the managed services overlay
+    Then the Services overlay has no managed servers
+    When the user attempts to stop and restart the external models
+    Then the Services overlay closes without an approval prompt or job
+    And both loaded models are still displayed
+    And the external server received no lifecycle request and no managed record exists
+    When the user selects engine status in the Serving view
+    Then Lemonade is shown as externally running without a managed installation
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+    And the external server received no lifecycle request and no managed record exists
+
+  @id:dash-lemonade-external-protocol-transitions @requires-os:linux
+  Scenario: dash-54 - External Lemonade protocol models disappear on unload, return on reload, and disappear again when the server stops responding
+    Given an external Lemonade server has two models loaded
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then both loaded models are displayed with throughput shown as unknown
+    When the external Lemonade server unloads its second model
+    Then only the first model is displayed, with its throughput
+    When the external Lemonade server unloads every model
+    Then no loaded model is displayed and none are reported as discovered
+    When the external Lemonade server loads both models again
+    Then both loaded models are displayed with throughput shown as unknown
+    And the external server received no lifecycle request and no managed record exists
+    When the external Lemonade server stops responding
+    Then no loaded model is displayed and none are reported as discovered
+    When the user selects engine status in the Serving view
+    Then Lemonade returns to the managed installation status without external availability
+
+  # ROCMAI-1042: on a short terminal the Esc menu drew its bordered modal and
+  # nothing inside it — the wordmark plus all three rows did not fit, and the
+  # only guard was all-or-nothing. The selection stayed live behind the empty
+  # box, so ↑/↓ and Enter still worked on rows nobody could see.
+  #
+  # dash-34 already opens this menu, but only at the default geometry, where
+  # the logo layout fits and the bug is invisible. The unit sweep beside
+  # `ui/menu.rs` covers every height against the layout functions; this is the
+  # one place the real event loop, the real SIGWINCH resize and the real
+  # terminal are in the picture, which is where the empty box was actually
+  # seen.
+  #
+  # The box at this size holds two of the three rows, so what is asserted is
+  # the SELECTED row — drawn with its cursor and its whole label, before and
+  # after a move. That covers both halves of the fix: the fallback draws
+  # instead of returning, and its width floor keeps what it draws legible.
+  @id:dash-esc-menu-survives-a-short-terminal @requires-os:linux
+  Scenario: dash-55 - The Esc menu still shows its selected action on a terminal too short for the logo
+    When the user opens the dashboard with demo data
+    Then the dashboard home view is displayed
+    When the user shrinks the terminal below the Esc menu's logo layout
+    And the user presses Escape
+    Then the dashboard menu shows Options as the selected action
+    When the user moves the dashboard menu selection down
+    Then the dashboard menu shows Help as the selected action
+    When the user presses Escape
+    Then the dashboard menu is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # Every live dashboard of a user shares one telemetry socket, and the daemon
+  # behind it runs inside whichever dashboard got there first. Closing that
+  # dashboard used to strand every other open one on "disconnected" until it
+  # was restarted; now a dashboard that is still open takes the daemon over
+  # and reconnects. Runs on the same simulated GPU-less host as dash-37, so
+  # the outcome does not depend on the runner's hardware. Unix only: there is
+  # no daemon socket on Windows.
+  @id:dash-second-session-survives-first-closing @requires-os:linux
+  Scenario: dash-56 - Closing one dashboard leaves another open dashboard connected
+    Given a machine with no GPU
+    When the user opens the dashboard
+    Then the dashboard is connected to its telemetry daemon
+    When the user opens a second dashboard
+    Then the second dashboard is connected to its telemetry daemon
+    When the user quits the first dashboard
+    Then the first dashboard exits successfully
+    And the second dashboard is connected to its telemetry daemon again
+
+  # A dashboard whose telemetry daemon cannot start says so once it closes,
+  # on the terminal it gives back, rather than inside the dashboard where the
+  # message would be drawn over. Something that is not a socket at the socket
+  # path is one such case: the daemon refuses to replace it, and the dashboard
+  # must say which path and why, and leave it alone. Same simulated GPU-less
+  # host as dash-37; Unix only, as there is no daemon socket on Windows.
+  @id:dash-reports-unusable-telemetry-socket-on-exit @requires-os:linux
+  Scenario: dash-57 - A dashboard whose telemetry daemon could not start says why after it closes
+    Given a machine with no GPU
+    And a file that is not a socket sits where the dashboard's telemetry socket goes
+    When the user opens the dashboard
+    And the user quits the dashboard
+    Then the dashboard exits successfully
+    And the dashboard reports that its telemetry daemon could not use that file
+    And that file is left in place
+
+  # A daemon that takes over from one that stopped reads the benchmark results
+  # file from the start and sends a dashboard that connects to it every row
+  # again, so a dashboard that stays open through the hand-off must not add
+  # those rows to the ones it already lists. Same simulated GPU-less host as
+  # dash-37; Unix only, as there is no daemon socket on Windows.
+  @id:dash-handoff-lists-each-benchmark-result-once @requires-os:linux
+  Scenario: dash-58 - A dashboard that stays open through a hand-off lists each benchmark result once
+    Given a machine with no GPU
+    And two benchmark results have been recorded
+    When the user opens the dashboard
+    Then the dashboard is connected to its telemetry daemon
+    When the user opens a second dashboard
+    And the user opens the Observe view of the second dashboard
+    Then the second dashboard lists each recorded benchmark result once
+    When the user quits the first dashboard
+    Then the first dashboard exits successfully
+    And the second dashboard is connected to its telemetry daemon again
+    And the second dashboard still lists each recorded benchmark result once
+
+  # A daemon that served and then stopped for good is reported as having
+  # stopped serving, not as unable to start. Its socket's directory becoming
+  # unreadable is one way: the daemon can no longer check that the path is its
+  # own and gives it up, and no client can reach it any more. A directory
+  # permission does not bind root, so `@requires-dir-permissions` skips this
+  # where the suite runs as root. Same simulated GPU-less host as dash-37.
+  @id:dash-reports-telemetry-daemon-that-stopped-serving @requires-os:linux @requires-dir-permissions
+  Scenario: dash-59 - A dashboard whose telemetry daemon stopped serving says so after it closes
+    Given a machine with no GPU
+    When the user opens the dashboard
+    Then the dashboard is connected to its telemetry daemon
+    When the folder holding the dashboard's telemetry socket stops being readable
+    And the dashboard stays open until its telemetry daemon stops serving
+    Then the dashboard shows it is disconnected from its telemetry daemon
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+    And the dashboard reports that its telemetry daemon stopped serving
+
+  # The same report when the dashboard is ended with Ctrl-C instead of quit.
+  # A typed Ctrl-C, like a SIGINT or SIGTERM, ends the process inside the
+  # dashboard, so nothing after it in `rocm dash` runs; the report is printed
+  # from that exit path instead, once the terminal is restored. Same setup as
+  # dash-57; the dashboard is drawn (and so in raw mode, where Ctrl-C is a key)
+  # before the keystroke is sent.
+  @id:dash-reports-unusable-telemetry-socket-on-ctrl-c @requires-os:linux
+  Scenario: dash-60 - A dashboard ended with Ctrl-C still says why its telemetry daemon could not start
+    Given a machine with no GPU
+    And a file that is not a socket sits where the dashboard's telemetry socket goes
+    When the user opens the dashboard
+    Then the dashboard shows it is disconnected from its telemetry daemon
+    When the user presses Ctrl-C in the dashboard
+    Then the dashboard exits from the keystroke with code 130
+    And the dashboard reports that its telemetry daemon could not use that file
+    And that file is left in place
+
+  # The same report when the dashboard is ended by a SIGTERM (a supervisor
+  # stopping it): the signal watcher ends the process inside the dashboard and
+  # prints the report from there, as for dash-60. Same setup as dash-57.
+  @id:dash-reports-unusable-telemetry-socket-on-sigterm @requires-os:linux
+  Scenario: dash-61 - A dashboard ended by a SIGTERM still says why its telemetry daemon could not start
+    Given a machine with no GPU
+    And a file that is not a socket sits where the dashboard's telemetry socket goes
+    When the user opens the dashboard
+    Then the dashboard shows it is disconnected from its telemetry daemon
+    When the dashboard receives a SIGTERM
+    Then the dashboard exits from the signal with code 143
+    And the dashboard reports that its telemetry daemon could not use that file
+    And that file is left in place
+
+  # The same for an externally delivered SIGINT (`kill -INT`), which takes the
+  # signal watcher's path, not the typed Ctrl-C of dash-60. Same setup as
+  # dash-57.
+  @id:dash-reports-unusable-telemetry-socket-on-sigint @requires-os:linux
+  Scenario: dash-62 - A dashboard ended by a SIGINT still says why its telemetry daemon could not start
+    Given a machine with no GPU
+    And a file that is not a socket sits where the dashboard's telemetry socket goes
+    When the user opens the dashboard
+    Then the dashboard shows it is disconnected from its telemetry daemon
+    When the dashboard receives a SIGINT
+    Then the dashboard exits from the signal with code 130
+    And the dashboard reports that its telemetry daemon could not use that file
+    And that file is left in place
+
+  # The launcher's "Serve a model" row opens a FOCUSED HOST — the serve form as
+  # the only thing in a window with no tab shell and no background
+  # (`run_focused`, `app/focus.rs`), which is a different route from every
+  # dash-45..dash-49 scenario above: those all open the full dashboard with
+  # demo data and reach the same form through the Observe tab's `w`. Nothing
+  # covered the launcher route, so the focused host's own close policy — the
+  # `q`/Esc gate in `focused_close_key_blocked` and the
+  # `focused_should_exit` ejection that hands control back to the menu — was
+  # only ever asserted by unit tests against the helpers.
+  #
+  # KNOWN GAP, and it is a real one rather than a covered case: this scenario
+  # does NOT reach the half of that policy that only shows up while a launch
+  # job is actually RUNNING in the console (Esc raising the leave
+  # confirmation, and approving it stopping the launch). It opens the form and
+  # backs straight out, so it passes whether or not that behaviour works.
+  # Reaching a running console means really spawning `rocm serve`, which on
+  # the no-GPU lane this scenario runs on is refused in well under a second
+  # (`serve-13`), so the console would already be terminal by the time a
+  # keystroke landed — and no step in this harness drives a launch through
+  # the wizard's console even on the GPU lane (dash-52 serves its model from
+  # a fixture, not from the form). So no lane, gated or not, can currently
+  # drive it. AGENTS.md's e2e rule lists three ways out — an existing
+  # scenario, a gated lane, or a purely internal change — and none of them is
+  # this one, so the rule is left UNDISCHARGED rather than satisfied. The
+  # behaviour is covered a level down, in `ui/serve_wizard.rs`'s
+  # `focused_host_leave_says_it_stops_the_launch_and_actually_stops_it`, which
+  # asserts the rendered wording and the job's fate in one test — which that
+  # same rule says is not a substitute. Closing this needs harness work to
+  # drive a launch through the form on a GPU lane.
+  #
+  # What is asserted here is the route and the window it opens in: the form
+  # arrives with the focused host's own "Esc  back to menu" footer (drawn by
+  # `ui::draw_focused`, which the full dashboard never draws), and Esc at the
+  # form's root really does return to the front door rather than quitting the
+  # process.
+  @id:dash-launcher-serve-row-opens-a-focused-window @requires-os:linux
+  Scenario: dash-63 - Serving a model from the launcher opens the form in its own window and Escape returns to the menu
+    When the user opens the launcher
+    And the user chooses to serve a model from the launcher
+    Then the serve form is shown in a window that offers the way back to the menu
+    When the user presses Escape
+    Then the launcher front door is displayed
+    When the user quits the launcher
+    Then the launcher exits successfully
+
+
+  # ROCMAI-1050: at a short window height the prompt painted the
+  # "<model> — stop it first:" bullet and cut the command on the line directly
+  # beneath it, with nothing on screen saying anything had been dropped — the
+  # dashboard named a remedy it did not show. `dash-26` pins the same
+  # assertion at the default geometry; this is the short-window case, which is
+  # where the line was actually lost.
+  @id:dash-quit-confirm-survives-a-short-terminal @requires-os:linux
+  Scenario: dash-64 - The quit prompt still shows the stop command on a short terminal
+    Given a running managed model is available locally
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then the managed model is displayed
+    When the user shrinks the terminal to a short window
+    And the user tries to quit the dashboard
+    Then the dashboard asks whether to quit while a model is still being served
+    And the quit prompt shows the real stop command for the managed model
+    When the user declines the quit prompt
+    And the user quits the dashboard
+    Then the dashboard exits successfully
+    And the managed model is still listed as running
+
+  # ROCMAI-1050's other half, and the one dash-64 cannot reach. Growing the
+  # popup only fixes the bodies that now fit; a body that still does not fit
+  # must SAY so and name the keys that move it, or a silent cut is
+  # indistinguishable from the original bug — the dashboard naming a remedy it
+  # does not show. Two served models at twelve rows is past what even the grown
+  # popup holds, so this is the overflow case on real geometry rather than a
+  # fabricated one. The unit test
+  # `a_body_that_still_overflows_says_so_and_names_the_keys`
+  # pins the same rule against a synthetic body; this proves a user can actually
+  # reach it.
+  @id:dash-quit-confirm-overflow-names-its-keys @requires-os:linux
+  Scenario: dash-65 - A quit prompt too tall for the window says so and names the keys that scroll it
+    Given a running managed model is available locally
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then the managed model is displayed
+    When another managed model is served
+    Then the other managed model is displayed
+    When the user shrinks the terminal to a short window
+    And the user tries to quit the dashboard
+    Then the dashboard asks whether to quit while a model is still being served
+    And the quit prompt says there is more to read and names the keys that scroll it
+    When the user declines the quit prompt
+    And the user quits the dashboard
+
+  # ROCMAI-1288: with Caps Lock on, the terminal sends the uppercase letter, and
+  # the letter shortcuts matched only the lowercase one, so `S` did not open the
+  # services manager and `Q` did not quit. A PTY cannot toggle Caps Lock; the
+  # steps send the uppercase byte, which is what the terminal delivers with it on.
+  @id:dash-caps-lock-letter-shortcuts @requires-os:linux
+  Scenario: dash-66 - Letter shortcuts still work with Caps Lock on
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the services manager with Caps Lock on
+    Then the services manager is displayed
+    When the user presses Escape
+    Then the services manager is closed
+    When the user quits the dashboard with Caps Lock on
+    Then the dashboard exits successfully
+
+  # ROCMAI-1476: every operational dialog that streams a job — serve a model,
+  # install the SDK, update, examine, logs — renders through the one shared job
+  # console, and that console opened at the first line of output and stayed
+  # there. On a long install the newest line was permanently off screen and the
+  # dialog looked stalled while the work was still running.
+  #
+  # The Logs dialog is the route this is driven through because it is the only
+  # streaming console reachable on the no-GPU lane: `l` on Observe runs
+  # `rocm logs` against planted logs, with no engine and no network. Its output
+  # is tens of lines against a dozen rows of dialog, so where the view sits is
+  # plainly visible on screen.
+  #
+  # "The beginning of the output" is the file-locations block `rocm logs`
+  # always prints first; a dialog still showing it is a dialog that never
+  # moved. The remaining halves of the behaviour — the paused notice naming the
+  # key that resumes, and a finished job NOT claiming to be paused — need a job
+  # still running when a keystroke lands, which no no-GPU route provides (the
+  # dash-63 note describes the same gap for the same reason). Those two are
+  # pinned a level down by `ui/job_console.rs`'s
+  # `a_paused_console_says_so_and_names_the_key_that_resumes` and
+  # `a_finished_console_never_claims_to_be_paused`, which assert the rendered
+  # wording rather than a helper.
+  @id:dash-dialog-follows-newest-output @requires-os:linux
+  Scenario: dash-67 - A dialog streaming a job's output opens at the newest output, not the oldest
+    Given recorded command logs with more output than a dialog window can show
+    When the user opens the dashboard
+    And the user opens the Observe view
+    And the user opens the logs dialog
+    And the user shrinks the terminal so the dialog cannot show everything
+    Then the dialog is showing the end of the output rather than its beginning
+    When the user scrolls the dialog back to the beginning
+    Then the dialog is showing the beginning of the output
+    When the user scrolls the dialog to the end
+    Then the dialog is showing the end of the output rather than its beginning
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # ROCMAI-1546: the serve wizard offered every catalogued model and every
+  # engine on every host, so on native Windows it presented vLLM-only models
+  # and the vLLM/AIM engines that `rocm serve` then refused. The marking itself
+  # is only visible on a host missing an adapter, which no lane can run (see
+  # docs/testing.md), so what is checked here is the other direction: a gate
+  # that fired unconditionally would mark something on a host where every
+  # engine runs, and this catches that.
+  @id:dash-serve-wizard-marks-nothing-where-every-engine-runs @requires-os:linux
+  Scenario: dash-68 - Nothing is marked where every engine has an adapter
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user opens the model list
+    Then the model list marks nothing as unavailable
+    And the model list offers "Qwen/Qwen3.6-27B" normally
+    When the user presses Escape
+    Then the model list closes and the serve wizard stays open
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # Pins the key sequence the Engine field's gate depends on: cycling right
+  # twice lands on vLLM and five Downs reach Launch. On a host with every
+  # adapter that must stage the launch, so an off-by-one in either walk shows
+  # up here rather than being mistaken for a refusal on a host that gates vLLM.
+  @id:dash-serve-wizard-stages-a-launch-where-the-engine-runs @requires-os:linux
+  Scenario: dash-69 - The same keys stage a vLLM launch where vLLM has an adapter
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user types "demo-model" into the serve wizard
+    And the user expands the serve wizard's Advanced settings
+    And the user presses Down 1 times in the serve wizard
+    And the user presses Right 2 times in the serve wizard
+    And the user presses Down 5 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    Then the serve wizard stages a launch on "vllm"
+    When the user presses Escape
+    Then the serve wizard approval closes and the wizard stays open
+    When the user presses Escape
+    Then the serve wizard is closed
     When the user quits the dashboard
     Then the dashboard exits successfully

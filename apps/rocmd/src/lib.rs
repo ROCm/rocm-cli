@@ -4,12 +4,16 @@
 
 #![allow(clippy::items_after_test_module)]
 
+pub mod anthropic_proxy;
+mod artifact_prefetch;
 mod cli;
 mod common;
 mod daemon;
+mod daemon_host;
 mod engine_ipc;
 mod host_snapshot;
 mod mcp;
+mod mcp_argv;
 mod persistence;
 mod sandbox;
 mod sandbox_tool;

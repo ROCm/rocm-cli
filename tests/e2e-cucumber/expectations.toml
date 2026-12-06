@@ -17,7 +17,11 @@
 #   2. Otherwise, the FIRST matching condition below marks it expected-fail
 #      (xfail); a scenario that then PASSES is an XPASS — a stale entry to be
 #      removed, UNLESS the row is `flaky = true`, which tolerates either result
-#      while the bug stays open (see the grammar below).
+#      while the bug stays open (see the grammar below). One exception: a row
+#      keyed on `effective_engine` is passed over for a scenario that starts a
+#      model server without @requires-gpu on a host whose background model the
+#      mock backs (no usable GPU, or the lane's engine not applicable): the real
+#      engine never runs there, so the row could only go stale.
 #   3. No matching condition → expected-pass.
 #
 # Condition predicate grammar (deliberately tiny):
@@ -27,78 +31,153 @@
 #   bug = "EAI-NNNN"                  ticket reference (shown in the report)
 #   reason = "..."                    human explanation (shown in the report)
 #   serve_timeout_secs = 90          optional: shorter serve wait for a known bug
+#                                    (wins over the scenario's @serve-timeout tag)
 #   flaky = true                     optional: bug reproduces only intermittently,
 #                                    so an XPASS is tolerated (reported, not stale)
 #
 # An empty `when = {}` means "always xfail" (platform-independent bug).
 
-# --- EAI-7219: short-name expansion not surfaced in serve output (any engine) ---
+# --- EAI-7219: short-name expansion (vLLM does not show an expanded name) ---
+# What the lane logs show, so the scope below is not read as more than it is:
+# lemonade prints the full name on the Strix Halo Ubuntu and Windows lanes, and
+# vLLM's stdout is empty -- the run stopped before it printed a serve plan, so the
+# plan's name line was never reached. vLLM is therefore the whole of what keeps
+# these rows red.
+#
+# ROCMAI-863's pre-launch refusal does NOT reach these rows, though an earlier
+# revision of this comment said it did. That was written when `qwen2.5` expanded
+# to the bare `Qwen/Qwen2.5-1.5B-Instruct`, which ships no GGUF; #1044 then gave
+# that recipe a per-engine ref, so lemonade is handed
+# `Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M` with the variant already pinned and
+# the refusal has nothing to fire on. The lemonade half still prints its name.
+# EAI-7219 as reported describes
+# the other shape: a vLLM plan that prints `resolved model: qwen2.5`, the alias
+# left unexpanded; the lane logs have not shown it. The steps used to discard
+# stderr, so the cause of the empty stdout was not known. The first lane run
+# that reported it (run 41811714290: Strix Halo Ubuntu release and nightly, and
+# MI300X) shows vLLM stopping at "no active ROCm runtime is configured", before
+# any alias handling, so on those lanes the rows are red for a missing runtime
+# and not for this bug. On native Windows the stop is the up-front vLLM refusal
+# (ROCMAI-823), a designed refusal and not this bug either.
+# The rows keep their all-hosts scope until the scenarios get a managed runtime or
+# are gated on the engine and the rows are narrowed to the real bug; their reasons
+# name both shapes so neither becomes a false claim.
+#
+# Looking forward rather than back, and not yet observed on any lane: the catalog
+# now gives `qwen2.5` a per-engine model id, so the name lemonade prints is
+# expected to become `Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M` while vLLM keeps
+# `Qwen/Qwen2.5-1.5B-Instruct`. The two differing is by design, which is why
+# serve-02 asks each engine to expand the alias rather than to agree on a name.
 [["serve-short-name-expansion"]]
 when = {}
 bug = "EAI-7219"
-reason = "Serve output does not surface the expanded full model name for a short name."
+reason = "A vLLM serve of a short name shows no expanded full model name: it either stops before printing a serve plan or prints the alias unexpanded."
 
 [["serve-short-name-consistent-across-engines"]]
 when = {}
 bug = "EAI-7219"
-reason = "Engines do not report a consistent resolved model name for a short name."
+reason = "A serve of a short name does not show the full model name the engine will serve: vLLM either stops before printing a serve plan or prints the alias unexpanded, and the lemonade half is only reached once that stops happening."
 
-# EAI-7423 was INTERMITTENT on Strix Halo Ubuntu as of 2026-08-05, not fixed:
-# which of its scenarios pass varied run to run (run 30995473578: 2 XPASS; run
-# 30993213188: 3 XPASS; run 30939967076: all 6). A deterministic-XPASS row fails
-# that lane on unrelated PRs, so the EAI-7423 lemonade-linux rows below carry
-# `flaky = true` — either outcome is tolerated while the bug stays open. The flag
-# is per-row and is NOT derived from `bug`, so a new EAI-7423 row needs it added
-# explicitly. Revisit under EAI-7853 before deleting any of them: which lemonade
-# build a given run used cannot currently be read back from this lane, so an
-# XPASS streak here is not by itself evidence that the bug is fixed.
+# --- ROCMAI-898 (closed): Lemonade managed serve on Linux ---
+# ROCMAI-898 (a Lemonade serve on Linux exits 0 and the model is never served)
+# is closed. Two changes addressed it: #963 made a registered Lemonade model
+# name resolve when it is served directly on Linux, and #1150 serves a simple
+# registered GGUF labelled `chat` directly instead of through Lemonade's router.
+# Before #1150, on the Strix Halo Ubuntu lanes, a serve could find port 11435
+# already taken (Lemonade failing to bind it) or come up on another port while
+# the step waited on 11435, and most of those lanes' push jobs from 2026-11-17
+# failed some of the scenarios below that way. #1150's own account names a
+# router serve from an earlier scenario as the likely occupant of 11435, but
+# that has not been observed. The rows were `flaky = true`, so a pass was
+# tolerated instead of being reported as stale. The Lemonade-on-Linux rows for
+# serve-07, serve-40, serve-51, serve-53, serve-54, chat-06, chat-07, bench-06
+# and dash-52 have been deleted because of the lane evidence since #1150.
 #
-# On a lemonade-native LINUX host (Strix Halo Ubuntu) the lemonade managed serve
-# loads the model and reaches ready on :8001, then is shut down ~0.08s later, so
-# the endpoint never becomes reachable (EAI-7423, root-caused on the box
-# 2026-07-15 — NOT the earlier "backend install hides the plan line" theory, which
-# was disproven: the `engine:` line IS emitted). os=linux: on native Windows this
-# scenario PASSES (run 29338475133 Strix-Windows), so it must NOT be xfail'd there.
+# How counted: the XPASS lines in the job logs of the "E2E self-hosted" push
+# runs on main and of the "Nightly" runs from #1150 (2026-11-19) to 2026-11-23,
+# and the lane logs and reports of the 2026-11-20 queue nightly.
+# - Strix Halo Ubuntu: all nine passed in every job, both channels (counted as:
+#   24 push jobs, excluding one build-broken run, and 8 nightly jobs).
+# - W7900, an advisory queue lane (docs/nightly-on-the-queue.md): all nine
+#   passed in its one queue nightly run, both channels.
+# - serve-07, serve-40 and dash-52 pin Lemonade, so they also serve with it on
+#   Instinct: all three passed on the MI300X lane (counted as: the 3 push runs
+#   whose MI300X job log has a reconciliation line). On the MI355X queue lane's
+#   release channel dash-52 failed once, its model pull refused with a Hugging
+#   Face HTTP 429; that lane's other failures in that run were not examined.
+#
+# None of this covers serve-57 (`serve-lemonade-complex-registered-inference`),
+# which is expected to keep the router after #1150: the scenario's own comment
+# (`COMPLEX_REGISTERED_MODEL` in tests/e2e-cucumber/tests/e2e/serving_steps.rs)
+# records that its Lemonade 11.5.1 catalog entry carries an mmproj file, and an
+# entry with one still goes to the router. That entry has not been checked
+# against the pinned 2026.44.1 catalog. It has no row; see its comment in
+# model_serving.feature. The evidence is for the pinned Lemonade 2026.44.1 with
+# llama.cpp b11580, not for every build. What is left below is either a
+# different open bug the old rows also masked, or a scenario no Linux lane runs.
+#
+# serve-09, serve-10 and serve-12 are `@merge-queue`, and no Linux GPU lane runs
+# a merge-queue scenario: `resolve` in tests/e2e-cucumber/src/expectation.rs
+# skips them unless E2E_MERGE_QUEUE is set, the merge queue sets it only on the
+# Windows Strix Halo and WSL2 lanes, and the WSL2 lane reports no usable GPU
+# (`the_queue_lane_is_skipped_in_the_merge_queue` in xtask/src/workflow_contract.rs
+# keeps the Linux GPU lanes out of the queue). So no run has shown them passing
+# since the fix, and their rows stay. They serve the same model as scenarios
+# that now pass on the Strix Halo Ubuntu and W7900 lanes: serve-12 starts from
+# the same `a model is being served on GPU` step as serve-50 to serve-54, and
+# serve-09 and serve-10 serve the same model without naming the engine. Delete
+# these three rows once a Linux Lemonade GPU run of them passes, for example
+# `E2E_MERGE_QUEUE=1 cargo xtask e2e` on such a host.
 [["serve-default-engine-working-endpoint"]]
 when = { effective_engine = "lemonade", os = "linux" }
-bug = "EAI-7423"
-reason = "Lemonade managed serve reaches ready then shuts down immediately, so the endpoint never becomes reachable."
+bug = "ROCMAI-898"
+reason = "Not re-checked since ROCMAI-898 was fixed: no Linux Lemonade lane runs this merge-queue scenario. The fixed failure was a Lemonade managed serve that never exposed the model."
 serve_timeout_secs = 90
 flaky = true
 
-# On a lemonade-native LINUX host the served model's endpoint drops before
-# inference: the lemonade managed serve reaches ready then is shut down ~0.08s
-# later (EAI-7423, root-caused on the box 2026-07-15 — not a Vulkan hang).
-# os=linux: passes on native Windows (run 29338475133).
 [["serve-default-engine-inference"]]
 when = { effective_engine = "lemonade", os = "linux" }
-bug = "EAI-7423"
-reason = "Lemonade managed serve reaches ready then shuts down immediately, so inference never succeeds."
+bug = "ROCMAI-898"
+reason = "Not re-checked since ROCMAI-898 was fixed: no Linux Lemonade lane runs this merge-queue scenario. The fixed failure was a Lemonade managed serve that never exposed the model."
 serve_timeout_secs = 90
 flaky = true
 
-# On a lemonade LINUX host this scenario does a real lemonade serve, which reaches
-# ready then shuts down immediately (EAI-7423, see serve-lemonade-inference).
-# os=linux: on native Windows lemonade serve works, so this PASSES there (verified
-# run 29338475133 Strix-Windows XPASS) and must not be xfail'd.
 [["serve-readiness-contract"]]
 when = { effective_engine = "lemonade", os = "linux" }
-bug = "EAI-7423"
-reason = "Lemonade managed serve reaches ready then shuts down immediately, so the ready-to-serve contract fails."
+bug = "ROCMAI-898"
+reason = "Not re-checked since ROCMAI-898 was fixed: no Linux Lemonade lane runs this merge-queue scenario. The fixed failure was a Lemonade managed serve that never exposed the model."
 serve_timeout_secs = 90
 flaky = true
 
-# --- EAI-7423: on a lemonade LINUX host the managed serve reaches ready then is
-# shut down immediately, so inference never happens (root-caused on the box
-# 2026-07-15; previously mis-attributed to the EAI-7052 Vulkan hang). os=linux:
-# native Windows lemonade serve works (run 29338475133 Strix-Windows XPASS'd
-# this), so scope the xfail to Linux. ---
-[["serve-lemonade-inference"]]
+# --- ROCMAI-1023: `services list` sometimes shows no Anthropic endpoint row ---
+# On the Strix Halo Ubuntu lanes the Lemonade service is ready, but `rocm
+# services list` shows no `anthropic endpoint:` row within the step's 30s poll
+# (`listed_anthropic_endpoint` in tests/e2e-cucumber/tests/e2e/serving_steps.rs).
+# Seen in about 2 of 220 jobs for serve-50 and 4 of 218 for serve-52 (2026-11-09
+# to 2026-11-11, as counted in that ticket), while the ROCMAI-898 rows were
+# masking it. serve-51, serve-53 and serve-54 read the same listing and have no
+# row; serve-53 and serve-54 hit it in Strix Halo Ubuntu push jobs on
+# 2026-11-16. #1045 (merged 2026-11-16) made the service state file's writers,
+# rocmd's publishing of this endpoint among them, take a lock, which may be the
+# fix; there have been too few clean jobs since #1045 to tell a low rate from
+# zero. The serve itself succeeds, so the rows set no serve wait.
+[["serve-anthropic-endpoint-advertised"]]
 when = { effective_engine = "lemonade", os = "linux" }
-bug = "EAI-7423"
-reason = "Lemonade managed serve reaches ready then shuts down immediately, so inference never succeeds."
-serve_timeout_secs = 90
+bug = "ROCMAI-1023"
+reason = "After the Lemonade service is ready, `rocm services list` intermittently shows no `anthropic endpoint:` row within the 30s poll."
 flaky = true
+
+[["serve-anthropic-endpoint-readiness"]]
+when = { effective_engine = "lemonade", os = "linux" }
+bug = "ROCMAI-1023"
+reason = "After the Lemonade service is ready, `rocm services list` intermittently shows no `anthropic endpoint:` row within the 30s poll."
+flaky = true
+
+[["serve-anthropic-messages-tool-use"]]
+when = { effective_engine = "vllm" }
+bug = "EAI-7223"
+reason = "The served vLLM model is started without a tool-call parser, so it rejects a request that names a tool; the endpoint relays that refusal."
+serve_timeout_secs = 90
 
 # --- EAI-7223: chat requests with tool definitions rejected (vLLM path) ---
 [["chat-tool-definitions-accepted"]]
@@ -107,76 +186,76 @@ bug = "EAI-7223"
 reason = "Chat requests carrying tool definitions are not accepted by the served vLLM model."
 serve_timeout_secs = 90
 
-# On a lemonade LINUX host this needs a live lemonade serve, which reaches ready
-# then shuts down immediately (EAI-7423). os=linux: passes on native Windows
-# lemonade (run 29354305288 XPASS'd it), consistent with the other lemonade
-# serve scenarios. therock_family=gfx* scopes this to a REAL GPU host: the
-# scenario now also runs on the no-GPU mock lane (backed by MockServer, not a
-# real lemonade serve), where EAI-7423 does not apply and it must expect-pass.
-[["chat-tool-definitions-accepted"]]
-when = { effective_engine = "lemonade", os = "linux", therock_family = "gfx*", has_amd_gpu = true }
-bug = "EAI-7423"
-reason = "Lemonade managed serve reaches ready then shuts down immediately, so the chat request never reaches a live model."
-serve_timeout_secs = 90
-flaky = true
+# chat-07 (`chat-end-to-end-local-model`) has no row on any host. EAI-7221 (TUI
+# chat sends a hardcoded 'local-model' instead of querying /v1/models) was once
+# mapped to it as a vLLM-path xfail, but that bug is TUI-only and this scenario
+# exercises the CLI `rocm chat --prompt` path, which discovers the model through
+# /v1/models. It passed on MI300X vLLM (an XPASS on run 29322186691, then 3 of 3
+# green re-runs).
 
-# EAI-7221 (TUI chat sends hardcoded 'local-model' instead of querying /v1/models)
-# was previously mapped here as a vLLM-path xfail, but that bug is TUI-only and this
-# scenario exercises the CLI `rocm chat --prompt` path (which correctly discovers the
-# model via /v1/models). Verified expect-pass on MI300X vLLM (XPASS on run 29322186691,
-# then 3/3 green re-runs), so there is NO vLLM xfail for this scenario — the CLI chat
-# path works. Only the lemonade LINUX path stays xfail: it needs a live lemonade
-# serve, which reaches ready then shuts down immediately (EAI-7423); native Windows
-# lemonade serve works (run 29338475133 XPASS). therock_family=gfx* scopes this to
-# a REAL GPU host: the scenario also runs on the no-GPU mock lane (MockServer, not
-# a real lemonade serve), where EAI-7423 does not apply and it must expect-pass.
-[["chat-end-to-end-local-model"]]
-when = { effective_engine = "lemonade", os = "linux", therock_family = "gfx*", has_amd_gpu = true }
-bug = "EAI-7423"
-reason = "Lemonade managed serve reaches ready then shuts down immediately, so the chat request never reaches a live model."
-serve_timeout_secs = 90
-flaky = true
-
-# --- EAI-7384: re-provisioning nests the managed runtime path recursively
-# (runtimes/wheel/.../runtimes/wheel/). Surfaces wherever a real install runs. ---
-[["runtime-path-not-nested"]]
-when = {}
-bug = "EAI-7384"
-reason = "Managed runtime path nests recursively (runtimes/wheel/...) on re-provisioning."
-
-# The GPU-backed bench scenario benchmarks a really served model, so on a
-# lemonade LINUX host it inherits the same managed-serve bug as the sibling
-# serve/chat rows below `serve-default-engine-working-endpoint`: the serve
-# reaches ready then shuts down immediately, so this scenario's `a model is
-# being served on GPU` precondition never yields a live endpoint. Scoped
-# identically — os=linux only, because native Windows lemonade serve works, and
-# therock_family=gfx* so it applies only on a real GPU host. `flaky = true`
-# matches those rows too: which of them pass varies run to run on that lane, and
-# a deterministic-XPASS row would fail the lane on unrelated PRs.
+# --- Lemonade 11.5.1 could not align its llama.cpp backend to a ROCm 7.14.x SDK ---
+# `rocm engines install lemonade` tries to align Lemonade's `llamacpp:rocm`
+# backend with the active ROCm SDK. Lemonade 11.5.1, which `runtime-deps.toml`
+# pinned when these rows were written, downloads the TheRock tarball it pairs with the backend
+# only from https://repo.amd.com/rocm/tarball/, a path the 7.14.x tarballs are not
+# published to (AMD's 7.14 install guide uses /rocm/tarball-multi-arch/), so the
+# download answers HTTP 403 for `therock-dist-<os>-<family>-7.14.1.tar.gz`. The
+# pinned llama.cpp build has no ROCm 7.14 asset either (HTTP 404), so every tier
+# of the alignment fails and the CLI reverts to Lemonade's pinned ROCm 7.13
+# backend. Reproduced on a Strix Halo Linux box with an isolated root, not only on
+# the CI runners, so the failed alignment is not specific to Windows; the scenarios
+# below only fail there (runtime-16 is `@requires-os:windows`, and serve-06 passed on
+# the W7900 and MI300X lanes of the 2026-11-05 run).
 #
-# This does NOT weaken the coverage the bench fix relies on: the five
-# MockServer-backed bench scenarios (bench-01 to bench-05) run unxfail'd on
-# every lane, including this one, and they are what pin the request path, the
-# failure reporting, the CSV columns, and the rollup-split warning.
-[["bench-load-real-serve"]]
-when = { effective_engine = "lemonade", os = "linux", therock_family = "gfx*", has_amd_gpu = true }
-bug = "EAI-7423"
-reason = "Lemonade managed serve reaches ready then shuts down immediately, so the benchmark never reaches a live model."
-serve_timeout_secs = 90
-flaky = true
-
-# --- EAI-7998: `examine --json` disagrees with the human report about the GPU.
-# On WSL2 the JSON contradicts ITSELF: `has_amd_gpu: false` and `gpus: []`
-# alongside a summary carrying `detected_gfx_target: gfx1151`. The driver/GPU
-# probes are routed out on WSL because they read KFD and DRM, neither of which
-# exists there, while the summary reads the target from the Windows-side driver.
+# runtime-16 asserts the alignment succeeded, which it cannot while the 7.14.x
+# tarball is unreachable. serve-06 serves a 35B model through the Windows lane's
+# 7.13 backend against the SDK's 7.14.1 libraries and the engine fails on its own
+# after the launch reports success: `rocm serve` exits 0, `/v1/models` never lists
+# the model within the wait (the failing step is the serve step, not the chat
+# request), and the lane's service log shows an access violation in the SDK's
+# Tensile library. The mismatch between the backend and the SDK is the suspected
+# cause; it has NOT been reproduced off Windows, so the row names both facts.
+# Both rows are deterministic (both scenarios failed on each Windows lane run
+# examined: 2026-10-28, 2026-11-05 and 2026-11-06), so neither is `flaky`: an
+# XPASS means the cause is gone and the row should be deleted. Only serve-06's row
+# sets `serve_timeout_secs`: a row's wait wins over the scenario's own
+# `@serve-timeout:2400` tag, and the failing serve never became ready within that
+# window on the Windows lane (2026-10-27 and 2026-11-10 runs), holding the lane for
+# about 41 minutes per channel. 600s is the step default, so the scenario still gets
+# a normal load; if the cause is fixed, delete the row and the tag's 2400s applies
+# again.
 #
-# Scoped to WSL hosts whose human report actually names a gfx target: without
-# one both forms correctly report no GPU, so xfail would turn agreement into a
-# stale XPASS. The ticket also records the same disagreement on MI300X,
-# second-hand from the comment in capability.rs; if that is confirmed the row
-# should widen rather than gain a sibling. Remove it when the two forms agree. ---
-[["examine-both-forms-agree-on-gpu"]]
-when = { is_wsl = true, therock_family = "gfx*" }
-bug = "EAI-7998"
-reason = "`examine --json` reports has_amd_gpu:false on a WSL2 host whose own summary names a gfx target."
+# The pin is now Lemonade 2026.44.1, which fetches TheRock from AMD's whl-next
+# wheel index or its core tarball location, and whose pinned llama.cpp build
+# (b11580) ships a ROCm 7.14 archive. So both rows may now XPASS. That has not
+# been observed yet: both scenarios are `@nightly`, which pull-request lanes do
+# not run. A stale XPASS on the first Windows nightly run after the 2026.44.1 pin
+# lands means the cause is gone, and the row is deleted then, in a follow-up by
+# the author of the 2026.44.1 pin. ROCMAI-899 is already closed; the row stays
+# until that nightly shows the XPASS.
+[["runtime-lemonade-backend-alignment-reported"]]
+when = { effective_engine = "lemonade", os = "windows" }
+bug = "ROCMAI-899"
+reason = "Observed with Lemonade 11.5.1, which fetched TheRock only from repo.amd.com/rocm/tarball/, where 7.14.x is not published (HTTP 403), so its backend could not be aligned to a 7.14.x SDK and the install reverted to the pinned 7.13 backend. Not yet re-checked with the 2026.44.1 pin, which fetches TheRock elsewhere; delete this row if the Windows nightly lane reports it as a stale XPASS."
+
+[["serve-large-model-inference"]]
+when = { effective_engine = "lemonade", os = "windows" }
+bug = "ROCMAI-900"
+reason = "The Windows large-model serve never exposed the model while Lemonade 11.5.1 was pinned (the launch exited 0, then the engine failed on its own; the service log showed a crash in the SDK's Tensile library): its ROCm 7.13 backend ran against the 7.14.1 SDK because 11.5.1 could not align it (suspected cause, not reproduced off Windows). Not yet re-checked with the 2026.44.1 pin; delete this row if the Windows nightly lane reports it as a stale XPASS."
+serve_timeout_secs = 600
+
+# runtime-33: on the Strix Halo Linux lanes the install that follows a failed
+# Lemonade backend alignment prints "Installing Lemonade llamacpp:rocm backend..."
+# where the scenario expects "Using installed Lemonade llamacpp:rocm backend.".
+# Failed in 3 of 3 nightlies since #1087 added it (#184-#186) and passes on both
+# Strix Halo Windows lanes, which stay strict (os = "linux"). The scenario is
+# `@requires-bare-metal` and `@requires-engine:lemonade`, so on Linux it only runs
+# where lemonade is the effective engine, as on the rows above. The cause is not
+# established; the failure now carries `lemonade backends`, the pin file, the
+# ROCm build version files, the install log, the `bin/llamacpp` directory tree and
+# the engine's `.rocm-cli-*.json` records (ROCMAI-1318). Not `flaky`: it is
+# deterministic, so a pass is a stale row to delete.
+[["runtime-lemonade-backend-alignment-failure-remembered"]]
+when = { effective_engine = "lemonade", os = "linux" }
+bug = "ROCMAI-1318"
+reason = "Observed: on Linux the install after a failed Lemonade backend alignment installs the llamacpp:rocm backend again instead of reusing the pinned one, so the scenario's reuse check fails."

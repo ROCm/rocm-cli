@@ -2,26 +2,55 @@
 //
 // SPDX-License-Identifier: MIT
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "e2e test-harness library: a fixture that cannot be set up must fail the scenario that uses it"
+)]
+
+pub mod binary_path;
 pub mod capability;
 pub mod chat_request;
+pub mod dash_screen;
+pub mod device_memory;
 pub mod expectation;
+pub mod fake_uv_python;
 pub mod fixture_binary;
 pub mod harness_diagnostics;
+pub mod help_text;
 pub mod http_server;
 pub mod installer_fixture;
+pub mod lane_verdict;
+pub mod lemonade_backend;
+pub mod lemonade_diagnostics;
+pub mod lemonade_protocol;
+pub mod lemonade_runtime_evidence;
 pub mod loopback_http;
 pub mod mock_server;
 pub mod model_id;
 pub mod monotonic_clock;
 pub mod paced_download;
+pub mod palette_rows;
 pub mod panic_capture;
+pub mod planted_path;
 pub mod polled_deadline;
 pub mod powershell_text_rule;
 pub mod quit_and_wait;
 pub mod reader_failure;
+pub mod runtime_baseline;
+pub mod runtime_root;
 pub mod send_until;
 pub mod serve_log;
+pub mod serve_plan;
 pub mod shared_runtime;
+mod shell_quote;
+pub mod stand_in_stat;
+pub mod stand_in_uname;
+pub mod stray_process;
+pub mod tasklist;
+pub mod terminal_size;
+pub mod torch_alignment_outcome;
+pub mod usermod_groups;
 
 use std::path::{Path, PathBuf};
 
@@ -35,21 +64,73 @@ pub fn is_catalog_id(id: &str) -> bool {
     id.starts_with("fix-") || id.starts_with("info-")
 }
 
+/// `text` with every run of whitespace collapsed to one space.
+///
+/// A phrase in hard-wrapped prose then matches wherever its lines happen to
+/// break. The one place the readers of `SKILL.md` prose get their wrap handling
+/// from.
+#[must_use]
+pub fn flatten_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The whole number that follows `phrase` in a markdown document, and the text
 /// after that number.
 ///
-/// Both are read from the document with its whitespace collapsed first, because
-/// the sentences these fixtures sit in are hard-wrapped and the number can land
-/// on either side of a line break. `None` when the phrase is absent or is not
-/// followed by a digit. Shared by the two places that read a number out of
-/// `SKILL.md` prose, so the wrap handling lives in one function.
+/// Both are read from the document with its whitespace collapsed first (see
+/// [`flatten_whitespace`]), because the sentences these fixtures sit in are
+/// hard-wrapped and the number can land on either side of a line break. `None`
+/// when the phrase is absent or is not followed by a digit.
 #[must_use]
 pub fn number_after_phrase(md: &str, phrase: &str) -> Option<(u64, String)> {
-    let flat = md.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = flatten_whitespace(md);
     let after = flat.split(phrase).nth(1)?;
     let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
     let number = digits.parse().ok()?;
     Some((number, after[digits.len()..].to_owned()))
+}
+
+/// The phrases in `skills/rocm-doctor/SKILL.md` that tests read the skill at.
+///
+/// Each one anchors a fixture sentence: a test finds the phrase and reads a
+/// number or a list after it, so rewording the sentence breaks the test. They
+/// live here, in one place, so a self-test in `tests/skill_reference.rs` can hold
+/// every one in [`ALL`](skill_anchors::ALL) to that file's module doc (which names
+/// the test that reads each) and to `SKILL.md`. A new anchor goes into `ALL` too:
+/// nothing checks that the list is complete.
+pub mod skill_anchors {
+    /// "requires `contract_version` N or higher": the catalog contract Phase 0
+    /// requires, read by `skill-07` in `tests/e2e/skill_steps.rs`.
+    pub const REQUIRED_CONTRACT: &str = "requires `contract_version` ";
+    /// "The other N are **print-only**": the print-only count, read with
+    /// [`PRINT_ONLY_CLAUSE`] by `free_standing_catalog_counts_match_the_table`.
+    pub const PRINT_ONLY_COUNT: &str = "The other ";
+    /// What has to follow the number after [`PRINT_ONLY_COUNT`], so the number
+    /// is the count of print-only entries and not of something else.
+    pub const PRINT_ONLY_CLAUSE: &str = " are **print-only**";
+    /// Starts the list of `rocm fix` exit-code names, read by
+    /// `exit_code_names_listed_in_the_skill_are_the_manifest_failure_exits`.
+    pub const EXIT_CODES: &str = "by its `exit_codes` name";
+    /// Starts the list of `fix` fields an agent reads, which ends at
+    /// [`FIX_FIELDS_END`], read by
+    /// `fix_fields_quoted_in_the_skill_exist_in_the_diagnosis_json`.
+    pub const FIX_FIELDS_START: &str = "a `fix` whose ";
+    /// Ends the list [`FIX_FIELDS_START`] starts.
+    pub const FIX_FIELDS_END: &str = " are the fields";
+    /// Starts step 3's list of what each `fix.class` does, read by
+    /// `fix_classes_listed_in_the_skill_are_the_ones_the_cli_serializes`.
+    pub const FIX_CLASSES: &str = "is the entry's `fix.class`";
+
+    /// Every anchor above.
+    pub const ALL: &[&str] = &[
+        REQUIRED_CONTRACT,
+        PRINT_ONLY_COUNT,
+        PRINT_ONLY_CLAUSE,
+        EXIT_CODES,
+        FIX_FIELDS_START,
+        FIX_FIELDS_END,
+        FIX_CLASSES,
+    ];
 }
 
 /// Select the single binary directory consumed by lifecycle packaging.
@@ -122,6 +203,75 @@ pub fn cli_failure_report(args: &[&str], rc: i32, stdout: &str, stderr: &str) ->
     )
 }
 
+/// What a failed `rocm services stop` said on stderr, on one line.
+///
+/// The first unindented line that starts with `Error:` comes first: `main` in
+/// `apps/rocm/src/main.rs` (`render_error_for_terminal`) puts that prefix on the
+/// report, whose header is `Local server stop not confirmed` for an unconfirmed
+/// stop. The match is made before trimming, so an indented `Error:` line is a
+/// detail, not the header. The other non-blank lines follow in their original
+/// order, and the lines are trimmed and joined with ` | `. Those other lines are the only
+/// account of why the stop was not confirmed (which process is still running,
+/// that the engine's own stop failed and how, what was kept):
+/// `render_unconfirmed_service_stop` in `apps/rocm/src/services_text.rs`
+/// renders them. Output with no such line is joined in the order it came. The
+/// result is cut to [`STOP_FAILURE_SUMMARY_MAX_CHARS`] characters, keeping the
+/// head, so one chatty stop cannot flood the failure it is quoted in. Whatever
+/// the stop wrote to stderr before the error (a startup notice, a panicking
+/// worker thread) lands ahead of the cause and uses the budget first; anyhow's
+/// trailing `Stack backtrace:` section, which follows the report, is what the
+/// cut drops.
+pub fn stop_failure_summary(stderr: &str) -> String {
+    let mut lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if let Some(at) = lines.iter().position(|line| line.starts_with("Error:")) {
+        lines[..=at].rotate_right(1);
+    }
+    let trimmed: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+    clip(&trimmed.join(" | "), STOP_FAILURE_SUMMARY_MAX_CHARS)
+}
+
+/// The per-service outcomes of a stop, one service per line.
+///
+/// A newline, not `"; "`: the detail lines a failed stop quotes can contain
+/// `"; "` themselves (`render_unconfirmed_service_stop` in
+/// `apps/rocm/src/services_text.rs`, the "did not complete; rocm does not keep
+/// this warning" wording), so a `"; "` between services would read as part of
+/// the previous service's detail. A failed stop's quoted stderr is one line
+/// already ([`stop_failure_summary`] joins its lines with ` | `), so the newline
+/// is the only line break a quoted stop contributes; the other outcomes
+/// interpolate a path or an I/O error, which this does not normalise.
+pub fn join_stop_outcomes(outcomes: &[String]) -> String {
+    outcomes.join("\n")
+}
+
+/// Whether a [`join_stop_outcomes`] status says every service stopped.
+///
+/// True only for a non-empty status in which every line ends with `: stopped`,
+/// the outcome `stop_managed_services` in `tests/e2e-cucumber/tests/e2e.rs`
+/// gives a stop that succeeded. Per line, not `contains`: a failed stop quotes
+/// raw stderr, and a failed service next to a stopped one would otherwise pass
+/// on the stopped one's line. Non-empty, because `"".lines().all(..)` is
+/// vacuously true and every outcome `stop_managed_services` returns is a
+/// non-empty line, so an empty status is a harness fault, not a clean stop.
+pub fn every_service_stopped(status: &str) -> bool {
+    !status.is_empty() && status.lines().all(|line| line.ends_with(": stopped"))
+}
+
+/// The most characters [`stop_failure_summary`] returns, before its ellipsis.
+pub const STOP_FAILURE_SUMMARY_MAX_CHARS: usize = 1500;
+
+/// `text` cut to `max` characters, with an ellipsis when anything was cut.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() > max {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    } else {
+        text.to_owned()
+    }
+}
+
 pub fn chat_response_is_successful(response: &serde_json::Value) -> bool {
     response
         .get("choices")
@@ -176,10 +326,180 @@ pub use e2e_report as report;
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_response_is_successful, cli_failure_report, lifecycle_binary_dir, number_after_phrase,
-        user_path_write_region,
+        STOP_FAILURE_SUMMARY_MAX_CHARS, chat_response_is_successful, cli_failure_report,
+        every_service_stopped, join_stop_outcomes, lifecycle_binary_dir, number_after_phrase,
+        stop_failure_summary, user_path_write_region,
     };
     use std::path::Path;
+
+    #[test]
+    fn stop_failure_summary_keeps_the_header_and_the_detail_that_explains_it() {
+        // The shape `render_unconfirmed_service_stop` prints: the header, then
+        // the lines that say why. The header comes first, ahead of an earlier
+        // warning, and none of the detail is dropped.
+        let stderr = "warning: something earlier\n\
+                      Error: Local server stop not confirmed\n  \
+                      service: aim-1\n  \
+                      not confirmed: the engine's own stop failed: docker stop timed out\n  \
+                      kept: the server record, which still names its processes\n\n";
+        assert_eq!(
+            stop_failure_summary(stderr),
+            "Error: Local server stop not confirmed | warning: something earlier | \
+             service: aim-1 | \
+             not confirmed: the engine's own stop failed: docker stop timed out | \
+             kept: the server record, which still names its processes"
+        );
+    }
+
+    #[test]
+    fn stop_failure_summary_without_an_error_line_joins_what_there_is() {
+        let stderr = "warning: something earlier\nthread panicked at main.rs\n  \n";
+        assert_eq!(
+            stop_failure_summary(stderr),
+            "warning: something earlier | thread panicked at main.rs"
+        );
+        assert_eq!(stop_failure_summary(""), "");
+        assert_eq!(
+            stop_failure_summary("warning\n  indented detail  \n"),
+            "warning | indented detail",
+            "each line is trimmed"
+        );
+    }
+
+    #[test]
+    fn stop_failure_summary_is_clipped_so_one_chatty_stop_cannot_flood_a_failure() {
+        let long = format!("Error: {}", "x".repeat(5000));
+        let summary = stop_failure_summary(&long);
+        assert_eq!(
+            summary.chars().count(),
+            STOP_FAILURE_SUMMARY_MAX_CHARS + 1,
+            "clipped to the maximum plus an ellipsis"
+        );
+        assert!(summary.starts_with("Error: xxx"), "{summary}");
+        assert!(summary.ends_with('…'), "{summary}");
+        let exact = "y".repeat(STOP_FAILURE_SUMMARY_MAX_CHARS);
+        assert_eq!(
+            stop_failure_summary(&exact),
+            exact,
+            "a summary at the limit is not clipped"
+        );
+    }
+
+    #[test]
+    fn join_stop_outcomes_puts_each_service_on_its_own_line() {
+        // Two failed stops whose details contain `"; "` themselves, as the
+        // production wording does: each service still ends at a line break.
+        let first = format!(
+            "aim-1: STOP FAILED (rc=1) {}",
+            stop_failure_summary(
+                "Error: Local server stop not confirmed\n  \
+                 not confirmed: process 7 exited; rocm does not keep this warning\n"
+            )
+        );
+        let second = "aim-2: stopped".to_owned();
+        assert_eq!(
+            join_stop_outcomes(&[first, second]),
+            "aim-1: STOP FAILED (rc=1) Error: Local server stop not confirmed | \
+             not confirmed: process 7 exited; rocm does not keep this warning\n\
+             aim-2: stopped"
+        );
+        assert_eq!(
+            join_stop_outcomes(&["aim-1: stopped".to_owned()]),
+            "aim-1: stopped"
+        );
+    }
+
+    #[test]
+    fn every_service_stopped_rejects_a_failed_service_next_to_a_stopped_one() {
+        let failed = format!(
+            "aim-1: STOP FAILED (rc=1) {}",
+            stop_failure_summary(
+                "Error: Local server stop not confirmed\n  \
+                 not confirmed: the engine's own stop failed: docker stop timed out\n"
+            )
+        );
+        let stopped = "aim-2: stopped".to_owned();
+        let status = join_stop_outcomes(&[failed, stopped.clone()]);
+        assert!(
+            status.contains(": stopped"),
+            "the old `contains` check would have passed this: {status}"
+        );
+        assert!(!every_service_stopped(&status), "{status}");
+        // The same two in the other order: the failure is on the last line.
+        let failed_last = join_stop_outcomes(&[stopped, status.lines().next().unwrap().to_owned()]);
+        assert!(!every_service_stopped(&failed_last), "{failed_last}");
+    }
+
+    #[test]
+    fn every_service_stopped_accepts_only_a_non_empty_status_of_stopped_lines() {
+        assert!(every_service_stopped("aim-1: stopped"));
+        assert!(every_service_stopped(&join_stop_outcomes(&[
+            "aim-1: stopped".to_owned(),
+            "aim-2: stopped".to_owned()
+        ])));
+        assert!(
+            !every_service_stopped(""),
+            "an empty status is vacuously all-stopped, and is not a clean stop"
+        );
+        for status in [
+            "no service records: /x/data/services (No such file or directory)",
+            "no services recorded in /x/data/services",
+            "not attempted: scenario has no isolated root",
+            "aim-1: STOP NOT RUN (No such file or directory)",
+        ] {
+            assert!(!every_service_stopped(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn stop_failure_summary_counts_characters_not_bytes() {
+        let exact = "é".repeat(STOP_FAILURE_SUMMARY_MAX_CHARS);
+        assert_eq!(
+            stop_failure_summary(&exact),
+            exact,
+            "a multibyte summary at the limit is not clipped"
+        );
+        let over = "é".repeat(STOP_FAILURE_SUMMARY_MAX_CHARS + 1);
+        assert_eq!(
+            stop_failure_summary(&over),
+            format!("{}…", "é".repeat(STOP_FAILURE_SUMMARY_MAX_CHARS)),
+            "one character over is cut to the maximum plus an ellipsis"
+        );
+    }
+
+    #[test]
+    fn stop_failure_summary_moves_only_the_first_unindented_error_line_to_the_front() {
+        assert_eq!(
+            stop_failure_summary("note\nError: first\nError: second\n"),
+            "Error: first | note | Error: second",
+            "the first one leads and the second stays where it was"
+        );
+        assert_eq!(
+            stop_failure_summary("a\nb\nError: x\nc\n"),
+            "Error: x | a | b | c",
+            "every line ahead of the header follows it, in its original order"
+        );
+        assert_eq!(
+            stop_failure_summary("Error: x\nnote\n"),
+            "Error: x | note",
+            "a header that is already first stays first, with the rest after it"
+        );
+        assert_eq!(
+            stop_failure_summary("Error: only\n"),
+            "Error: only",
+            "a header that is the only line is returned as it is"
+        );
+        assert_eq!(
+            stop_failure_summary("note\n  Error: relayed under the report\n"),
+            "note | Error: relayed under the report",
+            "an indented line is a detail, not the header"
+        );
+        assert_eq!(
+            stop_failure_summary("note\nError (stopped early): x\n"),
+            "note | Error (stopped early): x",
+            "the header is `Error:` and nothing near it"
+        );
+    }
 
     /// What `rocm fix fix-6-path --yes` prints *before* it does anything: the
     /// catalog recipe, reproduced here as `print_recipe` lays it out. The

@@ -16,15 +16,15 @@ pub const TEMP_WARN_C: f32 = 60.0;
 /// Temperature critical threshold (°C). At or above → err color.
 pub const TEMP_CRIT_C: f32 = 80.0;
 
-/// Board-power warning threshold (W). At or above → warn color.
+/// Fraction of a GPU's power limit at or above which power is colored warn.
 ///
-/// Fixed semantic thresholds make heatmap/gauge colors mean "near the limit"
-/// rather than "near the largest value seen this session". Tuned for
-/// MI355X-class parts (TDP ~750 W); the demo generator peaks ~740 W at 100%
-/// util. No per-GPU TDP exists in the data model, so these are constants.
-pub const POWER_WARN_W: f32 = 525.0;
-/// Board-power critical threshold (W). At or above → err color. ~TDP-adjacent.
-pub const POWER_CRIT_W: f32 = 700.0;
+/// Fixed semantic thresholds make temperature and power colors mean "near the limit"
+/// rather than "near the largest value seen this session". The power thresholds
+/// are relative to the device's own cap, so the colors mean "near this part's
+/// limit" on any GPU, not "near an MI355X's".
+pub const POWER_WARN_FRAC: f32 = 0.70;
+/// Fraction of the power limit at or above which board power is colored err.
+pub const POWER_CRIT_FRAC: f32 = 0.93;
 
 /// Truncate `s` to at most `n` characters (not bytes).
 pub fn trunc(s: &str, n: usize) -> String {
@@ -32,6 +32,21 @@ pub fn trunc(s: &str, n: usize) -> String {
         s.to_string()
     } else {
         s.chars().take(n).collect()
+    }
+}
+
+/// Fold a letter key to lowercase so a letter shortcut fires whatever its case.
+///
+/// With Caps Lock on, the terminal delivers the uppercase letter, and on Unix
+/// crossterm reports it exactly like Shift+letter (`Char('S')` with `SHIFT`),
+/// so the two cannot be told apart. A shortcut match on `Char('s')` alone
+/// therefore ignores the key. Match shortcuts on `shortcut_key(key.code)`
+/// instead. Never pass text-entry keys through it (chat input, form fields,
+/// filters, [`apply_char_key`]): that would lose the case the user typed.
+pub const fn shortcut_key(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+        other => other,
     }
 }
 
@@ -80,15 +95,19 @@ pub fn temperature_style(c: f32, theme: &Theme) -> Style {
     Style::default().fg(color)
 }
 
-/// Color a board-power value against the fixed [`POWER_WARN_W`] /
-/// [`POWER_CRIT_W`] thresholds, mirroring [`temperature_style`].
-pub fn power_style(w: f32, theme: &Theme) -> Style {
-    let color = if w >= POWER_CRIT_W {
-        theme.err
-    } else if w >= POWER_WARN_W {
-        theme.warn
-    } else {
-        theme.ok
+/// Color a board-power value against the GPU's own power limit
+/// ([`POWER_WARN_FRAC`] / [`POWER_CRIT_FRAC`] of it), mirroring
+/// [`temperature_style`].
+///
+/// With no known limit (or a non-positive one) there is nothing to compare
+/// against, so the value is drawn in the plain foreground color rather than
+/// judged against another part's TDP.
+pub fn power_style(w: f32, limit_w: Option<f32>, theme: &Theme) -> Style {
+    let color = match limit_w.filter(|l| l.is_finite() && *l > 0.0) {
+        None => theme.fg,
+        Some(limit) if w >= limit * POWER_CRIT_FRAC => theme.err,
+        Some(limit) if w >= limit * POWER_WARN_FRAC => theme.warn,
+        Some(_) => theme.ok,
     };
     Style::default().fg(color)
 }
@@ -125,29 +144,6 @@ pub fn instances_on_gpu<'a>(device_id: &str, instances: &'a [Instance]) -> Vec<&
         .collect()
 }
 
-/// Node-level energy efficiency: total generation throughput divided by total board power, in tokens per watt.
-///
-/// `None` when there is no traffic
-/// (`sum gen_tps == 0`) or no power telemetry (`sum power_w == 0`), or when the
-/// result is non-finite.
-pub fn node_efficiency(snap: &Snapshot) -> Option<f64> {
-    // A single NaN/Inf `gen_tps` sample must not poison the whole sum —
-    // same guard commit 0bf99ac added to `home.rs`'s hero aggregates.
-    let tps: f64 = snap
-        .instances
-        .iter()
-        .filter_map(|i| i.gen_tps)
-        .filter(|v| v.is_finite())
-        .sum();
-    let power: f64 = snap.gpus.iter().map(|g| f64::from(g.power_w)).sum();
-    if tps > 0.0 && power > 0.0 {
-        let eff = tps / power;
-        eff.is_finite().then_some(eff)
-    } else {
-        None
-    }
-}
-
 /// One-line GPU stats: id, util, vram, temp, power.
 pub fn gpu_stats_line<'a>(g: &'a GpuMetrics, theme: &Theme) -> Line<'a> {
     let vram_pct = if g.vram_total_mb > 0 {
@@ -172,10 +168,33 @@ pub fn gpu_stats_line<'a>(g: &'a GpuMetrics, theme: &Theme) -> Line<'a> {
             Style::default().fg(theme.muted),
         ),
         Span::styled(
-            format!("  {:>5.1}°C  {:>5.1} W", g.temperature_c, g.power_w),
+            format!("  {:>5.1}°C", g.temperature_c),
             temperature_style(g.temperature_c, theme),
         ),
+        Span::styled(
+            format!("  {:>5.1} W", g.power_w),
+            power_style(g.power_w, g.power_limit_w, theme),
+        ),
     ])
+}
+
+/// Map snapshots to a sparkline series, skipping those with no GPUs.
+///
+/// Every GPU `pick` folds or sums over `gpus`, so a GPU-less snapshot yields 0.
+/// The braille widgets draw a baseline for every sample they are handed, so
+/// letting those through paints a host with no GPU as one sitting at 0 — a
+/// measured zero rather than an absent reading. One rule, one place: `home`,
+/// `dock` and the GPU panels all go through here.
+pub fn gpu_history<'a, I, F>(snapshots: I, pick: F) -> Vec<u64>
+where
+    I: IntoIterator<Item = &'a Snapshot>,
+    F: Fn(&Snapshot) -> f64,
+{
+    snapshots
+        .into_iter()
+        .filter(|s| !s.gpus.is_empty())
+        .map(|s| pick(s).clamp(0.0, 100.0) as u64)
+        .collect()
 }
 
 #[cfg(test)]
@@ -195,14 +214,6 @@ mod tests {
         }
     }
 
-    fn gpu(device_id: &str, power_w: f32) -> GpuMetrics {
-        GpuMetrics {
-            device_id: device_id.into(),
-            power_w,
-            ..Default::default()
-        }
-    }
-
     #[test]
     fn trunc_keeps_short_strings() {
         assert_eq!(trunc("abc", 5), "abc");
@@ -216,14 +227,58 @@ mod tests {
     }
 
     #[test]
-    fn power_style_uses_fixed_thresholds() {
+    fn power_style_is_relative_to_the_gpu_limit() {
         let theme = Theme::default_dark();
-        assert_eq!(power_style(720.0, &theme).fg, Some(theme.err));
-        assert_eq!(power_style(600.0, &theme).fg, Some(theme.warn));
-        assert_eq!(power_style(300.0, &theme).fg, Some(theme.ok));
-        // boundaries are inclusive at the threshold
-        assert_eq!(power_style(POWER_CRIT_W, &theme).fg, Some(theme.err));
-        assert_eq!(power_style(POWER_WARN_W, &theme).fg, Some(theme.warn));
+        // Same wattage, different parts: 600 W is critical on a 600 W card but
+        // comfortably fine on a 1000 W one.
+        assert_eq!(power_style(600.0, Some(600.0), &theme).fg, Some(theme.err));
+        assert_eq!(power_style(600.0, Some(1000.0), &theme).fg, Some(theme.ok));
+        assert_eq!(power_style(500.0, Some(600.0), &theme).fg, Some(theme.warn));
+        assert_eq!(power_style(300.0, Some(600.0), &theme).fg, Some(theme.ok));
+        // Boundaries are inclusive.
+        assert_eq!(
+            power_style(1000.0 * POWER_CRIT_FRAC, Some(1000.0), &theme).fg,
+            Some(theme.err)
+        );
+        assert_eq!(
+            power_style(1000.0 * POWER_WARN_FRAC, Some(1000.0), &theme).fg,
+            Some(theme.warn)
+        );
+    }
+
+    #[test]
+    fn power_style_without_a_limit_is_neutral_not_judged() {
+        let theme = Theme::default_dark();
+        for limit in [None, Some(0.0), Some(f32::NAN), Some(-5.0)] {
+            assert_eq!(power_style(720.0, limit, &theme).fg, Some(theme.fg));
+        }
+    }
+
+    #[test]
+    fn full_panel_colors_power_by_limit_not_by_temperature() {
+        let theme = Theme::default_dark();
+        // A cool GPU at 95% of its cap: power is critical even though the
+        // temperature is fine, the same as in the compact row.
+        let g = GpuMetrics {
+            device_id: "gpu-0".into(),
+            temperature_c: 40.0,
+            power_w: 712.5,
+            power_limit_w: Some(750.0),
+            ..GpuMetrics::default()
+        };
+        let line = gpu_stats_line(&g, &theme);
+        let temp = line
+            .spans
+            .iter()
+            .find(|s| s.content.contains("°C"))
+            .unwrap();
+        let power = line
+            .spans
+            .iter()
+            .find(|s| s.content.contains(" W"))
+            .unwrap();
+        assert_eq!(temp.style.fg, Some(theme.ok));
+        assert_eq!(power.style.fg, Some(theme.err));
     }
 
     #[test]
@@ -264,56 +319,6 @@ mod tests {
         let xs = vec![inst("vllm-a", &["0"], Some(10.0))];
         assert!(instances_on_gpu("gpu-7", &xs).is_empty());
         assert!(instances_on_gpu("gpu-7", &[]).is_empty());
-    }
-
-    #[test]
-    fn node_efficiency_divides_tps_by_power() {
-        let snap = Snapshot {
-            gpus: vec![gpu("gpu-0", 400.0), gpu("gpu-1", 600.0)],
-            instances: vec![
-                inst("a", &["0"], Some(300.0)),
-                inst("b", &["1"], Some(200.0)),
-            ],
-            ..Default::default()
-        };
-        // (300 + 200) / (400 + 600) = 0.5 tok/W
-        let eff = node_efficiency(&snap).expect("some");
-        assert!((eff - 0.5).abs() < 1e-9, "got {eff}");
-    }
-
-    #[test]
-    fn node_efficiency_none_without_power_or_traffic() {
-        // no power
-        let no_power = Snapshot {
-            gpus: vec![gpu("gpu-0", 0.0)],
-            instances: vec![inst("a", &["0"], Some(100.0))],
-            ..Default::default()
-        };
-        assert_eq!(node_efficiency(&no_power), None);
-        // no traffic
-        let no_traffic = Snapshot {
-            gpus: vec![gpu("gpu-0", 500.0)],
-            instances: vec![inst("a", &["0"], None)],
-            ..Default::default()
-        };
-        assert_eq!(node_efficiency(&no_traffic), None);
-    }
-
-    #[test]
-    fn node_efficiency_ignores_non_finite_gen_tps() {
-        // A NaN sample from one instance must not poison the sum for the
-        // whole node — the same class of bug commit 0bf99ac fixed for
-        // `home.rs`'s hero aggregates.
-        let snap = Snapshot {
-            gpus: vec![gpu("gpu-0", 500.0)],
-            instances: vec![
-                inst("finite", &["0"], Some(250.0)),
-                inst("poisoned", &["0"], Some(f64::NAN)),
-            ],
-            ..Default::default()
-        };
-        let eff = node_efficiency(&snap).expect("finite gen_tps must still produce a result");
-        assert!((eff - 0.5).abs() < 1e-9, "got {eff}");
     }
 
     #[test]
@@ -375,5 +380,48 @@ mod tests {
             |_| false
         ));
         assert_eq!(buf, "a");
+    }
+
+    #[test]
+    fn shortcut_key_folds_letters_and_leaves_every_other_key_alone() {
+        assert_eq!(shortcut_key(KeyCode::Char('S')), KeyCode::Char('s'));
+        assert_eq!(shortcut_key(KeyCode::Char('s')), KeyCode::Char('s'));
+        for key in [
+            KeyCode::Char('1'),
+            KeyCode::Char('?'),
+            KeyCode::Char('{'),
+            KeyCode::Char('é'),
+            KeyCode::Enter,
+            KeyCode::Esc,
+        ] {
+            assert_eq!(shortcut_key(key), key, "{key:?} must pass through");
+        }
+    }
+
+    #[test]
+    fn gpu_history_skips_snapshots_with_no_gpus() {
+        // One rule for home, dock and the GPU panels: a snapshot with no GPUs
+        // is absent from the series, not a measured zero. Every `pick` folds
+        // over `gpus`, so letting one through would draw a baseline for a host
+        // that reported nothing.
+        let with_gpu = |util: f32| Snapshot {
+            gpus: vec![GpuMetrics {
+                gpu_utilization_pct: util,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let snaps = [Snapshot::default(), with_gpu(40.0), Snapshot::default()];
+        let series = gpu_history(snaps.iter(), |s| {
+            s.gpus
+                .iter()
+                .map(|g| f64::from(g.gpu_utilization_pct))
+                .fold(0.0, f64::max)
+        });
+        assert_eq!(series, vec![40], "a GPU-less snapshot reached the series");
+        assert!(
+            gpu_history([Snapshot::default()].iter(), |_| 0.0).is_empty(),
+            "a host with no GPU at all should draw nothing"
+        );
     }
 }

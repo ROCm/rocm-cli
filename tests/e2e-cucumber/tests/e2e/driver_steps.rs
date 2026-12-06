@@ -41,10 +41,9 @@ async fn assert_driver_plan_matches_host_release(world: &mut E2eWorld) {
     // breaks the arm-selection logic pass by construction. The hosted
     // `ubuntu-latest` E2E image (26.04 once GitHub's migration completes) and the self-hosted GPU
     // lane (24.04) both take the apt arm, with their own release codename.
-    let os_release_text =
-        rocm_core::hardware_root::read_os_release(rocm_core::hardware_root::identity_path_for_str)
-            .text()
-            .to_owned();
+    let os_release_text = rocm_core::hardware_root::real_os_release()
+        .text()
+        .to_owned();
     let Ok(os_release) = rocm_core::os_release::parse(&os_release_text) else {
         panic!("host's /etc/os-release is unreadable:\n{output}");
     };
@@ -97,7 +96,7 @@ async fn assert_driver_plan_matches_host_release(world: &mut E2eWorld) {
     // by the plan itself. The dry run only shows the planned command text; the
     // conditional (warns only when amdgpu-dkms is installed) is proven by
     // `previous_driver_warning_fires_only_when_amdgpu_dkms_is_installed` in
-    // apps/rocm/src/driver_install.rs.
+    // apps/rocm/src/driver_plan.rs.
     assert!(
         output.contains("from a previous installation is installed and was not removed"),
         "{output}"
@@ -191,11 +190,63 @@ async fn assert_driver_plan_verifies_download(world: &mut E2eWorld) {
         .expect("plan verifies the download");
     let install = commands
         .iter()
-        .position(|line| line.contains("apt-get install -y '/tmp/"))
+        .position(|line| line.contains("apt-get install -y '") && line.contains("rocdxg-roct_"))
         .expect("plan installs the package");
     assert!(
         check < install,
         "digest must be checked before the root install:\n{output}"
+    );
+}
+
+#[then("the driver plan installs only a package no other local user could have replaced")]
+async fn assert_driver_plan_stages_privately(world: &mut E2eWorld) {
+    // The package's maintainer scripts run as root. A fixed name in the shared,
+    // world-writable `/tmp` lets another local user pre-create the file, let
+    // the genuine download pass the digest check, and swap it before the
+    // install reads it. The file root installs has to sit in a directory only
+    // root can write, and be the very file the digest was checked against.
+    let output = world.cli_output.as_ref().expect("no driver plan output");
+    assert!(
+        !output.contains("/tmp/"),
+        "the plan stages the package in shared /tmp:\n{output}"
+    );
+    let lines: Vec<&str> = output.lines().map(str::trim).collect();
+    let install = lines
+        .iter()
+        .find(|line| line.contains("apt-get install -y '") && line.contains("rocdxg-roct_"))
+        .expect("plan installs the package");
+    let installed = install
+        .split('\'')
+        .nth(1)
+        .expect("installed path is single-quoted");
+    // Ruling out `/tmp` is not enough: `/dev/shm` and `/var/tmp` are
+    // world-writable too. Only root can create entries under `/var/cache`.
+    assert!(
+        installed.starts_with("/var/cache/") && !installed.contains("/../"),
+        "the package is not staged under a root-only system directory: {installed}\n{output}"
+    );
+    let staging_dir = installed
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .expect("installed path has a directory");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("install -d -m 0755 -o root -g root")
+                && line.contains(&format!("'{staging_dir}'"))),
+        "the install directory is not made root-only first:\n{output}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("mktemp -d")
+            && line.contains("curl ")
+            && line.ends_with(&format!("'{installed}'"))),
+        "the download is not staged through a private directory:\n{output}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("sha256sum -c -") && line.contains(&format!("'{installed}'"))),
+        "the digest is not checked on the file root installs:\n{output}"
     );
 }
 

@@ -95,6 +95,11 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # label-truncation fix in `cli_progress::assemble_status_line` — the
   # tarball scenario in `download_progress_pty.feature` is the regression
   # test for that.
+  # The fixture also switches the CLI's startup update check off. The planted
+  # runtime would otherwise make the check run first, before the install
+  # reaches its download: it fetches `uv` and a managed Python from the network
+  # and prints that progress on this terminal, and on a slow network it
+  # outlasts the 30s wait for the intermediate frame.
   # Linux-only: this scenario drives `rocm` under a real PTY, the same
   # suite-wide limitation `dash.feature`'s header comment documents
   # (portable-pty compiles on Windows via ConPTY, but that path isn't yet
@@ -130,14 +135,15 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # use and have no shell dependency of their own, so they now run on both
   # platforms too (#697).
   #
-  # rocm-cli's saved record of a ComfyUI it started is unreadable here. `stop`
-  # cannot read it either, so it must not block the reinstall; the reinstall
-  # says it could not tell.
+  # rocm-cli's saved record of a ComfyUI it started is unreadable here. It
+  # names no process, so `stop` cannot stop one either (it only sets the
+  # record aside, comfyui-20); the record must not block the reinstall, and
+  # the reinstall says it could not tell.
   @id:comfyui-reinstall-keeps-user-data
   Scenario: comfyui-05 - Reinstalling ComfyUI replaces its code and keeps the user's own files
     Given a ComfyUI install holding the user's models, workflows, images and custom nodes
     And a newer ComfyUI release is available to download
-    And rocm-cli's saved record of the ComfyUI it started cannot be read
+    And rocm-cli's saved record of the ComfyUI it started cannot be parsed
     When the user reinstalls ComfyUI
     Then the reinstall reports the user's folders as kept and they still hold the user's files
     And ComfyUI's code is the newer release
@@ -287,7 +293,12 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   #
   # The contract: after installing an optional app, the machine's ROCm runtime must
   # still be a ROCm runtime — its torch, torchvision and torchaudio versions are unchanged and
-  # no `nvidia-*` CUDA distributions appear in it. Since #298 the install exits 0,
+  # no `nvidia-*` CUDA distribution is ADDED to it. The runtime may already carry
+  # `nvidia-*` wheels before the install (the gfx942/gfx950 lanes hold 15, issue
+  # #1154), so the scenario records that baseline and compares against it instead of
+  # requiring none. The consequence is a gap on such a runtime: a CUDA torch whose
+  # `nvidia-*` dependencies are names the baseline already has adds none, so there the
+  # exact torch-stack version comparison is the check that catches it. Since #298 the install exits 0,
   # so the scenario also requires that. It is also the step that catches a revert
   # of #298 (the post-install GPU probe then bails and the install exits non-zero),
   # so do not relax it as a mere premise: a bail-out (no runtime, download failure)
@@ -322,9 +333,159 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   @id:comfyui-install-preserves-the-rocm-runtime @requires-gpu @nightly @requires-os:linux @requires-bare-metal
   Scenario: comfyui-14 - Installing ComfyUI does not replace the ROCm runtime with a CUDA one
     Given a machine with a managed ROCm runtime
-    And the runtime has torch and no CUDA packages
+    And the runtime has torch
     When the user installs ComfyUI without choosing a runtime
     Then the ComfyUI install succeeds
     And ComfyUI's dependencies were installed into the runtime
     And the runtime's torch stack is unchanged
     And no nvidia-* packages were added to the runtime
+
+  # With no runtime chosen, `rocm comfyui install` uses the one ready runtime,
+  # and it finds it the way `rocm serve` and `rocm engines install` do: it
+  # recovers the runtime `rocm setup` created first. A runtime whose registry
+  # entry was lost, but whose install tree still holds its own manifest and that
+  # setup names, therefore counts as the ready runtime, instead of the install
+  # refusing with "Install ROCm first" while setup has finished. The real run
+  # writes the lost registry entry back (comfyui-16); a `--dry-run` preview
+  # names the same runtime but leaves the registry as it found it, because it
+  # promises not to change files (this scenario). The preview prints the
+  # `--runtime-id` of the command it would run, which is how it shows the
+  # choice; comfyui-17 runs that command as printed. No GPU is needed: readiness
+  # is filesystem and manifest state.
+  @id:comfyui-install-finds-the-runtime-setup-created
+  Scenario: comfyui-15 - A ComfyUI install preview finds the runtime setup created without writing the registry
+    Given a ready ROCm runtime that setup created and the registry has forgotten
+    When the user previews a ComfyUI install without choosing a runtime
+    Then the preview selects that runtime
+    And the runtime registry still has no entry for it
+
+  # The real run of the same install: it uses the runtime setup created and
+  # writes its lost registry entry back, so the runtime it installed into is one
+  # `rocm runtimes list` shows afterwards. The ComfyUI checkout is already in
+  # place and asks for nothing beyond the torch stack the runtime provides, so
+  # the install needs no network and no package index.
+  @id:comfyui-install-restores-the-runtime-setup-created
+  Scenario: comfyui-16 - A ComfyUI install restores the registry entry of the runtime setup created
+    Given a ready ROCm runtime that setup created and the registry has forgotten
+    And a ComfyUI checkout that needs nothing beyond the runtime's torch stack
+    When the user installs ComfyUI without choosing a runtime
+    Then the install uses the runtime setup created
+    And the runtime registry has an entry for it again
+
+  # The preview's `install command:` line is how it shows the choice, so it has
+  # to be a command that works from the state the preview left, where the
+  # registry still has no entry for the runtime it named. Its `--runtime-id` is
+  # an explicit choice, which finds the runtime setup created the same way a
+  # missing choice does, instead of refusing with "Install ROCm first". Run as
+  # printed, the command installs into that runtime and writes the entry back.
+  @id:comfyui-install-preview-command-works-as-printed
+  Scenario: comfyui-17 - The install command a ComfyUI install preview prints works from the state the preview left
+    Given a ready ROCm runtime that setup created and the registry has forgotten
+    And a ComfyUI checkout that needs nothing beyond the runtime's torch stack
+    When the user previews a ComfyUI install without choosing a runtime
+    Then the runtime registry still has no entry for it
+    When the user runs the install command the preview printed
+    Then the install uses the runtime setup created
+    And the runtime registry has an entry for it again
+
+  # The same printed command, when the registry cannot take the entry back (a
+  # file stands where its directory should be, which stops an administrator as
+  # well; a read-only directory would not). The preview writes nothing, so it
+  # still succeeds and names the runtime. The real run finds that runtime the
+  # same way, fails to restore its entry, and says so, rather than answering
+  # "Install ROCm first" as if setup had left no runtime. The registry is left as
+  # it was. A read-only registry directory with other runtimes in it, the other
+  # way to reach this, is covered by a unit test: the suite can run as root, for
+  # whom a read-only directory is writable.
+  @id:comfyui-install-reports-a-registry-it-cannot-write
+  Scenario: comfyui-18 - The install command a ComfyUI install preview prints reports a registry that cannot take the runtime back
+    Given a ready ROCm runtime that setup created and the registry has forgotten
+    And a ComfyUI checkout that needs nothing beyond the runtime's torch stack
+    And the runtime registry cannot be written
+    When the user previews a ComfyUI install without choosing a runtime
+    Then the preview selects that runtime
+    When the user runs the install command the preview printed
+    Then the install is refused because the runtime's registry entry could not be restored
+    And the runtime registry is as it was
+
+  # With no runtime chosen, a setup folder whose runtime can no longer be used
+  # (here its interpreter is gone) is not a ready runtime and cannot change which
+  # runtimes are ready, so it does not stop an install that has exactly one ready
+  # runtime registered: the install uses that one, as a choice that names it
+  # does, and the unusable setup runtime is not written into the registry. Its
+  # own error is reported only when no registered runtime is ready (a unit
+  # test). No GPU is needed: readiness is filesystem and manifest state.
+  @id:comfyui-install-uses-the-ready-runtime-beside-an-unusable-setup-runtime
+  Scenario: comfyui-19 - A setup runtime that is no longer usable does not stop a ComfyUI install that has one ready runtime
+    Given a ready ROCm runtime in the registry
+    And a setup folder whose runtime is no longer usable
+    When the user previews a ComfyUI install without choosing a runtime
+    Then the preview selects the registered runtime
+    And the runtime registry holds only the registered runtime
+
+  # A truncated or empty record of the ComfyUI rocm-cli started used to make
+  # `status`, `logs` and `stop` fail outright, and nothing the CLI offered
+  # cleared it. `status` and the plain-words status answer now say the running
+  # state is unknown and name `rocm comfyui stop` as the next step, and `logs`
+  # still shows the run log `start` wrote beside the install's `source` folder
+  # under the runtime, which it used to miss once the record could not be
+  # parsed. The scenario runs that step as `status` printed it and proves what
+  # it promises: with nothing answering on ComfyUI's default address the record
+  # is moved aside to `running.json.unreadable`, no process is stopped (the
+  # record names none), and `status` afterwards no longer reports it. The
+  # default address is pointed at a free port so a ComfyUI the host runs
+  # itself cannot change the outcome. Unit tests pin the rest:
+  # `comfyui/process.rs` (stop over an empty record, a record that cannot be
+  # moved aside, and that no process is stopped) and `comfyui.rs` (status and
+  # the chat answer over an empty record, a read error that is not a parse
+  # error, and the atomic writes that stop `start` leaving a record cut short).
+  @id:comfyui-unreadable-run-record-keeps-status-logs-and-stop-working
+  Scenario: comfyui-20 - ComfyUI status, logs and stop keep working when rocm-cli's record of the ComfyUI it started cannot be parsed
+    Given ComfyUI is installed into a ROCm runtime rocm-cli manages
+    And a run log saved when rocm-cli started that ComfyUI
+    And rocm-cli's saved record of the ComfyUI it started cannot be parsed
+    And nothing answers on ComfyUI's default address
+    When the user checks ComfyUI status
+    Then status says it cannot tell whether the ComfyUI rocm-cli started is running
+    When the user asks in plain words for ComfyUI's status
+    Then the answer says it cannot tell whether ComfyUI is running and does not advise starting it
+    When the user reads the ComfyUI logs
+    Then the logs show that run log
+    When the user runs the stop that status advised
+    Then stop says it stopped nothing and set the unreadable record aside
+    And ComfyUI status no longer reports an unreadable record
+
+  # With something answering on ComfyUI's default address, rocm-cli cannot
+  # tell whether that is the ComfyUI its unreadable record was about, so
+  # `stop` keeps the record, says only that address was checked, and exits
+  # non-zero, telling the user to stop what answers there first or, if it is
+  # not that ComfyUI, to move the record aside by hand. The scenario takes the
+  # first way and proves the same stop then goes through; the unit test
+  # `stop_over_an_unreadable_record_keeps_it_while_something_answers` in
+  # `comfyui/process.rs` proves the second.
+  @id:comfyui-unreadable-run-record-kept-while-something-answers
+  Scenario: comfyui-21 - ComfyUI stop keeps an unreadable record while something answers on ComfyUI's default address
+    Given rocm-cli's saved record of the ComfyUI it started cannot be parsed
+    And something answers on ComfyUI's default address
+    When the user checks ComfyUI status
+    Then status says something answers there and advises stopping it before running stop again
+    When the user asks the assistant about ComfyUI while no assistant model is running
+    Then the assistant's summary says it cannot tell whether ComfyUI is running and why
+    When the user stops ComfyUI while its record cannot be parsed
+    Then stop fails, keeps the record and says to stop what answers there first
+    Given what answered on ComfyUI's default address has stopped
+    When the user stops ComfyUI while its record cannot be parsed
+    Then stop says it stopped nothing and set the unreadable record aside
+    And ComfyUI status no longer reports an unreadable record
+
+  # A ComfyUI that answers on the default address but that rocm-cli has no
+  # record of starting is running. Asked in chat with no assistant model
+  # running, rocm-cli answers from its own read-only `comfyui status` call and
+  # prints a deterministic "ROCm CLI summary"; that summary must say running,
+  # as the plain-words status answer does, not "not running". No model is
+  # involved: the chat falls back to the read-only tools.
+  @id:comfyui-assistant-summary-running-outside-rocm-cli
+  Scenario: comfyui-22 - The assistant's summary calls a ComfyUI rocm-cli did not start running
+    Given something answers on ComfyUI's default address
+    When the user asks the assistant about ComfyUI while no assistant model is running
+    Then the assistant's summary says ComfyUI is running but was not started by rocm-cli

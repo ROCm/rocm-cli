@@ -73,6 +73,7 @@ repository.
 | axum-core | 0.5.6 | MIT |
 | backtrace | 0.3.76 | MIT OR Apache-2.0 |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
+| base64 | 0.23.1 | MIT OR Apache-2.0 |
 | base64ct | 1.8.3 | Apache-2.0 OR MIT |
 | bit-set | 0.5.3 | MIT/Apache-2.0 |
 | bit-vec | 0.6.3 | MIT/Apache-2.0 |
@@ -92,7 +93,7 @@ repository.
 | bytes | 1.12.0 | MIT |
 | castaway | 0.2.4 | MIT |
 | cbc | 0.1.2 | MIT OR Apache-2.0 |
-| cc | 1.9.0 | MIT OR Apache-2.0 |
+| cc | 1.11.0 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.1.1 | MIT |
 | cfg_aliases | 0.2.1 | MIT |
@@ -149,9 +150,8 @@ repository.
 | derive_more-impl | 2.1.1 | MIT |
 | digest | 0.10.7 | MIT OR Apache-2.0 |
 | directories | 6.0.0 | MIT OR Apache-2.0 |
-| dirs | 6.0.0 | MIT OR Apache-2.0 |
+| dirs | 7.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
-| dispatch2 | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
 | displaydoc | 0.2.6 | MIT OR Apache-2.0 |
 | document-features | 0.2.12 | MIT OR Apache-2.0 |
 | downcast-rs | 1.2.1 | MIT/Apache-2.0 |
@@ -306,12 +306,8 @@ repository.
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
 | num_cpus | 1.17.0 | MIT OR Apache-2.0 |
 | num_threads | 0.1.7 | MIT OR Apache-2.0 |
-| objc2 | 0.6.4 | MIT |
 | objc2-core-foundation | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
-| objc2-encode | 4.1.0 | MIT |
-| objc2-foundation | 0.3.2 | MIT |
 | objc2-io-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
-| objc2-open-directory | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | object | 0.37.3 | Apache-2.0 OR MIT |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 |
@@ -355,7 +351,7 @@ repository.
 | powerfmt | 0.2.0 | MIT OR Apache-2.0 |
 | ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 |
 | proc-macro-crate | 3.5.0 | MIT OR Apache-2.0 |
-| proc-macro2 | 1.0.106 | MIT OR Apache-2.0 |
+| proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | proc-macro2-diagnostics | 0.10.1 | MIT/Apache-2.0 |
 | proptest | 1.12.0 | MIT OR Apache-2.0 |
 | quick-xml | 0.39.4 | MIT |
@@ -366,7 +362,7 @@ repository.
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | rand | 0.8.7 | MIT OR Apache-2.0 |
-| rand | 0.9.4 | MIT OR Apache-2.0 |
+| rand | 0.9.5 | MIT OR Apache-2.0 |
 | rand | 0.10.3 | MIT OR Apache-2.0 |
 | rand_chacha | 0.3.1 | MIT OR Apache-2.0 |
 | rand_chacha | 0.9.0 | MIT OR Apache-2.0 |
@@ -419,7 +415,7 @@ repository.
 | security-framework | 2.11.1 | MIT OR Apache-2.0 |
 | security-framework | 3.7.0 | MIT OR Apache-2.0 |
 | security-framework-sys | 2.17.0 | MIT OR Apache-2.0 |
-| self-replace | 1.5.0 | Apache-2.0 |
+| self-replace | 1.5.1 | Apache-2.0 |
 | semver | 1.0.28 | MIT OR Apache-2.0 |
 | serde | 1.0.229 | MIT OR Apache-2.0 |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 |
@@ -428,7 +424,7 @@ repository.
 | serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 |
 | serde_repr | 0.1.20 | MIT OR Apache-2.0 |
-| serde_spanned | 1.1.1 | MIT OR Apache-2.0 |
+| serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
 | serde_urlencoded | 0.7.1 | MIT/Apache-2.0 |
 | serde_with | 3.21.0 | MIT OR Apache-2.0 |
 | serde_with_macros | 3.21.0 | MIT OR Apache-2.0 |
@@ -462,14 +458,14 @@ repository.
 | subtle | 2.6.1 | BSD-3-Clause |
 | symlink | 0.1.0 | MIT/Apache-2.0 |
 | syn | 1.0.109 | MIT OR Apache-2.0 |
-| syn | 2.0.118 | MIT OR Apache-2.0 |
+| syn | 2.0.119 | MIT OR Apache-2.0 |
 | syn | 3.0.9 | MIT OR Apache-2.0 |
 | sync_wrapper | 1.0.2 | Apache-2.0 |
 | synstructure | 0.13.2 | MIT |
 | synthez | 0.4.0 | BlueOak-1.0.0 |
 | synthez-codegen | 0.4.0 | BlueOak-1.0.0 |
 | synthez-core | 0.4.0 | BlueOak-1.0.0 |
-| sysinfo | 0.39.6 | MIT |
+| sysinfo | 0.40.1 | MIT |
 | system-configuration | 0.7.0 | MIT OR Apache-2.0 |
 | system-configuration-sys | 0.6.0 | MIT OR Apache-2.0 |
 | tar | 0.4.46 | MIT OR Apache-2.0 |
@@ -491,16 +487,16 @@ repository.
 | tinystr | 0.8.3 | Unicode-3.0 |
 | tinyvec | 1.11.0 | Zlib OR Apache-2.0 OR MIT |
 | tinyvec_macros | 0.1.1 | MIT OR Apache-2.0 OR Zlib |
-| tokio | 1.53.3 | MIT |
+| tokio | 1.54.1 | MIT |
 | tokio-macros | 2.7.0 | MIT |
 | tokio-rustls | 0.26.4 | MIT OR Apache-2.0 |
 | tokio-tungstenite | 0.28.0 | MIT |
 | tokio-util | 0.7.20 | MIT |
-| toml | 1.1.6+spec-1.1.0 | MIT OR Apache-2.0 |
-| toml_datetime | 1.1.1+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml | 1.1.8+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_edit | 0.25.12+spec-1.1.0 | MIT OR Apache-2.0 |
-| toml_parser | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
-| toml_writer | 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_parser | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 |
 | tower | 0.5.3 | MIT |
 | tower-http | 0.6.11 | MIT |
 | tower-http | 0.7.1 | MIT |
@@ -519,7 +515,7 @@ repository.
 | tungstenite | 0.28.0 | MIT OR Apache-2.0 |
 | typed-builder | 0.23.2 | MIT OR Apache-2.0 |
 | typed-builder-macro | 0.23.2 | MIT OR Apache-2.0 |
-| typed-path | 0.12.3 | MIT OR Apache-2.0 |
+| typed-path | 0.13.0 | MIT OR Apache-2.0 |
 | typenum | 1.20.1 | MIT OR Apache-2.0 |
 | ucd-trie | 0.1.7 | MIT OR Apache-2.0 |
 | uds_windows | 1.2.1 | MIT |
@@ -529,7 +525,7 @@ repository.
 | unicode-linebreak | 0.1.5 | Apache-2.0 |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 |
 | unicode-truncate | 2.0.1 | MIT OR Apache-2.0 |
-| unicode-width | 0.2.2 | MIT OR Apache-2.0 |
+| unicode-width | 0.2.3 | MIT OR Apache-2.0 |
 | unicode-xid | 0.2.6 | MIT OR Apache-2.0 |
 | untrusted | 0.9.0 | ISC |
 | ureq | 2.12.1 | MIT OR Apache-2.0 |
@@ -540,7 +536,7 @@ repository.
 | uuid | 1.23.3 | Apache-2.0 OR MIT |
 | valuable | 0.1.1 | MIT |
 | version_check | 0.9.5 | MIT/Apache-2.0 |
-| vt100 | 0.16.2 | MIT |
+| vt100 | 0.18.1 | MIT |
 | vte | 0.15.0 | Apache-2.0 OR MIT |
 | vtparse | 0.6.2 | MIT |
 | walkdir | 2.5.0 | Unlicense/MIT |
@@ -623,7 +619,7 @@ repository.
 | zerotrie | 0.2.4 | Unicode-3.0 |
 | zerovec | 0.11.6 | Unicode-3.0 |
 | zerovec-derive | 0.11.3 | Unicode-3.0 |
-| zip | 9.0.5 | MIT |
+| zip | 9.3.0 | MIT |
 | zlib-rs | 0.6.7 | Zlib |
 | zmij | 1.0.21 | MIT |
 | zopfli | 0.8.3 | Apache-2.0 |
@@ -662,12 +658,20 @@ ROCm distribution. Two install formats are supported:
 - **Wheel format** — Python wheel packages (`rocm`, `torch`, `torchvision`,
   `torchaudio`) are resolved from AMD-hosted PyPI-compatible indexes and
   installed via `uv` into a managed virtual environment. Release channel wheels
-  are served from `https://repo.amd.com/rocm/whl-multi-arch`. Nightly channel
-  wheels are served from `https://rocm.nightlies.amd.com/whl-multi-arch`.
+  are served from `https://stable.repo.amd.com/rocm/whl-next`. Nightly channel
+  wheels are served from `https://nightly.repo.amd.com/rocm/whl-next`. An
+  earlier ROCm 7 release is served from the earlier stream,
+  `https://repo.amd.com/rocm/whl-multi-arch`, and a nightly built before
+  2026-08-23 from `https://rocm.nightlies.amd.com/whl-multi-arch`; the CLI reads
+  those only when the install pins such a build.
 - **Tarball format** — Prebuilt SDK tarballs are downloaded from AMD-hosted
   artifact storage. Release channel tarballs are served from
-  `https://repo.amd.com/rocm/tarball/`. Nightly tarballs are served from
-  `https://rocm.nightlies.amd.com/tarball/`. The metadata index files for
+  `https://stable.repo.amd.com/rocm/core/tarball/`. Nightly tarballs are served
+  from `https://nightly.repo.amd.com/rocm/core/tarball/`. The earlier streams,
+  `https://repo.amd.com/rocm/tarball/` and
+  `https://rocm.nightlies.amd.com/tarball/`, are read only when the install pins
+  a build that exists only there, and a tarball install can pin a version only
+  against the current catalogs. The metadata index files for
   tarball installs are optionally verified with an RSA/SHA-256 detached
   signature (controlled by `ROCM_CLI_METADATA_PUBLIC_KEY_PATH` /
   `ROCM_CLI_METADATA_PUBLIC_KEY_PEM`); the tarball binary itself is not
@@ -705,11 +709,18 @@ Lemonade embeddable archive from the official Lemonade SDK GitHub releases at
 to the rocm-cli managed data directory and is reused for subsequent
 `rocm engines start lemonade` invocations. This is a self-contained binary
 distribution; no Python packages are installed for Lemonade by rocm-cli.
-On Linux/WSL, `rocm engines install lemonade` may also query
-`https://api.github.com/repos/lemonade-sdk/llama.cpp/releases/latest` (an
-unauthenticated call) while aligning Lemonade's `llamacpp:rocm` backend to
-the active ROCm SDK version; see
+On Linux/WSL and Windows, `rocm engines install lemonade` may also list
+`https://api.github.com/repos/lemonade-sdk/llama.cpp/releases` (the 30 newest
+releases, one unauthenticated call, plus one more for the release at
+`.../releases/tags/<tag>` when Lemonade's pinned build is older than those 30)
+while aligning Lemonade's `llamacpp:rocm` backend to the active ROCm SDK
+version; see
 [Lemonade backend alignment on engine install](docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install).
+Lemonade itself then downloads the llama.cpp backend it installs from the
+`lemonade-sdk/llama.cpp` GitHub releases, and the ROCm runtime that backend
+runs on from AMD's ROCm package repository (as Python wheels into a virtual
+environment of Lemonade's own, or as a TheRock tarball); those downloads are
+Lemonade's, not rocm-cli's.
 
 ### Engine-Specific Python Dependencies
 
@@ -731,9 +742,9 @@ contributors and is part of the public source distribution.
 
 ### `scripts/` Directory
 
-The `scripts/` directory contains Python and shell scripts for local smoke
-testing, GPU integration tests, release packaging, and CI support. These are
-development tools, not shipped to end users.
+The `scripts/` directory contains Python and shell scripts for GPU integration
+tests, release packaging, and CI support. These are development tools, not
+shipped to end users. The local smoke test is `cargo xtask smoke`.
 
 ## Media Assets
 

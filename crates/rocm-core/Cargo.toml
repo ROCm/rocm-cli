@@ -14,6 +14,15 @@ workspace = true
 # Lets the E2E suite re-root the hardware probes under a simulated host; see
 # `src/hardware_root.rs`. Never enabled in a release build.
 e2e-test-hooks = []
+# Compiles test helpers so a dependent crate's tests can use them: the
+# `foreign_temp_probe` probe, `atomic_write::stage_owner_only_file_unpublished`
+# (the leftover a killed owner-only store leaves), the examine scenarios'
+# planted `lspci` lines (`rocm_core::examine::TEST_FIXTURE_LSPCI_LINE_*`) and,
+# on Windows, `owner_only_file::owner_only_dacl_mismatch` (reads a file's DACL
+# back), and `test_scratch::TestRoot`, the scratch directory tests create outside
+# the checkout. Enabled only from a `[dev-dependencies]` entry; never in a shipped
+# build.
+test-support = ["dep:tempfile"]
 
 [build-dependencies]
 cc = "1"
@@ -26,7 +35,7 @@ rand.workspace = true
 regex = "1"
 rsa.workspace = true
 # File identity (inode / Windows file index), so the lock-free JSONL readers in
-# `automation.rs` can tell when a store rotation renamed a file under them.
+# `jsonl_store.rs` can tell when a store rotation renamed a file under them.
 same-file = "1"
 serde.workspace = true
 serde_json.workspace = true
@@ -34,6 +43,8 @@ sha2.workspace = true
 sysinfo.workspace = true
 toml = "1.1"
 ureq = { version = "2.12", features = ["native-certs"] }
+# Only under `test-support`, for `test_scratch`; see the feature above.
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 # Property-based tests for the path comparison that decides whether a folder
@@ -45,14 +56,33 @@ ureq = { version = "2.12", features = ["native-certs"] }
 #
 # Also used by `disk_space`, for the same reason: its unit formatting, margin
 # arithmetic and mount selection are small total functions whose contracts are
-# easy to state over ALL inputs and awkward to cover with examples.
+# easy to state over ALL inputs and awkward to cover with examples. And by the
+# integration suites under `tests/` (download digest gate, signature
+# verification, model selection and readiness), whose generators aim at near
+# misses no example list enumerates.
 # Test-only, so it adds nothing to any shipped binary.
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Archive-extraction property tests (`src/archive_props.rs`) build hostile
 # archives byte-by-byte and judge the result on the filesystem.
 flate2 = "1"
+# The exit-code lint in `fix.rs` parses the source rather than pattern-matching
+# its text, so the spelling and layout of a literal do not matter to it (its doc
+# comment lists what it still cannot see). Test-only; already in the lockfile
+# through the derive macros.
+syn = { version = "3", features = ["full", "visit"] }
 tar = "0.4"
 tempfile = "3"
+# `report_trend` writes its own civil calendar so the shipped crate needs no date
+# library; a test checks it against this for every day from 2000 to 2100.
+chrono.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+# `Win32_System_LibraryLoader` is for `host_gpu/unified_memory.rs`, which loads
+# `dxgi.dll` by absolute System32 path to read the WDDM shared-memory budget.
+# There is no `Win32_Graphics_Dxgi` feature to use instead: windows-sys carries
+# no COM interfaces at all, so the three vtable slots that read are declared in
+# that module. `Win32_Security_Authorization` is for `owner_only_file`.
+# windows-sys features are additive and each one here is the only source of
+# some binding this crate calls, so dropping one does not trim the build, it
+# breaks it on Windows.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

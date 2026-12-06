@@ -2,15 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Shared fixtures for building a throwaway [`AppPaths`] under a per-test,
-//! per-process directory.
+//! Shared fixtures for building a throwaway [`AppPaths`] under a per-test
+//! [`TestRoot`], and for seeding the automation audit store that
+//! `automation.rs`'s tests drive. `jsonl_store.rs`'s tests use only the
+//! throwaway directory: the engine is generic, so they carry their own record.
 //!
 //! Used from every module split out of this crate's former `lib.rs` god file
-//! so the naming/uniqueness scheme for test artifact directories stays in one
-//! place rather than drifting across copies.
+//! so the fixtures stay in one place rather than drifting across copies; the
+//! directories themselves come from [`crate::test_scratch`].
 
-use crate::{AppPaths, ManagedServiceRecord, unix_time_millis};
-use std::path::PathBuf;
+pub(crate) use crate::test_scratch::TestRoot;
+use crate::{AppPaths, AuditEventRecord, ManagedServiceRecord, unix_time_millis};
+use anyhow::Result;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The volume serial number paired with the 64-bit file index: this
@@ -51,8 +56,8 @@ pub(crate) fn windows_file_identity(path: &std::path::Path) -> anyhow::Result<(u
     ))
 }
 
-pub(crate) fn temp_app_paths(name: &str) -> (PathBuf, AppPaths) {
-    let root = workspace_test_artifact_dir().join(format!("rocm-core-{name}-{}", unique_suffix()));
+pub(crate) fn temp_app_paths(name: &str) -> (TestRoot, AppPaths) {
+    let root = TestRoot::new(&format!("rocm-core-{name}"));
     let paths = AppPaths {
         config_dir: root.join("config"),
         data_dir: root.join("data"),
@@ -66,9 +71,8 @@ pub(crate) fn temp_app_paths(name: &str) -> (PathBuf, AppPaths) {
 /// The pid separates processes and the timestamp keeps names readable across
 /// runs, but neither separates two tests in one process: `cargo test` runs
 /// them on parallel threads, and two that start in the same millisecond with
-/// the same label got the same root, so one test's cleanup deleted the other's
-/// files. The counter is per-process and monotonic, so no two calls here can
-/// agree.
+/// the same label got the same name. The counter is per-process and
+/// monotonic, so no two calls here can agree.
 pub(crate) fn unique_suffix() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
@@ -77,15 +81,6 @@ pub(crate) fn unique_suffix() -> String {
         unix_time_millis(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-pub(crate) fn workspace_test_artifact_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(".rocm-work")
-        .join("tests")
-        .join("core")
 }
 
 pub(crate) fn probe_test_record(port: u16) -> ManagedServiceRecord {
@@ -118,10 +113,12 @@ pub(crate) fn probe_test_record(port: u16) -> ManagedServiceRecord {
 /// helpers: a run of calls made one after another can let the clock tick
 /// between them and pass by luck, while threads released together all read the
 /// same millisecond, so a root keyed on pid and time alone repeats.
-pub(crate) fn assert_each_call_gets_its_own_root(make_root: impl Fn() -> PathBuf + Sync) {
+pub(crate) fn assert_each_call_gets_its_own_root<R: AsRef<Path> + Send>(
+    make_root: impl Fn() -> R + Sync,
+) {
     const CALLERS: usize = 16;
     let start = std::sync::Barrier::new(CALLERS);
-    let roots: Vec<PathBuf> = std::thread::scope(|scope| {
+    let roots: Vec<R> = std::thread::scope(|scope| {
         let callers: Vec<_> = (0..CALLERS)
             .map(|_| {
                 scope.spawn(|| {
@@ -135,15 +132,66 @@ pub(crate) fn assert_each_call_gets_its_own_root(make_root: impl Fn() -> PathBuf
             .map(|caller| caller.join().expect("a caller panicked"))
             .collect()
     });
+    let distinct = roots
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     for root in &roots {
         let _ = std::fs::remove_dir_all(root);
     }
-    let distinct: std::collections::HashSet<_> = roots.iter().collect();
     assert_eq!(
-        distinct.len(),
-        CALLERS,
+        distinct, CALLERS,
         "two calls with one label must not share a root"
     );
+}
+
+pub(crate) fn audit_record(tag: &str) -> AuditEventRecord {
+    AuditEventRecord {
+        at_unix_ms: 1,
+        source: "test".to_owned(),
+        category: "concurrency".to_owned(),
+        actor: "writer".to_owned(),
+        level: "info".to_owned(),
+        action: "append".to_owned(),
+        message: tag.to_owned(),
+        watcher_id: None,
+        service_id: None,
+    }
+}
+
+/// Write `contents` as the audit store, creating its directory.
+pub(crate) fn seed_audit_store(paths: &AppPaths, contents: &str) -> Result<()> {
+    paths.ensure()?;
+    fs::write(paths.audit_events_path(), contents)?;
+    Ok(())
+}
+
+pub(crate) fn audit_line(tag: &str) -> String {
+    serde_json::to_string(&audit_record(tag)).expect("serialize audit record")
+}
+
+pub(crate) fn audit_messages(records: &[AuditEventRecord]) -> Vec<&str> {
+    records.iter().map(|r| r.message.as_str()).collect()
+}
+
+// The case-count rule for property tests that set their own count, shared with
+// `rocm`, the integration tests and the Lemonade engine rather than copied.
+#[path = "../tests/common/proptest_cases.rs"]
+mod proptest_cases;
+pub(crate) use proptest_cases::proptest_cases;
+
+/// The temp name the retired `write_atomic` picked for `destination` at
+/// `millis`: the full file name plus `.tmp-<millis>-<pid>`, with this
+/// process's pid. Unlike the names `atomic_write` picks, it was fixed by the
+/// clock and the pid alone, so a test can occupy it ahead of time.
+pub(crate) fn retired_temp_path(destination: &std::path::Path, millis: u128) -> PathBuf {
+    let mut name = destination
+        .file_name()
+        .expect("a destination has a file name")
+        .to_os_string();
+    name.push(format!(".tmp-{millis}-{}", std::process::id()));
+    destination.with_file_name(name)
 }
 
 #[cfg(test)]

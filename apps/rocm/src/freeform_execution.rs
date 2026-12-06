@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The freeform natural-language planner's plan-*execution*/consent cluster
-//! (ROCMAI-726, a Phase 6e, ROCMAI-87 follow-up).
+//! The freeform natural-language planner's plan-*execution*/consent cluster,
+//! the half that `freeform_planner.rs` left behind.
 //!
 //! Mechanically relocated from `main.rs` with no behavior change — `main.rs`'s
 //! `execute_freeform_next_action()` call sites stay byte-identical
@@ -18,7 +18,7 @@
 //! to execute.
 //!
 //! This is the other half of the freeform-planner cluster that
-//! `freeform_planner.rs` (Phase 6e, ROCMAI-87) deliberately left behind: that
+//! `freeform_planner.rs` deliberately left behind: that
 //! module builds a plan; this one reads/acts on its `FreeformPlanAction`
 //! internals, grants it the consent the outer `--yes` already carries, and
 //! computes planner-specific output text — a dispatch-adjacent concern
@@ -222,7 +222,9 @@ mod tests {
 
         assert!(action.has_placeholders);
         assert!(error.contains("placeholder values"));
-        assert!(error.contains("rocm serve <model>"));
+        // Quoted: `<` and `>` are redirects, so an unquoted placeholder would
+        // read as a redirect rather than as the value the operator must supply.
+        assert!(error.contains("rocm serve '<model>'"), "{error}");
     }
 
     #[test]
@@ -279,7 +281,7 @@ mod tests {
         assert_eq!(
             freeform_planner::format_structured_tool_call("rocm", &action.args),
             "rocm install sdk --channel nightly --format wheel --prefix \
-             D:\\ROCm\\therock_venvs --approve-replacing-active-default"
+             'D:\\ROCm\\therock_venvs' --approve-replacing-active-default"
         );
         // The narrow flag, never `--yes`: this surface has no terminal promise to
         // make about a sudo password prompt for system packages.

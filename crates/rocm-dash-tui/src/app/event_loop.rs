@@ -6,8 +6,9 @@
 //! `event_loop`, plus the frame gate and registry-probe seeding they use. Split
 //! out of `app/mod.rs` to keep the core reducer focused; terminal restoration,
 //! the shutdown latch and the termination-signal watcher live in
-//! `app/terminal.rs`, the focused-host policy in `app/focus.rs` and the
-//! Updates-tile check in `app/update_check.rs`.
+//! `app/terminal.rs`, the focused-host policy in `app/focus.rs`, the
+//! Updates-tile check in `app/update_check.rs` and the live chat backend (its
+//! startup and the edges that rebuild or call it) in `app/chat_runtime.rs`.
 
 use std::io;
 use std::sync::atomic::AtomicBool;
@@ -26,13 +27,12 @@ use tokio::time::interval;
 use crate::client::{self, ClientMsg};
 use crate::ui;
 
+use super::AppState;
 use super::actions::{
     apply_action, console_scroll_delta, handle_key, is_actionable_key, run_approved,
 };
-use super::chat::{
-    self, StartupChatOutcome, build_chat_agent, build_local_agent, detect_local_chat,
-    discover_configured_chat_model, persist_chat_endpoint, startup_chat_outcome,
-};
+use super::chat::{detect_local_chat, persist_chat_endpoint};
+use super::chat_runtime::ChatRuntime;
 use super::focus::{apply_startup_focus, focused_close_key_blocked, should_skip_daemon};
 use super::scrollbar::resolve_mouse;
 use super::summary::{parse_plan_result, summarize_slash_tool};
@@ -40,12 +40,8 @@ use super::terminal::{
     SHUTTING_DOWN, exit_on_ctrl_c, is_ctrl_c, lock_terminal_writer, restore_after_session,
     restore_terminal, shutdown_claimed_on, spawn_termination_watcher,
 };
-use super::types::{
-    ChatKeyCtx, ChatProvider, ChatTurn, ConnState, Focus, NO_CHAT_BACKEND_MSG, PaneFocus,
-    ReplayState, ResolvedArgs,
-};
+use super::types::{ChatKeyCtx, ConnState, Focus, PaneFocus, ReplayState, ResolvedArgs};
 use super::update_check::refresh_update_status;
-use super::{AppState, ProviderSwitch};
 
 type Tui = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -69,6 +65,62 @@ fn seed_registry_probe_and_hosting(
 ) {
     state.managed_registry_probe = managed_registry_probe;
     state.launcher_hosted = launcher_hosted;
+}
+
+/// Whether the dashboard polls the managed-service registry for its instance
+/// list. Only Windows has no daemon to send instances; a focused host draws no
+/// instance list, and `--demo`/`--replay` (`replay`) must never show this
+/// host's real services. `windows` is a parameter rather than a `cfg!` so the
+/// gate itself is unit-tested on every platform.
+const fn polls_managed_registry(focus: Option<Focus>, replay: bool, windows: bool) -> bool {
+    windows && !replay && !should_skip_daemon(focus)
+}
+
+/// Logged when a registry read panics under `spawn_blocking`. Named so the
+/// test asserting the warning fires cannot pass against a message that was
+/// silently reworded or downgraded below WARN.
+const MANAGED_REGISTRY_PROBE_PANIC: &str =
+    "managed-service registry probe panicked; instance list not updated this poll";
+
+/// Read the managed-service registry every `period` and post the live
+/// services as `ClientMsg::ManagedInstances`. The probe does a blocking disk
+/// read, so it runs under `spawn_blocking` rather than on the event loop — a
+/// slow or antivirus-scanned services directory then delays only the next
+/// poll, never a frame. The first poll is immediate, so a running service is
+/// listed as soon as the dashboard opens. Ends when the receiver is dropped.
+fn spawn_managed_registry_poller(
+    probe: crate::registry_probe::SharedManagedRegistryProbe,
+    tx: mpsc::UnboundedSender<ClientMsg>,
+    period: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = interval(period);
+        // A slow read must not queue a burst of catch-up polls behind it.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let probe = probe.clone();
+            let snapshot = match tokio::task::spawn_blocking(move || probe.snapshot()).await {
+                Ok(snapshot) => snapshot,
+                Err(e) => {
+                    // The probe panicked; keep polling rather than freezing the
+                    // list — but say so. A probe that panics every tick would
+                    // otherwise leave the instance list silently empty for the
+                    // whole session with nothing in the log to explain it.
+                    // Same shape as `client.rs`'s per-tick Windows
+                    // perf-counter failure.
+                    tracing::warn!(error = %e, "{MANAGED_REGISTRY_PROBE_PANIC}");
+                    continue;
+                }
+            };
+            if tx
+                .send(ClientMsg::ManagedInstances(snapshot.instances))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
 }
 
 pub async fn run(args: ResolvedArgs) -> color_eyre::Result<()> {
@@ -221,6 +273,9 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
     state.active_tab = args.initial_tab;
     // Serve-wizard recipe picker source (Phase 3 Wave 1), adapted by the bin.
     state.model_recipes = args.model_recipes.clone();
+    // Which engines this host has no adapter for, decided by the bin from the
+    // platform gate `rocm serve` enforces.
+    state.unavailable_engines = args.unavailable_engines.clone();
     // Runtime manager source (Phase 3 Wave 2), adapted by the bin.
     state.runtimes = args.runtimes.clone();
     // Automations manager source (Phase 3 Wave 3), adapted by the bin.
@@ -238,6 +293,8 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
         args.managed_registry_probe.clone(),
         args.launcher_hosted,
     );
+    // Managed Lemonade install inventory, captured by the bin at launch.
+    state.lemonade_managed_installed = args.lemonade_managed_installed;
     // Focused host: open exactly the overlay for the requested flow (Examine
     // also auto-runs its read-only job). `Focus::Setup` opens the onboarding
     // overlay — the same wizard `rocm bootstrap setup` routes to.
@@ -247,181 +304,13 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
     // Both `--demo` (a generated session replayed) and `--replay <file>` present
     // non-live data, so mark the session simulated for the honesty chrome.
     state.simulated = state.replay.is_some();
+    if polls_managed_registry(args.focus, state.simulated, cfg!(windows))
+        && let Some(probe) = args.managed_registry_probe.clone()
+    {
+        spawn_managed_registry_poller(probe, chat_tx.clone(), Duration::from_secs(1));
+    }
 
-    // Resolve the chat backend. `--chat-mock` short-circuits detection with a
-    // deterministic offline MockAgentClient (no live LLM, no network); otherwise
-    // we auto-detect the endpoint (the std-TCP probe runs once on a blocking
-    // thread before the first frame) and build the Rig backend.
-    let mut agent: Option<std::sync::Arc<dyn crate::agent::AgentClient>> = if should_skip_daemon(
-        args.focus,
-    ) {
-        // Focused host: Setup/Serve/Diagnose never chat. Skip endpoint detection
-        // and backend construction entirely — no probe, no network, no OAuth
-        // default. `chat_llm` stays `None` and the Chat tab is never drawn here.
-        None
-    } else if args.chat_mock {
-        state.set_chat_config(
-            Some(crate::llm::LlmConfig {
-                base_url: "mock://offline-demo".to_string(),
-                model: "mock-agent".to_string(),
-                api_key: None,
-                auth_header: None,
-            }),
-            true,
-        );
-        Some(std::sync::Arc::new(
-            crate::agent::MockAgentClient::with_tool_call_and_approval_trigger(
-                "GPU-2 is running hot: 87% util, 71°C, drawing 250 W (90 GB/192 GB VRAM).",
-                "gpu_status",
-                "install the sdk",
-                crate::tool_exec::ApprovalIntent {
-                    title: "Install TheRock ROCm SDK?".to_string(),
-                    body: vec![
-                        "install_sdk --channel release --format wheel --prefix ~/rocm-sdk"
-                            .to_string(),
-                    ],
-                    name: "install_sdk".to_string(),
-                    arguments: serde_json::json!({
-                        "channel": "release",
-                        "format": "wheel",
-                        "prefix": "~/rocm-sdk",
-                    }),
-                },
-                chat_tx.clone(),
-            ),
-        ) as std::sync::Arc<dyn crate::agent::AgentClient>)
-    } else {
-        // An endpoint we launched ourselves (managed-services registry) takes
-        // priority over the well-known default port — this is how a tool-launched
-        // engine on a non-default port (e.g. vLLM on :11435) is found. It does
-        // NOT override an explicitly configured `chat_url`/env URL, so config
-        // precedence is preserved (we only consult the registry when neither is
-        // set, i.e. where the well-known default would otherwise be probed).
-        // When neither an explicit URL (CLI/config) nor an env URL is set, run
-        // the SAME full local-engine detection the manual 'd' path uses:
-        // registry-first (an engine we launched ourselves, on whatever port it
-        // bound), then a probe of the well-known Lemonade/vLLM/rocm-serve
-        // ports (parallelized — see `llm::detect_local_endpoint` — so a cold
-        // start with no server doesn't pay 3x the probe timeout), plus a
-        // best-effort served-model fetch. This is what lets a local server win
-        // over the ChatGPT cloud default at startup instead of only the single
-        // well-known :8000 port that a bare `resolve_llm_config` probe covers.
-        //
-        // NOTE: unmerged PR #97 also touches this branch (model discovery when
-        // `chat_model` is None, inside `resolve_llm_config`'s own fallback
-        // path) — this change is conflict-minimal by leaving the
-        // `resolve_llm_config` call below untouched.
-        //
-        // Gate on `chat_api_key.is_none()` too: local detection returns a
-        // keyless `detected_llm_config` (api_key/auth_header forced to None),
-        // so firing it when the user configured a key would SILENTLY DROP that
-        // key and 401 at request time. A configured key means "use my
-        // configured backend", so skip the swap and let `resolve_llm_config`
-        // carry the key through its normal precedence.
-        let detection_ran = chat::should_detect_local_chat(
-            args.chat_url.as_deref(),
-            args.chat_env_url.as_deref(),
-            args.chat_api_key.as_deref(),
-        );
-        let detected = if detection_ran {
-            detect_local_chat(state.tool_executor.clone()).await
-        } else {
-            None
-        };
-        let probe_target = args
-            .chat_url
-            .clone()
-            .or_else(|| args.chat_env_url.clone())
-            .unwrap_or_else(|| crate::llm::DEFAULT_CHAT_BASE_URL.to_string());
-        // A detected endpoint (managed or probed) is already verified. When
-        // detection ran and found nothing it already probed the well-known
-        // vLLM :8000 port (== `DEFAULT_CHAT_BASE_URL`), so re-probing the same
-        // fallback target here is redundant and just burns another probe
-        // timeout on a cold start — treat that as unreachable directly.
-        // Otherwise (an explicit URL/env/key path) TCP-probe the target.
-        let startup_outcome = startup_chat_outcome(detection_ran, detected.is_some());
-        let probe_ok = match startup_outcome {
-            StartupChatOutcome::Local => true,
-            StartupChatOutcome::OAuth => false,
-            StartupChatOutcome::Configured => tokio::task::spawn_blocking(move || {
-                crate::llm::probe_endpoint(&probe_target, crate::llm::PROBE_TIMEOUT)
-            })
-            .await
-            .unwrap_or(false),
-        };
-        let llm = detected.or_else(|| {
-            crate::llm::resolve_llm_config(
-                args.chat_url.as_deref(),
-                args.chat_model.as_deref(),
-                None,
-                None,
-                args.chat_api_key.as_deref(),
-                args.chat_env_url.as_deref(),
-                args.chat_auth_header.as_deref(),
-                probe_ok,
-            )
-        });
-        // PR #97 port onto PR #100's startup flow: a *configured* URL (CLI/env)
-        // with no explicit model resolves to the `local-model` placeholder,
-        // which 404s on servers that register the model under its real id. Only
-        // the `Configured` outcome needs this — the `Local` outcome already
-        // carries a `/v1/models`-discovered model from `detect_local_chat`, and
-        // `OAuth` has no config. Discovery is gated inside the helper on
-        // `probe_ok` (an unreachable endpoint is never probed nor replaced) and
-        // on the absence of an explicit model (config precedence wins).
-        let llm = match llm {
-            Some(cfg) if startup_outcome == StartupChatOutcome::Configured => Some(
-                discover_configured_chat_model(cfg, args.chat_model.as_deref(), probe_ok).await,
-            ),
-            other => other,
-        };
-        state.set_chat_config(llm, args.chat_auto_consent);
-        // No reachable local endpoint AND no key/url configured → the no-key
-        // ChatGPT OAuth default (device-code login surfaced in the chat tab).
-        // This restores the no-key login the vendored Codex path provided; it
-        // takes NO api_key (env-only invariant untouched — OAuth, not a key).
-        let no_key_no_endpoint = startup_outcome == StartupChatOutcome::OAuth;
-        if no_key_no_endpoint {
-            let oauth_tx = chat_tx.clone();
-            crate::agent::ChatGptAgentClient::new(
-                args.chat_model.clone(),
-                args.inference_params(),
-                move |url, code| {
-                    let _ = oauth_tx.send(ClientMsg::ChatReply {
-                        text: format!(
-                            "To enable chat, sign in to ChatGPT: open {url} and enter the code {code}"
-                        ),
-                    });
-                },
-                state.tool_executor.clone(),
-                Some(chat_tx.clone()),
-            )
-            .ok()
-            .map(|c| c.with_preamble(args.chat_system_prompt.clone()))
-            .map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn crate::agent::AgentClient>)
-        } else {
-            // A build failure leaves `agent` None; a submit surfaces an error turn.
-            match &state.chat_llm {
-                Some(cfg) => build_local_agent(
-                    cfg.clone(),
-                    args.inference_params(),
-                    state.tool_executor.clone(),
-                    chat_tx.clone(),
-                    args.chat_system_prompt.clone(),
-                )
-                .ok(),
-                None => None,
-            }
-        }
-    };
-
-    // Snapshot the auto-detected local backend so `/provider local` can restore
-    // it after a switch to a remote provider. Without this, switching to OpenAI
-    // and back to local would leave `agent` pointing at the OpenAI backend
-    // (silent wrong-backend bug) — `build_chat_agent(Local)` returns None by
-    // design (Local is the inline-built backend), so the caller must restore the
-    // saved clone here. `Option<Arc<…>>` clone is a cheap Arc refcount bump.
-    let mut local_agent = agent.clone();
+    let mut chat = ChatRuntime::start(&mut state, args, &chat_tx).await;
 
     loop {
         draw_frame_unless_shutting_down(terminal, &mut state, args.focus, &SHUTTING_DOWN)?;
@@ -442,7 +331,7 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                 match maybe_msg {
                     Some(ClientMsg::Connecting) => state.conn = ConnState::Connecting,
                     Some(ClientMsg::Connected { host, daemon_version }) => {
-                        state.conn = ConnState::Connected { host, version: daemon_version };
+                        state.on_connected(host, daemon_version);
                     }
                     Some(ClientMsg::Disconnected { reason }) => {
                         state.conn = ConnState::Disconnected { reason };
@@ -450,6 +339,7 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                     }
                     Some(ClientMsg::Event(ev)) => state.apply_event(*ev),
                     Some(ClientMsg::HostGpuSnapshot(snap)) => state.push_host_gpu_snapshot(*snap),
+                    Some(ClientMsg::ManagedInstances(live)) => state.set_managed_instances(live),
                     Some(ClientMsg::ReplaySeek) => state.reset_for_seek(),
                     Some(ClientMsg::ReplayPosition { elapsed_s, total_s }) => {
                         if let Some(r) = state.replay.as_mut() {
@@ -616,7 +506,9 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                     // swallow the console close keys (`q`, running-`Esc`) so the
                     // overlay is never nulled mid-job — which would trip the
                     // focused exit gate and tear the runtime down, killing the
-                    // child via kill_on_drop. `Ctrl+C` (cancel) and the scroll
+                    // child via kill_on_drop (except the serve launch console,
+                    // whose own confirmation modal gates leaving; see
+                    // `focused_close_key_blocked`). `Ctrl+C` (cancel) and the scroll
                     // keys above still flow, so the user can always stop a job;
                     // once it is terminal, `q`/`Esc` exit normally. Routed BEFORE
                     // the per-manager arms so the manager can't close first.
@@ -883,132 +775,11 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
             }
         }
 
-        // Drain a `/provider` switch (Phase 8). Rebuild the live `agent` for the
-        // newly-selected backend. `Local` reuses whatever the inline launch path
-        // built (it owns the auto-detect probe). `Openai`/`Anthropic` are built
-        // from `ResolvedArgs` keys (in-process seam, never argv). A build failure
-        // (e.g. missing key) leaves `agent` unchanged and surfaces an actionable
-        // error turn. Construction only — no network until the next submit.
-        if let Some(ProviderSwitch { previous, target }) = state.provider_switch.take() {
-            match target {
-                ChatProvider::Local => {
-                    // Restore the auto-detected local backend saved before the
-                    // event loop. `build_chat_agent(Local)` returns None by
-                    // design, so the restore must happen here — otherwise a prior
-                    // `/provider openai` would leave requests routed to OpenAI.
-                    agent = local_agent.clone();
-                    state
-                        .chat
-                        .push(ChatTurn::system("switched to local".to_string()));
-                }
-                ChatProvider::Openai | ChatProvider::Anthropic => {
-                    if let Some(new_agent) =
-                        build_chat_agent(target, args, state.tool_executor.clone(), chat_tx.clone())
-                    {
-                        agent = Some(new_agent);
-                        state
-                            .chat
-                            .push(ChatTurn::system(format!("switched to {}", target.label())));
-                    } else {
-                        // Revert the optimistic `active_provider` set by the slash
-                        // handler back to the provider active BEFORE the switch
-                        // attempt — not unconditionally Local — so the displayed
-                        // provider stays honest (e.g. a failed openai→anthropic
-                        // switch stays on openai). `agent` is never reassigned on a
-                        // failed build, so it already matches `previous`; the two
-                        // stay consistent (no stale-remote routing under a wrong
-                        // label).
-                        state.active_provider = previous;
-                        let hint = if target == ChatProvider::Anthropic {
-                            "anthropic requires ANTHROPIC_API_KEY in env or secure store"
-                        } else {
-                            "openai requires OPENAI_API_KEY in the environment"
-                        };
-                        state.chat.push(ChatTurn::error(format!(
-                            "could not switch to {}: {hint}",
-                            target.label()
-                        )));
-                    }
-                }
-            }
-        }
-
-        // Drain the endpoint-rebuild edge (Phase 8 sibling). An accepted
-        // detected-local offer must re-point the LIVE `agent` — and the
-        // `/provider local` restore snapshot — at the new local backend.
-        // `accept_detect_offer` swaps `chat_llm` to the auth-free local config
-        // but stays I/O-free, so without this the stale startup agent keeps
-        // routing chat to the cloud gateway (wrong-backend 401 bug). The edge
-        // carries the provider active BEFORE the optimistic switch to `Local`;
-        // on failure we revert `active_provider` to it (mirrors the
-        // `provider_switch` drain) so the tab never shows `Local` while `agent`
-        // still points elsewhere. Construction only — no network until submit.
-        if let Some(previous) = state.chat_endpoint_rebuild.take() {
-            // `revert` restores the optimistic switch and surfaces an actionable
-            // error turn so the tab does not sit on `Local` with the old agent.
-            let revert = |state: &mut AppState, msg: String| {
-                state.active_provider = previous;
-                state.chat.push(ChatTurn::error(msg));
-            };
-            match state.chat_llm.clone() {
-                Some(cfg) => {
-                    match build_local_agent(
-                        cfg,
-                        args.inference_params(),
-                        state.tool_executor.clone(),
-                        chat_tx.clone(),
-                        args.chat_system_prompt.clone(),
-                    ) {
-                        Ok(arc) => {
-                            agent = Some(arc.clone());
-                            // Refresh the restore snapshot so a later `/provider
-                            // local` restores THIS accepted backend, not the
-                            // stale startup one.
-                            local_agent = Some(arc);
-                            state
-                                .chat
-                                .push(ChatTurn::system("switched to local".to_string()));
-                        }
-                        Err(e) => revert(
-                            &mut state,
-                            format!("could not switch to the detected local endpoint: {e}"),
-                        ),
-                    }
-                }
-                // Edge raised but `chat_llm` is None (shouldn't happen after a
-                // real accept, but don't leave the tab stuck on `Local` with the
-                // old agent and no feedback).
-                None => revert(
-                    &mut state,
-                    "could not switch to the detected local endpoint: no endpoint configured"
-                        .to_string(),
-                ),
-            }
-        }
-
-        // Spawn the agent round-trip on the submit edge — keeps `apply_action`
-        // I/O-free. `chat_dispatch` is raised once by `submit_chat`; consume it
-        // so the in-flight request is spawned exactly once (not every tick).
-        if state.chat_dispatch {
-            state.chat_dispatch = false;
-            match agent.clone() {
-                Some(agent) => {
-                    let history = state.chat.clone();
-                    let snapshot = state.state_snapshot();
-                    let reply_tx = chat_tx.clone();
-                    tokio::spawn(async move {
-                        let msg = match agent.complete(&history, snapshot).await {
-                            Ok(text) => ClientMsg::ChatReply { text },
-                            Err(e) => ClientMsg::ChatError {
-                                message: e.to_string(),
-                            },
-                        };
-                        let _ = reply_tx.send(msg);
-                    });
-                }
-                None => state.on_chat_error(NO_CHAT_BACKEND_MSG.to_string()),
-            }
-        }
+        // The chat backend's one-shot edges: a `/provider` switch, an accepted
+        // detected-local endpoint, and the submit that spawns the agent round-trip.
+        chat.drain_provider_switch(&mut state, args, &chat_tx);
+        chat.drain_endpoint_rebuild(&mut state, args, &chat_tx);
+        chat.drain_dispatch(&mut state, &chat_tx);
 
         // Run the local-engine probe + `/v1/models` query on the detect edge,
         // off the reducer. Raised once by `request_detect`; result returns via
@@ -1276,6 +1047,7 @@ mod tests {
             std::sync::Arc::new(StaticManagedRegistrySnapshot(ManagedRegistrySnapshot {
                 has_live_service: true,
                 managed_ids: std::iter::once("svc-a".to_string()).collect(),
+                ..Default::default()
             }));
         seed_registry_probe_and_hosting(&mut s, Some(probe.clone()), true);
 
@@ -1286,5 +1058,267 @@ mod tests {
                 .map(|p| std::sync::Arc::ptr_eq(p, &probe)),
             Some(true)
         );
+    }
+
+    #[test]
+    fn polls_managed_registry_state_matrix() {
+        // The only caller is `event_loop`, which only the Linux e2e lane
+        // drives, and the Windows arm is the one that matters. `windows` is
+        // injected so every row runs on every platform's CI job.
+        assert!(
+            polls_managed_registry(None, false, true),
+            "Windows dashboard polls"
+        );
+        assert!(
+            !polls_managed_registry(None, false, false),
+            "Linux has a daemon"
+        );
+        assert!(
+            !polls_managed_registry(None, true, true),
+            "--demo/--replay must not show this host's real services"
+        );
+        for focus in [Focus::Setup, Focus::Serve, Focus::Examine] {
+            assert!(
+                !polls_managed_registry(Some(focus), false, true),
+                "a focused host draws no instance list: {focus:?}"
+            );
+        }
+    }
+
+    fn probe_with(
+        ids: &[&str],
+    ) -> (
+        crate::registry_probe::SharedManagedRegistryProbe,
+        Vec<rocm_dash_core::metrics::Instance>,
+    ) {
+        use crate::registry_probe::{ManagedRegistrySnapshot, StaticManagedRegistrySnapshot};
+        let instances: Vec<_> = ids
+            .iter()
+            .map(|id| rocm_dash_core::metrics::Instance {
+                container_id: (*id).to_string(),
+                status: rocm_dash_core::metrics::InstanceStatus::Ready,
+                port: Some(11_400),
+                ..Default::default()
+            })
+            .collect();
+        let probe = std::sync::Arc::new(StaticManagedRegistrySnapshot(ManagedRegistrySnapshot {
+            instances: instances.clone(),
+            ..Default::default()
+        }));
+        (probe, instances)
+    }
+
+    #[tokio::test]
+    async fn managed_registry_poller_posts_the_registry_list_immediately_and_repeatedly() {
+        // The first poll must not wait a full period: a service already
+        // running when the dashboard opens is listed at once, not after
+        // "Nothing running" has been on screen for a second.
+        //
+        // The period is deliberately much longer than the first read's deadline
+        // (1s vs 250ms), because the deadline only discriminates if one period
+        // does not fit inside it: with a period as short as the bound, a poller
+        // that slept a full period before its first read would clear it anyway
+        // and the test would pass on the very bug it exists to catch.
+        const PERIOD: Duration = Duration::from_secs(1);
+        const FIRST_READ_DEADLINE: Duration = Duration::from_millis(250);
+
+        let (probe, expected) = probe_with(&["svc-a"]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = spawn_managed_registry_poller(probe, tx, PERIOD);
+
+        // Poll 0 is the immediate one and gets the tight bound; poll 1 only has
+        // to prove the loop repeats, so it is allowed a full period plus slack.
+        for poll in 0..2 {
+            let deadline = if poll == 0 {
+                FIRST_READ_DEADLINE
+            } else {
+                PERIOD + FIRST_READ_DEADLINE
+            };
+            let msg = tokio::time::timeout(deadline, rx.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("poll {poll} did not arrive within {deadline:?} (period {PERIOD:?})")
+                })
+                .expect("channel open");
+            let ClientMsg::ManagedInstances(got) = msg else {
+                panic!("unexpected message: {msg:?}");
+            };
+            assert_eq!(got.len(), expected.len());
+            assert_eq!(got[0].container_id, "svc-a");
+        }
+
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the poller stops once the receiver is gone")
+            .expect("poller did not panic");
+    }
+
+    #[tokio::test]
+    async fn managed_registry_poller_survives_a_panicking_probe() {
+        // A probe panic (under `spawn_blocking`) must not end the poll loop and
+        // freeze the instance list for the rest of the session.
+        #[derive(Debug, Default)]
+        struct PanicsOnce(std::sync::atomic::AtomicBool);
+        impl crate::registry_probe::ManagedRegistryProbe for PanicsOnce {
+            fn snapshot(&self) -> crate::registry_probe::ManagedRegistrySnapshot {
+                assert!(
+                    self.0.swap(true, std::sync::atomic::Ordering::SeqCst),
+                    "first read fails"
+                );
+                crate::registry_probe::ManagedRegistrySnapshot::default()
+            }
+        }
+
+        // This test reaches the poller's `warn!` callsite too, so it must warm
+        // the interest cache for the same reason
+        // `managed_registry_poller_warns_when_the_probe_panics` does — see
+        // `warm_tracing_interest_cache`. Without the call here, whichever of
+        // the two tests registers that callsite first decides whether it is
+        // ever enabled, and this one has no subscriber of its own.
+        warm_tracing_interest_cache();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = spawn_managed_registry_poller(
+            std::sync::Arc::new(PanicsOnce::default()),
+            tx,
+            Duration::from_millis(20),
+        );
+
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a later poll arrived")
+            .expect("channel open");
+        assert!(matches!(msg, ClientMsg::ManagedInstances(_)), "{msg:?}");
+        handle.abort();
+    }
+
+    /// Minimal `tracing::Subscriber` recording each event's level and message
+    /// text, so a test can assert that a SPECIFIC diagnostic fired — not
+    /// merely that something was logged. Counting events alone would stay
+    /// green if the `warn!` were downgraded to `debug!` or its text removed.
+    /// `agent/clients.rs`'s `CapturedWarnEvents` does the same for that
+    /// module's warnings; it is private to that test module, so this is the
+    /// local equivalent rather than a shared helper.
+    #[derive(Default)]
+    struct CapturedWarnings(std::sync::Mutex<Vec<(tracing::Level, String)>>);
+
+    impl CapturedWarnings {
+        fn warned(&self, message: &str) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(level, text)| *level == tracing::Level::WARN && text == message)
+        }
+    }
+
+    impl tracing::Subscriber for CapturedWarnings {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct MessageVisitor(Option<String>);
+            impl tracing::field::Visit for MessageVisitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    // tracing wraps the message in an internal type whose
+                    // `Debug` forwards to `Display`, so `{value:?}` is the
+                    // message text itself, unquoted.
+                    if field.name() == "message" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+            let mut visitor = MessageVisitor(None);
+            event.record(&mut visitor);
+            if let Some(message) = visitor.0 {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), message));
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Register one always-interested process-wide default subscriber before
+    /// any test can reach the poller's `warn!` callsite.
+    ///
+    /// tracing-core caches a callsite's `Interest` the first time that
+    /// callsite executes, by asking the dispatcher in scope on whichever
+    /// thread happens to get there first. Under threaded `cargo test` that is
+    /// a race between this module's two panicking-probe tests, and the other
+    /// one carries no subscriber — so without this, "never interested" can be
+    /// cached before the capturing test ever installs its own, and the
+    /// assertion below fails for a reason that has nothing to do with the
+    /// production code. A permanent global default whose `enabled()` is
+    /// always `true` makes "nobody is interested yet" impossible from the
+    /// first registration onward. Its own buffer is never read; only the
+    /// thread-local override installed in the test is. Same remedy, and same
+    /// reasoning, as `agent/clients.rs`'s `warm_tracing_interest_cache`.
+    fn warm_tracing_interest_cache() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(CapturedWarnings::default());
+        });
+    }
+
+    #[tokio::test]
+    async fn managed_registry_poller_warns_when_the_probe_panics() {
+        // Surviving the panic (above) is not enough: a probe that panics on
+        // every tick degrades this feature for a whole session, and without a
+        // log line the operator sees only a permanently empty instance list
+        // with nothing anywhere to explain it.
+        #[derive(Debug)]
+        struct AlwaysPanics;
+        impl crate::registry_probe::ManagedRegistryProbe for AlwaysPanics {
+            fn snapshot(&self) -> crate::registry_probe::ManagedRegistrySnapshot {
+                panic!("registry read blew up");
+            }
+        }
+
+        // Thread-local, not global: `#[tokio::test]` runs a current-thread
+        // runtime, so the poller task is polled on this very thread and the
+        // `warn!` dispatches through this subscriber. The global default the
+        // warming installs is only there to keep the callsite's cached
+        // `Interest` from being decided by a subscriber-less thread.
+        warm_tracing_interest_cache();
+        let captured = std::sync::Arc::new(CapturedWarnings::default());
+        let guard = tracing::subscriber::set_default(captured.clone());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = spawn_managed_registry_poller(
+            std::sync::Arc::new(AlwaysPanics),
+            tx,
+            Duration::from_millis(20),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !captured.warned(MANAGED_REGISTRY_PROBE_PANIC) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a panicking probe must log {MANAGED_REGISTRY_PROBE_PANIC:?} at WARN, not fail silently"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        handle.abort();
+        drop(guard);
     }
 }

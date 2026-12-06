@@ -4,15 +4,17 @@
 
 //! `rocm diagnose` and `rocm fix`: the command handlers (`diagnose`, `fix`) and
 //! the report step behind `rocm diagnose --report` — `show_prepared_report`
-//! prints what a report would carry and offers it through `perform_delivery`,
+//! prints what a report would carry (built by `prepare_cli_report`, which names
+//! this build's leading version) and offers it through `perform_delivery`,
 //! which acts on a delivery decision with an injected `Opener`, and
 //! `established_entry` picks the catalog entry a report names.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. `diagnose` and `fix` are `pub(crate)`: `dispatch()`
-//! calls them through the re-import `use crate::diagnose_cmd::{diagnose,
-//! fix};`. The other three functions have no caller outside this module and
-//! stay private. `diagnose` gets its `--model` verdict from
+//! Relocated from `main.rs` with no behavior change; see
+//! `docs/architecture.md`. Since then `--model` has gained the GGUF estimate's
+//! flags, and `--report` ignores a model question and says so on stderr.
+//! `diagnose` and `fix` are `pub(crate)`: `dispatch()` calls them through the
+//! re-import `use crate::diagnose_cmd::{diagnose, fix};`. The other functions
+//! have no caller outside this module and stay private. `diagnose` gets its `--model` verdict from
 //! `model_fit.rs`'s `assess_model_on_this_host`, and `fix` reports a failing
 //! exit code to `main()` through `FixExitCode`, which stays in `main.rs` with
 //! the rest of the exit-code plumbing and is reached as `crate::FixExitCode`.
@@ -27,16 +29,27 @@
 use anyhow::{Result, bail};
 use rocm_core::browser::Opener;
 use rocm_core::{AppPaths, RocmCliConfig};
+use serde::Serialize;
 
 use crate::FixExitCode;
+use crate::cli_report::{JsonOrText, print_json_or_text};
+use crate::diagnose_model;
 use crate::model_fit::assess_model_on_this_host;
 
+/// What `--symptom` and `--engine` asked for: the error text, exactly as the
+/// user gave it, and the engine they said it came from. One value because
+/// `--engine` cannot be given without `--symptom`.
+pub(crate) struct SymptomQuery {
+    pub(crate) text: String,
+    pub(crate) engine: Option<rocm_core::SymptomEngine>,
+}
+
 pub(crate) fn diagnose(
-    symptom: Option<String>,
+    symptom: Option<SymptomQuery>,
     top: usize,
     json: bool,
     distro: Option<String>,
-    model: Option<String>,
+    model: Option<diagnose_model::ModelQuery>,
     report_requested: bool,
     send: bool,
 ) -> Result<()> {
@@ -92,38 +105,83 @@ pub(crate) fn diagnose(
         .wsl
         .as_ref()
         .is_some_and(|wsl| !wsl.locally_probed);
-    let mut report = rocm_core::run_diagnose(&examination, &symptom.unwrap_or_default());
-    if let Some(model_ref) = &model {
-        report.model = Some(assess_model_on_this_host(model_ref, &examination));
+    let (symptom, engine) =
+        symptom.map_or((String::new(), None), |query| (query.text, query.engine));
+    let mut report = rocm_core::run_diagnose_with_engine(&examination, &symptom, engine);
+    // A prepared report carries no model verdict, and a GGUF estimate may read
+    // the model's header from the network -- which `--report` promises it never
+    // does -- so under `--report` the model is not assessed at all.
+    if report_requested && let Some(query) = &model {
+        eprintln!("{}", diagnose_model::report_ignores_model_note(query));
+    }
+    if let Some(query) = model.as_ref().filter(|_| !report_requested) {
+        report.model = Some(assess_model_on_this_host(
+            &query.model_ref,
+            &examination,
+            &query.context,
+        ));
     }
     if report_requested {
         return show_prepared_report(&examination, &report, json, send);
     }
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print!("{}", rocm_core::render_diagnose_text(&report, top));
-        if let Some(readiness) = &report.model {
-            println!();
-            print!(
-                "{}",
-                rocm_core::model_readiness::render_model_readiness_text(readiness)
-            );
+    print_json_or_text(
+        json,
+        &DiagnoseOutput {
+            report: &report,
+            top,
+            inspected_remotely,
+        },
+    )
+}
+
+/// What `rocm diagnose` prints: the report as JSON, or the report as text with
+/// the parts that depend on how it was gathered (`--top`, a remote inspection).
+struct DiagnoseOutput<'a> {
+    report: &'a rocm_core::DiagnoseReport,
+    top: usize,
+    inspected_remotely: bool,
+}
+
+impl Serialize for DiagnoseOutput<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.report.serialize(serializer)
+    }
+}
+
+impl JsonOrText for DiagnoseOutput<'_> {
+    // ASCII on the wire: the report can carry the user's paste verbatim
+    // (`provenance.symptom`) and host paths in evidence, and a Windows console
+    // on the OEM code page shows raw UTF-8 as mojibake (ROCMAI-543). The value
+    // is unchanged once the JSON is decoded.
+    fn render_json(&self) -> serde_json::Result<String> {
+        rocm_core::render_diagnose_json(self.report)
+    }
+
+    fn render_text(&self) -> String {
+        let mut text = rocm_core::render_diagnose_text(self.report, self.top);
+        if let Some(readiness) = &self.report.model {
+            text.push('\n');
+            text.push_str(&rocm_core::model_readiness::render_model_readiness_text(
+                readiness,
+            ));
         }
         // Inspecting a distribution from outside it collects no environment, so
         // the checks that read one never run. Without saying so, "no known
         // misconfiguration matched" reads as a clean bill of health for the
         // whole installation, when it only covers the WSL GPU stack.
-        if inspected_remotely {
-            println!(
+        if self.inspected_remotely {
+            text.push_str(
                 "\nNote: inspected from outside the distribution, which sees only its \
                  WSL GPU stack.\nChecks that read the environment (HSA_OVERRIDE_GFX_VERSION, \
                  PATH, the framework/ROCm pairing)\ndid not run. For those, run `rocm diagnose` \
-                 inside the distribution."
+                 inside the distribution.\n",
             );
         }
+        text
     }
-    Ok(())
 }
 
 /// The catalog entry a report should name, and whether a fix was offered for it.
@@ -185,6 +243,38 @@ fn perform_delivery(
     format!("{SENDER_NOTICE}\n{outcome}")
 }
 
+/// The report this machine would contribute, naming this build's leading
+/// version: the one `rocm version` starts with.
+fn prepare_cli_report(
+    examination: &rocm_core::Examination,
+    entry: Option<&str>,
+    fix_offered: bool,
+) -> std::result::Result<rocm_core::Report, rocm_core::ReportRefusal> {
+    rocm_core::prepare_report(
+        examination,
+        entry,
+        fix_offered,
+        &crate::cli_version_number(),
+    )
+}
+
+/// The report this machine would contribute for `diagnose`, the one document
+/// meant to be shared.
+///
+/// It takes from the diagnosis only the entry it established and whether a fix
+/// was offered. Nothing the user typed reaches it: not the `--symptom` text, and
+/// not the `provenance` that `--engine` adds to the diagnosis, which repeats
+/// that text verbatim. A pasted log can carry paths, host names or tokens, and
+/// this document is printed to be mailed. Pinned by
+/// `a_shared_report_never_carries_the_pasted_symptom_or_its_provenance`.
+fn shared_report(
+    examination: &rocm_core::Examination,
+    report: &rocm_core::DiagnoseReport,
+) -> std::result::Result<rocm_core::Report, rocm_core::ReportRefusal> {
+    let (entry, fix_offered) = established_entry(report);
+    prepare_cli_report(examination, entry, fix_offered)
+}
+
 /// Print the report this machine would contribute, and send nothing.
 fn show_prepared_report(
     examination: &rocm_core::Examination,
@@ -192,13 +282,12 @@ fn show_prepared_report(
     json: bool,
     send: bool,
 ) -> Result<()> {
-    let (entry, fix_offered) = established_entry(report);
     // Exit 0 either way. A refusal is this command working, not failing: it
     // decided correctly and said why, and a nonzero code would send a caller
     // looking for a fault. Anything scripting this reads the outcome from
     // `--json` rather than from the exit code, exactly as `rocm diagnose` itself
     // already asks callers to do.
-    match rocm_core::prepare_report(examination, entry, fix_offered) {
+    match shared_report(examination, report) {
         Ok(prepared) => {
             if json {
                 println!("{}", serde_json::to_string_pretty(&prepared)?);
@@ -303,6 +392,93 @@ mod tests {
     use rocm_core::report_delivery::Delivery;
 
     use super::*;
+
+    /// `rocm diagnose --report` publishes the version `rocm version` leads
+    /// with, not `rocm-core`'s frozen package version. The e2e side is
+    /// `@id:diagnose-report-names-the-cli-version`.
+    #[test]
+    fn a_problem_report_names_the_version_rocm_version_leads_with() {
+        let examination = rocm_core::Examination {
+            os_family: "linux".to_owned(),
+            distro_id: "ubuntu".to_owned(),
+            distro_version: "22.04".to_owned(),
+            has_amd_gpu: true,
+            gpus: vec![rocm_core::examine::Gpu {
+                name: "test".to_owned(),
+                gfx_target: "gfx1100".to_owned(),
+                pci_id: String::new(),
+                is_apu: Some(false),
+                is_amd: true,
+            }],
+            ..rocm_core::Examination::default()
+        };
+        let report = prepare_cli_report(&examination, None, false)
+            .expect("a released GPU must produce a report");
+        let number = crate::cli_version_number();
+        assert_eq!(report.cli_version, number);
+        assert!(
+            crate::cli_version_string().starts_with(&format!("{number} (")),
+            "{number:?} does not lead `rocm version`'s string"
+        );
+    }
+
+    /// ROCMAI-955: `--engine` makes the diagnosis repeat the user's paste
+    /// verbatim (`provenance`), and `--report` is built from that same
+    /// diagnosis. A paste can carry paths, host names or tokens, and the report
+    /// is the document printed for mailing, so neither the paste nor the
+    /// provenance may reach it -- not the JSON, and not the mail link `--send`
+    /// offers.
+    #[test]
+    fn a_shared_report_never_carries_the_pasted_symptom_or_its_provenance() {
+        let marker = "SECRET-TOKEN-0f3c";
+        let paste = format!(
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 2.00 GiB\n\
+             at /home/someone/{marker}/serve.py on build-host-7"
+        );
+        let examination = rocm_core::Examination {
+            os_family: "linux".to_owned(),
+            distro_id: "ubuntu".to_owned(),
+            distro_version: "22.04".to_owned(),
+            has_amd_gpu: true,
+            gpus: vec![rocm_core::examine::Gpu {
+                name: "test".to_owned(),
+                gfx_target: "gfx1100".to_owned(),
+                pci_id: String::new(),
+                is_apu: Some(false),
+                is_amd: true,
+            }],
+            ..rocm_core::Examination::default()
+        };
+        let diagnosis = rocm_core::run_diagnose_with_engine(
+            &examination,
+            &paste,
+            Some(rocm_core::SymptomEngine::Vllm),
+        );
+        assert_eq!(
+            diagnosis.provenance.as_ref().map(|p| p.symptom.as_str()),
+            Some(paste.as_str()),
+            "the premise: the diagnosis does carry the paste"
+        );
+        let shared =
+            shared_report(&examination, &diagnosis).expect("a released GPU must produce a report");
+        // Non-vacuity: the paste decided the entry, so it did flow into this
+        // report -- as a catalog id, and as nothing else.
+        assert_eq!(shared.entry, "fix-16-vllm-oom");
+
+        let json = serde_json::to_string_pretty(&shared).expect("a report serializes");
+        let Delivery::Show(link) = rocm_core::report_delivery::deliver(&shared, false, &|_| None)
+        else {
+            panic!("a report that is not being sent is only shown");
+        };
+        for (surface, text) in [("report", &json), ("mail link", &link)] {
+            for leaked in [marker, "someone", "build-host-7", "provenance", "symptom"] {
+                assert!(
+                    !text.contains(leaked),
+                    "the {surface} carries {leaked:?} from the user's paste:\n{text}"
+                );
+            }
+        }
+    }
 
     /// An opener that records rather than opens, and can be told to fail.
     ///
@@ -447,6 +623,7 @@ mod tests {
         rocm_core::DiagnoseReport {
             has_match,
             matched: vec![rocm_core::Diagnosis {
+                symptom_matched: false,
                 id: id.to_owned(),
                 title: "under test".to_owned(),
                 score,
@@ -461,6 +638,7 @@ mod tests {
             },
             out_of_scope: None,
             model: None,
+            provenance: None,
         }
     }
 
@@ -490,6 +668,139 @@ mod tests {
             established_entry(&established),
             (Some("fix-6-path"), true),
             "an established cause with a fix is exactly what a report is for"
+        );
+    }
+
+    fn host_report() -> rocm_core::DiagnoseReport {
+        rocm_core::run_diagnose(&rocm_core::Examination::default(), "")
+    }
+
+    fn output(report: &rocm_core::DiagnoseReport, inspected_remotely: bool) -> DiagnoseOutput<'_> {
+        DiagnoseOutput {
+            report,
+            top: 5,
+            inspected_remotely,
+        }
+    }
+
+    /// `--json` prints the report itself; the extra fields on the view are for
+    /// the text form and must not leak into the document.
+    #[test]
+    fn diagnose_json_is_the_report_itself() {
+        let report = host_report();
+        assert_eq!(
+            serde_json::to_string(&output(&report, true)).expect("the view serializes"),
+            serde_json::to_string(&report).expect("the report serializes")
+        );
+    }
+
+    /// What `--json` prints is the ASCII rendering, not serde's raw UTF-8.
+    ///
+    /// The report carries a non-ASCII `provenance.symptom` (an accented path, a
+    /// box-drawing character, an emoji), so the two renderings differ: an
+    /// all-ASCII report would render the same either way and could not tell
+    /// whether `DiagnoseOutput` overrides `render_json` at all. A serialization
+    /// error comes back through the same `Result` rather than a panic (see
+    /// `a_failing_render_json_hook_is_an_error_and_writes_nothing`).
+    #[test]
+    fn diagnose_json_is_the_ascii_rendering_of_the_report() {
+        use std::fmt::Write as _;
+        let paste = "torch.OutOfMemoryError: HIP out of memory\n\u{2502} \
+                     /home/jos\u{e9}/serve.py \u{1f525}";
+        let examination = rocm_core::Examination {
+            os_family: "linux".to_owned(),
+            ..rocm_core::Examination::default()
+        };
+        let report = rocm_core::run_diagnose_with_engine(
+            &examination,
+            paste,
+            Some(rocm_core::SymptomEngine::Vllm),
+        );
+
+        let printed = output(&report, false)
+            .render_json()
+            .expect("the report renders");
+        assert!(
+            printed.is_ascii(),
+            "--json must be ASCII on the wire:\n{printed}"
+        );
+
+        // Exactly the plain rendering with each non-ASCII character escaped,
+        // nothing more: the same document, only spelled in ASCII.
+        let plain = serde_json::to_string_pretty(&report).expect("the report serializes");
+        assert!(!plain.is_ascii(), "the fixture must carry non-ASCII text");
+        let backslash = char::from(92_u8);
+        let mut expected = String::new();
+        for c in plain.chars() {
+            if c.is_ascii() {
+                expected.push(c);
+            } else {
+                for unit in c.encode_utf16(&mut [0_u16; 2]) {
+                    let _ = write!(expected, "{backslash}u{unit:04x}");
+                }
+            }
+        }
+        assert_eq!(printed, expected);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&printed).expect("the printed document is valid JSON");
+        assert_eq!(parsed["provenance"]["symptom"].as_str(), Some(paste));
+    }
+
+    #[test]
+    fn diagnose_text_is_the_report_text_when_nothing_is_appended() {
+        let report = host_report();
+        assert_eq!(
+            output(&report, false).render_text(),
+            rocm_core::render_diagnose_text(&report, 5)
+        );
+    }
+
+    /// The model verdict follows the report after one blank line.
+    #[test]
+    fn diagnose_text_puts_a_blank_line_before_the_model_readiness() {
+        let mut report = host_report();
+        let readiness = rocm_core::model_readiness::ModelReadiness {
+            model_ref: "example/model".to_owned(),
+            canonical_model_id: None,
+            verdict: rocm_core::model_readiness::ModelVerdict::Undetermined,
+            evidence: vec!["no recipe was read".to_owned()],
+            engine: None,
+            engine_source: None,
+            required_gpu_memory_gib: None,
+            available_gpu_memory_gib: None,
+            alternatives: Vec::new(),
+            fix: None,
+            route: None,
+            undetermined_reason: None,
+            warnings: Vec::new(),
+            estimate: None,
+        };
+        let readiness_text = rocm_core::model_readiness::render_model_readiness_text(&readiness);
+        report.model = Some(readiness);
+        let report_text = rocm_core::render_diagnose_text(&report, 5);
+        assert_eq!(
+            output(&report, false).render_text(),
+            format!("{report_text}\n{readiness_text}")
+        );
+    }
+
+    /// An inspection from outside the distribution says so after the report,
+    /// and the note ends its last line.
+    #[test]
+    fn diagnose_text_ends_the_remote_inspection_note_with_a_newline() {
+        let report = host_report();
+        let text = output(&report, true).render_text();
+        let note = text
+            .strip_prefix(&rocm_core::render_diagnose_text(&report, 5))
+            .expect("the report text comes first");
+        assert!(
+            note.starts_with("\nNote: inspected from outside the distribution"),
+            "unexpected note: {note:?}"
+        );
+        assert!(
+            note.ends_with("run `rocm diagnose` inside the distribution.\n"),
+            "unexpected note: {note:?}"
         );
     }
 }

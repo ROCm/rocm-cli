@@ -41,6 +41,7 @@ fn synthetic_snapshot() -> Snapshot {
             gpu_utilization_pct: 72.0,
             temperature_c: 58.0,
             power_w: 420.0,
+            power_limit_w: None,
             clock_mhz: Some(2100.0),
         }],
         gpu_system_info: Some(GpuSystemInfo {
@@ -180,9 +181,11 @@ fn observe_empty_state_shows_placeholders() {
     };
     s.latest = Some(synthetic_snapshot());
     let out = render(&mut s, 160, 44);
+    // @id:dash-lemonade-external-protocol-transitions proves model absence
+    // together with this message and navigation to the named Serving view.
     assert!(
-        out.contains("no instances"),
-        "empty instances placeholder: {out:?}"
+        out.contains("no serving models discovered"),
+        "empty serving-model placeholder: {out:?}"
     );
 }
 

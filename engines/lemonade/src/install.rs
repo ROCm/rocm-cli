@@ -19,8 +19,8 @@ use crate::{ENGINE_NAME, LLAMACPP_RECIPE, ROCM_BACKEND_NAME, current_unix_millis
 /// (not the CLI's own manifest) so the version check survives even when the
 /// manifest lives under a data dir that is not shared with the runtime tree
 /// (e.g. each e2e scenario's isolated data dir vs. a shared runtime tree).
-/// Living inside `runtime_dir` rather than beside it also means a wipe of the
-/// tree removes the marker in the same operation — "marker present implies
+/// Living inside `runtime_dir` rather than beside it also means replacing the
+/// tree replaces the marker in the same operation — "marker present implies
 /// extraction completed" holds by construction. Without this marker,
 /// [`prepare_embeddable`] can never prove the shared tree is already current,
 /// wipes it, and re-extracts on every call — destroying any llama.cpp backend
@@ -37,9 +37,26 @@ const MAX_EMBEDDABLE_SEARCH_DEPTH: usize = 4;
 /// release has its own digest, so bumping the pin means recording the new pair
 /// here as well.
 const EMBEDDABLE_WINDOWS_SHA256: &str =
-    "50a133bbc35c4f3f8971eafef2c9fe56c4bbbfb0f1032bf8728324d8d8c8a0e1";
+    "7ff6c5d6ab612c33690411a7e53d6d0dd62eb515a073375c35015b0778a5a344";
 const EMBEDDABLE_LINUX_SHA256: &str =
-    "bdfd3c3e5d6eda5101c8a32f36e6dd9236ceb9ab2eb66734c32628e6e86e18ac";
+    "16f156a7f44a32b20936e76019b24dbccc7b82e60a3acea12e8614da8bca8e90";
+
+/// What the `lemond` in the pinned Linux archive needs from the host, read with
+/// `objdump -T lemond` (the newest `GLIBC_*` and `OPENSSL_*` versions listed).
+/// A host older than either is refused before download and before `lemond`
+/// starts; see [`crate::host_libraries`]. Like the digests, these belong to one
+/// release: re-read them on every bump and record that archive's digest here,
+/// which a unit test holds equal to [`EMBEDDABLE_LINUX_SHA256`]. Lemonade
+/// 2026.45.3's `lemond`, for one, needs glibc 2.43 and OpenSSL 3.2.0, which
+/// Ubuntu 24.04 does not have; that is why the pin stays at 2026.44.1
+/// (<https://github.com/lemonade-sdk/lemonade/issues/4123>).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const LINUX_LEMOND_NEEDS: crate::host_libraries::LemondHostNeeds =
+    crate::host_libraries::LemondHostNeeds {
+        archive_sha256: "16f156a7f44a32b20936e76019b24dbccc7b82e60a3acea12e8614da8bca8e90",
+        glibc: "2.38",
+        openssl: "3.0.0",
+    };
 
 /// Embeddable asset token and archive extension for the host this adapter runs
 /// on. Only `windows-x64` and `ubuntu-x64` are wired up here; the release also
@@ -68,7 +85,7 @@ pub(crate) struct LemonadeInstallManifest {
 ///
 /// Pure so the upgrade case is testable without a real archive. `installed`
 /// is the version recorded for the tree already on disk, if any.
-fn needs_extraction(
+pub(crate) fn needs_extraction(
     reinstall: bool,
     installed: Option<&str>,
     wanted: &str,
@@ -78,18 +95,18 @@ fn needs_extraction(
 }
 
 /// The Lemonade runtime version last extracted into `runtime_dir`, if any.
-fn installed_runtime_version(runtime_dir: &Path) -> Option<String> {
+pub(crate) fn installed_runtime_version(runtime_dir: &Path) -> Option<String> {
     fs::read_to_string(runtime_dir.join(RUNTIME_VERSION_MARKER))
         .ok()
         .map(|s| s.trim().to_owned())
 }
 
 /// Record `version` as installed into `runtime_dir`. Marker lives inside
-/// `runtime_dir` (not beside it) so `remove_dir_all(runtime_dir)` clears it as
-/// part of the same wipe that removes the tree it describes — "marker present
+/// `runtime_dir` (not beside it) so it is swapped out together with the tree it
+/// describes — "marker present
 /// implies extraction completed" holds by construction, with no separate
 /// bookkeeping to keep in sync.
-fn record_runtime_version(runtime_dir: &Path, version: &str) -> Result<()> {
+pub(crate) fn record_runtime_version(runtime_dir: &Path, version: &str) -> Result<()> {
     fs::write(runtime_dir.join(RUNTIME_VERSION_MARKER), version).with_context(|| {
         format!(
             "failed to record installed Lemonade runtime version under {}",
@@ -117,7 +134,7 @@ pub(crate) fn prepare_embeddable(
 /// sha256, and the download step all injectable — the seam a test uses to
 /// exercise the real decision of which source `installed_version` trusts,
 /// rather than reimplementing that decision inline.
-fn prepare_embeddable_with<F>(
+pub(crate) fn prepare_embeddable_with<F>(
     paths: &AppPaths,
     env_root: Option<&Path>,
     reinstall: bool,
@@ -159,19 +176,20 @@ where
         &version,
         lemond_path_in(&runtime_dir).is_file(),
     ) {
-        if runtime_dir.exists() {
-            fs::remove_dir_all(&runtime_dir)
-                .with_context(|| format!("failed to clear {}", runtime_dir.display()))?;
-        }
         let extract_root = root
             .join("extract")
             .join(format!("{}", current_unix_millis()));
-        fs::create_dir_all(&extract_root)?;
-        extract_archive(&archive, &extract_root)?;
-        let embeddable_root = find_embeddable_root(&extract_root)?;
-        copy_tree(&embeddable_root, &runtime_dir)?;
+        let staging_dir = staging_dir_for(&runtime_dir);
+        // The new tree is built beside `runtime_dir` and swapped in only once
+        // it is complete, so a failed extraction or copy leaves the installed
+        // runtime as it was.
+        let staged = stage_runtime(&archive, &extract_root, &staging_dir, &version);
         fs::remove_dir_all(&extract_root).ok();
-        record_runtime_version(&runtime_dir, &version)?;
+        if let Err(err) = staged {
+            fs::remove_dir_all(&staging_dir).ok();
+            return Err(err);
+        }
+        swap_in_runtime(&staging_dir, &runtime_dir)?;
     }
     drop(archive_guard);
     let lemond = lemond_path_in(&runtime_dir);
@@ -195,18 +213,170 @@ where
     })
 }
 
-fn manifest_path(paths: &AppPaths) -> PathBuf {
-    paths.engine_manifests_dir(ENGINE_NAME).join("runtime.json")
+/// Where a new runtime tree is built before it replaces `runtime_dir`: a
+/// sibling, so the final rename never crosses a filesystem.
+pub(crate) fn staging_dir_for(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.with_file_name("runtime.staging")
 }
 
-fn lemonade_root(paths: &AppPaths, env_root: Option<&Path>) -> PathBuf {
+/// Where the runtime being replaced is parked while the new one is moved in.
+pub(crate) fn previous_dir_for(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.with_file_name("runtime.previous")
+}
+
+/// Extracts `archive` and builds the complete runtime tree, version marker
+/// included, in `staging_dir`. Touches nothing outside `extract_root` and
+/// `staging_dir`; the caller removes `extract_root` either way and
+/// `staging_dir` when this fails.
+fn stage_runtime(
+    archive: &Path,
+    extract_root: &Path,
+    staging_dir: &Path,
+    version: &str,
+) -> Result<()> {
+    // A leftover from an interrupted run; `copy_tree` needs the path free.
+    if staging_dir.exists() {
+        fs::remove_dir_all(staging_dir)
+            .with_context(|| format!("failed to clear {}", staging_dir.display()))?;
+    }
+    fs::create_dir_all(extract_root)?;
+    extract_archive(archive, extract_root)?;
+    let embeddable_root = find_embeddable_root(extract_root)?;
+    copy_tree(&embeddable_root, staging_dir)?;
+    record_runtime_version(staging_dir, version)
+}
+
+/// Replaces `runtime_dir` with the finished tree in `staging_dir`. The old tree
+/// is renamed aside rather than deleted first, so a rename that fails puts it
+/// back, and it is removed only after the new one is in place. An old tree
+/// already aside while `runtime_dir` is missing (a swap interrupted between its
+/// two renames) is kept as the one to put back rather than cleared. Removes
+/// `staging_dir` on every failure except one that leaves the old tree only in
+/// `runtime.previous`, where the new tree is kept beside it.
+///
+/// `runtime.staging` and `runtime.previous` are not scoped to a version, and
+/// only the per-archive lock (`archive_guard`), which is per version, is held
+/// across staging and the swap. A second process installing a different
+/// version at the same time can therefore delete this process's
+/// `runtime.staging` as a leftover, or read its in-flight swap as an
+/// interrupted one. Between the two renames `runtime_dir` does not exist, so
+/// any other reader of the tree (a running server, `rocm storage`) can also
+/// find it missing for that moment. Both stay accepted, unrecovered
+/// limitations; the window is one rename, not the whole extraction.
+fn swap_in_runtime(staging_dir: &Path, runtime_dir: &Path) -> Result<()> {
+    swap_in_runtime_with(staging_dir, runtime_dir, |from, to| fs::rename(from, to))
+}
+
+/// [`swap_in_runtime`] with the rename injectable, so a test can fail any one
+/// of its renames, which a real filesystem does not do on demand.
+fn swap_in_runtime_with(
+    staging_dir: &Path,
+    runtime_dir: &Path,
+    rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let warning = swap_in_runtime_using(staging_dir, runtime_dir, rename, |dir| {
+        fs::remove_dir_all(dir)
+    })?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    Ok(())
+}
+
+/// The swap itself. Returns the warning for an old tree that could not be
+/// removed once the new one was in place, so a test can see it and the tree
+/// state it leaves; `remove` is injectable for the same reason as `rename`.
+fn swap_in_runtime_using(
+    staging_dir: &Path,
+    runtime_dir: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<Option<String>> {
+    let previous_dir = previous_dir_for(runtime_dir);
+    if runtime_dir.exists() {
+        let moved_aside = (|| -> Result<()> {
+            if previous_dir.exists() {
+                fs::remove_dir_all(&previous_dir).with_context(|| {
+                    format!(
+                        "failed to clear {}; the installed runtime was left as it is",
+                        previous_dir.display()
+                    )
+                })?;
+            }
+            rename(runtime_dir, &previous_dir).with_context(|| {
+                format!(
+                    "failed to move the installed runtime {} aside; it was left as it is",
+                    runtime_dir.display()
+                )
+            })
+        })();
+        if let Err(err) = moved_aside {
+            fs::remove_dir_all(staging_dir).ok();
+            return Err(err);
+        }
+    }
+    // What a failed final rename has to put back: set whenever the old tree is
+    // aside, whether this call put it there or an interrupted one did.
+    let fallback = previous_dir.exists();
+    if let Err(err) = rename(staging_dir, runtime_dir) {
+        let restored = fallback && rename(&previous_dir, runtime_dir).is_ok();
+        let kept_aside = fallback && !restored;
+        if !kept_aside {
+            fs::remove_dir_all(staging_dir).ok();
+        }
+        return Err(err).with_context(|| {
+            let state = if restored {
+                "; the installed runtime was restored".to_owned()
+            } else if kept_aside {
+                format!(
+                    "; the installed runtime could not be put back and is in {}: rename it to {} to recover it",
+                    previous_dir.display(),
+                    runtime_dir.display()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "failed to move the new runtime into {}{state}",
+                runtime_dir.display()
+            )
+        });
+    }
+    // Nothing was moved aside on a fresh install, so there is nothing to remove.
+    Ok(if fallback {
+        remove_previous_runtime(&previous_dir, remove)
+    } else {
+        None
+    })
+}
+
+/// Removes the old runtime the swap left in `previous_dir`. The new runtime is
+/// already in place, so a failure here does not fail the install (a file held
+/// open or a scanner can block it); the returned warning says the old tree is
+/// still on the drive.
+fn remove_previous_runtime(
+    previous_dir: &Path,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Option<String> {
+    let err = remove(previous_dir).err()?;
+    Some(format!(
+        "warning: the new Lemonade runtime is in place, but the previous one in {} could not be removed ({err}); delete it to free its space",
+        previous_dir.display()
+    ))
+}
+
+pub(crate) fn manifest_path(paths: &AppPaths) -> PathBuf {
+    paths.engine_install_manifest_path(ENGINE_NAME)
+}
+
+pub(crate) fn lemonade_root(paths: &AppPaths, env_root: Option<&Path>) -> PathBuf {
     env_root.map_or_else(
         || paths.engine_dir(ENGINE_NAME),
         |root| normalize_runtime_path_for_host(root).join(ENGINE_NAME),
     )
 }
 
-fn runtime_dir_in(root: &Path) -> PathBuf {
+pub(crate) fn runtime_dir_in(root: &Path) -> PathBuf {
     root.join("runtime")
 }
 
@@ -364,12 +534,34 @@ fn restore_packaged_backend_versions_with(
         // Missing (or not JSON): there is nothing of the user's to keep.
         None => packaged,
     };
-    rocm_core::write_file_atomically(&target, &restored)
+    write_pin_file(&target, &restored)
         .with_context(|| format!("failed to restore {}", target.display()))?;
     Ok(Some(PinFileBackup {
         target,
         previous: current,
     }))
+}
+
+/// Replaces the pin file at `target` through
+/// `rocm_core::atomic_write::write_file_atomically`, but only inside a
+/// directory that is still there.
+///
+/// The shared writer creates a missing parent directory. For this file that
+/// would rebuild `resources/` in a runtime tree that has been removed, leaving
+/// a directory holding nothing but a pin file that looks like the start of an
+/// install. The restore and the put-back both run after a failed install, when
+/// the tree may be gone, so a missing parent stays a failure, as it was before
+/// the shared writer took over.
+fn write_pin_file(target: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.is_dir()
+    {
+        bail!(
+            "{} does not exist; not recreating it to hold the pin file",
+            parent.display()
+        );
+    }
+    rocm_core::atomic_write::write_file_atomically(target, bytes)
 }
 
 /// The two entries of `resources/backend_versions.json` that backend alignment
@@ -416,7 +608,7 @@ fn set_or_remove_pin(
 
 /// What `resources/backend_versions.json` held before
 /// [`restore_packaged_backend_versions`] rewrote it. Written back through
-/// `rocm_core::write_file_atomically`, like the restore itself.
+/// `rocm_core::atomic_write::write_file_atomically`, like the restore itself.
 ///
 /// A restore is attempted after any failed install, including a transient
 /// network or disk error, so a restore whose retry fails too must not leave a
@@ -439,7 +631,7 @@ impl PinFileBackup {
     /// Writes the previous bytes back, or removes the file if there were none.
     pub(crate) fn put_back(self) -> Result<()> {
         match self.previous {
-            Some(bytes) => rocm_core::write_file_atomically(&self.target, &bytes)
+            Some(bytes) => write_pin_file(&self.target, &bytes)
                 .with_context(|| format!("failed to put back {}", self.target.display())),
             None => match fs::remove_file(&self.target) {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
@@ -451,11 +643,11 @@ impl PinFileBackup {
     }
 }
 
-fn lemond_path_in(runtime_dir: &Path) -> PathBuf {
+pub(crate) fn lemond_path_in(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(platform_binary_name("lemond"))
 }
 
-fn lemonade_path_in(runtime_dir: &Path) -> PathBuf {
+pub(crate) fn lemonade_path_in(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(platform_binary_name("lemonade"))
 }
 
@@ -567,11 +759,49 @@ fn collect_embeddable_roots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::scratch_dir;
+    use crate::test_support::{TestRoot, retired_pin_temp_path, scratch_dir};
+    use rocm_core::foreign_temp_probe::assert_write_spares_foreign_temp_files;
     use sha2::{Digest, Sha256};
     use std::io::Write;
     #[cfg(windows)]
     use std::process::{Command as ProcessCommand, Stdio};
+
+    /// The e2e harness reads this manifest back to describe a failed serve
+    /// (`tests/e2e-cucumber/src/lemonade_diagnostics.rs`), by the same path
+    /// helper and the field names asserted here. A rename on either side would
+    /// otherwise show up only as `unavailable:` in a report from the real lane.
+    #[test]
+    fn written_manifest_is_where_and_how_the_e2e_failure_report_reads_it() {
+        let dir = scratch_dir("manifest-path-and-fields");
+        let paths = AppPaths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+        };
+        let manifest = LemonadeInstallManifest {
+            env_id: "lemonade-embeddable-fixture".to_owned(),
+            version: "fixture".to_owned(),
+            runtime_dir: dir.join("runtime"),
+            lemond: dir.join("runtime/lemond"),
+            lemonade: dir.join("runtime/lemonade"),
+            backend_recipe: LLAMACPP_RECIPE.to_owned(),
+            backend_name: ROCM_BACKEND_NAME.to_owned(),
+            installed_at_unix_ms: 1,
+        };
+        write_manifest(&paths, &manifest).unwrap();
+
+        let path = paths.engine_install_manifest_path("lemonade");
+        assert_eq!(manifest_path(&paths), path);
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["version"], "fixture");
+        assert_eq!(written["backend_recipe"], LLAMACPP_RECIPE);
+        assert_eq!(written["backend_name"], ROCM_BACKEND_NAME);
+        assert_eq!(
+            written["runtime_dir"],
+            serde_json::json!(manifest.runtime_dir)
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn embeddable_package_matches_runtime_os() {
@@ -732,6 +962,41 @@ mod tests {
     }
 
     #[test]
+    fn pinned_archive_digests_are_two_distinct_sha256_hex_strings() {
+        // A digest is pasted by hand on every bump and only a live download
+        // checks it, so a dropped character or a value pasted twice would
+        // otherwise pass every offline test.
+        for digest in [EMBEDDABLE_LINUX_SHA256, EMBEDDABLE_WINDOWS_SHA256] {
+            assert_eq!(digest.len(), 64, "{digest}");
+            assert!(
+                digest
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "{digest}"
+            );
+        }
+        assert_ne!(EMBEDDABLE_LINUX_SHA256, EMBEDDABLE_WINDOWS_SHA256);
+    }
+
+    /// The host-library needs were read from the archive that is pinned: a bump
+    /// that records a new Linux digest without re-reading `lemond`'s glibc and
+    /// OpenSSL needs fails here, instead of refusing hosts by the old needs.
+    #[test]
+    fn linux_lemond_needs_belong_to_the_pinned_linux_archive() {
+        assert_eq!(
+            LINUX_LEMOND_NEEDS.archive_sha256, EMBEDDABLE_LINUX_SHA256,
+            "re-read the pinned lemond's needs with `objdump -T lemond` and record \
+             them for this archive"
+        );
+        for need in [LINUX_LEMOND_NEEDS.glibc, LINUX_LEMOND_NEEDS.openssl] {
+            assert!(
+                crate::host_libraries::LibVersion::parse(need).is_some(),
+                "{need:?} is not a version"
+            );
+        }
+    }
+
+    #[test]
     fn a_version_change_forces_re_extraction_over_the_existing_runtime() {
         let pin = rocm_deps::LEMONADE_VERSION;
         // Same version already unpacked: nothing to do.
@@ -756,21 +1021,16 @@ mod tests {
 
         assert_eq!(installed_runtime_version(runtime_dir), None);
 
-        record_runtime_version(runtime_dir, "7.13.0").unwrap();
+        record_runtime_version(runtime_dir, "1.2.3").unwrap();
         let installed = installed_runtime_version(runtime_dir);
-        assert_eq!(installed.as_deref(), Some("7.13.0"));
+        assert_eq!(installed.as_deref(), Some("1.2.3"));
         assert!(!needs_extraction(
             false,
             installed.as_deref(),
-            "7.13.0",
+            "1.2.3",
             true
         ));
-        assert!(needs_extraction(
-            false,
-            installed.as_deref(),
-            "7.14.0",
-            true
-        ));
+        assert!(needs_extraction(false, installed.as_deref(), "1.3.0", true));
     }
 
     #[test]
@@ -792,7 +1052,7 @@ mod tests {
             data_dir: env_root.path().join("data"), // no manifest ever written here
             cache_dir: env_root.path().join("cache"),
         };
-        let version = "7.13.0";
+        let version = "1.2.3";
         let root = lemonade_root(&paths, Some(env_root.path()));
         let runtime_dir = runtime_dir_in(&root);
         fs::create_dir_all(&runtime_dir).unwrap();
@@ -840,7 +1100,7 @@ mod tests {
             data_dir: env_root.path().join("data"),
             cache_dir: env_root.path().join("cache"),
         };
-        let version = "7.13.0";
+        let version = "1.2.3";
 
         // A real, well-formed archive (unlike the stub above): this test
         // exercises the extraction branch, so `extract_archive` must succeed.
@@ -907,22 +1167,596 @@ mod tests {
         );
     }
 
+    /// The recovery the CLI names when a recorded alignment failure skips the
+    /// alignment is `--reinstall`. That only holds if a reinstall removes the
+    /// record, which it does because the record lives inside the runtime tree a
+    /// reinstall deletes and re-extracts. A plain install of the same version
+    /// keeps the tree, record included, which is what lets the record skip the
+    /// alignment at all.
+    #[test]
+    fn reinstall_removes_the_record_of_a_failed_alignment() {
+        use crate::alignment_record::{
+            AlignmentFailure, StoredAlignmentFailure, read_alignment_failure,
+            write_alignment_failure,
+        };
+        let env_root = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: env_root.path().join("config"),
+            data_dir: env_root.path().join("data"),
+            cache_dir: env_root.path().join("cache"),
+        };
+        let version = "11.5.1";
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = archive_dir.path().join("embeddable");
+        write_embeddable_with_pins(
+            &archive,
+            r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}"#,
+        );
+        let sha256 = format!("{:x}", Sha256::digest(fs::read(&archive).unwrap()));
+        let install = |reinstall: bool| {
+            prepare_embeddable_with(
+                &paths,
+                Some(env_root.path()),
+                reinstall,
+                version,
+                &sha256,
+                |_, destination| {
+                    fs::copy(&archive, destination)?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        let runtime_dir = install(false).runtime_dir;
+        let failure = AlignmentFailure {
+            target_rocm_version: "7.99.0".to_owned(),
+            pinned_rocm_version: "7.13.0".to_owned(),
+            pinned_llamacpp_tag: Some("b9752".to_owned()),
+            latest_llamacpp_tag: None,
+            lemonade_version: version.to_owned(),
+            failed_at_unix_secs: 1_800_000_000,
+        };
+        write_alignment_failure(&runtime_dir, &failure).unwrap();
+
+        install(false);
+        assert_eq!(
+            read_alignment_failure(&runtime_dir),
+            StoredAlignmentFailure::Recorded(failure),
+            "a plain install keeps the tree and the record in it"
+        );
+
+        install(true);
+        assert_eq!(
+            read_alignment_failure(&runtime_dir),
+            StoredAlignmentFailure::Absent,
+            "--reinstall must remove the record, or the retry it advertises does not happen"
+        );
+        assert!(
+            lemond_path_in(&runtime_dir).is_file(),
+            "the tree was re-extracted"
+        );
+    }
+
+    /// Runs a `--reinstall` over an installed `1.0.0` runtime (a `lemond`, a
+    /// stale file and a backend the user installed) with `archive` as the
+    /// download, and returns the result with the runtime directory, the root
+    /// and the guard that removes them.
+    fn reinstall_over_installed_runtime(
+        archive: &Path,
+    ) -> (Result<()>, PathBuf, PathBuf, tempfile::TempDir) {
+        let guard = tempfile::tempdir().unwrap();
+        let env_root = guard.path().to_path_buf();
+        let paths = AppPaths {
+            config_dir: env_root.join("config"),
+            data_dir: env_root.join("data"),
+            cache_dir: env_root.join("cache"),
+        };
+        let root = lemonade_root(&paths, Some(&env_root));
+        let runtime_dir = runtime_dir_in(&root);
+        fs::create_dir_all(runtime_dir.join("bin").join("llamacpp")).unwrap();
+        fs::write(lemond_path_in(&runtime_dir), b"old lemond").unwrap();
+        fs::write(lemonade_path_in(&runtime_dir), b"old lemonade").unwrap();
+        fs::write(runtime_dir.join("stale.txt"), b"only in 1.0.0").unwrap();
+        record_runtime_version(&runtime_dir, "1.0.0").unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(fs::read(archive).unwrap()));
+        let result = prepare_embeddable_with(
+            &paths,
+            Some(&env_root),
+            true,
+            "1.1.0",
+            &sha256,
+            |_, destination| {
+                fs::copy(archive, destination)?;
+                Ok(())
+            },
+        )
+        .map(|_| ());
+        (result, runtime_dir, root, guard)
+    }
+
+    /// Nothing the reinstall built beside `runtime/` may outlive it.
+    fn assert_no_reinstall_leftovers(root: &Path) {
+        assert!(
+            !root.join("runtime.staging").exists(),
+            "staging left behind"
+        );
+        assert!(
+            !root.join("runtime.previous").exists(),
+            "old tree left behind"
+        );
+        let extracted = fs::read_dir(root.join("extract")).map_or(0, Iterator::count);
+        assert_eq!(extracted, 0, "extraction directory left behind");
+    }
+
+    /// The bug: `--reinstall` deleted `runtime/` before extracting, so an
+    /// extraction that failed left the engine with no binaries. A corrupt
+    /// archive whose digest matches (the stand-in here for any extraction
+    /// failure, such as a full disk) fails in `extract_archive`, after the old
+    /// tree used to be gone. Reverting to delete-then-extract fails this test.
+    #[test]
+    fn failed_reinstall_extraction_keeps_the_installed_runtime() {
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = archive_dir.path().join("corrupt");
+        fs::write(&archive, b"not an archive").unwrap();
+
+        let (result, runtime_dir, root, _guard) = reinstall_over_installed_runtime(&archive);
+
+        assert!(result.is_err(), "a corrupt archive must fail the reinstall");
+        assert_eq!(
+            fs::read(lemond_path_in(&runtime_dir)).unwrap(),
+            b"old lemond"
+        );
+        assert!(runtime_dir.join("stale.txt").is_file());
+        assert!(runtime_dir.join("bin").join("llamacpp").is_dir());
+        assert_eq!(
+            installed_runtime_version(&runtime_dir).as_deref(),
+            Some("1.0.0")
+        );
+        assert_no_reinstall_leftovers(&root);
+    }
+
+    /// An archive that extracts but holds no embeddable root (the binaries) must
+    /// not replace a working runtime either: `find_embeddable_root` fails before
+    /// anything is staged.
+    #[test]
+    fn reinstall_with_an_archive_lacking_the_embeddable_root_keeps_the_installed_runtime() {
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = archive_dir.path().join("no-binaries");
+        write_embeddable_archive(&archive, &[("README".to_owned(), b"hello".to_vec())]);
+
+        let (result, runtime_dir, root, _guard) = reinstall_over_installed_runtime(&archive);
+
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.contains("no Lemonade embeddable root found"),
+            "{message}"
+        );
+        assert_eq!(
+            fs::read(lemond_path_in(&runtime_dir)).unwrap(),
+            b"old lemond"
+        );
+        assert_eq!(
+            installed_runtime_version(&runtime_dir).as_deref(),
+            Some("1.0.0")
+        );
+        assert_no_reinstall_leftovers(&root);
+    }
+
+    /// The other half: a reinstall whose extraction succeeds replaces the whole
+    /// tree, so nothing only the old version had survives and the marker names
+    /// the new version.
+    #[test]
+    fn successful_reinstall_replaces_the_runtime_with_the_new_tree() {
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = archive_dir.path().join("good");
+        write_embeddable_with_pins(&archive, "{}");
+
+        let (result, runtime_dir, root, _guard) = reinstall_over_installed_runtime(&archive);
+
+        result.unwrap();
+        assert_eq!(fs::read(lemond_path_in(&runtime_dir)).unwrap(), b"lemond");
+        assert_eq!(
+            fs::read(lemonade_path_in(&runtime_dir)).unwrap(),
+            b"lemonade"
+        );
+        assert!(!runtime_dir.join("stale.txt").exists());
+        assert!(
+            runtime_dir
+                .join("resources/backend_versions.json")
+                .is_file()
+        );
+        assert_eq!(
+            installed_runtime_version(&runtime_dir).as_deref(),
+            Some("1.1.0")
+        );
+        assert_no_reinstall_leftovers(&root);
+    }
+
+    /// A failure while the new tree is being built, after `runtime.staging`
+    /// exists (the disk-full or permissions case the issue names), keeps the old
+    /// runtime and removes the staging directory. The archive holds a directory
+    /// where the version marker has to be written, so the copy succeeds and
+    /// recording the marker is what fails. Removing the cleanup of the staging
+    /// directory in `prepare_embeddable_with` fails this test.
+    #[test]
+    fn failure_after_staging_exists_keeps_the_runtime_and_removes_staging() {
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = archive_dir.path().join("marker-is-a-directory");
+        write_embeddable_archive(
+            &archive,
+            &[
+                (platform_binary_name("lemond"), b"lemond".to_vec()),
+                (platform_binary_name("lemonade"), b"lemonade".to_vec()),
+                (format!("{RUNTIME_VERSION_MARKER}/inner"), b"x".to_vec()),
+            ],
+        );
+
+        let (result, runtime_dir, root, _guard) = reinstall_over_installed_runtime(&archive);
+
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("failed to record installed"), "{message}");
+        assert_eq!(
+            fs::read(lemond_path_in(&runtime_dir)).unwrap(),
+            b"old lemond"
+        );
+        assert_no_reinstall_leftovers(&root);
+    }
+
+    /// A rename that fails after the old tree was moved aside puts it back.
+    #[test]
+    fn swap_in_runtime_restores_the_old_tree_when_the_new_one_cannot_move_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(runtime_dir.join("old.txt"), b"old").unwrap();
+        // Nothing to move in: the staging directory was never created.
+        let staging_dir = staging_dir_for(&runtime_dir);
+
+        let err = swap_in_runtime(&staging_dir, &runtime_dir).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("the installed runtime was restored"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read(runtime_dir.join("old.txt")).unwrap(), b"old");
+        assert!(!previous_dir_for(&runtime_dir).exists());
+    }
+
+    /// A `runtime.staging` left by an interrupted run is cleared before the next
+    /// extraction, or `copy_tree` (which needs the path free) would fail the
+    /// next install that extracts; that install's failure cleanup would then
+    /// remove it.
+    #[test]
+    fn an_install_clears_a_staging_directory_an_interrupted_run_left() {
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = archive_dir.path().join("good");
+        write_embeddable_with_pins(&archive, "{}");
+        let guard = tempfile::tempdir().unwrap();
+        let env_root = guard.path().to_path_buf();
+        let paths = AppPaths {
+            config_dir: env_root.join("config"),
+            data_dir: env_root.join("data"),
+            cache_dir: env_root.join("cache"),
+        };
+        let root = lemonade_root(&paths, Some(&env_root));
+        let stale = staging_dir_for(&runtime_dir_in(&root));
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("stray.txt"), b"half-copied").unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(fs::read(&archive).unwrap()));
+
+        let manifest = prepare_embeddable_with(
+            &paths,
+            Some(&env_root),
+            false,
+            "1.1.0",
+            &sha256,
+            |_, destination| {
+                fs::copy(&archive, destination)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(!manifest.runtime_dir.join("stray.txt").exists());
+        assert!(lemond_path_in(&manifest.runtime_dir).is_file());
+        assert_no_reinstall_leftovers(&root);
+    }
+
+    /// Builds an installed `runtime/` and a finished `runtime.staging/`.
+    fn runtime_and_staging(dir: &Path) -> (PathBuf, PathBuf) {
+        let runtime_dir = dir.join("runtime");
+        let staging_dir = staging_dir_for(&runtime_dir);
+        for (tree, name) in [(&runtime_dir, "old.txt"), (&staging_dir, "new.txt")] {
+            fs::create_dir_all(tree).unwrap();
+            fs::write(tree.join(name), b"x").unwrap();
+        }
+        (runtime_dir, staging_dir)
+    }
+
+    fn denied() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")
+    }
+
+    /// The new tree cannot move in: the old one is put back, the unusable
+    /// staging directory is removed, and the message says both.
+    #[test]
+    fn failed_final_rename_restores_the_old_tree_and_removes_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime_dir, staging_dir) = runtime_and_staging(dir.path());
+        let mut calls = 0;
+
+        let err = swap_in_runtime_with(&staging_dir, &runtime_dir, |from, to| {
+            calls += 1;
+            if from == staging_dir {
+                Err(denied())
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("the installed runtime was restored"),
+            "{err:#}"
+        );
+        assert_eq!(calls, 3, "aside, failed move in, put back");
+        assert!(runtime_dir.join("old.txt").is_file());
+        assert!(!staging_dir.exists());
+        assert!(!previous_dir_for(&runtime_dir).exists());
+    }
+
+    /// Removing the old tree after a successful swap is best effort: when it
+    /// fails the swap still succeeds with the new tree in place, and the
+    /// warning names the folder still holding the old tree's space.
+    #[test]
+    fn a_previous_runtime_that_cannot_be_removed_is_reported_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime_dir, staging_dir) = runtime_and_staging(dir.path());
+        let previous_dir = previous_dir_for(&runtime_dir);
+
+        let warning = swap_in_runtime_using(
+            &staging_dir,
+            &runtime_dir,
+            |from, to| fs::rename(from, to),
+            |_| Err(denied()),
+        )
+        .unwrap()
+        .expect("a failed removal is reported");
+
+        assert!(
+            warning.contains("the new Lemonade runtime is in place")
+                && warning.contains(&previous_dir.display().to_string())
+                && warning.contains("could not be removed")
+                && warning.contains("delete it to free its space"),
+            "{warning}"
+        );
+        assert!(runtime_dir.join("new.txt").is_file());
+        assert!(!runtime_dir.join("old.txt").exists());
+        assert!(previous_dir.join("old.txt").is_file());
+        assert!(!staging_dir.exists());
+    }
+
+    /// A removal that works reports nothing and leaves only the new tree.
+    #[test]
+    fn a_swap_that_removes_the_previous_runtime_reports_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime_dir, staging_dir) = runtime_and_staging(dir.path());
+
+        let warning = swap_in_runtime_using(
+            &staging_dir,
+            &runtime_dir,
+            |from, to| fs::rename(from, to),
+            |dir| fs::remove_dir_all(dir),
+        )
+        .unwrap();
+
+        assert_eq!(warning, None);
+        assert!(runtime_dir.join("new.txt").is_file());
+        assert!(!previous_dir_for(&runtime_dir).exists());
+    }
+
+    /// When the old tree cannot be put back either, the message names where it
+    /// is and how to recover it, and the new tree is kept beside it.
+    #[test]
+    fn failed_restore_names_where_the_old_tree_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime_dir, staging_dir) = runtime_and_staging(dir.path());
+        let previous_dir = previous_dir_for(&runtime_dir);
+        fs::write(lemond_path_in(&runtime_dir), b"old lemond").unwrap();
+        fs::write(lemonade_path_in(&runtime_dir), b"old lemonade").unwrap();
+        record_runtime_version(&runtime_dir, "1.0.0").unwrap();
+
+        let err = swap_in_runtime_with(&staging_dir, &runtime_dir, |from, to| {
+            if from == runtime_dir {
+                fs::rename(from, to)
+            } else {
+                Err(denied())
+            }
+        })
+        .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&format!(
+                "could not be put back and is in {}: rename it to {} to recover it",
+                previous_dir.display(),
+                runtime_dir.display()
+            )),
+            "{message}"
+        );
+        assert!(previous_dir.join("old.txt").is_file());
+        assert!(staging_dir.join("new.txt").is_file());
+        assert!(!runtime_dir.exists());
+
+        // The advice the message gives recovers the old tree: it is installed
+        // again, at its own version, so a plain install keeps it.
+        fs::rename(&previous_dir, &runtime_dir).unwrap();
+        let installed = installed_runtime_version(&runtime_dir);
+        assert_eq!(installed.as_deref(), Some("1.0.0"));
+        assert!(!needs_extraction(
+            false,
+            installed.as_deref(),
+            "1.0.0",
+            lemond_path_in(&runtime_dir).is_file()
+        ));
+    }
+
+    /// The old tree cannot be moved aside (a file in it is held open): nothing
+    /// changed, and the message says so.
+    #[test]
+    fn failed_move_aside_leaves_the_installed_runtime_and_removes_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime_dir, staging_dir) = runtime_and_staging(dir.path());
+
+        let err =
+            swap_in_runtime_with(&staging_dir, &runtime_dir, |_, _| Err(denied())).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("it was left as it is"),
+            "{err:#}"
+        );
+        assert!(runtime_dir.join("old.txt").is_file());
+        assert!(!staging_dir.exists());
+        assert!(!previous_dir_for(&runtime_dir).exists());
+    }
+
+    /// A leftover `runtime.previous` that cannot be cleared stops the swap before
+    /// anything moves: the installed runtime stays and the error says so.
+    #[test]
+    fn failed_clear_of_a_leftover_previous_leaves_the_installed_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime_dir, staging_dir) = runtime_and_staging(dir.path());
+        // A file where the directory should be: `remove_dir_all` refuses it.
+        fs::write(previous_dir_for(&runtime_dir), "not a directory").unwrap();
+
+        let err = swap_in_runtime_with(&staging_dir, &runtime_dir, |from, to| fs::rename(from, to))
+            .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("the installed runtime was left as it is"),
+            "{err:#}"
+        );
+        assert!(runtime_dir.join("old.txt").is_file());
+        assert!(!staging_dir.exists());
+    }
+
+    /// `rocm storage` and `runtime uninstall` read the install's parts from this
+    /// list: the folders an interrupted reinstall leaves must be among them.
+    #[test]
+    fn install_tree_dirs_lists_the_reinstall_scratch_folders() {
+        let root = Path::new("/data/lemonade");
+        let dirs = crate::install_tree_dirs(root);
+        for name in [
+            "runtime",
+            "runtime.staging",
+            "runtime.previous",
+            "downloads",
+            "extract",
+        ] {
+            assert!(dirs.contains(&root.join(name)), "{name} missing: {dirs:?}");
+        }
+    }
+
+    /// A fresh install has no runtime to move aside: the new tree moves in and
+    /// nothing is left beside it. (The removal warning is printed, not
+    /// returned, so this does not assert its absence.)
+    #[test]
+    fn swap_in_runtime_on_a_fresh_install_moves_the_new_tree_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let staging_dir = staging_dir_for(&runtime_dir);
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(staging_dir.join("new.txt"), b"new").unwrap();
+
+        swap_in_runtime(&staging_dir, &runtime_dir).unwrap();
+
+        assert!(runtime_dir.join("new.txt").is_file());
+        assert!(!staging_dir.exists());
+        assert!(!previous_dir_for(&runtime_dir).exists());
+    }
+
+    /// With no runtime installed there is nothing to restore, so a failed move
+    /// must not say there was.
+    #[test]
+    fn swap_in_runtime_on_a_fresh_install_does_not_claim_a_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let staging_dir = staging_dir_for(&runtime_dir);
+
+        let err = swap_in_runtime(&staging_dir, &runtime_dir).unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(!message.contains("restored"), "{message}");
+        assert!(!runtime_dir.exists());
+    }
+
+    /// A swap interrupted between its two renames leaves the old tree only in
+    /// `runtime.previous`. The next swap must not delete it: when the new tree
+    /// cannot move in either, the old one goes back.
+    #[test]
+    fn swap_in_runtime_keeps_an_old_tree_left_aside_by_an_interrupted_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let previous_dir = previous_dir_for(&runtime_dir);
+        fs::create_dir_all(&previous_dir).unwrap();
+        fs::write(previous_dir.join("old.txt"), b"old").unwrap();
+        let staging_dir = staging_dir_for(&runtime_dir);
+
+        swap_in_runtime(&staging_dir, &runtime_dir).unwrap_err();
+
+        assert_eq!(fs::read(runtime_dir.join("old.txt")).unwrap(), b"old");
+        assert!(!previous_dir.exists());
+    }
+
+    /// A leftover `runtime.previous` next to an installed runtime is cleared,
+    /// and the swap still completes.
+    #[test]
+    fn swap_in_runtime_replaces_the_runtime_and_clears_a_leftover_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let previous_dir = previous_dir_for(&runtime_dir);
+        let staging_dir = staging_dir_for(&runtime_dir);
+        for (tree, name) in [
+            (&runtime_dir, "current.txt"),
+            (&previous_dir, "leftover.txt"),
+            (&staging_dir, "new.txt"),
+        ] {
+            fs::create_dir_all(tree).unwrap();
+            fs::write(tree.join(name), b"x").unwrap();
+        }
+
+        swap_in_runtime(&staging_dir, &runtime_dir).unwrap();
+
+        assert!(runtime_dir.join("new.txt").is_file());
+        assert!(!runtime_dir.join("current.txt").exists());
+        assert!(!previous_dir.exists());
+        assert!(!staging_dir.exists());
+    }
+
     /// Writes an embeddable archive in the host's format holding the two
     /// binaries and a packaged `resources/backend_versions.json`.
     fn write_embeddable_with_pins(archive: &Path, pins: &str) {
-        let files = [
-            (platform_binary_name("lemond"), b"lemond".to_vec()),
-            (platform_binary_name("lemonade"), b"lemonade".to_vec()),
-            (
-                "resources/backend_versions.json".to_owned(),
-                pins.as_bytes().to_vec(),
-            ),
-        ];
+        write_embeddable_archive(
+            archive,
+            &[
+                (platform_binary_name("lemond"), b"lemond".to_vec()),
+                (platform_binary_name("lemonade"), b"lemonade".to_vec()),
+                (
+                    "resources/backend_versions.json".to_owned(),
+                    pins.as_bytes().to_vec(),
+                ),
+            ],
+        );
+    }
+
+    /// Writes an embeddable archive in the host's format holding `files` under
+    /// an `embeddable/` root.
+    fn write_embeddable_archive(archive: &Path, files: &[(String, Vec<u8>)]) {
         let file = fs::File::create(archive).unwrap();
         if runtime_is_windows() {
             let mut writer = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default();
-            for (name, body) in &files {
+            for (name, body) in files {
                 writer
                     .start_file(format!("embeddable/{name}"), options)
                     .unwrap();
@@ -932,7 +1766,7 @@ mod tests {
         } else {
             let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
             let mut builder = tar::Builder::new(encoder);
-            for (name, body) in &files {
+            for (name, body) in files {
                 let mut header = tar::Header::new_ustar();
                 header.set_size(body.len() as u64);
                 header.set_mode(0o755);
@@ -956,13 +1790,13 @@ mod tests {
         fs::create_dir_all(&backend).unwrap();
         fs::write(backend.join("llama-server"), b"installed backend").unwrap();
 
-        let packaged = r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}"#;
+        let packaged = r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580"}}"#;
         let source = dir.join("source-archive");
         write_embeddable_with_pins(&source, packaged);
         let sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
         let manifest = LemonadeInstallManifest {
             env_id: "test".to_owned(),
-            version: "11.5.1".to_owned(),
+            version: TEST_LEMONADE_VERSION.to_owned(),
             runtime_dir: runtime_dir.clone(),
             lemond: lemond_path_in(&runtime_dir),
             lemonade: lemonade_path_in(&runtime_dir),
@@ -1027,12 +1861,20 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// Lemonade version of the restore tests' manifests: synthetic, so a bump
+    /// of the real pin does not touch these tests.
+    const TEST_LEMONADE_VERSION: &str = "1.2.3";
+
     /// Puts `source` where `prepare_embeddable_with` leaves the verified
-    /// archive of the `11.5.1` test manifests: `<root>/downloads/<name>`.
+    /// archive of the [`TEST_LEMONADE_VERSION`] test manifests: `<root>/downloads/<name>`.
     fn cache_archive(root: &Path, source: &Path) {
         let downloads = root.join("downloads");
         fs::create_dir_all(&downloads).unwrap();
-        fs::copy(source, downloads.join(embeddable_archive_name("11.5.1"))).unwrap();
+        fs::copy(
+            source,
+            downloads.join(embeddable_archive_name(TEST_LEMONADE_VERSION)),
+        )
+        .unwrap();
     }
 
     fn assert_no_pin_temp_files(dir: &Path) {
@@ -1049,15 +1891,64 @@ mod tests {
     }
 
     /// Runs the restore against a fake embeddable archive that ships
-    /// `{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}`,
+    /// `{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580"}}`,
     /// with `current` as the pin file already on disk. Returns what the restore
     /// returned and the pin file's content afterwards.
     fn restore_over(tag: &str, current: &str) -> (Option<PinFileBackup>, String) {
         restore_over_packaged(
             tag,
-            r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}"#,
+            r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580"}}"#,
             current,
         )
+    }
+
+    /// A runtime tree holding a pin file, with a verified embeddable archive
+    /// cached that ships its own packaged pin file, ready to be restored over.
+    struct RestoreFixture {
+        dir: TestRoot,
+        pins: PathBuf,
+        manifest: LemonadeInstallManifest,
+        sha256: String,
+    }
+
+    impl RestoreFixture {
+        fn new(tag: &str, packaged: &str, current: &str) -> Self {
+            let dir = scratch_dir(tag);
+            let root = dir.join("lemonade");
+            let runtime_dir = runtime_dir_in(&root);
+            fs::create_dir_all(runtime_dir.join("resources")).unwrap();
+            let pins = runtime_dir.join("resources/backend_versions.json");
+            fs::write(&pins, current).unwrap();
+            let source = dir.join("source-archive");
+            write_embeddable_with_pins(&source, packaged);
+            let sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
+            let manifest = LemonadeInstallManifest {
+                env_id: "test".to_owned(),
+                version: TEST_LEMONADE_VERSION.to_owned(),
+                runtime_dir: runtime_dir.clone(),
+                lemond: lemond_path_in(&runtime_dir),
+                lemonade: lemonade_path_in(&runtime_dir),
+                backend_recipe: LLAMACPP_RECIPE.to_owned(),
+                backend_name: ROCM_BACKEND_NAME.to_owned(),
+                installed_at_unix_ms: 0,
+            };
+            cache_archive(&root, &source);
+            Self {
+                dir,
+                pins,
+                manifest,
+                sha256,
+            }
+        }
+
+        fn restore(&self) -> Result<Option<PinFileBackup>> {
+            restore_packaged_backend_versions_with(
+                &self.manifest,
+                "resources/backend_versions.json",
+                &self.sha256,
+                || {},
+            )
+        }
     }
 
     /// [`restore_over`] with the pin file the archive ships given too.
@@ -1066,34 +1957,9 @@ mod tests {
         packaged: &str,
         current: &str,
     ) -> (Option<PinFileBackup>, String) {
-        let dir = scratch_dir(tag);
-        let root = dir.join("lemonade");
-        let runtime_dir = runtime_dir_in(&root);
-        fs::create_dir_all(runtime_dir.join("resources")).unwrap();
-        let pins = runtime_dir.join("resources/backend_versions.json");
-        fs::write(&pins, current).unwrap();
-        let source = dir.join("source-archive");
-        write_embeddable_with_pins(&source, packaged);
-        let sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
-        let manifest = LemonadeInstallManifest {
-            env_id: "test".to_owned(),
-            version: "11.5.1".to_owned(),
-            runtime_dir: runtime_dir.clone(),
-            lemond: lemond_path_in(&runtime_dir),
-            lemonade: lemonade_path_in(&runtime_dir),
-            backend_recipe: LLAMACPP_RECIPE.to_owned(),
-            backend_name: ROCM_BACKEND_NAME.to_owned(),
-            installed_at_unix_ms: 0,
-        };
-        cache_archive(&root, &source);
-        let backup = restore_packaged_backend_versions_with(
-            &manifest,
-            "resources/backend_versions.json",
-            &sha256,
-            || {},
-        )
-        .unwrap();
-        let after = fs::read_to_string(&pins).unwrap();
+        let fixture = RestoreFixture::new(tag, packaged, current);
+        let backup = fixture.restore().unwrap();
+        let after = fs::read_to_string(&fixture.pins).unwrap();
         // The backup, if any, still has to be able to put the file back.
         if let Some(backup) = &backup {
             assert!(backup.previous.is_some());
@@ -1107,8 +1973,8 @@ mod tests {
         let (backup, after) = restore_over("restore-keeps-user-edits", current);
 
         let value: serde_json::Value = serde_json::from_str(&after).unwrap();
-        assert_eq!(value["therock"]["version"], "7.13.0");
-        assert_eq!(value["llamacpp"]["rocm-stable"], "b9752");
+        assert_eq!(value["therock"]["version"], "10.1.0");
+        assert_eq!(value["llamacpp"]["rocm-stable"], "b11580");
         assert_eq!(value["llamacpp"]["vulkan"], "b1111", "{after}");
         assert_eq!(value["custom"]["x"], 1, "{after}");
         assert!(backup.is_some());
@@ -1116,7 +1982,7 @@ mod tests {
 
     #[test]
     fn restore_is_a_no_op_when_only_other_entries_differ_from_the_packaged_file() {
-        let current = r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752","vulkan":"b1111"}}"#;
+        let current = r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580","vulkan":"b1111"}}"#;
         let (backup, after) = restore_over("restore-noop-other-keys", current);
 
         assert!(backup.is_none(), "the alignment pins already match");
@@ -1127,26 +1993,26 @@ mod tests {
     fn restore_removes_a_pin_the_packaged_file_does_not_have() {
         // A packaged file without `llamacpp.rocm-stable` must not leave the
         // kept alignment pin behind; the user's other entries still survive.
-        let packaged = r#"{"therock":{"version":"7.13.0"},"llamacpp":{"vulkan":"b9747"}}"#;
-        let current = r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b11783","vulkan":"b1111"}}"#;
+        let packaged = r#"{"therock":{"version":"10.1.0"},"llamacpp":{"vulkan":"b11393"}}"#;
+        let current = r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11783","vulkan":"b1111"}}"#;
         let (backup, after) = restore_over_packaged("restore-removes-pin", packaged, current);
 
         assert!(backup.is_some(), "the kept rocm-stable pin is drift");
         let value: serde_json::Value = serde_json::from_str(&after).unwrap();
         assert!(value["llamacpp"].get("rocm-stable").is_none(), "{after}");
         assert_eq!(value["llamacpp"]["vulkan"], "b1111", "{after}");
-        assert_eq!(value["therock"]["version"], "7.13.0");
+        assert_eq!(value["therock"]["version"], "10.1.0");
     }
 
     #[test]
     fn restore_happens_when_only_the_rocm_stable_pin_drifted() {
-        let current = r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b11783"}}"#;
+        let current = r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11783"}}"#;
         let (backup, after) = restore_over("restore-only-rocm-stable", current);
 
         assert!(backup.is_some(), "a drifted llama.cpp tag alone is drift");
         let value: serde_json::Value = serde_json::from_str(&after).unwrap();
-        assert_eq!(value["llamacpp"]["rocm-stable"], "b9752");
-        assert_eq!(value["therock"]["version"], "7.13.0");
+        assert_eq!(value["llamacpp"]["rocm-stable"], "b11580");
+        assert_eq!(value["therock"]["version"], "10.1.0");
     }
 
     #[test]
@@ -1155,12 +2021,12 @@ mod tests {
 
         assert!(backup.is_some());
         let value: serde_json::Value = serde_json::from_str(&after).unwrap();
-        assert_eq!(value["therock"]["version"], "7.13.0");
+        assert_eq!(value["therock"]["version"], "10.1.0");
     }
 
     /// A runtime tree whose pin file holds a stale kept pin, and the manifest
     /// for it. The archive cache is left empty.
-    fn stale_pin_tree(tag: &str) -> (PathBuf, PathBuf, PathBuf, LemonadeInstallManifest) {
+    fn stale_pin_tree(tag: &str) -> (TestRoot, PathBuf, PathBuf, LemonadeInstallManifest) {
         let dir = scratch_dir(tag);
         let root = dir.join("lemonade");
         let runtime_dir = runtime_dir_in(&root);
@@ -1173,7 +2039,7 @@ mod tests {
         .unwrap();
         let manifest = LemonadeInstallManifest {
             env_id: "test".to_owned(),
-            version: "11.5.1".to_owned(),
+            version: TEST_LEMONADE_VERSION.to_owned(),
             runtime_dir: runtime_dir.clone(),
             lemond: lemond_path_in(&runtime_dir),
             lemonade: lemonade_path_in(&runtime_dir),
@@ -1223,7 +2089,7 @@ mod tests {
         let source = dir.join("source-archive");
         write_embeddable_with_pins(
             &source,
-            r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}"#,
+            r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580"}}"#,
         );
         cache_archive(&root, &source);
 
@@ -1254,7 +2120,7 @@ mod tests {
         let source = dir.join("source-archive");
         write_embeddable_with_pins(
             &source,
-            r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}"#,
+            r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580"}}"#,
         );
         let sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
         cache_archive(&root, &source);
@@ -1278,7 +2144,7 @@ mod tests {
         );
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&pins).unwrap()).unwrap();
-        assert_eq!(value["therock"]["version"], "7.13.0");
+        assert_eq!(value["therock"]["version"], "10.1.0");
         assert_eq!(
             value["custom"]["x"], 1,
             "the concurrent writer's other entries survive"
@@ -1300,7 +2166,7 @@ mod tests {
         let source = dir.join("source-archive");
         write_embeddable_with_pins(
             &source,
-            r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}"#,
+            r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580"}}"#,
         );
         let sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
         cache_archive(&root, &source);
@@ -1334,6 +2200,124 @@ mod tests {
         // Already gone is not an error.
         PinFileBackup::new(pins, None).put_back().unwrap();
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Restoring the packaged pins never writes through a file another writer
+    /// already staged next to `backend_versions.json`. The occupied names are
+    /// the ones the retired clock-and-pid temp naming would have picked
+    /// (`backend_versions.pins.tmp-<millis>-<pid>`), so a restore that still
+    /// used one would truncate a foreign file and rename it into place.
+    /// The restore tests above would pass for either writer; the foreign files
+    /// are what tell them apart.
+    #[test]
+    fn restoring_the_packaged_pins_never_reuses_another_writers_temp_file() {
+        let drifted = r#"{"therock":{"version":"7.14.1"},"llamacpp":{"rocm-stable":"b11783"}}"#;
+        let fixture = RestoreFixture::new(
+            "restore-foreign-temp",
+            r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}"#,
+            drifted,
+        );
+
+        // Each attempt starts from the drifted file again, since a restore of
+        // an already restored file writes nothing.
+        let mut restored = None;
+        assert_write_spares_foreign_temp_files(
+            |millis| retired_pin_temp_path(&fixture.pins, millis),
+            || {
+                fs::write(&fixture.pins, drifted)?;
+                restored = fixture.restore()?;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let after = fs::read_to_string(&fixture.pins).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&after).unwrap();
+        assert_eq!(value["therock"]["version"], "7.13.0", "{after}");
+        assert_eq!(value["llamacpp"]["rocm-stable"], "b9752", "{after}");
+        assert!(restored.is_some(), "a drifted pin file must be restored");
+        assert_no_pin_temp_files(fixture.pins.parent().unwrap());
+        fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// Putting a backup back spares foreign staged files for the same reason.
+    #[test]
+    fn putting_a_pin_file_backup_back_never_reuses_another_writers_temp_file() {
+        let dir = scratch_dir("pin-backup-foreign-temp");
+        let pins = dir.join("backend_versions.json");
+        let previous = br#"{"therock":{"version":"7.14.1"},"llamacpp":{"rocm-stable":"b11783"}}"#;
+        fs::write(&pins, br#"{"therock":{"version":"7.13.0"}}"#).unwrap();
+
+        assert_write_spares_foreign_temp_files(
+            |millis| retired_pin_temp_path(&pins, millis),
+            || PinFileBackup::new(pins.clone(), Some(previous.to_vec())).put_back(),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&pins).unwrap(), previous);
+        assert_no_pin_temp_files(&dir);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A put-back onto a runtime tree that has been removed fails, as it did
+    /// before the shared atomic writer, and recreates nothing: the shared
+    /// writer would build `resources/` just to hold the pin file. The failure
+    /// message and the absent directory are asserted together, since the
+    /// warning the caller prints says the previous file could not be put back.
+    #[test]
+    fn putting_a_pin_file_backup_back_into_a_removed_tree_fails_and_recreates_nothing() {
+        let dir = scratch_dir("pin-backup-removed-tree");
+        let resources = dir.join("runtime").join("resources");
+        let pins = resources.join("backend_versions.json");
+
+        let error = PinFileBackup::new(pins, Some(b"{}".to_vec()))
+            .put_back()
+            .expect_err("the tree is gone, so the previous pins cannot be put back into it");
+
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("failed to put back") && text.contains("not recreating"),
+            "{text}"
+        );
+        assert!(
+            !resources.exists(),
+            "put_back recreated {}",
+            resources.display()
+        );
+        assert!(!dir.join("runtime").exists(), "put_back recreated the tree");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The restore has the same rule: a runtime tree removed while the archive
+    /// was being read is not rebuilt around a freshly written pin file.
+    #[test]
+    fn restoring_the_packaged_pins_into_a_removed_tree_fails_and_recreates_nothing() {
+        let fixture = RestoreFixture::new(
+            "restore-removed-tree",
+            r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}"#,
+            r#"{"therock":{"version":"7.14.1"},"llamacpp":{"rocm-stable":"b11783"}}"#,
+        );
+        let runtime_dir = fixture.manifest.runtime_dir.clone();
+
+        let error = restore_packaged_backend_versions_with(
+            &fixture.manifest,
+            "resources/backend_versions.json",
+            &fixture.sha256,
+            || fs::remove_dir_all(&runtime_dir).unwrap(),
+        )
+        .expect_err("the tree is gone, so the packaged pins cannot be written into it");
+
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("failed to restore") && text.contains("not recreating"),
+            "{text}"
+        );
+        assert!(
+            !runtime_dir.exists(),
+            "the restore recreated {}",
+            runtime_dir.display()
+        );
+        fs::remove_dir_all(&fixture.dir).ok();
     }
 
     #[test]

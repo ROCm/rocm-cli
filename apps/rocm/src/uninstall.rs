@@ -9,10 +9,15 @@
 //! owns what only uninstall does on top of removing files:
 //!
 //! - undoing the PATH change the installer recorded making;
+//! - removing the fish completion script the Linux installer recorded writing,
+//!   when it is still the installer's own file;
 //! - deleting the running `rocm.exe` on Windows, which cannot unlink itself;
 //! - stopping the servers this machine manages before any of that, and
 //!   refusing to remove anything when a stop cannot be confirmed (EAI-8014),
 //!   plus the report for a removal that stops partway.
+//!
+//! [`apply_uninstall_plan`] lives here too: it is the one step that deletes,
+//! and it refuses a plan with a protected root on its own.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -21,6 +26,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use rocm_core::confirm::require_yes_or_interactive_with;
+use rocm_core::recovery_hint::{advise, with_try};
 use rocm_core::{AppPaths, interactive_terminal};
 
 use crate::uninstall_gate::{
@@ -28,14 +35,16 @@ use crate::uninstall_gate::{
     uninstall_removal_gate,
 };
 use crate::uninstall_plan::{
-    UninstallOptions, UninstallPlan, build_uninstall_plan, confirm_uninstall,
-    is_rocm_install_entry_name, plan_removes_recovery_tooling, remove_path, render_uninstall_plan,
+    PlanAudience, PlannedAs, UninstallOptions, UninstallPlan, UninstallPlanEntry,
+    build_uninstall_plan, confirm_uninstall, entry_path, is_rocm_install_entry_name,
+    plan_removes_recovery_tooling, remove_path, render_uninstall_plan,
 };
 
 /// The file, next to the installed binaries, in which `install.sh` and
 /// `install.ps1` record the PATH change they made, one per line:
-/// `profile <shell profile>` and `path-expr <how the block spells the folder>`
-/// from `install.sh`, `user-path <dir>` from `install.ps1`.
+/// `profile <shell profile>`, `path-expr <how the block spells the folder>`,
+/// and `completions <fish completion script>` from `install.sh`,
+/// `user-path <dir>` from `install.ps1`.
 pub(crate) const PATH_EDIT_RECORD: &str = ".rocm-cli-path-edit";
 
 const PROFILE_BLOCK_START: &str = "# >>> rocm-cli path >>>";
@@ -70,45 +79,209 @@ impl PathEdit {
     }
 }
 
+/// `rocm uninstall` has no `--force`; the flag is declared (hidden) only so this
+/// can answer it. Left undeclared, clap's nearest-name guess for `--force` is
+/// `--force-dev-binaries`, which removes development binaries, and a near miss
+/// such as `--forc` gets that same suggestion. Declared, those guesses land here
+/// instead, before anything is planned or removed.
+///
+/// The refusal ends with the command the user meant: the same `options`, with
+/// `--yes` in place of `--force`.
+pub(crate) fn reject_force(force: bool, options: &UninstallOptions) -> Result<()> {
+    if force {
+        bail!(with_try(
+            "`--force` is not an option of `rocm uninstall`; use `--yes` to skip the confirmation",
+            &uninstall_command_line(&confirmed(options))
+        ));
+    }
+    Ok(())
+}
+
+/// The `rocm uninstall` command line that runs with `options`, flags in a fixed
+/// order. It names only real flags, so never `--force`, and repeats every other
+/// flag as given, so following it is the same command the user typed with
+/// `--yes` added. Settings made through the environment (`ROCM_CLI_CONFIG_DIR`
+/// and the like) are not repeated: the advice is for the same shell the refused
+/// command ran in.
+pub(crate) fn uninstall_command_line(options: &UninstallOptions) -> String {
+    let UninstallOptions {
+        yes,
+        dry_run,
+        keep_binaries,
+        keep_config,
+        keep_data,
+        keep_cache,
+        force_dev_binaries,
+    } = options;
+    let flags = [
+        (dry_run, "--dry-run"),
+        (keep_binaries, "--keep-binaries"),
+        (keep_config, "--keep-config"),
+        (keep_data, "--keep-data"),
+        (keep_cache, "--keep-cache"),
+        (force_dev_binaries, "--force-dev-binaries"),
+        (yes, "--yes"),
+    ];
+    let mut line = String::from("rocm uninstall");
+    for (_, flag) in flags.iter().filter(|(set, _)| **set) {
+        line.push(' ');
+        line.push_str(flag);
+    }
+    line
+}
+
+/// What `rocm uninstall --help` prints after the flags: what it never removes,
+/// and examples. Kept beside the command it describes; `cli.rs` attaches it.
+pub(crate) const UNINSTALL_AFTER_HELP: &str = "Never removes /, your home folder or one containing it, another user's home, a \
+system location (/usr, /etc, /lib, /run, ...; Windows, Program Files, ProgramData, ...), or a shared \
+folder (anything directly under /, /var/lib, /mnt/<drive>, ...). Outside your home folder it \
+removes only a folder holding the .rocm-cli-root file ROCm CLI writes into folders it creates. A \
+refusal stops the whole uninstall and says what clears it. A rocm run from a Python environment \
+(installed by pip, pipx or uv tool) is left in place, with the command that removes it: `pip \
+uninstall rocm-cli`, `pipx uninstall rocm-cli` or `uv tool uninstall rocm-cli`. See the README for \
+the full rules.\n\n\
+EXAMPLES:\n  \
+rocm uninstall --dry-run\n  \
+rocm uninstall\n  \
+rocm uninstall --keep-data --yes";
+
+/// `options` with the confirmation given, as the advice in a refusal runs it.
+fn confirmed(options: &UninstallOptions) -> UninstallOptions {
+    UninstallOptions {
+        yes: true,
+        ..options.clone()
+    }
+}
+
+/// Whether `options` may remove what its plan lists without asking: `Ok(true)`
+/// with `--yes`, `Ok(false)` when there is a terminal to ask at, and otherwise
+/// the shared `--yes` refusal, ending with the same command confirmed.
+/// `interactive` is the terminal probe, injected so a test can take either
+/// side of it.
+pub(crate) fn approval(
+    options: &UninstallOptions,
+    interactive: impl FnOnce() -> bool,
+) -> Result<bool> {
+    require_yes_or_interactive_with(options.yes, "uninstall", interactive)
+        .map_err(|refusal| advise(refusal, &uninstall_command_line(&confirmed(options))))
+}
+
 pub(crate) fn uninstall(options: UninstallOptions) -> Result<()> {
-    let paths = AppPaths::discover()?;
-    uninstall_with_paths(&paths, &options)
+    let (paths, sources) = AppPaths::discover_with_sources()?;
+    uninstall_with_paths_and_sources(&paths, &sources, &options)
 }
 
 /// The whole `uninstall` command against a given [`AppPaths`].
 ///
-/// Split from [`uninstall`] only so a test can drive the real command — plan,
+/// Split from [`uninstall`] so a test can drive the real command — plan,
 /// confirm gate, stop pass, removal — against an isolated root, instead of
 /// exercising the pieces separately and taking the wiring between them on faith.
+#[cfg(test)]
 pub(crate) fn uninstall_with_paths(paths: &AppPaths, options: &UninstallOptions) -> Result<()> {
-    let plan = build_uninstall_plan(paths, options)?;
-    print!("{}", render_uninstall_plan(&plan, options));
+    uninstall_with_paths_and_sources(paths, &rocm_core::AppPathSources::default(), options)
+}
 
-    if plan_is_empty(&plan) || options.dry_run {
+fn uninstall_with_paths_and_sources(
+    paths: &AppPaths,
+    sources: &rocm_core::AppPathSources,
+    options: &UninstallOptions,
+) -> Result<()> {
+    let plan = build_uninstall_plan(paths, sources, options)?;
+    print!(
+        "{}",
+        render_uninstall_plan(
+            &plan,
+            options,
+            PlanAudience::for_command(interactive_terminal())
+        )
+    );
+    run_uninstall_plan_with_stop(
+        Some(paths),
+        &plan,
+        options,
+        interactive_terminal,
+        confirm_uninstall,
+    )
+}
+
+/// Everything after the review is printed: refuse, preview, confirm, remove.
+///
+/// How to tell whether the terminal is interactive and how to ask are passed
+/// in, so tests can prove the refusal comes before the prompt rather than only
+/// before the first removal.
+#[cfg(test)]
+pub(crate) fn run_uninstall_plan(
+    plan: &UninstallPlan,
+    options: &UninstallOptions,
+    interactive: impl FnOnce() -> bool,
+    confirm: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    run_uninstall_plan_with_stop(None, plan, options, interactive, confirm)
+}
+
+fn run_uninstall_plan_with_stop(
+    paths: Option<&AppPaths>,
+    plan: &UninstallPlan,
+    options: &UninstallOptions,
+    interactive: impl FnOnce() -> bool,
+    confirm: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    // A refused root stops the whole command, before the prompt and before the
+    // first removal: removing the rest and then failing would leave a partial
+    // uninstall behind a folder that was never going to be removed. A dry run
+    // fails too, so `rocm uninstall --dry-run && rocm uninstall --yes` cannot
+    // read a refusal as a go-ahead; its review above already carries the advice.
+    if let Some(error) = plan.refusal_error() {
+        if options.dry_run {
+            bail!("uninstall would be refused; see the review above");
+        }
+        bail!(error);
+    }
+
+    if plan_is_empty(plan) || options.dry_run {
         return Ok(());
     }
 
-    if !options.yes {
-        if !interactive_terminal() {
-            bail!("uninstall requires --yes outside an interactive terminal");
-        }
-        if !confirm_uninstall()? {
-            println!("uninstall cancelled");
-            return Ok(());
-        }
+    let already_approved = approval(options, interactive)?;
+    if !already_approved && !confirm()? {
+        println!("uninstall cancelled");
+        return Ok(());
     }
 
-    // Only an uninstall that takes away the means of stopping a server has to
-    // stop it first; a cache-only run leaves `rocm services stop` and every
-    // service record in place.
-    let removes_recovery_tooling = plan_removes_recovery_tooling(&plan, paths);
-    stop_managed_services_then_remove(&plan, || {
-        if removes_recovery_tooling {
-            stop_managed_services_before_uninstall(paths)
+    if let Some(paths) = paths {
+        // Only an uninstall that takes away the means of stopping a server has to
+        // stop it first; a cache-only run leaves `rocm services stop` and every
+        // service record in place.
+        let removes_recovery_tooling = plan_removes_recovery_tooling(plan, paths);
+        // Serialize against an in-flight `rocm serve --managed` launch that has
+        // written its `.endpoint-key` but not yet published its `<id>.json`
+        // manifest: holding the managed-launch lock ensures any in-flight launch
+        // finishes publishing its manifest before our scan reads `services_dir`,
+        // and blocks new launches while we stop and remove. Only acquire when
+        // `services_dir` already exists so we never create `services/launch.lock`
+        // on a clean host. On Windows, drop the lock right before `execute_plan`
+        // removes `data_dir` (which contains `launch.lock`) so open-handle
+        // sharing rules do not block directory removal.
+        let launch_lock = if removes_recovery_tooling && paths.services_dir().is_dir() {
+            Some(
+                rocm_core::FileLock::acquire(paths.managed_launch_lock_path())
+                    .context("failed to acquire managed-launch lock before uninstall")?,
+            )
         } else {
-            Ok(ManagedServiceStopReport::default())
-        }
-    })
+            None
+        };
+        stop_managed_services_then_remove_with_lock(plan, launch_lock, || {
+            if removes_recovery_tooling {
+                stop_managed_services_before_uninstall(paths)
+            } else {
+                Ok(ManagedServiceStopReport::default())
+            }
+        })?;
+    } else {
+        apply_uninstall_plan(plan)?;
+    }
+    println!("uninstall complete");
+    Ok(())
 }
 
 /// Stop the servers this machine manages, then remove the planned paths — in
@@ -124,6 +297,7 @@ pub(crate) fn uninstall_with_paths(paths: &AppPaths, options: &UninstallOptions)
 /// — which no test can reliably provoke from a real process — and assert that
 /// not one planned path was removed. Deleting the stop from this function makes
 /// those tests fail.
+#[cfg(test)]
 fn stop_managed_services_then_remove(
     plan: &UninstallPlan,
     stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
@@ -131,9 +305,25 @@ fn stop_managed_services_then_remove(
     stop_then_remove_with(plan, stop_managed_services, remove_path)
 }
 
+fn stop_managed_services_then_remove_with_lock(
+    plan: &UninstallPlan,
+    launch_lock: Option<rocm_core::FileLock>,
+    stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
+) -> Result<()> {
+    stop_then_remove_writing_to_with_lock(
+        plan,
+        launch_lock,
+        stop_managed_services,
+        remove_path,
+        delete_running_executable,
+        &mut std::io::stderr(),
+    )
+}
+
 /// [`stop_managed_services_then_remove`] with the removal of one path supplied,
 /// so a test can make it fail partway, which a real filesystem does not do on
 /// demand.
+#[cfg(test)]
 fn stop_then_remove_with(
     plan: &UninstallPlan,
     stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
@@ -145,10 +335,29 @@ fn stop_then_remove_with(
 /// [`stop_then_remove_with`] with the stream the stop pass's warnings go to, so
 /// a test can read what the operator would see on stderr and in which order
 /// relative to the abort.
+#[cfg(test)]
 fn stop_then_remove_writing_to(
     plan: &UninstallPlan,
     stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
     remove: impl Fn(&Path) -> Result<()>,
+    warnings_out: &mut impl std::io::Write,
+) -> Result<()> {
+    stop_then_remove_writing_to_with_lock(
+        plan,
+        None,
+        stop_managed_services,
+        remove,
+        delete_running_executable,
+        warnings_out,
+    )
+}
+
+fn stop_then_remove_writing_to_with_lock(
+    plan: &UninstallPlan,
+    launch_lock: Option<rocm_core::FileLock>,
+    stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
+    remove: impl Fn(&Path) -> Result<()>,
+    self_delete: impl Fn(&Path) -> Result<String>,
     warnings_out: &mut impl std::io::Write,
 ) -> Result<()> {
     let stop_report = stop_managed_services()?;
@@ -161,6 +370,16 @@ fn stop_then_remove_writing_to(
         println!("{line}");
     }
 
+    // On Windows an open lock handle inside `services_dir` blocks removing
+    // `data_dir` with `ERROR_SHARING_VIOLATION`, so release it once the scan
+    // and stop pass have completed. On Unix an unlinked open fd stays valid, so
+    // keeping `_launch_lock` alive until removal completes keeps concurrent
+    // launches serialized across the entire deletion as well.
+    #[cfg(windows)]
+    drop(launch_lock);
+    #[cfg(not(windows))]
+    let _launch_lock = launch_lock;
+
     // PATH changes, the planned entries and the running executable go through
     // `execute_plan_with`, which says exactly what is and is not removed when a
     // step fails partway.
@@ -169,38 +388,80 @@ fn stop_then_remove_writing_to(
         &stopped_during_run_note(&stop_report),
         &mut |line| println!("{line}"),
         &remove,
+        &self_delete,
     )?;
-    println!("uninstall complete");
     Ok(())
+}
+
+/// Remove everything `plan` lists, reporting each step as it happens.
+///
+/// Refuses again on its own, so no caller can reach a removal with a protected
+/// root in the plan, whatever it checked first.
+pub(crate) fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<()> {
+    execute_plan(plan, &mut |line| println!("{line}"))
 }
 
 /// Carry out `plan`, handing `report` a line for each step as soon as it is
 /// done, so a failure partway still leaves the user told what already changed.
 ///
-/// The PATH changes are undone first, so a change that cannot be undone stops
+/// A plan with a refused root is refused here before anything changes. The
+/// PATH changes are undone first, so a change that cannot be undone stops
 /// the uninstall before anything is removed: `rocm`, the user's settings, and
 /// the record of the change are all still there to retry with. Then the
 /// config, data, and cache go, while `rocm` is still there to retry a failure
 /// with; then the binaries, and the record only once every change is undone.
-#[cfg(all(test, unix))]
+/// A fish completion script that cannot be removed is reported as a warning
+/// and the rest goes on.
 fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<()> {
-    execute_plan_with(plan, "", report, &remove_path)
+    execute_plan_with(plan, "", report, &remove_path, &delete_running_executable)
 }
 
-/// [`execute_plan`] with the removal of one path supplied, so a test can make it
-/// fail partway, which a real filesystem does not do on demand.
+/// [`execute_plan`] with the removal of one path and the final self-delete step
+/// supplied, so a test can make either fail partway, which a real filesystem
+/// does not do on demand.
 ///
 /// The removal is not transactional: there is no rollback, so a failure partway
 /// can leave the binaries and service records gone while a server the gate judged
 /// stopped is not. The error therefore says what was removed, what failed (and
 /// may be partly removed, since a directory is deleted child by child), and what
 /// was not attempted, instead of a bare "failed to remove".
+enum RemovalStep<'a> {
+    Entry {
+        name: String,
+        entry: &'a UninstallPlanEntry,
+    },
+    PathRecord {
+        name: String,
+        path: &'a Path,
+    },
+}
+
+impl RemovalStep<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Entry { name, .. } | Self::PathRecord { name, .. } => name,
+        }
+    }
+}
+
 fn execute_plan_with(
     plan: &UninstallPlan,
     stopped_note: &str,
     report: &mut dyn FnMut(String),
     remove: &dyn Fn(&Path) -> Result<()>,
+    self_delete: &dyn Fn(&Path) -> Result<String>,
 ) -> Result<()> {
+    if let Some(error) = plan.refusal_error() {
+        bail!(error);
+    }
+    // Every entry is checked once before anything changes, so one that moved
+    // since the review stops the uninstall with the PATH change still in place,
+    // and again right before its own removal below.
+    for entry in &plan.actions {
+        if entry.kind != SHELL_COMPLETIONS_KIND {
+            recheck(entry)?;
+        }
+    }
     for edit in &plan.path_edits {
         match apply_path_edit(edit) {
             Ok(line) => report(line),
@@ -227,48 +488,116 @@ fn execute_plan_with(
     let non_binaries = plan.actions.iter().filter(|entry| !is_binary(entry.kind));
     let binaries = plan.actions.iter().filter(|entry| is_binary(entry.kind));
     // Every step in the order it runs, named as the operator will read it.
-    let mut steps: Vec<(String, PathBuf)> = non_binaries
+    let mut steps: Vec<RemovalStep<'_>> = non_binaries
         .chain(binaries)
-        .map(|entry| {
-            (
-                format!("{} {}", entry.kind, entry.path.display()),
-                entry.path.clone(),
-            )
+        .map(|entry| RemovalStep::Entry {
+            name: format!("{} {}", entry.kind, entry.path.display()),
+            entry,
         })
         .collect();
     if let Some(record) = &plan.path_record {
-        steps.push((
-            format!("install record {}", record.display()),
-            record.clone(),
-        ));
+        steps.push(RemovalStep::PathRecord {
+            name: format!("install record {}", record.display()),
+            path: record.as_path(),
+        });
     }
+
     let mut removed: Vec<String> = Vec::new();
-    for (index, (name, path)) in steps.iter().enumerate() {
-        if let Err(error) = remove(path) {
-            let untouched: Vec<String> = steps[index + 1..]
-                .iter()
-                .map(|(name, _)| name.clone())
-                .chain(
-                    plan.self_delete
-                        .iter()
-                        .map(|exe| format!("binary {} (the running program)", exe.display())),
-                )
-                .collect();
-            return Err(error
-                .context(format!("failed to remove {}", path.display()))
-                .context(partial_removal_note(
-                    &removed,
-                    name,
-                    &untouched,
-                    stopped_note,
-                )));
+    for (index, step) in steps.iter().enumerate() {
+        match step {
+            RemovalStep::Entry { name, entry } if entry.kind == SHELL_COMPLETIONS_KIND => {
+                // A fish completion script keeps its own, softer check: the review may
+                // have sat at a prompt, so it is looked at again, only the regular file
+                // that was planned is removed, and a failure is a warning, not a stop.
+                if is_not_a_regular_file(&entry.path) {
+                    report(format!(
+                        "warning: left {name} in place: it is no longer the regular file that was \
+                         reviewed"
+                    ));
+                    continue;
+                }
+                match remove(&entry.path) {
+                    Ok(()) => {
+                        report(format!("removed {name}"));
+                        removed.push(name.clone());
+                    }
+                    // Completions are best effort when installed, so a script that
+                    // cannot be removed does not stop the uninstall either.
+                    Err(error) => report(format!(
+                        "warning: could not remove {name}: {error:#}\n  \
+                         The uninstall went on without it; delete that file yourself so fish \
+                         stops completing rocm."
+                    )),
+                }
+            }
+            RemovalStep::Entry { name, entry } => {
+                let Some(target) = recheck(entry)? else {
+                    // Already gone, as for a cache folder inside a data folder removed
+                    // just before it: the review listed it and it is gone, so it is
+                    // reported like every other entry rather than left unaccounted for.
+                    report(format!("removed {name}"));
+                    removed.push(name.clone());
+                    continue;
+                };
+                if let Err(error) = remove(&target) {
+                    let untouched: Vec<String> =
+                        steps[index + 1..]
+                            .iter()
+                            .map(|s| s.name().to_owned())
+                            .chain(plan.self_delete.iter().map(|exe| {
+                                format!("binary {} (the running program)", exe.display())
+                            }))
+                            .collect();
+                    return Err(error
+                        .context(format!("failed to remove {}", entry.path.display()))
+                        .context(partial_removal_note(
+                            &removed,
+                            name,
+                            &untouched,
+                            stopped_note,
+                        )));
+                }
+                report(format!("removed {name}"));
+                removed.push(name.clone());
+            }
+            RemovalStep::PathRecord { name, path } => {
+                if let Err(error) = remove(path) {
+                    let untouched: Vec<String> =
+                        steps[index + 1..]
+                            .iter()
+                            .map(|s| s.name().to_owned())
+                            .chain(plan.self_delete.iter().map(|exe| {
+                                format!("binary {} (the running program)", exe.display())
+                            }))
+                            .collect();
+                    return Err(error
+                        .context(format!("failed to remove {}", path.display()))
+                        .context(partial_removal_note(
+                            &removed,
+                            name,
+                            &untouched,
+                            stopped_note,
+                        )));
+                }
+                report(format!("removed {name}"));
+                removed.push(name.clone());
+            }
         }
-        report(format!("removed {name}"));
-        removed.push(name.clone());
     }
 
     if let Some(exe) = &plan.self_delete {
-        report(delete_running_executable(exe)?);
+        let label = format!("binary {} (the running program)", exe.display());
+        match self_delete(exe) {
+            Ok(line) => report(line),
+            Err(error) => {
+                return Err(error.context(partial_removal_note(
+                    &removed,
+                    &label,
+                    &[],
+                    stopped_note,
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -316,6 +645,95 @@ fn partial_removal_note(
     )
 }
 
+/// Check `entry` again against what the review saw, and return what to
+/// remove: `None` when it is already gone (for example inside a folder removed
+/// earlier in the plan).
+///
+/// Check, then act on what was checked. The review judged where a real
+/// directory resolved to when it was made; a parent swapped for a
+/// symlink while the prompt was open would point the same spelling at
+/// a different folder. Resolve again, refuse if it moved, and remove
+/// the resolved location rather than re-walking the spelling.
+fn recheck(entry: &UninstallPlanEntry) -> Result<Option<PathBuf>> {
+    let target = match &entry.planned {
+        PlannedAs::Unchecked => entry.path.clone(),
+        PlannedAs::Dir(planned) => match rocm_core::canonicalize_for_compare(&entry.path) {
+            Ok(now) if &now == planned => now,
+            Ok(now) => bail!(
+                "stopped before removing the {} folder {}: it now resolves to {}, not {} as \
+                 the review showed. Anything reported as removed above is gone; nothing \
+                 after it was touched. Check the folder and run the uninstall again.",
+                entry.kind,
+                entry.path.display(),
+                now.display(),
+                planned.display()
+            ),
+            // Already gone, e.g. inside a folder removed earlier in the plan.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to resolve {} before removing it",
+                        entry.path.display()
+                    )
+                });
+            }
+        },
+        // A link or file is unlinked, never walked — unless it has turned
+        // into something else since the review: a link replaced by a real
+        // folder would otherwise be removed recursively, unreviewed.
+        PlannedAs::Link { parent } | PlannedAs::File { parent } => {
+            let was_link = matches!(entry.planned, PlannedAs::Link { .. });
+            let spelled = entry_path(&entry.path);
+            let now = match std::fs::symlink_metadata(&spelled) {
+                Ok(now) => now,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("failed to check {} before removing it", spelled.display())
+                    });
+                }
+            };
+            let unchanged = if was_link {
+                now.file_type().is_symlink()
+            } else {
+                now.is_file()
+            };
+            if !unchanged {
+                bail!(
+                    "stopped before removing the {} {}: it was a {} when reviewed and is \
+                     not one now. Anything reported as removed above is gone; nothing after \
+                     it was touched. Check it and run the uninstall again.",
+                    entry.kind,
+                    entry.path.display(),
+                    if was_link { "symbolic link" } else { "file" }
+                );
+            }
+            let parent_now = spelled
+                .parent()
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        std::path::Path::new(".")
+                    } else {
+                        p
+                    }
+                })
+                .and_then(|p| rocm_core::canonicalize_for_compare(p).ok());
+            if parent.is_some() && &parent_now != parent {
+                bail!(
+                    "stopped before removing the {} {}: the folder holding it now resolves \
+                     somewhere else than the review showed. Anything reported as removed \
+                     above is gone; nothing after it was touched.",
+                    entry.kind,
+                    entry.path.display()
+                );
+            }
+            spelled
+        }
+    };
+    Ok(Some(target))
+}
+
 pub(crate) const fn plan_is_empty(plan: &UninstallPlan) -> bool {
     plan.actions.is_empty()
         && plan.path_edits.is_empty()
@@ -360,7 +778,8 @@ pub(crate) fn render_extra_plan(output: &mut String, plan: &UninstallPlan) {
 // ---------------------------------------------------------------------------
 
 /// Plan undoing the PATH change the installer made for `bin_dir`, the folder
-/// whose ROCm CLI entries `removed` lists.
+/// whose ROCm CLI entries `removed` lists, and (on Linux) removing the fish
+/// completion script it recorded writing for them.
 ///
 /// Only a change the installer recorded (or the shell-profile block it marks as
 /// its own) is undone, never a PATH line the user wrote. And it is left in place
@@ -413,6 +832,9 @@ pub(crate) fn plan_path_edits(
             ));
         }
     } else {
+        if plan_completion_removals(plan, &entries, bin_dir) {
+            unreadable = true;
+        }
         let mut path_exprs = profile_path_exprs(bin_dir, home);
         for (kind, target) in &entries {
             if *kind == "path-expr" && !path_exprs.contains(target) {
@@ -506,6 +928,169 @@ pub(crate) fn plan_path_edits(
             bin_dir.display()
         )),
     }
+}
+
+/// The plan entry kind for a fish completion script `install.sh` wrote. A
+/// failure to remove one is a warning, not a stop: the installer treats
+/// completions as best effort, so uninstall does too.
+pub(crate) const SHELL_COMPLETIONS_KIND: &str = "shell completions";
+
+/// The first line of the fish completion script `install.sh` writes, followed
+/// by the folder it installed into. Kept in step with `FISH_COMPLETIONS_MARKER`
+/// in `install.sh`, which a test below checks.
+const FISH_COMPLETIONS_MARKER: &[u8] = b"# rocm-cli fish completions for ";
+
+/// Plan removing the fish completion scripts `install.sh` recorded writing.
+///
+/// They only describe the binaries being removed, so they go with them even
+/// when the PATH change stays for other programs in the folder. `rocm.fish` is
+/// one fixed path that the user, or another install folder, may have written
+/// since, so a script is removed only when it is still a regular file whose
+/// first line is the installer's marker naming `bin_dir`. Any other script the
+/// record names is left in place, and the review says why.
+///
+/// Returns whether a script could not be checked, in which case the record has
+/// to outlive this uninstall so a later one can look again.
+fn plan_completion_removals(
+    plan: &mut UninstallPlan,
+    entries: &[(&str, OsString)],
+    bin_dir: &Path,
+) -> bool {
+    plan_completion_removals_with(plan, entries, bin_dir, fish_completions_owner)
+}
+
+/// [`plan_completion_removals`] with the reading of a script's marker line
+/// supplied, so a script that cannot be read is testable without relying on
+/// file permissions, which root ignores.
+fn plan_completion_removals_with(
+    plan: &mut UninstallPlan,
+    entries: &[(&str, OsString)],
+    bin_dir: &Path,
+    read_owner: impl Fn(&Path) -> std::io::Result<Option<PathBuf>>,
+) -> bool {
+    let mut unchecked = false;
+    for (kind, target) in entries {
+        if *kind != "completions" {
+            continue;
+        }
+        let path = PathBuf::from(target);
+        if !is_recorded_fish_script(&path) {
+            plan.skipped.push(format!(
+                "the install record names {} as fish completions, which is not an absolute \
+                 path ending in completions/rocm.fish without `..`, so it is left in place",
+                path.display()
+            ));
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            // Already gone: nothing to remove or to say.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                plan.warnings.push(format!(
+                    "could not look at {} to check that the installer wrote it, so it is left \
+                     in place: {error}",
+                    path.display()
+                ));
+                unchecked = true;
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            plan.skipped.push(format!(
+                "fish completions {} left in place: it is a link, and the installer writes a file",
+                path.display()
+            ));
+            continue;
+        }
+        if !meta.is_file() {
+            plan.skipped.push(format!(
+                "fish completions {} left in place: it is not a regular file, and the installer \
+                 writes a file",
+                path.display()
+            ));
+            continue;
+        }
+        match read_owner(&path) {
+            Ok(Some(owner)) if same_folder(&owner, bin_dir) => {
+                plan.actions.push(UninstallPlanEntry {
+                    kind: SHELL_COMPLETIONS_KIND,
+                    path,
+                    // Re-checked by its own rule in `execute_plan`.
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
+                });
+            }
+            Ok(Some(owner)) => plan.skipped.push(format!(
+                "fish completions {} left in place: the rocm-cli install in {} wrote it, not \
+                 this one in {}",
+                path.display(),
+                owner.display(),
+                bin_dir.display()
+            )),
+            Ok(None) => plan.skipped.push(format!(
+                "fish completions {} left in place: it does not start with the rocm-cli \
+                 installer's marker, so the installer did not write it",
+                path.display()
+            )),
+            Err(error) => {
+                plan.warnings.push(format!(
+                    "could not read {} to check that the installer wrote it, so it is left in \
+                     place; delete it yourself if you no longer want it: {error}",
+                    path.display()
+                ));
+                unchecked = true;
+            }
+        }
+    }
+    unchecked
+}
+
+/// Whether `path` is now something other than a regular file, such as a link
+/// or a folder. A path that is gone, or that cannot be looked at, is not: the
+/// removal that follows then reports that itself.
+fn is_not_a_regular_file(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Ok(meta) if !meta.is_file())
+}
+
+/// Whether a `completions` line in the record names a path `install.sh`
+/// writes: absolute, with no `..`, and ending in `completions/rocm.fish`. The
+/// record sits in a user-writable folder, so a line naming anything else is not
+/// one the installer wrote.
+fn is_recorded_fish_script(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && path.file_name().is_some_and(|name| name == "rocm.fish")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "completions")
+}
+
+/// The install folder named by the marker on the first line of `path`, or
+/// `None` when that line is not the installer's marker.
+fn fish_completions_owner(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::io::{BufRead as _, BufReader};
+    let mut first = Vec::new();
+    BufReader::new(fs::File::open(path)?).read_until(b'\n', &mut first)?;
+    let line = first.strip_suffix(b"\n").unwrap_or(&first);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    Ok(line
+        .strip_prefix(FISH_COMPLETIONS_MARKER)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(os_string_from_bytes(dir))))
+}
+
+/// Whether `a` and `b` name the same folder, as spelled or with links
+/// resolved: the installer names the folder as `$HOME` spelled it, while the
+/// running binary reports it resolved.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
 }
 
 /// The `kind target` lines of a PATH-edit record. A target is kept as the
@@ -820,6 +1405,26 @@ fn delete_running_executable(exe: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_help_and_the_python_skip_notice_name_the_same_commands() {
+        // The help's claim that a binary in a Python environment is left in place
+        // is proved by scenario `uninstall-26` (the notice and no planned binary);
+        // this pins that help and notice name the same removal commands, which
+        // `python_install::skip_notice` is the source of.
+        let notice = crate::python_install::skip_notice(Path::new("venv/bin/rocm"));
+        for command in [
+            "pip uninstall rocm-cli",
+            "pipx uninstall rocm-cli",
+            "uv tool uninstall rocm-cli",
+        ] {
+            assert!(
+                UNINSTALL_AFTER_HELP.contains(command),
+                "help lacks {command}"
+            );
+            assert!(notice.contains(command), "notice lacks {command}");
+        }
+    }
+
     /// A fresh directory under the system temp dir, removed on drop.
     struct Scratch(PathBuf);
 
@@ -1031,7 +1636,8 @@ mod tests {
             self_delete: Some(PathBuf::from("/opt/bin/rocm.exe")),
             ..UninstallPlan::default()
         };
-        let output = render_uninstall_plan(&plan, &UninstallOptions::default());
+        let output =
+            render_uninstall_plan(&plan, &UninstallOptions::default(), PlanAudience::Captured);
         for expected in [
             "2 item(s) would be removed:",
             "  - install record: /opt/bin/.rocm-cli-path-edit",
@@ -1108,6 +1714,7 @@ mod tests {
                 .map(|path| crate::uninstall_plan::UninstallPlanEntry {
                     kind: "binary",
                     path: path.clone(),
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
                 })
                 .collect();
             plan
@@ -1127,9 +1734,130 @@ mod tests {
                 crate::uninstall_plan::UninstallPlanEntry {
                     kind: "config",
                     path: config.clone(),
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
                 },
             );
             Ok((plan, config))
+        }
+
+        /// The check made again right before each removal treats an entry
+        /// that is already gone as removed (`recheck`'s `NotFound` arm), so a
+        /// planned folder an earlier step removed with its parent — the cache
+        /// folder inside the data folder, when only the data folder is set —
+        /// neither stops the uninstall as unresolvable nor goes unreported.
+        #[test]
+        fn an_entry_removed_with_an_earlier_one_is_still_reported() -> Result<()> {
+            let layout = layout()?;
+            let data = layout.home.join(".rocm").join("data");
+            let cache = data.join("cache");
+            fs::create_dir_all(&cache)?;
+            let dir = |kind, path: &Path| -> Result<crate::uninstall_plan::UninstallPlanEntry> {
+                Ok(crate::uninstall_plan::UninstallPlanEntry {
+                    kind,
+                    path: path.to_path_buf(),
+                    planned: PlannedAs::Dir(rocm_core::canonicalize_for_compare(path)?),
+                })
+            };
+            let plan = UninstallPlan {
+                actions: vec![dir("data", &data)?, dir("cache", &cache)?],
+                ..UninstallPlan::default()
+            };
+
+            let (lines, result) = run(&plan);
+            result?;
+            assert_eq!(
+                lines,
+                vec![
+                    format!("removed data {}", data.display()),
+                    format!("removed cache {}", cache.display()),
+                ]
+            );
+            assert!(!data.exists());
+            Ok(())
+        }
+
+        /// A refused root stops the uninstall before the installer's PATH
+        /// change is undone, not only before the first removal: "nothing was
+        /// removed" covers the shell profile too.
+        #[test]
+        fn a_refused_plan_leaves_the_path_change_in_place() -> Result<()> {
+            let layout = layout()?;
+            let profile = layout.home.join(".bashrc");
+            let contents = format!("export A=1\n{POSIX_BLOCK}");
+            fs::write(&profile, &contents)?;
+            let record = record(&layout, &format!("profile {}\n", profile.display()))?;
+            let mut plan = with_binaries(&layout, plan_for(&layout));
+            assert!(!plan.path_edits.is_empty(), "{plan:?}");
+            // A fish completion script the installer wrote, planned for
+            // removal: the refusal keeps it too, despite its softer rule.
+            let fish = layout.home.join("completions").join("rocm.fish");
+            fs::create_dir_all(fish.parent().expect("parent"))?;
+            fs::write(&fish, "# rocm-cli fish completions for x\n")?;
+            plan.actions.insert(
+                0,
+                crate::uninstall_plan::UninstallPlanEntry {
+                    kind: SHELL_COMPLETIONS_KIND,
+                    path: fish.clone(),
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
+                },
+            );
+            plan.refused.push(crate::uninstall_plan::RefusedRoot {
+                kind: "data",
+                path: layout.home.clone(),
+                resolved: None,
+                real: None,
+                why: rocm_core::ProtectedLocation::Home,
+                source: rocm_core::AppPathSource::Default,
+            });
+
+            let (lines, result) = run(&plan);
+            let error = format!("{:#}", result.expect_err("a refused plan must fail"));
+            assert!(error.contains("nothing was removed"), "{error}");
+            assert!(lines.is_empty(), "nothing may be reported: {lines:?}");
+            assert_eq!(fs::read_to_string(&profile)?, contents);
+            assert!(record.exists() && layout.removed.iter().all(|path| path.exists()));
+            assert!(
+                fish.is_file(),
+                "a refused plan removed the fish completions"
+            );
+            Ok(())
+        }
+
+        /// A binary that is no longer what the review saw stops the uninstall
+        /// before anything changes, PATH change included: the entries are all
+        /// checked once before the first step, with the resolver the plan was
+        /// built with.
+        #[test]
+        fn a_binary_that_became_a_folder_stops_before_the_path_change() -> Result<()> {
+            let layout = layout()?;
+            let profile = layout.home.join(".bashrc");
+            let contents = format!("export A=1\n{POSIX_BLOCK}");
+            fs::write(&profile, &contents)?;
+            record(&layout, &format!("profile {}\n", profile.display()))?;
+            let mut plan = UninstallPlan::default();
+            crate::uninstall_plan::plan_installed_binaries(
+                &mut plan,
+                &UninstallOptions::default(),
+                || Ok(layout.removed[0].clone()),
+                Some(&layout.home),
+                &rocm_core::canonicalize_for_compare,
+            )?;
+            assert!(!plan.path_edits.is_empty(), "{plan:?}");
+            let swapped = &layout.removed[1];
+            fs::remove_file(swapped)?;
+            fs::create_dir(swapped)?;
+            fs::write(swapped.join("keep.txt"), "user data")?;
+
+            let (lines, result) = run(&plan);
+            let error = format!("{:#}", result.expect_err("a changed binary must stop"));
+            assert!(
+                error.contains("stopped before removing the binary"),
+                "{error}"
+            );
+            assert!(lines.is_empty(), "nothing may be reported: {lines:?}");
+            assert_eq!(fs::read_to_string(&profile)?, contents);
+            assert!(swapped.join("keep.txt").is_file() && layout.removed[0].is_file());
+            Ok(())
         }
 
         #[test]
@@ -1206,6 +1934,7 @@ mod tests {
                 .push(crate::uninstall_plan::UninstallPlanEntry {
                     kind: "binary",
                     path: layout.bin.join("x".repeat(300)),
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
                 });
 
             let (lines, result) = run(&plan);
@@ -1433,15 +2162,24 @@ mod tests {
             Ok(())
         }
 
-        /// `--keep-binaries` keeps the installer's PATH change and its record
-        /// with the binaries, and says so. Run against an installed folder that
-        /// holds both, so the same plan without the flag would undo them.
+        /// `--keep-binaries` keeps the installer's PATH change, its fish
+        /// completions, and its record with the binaries, and says so. Run
+        /// against an installed folder that holds all of them, so the same plan
+        /// without the flag would remove them.
         #[test]
         fn keeping_the_binaries_keeps_the_path_change_and_says_so() -> Result<()> {
             let layout = layout()?;
             let profile = layout.home.join(".bashrc");
             fs::write(&profile, POSIX_BLOCK)?;
-            let record = record(&layout, &format!("profile {}\n", profile.display()))?;
+            let completions = fish_completions(&layout)?;
+            let record = record(
+                &layout,
+                &format!(
+                    "profile {}\ncompletions {}\n",
+                    profile.display(),
+                    completions.display()
+                ),
+            )?;
             let plan_with = |keep_binaries| -> Result<UninstallPlan> {
                 let mut plan = UninstallPlan::default();
                 let options = UninstallOptions {
@@ -1453,6 +2191,7 @@ mod tests {
                     &options,
                     || Ok(layout.removed[0].clone()),
                     Some(&layout.home),
+                    &rocm_core::canonicalize_for_compare,
                 )?;
                 Ok(plan)
             };
@@ -1460,6 +2199,11 @@ mod tests {
             let plan = plan_with(false)?;
             assert_eq!(profiles(&plan), vec![profile.clone()], "{plan:?}");
             assert_eq!(plan.path_record.as_ref(), Some(&record));
+            assert_eq!(
+                completion_actions(&plan),
+                vec![completions.clone()],
+                "{plan:?}"
+            );
 
             let plan = plan_with(true)?;
             assert!(
@@ -1471,14 +2215,20 @@ mod tests {
                 plan.skipped
                     .iter()
                     .any(|note| note.contains("--keep-binaries")
-                        && note.contains("PATH change the installer made stays too")),
+                        && note.contains(
+                            "PATH change and fish completions the installer made stay too"
+                        )),
                 "{plan:?}"
             );
-            // Carrying the plan out leaves the change, its record, and the
-            // binaries where they are.
+            // Carrying the plan out leaves the change, the completions, their
+            // record, and the binaries where they are.
             run(&plan).1?;
             assert_eq!(fs::read_to_string(&profile)?, POSIX_BLOCK);
             assert!(record.exists() && layout.removed.iter().all(|path| path.exists()));
+            assert!(
+                completions.exists(),
+                "the completions stay with the binaries"
+            );
             Ok(())
         }
 
@@ -1504,6 +2254,485 @@ mod tests {
             assert_eq!(fs::metadata(&real)?.permissions().mode() & 0o777, 0o640);
             Ok(())
         }
+
+        /// The fish completion script `install.sh` writes for the install in
+        /// `bin`: its marker line naming that folder, then the script.
+        fn marked_script(bin: &Path) -> String {
+            format!(
+                "{}{}\ncomplete -c rocm\n",
+                String::from_utf8_lossy(FISH_COMPLETIONS_MARKER),
+                bin.display()
+            )
+        }
+
+        /// Write `contents` to `path`, creating its folder.
+        fn write_script(path: &Path, contents: &str) -> Result<()> {
+            fs::create_dir_all(path.parent().expect("has a folder"))?;
+            fs::write(path, contents)?;
+            Ok(())
+        }
+
+        /// Where `install.sh` writes fish completions under `layout`'s home,
+        /// written there as it writes them.
+        fn fish_completions(layout: &Layout) -> Result<PathBuf> {
+            let path = layout
+                .home
+                .join(".config")
+                .join("fish")
+                .join("completions")
+                .join("rocm.fish");
+            write_script(&path, &marked_script(&layout.bin))?;
+            Ok(path)
+        }
+
+        fn completion_actions(plan: &UninstallPlan) -> Vec<PathBuf> {
+            plan.actions
+                .iter()
+                .filter(|entry| entry.kind == SHELL_COMPLETIONS_KIND)
+                .map(|entry| entry.path.clone())
+                .collect()
+        }
+
+        /// The plan for `layout` with its binaries, after checking that planning
+        /// itself chose no completion script to remove. `with_binaries` replaces
+        /// the plan's actions, so asserting on the result alone could not fail.
+        fn binaries_with_completions_planned_for_none(layout: &Layout) -> UninstallPlan {
+            let planned = plan_for(layout);
+            assert_eq!(
+                completion_actions(&planned),
+                Vec::<PathBuf>::new(),
+                "{planned:?}"
+            );
+            with_binaries(layout, planned)
+        }
+
+        fn completions_record(layout: &Layout, completions: &Path) -> Result<PathBuf> {
+            record(layout, &format!("completions {}\n", completions.display()))
+        }
+
+        #[test]
+        fn recorded_fish_completions_are_removed_with_the_binaries() -> Result<()> {
+            let layout = layout()?;
+            let profile = layout.home.join(".bashrc");
+            fs::write(&profile, format!("export A=1\n{POSIX_BLOCK}"))?;
+            let completions = fish_completions(&layout)?;
+            let record = record(
+                &layout,
+                &format!(
+                    "profile {}\ncompletions {}\n",
+                    profile.display(),
+                    completions.display()
+                ),
+            )?;
+            let mut plan = with_binaries(&layout, UninstallPlan::default());
+            plan_path_edits(&mut plan, &layout.bin, &layout.removed, Some(&layout.home));
+            assert_eq!(
+                completion_actions(&plan),
+                vec![completions.clone()],
+                "{plan:?}"
+            );
+
+            let (lines, result) = run(&plan);
+            result?;
+            assert!(!completions.exists(), "the completion script is gone");
+            assert!(
+                completions.parent().is_some_and(Path::exists),
+                "only the script goes, not the user's completions folder"
+            );
+            assert!(!record.exists() && !layout.removed[0].exists());
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line
+                        == &format!("removed shell completions {}", completions.display())),
+                "{lines:?}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn fish_completions_go_even_when_the_path_change_stays_for_other_programs() -> Result<()> {
+            let layout = layout()?;
+            let profile = layout.home.join(".bashrc");
+            fs::write(&profile, POSIX_BLOCK)?;
+            fs::write(layout.bin.join("uv"), "")?;
+            let completions = fish_completions(&layout)?;
+            record(
+                &layout,
+                &format!(
+                    "profile {}\ncompletions {}\n",
+                    profile.display(),
+                    completions.display()
+                ),
+            )?;
+            let plan = plan_for(&layout);
+            assert!(plan.path_edits.is_empty(), "{plan:?}");
+            assert_eq!(completion_actions(&plan), vec![completions], "{plan:?}");
+            Ok(())
+        }
+
+        /// Every file below carries this install's marker, so what stops each
+        /// one is the check on the recorded path or on the kind of file.
+        #[test]
+        fn a_completions_line_naming_another_file_is_not_trusted() -> Result<()> {
+            let layout = layout()?;
+            let marked = marked_script(&layout.bin);
+            let elsewhere = layout.home.join("completions").join("other.fish");
+            write_script(&elsewhere, &marked)?;
+            let folder = layout
+                .home
+                .join("dir")
+                .join("completions")
+                .join("rocm.fish");
+            fs::create_dir_all(folder.join("keep"))?;
+            let not_completions = layout.home.join("notcompletions").join("rocm.fish");
+            write_script(&not_completions, &marked)?;
+            // `..` that lands on a real `completions/rocm.fish` file.
+            let dotted = layout
+                .home
+                .join("x")
+                .join("completions")
+                .join("..")
+                .join("completions")
+                .join("rocm.fish");
+            write_script(
+                &layout.home.join("x").join("completions").join("rocm.fish"),
+                &marked,
+            )?;
+            let missing = layout
+                .home
+                .join("gone")
+                .join("completions")
+                .join("rocm.fish");
+            // A line of another kind naming a real script this install wrote.
+            let other_kind = fish_completions(&layout)?;
+            record(
+                &layout,
+                &format!(
+                    "completions {}\ncompletions {}\ncompletions {}\ncompletions {}\n\
+                     completions {}\nprofile {}\npath-expr {}\n",
+                    elsewhere.display(),
+                    folder.display(),
+                    missing.display(),
+                    not_completions.display(),
+                    dotted.display(),
+                    other_kind.display(),
+                    other_kind.display()
+                ),
+            )?;
+            let plan = plan_for(&layout);
+            assert_eq!(completion_actions(&plan), Vec::<PathBuf>::new(), "{plan:?}");
+            // Each refused line is named in the review, except the missing
+            // file, which is simply gone.
+            for refused in [&elsewhere, &not_completions, &dotted] {
+                assert!(
+                    plan.skipped.iter().any(|note| note.starts_with(&format!(
+                        "the install record names {} as fish completions",
+                        refused.display()
+                    ))),
+                    "{plan:?}"
+                );
+            }
+            assert!(
+                plan.skipped.iter().any(|note| note
+                    == &format!(
+                        "fish completions {} left in place: it is not a regular file, and the \
+                         installer writes a file",
+                        folder.display()
+                    )),
+                "{plan:?}"
+            );
+            assert!(
+                !plan
+                    .skipped
+                    .iter()
+                    .chain(&plan.warnings)
+                    .any(|note| note.contains(&missing.display().to_string())),
+                "{plan:?}"
+            );
+            run(&plan).1?;
+            assert!(other_kind.exists(), "a line of another kind removed it");
+            assert!(folder.join("keep").exists(), "a folder was removed");
+            Ok(())
+        }
+
+        /// A relative path cannot be tried against the filesystem without
+        /// depending on the test's working folder, so the check is pinned
+        /// directly.
+        #[test]
+        fn only_an_absolute_completions_rocm_fish_path_is_the_installers() {
+            assert!(is_recorded_fish_script(Path::new(
+                "/home/me/.config/fish/completions/rocm.fish"
+            )));
+            for path in [
+                ".config/fish/completions/rocm.fish",
+                "completions/rocm.fish",
+                "/home/me/.config/fish/completions/../completions/rocm.fish",
+                "/home/me/.config/fish/completions/other.fish",
+                "/home/me/.config/fish/rocm.fish",
+            ] {
+                assert!(!is_recorded_fish_script(Path::new(path)), "{path}");
+            }
+        }
+
+        /// A script the installer did not write, such as one the user made
+        /// with `rocm completions fish > ...`, stays, and the review shown
+        /// before the uninstall runs says so.
+        #[test]
+        fn unmarked_fish_completions_are_left_in_place_and_the_review_says_so() -> Result<()> {
+            let layout = layout()?;
+            let completions = fish_completions(&layout)?;
+            fs::write(&completions, "complete -c rocm\n")?;
+            completions_record(&layout, &completions)?;
+            let plan = binaries_with_completions_planned_for_none(&layout);
+            assert_eq!(completion_actions(&plan), Vec::<PathBuf>::new(), "{plan:?}");
+
+            let review =
+                render_uninstall_plan(&plan, &UninstallOptions::default(), PlanAudience::Captured);
+            let note = format!(
+                "  - fish completions {} left in place: it does not start with the rocm-cli \
+                 installer's marker, so the installer did not write it",
+                completions.display()
+            );
+            assert!(review.contains(&format!("Left alone:\n{note}")), "{review}");
+            let (lines, result) = run(&plan);
+            result?;
+            assert_eq!(fs::read_to_string(&completions)?, "complete -c rocm\n");
+            assert!(!layout.removed[0].exists(), "the binaries still go");
+            assert!(
+                !lines.iter().any(|line| line.contains("rocm.fish")),
+                "{lines:?}"
+            );
+            Ok(())
+        }
+
+        /// `rocm.fish` is one path for every install folder, so the one that
+        /// wrote it last owns it: uninstalling another leaves it.
+        #[test]
+        fn fish_completions_another_install_folder_wrote_are_left_in_place() -> Result<()> {
+            let layout = layout()?;
+            let other_bin = layout.home.join("opt").join("rocm").join("bin");
+            fs::create_dir_all(&other_bin)?;
+            let completions = fish_completions(&layout)?;
+            fs::write(&completions, marked_script(&other_bin))?;
+            completions_record(&layout, &completions)?;
+            let plan = binaries_with_completions_planned_for_none(&layout);
+            assert_eq!(completion_actions(&plan), Vec::<PathBuf>::new(), "{plan:?}");
+            let review =
+                render_uninstall_plan(&plan, &UninstallOptions::default(), PlanAudience::Captured);
+            assert!(
+                review.contains(&format!(
+                    "fish completions {} left in place: the rocm-cli install in {} wrote it, \
+                     not this one in {}",
+                    completions.display(),
+                    other_bin.display(),
+                    layout.bin.display()
+                )),
+                "{review}"
+            );
+            run(&plan).1?;
+            assert_eq!(fs::read_to_string(&completions)?, marked_script(&other_bin));
+            Ok(())
+        }
+
+        /// A script that cannot be checked is left in place with a warning, and
+        /// the install record stays so a later uninstall can look again.
+        #[test]
+        fn fish_completions_that_cannot_be_checked_are_left_and_keep_the_record() -> Result<()> {
+            let layout = layout()?;
+            // A file where a folder is needed: looking at the path fails with
+            // something other than "not found", even for root.
+            let blocker = layout.home.join("afile");
+            fs::write(&blocker, "")?;
+            let script = blocker.join("completions").join("rocm.fish");
+            let record = completions_record(&layout, &script)?;
+            let plan = binaries_with_completions_planned_for_none(&layout);
+            assert_eq!(completion_actions(&plan), Vec::<PathBuf>::new(), "{plan:?}");
+            assert!(
+                plan.warnings.iter().any(|note| note.starts_with(&format!(
+                    "could not look at {} to check that the installer wrote it, so it is left \
+                     in place: ",
+                    script.display()
+                ))),
+                "{plan:?}"
+            );
+            assert_eq!(
+                plan.path_record, None,
+                "the record must outlive this uninstall"
+            );
+            run(&plan).1?;
+            assert!(record.exists(), "the record stays for a later uninstall");
+            Ok(())
+        }
+
+        /// The same for a script whose first line cannot be read, which no file
+        /// permission can stage for root, so the reader is supplied.
+        #[test]
+        fn a_marker_that_cannot_be_read_is_a_warning_and_the_script_stays() -> Result<()> {
+            let layout = layout()?;
+            let script = fish_completions(&layout)?;
+            let entries = vec![("completions", script.clone().into_os_string())];
+            let mut plan = UninstallPlan::default();
+            let unchecked = plan_completion_removals_with(&mut plan, &entries, &layout.bin, |_| {
+                Err(std::io::Error::other("no access"))
+            });
+            assert!(unchecked, "{plan:?}");
+            assert_eq!(completion_actions(&plan), Vec::<PathBuf>::new(), "{plan:?}");
+            assert_eq!(
+                plan.warnings,
+                vec![format!(
+                    "could not read {} to check that the installer wrote it, so it is left in \
+                     place; delete it yourself if you no longer want it: no access",
+                    script.display()
+                )]
+            );
+            assert!(script.exists());
+            Ok(())
+        }
+
+        /// The installer names the folder as `$HOME` spells it, while the
+        /// running binary reports it with links resolved.
+        #[test]
+        fn a_marker_naming_this_folder_through_a_link_still_counts() -> Result<()> {
+            let layout = layout()?;
+            let linked_bin = layout.home.join("linked-bin");
+            std::os::unix::fs::symlink(&layout.bin, &linked_bin)?;
+            let completions = fish_completions(&layout)?;
+            fs::write(&completions, marked_script(&linked_bin))?;
+            completions_record(&layout, &completions)?;
+            let plan = plan_for(&layout);
+            assert_eq!(completion_actions(&plan), vec![completions], "{plan:?}");
+            Ok(())
+        }
+
+        #[test]
+        fn linked_fish_completions_are_left_in_place() -> Result<()> {
+            let layout = layout()?;
+            let target = layout.home.join("dotfiles").join("rocm.fish");
+            write_script(&target, &marked_script(&layout.bin))?;
+            let dir = layout.home.join(".config").join("fish").join("completions");
+            fs::create_dir_all(&dir)?;
+            let link = dir.join("rocm.fish");
+            std::os::unix::fs::symlink(&target, &link)?;
+            completions_record(&layout, &link)?;
+            let plan = binaries_with_completions_planned_for_none(&layout);
+            assert_eq!(completion_actions(&plan), Vec::<PathBuf>::new(), "{plan:?}");
+            assert!(
+                plan.skipped.iter().any(|note| note
+                    == &format!(
+                        "fish completions {} left in place: it is a link, and the installer \
+                         writes a file",
+                        link.display()
+                    )),
+                "{plan:?}"
+            );
+            run(&plan).1?;
+            assert!(fs::symlink_metadata(&link)?.is_symlink(), "the link stays");
+            assert!(target.exists(), "what the link points at stays");
+            Ok(())
+        }
+
+        /// The review may sit at a prompt: a script swapped for a folder before
+        /// the removal runs is left alone, with a warning, and the rest goes on.
+        #[test]
+        fn a_completions_script_swapped_for_a_folder_after_the_review_is_left_alone() -> Result<()>
+        {
+            let layout = layout()?;
+            let script = fish_completions(&layout)?;
+            completions_record(&layout, &script)?;
+            let plan = plan_for(&layout);
+            assert_eq!(completion_actions(&plan), vec![script.clone()], "{plan:?}");
+            fs::remove_file(&script)?;
+            fs::create_dir_all(script.join("precious"))?;
+
+            let (lines, result) = run(&plan);
+            result?;
+            assert!(script.join("precious").exists(), "the folder was removed");
+            assert!(
+                lines.iter().any(|line| line
+                    == &format!(
+                        "warning: left shell completions {} in place: it is no longer the \
+                         regular file that was reviewed",
+                        script.display()
+                    )),
+                "{lines:?}"
+            );
+            Ok(())
+        }
+
+        /// The installer treats completions as best effort, so a script that
+        /// cannot be removed is a warning: the binaries and the record still
+        /// go, and the uninstall reports success.
+        #[test]
+        fn fish_completions_that_cannot_be_removed_are_a_warning_and_the_rest_goes_on() -> Result<()>
+        {
+            let layout = layout()?;
+            let record = record(&layout, "")?;
+            let mut plan = with_binaries(&layout, plan_for(&layout));
+            plan.path_record = Some(record.clone());
+            // A name too long for any filesystem fails to remove, even for root.
+            let stuck = layout.home.join("x".repeat(300));
+            plan.actions.insert(
+                0,
+                crate::uninstall_plan::UninstallPlanEntry {
+                    kind: SHELL_COMPLETIONS_KIND,
+                    path: stuck.clone(),
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
+                },
+            );
+
+            let (lines, result) = run(&plan);
+            result?;
+            let warning = format!(
+                "warning: could not remove shell completions {}: ",
+                stuck.display()
+            );
+            assert!(
+                lines.iter().any(|line| line.starts_with(&warning)
+                    && line.contains("The uninstall went on without it")),
+                "{lines:?}"
+            );
+            assert!(layout.removed.iter().all(|path| !path.exists()));
+            assert!(!record.exists(), "the record still goes last");
+            Ok(())
+        }
+
+        #[test]
+        fn a_record_from_before_completions_were_recorded_still_undoes_the_path_change()
+        -> Result<()> {
+            let layout = layout()?;
+            let profile = layout.home.join(".bashrc");
+            fs::write(&profile, format!("export A=1\n{POSIX_BLOCK}"))?;
+            // An earlier installer wrote the script but no `completions` line,
+            // so uninstall has no record of it and leaves it alone, marker or
+            // not.
+            let completions = fish_completions(&layout)?;
+            let record = record(
+                &layout,
+                &format!(
+                    "profile {}\npath-expr $HOME/.local/bin\n",
+                    profile.display()
+                ),
+            )?;
+            let plan = plan_for(&layout);
+            assert_eq!(completion_actions(&plan), Vec::<PathBuf>::new(), "{plan:?}");
+            assert_eq!(profiles(&plan), vec![profile.clone()]);
+            run(&with_binaries(&layout, plan)).1?;
+            assert_eq!(fs::read_to_string(&profile)?, "export A=1\n");
+            assert!(!record.exists() && completions.exists());
+            Ok(())
+        }
+    }
+
+    /// `install.sh` writes the marker this module looks for.
+    #[test]
+    fn the_installer_writes_the_fish_completions_marker_uninstall_reads() {
+        let installer = include_str!("../../../install.sh");
+        let marker = std::str::from_utf8(FISH_COMPLETIONS_MARKER).expect("ASCII");
+        assert!(
+            installer.contains(&format!("FISH_COMPLETIONS_MARKER='{marker}'")),
+            "install.sh no longer writes {marker:?} as its fish completions marker"
+        );
     }
 }
 
@@ -1559,6 +2788,7 @@ mod stop_gate_tests {
                 actions: vec![UninstallPlanEntry {
                     kind: "binary",
                     path: doomed,
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
                 }],
                 skipped: Vec::new(),
                 warnings: Vec::new(),
@@ -1582,6 +2812,7 @@ mod stop_gate_tests {
             actions: vec![UninstallPlanEntry {
                 kind: "config",
                 path: doomed.clone(),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
             }],
             ..UninstallPlan::default()
         };
@@ -1637,6 +2868,7 @@ mod stop_gate_tests {
             actions: vec![UninstallPlanEntry {
                 kind: "config",
                 path: config.clone(),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
             }],
             path_edits: vec![super::PathEdit::ShellProfile {
                 profile,
@@ -1708,10 +2940,12 @@ mod stop_gate_tests {
                 UninstallPlanEntry {
                     kind: "config",
                     path: binary.clone(),
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
                 },
                 UninstallPlanEntry {
                     kind: "data",
                     path: data.clone(),
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
                 },
             ],
             skipped: Vec::new(),
@@ -1776,6 +3010,7 @@ mod stop_gate_tests {
         let entry = |kind: &'static str, path: &PathBuf| UninstallPlanEntry {
             kind,
             path: path.clone(),
+            planned: crate::uninstall_plan::PlannedAs::Unchecked,
         };
         let plan = UninstallPlan {
             actions: vec![
@@ -1869,6 +3104,7 @@ mod stop_gate_tests {
             actions: vec![UninstallPlanEntry {
                 kind: "data",
                 path: data.clone(),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
             }],
             skipped: Vec::new(),
             warnings: Vec::new(),
@@ -2109,7 +3345,7 @@ mod stop_gate_tests {
     // near-identical comments, is exactly what made it easy to believe both
     // process-based tests were bounded when only one of them actually was.
     #[cfg(target_os = "linux")]
-    use crate::services_text::tests::assert_stopped_within_grace;
+    use crate::test_support::assert_stopped_within_grace;
 
     /// Gated to Linux because it spawns a real stand-in process and relies on the
     /// zombie-state detection in `terminate_verified`, which is implemented only there.
@@ -2240,6 +3476,7 @@ mod stop_gate_tests {
             .push(crate::uninstall_plan::UninstallPlanEntry {
                 kind: "data",
                 path: paths.data_dir.join("services"),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
             });
         let child = crate::test_support::bare_command("sleep")
             .arg("60")
@@ -2316,9 +3553,9 @@ mod stop_gate_tests {
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
         };
-        for dir in [&paths.config_dir, &paths.data_dir, &paths.cache_dir] {
-            fs::create_dir_all(dir).expect("seed an isolated dir the plan will remove");
-        }
+        paths
+            .ensure()
+            .expect("seed isolated dirs the plan will remove");
         let marker = paths.data_dir.join("state.json");
         fs::write(&marker, b"{}").expect("seed state the removal must delete");
 
@@ -2372,6 +3609,147 @@ mod stop_gate_tests {
         assert!(
             !marker.exists(),
             "`rocm uninstall` must remove the planned state once the server is stopped"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_self_delete_failure_after_a_stop_reports_partial_removal_and_stopped_services() {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-test-selfdel-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test root");
+        let config_file = root.join("config.toml");
+        fs::write(&config_file, b"config").expect("seed config");
+        let exe_path = root.join("rocm.exe");
+        fs::write(&exe_path, b"exe").expect("seed exe");
+
+        let plan = UninstallPlan {
+            actions: vec![UninstallPlanEntry {
+                kind: "config",
+                path: config_file.clone(),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
+            }],
+            self_delete: Some(exe_path.clone()),
+            ..UninstallPlan::default()
+        };
+        let stop_report = ManagedServiceStopReport {
+            stopped: vec!["svc-public".to_owned()],
+            relaunch: vec![format!(
+                "svc-public: `{}`",
+                rocm_core::relaunch_command_for("amd/m", "vllm", "0.0.0.0", 8123, true)
+            )],
+            failed: Vec::new(),
+            warnings: Vec::new(),
+            helper_stopped: true,
+        };
+        let mut stderr_buf = Vec::new();
+        let error = super::stop_then_remove_writing_to_with_lock(
+            &plan,
+            None,
+            || Ok(stop_report),
+            crate::uninstall_plan::remove_path,
+            |exe| anyhow::bail!("simulated self-delete failure for {}", exe.display()),
+            &mut stderr_buf,
+        )
+        .expect_err("self-delete failure must return an error");
+
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("uninstall stopped partway"),
+            "self-delete failure must carry the partial-removal framing: {rendered}"
+        );
+        assert!(
+            rendered.contains(&config_file.display().to_string()),
+            "must list what was already removed: {rendered}"
+        );
+        assert!(
+            rendered.contains(&exe_path.display().to_string()),
+            "must name the failing self-delete binary: {rendered}"
+        );
+        assert!(
+            rendered.contains("`rocm services stop` may no longer work"),
+            "must warn that recovery tooling may already be gone: {rendered}"
+        );
+        assert!(
+            rendered.contains("svc-public")
+                && rendered.contains("--allow-public-bind")
+                && rendered.contains("8123"),
+            "must include the stopped service relaunch advice: {rendered}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_waits_for_the_managed_launch_lock_before_scanning_and_removing() {
+        // A concurrent `rocm serve --managed` holds `managed_launch_lock_path`
+        // between creating `.endpoint-key` and writing `<id>.json`. Holding the
+        // lock across uninstall's scan/stop forces uninstall to wait until that
+        // in-flight launch finishes publishing its manifest (and stops the
+        // server it just launched) instead of deleting the tooling out from
+        // under an unrecorded server.
+        let (root, paths) = crate::tests::test_paths("uninstall-launch-lock");
+        paths.ensure().expect("create app dirs");
+        fs::create_dir_all(paths.services_dir()).expect("create services dir");
+        let lock_holder = rocm_core::FileLock::acquire(paths.managed_launch_lock_path())
+            .expect("acquire launch lock as concurrent launcher");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let uninstall_paths = paths.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let result = super::uninstall_with_paths(
+                &uninstall_paths,
+                &crate::UninstallOptions {
+                    yes: true,
+                    keep_binaries: true,
+                    ..crate::UninstallOptions::default()
+                },
+            );
+            let _ = done_tx.send(result);
+        });
+
+        started_rx.recv().expect("uninstall thread started");
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "uninstall must block while the managed-launch lock is held"
+        );
+
+        // Publish a live service record before releasing the lock, simulating
+        // an in-flight `rocm serve --managed` completing its manifest write.
+        let mut server = crate::test_support::bare_command("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn stand-in server");
+        let pid = server.id();
+        let mut record = crate::test_support::managed_record_named(
+            &paths,
+            "svc-in-flight",
+            pid,
+            rocm_core::process_start_ticks(pid),
+        );
+        record.status = "ready".to_owned();
+        record
+            .write()
+            .expect("publish manifest before releasing lock");
+        drop(lock_holder);
+
+        let outcome = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("uninstall should finish once the launch lock is released");
+        handle.join().expect("uninstall thread should not panic");
+        outcome.expect("uninstall should stop the newly-published server and succeed");
+
+        assert_stopped_within_grace(
+            &mut server,
+            "uninstall must stop the server whose manifest was published while it waited on the launch lock",
         );
         let _ = fs::remove_dir_all(root);
     }

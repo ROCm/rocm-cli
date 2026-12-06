@@ -2,19 +2,18 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Onboarding wizard (Phase 3 Wave 2, minimal).
+//! Onboarding wizard (minimal).
 //!
-//! The first-run flow, rebuilt on the Wave-0 primitives. This is the **minimal**
-//! version the phase-3 plan calls for: get a clean machine to a working ROCm
-//! runtime two ways —
+//! The first-run flow, kept deliberately **minimal**: get a clean machine to a
+//! working ROCm runtime two ways —
 //!
 //! - **Install ROCm SDK** — a one-shot gated `rocm install sdk` with a Configure
 //!   step to pick the channel (Release/Nightly), an optional version pin
 //!   (`--build-date` / `--version`), and an optional install folder
-//!   (`--prefix`, via the same Wave-0 [`FolderBrowser`] the Adopt path uses);
+//!   (`--prefix`, via the same [`FolderBrowser`] the Adopt path uses);
 //!   defaults to `--channel release --format wheel` installed into the
 //!   default managed folder.
-//! - **Adopt existing folder** — pick an existing ROCm env with the Wave-0
+//! - **Adopt existing folder** — pick an existing ROCm env with the
 //!   [`FolderBrowser`], then approve `rocm runtimes adopt`.
 //!
 //! Reinstall / uninstall / show-log sub-modals (the full frozen onboarding),
@@ -25,8 +24,6 @@
 //! startup path reads `setup.completed`/`onboarding_dismissed` to auto-open
 //! it. Both paths run through the approval gate and the job-bridge — zero
 //! `std::thread::spawn`/`try_recv`.
-
-use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -40,12 +37,12 @@ use rocm_dash_core::state::{JobStatus, SideEffect, State, StateEvent};
 use crate::ui::approval::{
     ApprovalChoice, ApprovalRequest, ApprovalVerdict, approval_key, draw_approval,
 };
-use crate::ui::exec::{display_args, exe_label, resolve_exe};
+use crate::ui::exec::{adopt_args, display_args, exe_label, resolve_exe};
 use crate::ui::folder_browser::{FolderBrowser, FolderOutcome, draw_folder_browser};
 use crate::ui::job_console::{ConsoleOutcome, on_console_key};
 use crate::ui::panel::{self, BoxRole};
 use crate::ui::theme::Theme;
-use crate::ui::widgets::apply_char_key_filtered;
+use crate::ui::widgets::{apply_char_key_filtered, shortcut_key};
 
 /// Which step of the wizard is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -261,18 +258,6 @@ pub struct OnboardingState {
     pub message: Option<String>,
 }
 
-/// Derive the conventional Python executable inside an env root (matches the
-/// runtime_manager / rocm-core per-host layout without a `rocm-core` dep).
-fn derive_python_executable(root: &str) -> String {
-    let root = Path::new(root);
-    let path = if cfg!(windows) {
-        root.join("Scripts").join("python.exe")
-    } else {
-        root.join("bin").join("python")
-    };
-    path.to_string_lossy().into_owned()
-}
-
 /// Handle a key while the wizard is open.
 pub fn on_key(
     ob: &mut Option<OnboardingState>,
@@ -300,15 +285,7 @@ pub fn on_key(
                     // field; the user still confirms with Enter.
                     cfg.prefix = selected;
                 } else {
-                    let root = selected;
-                    let args = vec![
-                        "runtimes".to_string(),
-                        "adopt".to_string(),
-                        "--root".to_string(),
-                        root.clone(),
-                        "--python".to_string(),
-                        derive_python_executable(&root),
-                    ];
+                    let args = adopt_args(&selected);
                     stage_approval(o, OnboardingChoice::AdoptExisting, args);
                 }
             }
@@ -369,13 +346,14 @@ pub fn on_key(
     }
 
     // 4) Step navigation.
+    let code = shortcut_key(key.code);
     match o.step {
-        OnboardingStep::Welcome => match key.code {
+        OnboardingStep::Welcome => match code {
             KeyCode::Esc | KeyCode::Char('q') => *ob = None,
             KeyCode::Enter => o.step = OnboardingStep::Choose,
             _ => {}
         },
-        OnboardingStep::Choose => match key.code {
+        OnboardingStep::Choose => match code {
             KeyCode::Esc | KeyCode::Char('q') => *ob = None,
             KeyCode::Up | KeyCode::Char('k') => o.choice = o.choice.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -384,7 +362,7 @@ pub fn on_key(
             KeyCode::Enter => return activate_choice(o),
             _ => {}
         },
-        OnboardingStep::Done => match key.code {
+        OnboardingStep::Done => match code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => *ob = None,
             _ => {}
         },
@@ -716,7 +694,7 @@ fn draw_configure(f: &mut Frame, area: Rect, cfg: &InstallConfig, theme: &Theme)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::test_support::press as key;
+    use crate::app::test_support::{caps, press as key};
     use crossterm::event::KeyCode;
 
     #[test]
@@ -883,6 +861,31 @@ mod tests {
             on_key(&mut ob, &mut jobs, key(KeyCode::Up));
         }
         assert_eq!(ob.as_ref().unwrap().choice, 0);
+    }
+
+    #[test]
+    fn caps_lock_letters_trigger_the_same_shortcuts() {
+        let mut jobs = State::default();
+        for step in [
+            OnboardingStep::Welcome,
+            OnboardingStep::Choose,
+            OnboardingStep::Done,
+        ] {
+            let mut ob = Some(OnboardingState {
+                step,
+                ..Default::default()
+            });
+            on_key(&mut ob, &mut jobs, caps('Q'));
+            assert!(ob.is_none(), "Q must close the overlay at {step:?}");
+        }
+        let mut ob = Some(OnboardingState {
+            step: OnboardingStep::Choose,
+            ..Default::default()
+        });
+        on_key(&mut ob, &mut jobs, caps('J'));
+        assert_eq!(ob.as_ref().unwrap().choice, 1, "J must move down");
+        on_key(&mut ob, &mut jobs, caps('K'));
+        assert_eq!(ob.as_ref().unwrap().choice, 0, "K must move up");
     }
 
     #[test]

@@ -27,11 +27,17 @@ env:
 
 jobs:
   render:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # one LTS: renders documentation GIFs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # No rust-cache restore/save: builds start from a clean tree, so a
+          # poisoned cache entry cannot reach this job (zizmor cache-poisoning).
+          cache: false
 
       # VHS + its runtime deps. ttyd/ffmpeg from apt; vhs pinned via `go install`
       # (Go is preinstalled on the runner). Chrome (used by VHS to rasterize

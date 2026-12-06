@@ -71,6 +71,17 @@ pub const UV_CACHE_DIR_ENV: &str = "UV_CACHE_DIR";
 /// choice about rocm-cli.
 pub const UV_CACHE_DIR_OVERRIDE_ENV: &str = "ROCM_CLI_UV_CACHE_DIR";
 
+/// Environment variable `uv` reads to locate the interpreters `uv python install` fetches.
+pub const UV_PYTHON_INSTALL_DIR_ENV: &str = "UV_PYTHON_INSTALL_DIR";
+
+/// Where `uv python install` puts the interpreters rocm-cli provisions.
+///
+/// Under the managed root so an isolated `ROCM_CLI_DATA_DIR` is self-contained and deleting it leaves no
+/// interpreter behind (issue #1137).
+fn managed_python_dir(root: &Path) -> PathBuf {
+    crate::runtime::normalize_runtime_path_for_host(root).join("python")
+}
+
 /// Where the `uv` cache for a spawned command comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UvCacheSource {
@@ -153,10 +164,48 @@ fn meaningful_cache_dir(value: Option<&OsStr>) -> Option<PathBuf> {
 /// across two mounts even when both resolve to the same underlying filesystem, so a bind
 /// mount or a `subPath` volume is enough to trigger the copy fallback.
 ///
+/// It also sets [`UV_PYTHON_INSTALL_DIR_ENV`] to `<data dir>/python` (see
+/// `managed_python_dir`), so the interpreters `uv python install` fetches are removed
+/// with the data directory; the pair is left out when the ambient
+/// [`UV_PYTHON_INSTALL_DIR_ENV`] already names a non-blank directory, which uv then
+/// reads as it is (see `resolve_uv_python_install_dir`).
+///
 /// Note this colocates with the *data directory*, not with a `--prefix` install root; see
 /// the `--prefix` caveat in `docs/manual-testing.md`.
 pub fn uv_command_env(paths: &AppPaths) -> Vec<(String, String)> {
-    uv_command_env_for_cache(uv_cache_source(paths))
+    uv_command_env_with(
+        paths,
+        uv_cache_source(paths),
+        std::env::var_os(UV_PYTHON_INSTALL_DIR_ENV).as_deref(),
+    )
+}
+
+/// [`uv_command_env`] with the ambient values passed in, so a test can take either side
+/// without touching the process environment.
+fn uv_command_env_with(
+    paths: &AppPaths,
+    cache: UvCacheSource,
+    inherited_python_dir: Option<&OsStr>,
+) -> Vec<(String, String)> {
+    let mut env = uv_command_env_for_cache(cache);
+    if let Some(dir) = resolve_uv_python_install_dir(paths, inherited_python_dir) {
+        env.push((UV_PYTHON_INSTALL_DIR_ENV.to_owned(), dir));
+    }
+    env
+}
+
+/// The managed interpreter directory to hand `uv`, or `None` when an ambient
+/// [`UV_PYTHON_INSTALL_DIR_ENV`] already names one (kept, as the cache variable is, so a
+/// deliberate choice is honoured). Blank values count as unset.
+fn resolve_uv_python_install_dir(paths: &AppPaths, inherited: Option<&OsStr>) -> Option<String> {
+    if meaningful_cache_dir(inherited).is_some() {
+        return None;
+    }
+    Some(
+        managed_python_dir(&paths.data_dir)
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 fn uv_command_env_for_cache(cache: UvCacheSource) -> Vec<(String, String)> {
@@ -254,7 +303,7 @@ const UV_CHECK_VIOLATION_PREFIX: &str = "The package `";
 /// `Requires-Python`, a package with multiple installed distributions — and none of them
 /// is a `Requires-Dist` a reinstall of the requirer can resolve. Only a requirement
 /// `uv` quotes is one.
-const UV_CHECK_REQUIREMENT_INFIX: &str = " requires `";
+pub(crate) const UV_CHECK_REQUIREMENT_INFIX: &str = " requires `";
 
 /// Report the unsatisfied `Requires-Dist` entries in the environment at `venv_python`.
 ///
@@ -422,6 +471,38 @@ pub fn ensure_uv_binary(paths: &AppPaths) -> Result<PathBuf> {
     )
 }
 
+/// A `uv` that is already available, without acquiring one: the binary named by
+/// [`UV_BINARY_ENV`], or else the managed copy a previous install left behind.
+///
+/// This is [`ensure_uv_binary`] stopped short of its download. It never downloads,
+/// takes a lock, or creates a folder (not even the managed tools folder), and `None`
+/// is the answer when `ensure_uv_binary` would have had to fetch one. A caller that
+/// must leave the machine untouched (a preview) asks this instead and goes without
+/// `uv` on `None`. A managed copy is only reported once it runs, which is the same
+/// test `ensure_uv_binary` applies before it reuses one.
+pub fn find_uv_binary(paths: &AppPaths) -> Option<PathBuf> {
+    if let Some(path) = uv_binary_override() {
+        return Some(path);
+    }
+    find_managed_uv(paths, &uv_version())
+}
+
+/// The installed managed `uv` of `version`, when it runs. Looks and creates nothing.
+fn find_managed_uv(paths: &AppPaths, version: &str) -> Option<PathBuf> {
+    usable_uv_in(&managed_uv_install_dir(paths, version), uv_binary_name())
+}
+
+/// Where the managed `uv` of `version` is installed: `tools/uv/<version>` under the
+/// data folder. Shared by the install and by [`find_uv_binary`] so that a copy one
+/// installs is the copy the other finds.
+fn managed_uv_install_dir(paths: &AppPaths, version: &str) -> PathBuf {
+    managed_uv_root(paths).join(slug(version))
+}
+
+fn managed_uv_root(paths: &AppPaths) -> PathBuf {
+    managed_tools_dir(&paths.data_dir).join("uv")
+}
+
 /// Which `uv` release to install, resolved from the environment by
 /// [`ensure_uv_binary`] so the install itself never reads it.
 struct ManagedUvRelease {
@@ -444,9 +525,9 @@ struct ManagedUvRelease {
 /// The lock is a leaf: nothing below acquires another lock, so it cannot take part in
 /// a lock-order inversion with the managed-launch or daemon-autostart locks.
 fn install_managed_uv(paths: &AppPaths, release: &ManagedUvRelease) -> Result<PathBuf> {
-    let uv_root = managed_tools_dir(&paths.data_dir).join("uv");
+    let uv_root = managed_uv_root(paths);
     let version_slug = slug(&release.version);
-    let install_dir = uv_root.join(&version_slug);
+    let install_dir = managed_uv_install_dir(paths, &release.version);
     let binary_name = uv_binary_name();
 
     if let Some(existing) = usable_uv_in(&install_dir, binary_name) {
@@ -981,6 +1062,28 @@ All installed packages are compatible
     }
 
     #[test]
+    fn command_env_hands_uv_the_python_leaf_under_the_data_dir() {
+        let paths = test_paths("/managed/root");
+        let cache = UvCacheSource::Managed(PathBuf::from("/managed/root/uv-cache"));
+        let value = |env: &[(String, String)]| {
+            env.iter()
+                .find(|(key, _)| key == UV_PYTHON_INSTALL_DIR_ENV)
+                .map(|(_, value)| value.clone())
+        };
+        let env = uv_command_env_with(&paths, cache.clone(), None);
+        assert_eq!(
+            value(&env).map(PathBuf::from),
+            Some(PathBuf::from("/managed/root").join("python"))
+        );
+        // A blank leftover is not a choice.
+        let env = uv_command_env_with(&paths, cache.clone(), Some(OsStr::new(" ")));
+        assert!(value(&env).is_some());
+        // An ambient choice is left for uv to read itself, not overridden.
+        let env = uv_command_env_with(&paths, cache, Some(OsStr::new("/shared/python")));
+        assert_eq!(value(&env), None);
+    }
+
+    #[test]
     fn command_env_keeps_an_inherited_cache_dir() {
         // The e2e harness sets UV_CACHE_DIR to share one cache across scenarios; a user can
         // do the same. Such a choice must be inherited, not overridden.
@@ -1216,6 +1319,76 @@ All installed packages are compatible
         Ok(std::fs::read(&archive)?)
     }
 
+    /// Plants `script` as the managed `uv` of `version`, where an install would have
+    /// left it.
+    #[cfg(unix)]
+    fn plant_managed_uv(paths: &AppPaths, version: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = managed_uv_install_dir(paths, version);
+        std::fs::create_dir_all(&dir).expect("create the managed uv folder");
+        let binary = dir.join(uv_binary_name());
+        std::fs::write(&binary, script).expect("write the stand-in uv");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in uv executable");
+        binary
+    }
+
+    // The preview's question, answered on every platform: on a clean data folder
+    // there is no managed `uv`, and asking leaves no trace. `ensure_uv_binary` would
+    // have created `tools/uv` (for its lock) before it downloaded anything, which is
+    // the state this pins as untouched.
+    #[test]
+    fn looking_for_a_managed_uv_on_a_clean_host_finds_none_and_creates_nothing() {
+        let (root, paths) = crate::test_support::temp_app_paths("uv-find-clean");
+        assert_eq!(find_managed_uv(&paths, "latest"), None);
+        assert!(
+            !managed_tools_dir(&paths.data_dir).exists(),
+            "looking for uv must not create the managed tools folder"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Unix-only: the stand-in `uv` is a shell script, and Windows can only run a real
+    // executable as `uv.exe`.
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_managed_uv_is_found_where_the_install_puts_it() {
+        let (root, paths) = crate::test_support::temp_app_paths("uv-find-installed");
+        let planted = plant_managed_uv(&paths, "latest", "#!/bin/sh\nexit 0\n");
+        assert_eq!(find_managed_uv(&paths, "latest"), Some(planted.clone()));
+        // The install reuses the same copy rather than downloading: the lookup and the
+        // install agree on the location, so a copy one leaves is the copy the other
+        // finds. The release names a URL nothing listens on, so reaching for it would
+        // fail the call.
+        let reused = install_managed_uv(
+            &paths,
+            &ManagedUvRelease {
+                version: "latest".to_owned(),
+                asset: "uv-test.tar.gz".to_owned(),
+                url: "http://127.0.0.1:9/uv-test.tar.gz".to_owned(),
+            },
+        )
+        .expect("an installed uv is reused without a download");
+        assert_eq!(reused, planted);
+        // Another version is a different copy.
+        assert_eq!(find_managed_uv(&paths, "0.0.1"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_uv_that_does_not_run_is_not_reported() {
+        let (root, paths) = crate::test_support::temp_app_paths("uv-find-broken");
+        plant_managed_uv(&paths, "latest", "#!/bin/sh\nexit 1\n");
+        assert_eq!(
+            find_managed_uv(&paths, "latest"),
+            None,
+            "a copy `ensure_uv_binary` would replace is not one a preview can use"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // Unix-only: the fake `uv` is a shell script, and Windows can only run a real
     // executable as `uv.exe`. The lock and the re-check under test are
     // platform-independent.
@@ -1325,7 +1498,8 @@ All installed packages are compatible
 /// `crate::archive_props`. Extraction here is the system `tar` resolved from
 /// `PATH`, so these exercise the host's `tar` (GNU tar on the Linux CI
 /// runners) through `extract_archive`.
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod archive_properties {
     use std::path::Path;
 
@@ -1407,7 +1581,7 @@ mod archive_properties {
     /// recreates the symlink as archived, so nothing upstream of the lookup
     /// stops it.
     #[test]
-    #[ignore = "known defect: uv binary lookup follows symlinks out of the staging dir (#522)"]
+    #[ignore = "known gap: uv binary lookup follows symlinks out of the staging dir (#522)"]
     fn uv_binary_lookup_never_chmods_a_file_outside_staging() {
         use std::os::unix::fs::PermissionsExt as _;
         let layout = Layout::new();
@@ -1433,7 +1607,7 @@ mod archive_properties {
     /// whole host filesystem.) This runs the lookup on a worker thread and
     /// fails if it has not returned in 20 s; the thread is leaked on failure.
     #[test]
-    #[ignore = "known defect: uv binary lookup does not terminate on a symlink loop (#522)"]
+    #[ignore = "known gap: uv binary lookup does not terminate on a symlink loop (#522)"]
     fn uv_binary_lookup_terminates_on_a_symlink_loop() {
         let layout = Layout::new();
         let entries = [

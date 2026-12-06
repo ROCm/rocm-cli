@@ -37,12 +37,21 @@ use host_env::{
     probe_container, probe_cpu_linux, probe_cpu_windows, probe_dmesg_amdgpu, probe_env, probe_os,
     probe_shared_memory,
 };
+#[cfg(test)]
+pub(crate) use host_env::{probe_cpu_windows_with, record_cpu};
 pub(crate) use library_copies::comgr_matches_runtime;
 use library_copies::probe_comgr;
-use linux_driver::{probe_devices, probe_modules, probe_secure_boot, probe_user};
-pub use linux_gpus::gfx_is_apu_family;
+use linux_driver::{
+    probe_device_groups, probe_devices, probe_modules, probe_secure_boot, probe_user,
+};
 use linux_gpus::{
     GpuProbeSources, probe_gpus_after_lspci, probe_gpus_lspci, summarise_gpu_categories,
+};
+pub use linux_gpus::{KERNEL_TOPOLOGY_GPU_NAME, gfx_is_apu_family};
+#[cfg(any(test, feature = "test-support"))]
+pub use linux_gpus::{
+    TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_GFX1103,
+    TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_NOTHING,
 };
 use rocm_install_probe::probe_rocm_install;
 pub(crate) use windows::parse_dotted_version;
@@ -52,8 +61,12 @@ use windows::{
 use wsl::probe_wsl;
 pub use wsl::{parse_wsl_distro_list, probe_wsl_distro_from_host};
 
-/// A single GPU as enumerated by `lspci`/`rocminfo` (Linux) or the display
-/// inventory (Windows).
+/// A single GPU, as the examination enumerated it.
+///
+/// On Linux from `lspci`, the kernel's KFD topology (or its sysfs fallback)
+/// and `rocminfo`; on Windows from the display inventory. `is_apu` is `None`
+/// when nothing said which package it is; see `examine::linux_gpus`'s
+/// `apu_verdict_from_target` for the Linux rules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Gpu {
     pub name: String,
@@ -84,8 +97,8 @@ pub struct Device {
 /// The oldest distro release the WSL path supports.
 ///
 /// Ubuntu 22.04 ships glibc 2.35, below the glibc 2.38 / `GLIBCXX_3.4.32` floor
-/// every published Lemonade embeddable is linked against, so the engine cannot
-/// start there. See `docs/wsl.md`.
+/// the pinned Lemonade embeddable is linked against (newer Lemonade releases
+/// need more), so the engine cannot start there. See `docs/wsl.md`.
 pub const WSL_MIN_UBUNTU: (u32, u32) = (24, 4);
 
 /// WSL2-specific machine state. `None` on every other platform.
@@ -113,6 +126,21 @@ pub struct WslFacts {
     /// unreadable cache is not an unregistered library, and reporting it as one
     /// told users with a working install to re-run `ldconfig`.
     pub ldconfig_librocdxg: Option<bool>,
+    /// Whether `librocdxg.so` is in a directory on `LD_LIBRARY_PATH`, which the
+    /// loader searches before the linker cache. A library there loads without
+    /// being registered, so only [`Self::librocdxg_unloadable`] -- not the cache
+    /// answer alone -- says the runtime cannot find it. `false` from the
+    /// `--distro` probe, which runs a non-login shell and sees none of the
+    /// user's environment.
+    #[serde(default)]
+    pub librocdxg_on_ld_library_path: bool,
+    /// Whether `librocdxg.so` is in the same `lib` directory as a
+    /// `libhsa-runtime64`, which finds it through its own `$ORIGIN` search path. A
+    /// TheRock tarball is laid out this way and is never in the linker cache.
+    /// Unlike `LD_LIBRARY_PATH` this is a fact about files, so the `--distro` probe
+    /// can ask it from outside the distribution.
+    #[serde(default)]
+    pub librocdxg_beside_runtime: bool,
     /// Whether `rocminfo` is on PATH.
     pub rocminfo: bool,
     /// Whether ROCm can actually enumerate a GPU here.
@@ -120,9 +148,12 @@ pub struct WslFacts {
     /// `None` when `rocminfo` is absent, so the question could not be asked. This
     /// is the only WSL-collected evidence that the plumbing is complete yet no
     /// device is reachable, which is what distinguishes an out-of-date Windows
-    /// host driver from a distro-side fault. The bare-metal `has_amd_gpu` cannot
-    /// stand in: the probes that populate it are skipped here, so it is always
-    /// false on WSL and reads as "no GPU" on a perfectly healthy machine.
+    /// host driver from a distro-side fault. The probe's own `has_amd_gpu` cannot
+    /// stand in: the probes that populate it are skipped here, so it is `false`
+    /// straight out of the probe. It only becomes meaningful once
+    /// [`Examination::adopt_wsl_host_gpu`] has set it from the Windows-side
+    /// detection, which says a display adapter exists, not that ROCm can
+    /// enumerate it. This field is the only evidence of the latter.
     pub rocm_sees_gpu: Option<bool>,
     /// `None` when the distro release could not be parsed, which fails closed:
     /// an unreadable release is not evidence of a supported one.
@@ -138,6 +169,27 @@ pub struct WslFacts {
     /// run, and a caller must say so rather than let "nothing matched" read as
     /// a clean bill of health.
     pub locally_probed: bool,
+}
+
+impl WslFacts {
+    /// `librocdxg.so` exists somewhere the probe looked: under a ROCm install, or
+    /// in a directory on `LD_LIBRARY_PATH`. A library reached only through the
+    /// variable (a source build in a home directory) is on disk even though no
+    /// ROCm root holds it.
+    #[must_use]
+    pub const fn librocdxg_present(&self) -> bool {
+        self.librocdxg || self.librocdxg_on_ld_library_path
+    }
+
+    /// The linker cache positively lacks ROCDXG and neither `LD_LIBRARY_PATH` nor
+    /// the runtime's own directory supplies it. `None` from the cache (ldconfig
+    /// could not run) is not evidence, so it is not "unloadable".
+    #[must_use]
+    pub const fn librocdxg_unloadable(&self) -> bool {
+        matches!(self.ldconfig_librocdxg, Some(false))
+            && !self.librocdxg_on_ld_library_path
+            && !self.librocdxg_beside_runtime
+    }
 }
 
 /// One copy of a ROCm library found on the machine.
@@ -212,14 +264,40 @@ pub struct Examination {
     pub cpu_vendor: String,
     pub cpu_model: String,
     pub gpus: Vec<Gpu>,
+    /// Whether an AMD GPU was found. On bare metal the hardware probes own this
+    /// field. WSL skips those probes, so [`Examination::probe_with_interpreter`]
+    /// leaves it `false` there; `rocm examine --json` then sets it with
+    /// [`Examination::adopt_wsl_host_gpu`] from the Windows-side detection the
+    /// human report also reads. `gpus`, `has_apu` and `has_discrete_amd` stay
+    /// at their probe values (empty, `false`, `false`) on WSL either way, so
+    /// `has_amd_gpu: true` beside both `false` is the normal WSL shape: the
+    /// Windows side reports a gfx target, not a PCI listing to tell an APU
+    /// from a discrete part. Other readers do not depend on them on WSL: the
+    /// failure catalog scopes the checks that read them to `linux` and
+    /// `windows`, and the WSL checks and the model-fit probe-result check use
+    /// `wsl.rocm_sees_gpu`.
     pub has_amd_gpu: bool,
     pub has_nvidia_gpu: bool,
     pub has_apu: bool,
     pub has_discrete_amd: bool,
 
     // driver / runtime (Linux)
+    /// amdgpu is present: listed as a module, or registered as a PCI driver
+    /// (`/sys/bus/pci/drivers/amdgpu`), which it is whether amdgpu is loaded
+    /// as a module or built into the kernel (where it never appears in
+    /// `lsmod`), or kfd is present on the host (kfd is linked into amdgpu).
+    ///
+    /// This is the driver being present, not a GPU being bound to it: a
+    /// built-in driver registers at boot with or without a matching GPU, as a
+    /// loaded module does when `modprobe`d on any machine. Whether there is an
+    /// AMD GPU is `has_amd_gpu`. `diagnose` reads only `Some(false)`, as a
+    /// module that failed to load (DKMS, a blacklist, Secure Boot), none of
+    /// which can stop a driver that is present.
     pub amdgpu_loaded: Option<bool>,
     pub amdgpu_blacklisted_in: Vec<String>,
+    /// kfd is available: as a separate `amdkfd` module on kernels before 4.20
+    /// (where kfd was merged into `amdgpu.ko`), or through `/sys/class/kfd/kfd`
+    /// or `/dev/kfd` on current ones. The name predates the merge.
     pub amdkfd_loaded: Option<bool>,
     pub secure_boot: String,
     pub iommu_kernel_param: String,
@@ -231,6 +309,17 @@ pub struct Examination {
     pub user_groups: Vec<String>,
     pub in_render_group: Option<bool>,
     pub in_video_group: Option<bool>,
+    /// Which of the groups the render-group fix can name exist in the host's
+    /// group database, as `getent group` answered for the group that owns
+    /// `/dev/kfd`, `render` and `video` (`fix::render_group`'s
+    /// `lookup_candidates`). `rocm diagnose` names only these in the `usermod`
+    /// line it prints, through the resolver `rocm fix` uses too.
+    ///
+    /// `None` when the database was not read: off Linux, when `getent` did not
+    /// answer, and in an examination from a CLI that predates the field, which
+    /// `#[serde(default)]` keeps readable for `rocm remote doctor`.
+    #[serde(default)]
+    pub groups_on_host: Option<Vec<String>>,
 
     // ROCm install (Linux)
     pub rocm_version: String,
@@ -272,7 +361,7 @@ pub struct Examination {
     /// installation as the selected HIP runtime.
     ///
     /// Computed by [`comgr_matches_runtime`], the same function
-    /// `check_18_comgr_conflict` in `diagnose.rs` uses to decide whether to
+    /// `check_18_comgr_conflict` in `diagnose/engine.rs` uses to decide whether to
     /// report a conflict -- so this field and that finding cannot disagree
     /// about one machine.
     ///
@@ -332,7 +421,7 @@ pub struct Examination {
     /// the distinction decides whether comparing it against the *system* ROCm
     /// means anything. A managed runtime ships its own ROCm and never loads the
     /// system's, so for it the comparison is meaningless. See
-    /// `check_8_wheel_rocm_mismatch` in `diagnose.rs`.
+    /// `check_8_wheel_rocm_mismatch` in `diagnose/host.rs`.
     pub framework_source: String,
 
     // environment
@@ -401,6 +490,7 @@ impl Default for Examination {
             user_groups: Vec::new(),
             in_render_group: None,
             in_video_group: None,
+            groups_on_host: None,
             rocm_version: String::new(),
             rocm_install_method: String::new(),
             rocm_path: String::new(),
@@ -480,6 +570,29 @@ impl Examination {
         Self::probe_with_interpreter(framework, None)
     }
 
+    /// Probe this host and gather its summary from the examination, returning
+    /// both: what `rocm examine --json` prints as one document.
+    ///
+    /// The pairing is made here so no caller can hand the summary an
+    /// examination of another host. The summary takes the examination's kernel
+    /// release (a failed read included) instead of running `uname -r` again, so
+    /// one inspection reads it once: `summary.kernel` and `kernel_release`
+    /// cannot disagree on a transient failure, and a hung `uname` costs one
+    /// timeout rather than two. Probing is as [`Self::probe_with_interpreter`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the host summary cannot be gathered (the application
+    /// directories cannot be resolved); the examination itself never fails.
+    pub fn probe_with_summary(
+        framework: FrameworkProbe,
+        interpreter: Option<&FrameworkInterpreter>,
+    ) -> anyhow::Result<(Self, crate::ExamineSummary)> {
+        let examination = Self::probe_with_interpreter(framework, interpreter);
+        let summary = crate::ExamineSummary::gather_after(&examination)?;
+        Ok((examination, summary))
+    }
+
     /// As [`Self::probe`], but running the framework probe under `interpreter`
     /// when one is given.
     ///
@@ -511,8 +624,9 @@ impl Examination {
             probe_env(&mut e);
             probe_container(&mut e);
             probe_framework(&mut e, framework, interpreter);
-            // WSL2 ships the same 64 MB default a container does, so this is one
-            // of the platforms where the shortage is most likely to be real.
+            // WSL2 normally gives /dev/shm half the VM's memory, but a container
+            // inside the distro, a small VM or a remount can still leave it
+            // short, and the checker reads the measured size.
             probe_shared_memory(&mut e);
             // A wheel copy and a system copy collide on WSL2 exactly as they do
             // on bare metal, so skipping the search here would leave a WSL user
@@ -530,6 +644,7 @@ impl Examination {
             probe_modules(&mut e);
             probe_user(&mut e);
             probe_devices(&mut e);
+            probe_device_groups(&mut e);
             probe_secure_boot(&mut e);
             probe_rocm_install(&mut e);
             probe_env(&mut e);
@@ -559,10 +674,35 @@ impl Examination {
         e
     }
 
+    /// Set `has_amd_gpu` on a WSL host from whether the Windows side detected a
+    /// GPU target, the value the human report's "AMD GPU detected" line reads.
+    /// It sets that one field only: `has_apu` and `has_discrete_amd` stay at
+    /// their probe values, because a target string does not say which kind of
+    /// part it is.
+    ///
+    /// WSL reaches the GPU through the Windows host driver, so the DRM/KFD probes
+    /// that fill `has_amd_gpu` are skipped and the field would read `false` on a
+    /// healthy machine. The caller already holds the detection (it is the
+    /// `summary` of `rocm examine --json`), so this takes it rather than probing
+    /// again: the Windows query is a PowerShell call with its own timeout. Does
+    /// nothing off WSL, where the probes own the field, and leaves `gpus` empty
+    /// (there is no PCI listing to build entries from) and `status` alone
+    /// (`compute_status` answers `wsl` before it asks about a GPU).
+    pub const fn adopt_wsl_host_gpu(&mut self, host_has_amd_gpu: bool) {
+        if self.is_wsl {
+            self.has_amd_gpu = host_has_amd_gpu;
+        }
+    }
+
     /// Coarse machine-readable verdict reported via the `status` field. The
     /// process exit code does NOT encode this — `rocm examine` always exits 0
     /// when it ran; callers branch on `status` instead.
-    fn compute_status(&self) -> String {
+    ///
+    /// Public so that a tool which edits a recorded examination (the skill-eval
+    /// recordings do) can recompute the verdict from the same rule the probe uses,
+    /// instead of typing a `status` that could disagree with the other fields.
+    #[must_use]
+    pub fn compute_status(&self) -> String {
         let value = if self.is_wsl {
             "wsl"
         } else if !matches!(self.os_family.as_str(), "linux" | "windows") {
@@ -661,6 +801,10 @@ mod tests {
             "user_groups",
             "in_render_group",
             "in_video_group",
+            // CLI addition beyond examine.py, added deliberately: which of the
+            // groups the render-group fix can name exist, so the `usermod` line
+            // `diagnose` prints never names a group the host does not have.
+            "groups_on_host",
             "rocm_version",
             "rocm_install_method",
             "rocm_path",
@@ -790,6 +934,56 @@ mod tests {
         assert_eq!(e.compute_status(), "unsupported-os");
         e.is_wsl = true;
         assert_eq!(e.compute_status(), "wsl");
+    }
+
+    /// `rocm examine --json` and the human report must answer "is there an AMD
+    /// GPU" from one value on WSL. The probe leaves `has_amd_gpu` false there
+    /// (its hardware probes are skipped), and the human report reads the
+    /// Windows-side gfx target, so the field follows that target.
+    #[test]
+    fn wsl_has_amd_gpu_follows_the_windows_side_gfx_target() {
+        let mut e = Examination {
+            os_family: "linux".to_owned(),
+            is_wsl: true,
+            ..Examination::default()
+        };
+        assert!(!e.has_amd_gpu, "the probe itself reports no GPU on WSL");
+
+        e.adopt_wsl_host_gpu(true);
+        assert!(e.has_amd_gpu, "a detected gfx target means a GPU is there");
+        assert!(
+            e.gpus.is_empty(),
+            "there is no PCI listing on WSL to build gpu entries from"
+        );
+        assert!(
+            !e.has_apu && !e.has_discrete_amd,
+            "a target string does not say which kind of part it is"
+        );
+        assert_eq!(
+            e.compute_status(),
+            "wsl",
+            "status answers wsl before it asks about a GPU"
+        );
+
+        e.adopt_wsl_host_gpu(false);
+        assert!(!e.has_amd_gpu, "no detected target, no GPU: it can go back");
+    }
+
+    /// Off WSL the hardware probes own `has_amd_gpu`; a gfx target from the
+    /// summary must neither set nor clear it.
+    #[test]
+    fn adopting_a_host_gpu_does_nothing_off_wsl() {
+        let mut bare_metal = Examination {
+            os_family: "linux".to_owned(),
+            has_amd_gpu: false,
+            ..Examination::default()
+        };
+        bare_metal.adopt_wsl_host_gpu(true);
+        assert!(!bare_metal.has_amd_gpu);
+
+        bare_metal.has_amd_gpu = true;
+        bare_metal.adopt_wsl_host_gpu(false);
+        assert!(bare_metal.has_amd_gpu);
     }
 
     /// The probes themselves, not just `host_path`, answer from a simulated

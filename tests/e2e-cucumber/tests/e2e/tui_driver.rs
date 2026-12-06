@@ -22,6 +22,7 @@
 //! output, importing nothing from the product crates.
 
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ use e2e_cucumber::panic_capture::panic_message;
 use e2e_cucumber::quit_and_wait::{ExitPoll, QuitError, quit_and_wait as retry_quit_and_wait};
 use e2e_cucumber::reader_failure::{ReaderFailure, ReaderFailureObservation};
 use e2e_cucumber::send_until::{RetryTiming, TerminalState, send_until as retry_send_until};
+use e2e_cucumber::terminal_size::resize_screen_then_pty;
 
 use crate::E2eWorld;
 
@@ -60,6 +62,29 @@ const OVERFLOW_COLS: u16 = 90;
 /// dock switches its GPU panel into the wide layout at.
 const WIDE_ROWS: u16 = 45;
 const WIDE_COLS: u16 = 180;
+/// Tall enough that the Observe tab's Bench section, the last of its four
+/// stacked sections, has room for its rows table under the rollup.
+const TALL_ROWS: u16 = 100;
+/// Short enough that the Esc menu's modal can no longer fit the big ROCm
+/// wordmark plus all three rows, so `ui::menu` has to take its compact
+/// fallback. The modal is `centered_rect(50, 70, 60, 17, area)`, i.e. 70% of
+/// the screen height capped at 17, so twelve rows give it eight — under the
+/// `MENU_ITEMS_Y + MENU_ITEM_COUNT` the logo layout needs. The width is left at
+/// `COLS` because only the height is what ROCMAI-1042 is about.
+const SHORT_ROWS: u16 = 12;
+const SHORT_COLS: u16 = COLS;
+
+/// The initial geometry as `vt100` wants it (`NonZeroU16`); the constants above
+/// stay `u16` because `PtySize` takes that. A zero here fails the build.
+const VT_ROWS: NonZeroU16 = NonZeroU16::new(ROWS).expect("ROWS must be non-zero");
+const VT_COLS: NonZeroU16 = NonZeroU16::new(COLS).expect("COLS must be non-zero");
+
+/// `(rows, cols)` of `screen` as plain `u16`s. Read the size through this, not
+/// `Screen::size`, which returns `NonZeroU16`s.
+fn screen_size(screen: &vt100::Screen) -> (u16, u16) {
+    let (rows, cols) = screen.size();
+    (rows.get(), cols.get())
+}
 
 /// How often `wait_for_*` re-checks the screen/process while waiting. This is a
 /// poll cadence, not a fixed readiness sleep: every wait has a deadline and
@@ -163,8 +188,9 @@ pub struct TuiSession {
     is_chat: bool,
     scenario: Option<String>,
     argv: Vec<String>,
-    /// Exit code observed by [`deliver_signal_and_wait`], read back by the
-    /// signal scenarios' `Then` steps once the child has been reaped.
+    /// Exit code observed by [`deliver_signal_and_wait`],
+    /// [`press_ctrl_c_and_wait`] or [`quit_and_wait`], read back by a
+    /// scenario's `Then` steps once the child has been reaped.
     observed_exit_code: Option<i32>,
 }
 
@@ -185,11 +211,22 @@ impl TuiSession {
         Self::spawn_binary(world, crate::rocm_binary(), args)
     }
 
-    /// Like [`spawn`](Self::spawn), but overlaying `extra_env` on top of the
-    /// scenario's isolation environment — for a step whose `Given` planted
-    /// scenario-owned state (e.g. a shell rc file) that only the piped
-    /// (`run_rocm_with_env`) path would otherwise pick up, since [`pty_env`]'s
-    /// `HOME`/lack of `SHELL` are the PTY's own isolation, not that state.
+    /// As [`spawn`](Self::spawn), but overlays `extra_env` onto the child only.
+    ///
+    /// A step needs this when a `Given` has planted scenario-owned state that
+    /// only the piped `run_rocm_with_env` path would otherwise pick up, since
+    /// [`pty_env`]'s `HOME`/lack of `SHELL` are the PTY's own isolation rather
+    /// than that state. The sole caller today is the `fix`-prompt step in
+    /// `diagnose_steps.rs`, which overrides `HOME`/`SHELL` so the fix resolves
+    /// to the shell rc file its `Given` wrote.
+    ///
+    /// Not the route a test-only CLI switch takes: `ROCM_E2E_SIMULATE_OOM_LAUNCH`
+    /// and friends go onto `world.command_env`, which plain [`spawn`](Self::spawn)
+    /// already applies, so they need no overlay here.
+    ///
+    /// The vars are applied per-child on the `CommandBuilder`, never via the
+    /// shared process environment, so concurrent scenarios on the no-GPU lane
+    /// cannot observe each other's overrides.
     pub fn spawn_with_env(
         world: &E2eWorld,
         args: &[&str],
@@ -230,6 +267,9 @@ impl TuiSession {
         Self::spawn_binary_with_env(world, binary, args, &[], None)
     }
 
+    /// Backing implementation of [`spawn_binary`] / [`spawn_with_env`]: spawn
+    /// `binary <args>` under a PTY with the isolated environment, then overlay
+    /// `extra_env` on the child.
     fn spawn_binary_with_env(
         world: &E2eWorld,
         binary: impl AsRef<std::ffi::OsStr>,
@@ -263,10 +303,17 @@ impl TuiSession {
         // Inherit the parent environment first, then overlay the isolation and
         // deterministic-terminal vars — mirroring how the piped `run_rocm` path
         // (`std::process::Command`, which inherits by default) resolves PATH and
-        // shared libraries, so the two spawn paths behave identically.
+        // shared libraries. One deliberate difference: this path drops the
+        // caller's `RUST_LOG`, which piped runs still inherit.
         for (key, value) in std::env::vars_os() {
             cmd.env(key, value);
         }
+        // Steps read the client log and count the info-level lines `rocm`
+        // writes under its default filter, which a `RUST_LOG` in the shell
+        // running the suite would replace (e.g. `warn` drops every such line).
+        // Removed before the overlays below, so a scenario that sets its own
+        // filter still can.
+        cmd.env_remove("RUST_LOG");
         for (key, value) in world.isolate_env().into_iter().chain(world.pty_env()) {
             cmd.env(key, value);
         }
@@ -276,7 +323,10 @@ impl TuiSession {
             cmd.env(key, value);
         }
         // Caller-supplied overrides win over the scenario's own isolation
-        // (e.g. a `Given` step's HOME/SHELL for state it planted itself).
+        // (e.g. a `Given` step's HOME/SHELL for state it planted itself), but
+        // deliberately stay *above* the provider-credential strip below, so no
+        // `extra_env` entry can reinstate a credential and select a cloud
+        // backend for a journey that is meant to be deterministic local chat.
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
@@ -322,7 +372,7 @@ impl TuiSession {
             .take_writer()
             .map_err(|e| reap_orphan(format!("failed to take pty writer: {e}")))?;
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(ROWS, COLS, 0)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(VT_ROWS, VT_COLS, 0)));
         let reader_stop = Arc::new(AtomicBool::new(false));
         let reader_failure = Arc::new(ReaderFailure::default());
         let reader = spawn_reader(
@@ -397,6 +447,38 @@ impl TuiSession {
         cell.bgcolor() == WASH
     }
 
+    /// The foreground color of `needle` on every screen row that contains both
+    /// `anchor` and `needle`, in row order; empty if there is no such row. A row
+    /// that carries the anchor but not the needle is never read, so the result
+    /// does not depend on which panel draws the anchor first. Matches cell by
+    /// cell, so a wide glyph earlier in the row cannot shift the column.
+    /// Style-aware, unlike `screen_text`.
+    pub fn foregrounds_in_rows_with(&self, anchor: &str, needle: &str) -> Vec<vt100::Color> {
+        let wanted: Vec<String> = needle.chars().map(|c| c.to_string()).collect();
+        let p = self
+            .parser
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let screen = p.screen();
+        let (_, cols) = screen_size(screen);
+        screen
+            .rows(0, cols)
+            .enumerate()
+            .filter(|(_, text)| text.contains(anchor) && text.contains(needle))
+            .filter_map(|(row, _)| {
+                let row = row as u16;
+                (0..cols).find_map(|col| {
+                    let matches = wanted.iter().enumerate().all(|(i, ch)| {
+                        screen
+                            .cell(row, col + i as u16)
+                            .is_some_and(|cell| cell.contents() == *ch)
+                    });
+                    matches.then(|| screen.cell(row, col).map(vt100::Cell::fgcolor))?
+                })
+            })
+            .collect()
+    }
+
     fn screen_snapshot(&self) -> (String, (u16, u16)) {
         // Recover a poisoned lock rather than defaulting to a blank screen: the
         // parser's data is still valid even if some other thread panicked while
@@ -408,7 +490,7 @@ impl TuiSession {
             .parser
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (p.screen().contents(), p.screen().size())
+        (p.screen().contents(), screen_size(p.screen()))
     }
 
     fn framed_screen(&self) -> String {
@@ -582,25 +664,24 @@ impl TuiSession {
     /// Resize both the real PTY and the emulated screen to `rows`x`cols`. The
     /// application receives the normal terminal resize event; assertions
     /// continue to inspect exactly what a user would see at the new geometry.
+    ///
+    /// The emulated screen is resized first and the PTY second, through
+    /// [`resize_screen_then_pty`]: the other order lets the application's
+    /// redraw for the new size be parsed by the old, narrower screen whenever
+    /// this thread is descheduled between the two calls, which corrupts the
+    /// screen for good (see that function).
     fn resize_to(&mut self, rows: u16, cols: u16) -> Result<(), String> {
-        let size = PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-        self.master
-            .resize(size)
-            .map_err(|e| format!("failed to resize pty: {e}"))?;
-        // As in `screen_snapshot`, recover rather than fail on a poisoned lock —
-        // resizing is still meaningful even if some earlier operation panicked
-        // while holding it.
-        self.parser
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .screen_mut()
-            .set_size(rows, cols);
-        Ok(())
+        let master = &self.master;
+        resize_screen_then_pty(&self.parser, rows, cols, || {
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| format!("failed to resize pty: {e}"))
+        })
     }
 
     /// Enlarge to [`DETAIL_ROWS`]x[`DETAIL_COLS`], for journeys that assert
@@ -615,11 +696,24 @@ impl TuiSession {
         self.resize_to(WIDE_ROWS, WIDE_COLS)
     }
 
+    /// Enlarge to [`TALL_ROWS`]x[`WIDE_COLS`], so the Observe tab shows the
+    /// Bench section's rows table.
+    pub fn use_tall_size(&mut self) -> Result<(), String> {
+        self.resize_to(TALL_ROWS, WIDE_COLS)
+    }
+
     /// Shrink to [`OVERFLOW_ROWS`]x[`OVERFLOW_COLS`] — small enough that the
     /// instance-detail popup's `launch_args`/`env_vars` panes can't fit the
     /// demo fixtures' entries, forcing a scrollable body.
     pub fn use_overflow_size(&mut self) -> Result<(), String> {
         self.resize_to(OVERFLOW_ROWS, OVERFLOW_COLS)
+    }
+
+    /// Shrink to [`SHORT_ROWS`]x[`SHORT_COLS`] — too short for the Esc menu's
+    /// logo layout, which is the geometry ROCMAI-1042 reported an empty modal
+    /// at.
+    pub fn use_short_size(&mut self) -> Result<(), String> {
+        self.resize_to(SHORT_ROWS, SHORT_COLS)
     }
 
     /// Write raw bytes to the terminal (keystrokes/text). `Enter` is `"\r"`.
@@ -986,6 +1080,7 @@ impl TuiSession {
                 let code = i32::try_from(status.exit_code()).unwrap_or(-1);
                 self.finished = true;
                 self.record_once(code);
+                self.observed_exit_code = Some(code);
                 return Some(code);
             }
             if Instant::now() >= deadline {
@@ -1184,10 +1279,27 @@ impl TuiSession {
         Ok(())
     }
 
+    /// Send `bytes` once and wait for the TUI to exit, stashing the observed
+    /// code for the scenario's `Then` steps. Unlike
+    /// [`quit_and_wait`](Self::quit_and_wait) it never resends, so a key the TUI
+    /// ignores fails on the timeout instead of being covered by a later `q`.
+    pub async fn send_once_and_wait(
+        &mut self,
+        bytes: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.send(bytes)?;
+        let code = self.wait_for_exit_code(timeout).await?;
+        self.observed_exit_code = Some(code);
+        Ok(())
+    }
+
     /// The exit code recorded by the most recent
-    /// [`deliver_signal_and_wait`](Self::deliver_signal_and_wait) or
-    /// [`press_ctrl_c_and_wait`](Self::press_ctrl_c_and_wait), read back by the
-    /// scenario's `Then` step to assert the expected `128 + signo` value.
+    /// [`deliver_signal_and_wait`](Self::deliver_signal_and_wait),
+    /// [`press_ctrl_c_and_wait`](Self::press_ctrl_c_and_wait),
+    /// [`send_once_and_wait`](Self::send_once_and_wait) or
+    /// [`quit_and_wait`](Self::quit_and_wait), read back by the scenario's
+    /// `Then` step (the expected `128 + signo` value, or 0 after a quit).
     #[must_use]
     pub const fn observed_exit_code(&self) -> Option<i32> {
         self.observed_exit_code

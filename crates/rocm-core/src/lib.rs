@@ -2,16 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-use anyhow::{Context, Result, bail};
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod amd_smi;
+pub mod anthropic_endpoint;
 #[cfg(all(test, unix))]
 mod archive_props;
+pub mod atomic_write;
 pub mod automation;
 pub mod binary_paths;
 pub mod browser;
@@ -22,113 +20,180 @@ pub mod confirm;
 pub mod crypto;
 pub mod diagnose;
 pub mod disk_space;
+mod download;
 pub mod endpoint_key;
+mod endpoint_readiness;
 pub mod examine;
 pub mod fake_executable;
 pub mod fix;
 mod gfx_target;
+pub mod gguf;
+pub mod gguf_fit;
+pub mod gguf_source;
 pub mod hardware_root;
 pub mod host_gpu;
+pub mod http_proxy;
+mod jsonl_store;
 pub mod log_tail;
+pub mod managed_child;
 pub mod managed_runtime;
 pub mod model_catalog;
 pub mod model_readiness;
 pub mod net;
 pub mod openmpi;
 pub mod os_release;
+pub mod owner_only_file;
+mod package_plan;
 pub mod paths;
 pub mod placeholder;
 mod probe_exec;
 pub mod proc_lifecycle;
 pub mod process;
 pub mod quoting;
+pub mod recovery_hint;
 pub mod report;
 pub mod report_delivery;
 pub mod report_rollup;
+pub mod report_trend;
 pub mod rocm_install;
 pub mod runtime;
+pub mod runtime_rocdxg;
 pub mod service_identity;
 pub mod service_record;
+mod sigpipe;
 pub mod terminal;
 pub mod user_path;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod foreign_temp_probe;
+pub mod tensorizer_override;
 #[cfg(test)]
 mod test_env;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_scratch;
 #[cfg(test)]
 mod test_support;
 pub mod uv;
+pub mod vllm_fatal;
+pub mod vllm_oom;
 pub mod windows_driver;
-pub use amd_smi::resolve_amd_smi_binary;
+pub use amd_smi::{amd_smi_json, device_readable_bounded, resolve_amd_smi_binary};
+pub use anthropic_endpoint::{
+    ANTHROPIC_ENDPOINT_MODE_STATE_KEY, ANTHROPIC_ENDPOINT_URL_STATE_KEY, AnthropicEndpointMode,
+    anthropic_endpoint_ready, publish_anthropic_endpoint, wait_for_published_anthropic_endpoint,
+};
 pub use automation::{
     AuditEventRecord, AutomationEventRecord, AutomationProposalRecord, AutomationRuntimeState,
-    AutomationTriggerEvent, BuiltinWatcherSpec, EVENT_LOG_ROTATE_BYTES,
-    EVENT_LOG_ROTATED_GENERATIONS, REVIEWED_PROPOSALS_RETAINED, WatcherRuntimeSnapshot,
-    append_audit_event, append_automation_event, append_automation_proposal, builtin_watcher,
-    builtin_watchers, find_automation_proposal, generate_proposal_id, jsonl_lock_path,
-    load_automation_proposals, load_recent_audit_events, load_recent_automation_events,
-    load_recent_automation_proposals, update_automation_proposal_status,
+    AutomationTriggerEvent, EVENT_LOG_ROTATE_BYTES, EVENT_LOG_ROTATED_GENERATIONS,
+    REVIEWED_PROPOSALS_RETAINED, WatcherRuntimeSnapshot, append_audit_event,
+    append_automation_event, append_automation_proposal, find_automation_proposal,
+    generate_proposal_id, load_automation_proposals, load_recent_audit_events,
+    load_recent_automation_events, load_recent_automation_proposals,
+    update_automation_proposal_status,
 };
-pub use binary_paths::{daemon_binary_path, engine_binary_path, sibling_binary_path};
+pub use binary_paths::{
+    daemon_binary_path, engine_binary_path, sibling_binary_path, sibling_binary_path_from,
+};
 pub use codex_bridge::{CodexBridgeEngine, CodexBridgeGpuSnapshot, CodexBridgeSnapshot};
-pub use command_capture::{CommandCapture, command_capture_text, run_rocm_capture_with_env};
-pub use config::{
-    AutomationsConfig, DashboardConfig, DashboardDaemonConfig, DashboardTuiConfig,
-    EngineUserConfig, ManagedToolConfig, PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS,
-    PermissionsConfig, ProviderUserConfig, RocmCliConfig, SetupConfig, TELEMETRY_MODE_LOCAL,
-    TELEMETRY_MODE_OFF, TelemetryConfig, WatcherMode, WatcherUserConfig,
+pub use command_capture::{
+    CommandCapture, CommandOutcome, command_capture_text, run_rocm_capture_with_env,
 };
-pub use confirm::interactive_terminal;
+pub use config::{
+    AutomationsConfig, BuiltinWatcherSpec, CONFIG_LOCK_TIMEOUT, ConfigLock, DashboardConfig,
+    DashboardDaemonConfig, DashboardTuiConfig, EngineUserConfig, ManagedToolConfig,
+    PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS, PermissionsConfig, ProviderUserConfig,
+    RocmCliConfig, SetupConfig, TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF, TelemetryConfig,
+    WatcherMode, WatcherUserConfig, builtin_watcher, builtin_watchers,
+};
+pub use confirm::{
+    interactive_terminal, require_yes_or_interactive, require_yes_or_interactive_with,
+};
 pub use crypto::{
     generate_rsa_signing_keypair, sign_rsa_pkcs1_sha256_signature,
     verify_rsa_pkcs1_sha256_signature,
 };
 pub use diagnose::{
-    DiagnoseReport, Diagnosis, Fix, Route, VLLM_IMPORT_CANONICAL_SYMPTOM,
+    DiagnoseReport, Diagnosis, Fix, Route, SymptomEngine, SymptomProvenance,
+    VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM, VLLM_IMPORT_CANONICAL_SYMPTOM,
     VLLM_OOM_CANONICAL_SYMPTOM, diagnose as run_diagnose,
-    render_report_text as render_diagnose_text, vllm_import_symptom_is_diagnosable,
-    vllm_oom_symptom_is_diagnosable,
+    diagnose_with_engine as run_diagnose_with_engine, render_report_json as render_diagnose_json,
+    render_report_text as render_diagnose_text, vllm_extension_load_symptom_is_diagnosable,
+    vllm_import_symptom_is_diagnosable, vllm_oom_symptom_is_diagnosable,
 };
 pub use disk_space::{
     SpaceCheck, available_space_for_path, check_space_for_path, ensure_space_for,
     estimated_extracted_size, format_bytes, insufficient_space_message, map_write_error,
     mount_for_path, on_same_mount, warn_if_low_space, with_margin,
 };
-pub use endpoint_key::{endpoint_api_key_has_forbidden_chars, generate_endpoint_api_key};
+pub use download::{
+    Backoff, DOWNLOAD_CHUNK_BYTES, DOWNLOAD_MAX_ATTEMPTS, DownloadOutcome, DownloadRequest,
+    download_file_streaming, download_file_streaming_with_progress, download_file_to_path,
+    download_file_to_path_with_progress,
+};
+pub use endpoint_key::{
+    RELAUNCH_KEY_CHOICE, ServiceStart, endpoint_api_key_has_forbidden_chars,
+    ensure_public_service_has_endpoint_key, generate_endpoint_api_key, is_public_bind_host,
+    relaunch_command_for,
+};
+pub use endpoint_readiness::{
+    EndpointIdentity, EndpointReadiness, EndpointReadinessOutcome, INFERENCE_PROBE_TIMEOUT,
+    JSON_STATE_LOCK_FILE_NAME, JsonStateFileRefused, JsonStateRefusal, SERVE_SILENT_LOAD_LIMIT,
+    SERVE_STARTUP_DEADLINE, engine_state_inference_verified, json_state_lock_path,
+    managed_service_endpoint_identity, managed_service_endpoint_model_ready,
+    managed_service_endpoint_readiness, merge_json_state_file, openai_chat_completion_probe,
+    openai_chat_completion_status, openai_models_endpoint_has_model,
+    openai_models_endpoint_identity, write_json_state_file,
+};
 pub use examine::{
     Examination, FrameworkProbe, WSL_PLATFORM_NOTE, gfx_is_apu_family, probe_wsl_distro_from_host,
 };
 pub use fix::{
-    CATALOG_CONTRACT_VERSION, CatalogManifest, FixOptions, ManifestEntry, ManifestPlatform,
-    apply as apply_fix, catalog_manifest, catalog_manifest_json, exit as fix_exit,
+    CATALOG_CONTRACT_VERSION, CatalogManifest, DRY_RUN_NOTICE, FixOptions, FixPreview,
+    ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL, apply as apply_fix, catalog_manifest,
+    catalog_manifest_json, exit as fix_exit, fix_plan_text, fix_preview_text,
     list_recipes as list_fix_recipes,
+};
+pub use gfx_target::{
+    GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,
+    VULKAN_UNCONFIRMED_NEXT_STEP, VULKAN_UNCONFIRMED_NEXT_STEP_WITH_DISPLAY_DRIVER,
+    gpu_support_level, gpu_support_level_for_examine, gpu_support_level_for_host_gpu,
 };
 pub use gfx_target::{
     extract_first_gfx_token, gfx_target_has_no_rocm_build, known_therock_families,
     normalize_therock_family,
 };
 pub use hardware_root::host_path;
+pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DriverSummary, ExamineSummary, HostGpuSummary, WslHostDriverProbe, WslSummary,
+    DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice, VulkanEvidence, VulkanStatus,
+    VulkanSupport, WSL_ROCDXG_READY, WindowsGpuListing, WslHostDriverProbe, WslSummary,
     default_engine_for_host, default_engine_for_platform, detect_gpu_driver_version,
     detect_host_gfx_target, detect_host_gpu_diagnostics, detect_host_gpu_summary,
-    detect_system_ram_gib, has_usable_amd_gpu, is_amdgpu_device, is_wsl_host,
-    preferred_serve_engine_for_host_gpu_summary, usable_amd_gpu_indices,
+    detect_host_unified_memory_gib, detect_system_ram_gib, detect_vulkan_support,
+    has_usable_amd_gpu, is_amdgpu_device, is_wsl_host, pinned_gpu_name,
+    preferred_serve_engine_for_host_gpu_summary, usable_amd_gpu_indices, windows_amd_gpu_listing,
 };
 #[cfg(any(target_os = "linux", test))]
 use host_gpu::{KfdGpuNode, kfd_gpu_nodes_in};
 use host_gpu::{
     detect_linux_sysfs_gfx_target, detect_local_windows_host_driver, detect_wsl_host_driver,
-    detect_wsl_summary, is_wsl1_kernel, ldconfig_cache, ldconfig_lists_librocdxg,
+    detect_wsl_summary, is_wsl1_kernel, ldconfig_lists_librocdxg,
 };
-pub use log_tail::tail_lines;
+pub use jsonl_store::jsonl_lock_path;
+pub use log_tail::{
+    LOG_VIEW_MAX_TAIL_READ, LogDecode, LogTail, newest_line_exceeds_bound_notice,
+    service_log_tool_summary, strip_ansi_sequences, tail_lines, tail_lines_decoded,
+    tail_log_decoded,
+};
+pub use managed_child::ManagedChildLiveness;
 pub use managed_runtime::{
-    FrameworkInterpreter, ManagedRuntimeEnvironment, active_managed_framework_interpreter,
-    active_managed_therock_channel, active_managed_therock_environment,
-    active_managed_therock_version, detect_managed_therock_family, prepend_runtime_paths,
+    FrameworkInterpreter, ManagedRuntimeEnvironment, RUNTIME_COMPAT_DIR_NAME,
+    active_managed_framework_interpreter, active_managed_therock_channel,
+    active_managed_therock_environment, active_managed_therock_version, amd_smi_link_missing,
+    detect_managed_therock_family, ensure_amd_smi_compat, prepend_runtime_paths,
+    remove_stale_numa_shim, runtime_loader_path_entries, runtime_loader_path_entries_read_only,
 };
-use managed_runtime::{
-    collect_sdk_library_paths, managed_sdk_tool_path, managed_therock_sdk_probe_candidates,
-};
+use managed_runtime::{collect_sdk_library_paths, managed_therock_sdk_probe_candidates};
 pub use model_catalog::{
     GfxSupport, MODEL_RECIPE_STALE_AFTER_MS, ModelArtifactCacheStatus, ModelCatalogPlatform,
     ModelRecipeArtifactRecord, ModelRecipeArtifactSourcePolicyRecord, ModelRecipeEndpointRecord,
@@ -143,31 +208,33 @@ pub use model_catalog::{
     resolve_model_recipe_artifact, verify_model_recipe_index_signature,
 };
 pub use net::{
-    Backoff, DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, DOWNLOAD_MAX_ATTEMPTS, DownloadOutcome,
-    DownloadRequest, EndpointIdentity, EndpointReadiness, EndpointReadinessOutcome,
-    HttpResponseParts, INFERENCE_PROBE_ATTEMPTED_STATE_KEY, INFERENCE_PROBE_RETRY_INTERVAL,
-    INFERENCE_PROBE_TIMEOUT, INFERENCE_VERIFIED_STATE_KEY, connect_tcp_stream,
-    download_file_streaming, download_file_streaming_with_progress, download_file_to_path,
-    download_file_to_path_with_progress, engine_state_inference_verified, format_host_for_url,
-    format_host_port, format_http_base_url, http_get_text, http_get_text_with_auth,
-    http_get_with_auth, http_post_json_with_auth, managed_service_endpoint_identity,
-    managed_service_endpoint_model_ready, managed_service_endpoint_readiness,
-    merge_json_state_file, openai_chat_completion_probe, openai_chat_completion_status,
-    openai_models_endpoint_has_model, openai_models_endpoint_identity, parse_http_endpoint,
+    DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts, connect_tcp_stream,
+    format_host_for_url, format_host_port, format_http_base_url, http_get_text,
+    http_get_text_with_auth, http_get_with_auth, http_post_json_with_auth, parse_http_endpoint,
     read_http_response_bounded, write_all_tcp_stream,
 };
-pub use paths::{AppPaths, engine_plugin_dirs};
-pub use proc_lifecycle::{
-    IdentityState, KillScope, ProcessIdentity, TerminationOutcome, identity_state,
-    process_start_ticks, terminate_verified,
+pub use paths::{
+    APP_PATH_SOURCES_ENV, AppPathSource, AppPathSources, AppPaths, CACHE_DIR_ENV, CONFIG_DIR_ENV,
+    DATA_DIR_ENV, ENGINE_ENVS_ROOT_ENV, ForwardedAppPathSources, PinnedAppPathSource,
+    engine_plugin_dirs,
 };
-pub use process::{
-    FileLock, detach_command_session, process_is_running, terminate_process, terminate_process_tree,
+pub use proc_lifecycle::{
+    IdentityState, KillScope, MANAGED_STOP_GRACE, ProcessIdentity, RecordedPidOutcome,
+    RecordedPidStop, TerminationOutcome, identity_state, process_start_ticks,
+    terminate_recorded_pid, terminate_recorded_pid_within, terminate_recorded_service_pids,
+    terminate_verified,
 };
 #[cfg(windows)]
 pub use process::{
-    spawn_detached_no_inherit, spawn_hidden_console_no_inherit, spawn_hidden_console_with_log,
-    wait_for_process_exit,
+    DetachedSpawn, spawn_detached_no_inherit, spawn_detached_no_inherit_watching_startup,
+    spawn_detached_with_log_watching_startup, spawn_hidden_console_no_inherit,
+    spawn_hidden_console_with_log, wait_for_process_exit,
+};
+pub use process::{
+    FileLock, LoopbackPortLease, MANAGED_LAUNCH_LOCK_TIMEOUT, ProcessProbe, detach_command_session,
+    is_canonical_loopback_host, launch_port_argument, lease_loopback_port,
+    lease_loopback_port_or_bind_error, probe_process, process_is_running, terminate_process,
+    terminate_process_tree, windows_system_tool,
 };
 pub use quoting::{posix_shell_quote, powershell_quote};
 pub use report::{
@@ -176,37 +243,122 @@ pub use report::{
     refusal_envelope,
 };
 pub use report_rollup::{Group as ReportGroup, Rollup as ReportRollup};
+pub use report_trend::{
+    RiseRule as ReportRiseRule, RuleProblem as ReportRuleProblem, TrendView as ReportTrendView,
+    Week as ReportWeek,
+};
 pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_sdk, detect_legacy_rocm_summary};
 use rocm_install::{RocmInstall, discover_rocm_installs, rocm_install_version};
 use runtime::env_path_override;
 pub use runtime::{
-    RUNTIME_LIBRARY_PATH_ENV, RuntimeHost, RuntimePlatform, current_executable_path,
-    default_cache_dir, default_config_dir, default_data_dir, default_interactive_shell_program,
-    managed_logs_dir, managed_pip_cache_dir, managed_runtime_cache_dir, managed_runtime_data_root,
-    managed_tools_dir, managed_uv_cache_dir, normalize_runtime_path_for_host,
+    ProtectedLocation, ROCM_CLI_ROOT_MARKER, RUNTIME_LIBRARY_PATH_ENV, RuntimeHost,
+    RuntimePlatform, UninstallRootVerdict, canonicalize_for_compare, create_marked_root,
+    current_executable_path, default_cache_dir, default_config_dir, default_data_dir,
+    default_interactive_shell_program, install_root_has_payload, managed_logs_dir,
+    managed_pip_cache_dir, managed_runtime_cache_dir, managed_runtime_data_root, managed_tools_dir,
+    managed_uv_cache_dir, mark_root, normalize_runtime_path_for_host,
     normalize_runtime_path_for_storage, normalize_runtime_path_text_for_host,
     normalize_runtime_path_text_for_platform, normalize_runtime_path_text_for_storage,
     platform_binary_name, prepend_runtime_path, resolve_path_through_symlinks,
     runtime_directory_label, runtime_drive_root_for_key, runtime_drive_roots, runtime_exe_suffix,
-    runtime_home_dir, runtime_install_root_is_protected, runtime_is_linux, runtime_is_windows,
-    runtime_os_name, runtime_path_for_child, runtime_path_for_windows_child,
-    runtime_path_is_same_or_inside, runtime_path_list_join, runtime_path_list_split,
-    runtime_path_sort_key, runtime_path_text_is_absolute_for_host,
-    runtime_path_text_is_absolute_for_platform, runtime_paths_equivalent,
+    runtime_home_dir, runtime_is_linux, runtime_is_windows, runtime_os_name,
+    runtime_path_for_child, runtime_path_for_windows_child, runtime_path_is_same_or_inside,
+    runtime_path_list_join, runtime_path_list_split, runtime_path_sort_key,
+    runtime_path_text_is_absolute_for_host, runtime_path_text_is_absolute_for_platform,
+    runtime_paths_equivalent, runtime_protected_location, runtime_protected_location_for_home,
     runtime_python_activation_hint, runtime_python_activation_script, runtime_python_bin_dir_name,
-    runtime_python_env_bin_dir, runtime_python_executable_in_env, runtime_python_executable_name,
-    runtime_rocm_library_filename, shell_command_for_host, user_runtime_dir,
+    runtime_python_env_bin_dir, runtime_python_env_root_for_executable,
+    runtime_python_executable_in_env, runtime_python_executable_name,
+    runtime_rocm_library_filename, shell_command_for_host, uninstall_root_verdict,
+    uninstall_root_verdict_on, uninstall_system_roots, uninstall_system_roots_on, user_runtime_dir,
+    windows_system_drive,
 };
 pub use service_identity::{ServiceId, generate_service_id};
 pub use service_record::{
-    ManagedServiceNotFound, ManagedServiceRecord, engine_stop_decides_confirmation,
+    INFERENCE_PROBE_ATTEMPTED_STATE_KEY, INFERENCE_PROBE_RETRY_INTERVAL,
+    INFERENCE_VERIFIED_STATE_KEY, ManagedServiceNotFound, ManagedServiceRecord,
+    engine_stop_decides_confirmation,
 };
+pub use sigpipe::with_sigpipe_ignored;
+pub use tensorizer_override::{
+    TENSORIZER_PYTHON314_FIX, tensorizer_override_requirement, vllm_tensorizer_override_installed,
+};
+pub use terminal::{quotable_in_single_quotes, strip_terminal_control_sequences};
 pub use uv::{
     DEFAULT_UV_TIMEOUT_SECS, DependencyViolation, UV_CACHE_DIR_ENV, UV_CACHE_DIR_OVERRIDE_ENV,
-    UvCacheSource, ViolationSubject, check_dependencies, ensure_uv_binary, split_local_version,
-    uv_binary_name, uv_cache_source, uv_command_env, uv_http_timeout_secs, uv_pip_check_args,
-    uv_pip_freeze_args, uv_pip_install_base, uv_venv_args, violation_subject, violations_requiring,
+    UvCacheSource, ViolationSubject, check_dependencies, ensure_uv_binary, find_uv_binary,
+    split_local_version, uv_binary_name, uv_cache_source, uv_command_env, uv_http_timeout_secs,
+    uv_pip_check_args, uv_pip_freeze_args, uv_pip_install_base, uv_venv_args, violation_subject,
+    violations_requiring,
 };
+pub use vllm_fatal::{
+    FatalStartupFinding, VLLM_FATAL_STARTUP_DETECTED_PREFIX, vllm_fatal_startup_finding,
+    vllm_fatal_startup_line,
+};
+pub use vllm_oom::{
+    VLLM_OOM_DETECTED_PREFIX, VLLM_OOM_DIAGNOSE_COMMAND, vllm_oom_diagnose_symptom,
+    vllm_oom_display_line,
+};
+
+/// E2E-only switch that makes `rocm serve`'s managed engine die during startup.
+///
+/// Honoured only by a `rocm` binary built with the `e2e-test-hooks` feature; a
+/// release build has no code that reads it. Defined here, rather than in the
+/// binary that reads it, because the E2E suite sets it from another crate: one
+/// constant both sides name cannot drift the way two copies of the string could.
+pub const MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV: &str = "ROCM_E2E_MANAGED_ENGINE_STARTUP_FAILURE";
+
+/// Names the directory tests make their scratch roots in, in place of the
+/// system temp dir.
+///
+/// Read by the tests' `test_scratch::TestRoot` and set by `cargo xtask
+/// pre-push-check test`, which points it at a fresh directory and fails when
+/// the tests leave anything in it. Defined here, outside the `test-support`
+/// gate, so the two sides name one constant and parse it with one function,
+/// [`test_work_dir_from`].
+pub const TEST_WORK_DIR_ENV: &str = "ROCM_TEST_WORK_DIR";
+
+/// The directory test scratch roots go in, for a value of
+/// [`TEST_WORK_DIR_ENV`]: that value when it is set and not empty, the system
+/// temp dir otherwise.
+///
+/// # Errors
+///
+/// When the directory, given or the system temp dir, would put test fixtures
+/// where they misbehave: a relative one, which each test binary would resolve
+/// against its own crate's directory (inside the checkout), and one inside a
+/// location [`runtime_protected_location`] protects
+/// (`/var/tmp`, say), where the tests of `rocm storage` prune and `rocm
+/// runtimes uninstall` refuse their own fixtures.
+pub fn test_work_dir_from(value: Option<std::ffi::OsString>) -> Result<std::path::PathBuf> {
+    let given = value.filter(|value| !value.is_empty());
+    let source = if given.is_some() {
+        TEST_WORK_DIR_ENV
+    } else if cfg!(windows) {
+        "the system temp dir (TMP or TEMP)"
+    } else {
+        "the system temp dir (TMPDIR)"
+    };
+    let dir = given.map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    if dir.is_relative() {
+        bail!(
+            "{source} must be an absolute path, not {}: each test binary runs in its own \
+             crate's directory, so a relative one names a different folder, inside the \
+             checkout, for each crate",
+            dir.display()
+        );
+    }
+    if let Some(location) = runtime_protected_location(&dir.join("rocm-test-root")) {
+        bail!(
+            "tests cannot make their scratch directories in {} ({source}), which is {}: the \
+             tests of `rocm storage` prune and `rocm runtimes uninstall` refuse fixtures there; \
+             set {TEST_WORK_DIR_ENV} to a directory outside system locations",
+            dir.display(),
+            location.describe()
+        );
+    }
+    Ok(dir)
+}
 
 /// The variable that opts a machine out of rocm-cli choosing its runtime's torch.
 pub const TORCH_ALIGNMENT_DISABLED_ENV: &str = "ROCM_CLI_DISABLE_TORCH_ALIGNMENT";
@@ -230,6 +382,17 @@ pub fn torch_alignment_disabled() -> bool {
     std::env::var_os(TORCH_ALIGNMENT_DISABLED_ENV).is_some()
 }
 
+/// The packages the SDK installs together with torch, in one transaction.
+///
+/// Under [`torch_alignment_disabled`] these are all treated as the user's: the SDK
+/// overwrites the lot, and vLLM pins an exact build of each, so sparing only torch
+/// leaves the others as defects whose repair reinstalls the engine's torch over the
+/// one the opt-out keeps. The CLI's dependency check and the engine's repair
+/// assessment both read this list, so they agree on which packages are spared. They
+/// still gate it differently: the engine spares them whenever the opt-out is set, the
+/// CLI only when the install settled on a torch divergence.
+pub const SDK_TORCH_STACK_PACKAGES: &[&str] = &["torch", "torchvision", "torchaudio", "triton"];
+
 pub fn require_nonempty(value: &str, field_name: &str) -> Result<()> {
     if value.trim().is_empty() {
         bail!("{field_name} must not be empty");
@@ -241,6 +404,27 @@ pub fn require_nonempty(value: &str, field_name: &str) -> Result<()> {
 /// captured output: stderr if non-blank after trimming, else stdout, else a
 /// literal "no output"; the result is trimmed.
 pub fn command_failure_detail(output: &std::process::Output) -> String {
+    command_failure_detail_or_else(output, || "no output".to_owned())
+}
+
+/// The stderr-then-stdout precedence behind [`command_failure_detail`], with the
+/// both-blank fallback left to the caller.
+///
+/// Exists so the precedence rule lives in exactly one place. [`amd_smi_json`]
+/// needs the same ordering but a different last resort — `exit status <code>`
+/// rather than `no output`, because a silent amd-smi's exit code is the only
+/// diagnostic left — and inlining the two `is_empty` checks there to get it put
+/// the same rule in two places. `fallback` is a closure because formatting an
+/// `ExitStatus` is wasted work on the overwhelmingly common non-blank path.
+///
+/// `pub(crate)`, not `pub`: the only caller outside this module is
+/// [`amd_smi_json`], also in this crate. External callers that want the
+/// precedence rule want [`command_failure_detail`], which is the public pair of
+/// this and carries the fallback they would otherwise have to supply.
+pub(crate) fn command_failure_detail_or_else(
+    output: &std::process::Output,
+    fallback: impl FnOnce() -> String,
+) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if !stderr.is_empty() {
         return stderr;
@@ -249,7 +433,7 @@ pub fn command_failure_detail(output: &std::process::Output) -> String {
     if !stdout.is_empty() {
         return stdout;
     }
-    "no output".to_owned()
+    fallback()
 }
 
 /// The `--gpu-memory-utilization` workaround for a shared/busy GPU.
@@ -269,9 +453,17 @@ pub fn command_failure_detail(output: &std::process::Output) -> String {
 /// weights of most models people actually serve, so it trades one startup
 /// failure for another. Pinned by
 /// `the_utilization_hint_example_matches_the_recipe_command`.
+///
+/// The stated bound must be the one `rocm serve` actually accepts:
+/// `parse_gpu_memory_utilization` rejects `<= 0` and accepts `1`, so the domain
+/// is `(0, 1]` and the older `<0-1>` wording wrongly advertised `0`. Pinned by
+/// `the_utilization_hint_states_the_bound_the_parser_accepts`, because this
+/// wording has already been reverted once by a merge that resolved the line from
+/// a pre-fix tree.
 pub const VLLM_GPU_MEMORY_UTILIZATION_HINT: &str = "vLLM reserves ~90% of the GPU's total VRAM by default; on a shared or busy GPU this can \
      collide with memory already in use. Lower the reservation with `--gpu-memory-utilization \
-     <0-1>` (e.g. 0.5 for a small model), or target a less-busy GPU with `--gpu <index>`.";
+     <fraction greater than 0 and at most 1>` (e.g. 0.5 for a small model), or target a less-busy \
+     GPU with `--gpu <index>`.";
 
 pub fn sanitize_component(value: &str) -> String {
     value
@@ -290,576 +482,9 @@ pub fn unix_time_millis() -> u128 {
         .as_millis()
 }
 
-/// How many temp names to try before giving up on staging an atomic write.
-const ATOMIC_WRITE_TEMP_ATTEMPTS: u32 = 128;
-
-/// A unique temp path next to `path`, preserving the full file name so a
-/// multi-extension artifact keeps its extensions (`sdk.tar.gz` becomes
-/// `sdk.tar.gz.tmp-<id>`, where `with_extension` would drop `.gz`).
-fn temp_sibling_path(path: &Path, suffix: &OsStr) -> Result<PathBuf> {
-    let parent = path.parent().context("file path has no parent directory")?;
-    let mut file_name = path
-        .file_name()
-        .context("file path has no file name")?
-        .to_os_string();
-    file_name.push(".tmp-");
-    file_name.push(suffix);
-    Ok(parent.join(file_name))
-}
-
-/// Move a staged temp file onto `path`, replacing whatever is there.
-///
-/// The single implementation of the publish step for the whole workspace. It
-/// lives here rather than in each caller because the Windows half is not
-/// something to re-derive: a plain `rename` over an existing file is not
-/// reliable while another process holds the destination open (an antivirus or
-/// indexer scanning a file this CLI just wrote is enough), so an existing
-/// destination goes through `ReplaceFileW`. Callers that got this wrong would
-/// fail in the direction that matters — `ManagedServiceRecord::write` is on the
-/// uninstall stop path, where a failed publish is reported as a service that
-/// could not be stopped and aborts the whole uninstall.
-#[cfg(not(windows))]
-pub fn publish_temp_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    fs::rename(tmp, path)
-}
-
-/// Move a staged temp file onto `path`, replacing whatever is there.
-///
-/// See the non-Windows twin for why this is centralized.
-#[cfg(windows)]
-pub fn publish_temp_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    if path.try_exists()? {
-        return replace_file_windows(path, tmp);
-    }
-
-    match fs::rename(tmp, path) {
-        Ok(()) => Ok(()),
-        Err(rename_error) => {
-            // The destination can appear between the check and the rename.
-            if path.try_exists()? {
-                replace_file_windows(path, tmp)
-            } else {
-                Err(rename_error)
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)] // Win32 FFI
-fn replace_file_windows(path: &Path, replacement: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-
-    let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let replacement_wide: Vec<u16> = replacement
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-
-    // SAFETY: both path buffers are valid, NUL-terminated UTF-16 strings and
-    // remain alive for the duration of the synchronous Windows API call. The
-    // optional backup, exclude, and reserved pointers are intentionally null.
-    let replaced = unsafe {
-        ReplaceFileW(
-            path_wide.as_ptr(),
-            replacement_wide.as_ptr(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    };
-    if replaced == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-/// Write `bytes` to `path` so a concurrent reader sees either the old contents
-/// or the new ones, never a half-written file.
-///
-/// Staged under a unique sibling name reserved with `create_new` — so two
-/// writers cannot pick the same scratch file — and published with
-/// [`publish_temp_file`]. A failed publish takes the scratch file with it.
-///
-/// Four limits worth knowing before reaching for this:
-///
-/// * **Atomic, not durable.** The staged bytes are `sync_all`ed before the
-///   publish, so a crash cannot leave a half-written or zero-length file. The
-///   containing *directory* is never fsynced, so the rename itself can still be
-///   lost by a power failure — the guarantee is that readers only ever see one
-///   complete version, not that the newest one survives a crash. That flush is
-///   held by construction, not by test: deleting it leaves every test green,
-///   because reproducing what it prevents needs a real crash between the write
-///   and the rename. Do not read a green suite as evidence it is still there.
-/// * **Permissions are not carried over.** This replaces the target inode with
-///   a freshly created file, so an existing file's mode does not survive (a
-///   difference from the `fs::write` it usually replaces), and the new file gets
-///   whatever the umask allows. The containing directory does not make up for
-///   it: `AppPaths::ensure` creates it with plain `create_dir_all` and no mode of
-///   its own. A caller with something sensitive to write must set the mode
-///   explicitly here; it cannot lean on the directory. `RocmCliConfig::save` is
-///   such a caller today (it persists the dashboard token) and does not yet.
-/// * **No lock.** Two read-modify-write cycles that overlap still lose one
-///   update (last rename wins), so a caller whose new content depends on the old
-///   must hold a lock across the whole cycle, as the JSONL stores in
-///   `automation` do.
-/// * **A symlink at `path` is replaced, not written through.** The publish is a
-///   rename onto `path` itself, so a symlink there is what gets replaced — where
-///   `fs::write` would have followed it and overwritten the target. That is the
-///   safer direction for state files (it cannot be aimed somewhere else by
-///   planting a link) but it is a behaviour change, so a caller that means to
-///   write through a link must resolve it first.
-pub fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp_id = format!("{}-{}", std::process::id(), unix_time_millis());
-    write_file_atomically_with_temp_id(path, bytes, &temp_id)
-}
-
-/// [`write_file_atomically`] with the scratch-file id supplied, so a test can
-/// plant files under the names the attempts will try and drive the
-/// already-exists retry and the exhausted-attempts failure deterministically.
-fn write_file_atomically_with_temp_id(path: &Path, bytes: &[u8], temp_id: &str) -> Result<()> {
-    let parent = path.parent().context("file path has no parent directory")?;
-    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
-
-    let mut reserved = None;
-    for attempt in 0..ATOMIC_WRITE_TEMP_ATTEMPTS {
-        let tmp = temp_sibling_path(path, &OsString::from(format!("{temp_id}-{attempt}")))?;
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(file) => {
-                reserved = Some((tmp, file));
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to create {}", tmp.display()));
-            }
-        }
-    }
-    let Some((tmp, mut file)) = reserved else {
-        bail!(
-            "failed to reserve a temporary file next to {} after {ATOMIC_WRITE_TEMP_ATTEMPTS} \
-             attempts",
-            path.display()
-        );
-    };
-
-    if let Err(error) = file.write_all(bytes) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(disk_space::map_write_error(error, &tmp));
-    }
-    // Flush before publishing. Without this the rename can reach the disk while
-    // the bytes have not, leaving a zero-length file after a crash — which for a
-    // service record is not a lost update but an unparseable manifest, and the
-    // uninstall gate refuses to remove anything while one of those exists.
-    if let Err(error) = file.sync_all() {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(disk_space::map_write_error(error, &tmp));
-    }
-    drop(file);
-
-    publish_temp_file(&tmp, path)
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-        })
-        .with_context(|| format!("failed to publish {}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::ffi::OsString;
-    use std::fs;
-    use std::path::Path;
-
-    /// A private root for one test, removed on the way out.
-    fn atomic_write_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "rocm-core-atomic-write-{name}-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("failed to create the test root");
-        root
-    }
-
-    /// The scratch files `write_file_atomically` stages under, if any survived.
-    ///
-    /// `temp_sibling_path` names them `<file>.tmp-<pid>-<millis>-<attempt>`, so
-    /// a leftover is visible as a sibling containing `.tmp-`.
-    fn leftover_scratch_files(dir: &Path) -> Vec<String> {
-        fs::read_dir(dir)
-            .expect("failed to read the test root")
-            .filter_map(|entry| {
-                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
-                name.contains(".tmp-").then_some(name)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_taken_scratch_name_is_skipped_and_the_write_still_lands() {
-        // Another writer already holds attempt 0's name: the write must move on to
-        // the next attempt rather than fail or clobber the file it does not own.
-        let root = atomic_write_root("scratch-name-taken");
-        let target = root.join("record.json");
-        let taken = root.join("record.json.tmp-fixed-0");
-        fs::write(&taken, b"someone else's scratch").expect("plant the taken name");
-
-        write_file_atomically_with_temp_id(&target, b"mine", "fixed").expect("write");
-
-        assert_eq!(fs::read(&target).expect("read"), b"mine");
-        assert_eq!(
-            fs::read(&taken).expect("read"),
-            b"someone else's scratch",
-            "a scratch file that is not ours is left untouched"
-        );
-        assert_eq!(
-            leftover_scratch_files(&root),
-            vec!["record.json.tmp-fixed-0".to_owned()],
-            "our own scratch file is gone once published"
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn every_scratch_name_taken_is_an_error_not_a_clobber() {
-        let root = atomic_write_root("scratch-names-exhausted");
-        let target = root.join("record.json");
-        fs::write(&target, b"original").expect("seed the target");
-        for attempt in 0..ATOMIC_WRITE_TEMP_ATTEMPTS {
-            fs::write(root.join(format!("record.json.tmp-fixed-{attempt}")), b"x")
-                .expect("plant a taken name");
-        }
-
-        let error = write_file_atomically_with_temp_id(&target, b"new", "fixed")
-            .expect_err("no scratch name is free");
-
-        assert!(
-            format!("{error:#}").contains("failed to reserve a temporary file"),
-            "{error:#}"
-        );
-        assert_eq!(
-            fs::read(&target).expect("read"),
-            b"original",
-            "a failed reservation leaves the target as it was"
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// Linux/unix: relies on a rename replacing the directory entry while an
-    /// already-open descriptor keeps reading the previous inode. Windows
-    /// publishes through `ReplaceFileW` and does not offer the same observation.
-    #[cfg(unix)]
-    #[test]
-    fn a_service_record_write_never_shows_a_reader_a_truncated_manifest() {
-        // `ManagedServiceRecord::write` runs on the uninstall stop path, where a
-        // torn manifest is not a lost update but an unparseable record that makes
-        // the gate refuse to remove anything.
-        //
-        // Asserting "the bytes landed" would not pin that: a plain `fs::write`
-        // also leaves correct final bytes and creates no scratch file, so such a
-        // test passes either way. The property only the atomic path has is what a
-        // *concurrent reader* sees — `fs::write` truncates the existing inode in
-        // place, so a reader holding it open watches the record disappear and
-        // come back, while the publish swaps in a new inode and leaves the old
-        // one whole. Hold the manifest open across a rewrite and require the old
-        // view to still be a complete, parseable record.
-        use std::io::{Read, Seek, SeekFrom};
-
-        let root = atomic_write_root("service-record-reader-safety");
-        let paths = AppPaths {
-            config_dir: root.join("config"),
-            data_dir: root.join("data"),
-            cache_dir: root.join("cache"),
-        };
-        paths.ensure().expect("create the app directories");
-        let mut record = ManagedServiceRecord::new(
-            &paths,
-            "svc-reader-safety",
-            "vllm",
-            "amd/model",
-            "amd/model",
-            "127.0.0.1",
-            8000,
-            "managed",
-            0,
-            None,
-            None,
-            None,
-        );
-        record.status = "ready".to_owned();
-        record.write().expect("seed the manifest");
-
-        // A reader that opened the manifest before the rewrite began.
-        let mut reader = fs::File::open(&record.manifest_path).expect("open the manifest");
-
-        record.status = "stopped".to_owned();
-        record.write().expect("rewrite the manifest");
-
-        reader.seek(SeekFrom::Start(0)).expect("rewind");
-        let mut seen = Vec::new();
-        reader
-            .read_to_end(&mut seen)
-            .expect("read the open manifest");
-        let parsed: ManagedServiceRecord = serde_json::from_slice(&seen)
-            .expect("a reader holding the manifest open must never see a truncated document");
-        assert_eq!(
-            parsed.status, "ready",
-            "the open descriptor must still see the pre-write record, not a rewritten inode"
-        );
-
-        // And the published file is the new one.
-        let published: ManagedServiceRecord =
-            serde_json::from_slice(&fs::read(&record.manifest_path).expect("read back"))
-                .expect("the published manifest must parse");
-        assert_eq!(published.status, "stopped", "the rewrite must have landed");
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn a_runtime_state_write_never_shows_a_reader_a_truncated_file() {
-        // The uninstall gate reads this file to decide whether a daemon is live; a
-        // torn write makes it unparseable and aborts the run. Same property as
-        // the service record: a reader holding the old inode must keep seeing a
-        // whole document across a rewrite.
-        use std::io::{Read, Seek, SeekFrom};
-
-        let root = atomic_write_root("runtime-state-reader-safety");
-        let paths = AppPaths {
-            config_dir: root.join("config"),
-            data_dir: root.join("data"),
-            cache_dir: root.join("cache"),
-        };
-        paths.ensure().expect("create the app directories");
-        let mut state = AutomationRuntimeState {
-            running: true,
-            automations_enabled: true,
-            daemon_pid: 1,
-            daemon_start_ticks: None,
-            started_at_unix_ms: 1,
-            last_tick_unix_ms: 1,
-            local_webhook_endpoint: None,
-            active_watchers: Vec::new(),
-        };
-        state.write(&paths).expect("seed the state file");
-        let mut reader =
-            fs::File::open(paths.automation_state_path()).expect("open the state file");
-
-        state.running = false;
-        state.write(&paths).expect("rewrite the state file");
-
-        reader.seek(SeekFrom::Start(0)).expect("rewind");
-        let mut seen = Vec::new();
-        reader.read_to_end(&mut seen).expect("read the open file");
-        let parsed: AutomationRuntimeState = serde_json::from_slice(&seen)
-            .expect("a reader holding the file open must never see a truncated document");
-        assert!(
-            parsed.running,
-            "the open descriptor must see the pre-write state"
-        );
-        let published = AutomationRuntimeState::load(&paths)
-            .expect("load")
-            .expect("present");
-        assert!(!published.running, "the rewrite must have landed");
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn a_service_record_write_leaves_no_scratch_sibling() {
-        // This pins scratch-file hygiene, NOT atomic publishing: a plain
-        // `fs::write` creates no scratch file at all and would pass too. The
-        // atomicity property is pinned next door, by
-        // `a_service_record_write_never_shows_a_reader_a_truncated_manifest`,
-        // which fails against an in-place write.
-        //
-        // It still earns its place, but for a smaller reason than uninstall:
-        // scratch siblings are named `<record>.json.tmp-<pid>-<millis>-<attempt>`,
-        // whose extension is `tmp-…`, and both `unreadable_service_manifests`
-        // and the record loader filter on `extension == "json"` — so a leaked
-        // one is skipped, not mistaken for a corrupt record, and cannot abort
-        // uninstall. What this guards is directory hygiene: a publish that
-        // aborts between staging and rename leaves litter that accumulates
-        // silently, one file per failed write, in a directory an operator reads
-        // by hand.
-        let root = atomic_write_root("service-record-publish");
-        let paths = AppPaths {
-            config_dir: root.join("config"),
-            data_dir: root.join("data"),
-            cache_dir: root.join("cache"),
-        };
-        paths.ensure().expect("create the app directories");
-        let mut record = ManagedServiceRecord::new(
-            &paths,
-            "svc-atomic-publish",
-            "vllm",
-            "amd/model",
-            "amd/model",
-            "127.0.0.1",
-            8000,
-            "managed",
-            0,
-            None,
-            None,
-            None,
-        );
-        record.write().expect("first publish");
-        record.status = "stopped".to_owned();
-        record
-            .write()
-            .expect("republish over the existing manifest");
-
-        let services_dir = paths.services_dir();
-        let stray = fs::read_dir(&services_dir)
-            .expect("read the services directory")
-            .filter_map(|entry| {
-                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
-                name.contains(".tmp-").then_some(name)
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            stray.is_empty(),
-            "publishing a record must leave no scratch manifest: {stray:?}"
-        );
-        let written = fs::read(&record.manifest_path).expect("read the manifest back");
-        let parsed: ManagedServiceRecord =
-            serde_json::from_slice(&written).expect("the published manifest must always parse");
-        assert_eq!(parsed.status, "stopped", "the republish must have landed");
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn write_file_atomically_replaces_contents_and_leaves_no_scratch_file() {
-        // The publish must land the new bytes and take its staging file with it;
-        // a leaked scratch sibling in `services_dir` would be a file the uninstall
-        // gate has to reason about.
-        let root = atomic_write_root("replaces");
-        let target = root.join("record.json");
-        fs::write(&target, b"old contents").expect("seed the file");
-
-        write_file_atomically(&target, b"new contents").expect("the write must succeed");
-
-        assert_eq!(
-            fs::read(&target).expect("read back"),
-            b"new contents",
-            "the published file must hold the new bytes"
-        );
-        assert!(
-            leftover_scratch_files(&root).is_empty(),
-            "a successful publish must leave no scratch file: {:?}",
-            leftover_scratch_files(&root)
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// Unix: needs a real symlink.
-    #[cfg(unix)]
-    #[test]
-    fn write_file_atomically_replaces_a_symlink_instead_of_writing_through_it() {
-        // Documented behaviour, and a change from the `fs::write` this replaced:
-        // that followed a symlink and overwrote whatever it pointed at, while
-        // the publish here renames onto the path itself. Security-relevant in
-        // the safe direction — planting a link next to a state file can no
-        // longer redirect the write somewhere else — but a change, so it is
-        // pinned rather than left as prose.
-        let root = atomic_write_root("symlink-target");
-        let elsewhere = root.join("elsewhere");
-        fs::write(&elsewhere, b"must not be touched").expect("seed the link target");
-        let target = root.join("state.json");
-        std::os::unix::fs::symlink(&elsewhere, &target).expect("plant a symlink at the target");
-
-        write_file_atomically(&target, b"published").expect("the write must succeed");
-
-        assert_eq!(
-            fs::read(&elsewhere).expect("read the link target"),
-            b"must not be touched",
-            "the write must not follow the symlink to its target"
-        );
-        assert_eq!(
-            fs::read(&target).expect("read the published file"),
-            b"published",
-            "the published bytes must land at the path itself"
-        );
-        assert!(
-            !fs::symlink_metadata(&target)
-                .expect("stat the published path")
-                .file_type()
-                .is_symlink(),
-            "the symlink must have been replaced by a regular file"
-        );
-        assert!(
-            leftover_scratch_files(&root).is_empty(),
-            "no scratch file may survive a successful publish"
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn write_file_atomically_creates_the_parent_directory() {
-        // `ManagedServiceRecord::write` targets a services dir that may not exist
-        // yet on a first write.
-        let root = atomic_write_root("creates-parent");
-        let target = root.join("nested").join("deeper").join("record.json");
-
-        write_file_atomically(&target, b"contents").expect("the write must succeed");
-
-        assert_eq!(fs::read(&target).expect("read back"), b"contents");
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn write_file_atomically_cleans_up_when_publishing_fails() {
-        // A failed publish must not strand its staging file. The destination is a
-        // non-empty directory, which no platform will let a file replace, so the
-        // failure happens at the publish step with the scratch file already
-        // written — exactly the path that has to clean up after itself.
-        let root = atomic_write_root("publish-fails");
-        let target = root.join("record.json");
-        fs::create_dir_all(&target).expect("seed a directory where the file goes");
-        fs::write(target.join("occupant"), b"x").expect("make it non-empty");
-
-        let error = write_file_atomically(&target, b"contents")
-            .expect_err("replacing a non-empty directory must fail");
-
-        assert!(
-            leftover_scratch_files(&root).is_empty(),
-            "a failed publish must remove its scratch file, got {:?} ({error:#})",
-            leftover_scratch_files(&root)
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn write_file_atomically_refuses_a_path_with_no_parent_or_an_unusable_parent() {
-        let error = write_file_atomically(Path::new("/"), b"x")
-            .expect_err("a root path has no directory to stage in");
-        assert!(format!("{error:#}").contains("no parent"), "{error:#}");
-
-        // A regular file where the parent directory should be: the directory
-        // cannot be created, and nothing may be left behind.
-        let root = atomic_write_root("parent-is-a-file");
-        let blocker = root.join("blocker");
-        fs::write(&blocker, b"x").expect("seed the blocking file");
-        let error = write_file_atomically(&blocker.join("record.json"), b"x")
-            .expect_err("a file cannot be a parent directory");
-        assert!(
-            format!("{error:#}").contains("failed to create"),
-            "{error:#}"
-        );
-        assert!(leftover_scratch_files(&root).is_empty());
-        let _ = fs::remove_dir_all(root);
-    }
 
     fn test_exit_status() -> std::process::ExitStatus {
         std::process::ExitStatus::default()
@@ -889,65 +514,5 @@ mod tests {
     fn command_failure_detail_reports_no_output_when_both_are_empty_or_whitespace() {
         let output = test_process_output("  \n", "   ");
         assert_eq!(command_failure_detail(&output), "no output");
-    }
-
-    #[test]
-    fn write_file_atomically_writes_bytes_and_leaves_no_temp_file() -> Result<()> {
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-write-atomic-ok-{}", unix_time_millis()));
-        fs::create_dir_all(&temp_root)?;
-        let path = temp_root.join("store.jsonl");
-
-        write_file_atomically(&path, b"hello\n")?;
-
-        let written = fs::read(&path)?;
-        let leftovers: Vec<_> = fs::read_dir(&temp_root)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .collect();
-        let _ = fs::remove_dir_all(&temp_root);
-
-        assert_eq!(written, b"hello\n");
-        assert_eq!(
-            leftovers,
-            vec![OsString::from("store.jsonl")],
-            "a successful write must leave no `*.tmp-*` sibling behind"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn write_file_atomically_rename_failure_leaves_destination_and_dir_untouched() -> Result<()> {
-        let temp_root =
-            std::env::temp_dir().join(format!("rocm-cli-write-atomic-fail-{}", unix_time_millis()));
-        fs::create_dir_all(&temp_root)?;
-        let path = temp_root.join("store.jsonl");
-        // A file can't be renamed over an existing directory, so making the
-        // destination a directory forces `write_file_atomically`'s rename step to fail
-        // after the temp file has already been written.
-        fs::create_dir_all(&path)?;
-
-        let result = write_file_atomically(&path, b"hello\n");
-        let destination_is_still_a_dir = path.is_dir();
-        let leftovers: Vec<_> = fs::read_dir(&temp_root)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .collect();
-        let _ = fs::remove_dir_all(&temp_root);
-
-        assert!(
-            result.is_err(),
-            "renaming a file onto an existing directory must fail"
-        );
-        assert!(
-            destination_is_still_a_dir,
-            "a failed rename must leave the destination untouched"
-        );
-        assert_eq!(
-            leftovers,
-            vec![OsString::from("store.jsonl")],
-            "the temp file must be removed when the rename fails"
-        );
-        Ok(())
     }
 }

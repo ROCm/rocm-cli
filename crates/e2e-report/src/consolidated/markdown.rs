@@ -10,7 +10,11 @@
 //! command-coverage table from `command_coverage.rs`. Re-exported from the
 //! crate root by `lib.rs`.
 
-use super::{CellOutcome, Grid, LEGEND_ENTRIES, PlatformReports, ScenarioReference, platform_cell};
+use super::{
+    CellOutcome, Grid, LEGEND_ENTRIES, MOCK_GATES_PR, OTHER_LANES_NON_BLOCKING,
+    PLATFORM_ATTENTION_HEADING, PlatformReports, SCENARIO_ATTENTION_HEADING, ScenarioReference,
+    platform_cell,
+};
 use crate::command_coverage::command_coverage_markdown;
 
 /// Render the consolidated result from a [`PlatformReports`] bundle as a
@@ -57,6 +61,12 @@ pub fn consolidated_summary_markdown(bundle: &PlatformReports) -> String {
             s if s.is_empty() => plat_base,
             s => format!("{plat_base}<br><sub>{s}</sub>"),
         };
+        // Exact target and package source on their own line, so a reader can see
+        // what the run installed from, not only which versions it ended up with.
+        let plat_cell = match r.versions.provenance() {
+            p if p.is_empty() => plat_cell,
+            p => format!("{plat_cell}<br><sub>{p}</sub>"),
+        };
         let os_cell = match r.versions.os.as_deref() {
             Some(v) if v != r.desc.os => format!("{}<br><sub>{}</sub>", r.desc.os, v),
             _ => r.desc.os.clone(),
@@ -80,18 +90,21 @@ pub fn consolidated_summary_markdown(bundle: &PlatformReports) -> String {
         "| **Total** | | {t_total} | {t_pass} | {t_fail} | {t_skip} | {t_xfail} | |",
     );
 
-    out.push_str(
+    // The gating policy's two phrases come from `MOCK_GATES_PR` /
+    // `OTHER_LANES_NON_BLOCKING`, shared with the HTML legend.
+    let _ = write!(
+        out,
         "\n**Mock** runs the real `rocm` CLI, but fakes the inference backend: instead \
          of downloading a runtime and launching a real engine (vLLM/lemonade) on a \
          GPU, a tiny in-process HTTP server stands in for the OpenAI-compatible \
          endpoint that engine would expose (`/v1/models`, `/v1/chat/completions`). \
          This exercises CLI behaviour — alias resolution, service discovery, chat \
          forwarding — with no GPU, no model download, and no engine process, so it \
-         runs on a GitHub-hosted runner. It **gates the PR**: it runs on every push, \
+         runs on a GitHub-hosted runner. It **{MOCK_GATES_PR}**: it runs on every push, \
          and if it fails the PR's required check goes red and the PR cannot merge. \
          **Every other platform** is a real self-hosted GPU host running real \
          engines — the rows below are the list, so naming them here would only go \
-         stale as lanes are added. They are **non-blocking**: they still run and \
+         stale as lanes are added. They are **{OTHER_LANES_NON_BLOCKING}**: they still run and \
          are reported here, but \
          a failure does NOT block the PR from merging (the hardware/runners are still \
          being proven out, so their results are informational rather than a merge \
@@ -101,13 +114,26 @@ pub fn consolidated_summary_markdown(bundle: &PlatformReports) -> String {
          reproduces); **Skip** = not applicable on this platform (e.g. a GPU-only \
          scenario on Mock); **Fail** = unexpected — a scenario that should pass but \
          failed, or a known bug that unexpectedly passed (its tag is now stale). \
-         **Status** is PASS unless a platform has any Fail.\n",
+         **Status** is PASS unless a platform has any Fail, or the harness failed \
+         its lane check after the run (listed under {PLATFORM_ATTENTION_HEADING}).\n",
     );
 
-    // Call out anything that needs a human: XPASS (fixed bug, stale tag) and
+    // Call out anything that needs a human: a failed post-run lane check
+    // (`lane_failure` in platform.json), XPASS (fixed bug, stale tag) and
     // untagged failures in a known-bugs run.
     let mut notes = Vec::new();
     for r in reports {
+        if let Some(reason) = r.lane_failure() {
+            // Written by the harness's `finish_run` from `post_run_verdict`'s
+            // fixed strings, so not escaped; folded onto the bullet's line.
+            // Carrying a pre-run reason (which quotes probe stderr) into the
+            // report would need escaping here.
+            notes.push(format!(
+                "- **Lane check failed** in _{}_: {}",
+                r.label,
+                reason.split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+        }
         for name in &r.xfail.xpass {
             notes.push(format!(
                 "- **XPASS** in _{}_: `{}` is tagged `@expected-failure` but passed — remove the tag.",
@@ -124,7 +150,7 @@ pub fn consolidated_summary_markdown(bundle: &PlatformReports) -> String {
         }
     }
     if !notes.is_empty() {
-        out.push_str("\n### Needs attention\n\n");
+        let _ = write!(out, "\n### {PLATFORM_ATTENTION_HEADING}\n\n");
         for n in notes {
             out.push_str(&n);
             out.push('\n');
@@ -232,7 +258,7 @@ fn expectation_grid_markdown(grid: &Grid, scenarios: &ScenarioReference) -> Stri
     // Needs-attention list from reconciliation problems.
     let problems = grid.problems();
     if !problems.is_empty() {
-        out.push_str("\n### Needs attention\n\n");
+        let _ = write!(out, "\n### {SCENARIO_ATTENTION_HEADING}\n\n");
         for (platform_label, id, outcome, detail) in problems {
             let bug = detail
                 .and_then(|d| d.bug.as_deref())
@@ -348,8 +374,67 @@ mod tests {
             b.path().to_path_buf(),
         )];
         let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
-        assert!(md.contains("Needs attention"));
-        assert!(md.contains("XPASS"));
+        assert!(
+            md.contains("\n### Needs attention: platforms\n\n- **XPASS** in _"),
+            "the XPASS bullet must sit directly under the platform attention heading:\n{md}"
+        );
+    }
+
+    #[test]
+    fn summary_explanation_paragraphs_are_pinned() {
+        // Pins the explanatory text under the summary table byte for byte, so
+        // building it from shared fragments (see `MOCK_GATES_PR`) cannot
+        // change a character of what the step summary shows. This pins the text
+        // only: that Mock is the required check and the rest are not is branch
+        // protection, which lives outside this repository.
+        let report = write_report(&feature_json(&[(&[], &["passed"])]));
+        let inputs = vec![("e2e-report".to_string(), report.path().to_path_buf())];
+        let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+        let expected = "\n**Mock** runs the real `rocm` CLI, but fakes the inference backend: instead \
+             of downloading a runtime and launching a real engine (vLLM/lemonade) on a \
+             GPU, a tiny in-process HTTP server stands in for the OpenAI-compatible \
+             endpoint that engine would expose (`/v1/models`, `/v1/chat/completions`). \
+             This exercises CLI behaviour — alias resolution, service discovery, chat \
+             forwarding — with no GPU, no model download, and no engine process, so it \
+             runs on a GitHub-hosted runner. It **gates the PR**: it runs on every push, \
+             and if it fails the PR's required check goes red and the PR cannot merge. \
+             **Every other platform** is a real self-hosted GPU host running real \
+             engines — the rows below are the list, so naming them here would only go \
+             stale as lanes are added. They are **non-blocking**: they still run and \
+             are reported here, but \
+             a failure does NOT block the PR from merging (the hardware/runners are still \
+             being proven out, so their results are informational rather than a merge \
+             gate).\n\n\
+             Column meanings: **Pass** = scenarios that passed as expected; \
+             **Xfail** = known bugs that failed as expected (healthy — the bug still \
+             reproduces); **Skip** = not applicable on this platform (e.g. a GPU-only \
+             scenario on Mock); **Fail** = unexpected — a scenario that should pass but \
+             failed, or a known bug that unexpectedly passed (its tag is now stale). \
+             **Status** is PASS unless a platform has any Fail, or the harness failed \
+             its lane check after the run (listed under Needs attention: platforms).\n";
+        // Pins the wording only. That a lane-check failure turns Status FAIL and
+        // is listed under "Needs attention: platforms" is proved by
+        // `consolidated::tests::an_all_skip_lane_the_harness_failed_reads_fail_with_its_reason`
+        // and `consolidated::tests::a_recorded_lane_failure_is_named_in_the_summary_and_the_html`.
+        assert!(
+            md.contains(expected),
+            "summary explanation text changed:\n{md}"
+        );
+        // The pin above would still pass if the paragraph hardcoded the words
+        // while a shared constant's value moved on; these tie the rendered text
+        // to the constants themselves.
+        assert!(
+            md.contains(MOCK_GATES_PR),
+            "summary must render MOCK_GATES_PR ({MOCK_GATES_PR:?}):\n{md}"
+        );
+        assert!(
+            md.contains(OTHER_LANES_NON_BLOCKING),
+            "summary must render OTHER_LANES_NON_BLOCKING ({OTHER_LANES_NON_BLOCKING:?}):\n{md}"
+        );
+        assert!(
+            md.contains(&format!("(listed under {PLATFORM_ATTENTION_HEADING})")),
+            "summary must render PLATFORM_ATTENTION_HEADING ({PLATFORM_ATTENTION_HEADING:?}):\n{md}"
+        );
     }
 
     #[test]
@@ -718,7 +803,7 @@ mod tests {
         let platform = r#"{
             "platform_slug": "mi300x",
             "capability": {"effective_serve_engine": "vllm"},
-            "versions": {"os":"Ubuntu 24.04.3 LTS","rocm":"7.13.0","vllm":"0.23.0+rocm723","lemonade":"11.5.1"},
+            "versions": {"os":"Ubuntu 24.04.3 LTS","rocm":"7.13.0","vllm":"0.23.0+rocm723","lemonade":"2026.44.1"},
             "expectations": [
                 {"id":"serve-x","effective_engine":"vllm","expected":"pass"}
             ]
@@ -730,10 +815,48 @@ mod tests {
             "Ubuntu 24.04.3 LTS",
             "ROCm 7.13.0",
             "vLLM 0.23.0+rocm723",
-            "lemonade 11.5.1",
+            "lemonade 2026.44.1",
         ] {
             assert!(md.contains(token), "matrix cell missing {token:?}:\n{md}");
         }
+    }
+
+    #[test]
+    fn matrix_cell_names_the_exact_target_and_package_source() {
+        // platform.json carries the runtime's exact GFX target and package source;
+        // the matrix Platform cell shows both so a reader can tell what the run
+        // installed from. A platform.json without them shows neither.
+        let report = feature_json(&[(&["id:serve-x"], &["passed"])]);
+        let with = r#"{
+            "platform_slug": "mi300x",
+            "capability": {"effective_serve_engine": "vllm"},
+            "versions": {"rocm":"7.14.0a20260601","channel":"nightly","gfx_target":"gfx942",
+                         "source":"https://rocm.nightlies.amd.com/whl-multi-arch (multi-arch-v2)"},
+            "expectations": [{"id":"serve-x","effective_engine":"vllm","expected":"pass"}]
+        }"#;
+        let (_d, path) = write_platform(&report, with);
+        let md =
+            consolidated_summary_markdown(&load_platform_reports(&[("mi300x".to_string(), path)]));
+        assert!(
+            md.contains(
+                "GFX gfx942 · source https://rocm.nightlies.amd.com/whl-multi-arch (multi-arch-v2)"
+            ),
+            "target and source missing from the Platform cell:\n{md}"
+        );
+
+        let without = r#"{
+            "platform_slug": "mi300x",
+            "capability": {"effective_serve_engine": "vllm"},
+            "versions": {"rocm":"7.14.0"},
+            "expectations": [{"id":"serve-x","effective_engine":"vllm","expected":"pass"}]
+        }"#;
+        let (_d, path) = write_platform(&report, without);
+        let md =
+            consolidated_summary_markdown(&load_platform_reports(&[("mi300x".to_string(), path)]));
+        assert!(
+            !md.contains("GFX gfx") && !md.contains("source http"),
+            "{md}"
+        );
     }
 
     #[test]

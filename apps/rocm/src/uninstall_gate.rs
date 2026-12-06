@@ -16,11 +16,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::chat::loopback_tcp_port_is_reachable;
+use crate::chat::mcp_bridge::loopback_tcp_port_is_reachable;
 use crate::managed_service_status::{load_managed_services, managed_service_is_live};
+use crate::service_control::stop_internal_managed_service_confirmed;
 use crate::service_records::managed_service_record_is_in_use;
-use crate::services_text::{MANAGED_STOP_GRACE, stop_internal_managed_service_confirmed};
 use crate::{endpoint_keys, host_port_resolves};
+use rocm_core::MANAGED_STOP_GRACE;
 
 /// A managed service uninstall could not confirm stopped, and why.
 ///
@@ -794,7 +795,7 @@ pub(crate) fn stop_managed_services_with_helper_stop(
                 report.relaunch.push(format!(
                     "{}: `{}`",
                     record.service_id,
-                    rocm_engine_protocol::relaunch_command_for(
+                    rocm_core::relaunch_command_for(
                         &record.model_ref,
                         &record.engine,
                         &record.host,
@@ -1277,7 +1278,7 @@ pub(crate) fn stopped_during_run_note(report: &ManagedServiceStopReport) -> Stri
              each, with its own model and port filled in: {} {}.",
             report.stopped.join(", "),
             report.relaunch.join("; "),
-            rocm_engine_protocol::RELAUNCH_KEY_CHOICE
+            rocm_core::RELAUNCH_KEY_CHOICE
         )
     };
     let helper_note = if report.helper_stopped {

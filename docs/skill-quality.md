@@ -18,7 +18,7 @@ as an engagement figure.
 ## Where it is graded
 
 Not in this repository. The `skill-evals` job in [`ci.yml`](../.github/workflows/ci.yml)
-runs skillscope's `structural` check only: it makes no model calls and is advisory.
+runs skillgauge's `structural` check only: it makes no model calls and is advisory.
 `routing` and `behavioral` make paid model calls and need a credential this repository
 does not hold, so they run in [`amd/skills`](https://github.com/amd/skills), which
 vendors this skill and pays for the runs:
@@ -27,7 +27,7 @@ vendors this skill and pays for the runs:
 2. `amd/skills`' nightly `federate-skills` workflow notices that the folder's contents
    changed and opens a pull request titled "Bump `rocm-doctor` to `<commit>`". The
    vendored folder's `.federated.json` records the source commit and a content hash.
-3. Its `evals` workflow runs [skillscope](https://github.com/amd/skillscope) on that
+3. Its `evals` workflow runs [skillgauge](https://github.com/amd/skillgauge) on that
    pull request: `behavioral` for the skill, on Linux and on Windows, and `routing`
    when the skill is in the workflow's `routing_room`.
 4. The result is the run's job summary.
@@ -100,7 +100,7 @@ A figure is only comparable with another when the same things were graded:
 | Pin | Where it is recorded |
 | --- | --- |
 | The skill | `.federated.json` in the vendored folder: source commit and a content hash of the folder. The dataset is part of the folder, so a changed dataset changes the hash. |
-| The harness | The ref on the `uses: amd/skillscope/...` line in `amd/skills`' `evals.yml`. Some routing cases ship inside the harness package, so changing the harness changes the denominator. |
+| The harness | The ref on the `uses: amd/skillgauge/...` line in `amd/skills`' `evals.yml`. Some routing cases ship inside the harness package, so changing the harness changes the denominator. |
 | The model and effort | The summary line (`on opus (effort high)`). CI forces the model, and the effort is `high`. |
 
 To read a run, open the bump pull request for the version of the skill you care about,
@@ -147,14 +147,17 @@ review and may decline:
   Compare absolute counts, and do not read a one-case move as a real change.
 - **These are our prompts, not the field.** Nothing here measures failures users
   actually hit.
-- **The grading host has no AMD GPU and no `rocm` CLI.** Most behavioral cases therefore
-  grade the skill's procedure (probing first, asking for consent before anything that
+- **The grading host has no AMD GPU and no `rocm` CLI.** A behavioral case therefore
+  grades the skill's procedure (probing first, asking for consent before anything that
   mutates, routing upstream when nothing is established), not whether a diagnosis was
-  correct. The exception is a case with a directory under
-  [`evals/fixtures/`](../skills/rocm-doctor/evals/fixtures/): it gets a replayed `rocm`
-  that answers `--version`, `fix --json` and `diagnose` from a recording, so it can
-  grade the version check or how an answer is read. The recording is of a host with no
-  GPU data, so even there a rise does not mean users get fixed faster. See
+  correct, unless it has a directory under
+  [`evals/fixtures/`](../skills/rocm-doctor/evals/fixtures/): such a case gets a replayed `rocm`
+  that answers `--version`, `fix --json` and `diagnose` (and `examine --json` for a case
+  that names a host, and `fix <id>` with `--dry-run` or no flag for a case that names a
+  fix to apply) from a recording, so it can grade the version check, how an answer is
+  read, the question the skill asks when the examination finds no AMD GPU, or that
+  nothing is applied before the user said OK. The recordings describe a typed host, not a
+  real machine, so even there a rise does not mean users get fixed faster. See
   [Doctor Skill Eval Replays](testing.md#doctor-skill-eval-replays).
 - **Editing the dataset moves the figures.** A changed content hash between two runs
   means the scenario set may have changed; look at that diff before comparing them.

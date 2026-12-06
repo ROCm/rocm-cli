@@ -12,10 +12,10 @@ workspace = true
 
 [dependencies]
 rocm-dash-core = { path = "../rocm-dash-core" }
+rocm-core = { path = "../rocm-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 csv = "1"
-regex = "1"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
@@ -29,6 +29,8 @@ reqwest = { version = "0.12", default-features = false }
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 tempfile = "3"
+# The tests' scratch directories (`test_scratch::TestRoot`).
+rocm-core = { path = "../rocm-core", features = ["test-support"] }
 wiremock = "0.6"
 
 # ADLX binds dynamically to the AMD driver's bundled amdadlx64.dll at

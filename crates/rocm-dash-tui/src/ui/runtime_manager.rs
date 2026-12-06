@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Runtime manager overlay (Phase 3 Wave 2).
+//! Runtime manager overlay.
 //!
 //! Lists the registered ROCm runtimes (plumbed in from the bin, which owns
 //! `rocm-core` — this crate stays core-free) and runs the
@@ -12,13 +12,11 @@
 //!   job-bridge.
 //! - **activate / rollback / uninstall** — mutating, routed through the approval
 //!   gate first.
-//! - **adopt** — pick an existing ROCm env folder with the Wave-0
+//! - **adopt** — pick an existing ROCm env folder with the
 //!   [`FolderBrowser`], then approve `rocm runtimes adopt`.
 //! - **import** — type a manifest path, then approve `rocm runtimes import`.
 //!
 //! Zero `std::thread::spawn`/`try_recv`: every command runs as a job-bridge job.
-
-use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -32,12 +30,12 @@ use rocm_dash_core::state::{SideEffect, State, StateEvent};
 use crate::ui::approval::{
     ApprovalChoice, ApprovalRequest, ApprovalVerdict, approval_key, draw_approval,
 };
-use crate::ui::exec::{display_args, exe_label, resolve_exe};
+use crate::ui::exec::{adopt_args, display_args, exe_label, resolve_exe};
 use crate::ui::folder_browser::{FolderBrowser, FolderOutcome, draw_folder_browser};
 use crate::ui::job_console::{ConsoleOutcome, on_console_key};
 use crate::ui::panel::{self, BoxRole, centered_rect, draw_popup_frame};
-use crate::ui::theme::Theme;
-use crate::ui::widgets::apply_char_key;
+use crate::ui::theme::{StatusTone, Theme};
+use crate::ui::widgets::{apply_char_key, shortcut_key};
 
 /// A flattened registered-runtime entry for the list.
 ///
@@ -59,6 +57,18 @@ pub struct RuntimeSummary {
     pub active: bool,
     /// Whether this runtime is the rollback target (`previous_runtime_key`).
     pub rollback: bool,
+}
+
+/// Tone of a runtime's list marker: the active default wins over the rollback
+/// target, and every other runtime is muted.
+const fn runtime_marker_tone(rt: &RuntimeSummary) -> StatusTone {
+    if rt.active {
+        StatusTone::Success
+    } else if rt.rollback {
+        StatusTone::Warning
+    } else {
+        StatusTone::Muted
+    }
 }
 
 /// Marker shown beside the active runtime in the list. Every place *in this
@@ -138,20 +148,6 @@ pub struct RuntimeManagerState {
     pub message: Option<String>,
 }
 
-/// Derive the conventional Python executable inside an env root, matching
-/// rocm-core's per-host layout (`Scripts\python.exe` on Windows, `bin/python`
-/// elsewhere) without taking a `rocm-core` dependency. The approval modal shows
-/// the exact argv, so the user verifies it before anything runs.
-fn derive_python_executable(root: &str) -> String {
-    let root = Path::new(root);
-    let path = if cfg!(windows) {
-        root.join("Scripts").join("python.exe")
-    } else {
-        root.join("bin").join("python")
-    };
-    path.to_string_lossy().into_owned()
-}
-
 /// Handle a key while the overlay is open. `runtimes` is the plumbed list.
 pub fn on_key(
     rm: &mut Option<RuntimeManagerState>,
@@ -168,15 +164,7 @@ pub fn on_key(
         match fb.on_key(key.code) {
             FolderOutcome::Chosen(path) => {
                 r.browser = None;
-                let root = path.to_string_lossy().into_owned();
-                let args = vec![
-                    "runtimes".to_string(),
-                    "adopt".to_string(),
-                    "--root".to_string(),
-                    root.clone(),
-                    "--python".to_string(),
-                    derive_python_executable(&root),
-                ];
+                let args = adopt_args(&path.to_string_lossy());
                 stage_approval(r, RuntimeAction::Adopt, args);
             }
             FolderOutcome::Cancelled => r.browser = None,
@@ -238,7 +226,7 @@ pub fn on_key(
     }
 
     // 5) List navigation + actions.
-    match key.code {
+    match shortcut_key(key.code) {
         KeyCode::Esc | KeyCode::Char('q') => *rm = None,
         KeyCode::Up | KeyCode::Char('k') | KeyCode::Left => {
             r.selected = r.selected.saturating_sub(1);
@@ -391,10 +379,16 @@ pub fn draw_runtime_manager(
     if any_marked {
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(ACTIVE_MARKER, Style::default().fg(theme.ok)),
+                Span::styled(
+                    ACTIVE_MARKER,
+                    Style::default().fg(theme.tone_color(StatusTone::Success)),
+                ),
                 Span::styled("= active", Style::default().fg(theme.muted)),
                 Span::styled(" · ", Style::default().fg(theme.muted)),
-                Span::styled(ROLLBACK_MARKER, Style::default().fg(theme.warn)),
+                Span::styled(
+                    ROLLBACK_MARKER,
+                    Style::default().fg(theme.tone_color(StatusTone::Warning)),
+                ),
                 Span::styled("= rollback target", Style::default().fg(theme.muted)),
             ])),
             rows[0],
@@ -421,13 +415,7 @@ pub fn draw_runtime_manager(
                 } else {
                     "  "
                 };
-                let marker_color = if rt.active {
-                    theme.ok
-                } else if rt.rollback {
-                    theme.warn
-                } else {
-                    theme.muted
-                };
+                let marker_color = theme.tone_color(runtime_marker_tone(rt));
                 ListItem::new(Line::from(vec![
                     Span::styled(marker, Style::default().fg(marker_color)),
                     Span::styled(
@@ -547,7 +535,7 @@ fn trunc(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::test_support::press as key;
+    use crate::app::test_support::{caps, press as key};
     use crossterm::event::KeyCode;
 
     fn runtimes() -> Vec<RuntimeSummary> {
@@ -571,6 +559,23 @@ mod tests {
                 rollback: true,
             },
         ]
+    }
+
+    #[test]
+    fn marker_color_distinguishes_active_rollback_and_other_runtimes() {
+        let theme = Theme::from_name("default-dark");
+        let rt = |active, rollback| RuntimeSummary {
+            active,
+            rollback,
+            ..RuntimeSummary::default()
+        };
+        let color = |r: &RuntimeSummary| theme.tone_color(runtime_marker_tone(r));
+        assert_eq!(color(&rt(true, false)), theme.ok);
+        assert_eq!(color(&rt(false, true)), theme.warn);
+        assert_eq!(color(&rt(false, false)), theme.muted);
+        // A runtime that is both the active default and the rollback target
+        // reads as active.
+        assert_eq!(color(&rt(true, true)), theme.ok);
     }
 
     #[test]
@@ -752,6 +757,51 @@ mod tests {
             on_key(&mut rm, &rts, &mut jobs, key(KeyCode::Up));
         }
         assert_eq!(rm.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn caps_lock_letters_trigger_the_same_shortcuts() {
+        let rts = runtimes();
+        let mut jobs = State::default();
+        for (letter, expected) in [
+            ('A', RuntimeAction::Activate),
+            ('R', RuntimeAction::Rollback),
+            ('X', RuntimeAction::Uninstall),
+        ] {
+            let mut rm = Some(RuntimeManagerState::default());
+            on_key(&mut rm, &rts, &mut jobs, caps(letter));
+            let pending = rm.as_ref().unwrap().approval.as_ref();
+            assert!(
+                pending.is_some_and(|p| p.action == expected),
+                "Caps Lock {letter} must stage {expected:?}"
+            );
+        }
+        let mut rm = Some(RuntimeManagerState::default());
+        on_key(&mut rm, &rts, &mut jobs, caps('L'));
+        assert!(rm.as_ref().unwrap().active_job.is_some(), "L must refresh");
+        let mut rm = Some(RuntimeManagerState::default());
+        on_key(&mut rm, &rts, &mut jobs, caps('O'));
+        assert!(
+            rm.as_ref().unwrap().browser.is_some(),
+            "O must open the browser"
+        );
+        let mut rm = Some(RuntimeManagerState::default());
+        on_key(&mut rm, &rts, &mut jobs, caps('J'));
+        assert_eq!(rm.as_ref().unwrap().selected, 1, "J must move down");
+        on_key(&mut rm, &rts, &mut jobs, caps('K'));
+        assert_eq!(rm.as_ref().unwrap().selected, 0, "K must move up");
+        on_key(&mut rm, &rts, &mut jobs, caps('I'));
+        assert_eq!(
+            rm.as_ref().unwrap().import_input.as_deref(),
+            Some(""),
+            "I must open the import prompt"
+        );
+        // The prompt is text entry: what is typed keeps its case.
+        on_key(&mut rm, &rts, &mut jobs, caps('Q'));
+        assert_eq!(rm.as_ref().unwrap().import_input.as_deref(), Some("Q"));
+        let mut rm = Some(RuntimeManagerState::default());
+        on_key(&mut rm, &rts, &mut jobs, caps('Q'));
+        assert!(rm.is_none(), "Q must close the overlay");
     }
 
     #[test]
