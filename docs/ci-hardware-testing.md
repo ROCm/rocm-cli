@@ -54,8 +54,9 @@ lanes, `mi300x` among them (see [nightly-on-the-queue.md](nightly-on-the-queue.m
 The decommissioning of the runners themselves is separate.
 
 A pull request runs on one Linux GPU target (gfx942) and one Windows GPU pool.
-The Linux target is `e2e-gpu-queue`, which dispatches `queue-pr-run.yml` on the
-shared GPU queue, where the run is on an MI325X, and publishes the queue run's
+The Linux target is `e2e-gpu-queue`, which follows a run on the shared GPU queue,
+on an MI325X, in short steps of
+[`queue-pr-step.yml`](../.github/workflows/queue-pr-step.yml), and publishes the queue run's
 release report as the `e2e-gpu-report` cell. The report labels that cell MI300X:
 an MI325X lane probes as `mi300x`.
 
@@ -79,8 +80,8 @@ queue lane takes (same repository, not Dependabot), gfx942 counts as passed only
 when the lane passed **with an exported report**: a lane that ran and failed, one
 that exported no report, and one that was skipped or cancelled all fail the check,
 and a skipped lane is never a pass, so the check stays red until the lane has run
-(re-run it once the queue's nightly window has passed, or once the repository
-variable `QUEUE_PR_GATE` is set). On a push or a dispatch, gfx942 is not
+(re-run it once the repository variable `QUEUE_PR_GATE` is set; a run the queue
+refused fails the lane, whatever the hour). On a push or a dispatch, gfx942 is not
 required: a lane that ran and exported no report fails, and a skipped one (the
 branch moved on) does not.
 
@@ -259,8 +260,9 @@ the lane simply passes on the wrong GPU and reports under the label it was
 named for.
 
 No workflow other than [`queue-run.yml`](../.github/workflows/queue-run.yml),
-[`nightly-queue.yml`](../.github/workflows/nightly-queue.yml) and
-[`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml) may name the
+[`nightly-queue.yml`](../.github/workflows/nightly-queue.yml),
+[`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml) and
+[`queue-pr-step.yml`](../.github/workflows/queue-pr-step.yml) may name the
 `queue-report` label.
 The shared-queue publishing runner carries that label alone, without GitHub's
 default `self-hosted`, OS and architecture labels, so a job reaches it only by
@@ -301,13 +303,12 @@ a note saying so rather than failing, and the rest of the suite still runs. If
 the probe finds a usable GPU anyway, the harness notes that the declaration is
 stale and runs the GPU scenarios. Scenarios the product deliberately routes around on WSL carry
 `@requires-bare-metal`;
-scenarios whose premise *is* a WSL host carry `@requires-wsl`, and this is the
-only lane that runs them.
+scenarios whose premise *is* a WSL host carry `@requires-wsl`.
 
 `rocm diagnose` is no longer one of the things routed around: it carries a WSL
-catalog of its own, so the `@requires-wsl` diagnose scenarios — that a WSL host
-is never given a bare-metal cause, and that a WSL remedy is explained rather
-than carried out — are proven here and nowhere else.
+catalog of its own, which the `@requires-wsl` diagnose scenarios prove — that a
+WSL host is never given a bare-metal cause, and that a WSL remedy is explained
+rather than carried out.
 
 ### What the WSL distro needs
 
@@ -322,9 +323,7 @@ What the lane deliberately does *not* provision is ROCm's WSL driver bridge.
 Installing ROCDXG is `rocm install driver`'s own job, and the `@requires-wsl`
 driver scenarios assert on the plan that command produces — a lane that
 pre-installed it would hand those scenarios a host already in the state the
-command under test exists to reach. That costs no coverage today, because
-`rocm-smi` is absent too, so `@requires-gpu` scenarios resolve to skip either
-way (see `e2e-wsl`'s own step comments in `e2e-selfhosted.yml`). This is why
+command under test exists to reach. This is why
 the lane declares `E2E_EXPECT_GPU=0`; a lane that provisions the bridge
 declares `1` instead.
 
@@ -567,7 +566,9 @@ through the [classify-changes](../.github/actions/classify-changes/action.yml)
 action that `ci.yml`'s `changes` job uses too, so both workflows read one
 definition of each category. A new push to a pull request
 cancels that PR's older run; push, `merge_group` and manual runs each get a
-group of their own, so none is cancelled or replaced by another. The heavy
+group of their own, so none is cancelled or replaced by another. Within a push
+run, the gfx942 queue gate waits for the previous push's gate on the same
+branch, in a job group that keeps every waiting gate rather than replacing it. The heavy
 `@merge-queue` serves therefore no longer run on gfx942, the only per-PR vLLM
 target (`e2e-gpu-queue`): they run only on the Windows Strix Halo and WSL2 lanes (both set
 `E2E_MERGE_QUEUE` for `merge_group`), and the only vLLM serve
@@ -911,7 +912,7 @@ against branches and PRs within the repository (and on `workflow_dispatch`,
 which requires write access to trigger), unless a maintainer approves a fork
 run (see below). A same-repo PR's token can be granted write scopes, and only the
 GitHub-hosted queue lane `e2e-gpu-queue` holds one (`actions: write`, to dispatch
-the queue run) in `e2e-selfhosted.yml`; the self-hosted jobs, which run PR code,
+the queue run's steps) in `e2e-selfhosted.yml`; the self-hosted jobs, which run PR code,
 hold read scopes only. Whether GitHub requires approval for every fork run or only a first-time
 contributor's is a repository setting, not something these workflows control.
 

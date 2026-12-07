@@ -5,23 +5,23 @@
 //! Shared test-only fixtures for `rocmd`'s module test suites.
 //!
 //! Every `#[cfg(test)] mod tests` in this crate that exercises `AppPaths`
-//! needs the same workspace-local scratch directory under
-//! `.rocm-work/tests/rocmd`. Keeping one copy here (rather than one per
+//! needs the same scratch directory, a [`TestRoot`] outside the checkout.
+//! Keeping one copy here (rather than one per
 //! module) avoids re-diverging these helpers as `lib.rs` continues to be
 //! split into focused modules (see `docs/architecture.md`).
 
 use anyhow::Result;
 use rocm_core::{
     AppPaths, AutomationRuntimeState, ManagedServiceRecord, WatcherMode, WatcherRuntimeSnapshot,
-    unix_time_millis,
 };
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) fn temp_app_paths(name: &str) -> (PathBuf, AppPaths) {
-    let root = unique_test_root(&format!("rocmd-{name}-{}", unique_suffix()));
+pub(crate) use rocm_core::test_scratch::TestRoot;
+
+pub(crate) fn temp_app_paths(name: &str) -> (TestRoot, AppPaths) {
+    let root = TestRoot::new(&format!("rocmd-{name}"));
     let paths = AppPaths {
         config_dir: root.join("config"),
         data_dir: root.join("data"),
@@ -30,37 +30,8 @@ pub(crate) fn temp_app_paths(name: &str) -> (PathBuf, AppPaths) {
     (root, paths)
 }
 
-/// A name suffix no other call in this test process returns.
-///
-/// The pid separates processes and the timestamp keeps names readable across
-/// runs, but neither separates two tests in one process: `cargo test` runs
-/// them on parallel threads, and two that start in the same millisecond with
-/// the same label got the same root, so one test's cleanup deleted the other's
-/// files. The counter is per-process and monotonic, so no two calls here can
-/// agree.
-pub(crate) fn unique_suffix() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{}-{}-{}",
-        std::process::id(),
-        unix_time_millis(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-pub(crate) fn unique_test_root(label: &str) -> PathBuf {
-    let root = workspace_test_artifact_dir().join(label);
-    fs::create_dir_all(&root).expect("create workspace-local test root");
-    root
-}
-
-pub(crate) fn workspace_test_artifact_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(".rocm-work")
-        .join("tests")
-        .join("rocmd")
+pub(crate) fn unique_test_root(label: &str) -> TestRoot {
+    TestRoot::new(label)
 }
 
 /// Call `make_root` from many threads at once, remove what it made, and
@@ -70,10 +41,12 @@ pub(crate) fn workspace_test_artifact_dir() -> PathBuf {
 /// helpers: a run of calls made one after another can let the clock tick
 /// between them and pass by luck, while threads released together all read the
 /// same millisecond, so a root keyed on pid and time alone repeats.
-pub(crate) fn assert_each_call_gets_its_own_root(make_root: impl Fn() -> PathBuf + Sync) {
+pub(crate) fn assert_each_call_gets_its_own_root<R: AsRef<std::path::Path> + Send>(
+    make_root: impl Fn() -> R + Sync,
+) {
     const CALLERS: usize = 16;
     let start = std::sync::Barrier::new(CALLERS);
-    let roots: Vec<PathBuf> = std::thread::scope(|scope| {
+    let roots: Vec<R> = std::thread::scope(|scope| {
         let callers: Vec<_> = (0..CALLERS)
             .map(|_| {
                 scope.spawn(|| {
@@ -87,13 +60,16 @@ pub(crate) fn assert_each_call_gets_its_own_root(make_root: impl Fn() -> PathBuf
             .map(|caller| caller.join().expect("a caller panicked"))
             .collect()
     });
+    let distinct = roots
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     for root in &roots {
         let _ = std::fs::remove_dir_all(root);
     }
-    let distinct: std::collections::HashSet<_> = roots.iter().collect();
     assert_eq!(
-        distinct.len(),
-        CALLERS,
+        distinct, CALLERS,
         "two calls with one label must not share a root"
     );
 }

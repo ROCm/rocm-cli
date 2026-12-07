@@ -1761,7 +1761,7 @@ exit 1
     /// prepares Python is visible as a marker instead of a download.
     #[cfg(unix)]
     struct PythonHost {
-        root: PathBuf,
+        _root: crate::test_support::TestRoot,
         paths: AppPaths,
         search_dir: PathBuf,
         uv_marker: PathBuf,
@@ -1788,7 +1788,7 @@ exit 1
                 ("ROCM_CLI_MANAGED_PYTHON_VERSION", None),
             ]);
             Ok(Self {
-                root,
+                _root: root,
                 paths,
                 search_dir,
                 uv_marker,
@@ -1836,13 +1836,6 @@ exit 1
                 },
             )?;
             Ok(fs::read(managed_python_manifest_path(&self.paths))?)
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for PythonHost {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.root).ok();
         }
     }
 

@@ -293,6 +293,37 @@ source file (see [CI test selection](#ci-test-selection)), so a pull request tha
 touches nothing but `crates/rocm-dash-tui` runs this test on Linux as well. The
 module-import contract above has the same property.
 
+### Test scratch directories
+
+A test that needs a directory makes it with
+[`rocm_core::test_scratch::TestRoot`](../crates/rocm-core/src/test_scratch.rs), never under the
+checkout. The `test_paths` / `temp_app_paths` / `scratch_dir` helpers that used to write under the
+checkout return one, as do several that used to leave directories in the system temp dir. Most
+module-level scratch still comes from `std::env::temp_dir()` or `tempfile` directly; it is
+outside the checkout too, but the check below does not see it.
+
+The root is created in the system temp dir, or in `ROCM_TEST_WORK_DIR` when that is set. That
+directory, given or the system temp dir, must be an absolute path outside system locations such
+as `/var`, or `TestRoot` panics saying why; with `TMPDIR` under `/var`, set `ROCM_TEST_WORK_DIR`
+elsewhere. Many tests run fake executables they write there, so it must also allow exec; with a
+`noexec` temp dir, point `ROCM_TEST_WORK_DIR` and `TMPDIR` at one that does. The root is removed
+when the value is dropped, so hold it for as long as the test writes under it:
+`let (_root, paths) = test_paths("..")`, not `let (_, paths) = ..`, which removes the directory at
+once.
+
+A checkout can sit on a filesystem that folds letter case or does not rename atomically (a folder
+shared from a macOS host), and tests of case twins and of atomic replacement fail there for
+reasons that are not the code's. A test that needs a case-sensitive directory checks with
+`test_scratch::dir_is_case_sensitive` and skips, saying so, where it is not.
+
+The pre-push `test` step (`cargo xtask pre-push-check test`) sets `ROCM_TEST_WORK_DIR` to a fresh
+directory under your own `ROCM_TEST_WORK_DIR` or the system temp dir, and fails when the tests
+pass but leave anything in it, naming what was left. It sees only what tests write there, through
+`TestRoot`; see [test_work_dir.rs](../xtask/src/test_work_dir.rs). The
+`every_cross_crate_read_selects_its_reader` test in
+[cross_crate_reads.rs](../xtask/src/cross_crate_reads.rs) rejects a test path built from
+`CARGO_MANIFEST_DIR` into `.rocm-work`.
+
 ### Tests that run a fake executable
 
 Plant a stand-in `python`, `uv`, `amd-smi`, ... with
@@ -1301,7 +1332,8 @@ builds can resolve Cargo features differently from `--workspace` ones.
 
 ### Pass stamps
 
-A step that already passed on this exact content is skipped. After a step's cargo command exits 0,
+A step that already passed on this exact content is skipped. After a step passes (its cargo
+command exits 0 and, for `test`, the tests left nothing in their work dir),
 [prepush_stamp.rs](../xtask/src/prepush_stamp.rs) records a stamp, and the next run of the same step
 looks for it first. The stamp stands for:
 
@@ -1558,7 +1590,12 @@ and `therock-next-19` are the same two shapes for a tarball install;
 newest layout at its newest build that has PyTorch wheels, and a build date on
 either side of the 2026-08-22/2026-08-23 boundary reads the stream that holds
 it; `therock-next-23` is the tarball refusal for a nightly pin before that
-boundary, run together with the wheel install it points to. `update-11` holds
+boundary, run together with the wheel install it points to.
+`therock-next-24` reads a tarball catalog through `HTTP_PROXY`: the catalog is
+named by a host that resolves nowhere, so the preview succeeds only by asking the
+proxy the fixture server plays (the transfer itself is covered by
+`download_goes_through_the_configured_proxy` in
+[download.rs](../crates/rocm-core/src/download.rs)). `update-11` holds
 that an update installs from the layout its runtime recorded: a runtime of the
 earlier release stream recorded with only a family label still updates, instead
 of being refused for an exact arch. The live counterparts, which resolve the real indexes and so run on
@@ -6331,6 +6368,57 @@ a parameter and were each mutation-checked, rather than on a scenario:
 cargo xtask e2e -- -n "dash-6[89]"
 ```
 
+## Values The Dashboard Copies From The CLI
+
+`crates/rocm-dash-tui` may not depend on `rocm-core`, so it spells some values
+itself. The `rocm` binary depends on both sides, so its tests can hold a copy to
+its original. A test that also asserts the literal value fails when a copy
+and its original are changed together, which an equality alone cannot see;
+changing the literal there is then a deliberate edit. The table names the tests
+for these values.
+
+| Test | What it pins |
+| --- | --- |
+| `dash_serve_endpoint_carries_the_cli_default_port` ([serve_port.rs](../apps/rocm/src/serve_port.rs)) | `ROCM_SERVE_ENDPOINT` in [llm.rs](../crates/rocm-dash-tui/src/llm.rs) against `DEFAULT_LOCAL_PORT`, and the literal |
+| `dash_serve_wizard_defaults_are_the_cli_defaults` ([serve_port.rs](../apps/rocm/src/serve_port.rs)) | the serve wizard's default host and custom port against `DEFAULT_LOCAL_HOST` and `DEFAULT_LOCAL_PORT`, and the literals |
+| `dash_engine_list_is_automatic_then_the_clis_supported_engines` ([cli.rs](../apps/rocm/src/cli.rs)) | the wizard's engine list against `SUPPORTED_ENGINES` in the CLI, and the literals |
+| `dash_adopt_python_is_the_path_rocm_core_lays_out` ([runtime_adopt.rs](../apps/rocm/src/runtime_adopt.rs)) | the interpreter path `adopt_args` builds against `runtime_python_executable_in_env`, and the literal, for the host the test runs on |
+| `cli_tool_catalogue_is_the_dash_read_set_minus_doctor` ([tool_schema.rs](../apps/rocm/src/providers/tool_schema.rs)) | the subset and no-overlap relation between the two tool-name lists, and the literal names; the test's comment says why it is not an equality |
+
+```bash
+cargo test -p rocm --bin rocm dash_serve_
+cargo test -p rocm --bin rocm dash_engine_list
+cargo test -p rocm --bin rocm dash_adopt_python
+cargo test -p rocm --bin rocm cli_tool_catalogue
+```
+
+## The Interactive Chat Notes A Dropped `--provider`
+
+An interactive `rocm chat` (a terminal, no `--prompt`) opens the dashboard
+chat, which chooses its own provider, so a `--provider` given with it is not
+applied. `chat_route` in [chat_cmd.rs](../apps/rocm/src/chat_cmd.rs) decides the
+route and `write_route_note` prints the one line on standard error.
+`chat_route_notes_the_provider_flag_only_where_the_dashboard_drops_it` asserts the
+note together with the route, `write_route_note_emits_the_dashboard_note_and_nothing_else`
+the exact line written, and
+`command_chat_wires_chat_route_and_its_note_from_the_real_invocation` that the
+handler routes on the real terminal, prompt and provider and prints through
+that helper.
+
+End to end, `chat-32`
+([chat.feature](../tests/e2e-cucumber/features/chat.feature), Linux, no GPU)
+opens `rocm chat --provider anthropic` with the offline assistant under a
+pseudo-terminal, quits the chat, and requires the note on the terminal. The
+note is written before the chat switches to its own full-screen buffer, so the
+driver, which reads the visible screen, sees it once the chat has closed.
+[manual-testing.md](manual-testing.md#24-interactive-chat-with-a---provider-flag)
+repeats it by hand.
+
+```bash
+cargo xtask e2e -- -n 'chat-32 '
+cargo test -p rocm --bin rocm chat_cmd
+```
+
 ## Diagnose Engine Provenance
 
 `rocm diagnose --engine vllm` (ROCMAI-955) says which engine a symptom came
@@ -7876,7 +7964,7 @@ of commands, not from the refusals. It also refuses `diagnose` options the
 recording does not cover (`--report`, `--send`, `--distro`, `--model`), for fidelity
 only: the recorded answer belongs to one symptom, and replaying it for a variant
 would show the agent output the real CLI never prints. A case with no fixture
-directory runs as before, with no `rocm` on `PATH`. The hook assumes skillscope
+directory runs as before, with no `rocm` on `PATH`. The hook assumes skillgauge
 runs one case at a time in one process, which `skillscope/behavior.py` does: it
 puts the stub on the process-wide `PATH` because the agent inherits that, and
 refuses to start a second replay while one is active. `cargo test -p xtask` runs the

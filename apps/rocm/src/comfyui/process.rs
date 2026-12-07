@@ -653,7 +653,7 @@ mod tests {
     fn stop_sets_an_unreadable_record_aside_and_stops_no_process() -> Result<()> {
         use crate::comfyui::render_status_with;
         use crate::comfyui::tests::{
-            UNREADABLE_RECORDS, plant_unreadable_record, quiet_default_address, remove_test_root,
+            UNREADABLE_RECORDS, plant_unreadable_record, quiet_default_address,
             spawn_stand_in_process, test_paths,
         };
         use rocm_core::RocmCliConfig;
@@ -671,7 +671,7 @@ mod tests {
             .into_iter()
             .enumerate()
             {
-                let paths = test_paths(&format!("comfyui-stop-unreadable-{index}"));
+                let (_root, paths) = test_paths(&format!("comfyui-stop-unreadable-{index}"));
                 let path = plant_unreadable_record(&paths, text)?;
                 let aside = unreadable_state_aside_path(&paths);
                 if index == 1 {
@@ -693,7 +693,6 @@ mod tests {
                         ))
                     },
                 );
-                remove_test_root(&paths);
                 let (status_before, report, status_after, record_left, aside_text) = outcome?;
 
                 assert!(
@@ -756,11 +755,11 @@ mod tests {
     fn stop_over_an_unreadable_record_keeps_it_while_something_answers() -> Result<()> {
         use crate::comfyui::tests::{
             UNREADABLE_RECORDS, answering_default_address, plant_unreadable_record,
-            quiet_default_address, remove_test_root, test_paths,
+            quiet_default_address, test_paths,
         };
 
         for (index, text) in UNREADABLE_RECORDS.iter().enumerate() {
-            let paths = test_paths(&format!("comfyui-stop-unreadable-answering-{index}"));
+            let (_root, paths) = test_paths(&format!("comfyui-stop-unreadable-answering-{index}"));
             let path = plant_unreadable_record(&paths, text)?;
             let aside = unreadable_state_aside_path(&paths);
 
@@ -804,7 +803,6 @@ mod tests {
                     after_by_hand,
                 ))
             });
-            remove_test_root(&paths);
             let (
                 refused,
                 kept,
@@ -889,18 +887,16 @@ mod tests {
     #[test]
     fn stop_reports_an_unreadable_record_it_cannot_move_aside() -> Result<()> {
         use crate::comfyui::tests::{
-            UNREADABLE_RECORDS, plant_unreadable_record, quiet_default_address, remove_test_root,
-            test_paths,
+            UNREADABLE_RECORDS, plant_unreadable_record, quiet_default_address, test_paths,
         };
 
-        let paths = test_paths("comfyui-stop-unreadable-blocked");
+        let (_root, paths) = test_paths("comfyui-stop-unreadable-blocked");
         let path = plant_unreadable_record(&paths, UNREADABLE_RECORDS[0])?;
         let aside = unreadable_state_aside_path(&paths);
         fs::create_dir_all(aside.join("occupied"))?;
 
         let outcome = stop_with(&paths, quiet_default_address);
         let kept = fs::read_to_string(&path).ok();
-        remove_test_root(&paths);
 
         let error = outcome.expect_err("a record that cannot be moved aside fails the stop");
         let message = format!("{error:#}");
@@ -926,9 +922,9 @@ mod tests {
     /// says so and succeeds rather than failing on the missing file.
     #[test]
     fn stop_over_an_unreadable_record_already_moved_says_so_and_succeeds() -> Result<()> {
-        use crate::comfyui::tests::{quiet_default_address, remove_test_root, test_paths};
+        use crate::comfyui::tests::{quiet_default_address, test_paths};
 
-        let paths = test_paths("comfyui-stop-unreadable-gone");
+        let (_root, paths) = test_paths("comfyui-stop-unreadable-gone");
         let path = state_path(&paths);
         let aside = unreadable_state_aside_path(&paths);
         fs::create_dir_all(path.parent().context("no parent")?)?;
@@ -939,7 +935,6 @@ mod tests {
 
         let report = stop_over_unreadable_state(&unreadable, &aside, quiet_default_address());
         let aside_exists = aside.exists();
-        remove_test_root(&paths);
 
         let report = report?;
         assert!(report.failure.is_none(), "{report:?}");

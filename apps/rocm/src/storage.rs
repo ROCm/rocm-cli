@@ -1250,7 +1250,59 @@ mod properties;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{PROCESS_ENV_TEST_LOCK, TestRoot};
     use rocm_core::interactive_terminal;
+
+    /// [`super::build_report`] with the two caches it shares with other tools
+    /// pinned to empty directories, through `UV_CACHE_DIR` and `HF_HOME`.
+    ///
+    /// The report measures those caches, and the real ones under the home
+    /// directory can hold many gigabytes: walking them made these tests take
+    /// minutes on a slow filesystem, and made what they measured depend on
+    /// the host. Every caller in this module goes through here, under
+    /// `PROCESS_ENV_TEST_LOCK`, the lock the crate's other tests that set
+    /// these variables would take.
+    fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<StorageReport> {
+        let caches = TestRoot::new("storage-shared-caches");
+        let _lock = PROCESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = PinnedEnv::set(&[
+            ("UV_CACHE_DIR", caches.join("uv")),
+            ("HF_HOME", caches.join("huggingface")),
+        ])?;
+        super::build_report(paths, config)
+    }
+
+    /// Variables set to directories it creates, and restored on drop.
+    struct PinnedEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl PinnedEnv {
+        #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
+        fn set(vars: &[(&'static str, PathBuf)]) -> Result<Self> {
+            let mut pinned = Self(Vec::new());
+            for (key, dir) in vars {
+                std::fs::create_dir_all(dir)?;
+                pinned.0.push((*key, std::env::var_os(key)));
+                unsafe { std::env::set_var(key, dir) };
+            }
+            Ok(pinned)
+        }
+    }
+
+    impl Drop for PinnedEnv {
+        #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
 
     fn manifest(
         runtime_key: &str,
@@ -1305,26 +1357,14 @@ mod tests {
         record
     }
 
-    fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("storage")
-            .join(format!(
-                "rocm-cli-storage-test-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        let _ = std::fs::remove_dir_all(&root);
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-storage-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]
@@ -2343,7 +2383,14 @@ mod tests {
     ///
     /// Two case twins are only two registry files on a case-sensitive
     /// filesystem, so the situation cannot arise — and cannot be staged — on
-    /// Windows, where the second fixture would overwrite the first.
+    /// one that folds case, where the second fixture would overwrite the
+    /// first. That is a property of the directory, not of the platform (a
+    /// Linux host can mount a share that folds case), so the test probes the
+    /// directory it writes to and skips, saying so, where it folds case. Off
+    /// Linux, where the temp dir usually folds case, it is `ignore`d as well,
+    /// a deliberate platform default so the summary shows it did not run
+    /// rather than a pass; a case-sensitive directory there runs it with
+    /// `--ignored`.
     #[cfg_attr(
         not(target_os = "linux"),
         ignore = "needs a case-sensitive filesystem to hold two registry entries differing only in case"
@@ -2351,6 +2398,14 @@ mod tests {
     #[test]
     fn prune_removes_the_install_it_named_and_not_a_case_twin_of_it() -> Result<()> {
         let (root, paths) = test_paths("case-twin");
+        if !rocm_core::test_scratch::dir_is_case_sensitive(&root)? {
+            eprintln!(
+                "skipped: {} folds letter case, so it cannot hold two registry entries \
+                 differing only in case",
+                root.display()
+            );
+            return Ok(());
+        }
         let old = install_fixture(
             &paths,
             manifest("release-wheel-gfx110x-7-9-0", "gfx110X-all", "7.9.0", 5),
@@ -2466,23 +2521,14 @@ mod tests {
         unplanned_but_gone: Vec<String>,
     }
 
-    /// Removes a test root when it goes out of scope, so a case that fails
-    /// part-way through (an early `?`) does not leave its tree behind.
-    struct RemoveOnDrop(PathBuf);
-
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn apply_generated_plan(
         families: &[&str],
         active_index: usize,
         keep: usize,
     ) -> Result<AppliedPlan> {
-        let (root, paths) = test_paths("apply-plan-property");
-        let _cleanup = RemoveOnDrop(root);
+        // Held to the end, so a case that fails part-way through (an early `?`)
+        // still removes its tree.
+        let (_root, paths) = test_paths("apply-plan-property");
         let mut installed = Vec::new();
         for (index, family) in families.iter().enumerate() {
             let record = manifest(

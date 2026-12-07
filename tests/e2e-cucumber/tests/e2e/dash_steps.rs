@@ -1011,16 +1011,28 @@ async fn open_dashboard_in_whitespace_named_folder(world: &mut E2eWorld) {
 
 #[when("the user opens interactive chat")]
 async fn open_chat(world: &mut E2eWorld) {
-    let args: &[&str] = if world.chat_use_mock {
-        &["chat", "--chat-mock"]
-    } else {
-        &["chat"]
-    };
+    open_chat_with_flags(world, &[]);
+}
+
+#[when("the user opens interactive chat naming the Anthropic provider")]
+async fn open_chat_naming_a_provider(world: &mut E2eWorld) {
+    // The flag the interactive chat does not apply.
+    open_chat_with_flags(world, &["--provider", "anthropic"]);
+}
+
+/// `rocm chat`, with `--chat-mock` when the scenario asked for the offline
+/// assistant, then `flags`, under a pseudo-terminal.
+fn open_chat_with_flags(world: &mut E2eWorld, flags: &[&str]) {
+    let mut args = vec!["chat"];
+    if world.chat_use_mock {
+        args.push("--chat-mock");
+    }
+    args.extend_from_slice(flags);
     // `rocm chat` starts the embedded daemon too, and discovery is on by default.
     if world.isolated_root.is_some() {
         disable_lemonade_discovery_by_default(world);
     }
-    let session = TuiSession::spawn(world, args)
+    let session = TuiSession::spawn(world, &args)
         .unwrap_or_else(|e| panic!("failed to open interactive chat: {e}"));
     world.tui = Some(session);
 }
@@ -4125,6 +4137,32 @@ async fn launcher_exited(world: &mut E2eWorld) {
 #[then("interactive chat exits successfully")]
 async fn interactive_chat_exited(world: &mut E2eWorld) {
     assert_tui_opened(world);
+}
+
+/// The note is written to standard error before the chat takes over the
+/// terminal, so the user reads it once the chat has closed and the terminal is
+/// back on its normal screen; this reads that screen after the exit. Whitespace
+/// is normalised because the 80-column terminal wraps the line. This pins the
+/// wording as the user sees it; that the interactive route is the one that
+/// drops `--provider` is proven by
+/// `chat_route_notes_the_provider_flag_only_where_the_dashboard_drops_it`, and
+/// that `/provider <name>` switches the provider by
+/// `slash_provider_switches_backend` in `rocm-dash-tui`'s `app/slash.rs`.
+#[then("the terminal shows that --provider was not applied and how to switch")]
+async fn terminal_shows_provider_note(world: &mut E2eWorld) {
+    let screen = session(world).drain_final_screen().await;
+    let seen = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        seen.contains(
+            "note: --provider is not applied in the interactive chat, which chooses its own \
+             provider; switch with /provider <name>"
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .as_str()
+        ),
+        "the note was not on the terminal after the chat closed:\n{screen}"
+    );
 }
 
 // ── Then: chat privacy consent gate (real endpoint) ──
