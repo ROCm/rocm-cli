@@ -2347,11 +2347,17 @@ mod tests {
         s
     }
 
-    /// The two production routes to the Chat tab go through `enter_tab`, which
-    /// is what asks the endpoint whether it is still serving. Every other test
-    /// of that question calls `enter_tab` directly, so reverting either call
-    /// site to a bare `active_tab` assignment left the whole suite green while
-    /// no real key press or palette selection ever probed again.
+    /// Every production route to the Chat tab goes through `enter_tab`, which
+    /// is what asks the endpoint whether it is still serving. There are four:
+    /// the two covered here (a tab key press and the command palette), bare
+    /// `/chat`, and the startup arrival at `initial_tab` in `event_loop`. The
+    /// first two are this file's, and these are the only tests of them — most
+    /// other tests of the liveness question call `enter_tab` themselves, so
+    /// reverting either call site below to a bare `active_tab` assignment left
+    /// the suite green while no real key press or palette selection ever probed
+    /// again. The other two routes are covered where they live: `slash.rs`
+    /// drives `handle_slash_command` for its own, and `event_loop.rs` the
+    /// startup one.
     #[test]
     fn a_key_press_switching_to_chat_asks_the_endpoint() {
         let mut s = ready_to_arrive_at_chat();

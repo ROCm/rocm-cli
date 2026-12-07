@@ -425,10 +425,22 @@ const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// path, and a resolver failure cannot be provoked without depending on what
 /// the host's DNS does with a name. All three reach `None` through the same
 /// single `.ok()` on `send`, so they are one branch here, not three.
+///
+/// Redirects are **not** followed, which is what makes "any HTTP reply counts"
+/// true of a 3xx as well. Under the default policy the client resolves or fails
+/// the whole chain before this function sees an outcome, so an endpoint that
+/// answered with a redirect to something unreachable would be reported silent,
+/// and a 200 at the far end would be reported as *this* endpoint answering when
+/// it did not. The reach matters more than either: every caller is scoped to
+/// loopback precisely so the dashboard never puts unsolicited traffic on
+/// somebody else's server, and a redirect is the one reply that can take the
+/// request off this machine — offered, in the case this code is written for, by
+/// whatever process took the port over after the model stopped.
 async fn get_models(base_url: &str) -> Option<reqwest::Response> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(MODELS_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
     client.get(&url).send().await.ok()
@@ -687,6 +699,27 @@ mod tests {
         format!("http://127.0.0.1:{port}/v1")
     }
 
+    /// One-shot loopback server answering a single request with `302 Found` and
+    /// `location`. A redirect is the only reply that can send the client
+    /// somewhere other than where it was aimed, so it needs its own fixture.
+    fn spawn_redirecting_server(location: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
     /// A loopback URL with nothing listening: bind a port, learn it, drop it.
     fn dead_endpoint() -> String {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
@@ -726,6 +759,26 @@ mod tests {
                 "{status} is a running server"
             );
         }
+    }
+
+    /// A redirect is a reply, and the one reply the client must not act on.
+    ///
+    /// The server here answers `302` pointing at a port with nothing on it. The
+    /// endpoint answered, so it is alive — and the verdict is only reachable by
+    /// *not* chasing the `Location`, since chasing it reaches a refused
+    /// connection and the whole request fails. That is the same mechanism that
+    /// would otherwise let whatever took the port over after a model stopped
+    /// aim this request at an arbitrary external host, which the loopback
+    /// scoping everywhere else exists to prevent.
+    #[tokio::test]
+    async fn an_endpoint_answering_with_a_redirect_answers_without_following_it() {
+        let elsewhere = format!("{}/models", dead_endpoint());
+        let base = spawn_redirecting_server(elsewhere);
+        assert!(
+            endpoint_answers(&base).await,
+            "a 302 is an answer; following it would both reverse this verdict \
+             and take the request off the endpoint it was aimed at"
+        );
     }
 
     /// Liveness asks only whether the endpoint is there. A served model list

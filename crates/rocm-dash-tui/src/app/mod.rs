@@ -260,7 +260,10 @@ pub struct AppState {
     /// config, or an engine started outside the dashboard. Reset to `Unknown`
     /// by `forget_chat_probe` — wherever `chat_llm` changes, and on every
     /// `/provider` switch, which deliberately leaves `chat_llm` alone — so a
-    /// verdict never outlives the endpoint or the provider it was about.
+    /// verdict never outlives the endpoint or the provider it was about. And
+    /// once more where neither moved: `refresh_chat_endpoint_health` drops a
+    /// `Down` the registry has just contradicted about the same endpoint, then
+    /// re-asks.
     pub(crate) chat_probe: ChatProbe,
     /// True while a liveness request to the chat endpoint is in flight.
     pub(crate) chat_probing: bool,
@@ -832,11 +835,19 @@ impl AppState {
     /// Wipe state derived from past events so a backward replay seek can
     /// repopulate from scratch. Preserves UI scaffolding (theme, tabs,
     /// selectors, modal) so the user's frame of reference doesn't jump.
+    ///
+    /// Clearing `instances` is a change to the registry's opinion of the chat
+    /// port like any other, so it refreshes the chat-endpoint tracking too —
+    /// every other mutator of that map does, and the liveness check now decides
+    /// whether to re-ask a silent endpoint by comparing against that tracked
+    /// state. Left stale, a seek would leave the comparison reading an opinion
+    /// the registry no longer holds.
     pub fn reset_for_seek(&mut self) {
         self.latest = None;
         self.history.clear();
         self.instances.clear();
         self.bench_rows.clear();
+        self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }
 

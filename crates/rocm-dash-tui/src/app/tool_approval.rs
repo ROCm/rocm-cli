@@ -129,9 +129,24 @@ impl AppState {
     /// is consumed once by the event loop, so this never loops. A further
     /// mutating request from that follow-up re-surfaces approval (user-gated),
     /// so there is no unbounded execution. Clears any open modal defensively.
+    ///
+    /// The follow-up is a dispatch like any other, so it takes the same
+    /// liveness refusal as `submit_chat` and the `/chat <prompt>` passthrough —
+    /// see
+    /// [`refuse_dispatch_if_endpoint_down`](Self::refuse_dispatch_if_endpoint_down).
+    /// This is the widest window of the three: the modal sits open for as long
+    /// as the user takes to decide, which is exactly the leave-and-return gap
+    /// the liveness check was added for, and the drain behind `chat_dispatch`
+    /// would answer a stopped endpoint with a raw transport error.
     pub(crate) fn on_approval_result(&mut self, text: String) {
         self.approval = None;
         self.chat.push(ChatTurn::agent(text));
+        // The result turn is pushed first and kept on refusal: the tool really
+        // did run, and discarding its output would lose work the user approved
+        // — only the follow-up round-trip is withheld.
+        if self.refuse_dispatch_if_endpoint_down() {
+            return;
+        }
         // Exactly one follow-up: raise the edge once. `chat_sending` mirrors a
         // normal submit so the UI shows the in-flight state and a double key
         // can't race a second dispatch.
@@ -619,6 +634,54 @@ mod tests {
         // A subsequent tick must NOT re-raise it on its own (no self-loop): the
         // only thing that re-raises is another explicit result/submit.
         assert!(!s.chat_dispatch, "follow-up does not re-trigger itself");
+    }
+
+    /// The third dispatch site. The approval modal stays open for however long
+    /// the user takes to decide — the same window as leaving the Chat tab and
+    /// coming back, which this feature's own scenarios cover — so the endpoint
+    /// can have stopped by the time the result lands. The drain behind
+    /// `chat_dispatch` has no liveness check of its own, so without the guard
+    /// the follow-up goes out and the transcript ends on the raw transport
+    /// error the feature exists to replace.
+    ///
+    /// The URL and the expected message are literals: deriving either from the
+    /// guard under test would pass whatever the guard did.
+    #[test]
+    fn an_approved_action_is_not_followed_up_to_a_stopped_endpoint() {
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".to_string(),
+                model: "m".to_string(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        let epoch = s.chat_probe_epoch;
+        s.set_chat_probe_result("http://127.0.0.1:8000/v1", epoch, false);
+        assert!(
+            s.chat_endpoint_health().blocks_send(),
+            "precondition: the endpoint is known not to answer"
+        );
+
+        s.on_approval_result("Approved · install_sdk: done".to_string());
+
+        assert!(
+            !s.chat_dispatch,
+            "no follow-up may be dispatched to a stopped endpoint"
+        );
+        assert!(!s.chat_sending, "and nothing may be left spinning");
+        assert!(
+            s.chat
+                .iter()
+                .any(|t| t.content == "Approved · install_sdk: done"),
+            "the approved action really ran, so its result must survive the refusal"
+        );
+        let last = s.chat.last().expect("a turn explaining the refusal");
+        assert_eq!(last.role, ChatRole::Error);
+        assert_eq!(last.content, super::super::chat_state::ENDPOINT_DOWN_MSG);
     }
 
     #[test]

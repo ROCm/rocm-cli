@@ -396,6 +396,16 @@ impl ChatRuntime {
     /// when the revert lands back on `Local`) so the tab never shows `Local`
     /// while `agent` still points elsewhere. Construction only — no network
     /// until submit.
+    ///
+    /// Only the failure arm re-arms the liveness question, and that is
+    /// deliberate rather than the same gap left half-closed.
+    /// [`AppState::accept_detect_offer`] — the only thing that raises this
+    /// edge — asks on its way out, and `event_loop` drains this edge *before*
+    /// `chat_probe_dispatch`, so on success the question it raised is still
+    /// standing and goes out against the endpoint just accepted; asking again
+    /// here could only no-op against `chat_probing`. The revert is different
+    /// because `forget_chat_probe` withdraws that question, which is precisely
+    /// what would otherwise leave nothing asking.
     pub(super) fn drain_endpoint_rebuild(
         &mut self,
         state: &mut AppState,

@@ -13,7 +13,6 @@
 //! `SlashToolRequest` live in `types.rs`; `ProviderSwitch` stays in
 //! `mod.rs`, alongside the `AppState` fields that carry them.
 
-use super::chat_state::ENDPOINT_DOWN_MSG;
 use super::{
     ActiveTab, AppState, ChatProvider, ChatTurn, Modal, ProviderSwitch, SlashOutcome,
     SlashToolRequest, request_quit,
@@ -562,13 +561,12 @@ impl AppState {
                 if prompt.is_empty() {
                     self.enter_tab(ActiveTab::Chat);
                     self.chat_focused = true;
-                } else if self.chat_endpoint_health().blocks_send() {
+                } else if self.refuse_dispatch_if_endpoint_down() {
                     // `submit_chat`'s refusal sits *below* the slash branch, so
                     // it never sees this prompt — carry the same guard here or
                     // `/chat hello` walks straight into a transport error
-                    // against an endpoint already known to be silent.
-                    self.chat
-                        .push(ChatTurn::error(ENDPOINT_DOWN_MSG.to_string()));
+                    // against an endpoint already known to be silent. The
+                    // refusal turn is pushed by the guard itself.
                 } else if !self.chat_sending {
                     // Mirror `submit_chat`'s dispatch tail (the slash already
                     // consumed `chat_input`); guarded so an in-flight request is
