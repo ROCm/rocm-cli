@@ -7297,6 +7297,42 @@ fn plant_fake_journalctl(world: &E2eWorld, kernel_log: &str) {
     .expect("failed to write the fake journalctl");
 }
 
+/// Make *both* kernel-log readers refuse, the way a `kernel.dmesg_restrict=1`
+/// host refuses an unprivileged run.
+///
+/// The probe asks `journalctl -k` first and falls back to `dmesg`, and it is
+/// the fallback's **exit status** that separates "read, and empty" from "could
+/// not be read at all". A fake that exits 0 printing nothing would therefore
+/// plant the clean case and the scenario would be asserting the wrong
+/// sentence, so both exit 1 and say why on stderr, as the real commands do.
+///
+/// Written after [`plant_unified_memory_apu`], which plants a *working*
+/// `journalctl` in this same directory: this overwrites it. The order is not
+/// incidental and reversing it silently restores the readable log.
+///
+/// Not an exotic host. `kernel.dmesg_restrict=1` is the Debian, Ubuntu and
+/// Fedora default and a container is refused the read even as root, so this is
+/// the ordinary outcome for an unprivileged `rocm diagnose` -- and it was the
+/// one outcome of the three whose own sentence had no scenario behind it.
+fn plant_an_unreadable_kernel_log(world: &E2eWorld) {
+    for (command, message) in [
+        (
+            "journalctl",
+            "No journal files were opened due to insufficient permissions.",
+        ),
+        (
+            "dmesg",
+            "dmesg: read kernel buffer failed: Operation not permitted",
+        ),
+    ] {
+        rocm_core::fake_executable::write_fake_executable(
+            &shared_pool_bin_dir(world).join(command),
+            format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n"),
+        )
+        .unwrap_or_else(|e| panic!("failed to write the refusing fake {command}: {e}"));
+    }
+}
+
 /// Put the planted machine's environment back on the World for a *second* run.
 ///
 /// `run_rocm_with_scenario_env` takes `command_env` rather than borrowing it, so
@@ -7442,6 +7478,22 @@ async fn apu_whose_kernel_log_reports_an_svm_failure(world: &mut E2eWorld) {
         &unified_memory_cmdline(UNIFIED_MEMORY_CONSISTENT_PAGES),
         &kernel_log_with_svm_failure(),
     );
+}
+
+#[given("an integrated-GPU machine whose kernel log cannot be read at all")]
+async fn apu_whose_kernel_log_cannot_be_read(world: &mut E2eWorld) {
+    // The page limit disagrees with the aperture, so the entry fires on the
+    // parameters and there is a finding to read the log verdict off. With the
+    // limits agreeing and no log to read, there would correctly be nothing to
+    // report at all and the scenario would assert on an absent finding.
+    plant_unified_memory_apu(
+        world,
+        &unified_memory_cmdline(UNIFIED_MEMORY_CAPPED_PAGES),
+        KERNEL_LOG_WITHOUT_SVM_FAILURE,
+    );
+    // Overwrites the readable `journalctl` the line above planted. See
+    // `plant_an_unreadable_kernel_log` on why the order matters.
+    plant_an_unreadable_kernel_log(world);
 }
 
 #[when("the user asks the CLI to diagnose that machine's memory limits, in machine-readable form")]
@@ -7648,6 +7700,62 @@ async fn assert_discrete_card_ambiguity_is_disclosed(world: &mut E2eWorld) {
         evidence.contains("may have come from the discrete card"),
         "the parameters are host-wide and the log is matched by text, so the report must not \
          pin the complaint on the integrated GPU: {evidence}"
+    );
+}
+
+/// The negative half of the disclosure, which nothing asserted end to end.
+///
+/// `assert_discrete_card_ambiguity_is_disclosed` only shows the sentence
+/// appears when a discrete card is planted; a mutation that emitted it on every
+/// host survived every scenario in the suite, because no scenario asked for its
+/// absence. This is the scenario that can: diagnose-98's host is the same one
+/// in every respect except the second card.
+#[then("the report does not blame a discrete card the machine does not have")]
+async fn assert_no_discrete_card_ambiguity_is_disclosed(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let evidence = finding_evidence(&finding);
+    assert!(
+        !evidence.contains("may have come from the discrete card"),
+        "this machine carries one GPU, so there is no other card the complaint could belong to \
+         and no ambiguity to disclose: {evidence}"
+    );
+}
+
+#[then("the report says the kernel log could not be read, rather than that it was clean")]
+async fn assert_unreadable_kernel_log_is_disclosed(world: &mut E2eWorld) {
+    let finding = unified_memory_finding(world);
+    let evidence = finding_evidence(&finding);
+    let verdict = evidence
+        .lines()
+        .find(|line| line.contains("SVM mapping failure"))
+        .unwrap_or_else(|| panic!("the log verdict is always stated: {evidence}"));
+    assert!(
+        verdict.contains("could not be read"),
+        "neither reader answered, so the report must say the window was never scanned: {verdict}"
+    );
+    // The claim being corrected, named as itself: a host whose log nobody could
+    // open used to be handed the clean-log sentence, which is a statement about
+    // a window that was never read.
+    assert!(
+        !verdict.contains("would not be seen here"),
+        "the clean-log sentence asserts a scan that did not happen: {verdict}"
+    );
+    assert!(
+        !verdict.contains("the last 400 lines"),
+        "no window was read, so none may be quoted: {verdict}"
+    );
+    // And it says what to do about it, for both of the two ways in -- sudo
+    // answers the restricted host and does not answer the container.
+    assert!(
+        verdict.contains("sudo") && verdict.contains("container"),
+        "the advice has to cover the case sudo cannot answer: {verdict}"
+    );
+    // The finding is still the parameters' finding: an unreadable log scores
+    // nothing, so it must neither create a verdict nor destroy one.
+    let capped_mib = UNIFIED_MEMORY_CAPPED_PAGES / PAGES_PER_MIB;
+    assert!(
+        evidence.contains(&format!("capped at {capped_mib} MiB")),
+        "an unreadable log must not cost the host the finding it does have: {evidence}"
     );
 }
 

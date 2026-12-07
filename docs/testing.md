@@ -7383,7 +7383,24 @@ the text report opens `ESTIMATED:` for the first two. The parts and their tests:
   parameters. `diagnose-100` plants the driver's own
   `SVM mapping failed, exceeds resident system memory limit` line, requires it
   to be reported as a cause, then removes it and requires the report to say the
-  recent log was read rather than that the machine never failed.
+  recent log was read rather than that the machine never failed. `diagnose-98`
+  also requires the discrete-card disclosure to stay **absent** on a machine
+  with one GPU, which is the half `diagnose-102` cannot pin: a mutation
+  emitting that sentence unconditionally passed every scenario in the suite,
+  because none of them asked for its absence.
+
+  `diagnose-108` is the third of the three answers the kernel-log read can
+  give, and the last to get a scenario: not "a failure was found" and not "the
+  window was read and held none", but "there was no window". It plants a
+  `journalctl` **and** a `dmesg` that both exit non-zero, and requires the
+  report to say the log could not be read rather than quoting the clean-log
+  sentence or a scan window. The exit status is the whole fixture — it is what
+  separates "could not be read" from "read, and empty", so a fake exiting 0
+  with no output plants the clean case and proves nothing. The case is the
+  common one rather than an edge: `kernel.dmesg_restrict=1` is the
+  Debian/Ubuntu/Fedora default, and a container is refused the read even as
+  root. It is numbered after the repository cluster because scenario indexes
+  are declaration-ordered rather than grouped by subject.
 
   `diagnose-101` and `diagnose-102` cover the two outcomes the trio above
   cannot, because both turn on a host it does not plant. `diagnose-101` plants

@@ -1543,6 +1543,7 @@ Feature: Diagnosing failures and listing fixes
     Then the CLI names the page limit as the ceiling that really applies
     And the CLI offers a consistent pair sized to usable RAM, needing sudo and a reboot
     And the BIOS carve-out is given as advice rather than as a command to run
+    And the report does not blame a discrete card the machine does not have
 
   # The other direction, and the reason diagnose-98 means anything: the same
   # planted machine with a page limit that covers its aperture, and the same
@@ -1707,3 +1708,28 @@ Feature: Diagnosing failures and listing fixes
     Given a Hugging Face repository that publishes no GGUF file at all
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the CLI says the repository holds no GGUF file, and no header was read
+
+  # The third of the three answers the kernel-log read can give, and the only
+  # one with no scenario until now: not "a failure was found" (diagnose-100's
+  # first half) and not "the window was read and held none" (its second), but
+  # "there was no window". The code keeps the three apart deliberately --
+  # `svm_evidence`'s own comment says so -- because the claim being corrected
+  # is a claim about what was looked at, and a host whose log nobody could open
+  # must not be told what a scan of it found.
+  #
+  # It is the common case, not an edge: `kernel.dmesg_restrict=1` is the
+  # Debian/Ubuntu/Fedora default, so an unprivileged run lands here, and a
+  # container is refused the read even as root. Both readers are planted to
+  # exit non-zero, because it is the *exit status* of the `dmesg` fallback that
+  # separates "could not be read" from "read, and empty" -- a fake exiting 0
+  # with no output would plant the clean case and prove nothing.
+  #
+  # The parameters disagree exactly as in diagnose-98, so the entry still has a
+  # finding to carry; an unreadable log scores nothing and must neither create
+  # a verdict nor destroy one. Numbered after the repository cluster rather
+  # than beside diagnose-98..102 because the indexes are declaration-ordered.
+  @id:diagnose-apu-unreadable-kernel-log-is-not-reported-as-clean @requires-os:linux
+  Scenario: diagnose-108 - A kernel log that could not be read is reported as unread rather than as clean
+    Given an integrated-GPU machine whose kernel log cannot be read at all
+    When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
+    Then the report says the kernel log could not be read, rather than that it was clean
