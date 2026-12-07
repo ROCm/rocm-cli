@@ -377,9 +377,11 @@ pub struct Examination {
     /// This is the **boot-time** figure, and unlike `gttsize` it can go stale.
     /// `amdgpu.gttsize` is consumed once, when amdgpu sets the aperture up, so
     /// the command line is the value in force; `ttm.pages_limit` is a writable
-    /// module parameter (`/sys/module/ttm/parameters/pages_limit`) that TTM
-    /// consults as it populates, so a root user can change the ceiling after
-    /// boot with nothing on the command line to record it. The reader is
+    /// module parameter (`/sys/module/ttm/parameters/pages_limit`, or
+    /// `/sys/module/amdttm/...` with the out-of-tree driver -- the same two
+    /// spellings the command line has) that TTM consults as it populates, so a
+    /// root user can change the ceiling after boot with nothing on the command
+    /// line to record it. The reader is
     /// `diagnose::linux::check_25_apu_unified_memory`, which says so in its
     /// evidence rather than presenting the pair as the live configuration.
     #[serde(default)]

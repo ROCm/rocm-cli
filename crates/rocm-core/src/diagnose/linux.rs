@@ -1255,12 +1255,20 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
     // The two differ in how far that can drift. `amdgpu.gttsize` is consumed
     // once, when amdgpu sets the aperture up at probe time, so the cmdline
     // value is the value in force. `ttm.pages_limit` is a writable module
-    // parameter (`/sys/module/ttm/parameters/pages_limit`) that TTM consults
-    // on each populate, so a root user who writes a different number there
-    // after boot changes the ceiling immediately and nothing on the command
-    // line records it. That can read either way: a host whose cmdline pair
-    // disagrees may have been corrected live, and a host whose cmdline pair
-    // agrees may have been narrowed live.
+    // parameter that TTM consults on each populate, so a root user who writes
+    // a different number through sysfs after boot changes the ceiling
+    // immediately and nothing on the command line records it. That can read
+    // either way: a host whose cmdline pair disagrees may have been corrected
+    // live, and a host whose cmdline pair agrees may have been narrowed live.
+    //
+    // The sysfs path is named with its module directory left open because the
+    // module has two names, exactly as the cmdline parameter does: in-tree TTM
+    // is `/sys/module/ttm/parameters/pages_limit` and the out-of-tree
+    // `amdgpu-dkms` build is `/sys/module/amdttm/parameters/pages_limit`.
+    // Confirmed on a gfx942 host carrying both, each `-rw-r--r--` and so
+    // root-writable. Naming only one would send half the readers to a path
+    // their machine does not have, and this entry already treats
+    // `ttm.`/`amdttm.` as the same parameter on the command line.
     //
     // Disclosed rather than worked around. The remedy this entry recommends is
     // a GRUB edit plus a reboot, which is the path `/proc/cmdline` does
@@ -1271,9 +1279,9 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
     if pages_limit.is_some() {
         evidence.push(
             "these figures are read from /proc/cmdline, the command line this kernel booted \
-             with: ttm.pages_limit can also be set live through \
-             /sys/module/ttm/parameters/pages_limit, and a change made there after boot is not \
-             visible here"
+             with: ttm.pages_limit can also be set live under /sys/module/ttm/parameters/ (or \
+             /sys/module/amdttm/parameters/ with the out-of-tree driver), and a change made \
+             there after boot is not visible here"
                 .to_owned(),
         );
     }
@@ -3216,7 +3224,7 @@ mod tests {
     /// noise on the commonest APU there is.
     #[test]
     fn the_evidence_says_the_page_limit_is_the_boot_time_reading() {
-        const LIVE_PATH: &str = "/sys/module/ttm/parameters/pages_limit";
+        const LIVE_PATH: &str = "/sys/module/ttm/parameters/";
 
         let mut inconsistent = apu_host();
         inconsistent.amdgpu_gttsize_mib = Some(98_304);
