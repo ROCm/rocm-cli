@@ -48,6 +48,20 @@ impl AppState {
     /// pointing at the local URL it replaced, so the provider has to be checked
     /// too or a stopped local service would block a cloud chat that never
     /// touched it.
+    ///
+    /// Gated on [`may_be_loopback_host`](crate::llm::may_be_loopback_host), not
+    /// [`is_loopback_host`](crate::llm::is_loopback_host), because this consumer
+    /// fails in the same direction as the credential rule rather than the
+    /// probe's. Returning `None` here makes
+    /// [`registered_endpoint_health`](Self::registered_endpoint_health) answer
+    /// `Serving` unconditionally, so a host this misses is one the registry
+    /// stops watching — and `is_local_http_endpoint` shares the strict parse, so
+    /// the probe does not cover it either. A shorthand spelling
+    /// (`http://127.1:8000/v1`) would then have *both* liveness mechanisms off
+    /// and show a usable chat over a stopped model: exactly the defect this
+    /// module exists to remove. Over-including costs nothing in return — this
+    /// only looks up a port in the local registry and sends no request — and
+    /// `may_be_loopback_host` never widens a registrable name into an address.
     fn chat_endpoint_port(&self) -> Option<u16> {
         if self.active_provider != ChatProvider::Local {
             return None;
@@ -57,7 +71,7 @@ impl AppState {
         // IPv6 loopback (`http://[::1]:8000` → host `::1`) that a hand-rolled
         // `rsplit(':')` would mangle, and defaults the port from the scheme.
         let (host, port) = crate::llm::parse_host_port(base_url)?;
-        crate::llm::is_loopback_host(&host).then_some(port)
+        crate::llm::may_be_loopback_host(&host).then_some(port)
     }
 
     /// What the registry says about the managed instance on the chat
@@ -150,7 +164,9 @@ impl AppState {
     /// dashboard's outbound reach is not something this check needs. A remote
     /// endpoint is therefore left to the registry's account of it, exactly as
     /// [`chat_endpoint_port`](Self::chat_endpoint_port) already scopes the
-    /// registry side to loopback.
+    /// registry side to loopback — though with the wider
+    /// [`may_be_loopback_host`](crate::llm::may_be_loopback_host), since that
+    /// side sends nothing and so may be generous where this one may not.
     fn ask_whether_endpoint_serves(&mut self) {
         if self.chat_probing
             || self.active_provider != ChatProvider::Local
@@ -550,10 +566,16 @@ mod tests {
     /// `instances` directly — the wiring between an instance arriving and the
     /// chat endpoint noticing is exactly what is under test.
     fn chatting_with_a_served_model() -> AppState {
+        chatting_with_a_served_model_at("127.0.0.1")
+    }
+
+    /// As [`chatting_with_a_served_model`], but with the loopback address
+    /// spelled however the user configured it.
+    fn chatting_with_a_served_model_at(host: &str) -> AppState {
         let mut s = st();
         s.set_chat_config(
             Some(crate::llm::LlmConfig {
-                base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
+                base_url: format!("http://{host}:{SERVED_PORT}/v1"),
                 model: "m".into(),
                 model_named: true,
                 api_key: None,
@@ -603,6 +625,31 @@ mod tests {
             "a stopped endpoint must not accept a message"
         );
         assert_eq!(s.chat.len(), 2, "the transcript is kept, not discarded");
+    }
+
+    /// The registry has to keep watching an endpoint whose loopback address is
+    /// spelled in one of the `inet_aton` shorthands a resolver expands.
+    ///
+    /// `chat_endpoint_port` gating on the probe's strict `is_loopback_host`
+    /// made this `None`, and `registered_endpoint_health` answers `Serving`
+    /// unconditionally for `None` — while `is_local_http_endpoint`'s equally
+    /// strict parse kept the HTTP probe off it too. Both liveness mechanisms
+    /// were then silent and the tab stayed usable over a stopped model.
+    ///
+    /// The host and the expected verdict are both literals: deriving either
+    /// from the gate under test would pass whatever the gate did.
+    #[test]
+    fn a_shorthand_loopback_spelling_is_still_watched_by_the_registry() {
+        let mut s = chatting_with_a_served_model_at("127.1");
+
+        stop_serving(&mut s);
+
+        assert_eq!(
+            s.chat_endpoint_health(),
+            ChatEndpointHealth::Stopped,
+            "`http://127.1:8000/v1` is the loopback endpoint the registry just \
+             lost, so it must read as stopped"
+        );
     }
 
     /// Scenario 2 — sending to a stopped model explains the problem instead of
