@@ -216,4 +216,92 @@ mod tests {
             );
         }
     }
+
+    fn names_of(definitions: &[serde_json::Value], at: &[&str]) -> Vec<String> {
+        definitions
+            .iter()
+            .map(|tool| {
+                let mut node = tool;
+                for key in at {
+                    node = &node[*key];
+                }
+                node.as_str().expect("tool name is a string").to_owned()
+            })
+            .collect()
+    }
+
+    /// The two chat stacks each advertise their own tool catalogue; this pins
+    /// the names only (not descriptions or schemas), so a tool added to one
+    /// catalogue without the other fails here instead of drifting silently.
+    ///
+    /// The sets are deliberately a subset relation rather than an equality:
+    /// the dashboard's read set also carries `doctor` (its own name for the
+    /// environment check; `examine` is registered there as an alias of it),
+    /// which the CLI catalogue does not advertise. The dashboard's mutating
+    /// tools (`ROCM_MUTATING_TOOL_NAMES`) are absent from the CLI catalogue on
+    /// purpose: the CLI routes mutation through `rocm_command`, which does not
+    /// run a state-changing command without approval (the `rocm_command` arm of
+    /// `run_internal_mcp_call` in `chat/mcp_bridge.rs`; the dashboard's side of
+    /// the same rule is `seam_rejects_mutating_rocm_command` in
+    /// `dash_seam.rs`). The literal list is asserted as well, so editing both
+    /// catalogues together is caught.
+    #[test]
+    fn cli_tool_catalogue_is_the_dash_read_set_minus_doctor() {
+        use rocm_dash_tui::agent::{ROCM_MUTATING_TOOL_NAMES, ROCM_READ_TOOL_NAMES};
+        use std::collections::BTreeSet;
+
+        let openai = rocm_openai_tool_definitions();
+        let cli_names = names_of(&openai, &["function", "name"]);
+        let cli: BTreeSet<&str> = cli_names.iter().map(String::as_str).collect();
+        assert_eq!(cli.len(), cli_names.len(), "no duplicate CLI tool names");
+
+        let dash_read: BTreeSet<&str> = ROCM_READ_TOOL_NAMES.into_iter().collect();
+        let dash_mutating: BTreeSet<&str> = ROCM_MUTATING_TOOL_NAMES.into_iter().collect();
+
+        let mut dash_read_minus_doctor = dash_read.clone();
+        assert!(dash_read_minus_doctor.remove("doctor"));
+        assert_eq!(cli, dash_read_minus_doctor);
+        assert_eq!(
+            dash_read.difference(&cli).copied().collect::<Vec<_>>(),
+            ["doctor"]
+        );
+        assert!(
+            cli.is_disjoint(&dash_mutating),
+            "mutation reaches the CLI only through rocm_command: {:?}",
+            cli.intersection(&dash_mutating).collect::<Vec<_>>()
+        );
+
+        assert_eq!(
+            cli_names,
+            [
+                "examine",
+                "bridge_snapshot",
+                "gpu_snapshot",
+                "engines",
+                "services",
+                "service_logs",
+                "automations",
+                "natural_language_plan",
+                "path_exists",
+                "port_status",
+                "rocm_command",
+                "update_check",
+                "install_sdk_dry_run",
+            ]
+        );
+        assert_eq!(
+            dash_mutating.iter().copied().collect::<Vec<_>>(),
+            [
+                "install_engine",
+                "install_sdk",
+                "launch_server",
+                "stop_server",
+                "watcher_disable",
+                "watcher_enable",
+            ]
+        );
+
+        let anthropic = rocm_anthropic_tool_definitions();
+        assert_eq!(names_of(&anthropic, &["name"]), cli_names);
+    }
 }

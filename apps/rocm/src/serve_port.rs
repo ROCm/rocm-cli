@@ -476,6 +476,40 @@ mod tests {
         }
     }
 
+    /// The dashboard cannot depend on `rocm-core`, so it spells `rocm serve`'s
+    /// default endpoint as a literal. It must stay the CLI's default port. The
+    /// literals are asserted as well, so changing both sides together is caught
+    /// and has to be a deliberate edit here.
+    #[test]
+    fn dash_serve_endpoint_carries_the_cli_default_port() {
+        assert_eq!(
+            rocm_dash_tui::llm::ROCM_SERVE_ENDPOINT,
+            format!(
+                "{}/v1",
+                rocm_core::format_http_base_url("localhost", DEFAULT_LOCAL_PORT)
+            )
+        );
+        assert_eq!(DEFAULT_LOCAL_PORT, 11435);
+        assert_eq!(
+            rocm_dash_tui::llm::ROCM_SERVE_ENDPOINT,
+            "http://localhost:11435/v1"
+        );
+    }
+
+    /// The serve wizard's host and custom-port text start at the CLI's
+    /// defaults (the constants behind them are private to the dashboard, so
+    /// this reads them through `ServeWizardState::default()`). The literals
+    /// are asserted too so a change to both sides at once is caught.
+    #[test]
+    fn dash_serve_wizard_defaults_are_the_cli_defaults() {
+        use rocm_dash_tui::ui::serve_wizard::ServeWizardState;
+        let wizard = ServeWizardState::default();
+        assert_eq!(wizard.host, DEFAULT_LOCAL_HOST);
+        assert_eq!(wizard.port, DEFAULT_LOCAL_PORT.to_string());
+        assert_eq!(wizard.host, "127.0.0.1");
+        assert_eq!(wizard.port, "11435");
+    }
+
     #[test]
     fn explicit_loopback_port_outside_the_auto_range_is_retained() {
         let mut probe = scripted(vec![]);

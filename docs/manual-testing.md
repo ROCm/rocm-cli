@@ -3180,3 +3180,22 @@ server's name from that list, says `--tools` uses only the built-in assistant
 even when `--model` names another model, and does not say "Without --model".
 With no server running at all, the first command prints `No local assistant is
 running yet.` on stderr and exits non-zero.
+
+## 24. Interactive Chat With A `--provider` Flag
+
+The automated scenario (`chat-32`) drives this through a pseudo-terminal with
+the offline assistant; repeat it by hand in a real terminal. The interactive
+chat chooses its own provider, so a `--provider` given with it is not applied.
+
+```bash
+rocm chat --provider anthropic
+```
+
+Expected result: the chat opens. The terminal switches to the chat's own
+screen, so the one line the command wrote to stderr before that, `note:
+--provider is not applied in the interactive chat, which chooses its own
+provider; switch with /provider <name>`, is on the normal screen and is read
+when you quit the chat with `/quit` and the terminal returns to it.
+Inside the chat, `/provider <name>` switches the provider. Repeat with
+`rocm chat` (no flag): no note. Repeat with `rocm chat --provider anthropic
+--prompt "Hello"` or with input piped in: no note, and the flag is honored.
