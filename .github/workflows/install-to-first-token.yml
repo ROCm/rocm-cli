@@ -1,0 +1,244 @@
+name: Install to first token
+
+# Weekly: how long a clean machine takes from starting the rocm-cli installer to
+# the first streamed token from a served model, following the README Quickstart
+# on the release channel (where the measurement differs from the Quickstart,
+# QUICKSTART_DIFFERENCES in the script says how, and the page lists it). One job
+# per target platform measures with
+# scripts/install_to_first_token.py and uploads its record; the publish job
+# writes this week's records to the wiki and regenerates the
+# Install-to-First-Token page from every week's records. What is measured, what
+# "clean" means and how to rerun: docs/ci-hardware-testing.md
+# ("Install-to-first-token measurement").
+#
+# A pull request from a branch of this repository that changes this workflow or
+# the script runs the measure jobs only: the settle, publish and cancel jobs
+# skip on pull_request, so a pull request never writes to the wiki. Each
+# measure job's `if:` also skips a pull request from a fork or from Dependabot,
+# with the same terms as e2e-selfhosted.yml's same-repository jobs. That is a
+# courtesy, not the safeguard: a pull_request run uses the pull request's own
+# copy of this file, which a fork can change. What keeps a fork's code off the
+# self-hosted pool is GitHub's approval setting for fork runs (see "Fork
+# safety" in docs/ci-hardware-testing.md).
+
+on:
+  schedule:
+    # Sunday 12:00 UTC, clear of nightly.yml (06:00 daily), whose jobs also push
+    # to the wiki.
+    - cron: "0 12 * * 0"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/install-to-first-token.yml
+      - scripts/install_to_first_token.py
+
+permissions:
+  contents: read
+
+concurrency:
+  # A pull request run is superseded by the next push to it. Scheduled and
+  # dispatched runs on a ref share one group without cancelling: a new run waits
+  # while one is running, so two runs never publish at once. GitHub keeps only
+  # one waiting run per group, though: a third run arriving then replaces the
+  # waiting one, which is cancelled without running.
+  group: >-
+    ${{ github.workflow }}-${{
+      github.event_name == 'pull_request' && github.event.pull_request.number
+      || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The DevLab Dispatch Strix Halo pool, the same labels as e2e-gpu-strix-ubuntu
+  # in e2e-selfhosted.yml. Hosts are fresh per job, which is what lets the clean
+  # check pass; a host that is not clean is reported, not timed.
+  measure-strix-ubuntu:
+    name: Install to first token (Strix Halo, Ubuntu)
+    # Above the sum of the script's step deadlines, its untimed cleanup and its
+    # slack (STEP_DEADLINE_SECS, CLEANUP_BUDGET_SECS and JOB_SLACK_SECS, 145
+    # minutes; its self-test holds this value to them), so a hung step is ended
+    # and recorded by its own deadline rather than by this cap.
+    timeout-minutes: 150
+    runs-on: [self-hosted, linux, devlab-dispatch, strix-halo]
+    # Skips a pull request from a fork or from Dependabot (see the header).
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Measure install to first token
+        run: >-
+          python3 scripts/install_to_first_token.py measure
+          --platform strix-halo-ubuntu --out itft-record/record.json
+
+      # always(): a stopped, cancelled or timed-out measurement still uploads the
+      # record it last wrote, which names the step it was in.
+      - name: Upload the record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: itft-record-strix-halo-ubuntu
+          path: itft-record/
+          if-no-files-found: warn
+
+  # Same pool as e2e-gpu-strix-windows in e2e-selfhosted.yml.
+  measure-strix-windows:
+    name: Install to first token (Strix Halo, Windows)
+    # See measure-strix-ubuntu.
+    timeout-minutes: 150
+    runs-on: [self-hosted, windows, devlab-dispatch, strix-halo]
+    # Skips a pull request from a fork or from Dependabot (see the header).
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The harness needs a Python on the host. Without one there is no record,
+      # and the page says the job ended without leaving one.
+      - name: Measure install to first token
+        shell: powershell
+        run: |
+          if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+            Write-Host "::error::no python on PATH on this runner; the measurement needs one to run"
+            exit 1
+          }
+          python scripts\install_to_first_token.py measure --platform strix-halo-windows --out itft-record\record.json
+
+      - name: Upload the record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: itft-record-strix-halo-windows
+          path: itft-record/
+          if-no-files-found: warn
+
+  # A job queued on an offline pool waits up to 24 hours: `timeout-minutes`
+  # counts only once a runner takes it. The publish job therefore needs this one
+  # instead of the measure jobs, as nightly.yml's report jobs need
+  # e2e-lanes-settled. .github/scripts/settle-e2e-lanes.sh reports each measure
+  # job's result, `abandoned` (no runner within the queue deadline, or past the
+  # hard deadline) or `absent` (no job by that name in the run).
+  measure-settled:
+    name: Measurement jobs settled (queue deadline)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04 # one LTS: only polls the GitHub API
+    # HARD_DEADLINE_MINUTES + slack; the script stops itself at the hard deadline.
+    timeout-minutes: 270
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      lane_results: ${{ steps.settle.outputs.lane_results }}
+      abandoned_count: ${{ steps.settle.outputs.abandoned_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Wait for the measure jobs to finish or time out in the queue
+        id: settle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_DEADLINE_MINUTES: "60"
+          # The queue deadline plus the measure jobs' timeout-minutes (150) plus
+          # slack.
+          HARD_DEADLINE_MINUTES: "240"
+          LANE_RUN_MINUTES: "150"
+          # `<job id>=<job name>` for every measure job; workflow_contract.rs
+          # holds this list to the jobs above.
+          LANES: |
+            measure-strix-ubuntu=Install to first token (Strix Halo, Ubuntu)
+            measure-strix-windows=Install to first token (Strix Halo, Windows)
+        run: bash .github/scripts/settle-e2e-lanes.sh
+
+  # Writes this week's records and the page to the wiki. Main-branch scheduled
+  # and dispatched runs of this repository only, never a pull request: a
+  # dispatch from another branch cannot overwrite the page. It runs when the
+  # settle job failed too (the job list could not be read), and the page then
+  # says which platforms left no record.
+  publish-wiki:
+    name: Publish install-to-first-token page to wiki
+    needs: measure-settled
+    if: ${{ !cancelled() && needs.measure-settled.result != 'skipped' && github.event_name != 'pull_request' && github.repository == 'ROCm/rocm-cli' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04 # one LTS: publishing only
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A measure job that never ran, or died before its upload, has no
+      # artifact; the publisher reports that platform as having left no record,
+      # so a missing artifact is not a reason to stop here.
+      - name: Download the measurement records
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: itft-record-*
+          path: records
+
+      - name: Push the page to the wiki
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LANE_RESULTS: ${{ needs.measure-settled.outputs.lane_results }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          wiki="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+          # GitHub creates the wiki's git repo only when the first page is
+          # saved in the web UI, so a never-used wiki cannot be cloned or
+          # pushed to. Fail with the prerequisite rather than a bare 128.
+          if ! git clone --depth 1 "$wiki" wiki; then
+            echo "::error::Cannot clone the wiki. If this is the first run, enable the wiki in repo settings and create its first page once in the web UI (GitHub does not create the wiki git repo until then); otherwise it may be a transient network failure, so re-run the job."
+            exit 1
+          fi
+          git -C wiki config user.name "github-actions[bot]"
+          git -C wiki config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          branch=$(git -C wiki rev-parse --abbrev-ref HEAD)
+          # nightly.yml's jobs push to the same wiki. A rejected push means one
+          # of them got there first: fetch its commit and regenerate on top of
+          # it (the page is derived from the records, so regenerating is the
+          # rebase), then push again.
+          for attempt in 1 2 3; do
+            python3 scripts/install_to_first_token.py publish \
+              --wiki wiki --records records \
+              --lane-results "$LANE_RESULTS" --run-url "$RUN_URL"
+            git -C wiki add -A install-to-first-token Install-to-First-Token.md
+            if git -C wiki diff --cached --quiet; then
+              echo "The wiki already has this week's records; nothing to push."
+              exit 0
+            fi
+            git -C wiki commit -m "Update install-to-first-token from run ${GITHUB_RUN_NUMBER}"
+            if git -C wiki push origin "HEAD:${branch}"; then
+              exit 0
+            fi
+            echo "::warning::wiki push rejected (attempt ${attempt}); fetching and regenerating"
+            git -C wiki fetch --depth 1 origin "$branch"
+            git -C wiki reset --hard FETCH_HEAD
+          done
+          echo "::error::could not push to the wiki after 3 attempts"
+          exit 1
+
+  # Ends the run once the page is out. A measure job given up on is still
+  # queued, so without this the run would stay pending until GitHub's 24-hour
+  # limit. Safe only because it needs every job that reads a measurement: what
+  # it cancels are the stragglers. Same shape as nightly.yml's
+  # cancel-abandoned-e2e-lanes.
+  cancel-abandoned-measurements:
+    name: Cancel measurement jobs that never got a runner
+    runs-on: ubuntu-24.04 # one LTS: only calls the GitHub API
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    needs:
+      - measure-settled
+      - publish-wiki
+    if: ${{ always() && (needs.measure-settled.result == 'failure' || needs.measure-settled.result == 'cancelled' || (needs.measure-settled.outputs.abandoned_count != '' && needs.measure-settled.outputs.abandoned_count != '0')) }}
+    steps:
+      - name: Cancel the run's unfinished jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"

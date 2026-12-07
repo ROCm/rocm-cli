@@ -230,7 +230,9 @@ runs:
           # Sphinx docs site: the doc sources themselves, plus README.md,
           # CONTRIBUTING.md, docs/vllm.md and docs/wsl.md, which pages
           # single-source via MyST `{include}` directives, plus the build
-          # config/toolchain pins.
+          # config/toolchain pins. Also scripts/install_to_first_token.py:
+          # docs-build runs its self-test, which checks the commands it runs
+          # against README.md, so a change to either side runs that check.
           docs:
             - 'docs/rocm-docs/**'
             - 'README.md'
@@ -238,6 +240,7 @@ runs:
             - 'docs/vllm.md'
             - 'docs/wsl.md'
             - '.readthedocs.yaml'
+            - 'scripts/install_to_first_token.py'
             - '.github/workflows/**'
             - '.github/actions/**'
           # Published Agent Skills, graded by skillgauge. The dataset and the
