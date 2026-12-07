@@ -433,8 +433,9 @@ Feature: Chat and endpoint detection
   # `the_rendered_name_follows_the_backend_not_the_configured_endpoint`
   # (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`). Reaching that path for real
   # means constructing a client against the real cloud provider's hardcoded
-  # base URL, which first needs a real credential — no lane this suite runs
-  # on holds one, and a test-only bypass on that one path would weaken the
+  # base URL (`OPENAI_BASE_URL` in `crates/rocm-dash-tui/src/app/chat.rs`),
+  # which first needs a real credential — no lane this suite runs on holds
+  # one, and a test-only bypass on that one path would weaken the
   # exact guarantee the hardcoding exists for: that `/provider openai` really
   # does talk to the real cloud, never a local stand-in wearing its name.
 
