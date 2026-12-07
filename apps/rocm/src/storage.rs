@@ -1117,6 +1117,17 @@ fn approved(action: &str, yes: bool) -> Result<bool> {
     confirm_uninstall()
 }
 
+/// [`approved`], ending a "no" the way every command that asks ends one: a line
+/// saying nothing was removed, and the declined status. Both removal commands
+/// go through here, so neither can end a decline differently from the other.
+fn confirm_removal(action: &str, yes: bool) -> Result<()> {
+    if approved(action, yes)? {
+        return Ok(());
+    }
+    println!("nothing was removed");
+    Err(crate::declined())
+}
+
 pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
     let paths = AppPaths::discover()?;
     // Deliberately not `unwrap_or_default()`. `load` already returns the
@@ -1137,10 +1148,7 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
             if plan.remove.is_empty() || dry_run {
                 return Ok(());
             }
-            if !approved("removing old ROCm installs", yes)? {
-                println!("nothing was removed");
-                return Ok(());
-            }
+            confirm_removal("removing old ROCm installs", yes)?;
             for entry in &plan.remove {
                 // The plan was built before the confirmation prompt blocked on
                 // stdin, so a runtime could have been activated in another
@@ -1221,10 +1229,7 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
             if plan.actions.is_empty() || dry_run {
                 return Ok(());
             }
-            if !approved("removing downloaded files", yes)? {
-                println!("nothing was removed");
-                return Ok(());
-            }
+            confirm_removal("removing downloaded files", yes)?;
             for entry in &plan.actions {
                 remove_path(&entry.path)
                     .with_context(|| format!("failed to remove {}", entry.path.display()))?;

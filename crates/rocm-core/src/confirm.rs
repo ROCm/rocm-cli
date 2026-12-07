@@ -39,6 +39,15 @@
 use anyhow::{Result, bail};
 use std::io::{BufRead, IsTerminal, Write, stdin, stdout};
 
+/// The exit status of a command that asked a `[y/N]` question and was told no.
+///
+/// One number for every command that asks, so a script can tell "the user
+/// declined, nothing the question guarded changed" from success (0) and from a
+/// failure (1). It is `rocm fix`'s published `declined` code
+/// ([`crate::fix_exit::DECLINED`], which the manifest test holds to a literal),
+/// taken from there so the two cannot differ.
+pub const DECLINED_EXIT_CODE: i32 = crate::fix_exit::DECLINED;
+
 /// How a typed response to a `[y/N]` prompt reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -479,5 +488,14 @@ mod tests {
             error.to_string(),
             "runtimes uninstall requires --yes outside an interactive terminal"
         );
+    }
+
+    /// The number is the contract scripts read, so it is pinned here, and the
+    /// code `rocm fix` has published since before this constant existed must
+    /// still be the same one.
+    #[test]
+    fn the_declined_exit_code_is_five_for_every_command_that_asks() {
+        assert_eq!(DECLINED_EXIT_CODE, 5);
+        assert_eq!(crate::fix_exit::DECLINED, DECLINED_EXIT_CODE);
     }
 }

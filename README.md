@@ -1373,7 +1373,9 @@ to fail the same way again), then start a stopped server with
 
 `runtimes uninstall` prompts `[y/N]` (default: no) unless `--yes` is passed.
 Outside an interactive terminal it prints the plan and refuses with exit code 1,
-removing nothing, so `--yes` is required there. `--dry-run` prints the plan and
+removing nothing, so `--yes` is required there. Answering no removes nothing and
+exits with code 5, the status `rocm uninstall` and `rocm fix` use when a
+confirmation is declined. `--dry-run` prints the plan and
 exits without prompting or making changes.
 
 `adopt` registers an existing TheRock-based Python environment as a managed
@@ -1397,7 +1399,9 @@ rocm storage remove-downloads [--dry-run] [--yes]
 Both removal commands list what they would remove, then ask `[y/N]` (default:
 no) unless `--yes` is passed. Outside an interactive terminal, when there is
 something to remove, they refuse with exit code 1 and remove nothing, so `--yes`
-is required there. `--dry-run` never asks.
+is required there. Answering no removes nothing and exits with code 5, the status
+`rocm uninstall` and `rocm fix` use when a confirmation is declined. `--dry-run`
+never asks.
 
 `remove-old-installs` keeps the two most recent installs for each channel,
 format, GPU family, and toolchain choice, and never touches the install in use,
@@ -2780,10 +2784,21 @@ download's progress:
 computer: its binaries, configuration, data, and caches. It lists what it will
 do and asks `[y/N]` (default: no) before doing it.
 
+Each folder in the list shows how much space it holds, the total size of the
+files below it, so you can see what an entry such as `~/.rocm` contains before
+you answer. Measuring a large install can take several seconds, and longer the
+first time after a while; at a terminal a spinner on stderr shows while it
+does. A size followed by `or more` means part of the folder could not be read,
+and `size unknown` means none of it could. A folder that is a link is shown as
+one: only the link is removed, and what it points to is kept. Before it asks,
+it says that removal is permanent: nothing is moved to a trash and ROCm CLI
+keeps no copy. (A `--dry-run` removes nothing, so it does not say this.)
+
 Only `y` or `yes` proceeds. Enter, `n` and `no` cancel: it prints
-`uninstall cancelled`, removes nothing and exits with code 0. Any other answer
-cancels the same way, after a line saying that the answer was not understood
-and is treated as no.
+`uninstall cancelled`, removes nothing and exits with code 5, the status `rocm
+fix` also uses when a confirmation is declined, so a script can tell a decline
+from success (0) and from a failure (1). Any other answer cancels the same way,
+after a line saying that the answer was not understood and is treated as no.
 
 Use `--dry-run` to only list, and `--yes` to skip the confirmation. There is no
 `--force`: passing it is refused, ending with a `Try:` line that repeats your

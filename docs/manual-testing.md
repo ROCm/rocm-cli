@@ -2434,8 +2434,23 @@ Expected result:
   as no.`; an answer longer than 40 characters is shown cut to its first 40,
   with `...` after the closing quote. Press Ctrl-D and `uninstall cancelled`
   appears on a line of its own, not after the prompt. Nothing is removed in
-  either case. The same prompt is shared by `rocm fix` and the SDK-overwrite
-  prompt, so the same answers behave the same way there.
+  either case, and `echo $?` straight after prints 5: the status `rocm fix`
+  also ends with when its confirmation is declined, and the one `rocm runtimes
+  uninstall` and `rocm storage remove-downloads` end with too. Answer `y` and it
+  prints 0. The same prompt is shared by `rocm fix` and the SDK-overwrite
+  prompt, so the same answers are read the same way there; the status above is
+  not yet applied to the SDK-overwrite prompt.
+
+  Before the question, the review lists each folder with its size, for example
+  `config: <path> (12.3 GiB)`, and says that removal is permanent. The size
+  should be close to `du -s --apparent-size` of the same folder (`du` also counts
+  the folders themselves, so a few MiB of difference on a large tree is
+  expected). On a large install, several GiB spread over many files, a spinner
+  shows on stderr while it measures: `rocm uninstall --dry-run 2>/dev/null` shows
+  no spinner text, and `rocm uninstall --dry-run 2>&1 | cat` shows none either,
+  because stderr is not a terminal. A folder you made a link to another place
+  (`ln -s`) shows as `a link: only the link is removed, what it points to is
+  kept`, and answering `y` leaves the target in place.
 
 ## 12. AIM (Docker) Engine Verification
 

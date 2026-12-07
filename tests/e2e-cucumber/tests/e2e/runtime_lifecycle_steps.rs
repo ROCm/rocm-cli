@@ -1095,6 +1095,30 @@ async fn uninstall_without_yes(world: &mut E2eWorld) {
     record(world, stdout, stderr, rc);
 }
 
+/// Run `rocm runtimes uninstall` under a real terminal, wait for the
+/// confirmation prompt and answer no. The piped runs here never reach the prompt
+/// (no terminal, so the command is refused first: runtime-lifecycle-04).
+#[when("the user is asked to confirm uninstalling that runtime on a real terminal and types no")]
+async fn uninstall_declined_at_a_terminal(world: &mut E2eWorld) {
+    use crate::e2e::tui_driver::{TuiSession, default_timeout};
+    let mut session = TuiSession::spawn(world, &["runtimes", "uninstall", FIRST_KEY])
+        .unwrap_or_else(|e| panic!("failed to run runtimes uninstall at a terminal: {e}"));
+    session
+        .wait_for_screen("Proceed with uninstall? [y/N]:", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the confirmation prompt never appeared: {e}"));
+    session
+        .send("no\r")
+        .unwrap_or_else(|e| panic!("failed to answer the prompt: {e}"));
+    let rc = session
+        .wait_for_exit_code(default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the CLI never exited after the answer: {e}"));
+    world.cli_output = Some(session.screen_text());
+    world.cli_rc = Some(rc);
+    world.tui = Some(session);
+}
+
 #[when("the user dry-runs an uninstall of that runtime")]
 async fn uninstall_dry_run(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
@@ -1813,6 +1837,27 @@ async fn uninstall_refused_without_yes(world: &mut E2eWorld) {
     assert!(
         entry.exists(),
         "registry entry must survive a refused uninstall: {}",
+        entry.display()
+    );
+}
+
+#[then("the runtime uninstall is reported as cancelled")]
+async fn runtime_uninstall_reported_cancelled(world: &mut E2eWorld) {
+    let screen = world.cli_output.clone().unwrap_or_default();
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.trim_end() == "runtime uninstall cancelled"),
+        "expected a `runtime uninstall cancelled` line on its own:\n{screen}"
+    );
+}
+
+#[then("the runtime's registry entry is still there")]
+async fn runtime_registry_entry_still_there(world: &mut E2eWorld) {
+    let entry = registry_dir(world).join(format!("{FIRST_KEY}.json"));
+    assert!(
+        entry.exists(),
+        "a declined uninstall removed the registry entry: {}",
         entry.display()
     );
 }

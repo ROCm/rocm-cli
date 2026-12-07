@@ -852,6 +852,9 @@ rocm logs --search error timeout")]
     /// warning). It also undoes the PATH change the installer made (its marked
     /// shell-profile block, or the user PATH entry it recorded adding on
     /// Windows), unless other programs share the install folder.
+    ///
+    /// The review shows how much space each folder holds, and says that removal
+    /// is permanent before it asks.
     #[command(after_help = crate::uninstall::UNINSTALL_AFTER_HELP)]
     Uninstall {
         /// Do not ask for interactive confirmation. Without it, the command
@@ -860,7 +863,8 @@ rocm logs --search error timeout")]
         /// with exit 1, removing nothing, and ends with a `Try:` line that is
         /// the same command with --yes added. Run it in the same environment:
         /// it repeats the flags, not variables such as HOME set before the
-        /// command.
+        /// command. Answering no removes nothing and exits with code 5, the
+        /// status `rocm fix` also uses when a confirmation is declined.
         #[arg(long)]
         yes: bool,
         /// Show what would be removed without deleting anything.

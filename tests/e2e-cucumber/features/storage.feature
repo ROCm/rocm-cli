@@ -20,3 +20,16 @@ Feature: Storage cleanup
     When the user removes the downloaded files without confirming
     Then the removal is refused and the user is told to confirm explicitly
     And the downloaded file is still there
+
+  # The prompt behind `remove-downloads` is the one `rocm uninstall` and
+  # `runtimes uninstall` ask, and a no ends the same way for all of them. The
+  # decline is shared with `remove-old-installs` through `confirm_removal` in
+  # `apps/rocm/src/storage.rs`, which that command's own removal reaches too; it
+  # has no scenario of its own for the reason given above.
+  @id:storage-remove-downloads-declined-at-a-terminal @requires-os:linux
+  Scenario: storage-02 - Declining the removal of downloaded files tells the caller nothing was removed
+    Given ROCm CLI has a downloaded file on disk
+    When the user is asked to confirm removing the downloaded files on a real terminal and types no
+    Then the user is told nothing was removed
+    And the command ends with the status for a declined confirmation, not the one for success
+    And the downloaded file is still there

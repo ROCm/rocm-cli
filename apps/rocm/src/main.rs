@@ -249,6 +249,15 @@ impl std::fmt::Display for FixExitCode {
 
 impl std::error::Error for FixExitCode {}
 
+/// What a command ends with when its `[y/N]` question was answered no: the
+/// shared declined status, with nothing more printed on stderr. The caller has
+/// already said what was not done (`uninstall cancelled`); a second line saying
+/// the same as an error would repeat it. Returned through `exit_code_for`, so
+/// it must stay in the error chain like any [`FixExitCode`].
+fn declined() -> anyhow::Error {
+    FixExitCode(rocm_core::confirm::DECLINED_EXIT_CODE).into()
+}
+
 /// Marker error carrying a clap usage/parse error's exit code back through
 /// `main()`'s ordinary return path, for the same reason [`FixExitCode`]
 /// exists: `clap::Error::exit()` calls `std::process::exit` mid-stack, which

@@ -172,6 +172,7 @@ Feature: Uninstall
     When the user is asked to confirm an uninstall on a real terminal and types an answer that is neither yes nor no
     Then the user is told the answer was not understood and is treated as no
     And the uninstall is reported as cancelled
+    And the command ends with the status for a declined confirmation, not the one for success
     And the config folder still holds the user's files
 
   @id:uninstall-end-of-input-cancels-on-a-fresh-line @requires-os:linux
@@ -179,6 +180,7 @@ Feature: Uninstall
     Given the config folder holds the user's files
     When the user is asked to confirm an uninstall on a real terminal and ends the input instead of answering
     Then the cancellation is reported on its own line, not on the prompt line
+    And the command ends with the status for a declined confirmation, not the one for success
     And the config folder still holds the user's files
 
   # The other side of uninstall-13: a deliberate no is not an error to explain.
@@ -187,6 +189,7 @@ Feature: Uninstall
     Given the config folder holds the user's files
     When the user is asked to confirm an uninstall on a real terminal and types no
     Then the uninstall is reported as cancelled
+    And the command ends with the status for a declined confirmation, not the one for success
     And the user is not told the answer was misunderstood
     And the config folder still holds the user's files
 
@@ -387,3 +390,32 @@ Feature: Uninstall
     When the user uninstalls
     Then the uninstall succeeds
     And the interpreter uv installed is gone
+
+  # The question is only answerable if the review shows what is being decided
+  # on. The size is the apparent size of the files below each listed folder
+  # (`measure_path`, the walk `rocm storage` uses). One round figure, not the
+  # whole tree's exact byte count, so nothing else in the folder moves it.
+  @id:uninstall-review-shows-what-each-entry-holds @requires-os:linux
+  Scenario: uninstall-29 - The review shows how much space each entry holds
+    Given the config folder holds a file of two mebibytes
+    When the user previews an uninstall
+    Then the review shows the config folder holds 2.0 MiB
+
+  # The sentence is only true because removal deletes: `remove_path` unlinks or
+  # removes recursively and nothing is moved to a trash. The terminal is the
+  # only place a question follows, so this is where the order is checked.
+  @id:uninstall-review-says-removal-is-permanent @requires-os:linux
+  Scenario: uninstall-30 - The user is told removal cannot be undone before being asked
+    Given the config folder holds the user's files
+    When the user is asked to confirm an uninstall on a real terminal and types no
+    Then the review says removal cannot be undone before the question is asked
+    And the config folder still holds the user's files
+
+  # Removal unlinks a link and never follows it (uninstall-01 proves that), so
+  # crediting the link with its target's size would overstate what goes.
+  @id:uninstall-review-shows-a-link-as-a-link @requires-os:linux
+  Scenario: uninstall-31 - A linked cache folder is shown as a link whose target is kept, not as its target's size
+    Given the cache folder is a link to another folder holding the user's files
+    When the user previews an uninstall of only the cache
+    Then the review says only the cache link is removed and what it points to is kept
+    And the folder the link pointed to still holds the user's files
