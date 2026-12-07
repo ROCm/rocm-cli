@@ -964,25 +964,14 @@ mod tests {
     use super::*;
     use crate::test_support::write_test_pip_runtime;
 
-    fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("runtime_registry")
-            .join(format!(
-                "rocm-cli-registry-test-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-registry-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     fn test_runtime_manifest(

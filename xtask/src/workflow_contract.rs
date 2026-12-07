@@ -2058,9 +2058,21 @@ jobs:
             lanes.extend(
                 job_ids(text)
                     .into_iter()
-                    .filter(|job| job_block(text, job).contains("gh workflow run queue-pr-run.yml"))
+                    .filter(|job| {
+                        job_block(text, job).contains("gh workflow run queue-pr-step.yml")
+                    })
                     .map(|job| (job, String::from("the queue"))),
             );
+            // The gate is found by what it dispatches; a gate that stopped
+            // dispatching would otherwise drop out of this check unseen.
+            if workflow == "e2e-selfhosted.yml" {
+                for lane in GFX942_LANES {
+                    assert!(
+                        lanes.iter().any(|(job, _)| job == lane),
+                        "{workflow}: `{lane}` must be found as a lane"
+                    );
+                }
+            }
             // The per-PR workflow's gfx942 lane is decided by
             // `.github/scripts/gfx942-gate.sh`, which also reads a lane that
             // skipped itself on purpose, so it is not in LANE_REPORTS (see
@@ -2676,21 +2688,7 @@ jobs:
 
         let needs: serde_json::Map<String, serde_json::Value> = results
             .iter()
-            .map(|(job, result)| {
-                // "success+skipped": a lane that skipped itself on purpose says
-                // so in its job outputs.
-                let (result, skipped) = result
-                    .split_once('+')
-                    .map_or((*result, ""), |(r, o)| (r, o));
-                let mut outputs = serde_json::Map::new();
-                if !skipped.is_empty() {
-                    outputs.insert("skipped".to_owned(), "true".into());
-                }
-                (
-                    (*job).to_owned(),
-                    serde_json::json!({ "result": result, "outputs": outputs }),
-                )
-            })
+            .map(|(job, result)| ((*job).to_owned(), serde_json::json!({ "result": result })))
             .collect();
         let path = format!(
             "{}:{}",
@@ -2799,16 +2797,6 @@ jobs:
         assert_eq!(
             code, 1,
             "a missing report fails whatever the needs result:\n{log}"
-        );
-
-        // A gate that skipped itself for the nightly window ends green with no
-        // report, and is not missing; the same lane without that output is.
-        let mut self_skipped = all("success");
-        self_skipped[victim_at].1 = "success+skipped";
-        let (code, log, _) = run_report_check(&step, &self_skipped, Some(&without_victim));
-        assert_eq!(
-            code, 0,
-            "a lane that skipped itself on purpose is not missing:\n{log}"
         );
 
         let mut skipped = all("success");
@@ -8924,9 +8912,9 @@ fi
     /// `run: |` body, since the selection lives in `env:`) and pins the id list
     /// exactly, so dropping the env var, narrowing the list or growing it
     /// without updating this test fails here. It also holds the PowerShell
-    /// copy of the list in docs/testing.md equal to the ci.yml one; the
-    /// "19/20/21"-style shorthand in docs/testing.md's prose and in
-    /// tests/e2e-cucumber/README.md is not checked.
+    /// copy of the list in tests/e2e-cucumber/README.md equal to the ci.yml
+    /// one; the "19/20/21"-style shorthand in that README's prose is not
+    /// checked.
     #[test]
     fn ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios() {
         let ci = read_workflow("ci.yml");
@@ -8975,23 +8963,24 @@ fi
             ],
             "the Windows lifecycle lane's env.E2E_ALSO_RUN_IDS must select exactly the \
              hermetic comfyui-01/02/03, serve-33/34/35 and runtime-lifecycle-19/20/21 \
-             scenarios; update this list, docs/testing.md and \
-             tests/e2e-cucumber/README.md together with ci.yml:\n{step}"
+             scenarios; update this list and tests/e2e-cucumber/README.md \
+             together with ci.yml:\n{step}"
         );
 
-        // docs/testing.md shows the same selection as a PowerShell line to run
-        // the lane locally; it must not drift from what CI selects.
-        let testing = std::fs::read_to_string(repo_root().join("docs/testing.md"))
-            .expect("docs/testing.md must be readable")
+        // tests/e2e-cucumber/README.md shows the same selection as a
+        // PowerShell line to run the lane locally; it must not drift from what
+        // CI selects.
+        let readme = std::fs::read_to_string(repo_root().join("tests/e2e-cucumber/README.md"))
+            .expect("tests/e2e-cucumber/README.md must be readable")
             .replace("\r\n", "\n");
-        let documented: Vec<&str> = testing
+        let documented: Vec<&str> = readme
             .lines()
             .filter_map(|line| line.trim().strip_prefix("$env:E2E_ALSO_RUN_IDS = "))
             .collect();
         assert_eq!(
             documented.len(),
             1,
-            "docs/testing.md must show the Windows lane's E2E_ALSO_RUN_IDS once"
+            "tests/e2e-cucumber/README.md must show the Windows lane's E2E_ALSO_RUN_IDS once"
         );
         let documented: Vec<&str> = documented[0]
             .trim_matches('"')
@@ -9000,7 +8989,7 @@ fi
             .collect();
         assert_eq!(
             documented, selected,
-            "docs/testing.md's $env:E2E_ALSO_RUN_IDS line must list exactly the ids \
+            "tests/e2e-cucumber/README.md's $env:E2E_ALSO_RUN_IDS line must list exactly the ids \
              ci.yml's Windows lifecycle lane selects, in the same order"
         );
     }
@@ -12646,12 +12635,17 @@ permissions:
     }
 
     /// The workflows that may run on the queue-report runner.
-    const QUEUE_WORKFLOWS: [&str; 3] = ["nightly-queue.yml", "queue-pr-run.yml", "queue-run.yml"];
+    const QUEUE_WORKFLOWS: [&str; 4] = [
+        "nightly-queue.yml",
+        "queue-pr-run.yml",
+        "queue-pr-step.yml",
+        "queue-run.yml",
+    ];
 
-    /// The workflows that may dispatch `queue-pr-run.yml`, on a GitHub-hosted
+    /// The workflows that may dispatch `queue-pr-step.yml`, on a GitHub-hosted
     /// runner: a pull request's gate job. Naming it is all they may do of the
-    /// queue's; the runner's label and the other two workflows stay refused.
-    const QUEUE_PR_RUN_CALLERS: [&str; 1] = ["e2e-selfhosted.yml"];
+    /// queue's; the runner's label and the other workflows stay refused.
+    const QUEUE_PR_STEP_CALLERS: [&str; 1] = ["e2e-selfhosted.yml"];
 
     #[test]
     fn queue_nightly_publisher_holds_no_credential() {
@@ -12678,6 +12672,25 @@ permissions:
         );
     }
 
+    #[test]
+    fn queue_pr_step_holds_no_credential() {
+        // The step, the branch, the pull request's number and the request id
+        // reach it as inputs, only through `env:` into the publisher; the step
+        // and the caller also name the run in its title.
+        assert_queue_workflow_holds_no_credential(
+            "queue-pr-step.yml",
+            &[
+                "${{inputs.step}}",
+                "${{inputs.caller}}",
+                "${{inputs.branch}}",
+                "${{inputs.pr}}",
+                "${{inputs.request}}",
+                "${{runner.temp}}",
+            ],
+            &["workflow_dispatch:"],
+        );
+    }
+
     /// Anyone who can dispatch names the branch, not only the gate, so the
     /// workflow on main checks it before the publisher sees it: a plain branch
     /// name, which cannot start with a dash and be read as an option.
@@ -12697,9 +12710,78 @@ permissions:
         );
     }
 
+    /// The same for the steps: every input that reaches the publisher is checked
+    /// on main first, each against the shape the queue side takes, and only the
+    /// three steps the queue side has are run.
+    #[test]
+    fn queue_pr_step_checks_its_inputs_before_they_are_published() {
+        let text = read_workflow("queue-pr-step.yml");
+        let script = without_comments(&text);
+        let first_publish = script
+            .find("/opt/queue/bin/queue-publish")
+            .expect("queue-pr-step.yml runs the publisher");
+        for (check, what) in [
+            (
+                "[[ \"${BRANCH}\" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]]",
+                "a plain branch name",
+            ),
+            (
+                "[[ \"${PR}\" =~ ^[1-9][0-9]{0,8}$ ]]",
+                "a pull request's number",
+            ),
+            (
+                "[[ \"${REQUEST}\" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]",
+                "a request id",
+            ),
+        ] {
+            assert!(
+                script.contains(check),
+                "queue-pr-step.yml must accept only {what}: {check}"
+            );
+        }
+        // The branch is checked before any call; the number and the request id
+        // before the calls that pass them.
+        let branch_check = script.find("=~ ^[A-Za-z0-9_]").expect("the branch check");
+        assert!(
+            branch_check < first_publish,
+            "the branch check must come first"
+        );
+        let pr_check = script.find("=~ ^[1-9]").expect("the number check");
+        let pr_use = script.find("--pr \"${PR}\"").expect("the number is passed");
+        assert!(
+            pr_check < pr_use,
+            "the number must be checked before it is passed"
+        );
+        let request_check = script.find("=~ ^[a-z0-9]").expect("the request id check");
+        let request_use = script
+            .find("\"--${STEP}\" \"${REQUEST}\"")
+            .expect("the request id is passed");
+        assert!(
+            request_check < request_use,
+            "the request id must be checked before it is passed"
+        );
+        // A step is one of the queue side's three, checked before `--${STEP}`.
+        for step in ["= start ]", "!= status ]", "!= finish ]"] {
+            let at = script
+                .find(step)
+                .unwrap_or_else(|| panic!("queue-pr-step.yml must compare the step `{step}`"));
+            assert!(at < request_use, "`{step}` must be checked before the call");
+        }
+        assert!(
+            script.contains("--kind pr --detach"),
+            "the start must be a pull request's, detached: the gate does the waiting"
+        );
+        // "Ask again later" is the step's answer, not a failure: the gate reads
+        // pending.txt; every other status stands.
+        assert!(
+            script.contains("if [ \"${rc}\" = 4 ]; then\n            exit 0\n          fi\n          exit \"${rc}\""),
+            "queue-pr-step.yml must end green on 4 alone and keep every other status"
+        );
+    }
+
     /// What the pull request's gate job may and may not do: it holds no queue
-    /// credential, dispatches the workflow as it is on main, and publishes only
-    /// the queue run's release report as the gfx942 one.
+    /// credential, dispatches the step workflow as it is on main, and publishes
+    /// only the queue run's release report as the gfx942 one.
     #[test]
     fn the_pull_request_gate_dispatches_the_workflow_on_main_and_nothing_else() {
         let text = read_workflow("e2e-selfhosted.yml");
@@ -12726,7 +12808,7 @@ permissions:
             "the gate's only permission is `actions: write`"
         );
         // A job whose `if` stays true through a cancellation is not cancelled,
-        // and a superseded gate would poll its queue run for hours.
+        // and a superseded gate would follow its queue run for hours.
         let condition = job_level_if(&uncommented_job_block(&text, "e2e-gpu-queue"));
         assert!(
             !condition.contains("always()"),
@@ -12734,25 +12816,34 @@ permissions:
         );
         assert!(
             gate.contains("if: failure() || cancelled()") && gate.contains("gh run cancel"),
-            "the gate must cancel the queue run it started when it fails or is cancelled"
+            "the gate must cancel the queue step it started when it fails or is cancelled"
+        );
+        // A push's run is never superseded, so its gates go one at a time per
+        // ref, every waiting one kept (`queue: max`: none is cancelled unstarted,
+        // which the report would read as a lane that ran with no report); a pull
+        // request's gate and a dispatch's are each in a group of their own run.
+        assert!(
+            gate.contains(
+                "    concurrency:\n      group: ${{ github.event_name == 'push' && format('e2e-gpu-queue-push-{0}', github.ref) || format('e2e-gpu-queue-run-{0}', github.run_id) }}\n      cancel-in-progress: false\n      queue: max\n"
+            ),
+            "the gate must run one at a time per pushed ref, keeping every waiting one"
         );
         // From main, never from the pull request's own copy of the workflow: the
         // runner runs only the file as it is on main.
         assert!(
-            gate.contains("gh workflow run queue-pr-run.yml --ref main -f \"branch=${HEAD_REF}\""),
-            "the gate must dispatch queue-pr-run.yml on main with the PR's branch"
+            gate.contains(
+                "gh workflow run queue-pr-step.yml --ref main -f \"caller=${caller}\" \"$@\""
+            ),
+            "the gate must dispatch queue-pr-step.yml on main"
         );
-        // The nightly window is a skip, not a failure: only that refusal ends
-        // green, and it says so in an output the report check reads.
         assert!(
-            gate.contains("== nightly:* ]]")
-                && gate.contains("skipped=true")
-                && gate.contains("Re-run this job once the window has passed"),
-            "a nightly-window refusal must end the gate green with a skip note"
+            gate.contains("step -f step=start -f \"branch=${HEAD_REF}\" -f \"pr=${PR_NUMBER}\"")
+                && gate.contains("step -f step=start -f \"branch=${HEAD_REF}\"\n"),
+            "the gate must start the run with the PR's branch, and its number when it has one"
         );
         assert!(
             gate.contains("outputs:\n      skipped: ${{ steps.queue.outputs.skipped }}"),
-            "the gate must expose `skipped` for the missing-report check"
+            "the gate must expose `skipped` for the gfx942 check in gfx942-gate.sh"
         );
         // Only a pull request from this repository: a fork cannot dispatch.
         for needed in [
@@ -12786,18 +12877,19 @@ permissions:
         );
         // The branch name (the PR author's, or the ref a push or dispatch names)
         // reaches the script through the environment, never as text of it, and is
-        // checked before it is used. So does the commit a push or dispatch run was
-        // started for, which the script compares with the branch tip.
-        assert!(
-            gate.contains("HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}"),
-            "the branch name must come through env"
-        );
-        assert!(
-            gate.contains(
-                "STARTED_FOR_SHA: ${{ github.event_name != 'pull_request' && github.sha || '' }}"
-            ),
-            "the commit a push or dispatch run was started for must come through env"
-        );
+        // checked before it is used. So do the commit a push or dispatch run was
+        // started for, which the script compares with the branch tip, and the
+        // pull request's number.
+        for needed in [
+            "HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}",
+            "STARTED_FOR_SHA: ${{ github.event_name != 'pull_request' && github.sha || '' }}",
+            "PR_NUMBER: ${{ github.event.pull_request.number }}",
+        ] {
+            assert!(
+                gate.contains(needed),
+                "the gate must take through env: {needed}"
+            );
+        }
         // Only the first step's script: stop at the next step, whose `with:` block
         // may legitimately hold an expression.
         let script: Vec<&str> = gate
@@ -12811,6 +12903,28 @@ permissions:
             !script.iter().any(|line| line.contains("${{")),
             "no expression may sit inside the gate's script"
         );
+        // The gate's own skips (the switch is off, the branch moved on, the branch
+        // adds the workflow) come before it dispatches anything: no line after the dispatch writes
+        // `skipped=true` or is a bare `exit 0`. That a refusal ends red whatever
+        // its reason is pinned by running the script, in
+        // `queue_gate_script_fails_on_every_refusal_the_nightly_included`.
+        let code: Vec<&str> = script
+            .iter()
+            .map(|line| strip_comment(line))
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
+        let dispatch_at = code
+            .iter()
+            .position(|line| line.contains("gh workflow run queue-pr-step.yml"))
+            .expect("the gate's script dispatches queue-pr-step.yml");
+        let late: Vec<&&str> = code[dispatch_at..]
+            .iter()
+            .filter(|line| line.contains("skipped=true") || line.trim() == "exit 0")
+            .collect();
+        assert!(
+            late.is_empty(),
+            "no `skipped=true` or bare `exit 0` may follow the gate's dispatch: {late:?}"
+        );
         assert!(
             gate.contains("=~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"),
             "the branch name must be checked before it is passed on"
@@ -12820,64 +12934,90 @@ permissions:
             uploaded_report_artifact("e2e-selfhosted.yml", &text, "e2e-gpu-queue"),
             "e2e-gpu-report"
         );
-        // And no other job dispatches or names the queue's workflow.
+        // And no other job dispatches or names the queue's workflows.
         for job in job_ids(&text) {
             if job != "e2e-gpu-queue" {
+                let block = without_comments(job_block(&text, &job));
                 assert!(
-                    !without_comments(job_block(&text, &job)).contains("queue-pr-run"),
-                    "job `{job}` names queue-pr-run.yml: only the gate may"
+                    !block.contains("queue-pr-run") && !block.contains("queue-pr-step"),
+                    "job `{job}` names the queue's pull request workflows: only the gate may"
                 );
             }
         }
     }
 
     /// The queue side's half of the gate's contract, as the gate reads it: the
-    /// first line of `refused.txt` starts with this when the queue refused for
-    /// the nightly's window, and the MI325X lane's release report sits at this
-    /// path of the `queue-pr-run-results` artifact. The queue side is not in this
+    /// MI325X lane's release report sits at this path of the finish step's
+    /// `queue-pr-run-results` artifact. The queue side is not in this
     /// repository: these are the gate's half, shared by the script check, the
     /// mock runs and the doc check below so none can drift alone.
-    const QUEUE_NIGHTLY_REFUSAL: &str = "nightly:";
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
-    /// The lane the queue side ran pull requests on before it moved to mi325x: the
-    /// gate still reads it, so either order of the two deployments works. Only the
-    /// mock runs, which are Unix-only, use it.
-    #[cfg(unix)]
-    const QUEUE_REPORT_PATH_BEFORE_MI325X: &str = "mi300x/release/results/report.json";
+    /// The files the steps leave, one line each: the start's request id, the
+    /// status, and a finish's (or a status's) "ask again later".
+    const QUEUE_STEP_FILES: [&str; 4] = ["refused.txt", "request.txt", "status.txt", "pending.txt"];
 
     /// One run of the gate's script against a mock `gh`: what to answer and what
-    /// the queue run published.
+    /// each step left.
     #[cfg(unix)]
     struct Gate<'a> {
-        /// `queue-pr-run.yml` on main: "present", "absent" (HTTP 404), else an error.
+        /// `queue-pr-step.yml` on main: "present", "absent" (HTTP 404), else an error.
         main: &'a str,
         /// The same file on the pull request's branch: "present" or "absent".
         head: &'a str,
         head_ref: &'a str,
+        /// `PR_NUMBER`: empty for a push or a dispatch.
+        pr_number: &'a str,
         /// `STARTED_FOR_SHA`: empty for a pull request, else the commit a push or
         /// dispatch run was started for; `tip` is what the branch's ref answers
         /// ("error" is a failed call).
         started_for: &'a str,
         tip: &'a str,
+        /// Calls of `gh workflow run` that fail without dispatching anything,
+        /// and then calls that dispatch the step but fail all the same (the
+        /// answer lost on the way back).
+        dispatch_fail: u32,
+        dispatch_lost: u32,
         /// Calls of `gh run list` that fail before one answers.
         list_fail: u32,
-        /// Whether the dispatched run is in the list at all.
+        /// How many calls of `gh run list` after its dispatch a step run is
+        /// not yet in the list.
+        list_lag: u32,
+        /// Whether the dispatched step runs are in the list at all.
         listed: bool,
-        /// Calls of `gh run view --json status` that fail, then that say running.
-        status_fail: u32,
-        status_running: u32,
-        /// Calls of `gh run view --json conclusion` that fail before one answers.
-        conclusion_fail: u32,
+        /// Calls of `gh run view` that fail, in all; then, for each step run,
+        /// how many say it waits for a runner, and then that it is going.
+        view_fail: u32,
+        view_queued: u32,
+        view_running: u32,
+        /// Calls of `gh run view`, in all, by position: `F` fails, `E` says
+        /// completed with no conclusion yet; any other character, or past
+        /// its end, answers as above.
+        view_pattern: &'a str,
+        /// Calls of `gh run download` of a step that left files that fail
+        /// before one answers, from the step run of this count on (1: the start).
+        download_fail: u32,
+        download_fail_from: u32,
+        /// What the start step left, `(path, content)`, and its conclusion.
+        start: Vec<(&'a str, &'a str)>,
+        start_conclusion: &'a str,
+        /// The status steps' answers in order, the last repeated: `running`,
+        /// `ready` or `done` (status.txt), `unanswered` (pending.txt),
+        /// `nothing` (no file, a failed step) or `cancelled` (no file, a step
+        /// that never ran to an end).
+        statuses: Vec<&'a str>,
+        /// The finish steps' answers in order, the last repeated: `finishing`
+        /// or `unanswered` (pending.txt), `nothing`, `cancelled`, or `publish`:
+        /// `results`, with `conclusion`.
+        finishes: Vec<&'a str>,
         conclusion: &'a str,
-        /// What the artifact holds, `(path, content)`; `None` is no artifact.
-        results: Option<Vec<(&'a str, &'a str)>>,
+        results: Vec<(&'a str, &'a str)>,
         /// The repository variable `QUEUE_PR_GATE`.
         switch: &'a str,
-        /// Run the step that cancels the queue run instead of the main one, with
-        /// the files the main step leaves in `RUNNER_TEMP`: whether it got as far
-        /// as dispatching, and the run id it found, if it did.
+        /// Run the step that cancels a step run instead of the main one, with
+        /// the files the main step leaves in `RUNNER_TEMP`: the caller of a step
+        /// it dispatched, and the run id it found, if it did.
         cancel_step: bool,
-        dispatched: bool,
+        caller_file: Option<&'a str>,
         run_id_file: Option<&'a str>,
     }
 
@@ -12888,18 +13028,29 @@ permissions:
                 main: "present",
                 head: "present",
                 head_ref: "ci/some-branch",
+                pr_number: "42",
                 started_for: "",
                 tip: "",
+                dispatch_fail: 0,
+                dispatch_lost: 0,
                 list_fail: 0,
+                list_lag: 0,
                 listed: true,
-                status_fail: 0,
-                status_running: 0,
-                conclusion_fail: 0,
+                view_fail: 0,
+                view_queued: 0,
+                view_running: 0,
+                view_pattern: "",
+                download_fail: 0,
+                download_fail_from: 1,
+                start: vec![("request.txt", "gh-301-1\n")],
+                start_conclusion: "success",
+                statuses: vec!["ready"],
+                finishes: vec!["publish"],
                 conclusion: "success",
-                results: Some(vec![(QUEUE_REPORT_PATH, "{}")]),
+                results: vec![(QUEUE_REPORT_PATH, "{}")],
                 switch: "true",
                 cancel_step: false,
-                dispatched: true,
+                caller_file: None,
                 run_id_file: None,
             }
         }
@@ -12915,6 +13066,11 @@ permissions:
         calls: Vec<String>,
         /// Files copied to `report/`.
         report: Vec<String>,
+        /// At each dispatch and each look, the caller and run id the cancel
+        /// step would find, one line each: `workflow caller=.. id=..`.
+        files: Vec<String>,
+        /// Whether either file is still there when the script ends.
+        left_over: bool,
     }
 
     #[cfg(unix)]
@@ -12922,17 +13078,66 @@ permissions:
         fn calls_starting(&self, prefix: &str) -> usize {
             self.calls.iter().filter(|c| c.starts_with(prefix)).count()
         }
+
+        /// The dispatches of one step, by its input.
+        fn steps(&self, step: &str) -> usize {
+            self.calls
+                .iter()
+                .filter(|c| {
+                    c.starts_with("workflow run queue-pr-step.yml")
+                        && c.contains(&format!(" -f step={step}"))
+                })
+                .count()
+        }
+
+        fn sleeps(&self, secs: u32) -> usize {
+            let call = format!("sleep {secs}");
+            self.calls.iter().filter(|c| **c == call).count()
+        }
     }
 
-    /// Run the gate's first step as `bash -e`, as a `run:` step does, in an empty
-    /// directory with a mock `gh` and a `sleep` that does not sleep.
+    /// `queue-pr-step.yml`'s `run-name`, with each `${{ inputs.X }}` written
+    /// `@X@` for the mock to fill in: the title the gate finds a step by.
+    #[cfg(unix)]
+    fn step_run_name() -> String {
+        let text = read_workflow("queue-pr-step.yml");
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("run-name: "))
+            .expect("queue-pr-step.yml has a run-name");
+        let mut name = line.to_owned();
+        for input in step_inputs() {
+            name = name.replace(&format!("${{{{ inputs.{input} }}}}"), &format!("@{input}@"));
+        }
+        assert!(!name.contains("${{"), "run-name reads only inputs: {name}");
+        name
+    }
+
+    /// The inputs `queue-pr-step.yml` declares, which are the only ones a
+    /// dispatch may set.
+    #[cfg(unix)]
+    fn step_inputs() -> Vec<String> {
+        let text = read_workflow("queue-pr-step.yml");
+        text.lines()
+            .skip_while(|line| *line != "    inputs:")
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with("      "))
+            .filter(|line| indent_of(line) == 6)
+            .map(|line| line.trim().trim_end_matches(':').to_owned())
+            .collect()
+    }
+
+    /// Run one of the gate's steps as `bash -e`, as a `run:` step does, in an
+    /// empty directory with a mock `gh` and a `sleep` that does not sleep. Each
+    /// dispatched step becomes run 300 + its count, listed under its caller among
+    /// other jobs' steps, and leaves the files `Gate` gives it.
     #[cfg(unix)]
     fn run_gate_script(gate: &Gate) -> GateRun {
         let text = read_workflow("e2e-selfhosted.yml");
         let block = job_block(&text, "e2e-gpu-queue");
         let block = if gate.cancel_step {
             block
-                .split_once("      - name: Cancel the queue run")
+                .split_once("      - name: Cancel the queue step")
                 .expect("the gate has a cancel step")
                 .1
         } else {
@@ -12944,45 +13149,52 @@ permissions:
         let bin = dir.path().join("bin");
         let state = dir.path().join("state");
         let work = dir.path().join("work");
-        let results = dir.path().join("results");
-        for d in [&bin, &state, &work] {
+        let fixtures = dir.path().join("fixtures");
+        for d in [&bin, &state, &work, &fixtures] {
             std::fs::create_dir_all(d).expect("make dir");
         }
         std::fs::write(dir.path().join("gate.sh"), script).expect("write script");
-        if gate.dispatched {
-            std::fs::write(dir.path().join("queue-dispatched"), "").expect("write marker");
+        if let Some(caller) = gate.caller_file {
+            std::fs::write(dir.path().join("queue-step-caller"), caller).expect("write caller");
         }
         if let Some(id) = gate.run_id_file {
-            std::fs::write(dir.path().join("queue-run-id"), id).expect("write run id");
+            std::fs::write(dir.path().join("queue-step-run-id"), id).expect("write run id");
         }
         for f in ["output", "summary"] {
             std::fs::write(dir.path().join(f), "").expect("write file");
         }
-        // Titles as the queue run's are: the gate looks for its own `caller`.
-        let own = if gate.listed {
-            r#",{"databaseId":222,"displayTitle":"PR run of b; caller 7-1; at x"}"#
-        } else {
-            ""
+        let plant = |name: &str, files: &[(&str, &str)]| {
+            let root = fixtures.join(name);
+            std::fs::create_dir_all(&root).expect("make fixture");
+            for (path, content) in files {
+                let target = root.join(path);
+                std::fs::create_dir_all(target.parent().expect("a parent")).expect("make dir");
+                std::fs::write(target, content).expect("write fixture");
+            }
         };
+        plant("start", &gate.start);
+        plant("publish", &gate.results);
+        std::fs::write(state.join("statuses"), gate.statuses.join("\n") + "\n")
+            .expect("write statuses");
+        std::fs::write(state.join("finishes"), gate.finishes.join("\n") + "\n")
+            .expect("write finishes");
+        // Other jobs' steps, whose callers are near this job's: the gate must
+        // pick its own by the whole caller.
         std::fs::write(
             state.join("listing.json"),
-            format!(
-                r#"[{{"databaseId":111,"displayTitle":"PR run of a; caller 99-1; at x"}},{{"databaseId":112,"displayTitle":"PR run of c; caller 17-1; at x"}},{{"databaseId":113,"displayTitle":"PR run of d; caller 7-10; at x"}}{own}]"#
-            ),
+            r#"[{"databaseId":111,"displayTitle":"Pull request step status (caller 99-1-1; branch a)"},{"databaseId":112,"displayTitle":"Pull request step start (caller 7-1-100; branch c)"},{"databaseId":113,"displayTitle":"Pull request step start (caller 7-10-1; branch d)"},{"databaseId":114,"displayTitle":"Pull request step start (caller 17-1-1; branch e)"}]"#,
         )
         .expect("write listing");
-        if let Some(files) = &gate.results {
-            std::fs::create_dir_all(&results).expect("make results");
-            for (path, content) in files {
-                let target = results.join(path);
-                std::fs::create_dir_all(target.parent().expect("a parent")).expect("make dir");
-                std::fs::write(target, content).expect("write result");
-            }
-        }
         // `bump KEY` counts the calls of one kind; the answers below follow it.
         let gh = r#"#!/bin/sh
 echo "$*" >> "$STATE/calls"
+# What the cancel step would find right now, at each dispatch and each look.
+case "$1 $2" in
+  "workflow run" | "run view")
+    echo "$1 caller=$(cat "$RUNNER_TEMP/queue-step-caller" 2>/dev/null) id=$(cat "$RUNNER_TEMP/queue-step-run-id" 2>/dev/null)" >> "$STATE/files" ;;
+esac
 bump() { n=$(cat "$STATE/$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/$1"; echo "$n"; }
+answer() { sed -n "$2p" "$STATE/$1" | grep . || tail -n 1 "$STATE/$1"; }
 case "$1" in
 api)
   case "$2" in
@@ -12991,34 +13203,97 @@ api)
       echo "$TIP" ;;
     *"?ref=main")
       case "$MAIN" in
-        present) echo queue-pr-run.yml ;;
+        present) echo queue-pr-step.yml ;;
         absent) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
         *) echo "HTTP 502: bad gateway" >&2; exit 1 ;;
       esac ;;
     *)
-      if [ "$HEAD" = present ]; then echo queue-pr-run.yml; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
+      if [ "$HEAD" = present ]; then echo queue-pr-step.yml; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
   esac ;;
-workflow) exit 0 ;;
+workflow)
+  n=$(bump dispatch-calls)
+  if [ "$n" -le "$DISPATCH_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
+  caller=""; step=""; branch=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      caller=*) caller="${1#caller=}" ;;
+      step=*) step="${1#step=}" ;;
+      branch=*) branch="${1#branch=}" ;;
+    esac
+    # An input queue-pr-step.yml does not declare is refused, as GitHub does.
+    case "$1" in
+      *=*) case " $INPUTS " in *" ${1%%=*} "*) ;; *) echo "HTTP 422: unexpected input ${1%%=*}" >&2; exit 1 ;; esac ;;
+    esac
+    shift
+  done
+  # The run's title as queue-pr-step.yml's run-name renders it.
+  title=$(printf '%s' "$RUN_NAME" | sed -e "s|@step@|$step|g" -e "s|@caller@|$caller|g" -e "s|@branch@|$branch|g")
+  id=$((300 + $(bump dispatch)))
+  run="$STATE/runs/$id"
+  mkdir -p "$run/files"
+  conclusion=success
+  case "$step" in
+    start) cp -R "$FIXTURES/start/." "$run/files"; conclusion="$START_CONCLUSION" ;;
+    status)
+      a=$(answer statuses "$(bump status-steps)")
+      case "$a" in
+        running | ready | done) echo "$a" > "$run/files/status.txt" ;;
+        unanswered) echo "unanswered: the submit service answered 502" > "$run/files/pending.txt" ;;
+        cancelled) conclusion=cancelled ;;
+        *) conclusion=failure ;;
+      esac ;;
+    finish)
+      a=$(answer finishes "$(bump finish-steps)")
+      case "$a" in
+        finishing) echo "finishing: it is being finished" > "$run/files/pending.txt" ;;
+        unanswered) echo "unanswered: the submit service could not be reached" > "$run/files/pending.txt" ;;
+        publish) cp -R "$FIXTURES/publish/." "$run/files"; conclusion="$CONCLUSION" ;;
+        cancelled) conclusion=cancelled ;;
+        *) conclusion=failure ;;
+      esac ;;
+  esac
+  echo "$conclusion" > "$run/conclusion"
+  if [ "$LISTED" = true ]; then
+    seen=$(cat "$STATE/list" 2>/dev/null || echo 0)
+    # Listed after the neighbours, whose callers share a prefix with this
+    # job's: only the whole caller may pick this run out.
+    jq -c --argjson id "$id" --arg t "$title" \
+      --argjson at "$((seen + LIST_LAG + 1))" \
+      '. + [{databaseId: $id, displayTitle: $t, visibleAt: $at}]' "$STATE/listing.json" > "$STATE/listing.next"
+    mv "$STATE/listing.next" "$STATE/listing.json"
+  fi
+  if [ "$n" -le $((DISPATCH_FAIL + DISPATCH_LOST)) ]; then echo "HTTP 502" >&2; exit 1; fi ;;
 run)
   case "$2" in
     list)
+      if [ "$3 $4" != "--workflow queue-pr-step.yml" ]; then echo "listed another workflow: $3 $4" >&2; exit 1; fi
       n=$(bump list)
       if [ "$n" -le "$LIST_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
-      cat "$STATE/listing.json" ;;
+      jq -c --argjson n "$n" 'map(select((.visibleAt // 0) <= $n) | del(.visibleAt))' "$STATE/listing.json" ;;
     view)
-      case "$5" in
-        status)
-          n=$(bump status)
-          if [ "$n" -le "$STATUS_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
-          if [ "$n" -le $((STATUS_FAIL + STATUS_RUNNING)) ]; then s=in_progress; else s=completed; fi
-          printf '{"status":"%s"}' "$s" | jq -r "$7" ;;
-        conclusion)
-          n=$(bump conclusion)
-          if [ "$n" -le "$CONCLUSION_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
-          printf '{"conclusion":"%s"}' "$CONCLUSION" | jq -r "$7" ;;
-      esac ;;
+      n=$(bump view)
+      if [ "$n" -le "$VIEW_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
+      p=$(printf '%s' "$VIEW_PATTERN" | cut -c"$n")
+      if [ "$p" = F ]; then echo "HTTP 502" >&2; exit 1; fi
+      if [ "$p" = E ]; then printf '{"status":"completed","conclusion":""}' | jq -r "$7"; exit 0; fi
+      m=$(bump "view-$3")
+      if [ "$m" -le "$VIEW_QUEUED" ]; then
+        printf '{"status":"queued","conclusion":""}' | jq -r "$7"
+      elif [ "$m" -le $((VIEW_QUEUED + VIEW_RUNNING)) ]; then
+        printf '{"status":"in_progress","conclusion":""}' | jq -r "$7"
+      else
+        printf '{"status":"completed","conclusion":"%s"}' "$(cat "$STATE/runs/$3/conclusion")" | jq -r "$7"
+      fi ;;
     download)
-      if [ -d "$RESULTS" ]; then cp -R "$RESULTS/." "$7"; else echo "no artifact" >&2; exit 1; fi ;;
+      if [ "$4 $5" != "--name queue-pr-run-results" ]; then echo "downloaded another artifact: $4 $5" >&2; exit 1; fi
+      if [ "$3" -ge $((300 + DOWNLOAD_FAIL_FROM)) ] && [ -n "$(ls -A "$STATE/runs/$3/files" 2>/dev/null)" ] && [ "$(bump download-fail)" -le "$DOWNLOAD_FAIL" ]; then
+        echo "HTTP 502" >&2; exit 1
+      fi
+      if [ -n "$(ls -A "$STATE/runs/$3/files" 2>/dev/null)" ]; then
+        cp -R "$STATE/runs/$3/files/." "$7"
+      else
+        echo "no artifact" >&2; exit 1
+      fi ;;
   esac ;;
 esac
 "#;
@@ -13034,22 +13309,33 @@ esac
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let out = std::process::Command::new("bash")
+        let mut child = std::process::Command::new("bash")
             .arg("-e")
             .arg(dir.path().join("gate.sh"))
             .current_dir(&work)
             .env("PATH", path)
             .env("STATE", &state)
+            .env("FIXTURES", &fixtures)
             .env("MAIN", gate.main)
             .env("HEAD", gate.head)
+            .env("DISPATCH_FAIL", gate.dispatch_fail.to_string())
+            .env("DISPATCH_LOST", gate.dispatch_lost.to_string())
             .env("LIST_FAIL", gate.list_fail.to_string())
-            .env("STATUS_FAIL", gate.status_fail.to_string())
-            .env("STATUS_RUNNING", gate.status_running.to_string())
-            .env("CONCLUSION_FAIL", gate.conclusion_fail.to_string())
+            .env("LIST_LAG", gate.list_lag.to_string())
+            .env("RUN_NAME", step_run_name())
+            .env("INPUTS", step_inputs().join(" "))
+            .env("VIEW_PATTERN", gate.view_pattern)
+            .env("DOWNLOAD_FAIL", gate.download_fail.to_string())
+            .env("DOWNLOAD_FAIL_FROM", gate.download_fail_from.to_string())
+            .env("LISTED", if gate.listed { "true" } else { "false" })
+            .env("VIEW_FAIL", gate.view_fail.to_string())
+            .env("VIEW_QUEUED", gate.view_queued.to_string())
+            .env("VIEW_RUNNING", gate.view_running.to_string())
+            .env("START_CONCLUSION", gate.start_conclusion)
             .env("CONCLUSION", gate.conclusion)
-            .env("RESULTS", &results)
             .env("GH_REPO", "owner/repo")
             .env("HEAD_REF", gate.head_ref)
+            .env("PR_NUMBER", gate.pr_number)
             .env("STARTED_FOR_SHA", gate.started_for)
             .env("TIP", gate.tip)
             .env("QUEUE_PR_GATE", gate.switch)
@@ -13058,8 +13344,27 @@ esac
             .env("GITHUB_OUTPUT", dir.path().join("output"))
             .env("GITHUB_STEP_SUMMARY", dir.path().join("summary"))
             .env("RUNNER_TEMP", dir.path())
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .expect("running the gate script");
+        // A gate that loops forever must fail this test, not hold `cargo test`:
+        // every mock run ends in well under a minute.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_mins(2);
+        let out = loop {
+            if child.try_wait().expect("polling the gate script").is_some() {
+                break child.wait_with_output().expect("reading the gate script");
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let partial = child.wait_with_output().expect("reading the gate script");
+                panic!(
+                    "the gate script did not end within 120 s:\n{}",
+                    String::from_utf8_lossy(&partial.stdout)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
         let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
         log.push_str(&String::from_utf8_lossy(&out.stderr));
         let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_default();
@@ -13084,6 +13389,12 @@ esac
                 .map(str::to_owned)
                 .collect(),
             report,
+            files: read(state.join("files"))
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            left_over: dir.path().join("queue-step-caller").exists()
+                || dir.path().join("queue-step-run-id").exists(),
         }
     }
 
@@ -13112,82 +13423,91 @@ esac
             return;
         }
         let run = run_gate_script(&Gate {
-            results: Some(vec![
+            results: vec![
                 (QUEUE_REPORT_PATH, "{}"),
                 ("mi325x/release/results/platform.json", "{}"),
                 // Another lane's and another channel's files are not this job's.
                 ("w7900/release/results/report.json", "{}"),
                 ("mi325x/nightly/results/report.json", "{}"),
-            ]),
+            ],
             ..Gate::default()
         });
         assert_eq!(run.code, 0, "{}", run.log);
         assert_eq!(run.report, ["platform.json", "report.json"], "{}", run.log);
         assert!(!run.output.contains("skipped"), "{}", run.output);
-        // Dispatched from main with the branch and this job's caller, and the run
-        // watched is the one whose title carries that caller: not a neighbour's.
+        // Three steps, each dispatched from main with a caller of its own: the
+        // start with the branch and the pull request's number, then the status
+        // and the finish with the request id the start left.
+        for (n, call) in [
+            "-f step=start -f branch=ci/some-branch -f pr=42",
+            "-f step=status -f request=gh-301-1",
+            "-f step=finish -f request=gh-301-1",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let expected = format!(
+                "workflow run queue-pr-step.yml --ref main -f caller=7-1-{} {call}",
+                n + 1
+            );
+            assert!(run.calls.contains(&expected), "{expected}: {:?}", run.calls);
+        }
+        assert_eq!(run.calls_starting("workflow run"), 3, "{:?}", run.calls);
+        // A status look waits its interval first; the finish is asked at once.
+        assert_eq!(run.sleeps(300), 1, "{:?}", run.calls);
+        assert_eq!(run.sleeps(120), 0, "{:?}", run.calls);
+        // The runs followed are this job's own, by the whole caller: never a
+        // neighbour's whose caller shares a prefix.
+        for id in [301, 302, 303] {
+            assert!(
+                run.calls
+                    .iter()
+                    .any(|c| c.starts_with(&format!("run view {id} "))),
+                "{id}: {:?}",
+                run.calls
+            );
+        }
+        for id in [111, 112, 113, 114] {
+            assert!(
+                !run.calls.iter().any(|c| c.contains(&format!(" {id} "))),
+                "{id}: {:?}",
+                run.calls
+            );
+        }
+        assert!(
+            run.calls.iter().any(|c| c.starts_with("run download 303 ")),
+            "{:?}",
+            run.calls
+        );
+        assert!(run.summary.contains("`gh-301-1`"), "{}", run.summary);
+        assert!(
+            run.summary
+                .contains("Finish: https://github.com/owner/repo/actions/runs/303"),
+            "{}",
+            run.summary
+        );
+    }
+
+    /// A push or a dispatch has no pull request number: its start carries none,
+    /// so the queue side supersedes nothing for it.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_starts_without_a_number_when_there_is_none() {
+        if !jq_available() {
+            return;
+        }
+        let run = run_gate_script(&Gate {
+            pr_number: "",
+            ..Gate::default()
+        });
+        assert_eq!(run.code, 0, "{}", run.log);
         assert!(
             run.calls.contains(
-                &"workflow run queue-pr-run.yml --ref main -f branch=ci/some-branch -f caller=7-1"
+                &"workflow run queue-pr-step.yml --ref main -f caller=7-1-1 -f step=start -f branch=ci/some-branch"
                     .to_owned()
             ),
             "{:?}",
             run.calls
-        );
-        assert!(
-            run.calls.iter().any(|c| c.starts_with("run view 222 ")),
-            "{:?}",
-            run.calls
-        );
-        assert!(
-            !run.calls.iter().any(|c| c.starts_with("run view 111")),
-            "{:?}",
-            run.calls
-        );
-        assert!(
-            run.calls.iter().any(|c| c.starts_with("run download 222 ")),
-            "{:?}",
-            run.calls
-        );
-    }
-
-    /// The queue side and this workflow are deployed apart: while the queue still
-    /// runs pull requests on mi300x, the gate takes that lane's report, and it
-    /// prefers mi325x's when both are there.
-    #[test]
-    #[cfg(unix)]
-    fn queue_gate_script_reads_the_mi300x_lane_until_the_queue_side_moves() {
-        if !jq_available() {
-            return;
-        }
-        let before = run_gate_script(&Gate {
-            results: Some(vec![
-                (QUEUE_REPORT_PATH_BEFORE_MI325X, "{}"),
-                ("mi300x/release/results/platform.json", "{}"),
-            ]),
-            ..Gate::default()
-        });
-        assert_eq!(before.code, 0, "{}", before.log);
-        assert_eq!(
-            before.report,
-            ["platform.json", "report.json"],
-            "{}",
-            before.log
-        );
-        let both = run_gate_script(&Gate {
-            results: Some(vec![
-                (QUEUE_REPORT_PATH_BEFORE_MI325X, "{}"),
-                (QUEUE_REPORT_PATH, "{}"),
-                ("mi325x/release/results/platform.json", "{}"),
-            ]),
-            ..Gate::default()
-        });
-        assert_eq!(both.code, 0, "{}", both.log);
-        assert_eq!(
-            both.report,
-            ["platform.json", "report.json"],
-            "{}",
-            both.log
         );
     }
 
@@ -13206,70 +13526,491 @@ esac
         assert_eq!(failed.report, ["report.json"], "{}", failed.log);
         // A run with no MI325X release report is red, whatever else it published.
         let none = run_gate_script(&Gate {
-            results: Some(vec![("w7900/release/results/report.json", "{}")]),
+            results: vec![("w7900/release/results/report.json", "{}")],
             ..Gate::default()
         });
         assert_eq!(none.code, 1, "{}", none.log);
         assert!(none.report.is_empty());
         assert!(
-            none.log
-                .contains("left no MI325X (or, until the queue side moves, MI300X) release report"),
+            none.log.contains("left no MI325X release report"),
             "{}",
             none.log
         );
-        // So is a run that published no artifact at all, even a cancelled one.
-        let gone = run_gate_script(&Gate {
-            results: None,
-            conclusion: "cancelled",
+        // A start that left no request id is red, and nothing is followed.
+        let lost = run_gate_script(&Gate {
+            start: vec![],
+            start_conclusion: "failure",
             ..Gate::default()
         });
-        assert_eq!(gone.code, 1, "{}", gone.log);
-        assert!(gone.log.contains("it cancelled"), "{}", gone.log);
-        assert!(!gone.output.contains("skipped"), "{}", gone.output);
+        assert_eq!(lost.code, 1, "{}", lost.log);
+        assert!(
+            lost.log.contains("left no request id (it failure)"),
+            "{}",
+            lost.log
+        );
+        assert!(!lost.output.contains("skipped"), "{}", lost.output);
+        assert_eq!(lost.calls_starting("workflow run"), 1, "{:?}", lost.calls);
+        // A request id of another shape is not passed on.
+        let odd = run_gate_script(&Gate {
+            start: vec![("request.txt", "-x; rm\n")],
+            ..Gate::default()
+        });
+        assert_eq!(odd.code, 1, "{}", odd.log);
+        assert_eq!(odd.calls_starting("workflow run"), 1, "{:?}", odd.calls);
     }
 
     #[test]
     #[cfg(unix)]
-    fn queue_gate_script_skips_only_for_the_nightly_window() {
+    fn queue_gate_script_fails_on_every_refusal_the_nightly_included() {
         if !jq_available() {
             return;
         }
-        let nightly = format!("{QUEUE_NIGHTLY_REFUSAL} the nightly's GPUs are reserved\n");
-        let window = run_gate_script(&Gate {
-            conclusion: "failure",
-            results: Some(vec![("refused.txt", nightly.as_str())]),
+        // A refusal naming the nightly is red, with the queue's reason, like any
+        // other: the queue side refused that way for the nightly's hours before it
+        // dropped its window, and the gate used to end green on it.
+        let nightly = run_gate_script(&Gate {
+            start_conclusion: "failure",
+            start: vec![("refused.txt", "nightly: the nightly's GPUs are reserved\n")],
             ..Gate::default()
         });
-        assert_eq!(window.code, 0, "{}", window.log);
-        assert!(window.output.contains("skipped=true"), "{}", window.output);
+        assert_eq!(nightly.code, 1, "{}", nightly.log);
+        assert!(!nightly.output.contains("skipped"), "{}", nightly.output);
         assert!(
-            window.summary.contains("window has passed"),
+            nightly
+                .summary
+                .contains("nightly: the nightly's GPUs are reserved"),
             "{}",
-            window.summary
+            nightly.summary
         );
-        assert!(window.report.is_empty());
-        // Any other refusal stays red, with the queue's reason, and is no skip.
-        // Only the first line counts: `nightly:` later in the file is not a window.
+        assert!(nightly.report.is_empty());
+        assert_eq!(nightly.calls_starting("workflow run"), 1);
+        // Every other refusal reason is red too, whatever a later line says.
         let capacity = run_gate_script(&Gate {
-            conclusion: "failure",
-            results: Some(vec![(
+            start_conclusion: "failure",
+            start: vec![(
                 "refused.txt",
-                "capacity: too many runs\nnightly: not this line\n",
-            )]),
+                "busy: 3 pull request runs are going\nnot this line\n",
+            )],
             ..Gate::default()
         });
         assert_eq!(capacity.code, 1, "{}", capacity.log);
         assert!(!capacity.output.contains("skipped"), "{}", capacity.output);
         assert!(
-            capacity.log.contains("capacity: too many runs"),
+            capacity.log.contains("busy: 3 pull request runs are going"),
             "{}",
             capacity.log
         );
         assert!(
-            capacity.summary.contains("capacity: too many runs"),
+            capacity
+                .summary
+                .contains("busy: 3 pull request runs are going"),
             "{}",
             capacity.summary
         );
+        // Only the first line is the reason: the gate shows nothing after it.
+        assert!(
+            !capacity.log.contains("not this line") && !capacity.summary.contains("not this line"),
+            "{}\n{}",
+            capacity.log,
+            capacity.summary
+        );
+        assert_eq!(capacity.calls_starting("workflow run"), 1);
+        // A reason the gate names nowhere is red the same way: no reason is a skip.
+        let unnamed = run_gate_script(&Gate {
+            start_conclusion: "failure",
+            start: vec![("refused.txt", "maintenance: back at 06:00\n")],
+            ..Gate::default()
+        });
+        assert_eq!(unnamed.code, 1, "{}", unnamed.log);
+        assert!(!unnamed.output.contains("skipped"), "{}", unnamed.output);
+        assert!(
+            unnamed.summary.contains("maintenance: back at 06:00"),
+            "{}",
+            unnamed.summary
+        );
+    }
+
+    /// A look that gets no answer is asked again at the next interval; only six
+    /// in a row end the job, and a status that says the run is going resets that.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_looks_again_until_the_run_is_ready() {
+        if !jq_available() {
+            return;
+        }
+        let run = run_gate_script(&Gate {
+            statuses: vec![
+                "running",
+                "unanswered",
+                "cancelled",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "running",
+                "unanswered",
+                "done",
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(run.code, 0, "{}", run.log);
+        assert_eq!(run.steps("status"), 9, "{:?}", run.calls);
+        assert_eq!(run.sleeps(300), 9, "{:?}", run.calls);
+        assert_eq!(run.steps("finish"), 1, "{:?}", run.calls);
+        // Six in a row: red, and no finish is asked for.
+        let silent = run_gate_script(&Gate {
+            statuses: vec!["running", "unanswered", "cancelled"],
+            ..Gate::default()
+        });
+        assert_eq!(silent.code, 1, "{}", silent.log);
+        assert_eq!(silent.steps("status"), 7, "{:?}", silent.calls);
+        assert_eq!(silent.steps("finish"), 0, "{:?}", silent.calls);
+        assert!(
+            silent
+                .log
+                .contains("no status for gh-301-1 6 times in a row"),
+            "{}",
+            silent.log
+        );
+    }
+
+    /// A status step that failed and left no answer is the queue side's final
+    /// word that it cannot follow the run: asked once more, in case the step's
+    /// runner was lost, then red at once rather than after six looks.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_stops_when_the_queue_cannot_follow_the_run() {
+        if !jq_available() {
+            return;
+        }
+        let lost = run_gate_script(&Gate {
+            statuses: vec!["running", "nothing"],
+            ..Gate::default()
+        });
+        assert_eq!(lost.code, 1, "{}", lost.log);
+        assert_eq!(lost.steps("status"), 3, "{:?}", lost.calls);
+        assert_eq!(lost.steps("finish"), 0, "{:?}", lost.calls);
+        assert!(
+            lost.log
+                .contains("cannot follow gh-301-1: its status step failed 2 times in a row"),
+            "{}",
+            lost.log
+        );
+        // One failure between answers is asked again, not counted on.
+        let once = run_gate_script(&Gate {
+            statuses: vec!["nothing", "running", "nothing", "ready"],
+            ..Gate::default()
+        });
+        assert_eq!(once.code, 0, "{}", once.log);
+        assert_eq!(once.steps("status"), 4, "{:?}", once.calls);
+    }
+
+    /// A finish that is not done yet is asked again every 2 min, for as long
+    /// as the queue side says it is finishing; six without an answer end the
+    /// job, and one that failed and left nothing twice is the run's own end.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_asks_for_the_finish_until_it_is_published() {
+        if !jq_available() {
+            return;
+        }
+        let run = run_gate_script(&Gate {
+            finishes: vec![
+                "finishing",
+                "unanswered",
+                "cancelled",
+                "finishing",
+                "finishing",
+                "nothing",
+                "finishing",
+                "finishing",
+                "finishing",
+                "publish",
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(run.code, 0, "{}", run.log);
+        assert_eq!(run.steps("finish"), 10, "{:?}", run.calls);
+        assert_eq!(run.sleeps(120), 9, "{:?}", run.calls);
+        assert_eq!(run.report, ["report.json"], "{}", run.log);
+        let silent = run_gate_script(&Gate {
+            finishes: vec!["finishing", "unanswered", "cancelled"],
+            ..Gate::default()
+        });
+        assert_eq!(silent.code, 1, "{}", silent.log);
+        assert_eq!(silent.steps("finish"), 7, "{:?}", silent.calls);
+        assert!(
+            silent
+                .log
+                .contains("did not finish gh-301-1: no answer 6 times in a row"),
+            "{}",
+            silent.log
+        );
+        assert!(silent.report.is_empty());
+        // The run finished with nothing to publish: red after a second ask,
+        // saying so, not after six.
+        let empty = run_gate_script(&Gate {
+            finishes: vec!["nothing"],
+            ..Gate::default()
+        });
+        assert_eq!(empty.code, 1, "{}", empty.log);
+        assert_eq!(empty.steps("finish"), 2, "{:?}", empty.calls);
+        assert_eq!(empty.sleeps(120), 1, "{:?}", empty.calls);
+        assert!(
+            empty
+                .log
+                .contains("finish of gh-301-1 failed 2 times and published nothing"),
+            "{}",
+            empty.log
+        );
+    }
+
+    /// A dispatch that fails is sent again, after the step has been looked for
+    /// as long as a dispatched one is given to appear; one whose answer was
+    /// lost after it reached GitHub is found, even when the list is slow to
+    /// show it, and never sent twice, since a second start is a second run.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_sends_a_failed_dispatch_again_only_once_it_is_not_listed() {
+        if !jq_available() {
+            return;
+        }
+        let failed = run_gate_script(&Gate {
+            dispatch_fail: 2,
+            ..Gate::default()
+        });
+        assert_eq!(failed.code, 0, "{}", failed.log);
+        assert_eq!(failed.steps("start"), 3, "{:?}", failed.calls);
+        assert_eq!(failed.sleeps(5), 72, "{:?}", failed.calls);
+        let lost = run_gate_script(&Gate {
+            dispatch_lost: 1,
+            list_lag: 10,
+            ..Gate::default()
+        });
+        assert_eq!(lost.code, 0, "{}", lost.log);
+        assert_eq!(lost.steps("start"), 1, "{:?}", lost.calls);
+        assert!(
+            lost.calls.iter().any(|c| c.starts_with("run view 301 ")),
+            "{:?}",
+            lost.calls
+        );
+        // Lost, and one lookup failing too: still found, still one start.
+        let lost_and_failed = run_gate_script(&Gate {
+            dispatch_lost: 1,
+            list_lag: 3,
+            list_fail: 1,
+            ..Gate::default()
+        });
+        assert_eq!(lost_and_failed.code, 0, "{}", lost_and_failed.log);
+        assert_eq!(
+            lost_and_failed.steps("start"),
+            1,
+            "{:?}",
+            lost_and_failed.calls
+        );
+        let never = run_gate_script(&Gate {
+            dispatch_fail: 99,
+            ..Gate::default()
+        });
+        assert_eq!(never.code, 1, "{}", never.log);
+        assert_eq!(never.steps("start"), 5, "{:?}", never.calls);
+        assert!(
+            never
+                .log
+                .contains("could not dispatch the queue step: 5 attempts failed"),
+            "{}",
+            never.log
+        );
+    }
+
+    /// A step that ended green uploaded its files, so a failed download of it
+    /// is asked again before it is read as none: a start's lost request id
+    /// would leave its run with nobody following it.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_asks_again_for_a_green_steps_files() {
+        if !jq_available() {
+            return;
+        }
+        let late = run_gate_script(&Gate {
+            download_fail: 4,
+            ..Gate::default()
+        });
+        assert_eq!(late.code, 0, "{}", late.log);
+        assert_eq!(
+            late.calls_starting("run download 301 "),
+            5,
+            "{:?}",
+            late.calls
+        );
+        let lost = run_gate_script(&Gate {
+            download_fail: 5,
+            ..Gate::default()
+        });
+        assert_eq!(lost.code, 1, "{}", lost.log);
+        assert!(lost.log.contains("left no request id"), "{}", lost.log);
+        // A green status step's files are asked for 5 times too, not read as no
+        // answer after 2: its first look must not count as unanswered.
+        let status = run_gate_script(&Gate {
+            start: vec![("request.txt", "gh-301-1\n")],
+            statuses: vec!["ready"],
+            download_fail_from: 2,
+            download_fail: 4,
+            ..Gate::default()
+        });
+        assert_eq!(status.code, 0, "{}", status.log);
+        assert_eq!(
+            status.calls_starting("run download 302 "),
+            5,
+            "{:?}",
+            status.calls
+        );
+        assert!(!status.log.contains("got no answer"), "{}", status.log);
+        // A refused start failed, and its refused.txt is the reason the gate
+        // shows: it is asked for as often as a green step's files.
+        let refused = run_gate_script(&Gate {
+            start_conclusion: "failure",
+            start: vec![("refused.txt", "busy: 3 pull request runs are going\n")],
+            download_fail: 4,
+            ..Gate::default()
+        });
+        assert_eq!(refused.code, 1, "{}", refused.log);
+        assert!(
+            refused
+                .summary
+                .contains("busy: 3 pull request runs are going"),
+            "{}",
+            refused.summary
+        );
+    }
+
+    /// A step that waits for a runner past 40 min (80 polls), longer than
+    /// another job's start may hold one, ends the job, saying so, rather than
+    /// at the job's own timeout.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_gives_up_on_a_step_no_runner_takes() {
+        if !jq_available() {
+            return;
+        }
+        let late = run_gate_script(&Gate {
+            view_queued: 79,
+            ..Gate::default()
+        });
+        assert_eq!(late.code, 0, "{}", late.log);
+        let never = run_gate_script(&Gate {
+            view_queued: 80,
+            ..Gate::default()
+        });
+        assert_eq!(never.code, 1, "{}", never.log);
+        assert!(
+            never
+                .log
+                .contains("waited 40 min for one of the queue's runners"),
+            "{}",
+            never.log
+        );
+        assert_eq!(never.steps("status"), 0, "{:?}", never.calls);
+    }
+
+    /// `queue-pr-step.yml`'s own script, run against a stand-in for the queue
+    /// side's publish command: the arguments each step passes, the inputs it
+    /// refuses before calling, and the exit status it keeps.
+    #[test]
+    #[cfg(unix)]
+    fn queue_pr_step_script_passes_checked_inputs_and_keeps_the_status() {
+        // Each input reaches the script under its own name, and only through env.
+        assert_eq!(
+            yaml_block("queue-pr-step.yml", "        env:"),
+            "        env:\n\
+             \x20         STEP: ${{ inputs.step }}\n\
+             \x20         BRANCH: ${{ inputs.branch }}\n\
+             \x20         PR: ${{ inputs.pr }}\n\
+             \x20         REQUEST: ${{ inputs.request }}\n"
+        );
+        let text = read_workflow("queue-pr-step.yml");
+        let block = job_block(&text, "run");
+        let script = dedent(&run_block(block).expect("the step has a `run: |` block"))
+            .expect("the step's script is not empty");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let publisher = dir.path().join("queue-publish");
+        assert!(
+            script.contains("/opt/queue/bin/queue-publish"),
+            "the step calls the queue side's publish command"
+        );
+        let script = script.replace(
+            "/opt/queue/bin/queue-publish",
+            &publisher.display().to_string(),
+        );
+        std::fs::write(dir.path().join("step.sh"), script).expect("write script");
+        rocm_core::fake_executable::write_fake_executable(
+            &publisher,
+            "#!/bin/sh\necho \"$*\" >> \"$CALLS\"\nexit \"$RC\"\n",
+        )
+        .expect("plant publisher");
+        let run = |step: &str, branch: &str, pr: &str, request: &str, rc: i32| {
+            let calls = dir.path().join("calls");
+            let _ = std::fs::remove_file(&calls);
+            let out = std::process::Command::new("bash")
+                .arg("-e")
+                .arg(dir.path().join("step.sh"))
+                .env("CALLS", &calls)
+                .env("RC", rc.to_string())
+                .env("RUNNER_TEMP", "/rt")
+                .env("STEP", step)
+                .env("BRANCH", branch)
+                .env("PR", pr)
+                .env("REQUEST", request)
+                .output()
+                .expect("running the step script");
+            (
+                out.status.code().expect("an exit code"),
+                std::fs::read_to_string(&calls).unwrap_or_default(),
+            )
+        };
+        assert_eq!(
+            run("start", "ci/x", "", "", 0),
+            (
+                0,
+                "--out /rt/results --start ci/x --kind pr --detach\n".to_owned()
+            )
+        );
+        assert_eq!(
+            run("start", "ci/x", "42", "", 3),
+            (
+                3,
+                "--out /rt/results --start ci/x --kind pr --detach --pr 42\n".to_owned()
+            )
+        );
+        assert_eq!(
+            run("status", "", "", "gh-1-1", 0),
+            (0, "--out /rt/results --status gh-1-1\n".to_owned())
+        );
+        // "Ask again later" is the step's answer, not a failure; every other
+        // status stands.
+        assert_eq!(run("finish", "", "", "gh-1-1", 4).0, 0);
+        assert_eq!(run("status", "", "", "gh-1-1", 4).0, 0);
+        assert_eq!(run("finish", "", "", "gh-1-1", 1).0, 1);
+        assert_eq!(run("finish", "", "", "gh-1-1", 2).0, 2);
+        // Refused before any call: a name that could be an option, a number
+        // that is not one, a request id of another shape, and a step the
+        // queue side does not have.
+        for (step, branch, pr, request) in [
+            ("start", "-x", "", ""),
+            ("start", "", "", ""),
+            ("start", "ci/x", "0", ""),
+            ("start", "ci/x", "4 2", ""),
+            ("status", "", "", "-x"),
+            ("finish", "", "", ""),
+            ("finish", "", "", "GH-1"),
+            ("cancel", "", "", "gh-1-1"),
+            ("", "", "", "gh-1-1"),
+        ] {
+            assert_eq!(
+                run(step, branch, pr, request, 0),
+                (1, String::new()),
+                "{step:?} {branch:?} {pr:?} {request:?}"
+            );
+        }
     }
 
     #[test]
@@ -13286,7 +14027,7 @@ esac
         assert_eq!(adds.code, 0, "{}", adds.log);
         assert!(adds.output.contains("skipped=true"), "{}", adds.output);
         assert!(
-            adds.summary.contains("adds queue-pr-run.yml"),
+            adds.summary.contains("adds queue-pr-step.yml"),
             "{}",
             adds.summary
         );
@@ -13326,6 +14067,7 @@ esac
         // the ref name the push event carries, and the tip read first.
         let current = run_gate_script(&Gate {
             head_ref: "release/1.2",
+            pr_number: "",
             started_for: SHA,
             tip: SHA,
             ..Gate::default()
@@ -13334,7 +14076,7 @@ esac
         assert!(!current.output.contains("skipped"), "{}", current.output);
         assert!(
             current.calls.contains(
-                &"workflow run queue-pr-run.yml --ref main -f branch=release/1.2 -f caller=7-1"
+                &"workflow run queue-pr-step.yml --ref main -f caller=7-1-1 -f step=start -f branch=release/1.2"
                     .to_owned()
             ),
             "{:?}",
@@ -13426,52 +14168,26 @@ esac
         }
         let run = run_gate_script(&Gate {
             list_fail: 2,
-            status_fail: 1,
-            status_running: 2,
-            conclusion_fail: 2,
+            view_fail: 1,
+            view_running: 2,
             ..Gate::default()
         });
         assert_eq!(run.code, 0, "{}", run.log);
-        // The list is asked again until it answers: 2 failures, then the answer.
-        assert_eq!(run.calls_starting("run list"), 3, "{:?}", run.calls);
-        // The poll rides out a failure and waits a minute a round: 1 + 2 + 1 calls.
-        assert_eq!(
-            run.calls_starting("run view 222 --json status"),
-            4,
-            "{:?}",
-            run.calls
-        );
-        assert_eq!(run.calls.iter().filter(|c| *c == "sleep 60").count(), 3);
-        // The verdict is asked again after a pause that grows.
-        assert_eq!(
-            run.calls_starting("run view 222 --json conclusion"),
-            3,
-            "{:?}",
-            run.calls
-        );
-        assert!(
-            run.calls.contains(&"sleep 10".to_owned()),
-            "{:?}",
-            run.calls
-        );
-        assert!(
-            run.calls.contains(&"sleep 20".to_owned()),
-            "{:?}",
-            run.calls
-        );
-        // A verdict that never comes is `unknown`, which is red, not green.
-        let never = run_gate_script(&Gate {
-            conclusion_fail: 99,
-            ..Gate::default()
-        });
-        assert_eq!(never.code, 1, "{}", never.log);
-        assert_eq!(never.calls_starting("run view 222 --json conclusion"), 5);
-        assert!(never.report.contains(&"report.json".to_owned()));
+        // The list is asked again until it answers: 2 failures, then the answer
+        // for each of the three steps.
+        assert_eq!(run.calls_starting("run list"), 5, "{:?}", run.calls);
+        // Each step's run is followed every 30 s: the start's rides out one
+        // failure and two answers that it is going; the others, two each.
+        assert_eq!(run.calls_starting("run view 301 "), 4, "{:?}", run.calls);
+        assert_eq!(run.calls_starting("run view 302 "), 3, "{:?}", run.calls);
+        assert_eq!(run.calls_starting("run view 303 "), 3, "{:?}", run.calls);
+        assert_eq!(run.sleeps(30), 7, "{:?}", run.calls);
+        assert_eq!(run.sleeps(5), 2, "{:?}", run.calls);
     }
 
     #[test]
     #[cfg(unix)]
-    fn queue_gate_script_fails_when_the_dispatched_run_never_appears() {
+    fn queue_gate_script_fails_when_the_dispatched_step_never_appears() {
         if !jq_available() {
             return;
         }
@@ -13483,6 +14199,7 @@ esac
         assert!(run.log.contains("did not appear"), "{}", run.log);
         assert_eq!(run.calls_starting("run list"), 36, "{:?}", run.calls);
         assert_eq!(run.calls_starting("run download"), 0);
+        assert_eq!(run.calls_starting("workflow run"), 1);
     }
 
     #[test]
@@ -13538,33 +14255,44 @@ esac
 
     #[test]
     #[cfg(unix)]
-    fn queue_gate_script_gives_up_on_a_run_it_cannot_read() {
+    fn queue_gate_script_gives_up_on_a_step_it_cannot_read() {
         if !jq_available() {
             return;
         }
         let run = run_gate_script(&Gate {
-            status_fail: 99,
+            view_fail: 99,
             ..Gate::default()
         });
         assert_eq!(run.code, 1, "{}", run.log);
-        assert_eq!(
-            run.calls_starting("run view 222 --json status"),
-            10,
-            "{:?}",
-            run.calls
-        );
+        assert_eq!(run.calls_starting("run view 301 "), 10, "{:?}", run.calls);
         assert!(run.log.contains("10 times in a row"), "{}", run.log);
-        // Failures that are not in a row do not add up: 9, a success, 9 more is fine.
+        // Failures that are not in a row do not add up: 9, an answer that the
+        // step waits for a runner, 9 more, then its end.
         let spaced = run_gate_script(&Gate {
-            status_fail: 9,
+            view_queued: 1,
+            view_pattern: "FFFFFFFFF.FFFFFFFFF",
             ..Gate::default()
         });
         assert_eq!(spaced.code, 0, "{}", spaced.log);
+        assert_eq!(
+            spaced.calls_starting("run view 301 "),
+            20,
+            "{:?}",
+            spaced.calls
+        );
+        // A read that says completed with no conclusion yet is asked again,
+        // not taken as a verdict.
+        let blank = run_gate_script(&Gate {
+            view_pattern: "..E",
+            ..Gate::default()
+        });
+        assert_eq!(blank.code, 0, "{}", blank.log);
+        assert_eq!(blank.report, ["report.json"], "{}", blank.log);
     }
 
     #[test]
     #[cfg(unix)]
-    fn queue_gate_cancel_step_finds_a_run_that_is_not_listed_yet() {
+    fn queue_gate_cancel_step_finds_a_step_that_is_not_listed_yet() {
         if !jq_available() {
             return;
         }
@@ -13574,66 +14302,159 @@ esac
                 ..gate
             })
         };
-        // Dispatched, id not found: asked again until the run is listed.
+        // A step listed under the caller the main step left (another job's
+        // title in the mock's listing stands in for it): cancelled, after as
+        // many lookups as the list needs.
         let late = cancel(Gate {
+            caller_file: Some("99-1-1"),
             list_fail: 3,
             ..Gate::default()
         });
         assert_eq!(late.code, 0, "{}", late.log);
         assert_eq!(late.calls_starting("run list"), 4, "{:?}", late.calls);
         assert!(
-            late.calls.contains(&"run cancel 222".to_owned()),
+            late.calls.contains(&"run cancel 111".to_owned()),
             "{:?}",
             late.calls
         );
         // Never listed: it stops after as many tries as the main step allows.
         let never = cancel(Gate {
-            listed: false,
+            caller_file: Some("7-1-5"),
             ..Gate::default()
         });
         assert_eq!(never.code, 0, "{}", never.log);
         assert_eq!(never.calls_starting("run list"), 36, "{:?}", never.calls);
         assert_eq!(never.calls_starting("run cancel"), 0);
-        // Nothing dispatched: nothing to look for, and nothing is asked.
-        let none = cancel(Gate {
-            dispatched: false,
+        // The whole caller, both ends: 9-1-1 is not the neighbour's 99-1-1.
+        let left = cancel(Gate {
+            caller_file: Some("9-1-1"),
             ..Gate::default()
         });
+        assert_eq!(left.calls_starting("run cancel"), 0, "{:?}", left.calls);
+        // And 7-1-1 is not the neighbour's 7-1-100.
+        let prefix = cancel(Gate {
+            caller_file: Some("7-1-1"),
+            ..Gate::default()
+        });
+        assert_eq!(prefix.calls_starting("run cancel"), 0, "{:?}", prefix.calls);
+        // No step going: nothing to look for, and nothing is asked.
+        let none = cancel(Gate::default());
         assert_eq!(none.code, 0, "{}", none.log);
         assert!(none.calls.is_empty(), "{:?}", none.calls);
         // The id is known: cancelled at once, without a lookup.
         let known = cancel(Gate {
+            caller_file: Some("7-1-2"),
             run_id_file: Some("333"),
             ..Gate::default()
         });
         assert_eq!(known.calls, ["run cancel 333"], "{:?}", known.calls);
     }
 
+    /// The cancel step finds the step going by two files the main step keeps:
+    /// the caller from before its dispatch (a dispatch whose answer was lost
+    /// may still have started one), the run id once found, both gone once the
+    /// step has ended, so it never cancels a step already over.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_leaves_the_cancel_step_what_is_going() {
+        if !jq_available() {
+            return;
+        }
+        let run = run_gate_script(&Gate::default());
+        assert_eq!(run.code, 0, "{}", run.log);
+        assert_eq!(
+            run.files,
+            [
+                "workflow caller=7-1-1 id=",
+                "run caller=7-1-1 id=301",
+                "workflow caller=7-1-2 id=",
+                "run caller=7-1-2 id=302",
+                "workflow caller=7-1-3 id=",
+                "run caller=7-1-3 id=303",
+            ],
+            "{}",
+            run.log
+        );
+        assert!(!run.left_over, "{}", run.log);
+        // A failed dispatch: the caller is there before the first try already.
+        let failed = run_gate_script(&Gate {
+            dispatch_fail: 1,
+            ..Gate::default()
+        });
+        assert_eq!(
+            failed.files[0], "workflow caller=7-1-1 id=",
+            "{:?}",
+            failed.files
+        );
+    }
+
+    /// The give-up counters count what they name: polls while a step waits for
+    /// a runner (not while it runs), and answers in a row (a finish going
+    /// resets them), so a long wait spread between such answers is not a
+    /// give-up.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_counts_its_give_ups_in_a_row() {
+        if !jq_available() {
+            return;
+        }
+        // 40 polls waiting for a runner, then 50 going: 90 polls, never 80 waiting.
+        let long = run_gate_script(&Gate {
+            view_queued: 40,
+            view_running: 50,
+            ..Gate::default()
+        });
+        assert_eq!(long.code, 0, "{}", long.log);
+        // Ten finishes with no answer, a "finishing" between them.
+        let spread = run_gate_script(&Gate {
+            finishes: vec![
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "finishing",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "publish",
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(spread.code, 0, "{}", spread.log);
+        // Two failed finishes with a "finishing" between them are not in a row.
+        let apart = run_gate_script(&Gate {
+            finishes: vec!["nothing", "finishing", "nothing", "publish"],
+            ..Gate::default()
+        });
+        assert_eq!(apart.code, 0, "{}", apart.log);
+    }
+
     /// The gate's half of the queue contract is in the script and in the doc
     /// that tells the queue side's owners what the gate reads: the mock runs above
-    /// use the same constants, so a changed prefix or path moves all four.
+    /// use the same report path, so a changed path moves them all; the step files
+    /// are named here and in the mock's answers alike.
     #[test]
     fn queue_gate_contract_with_the_queue_side_is_in_the_script_and_the_doc() {
         let text = read_workflow("e2e-selfhosted.yml");
         let gate = without_comments(job_block(&text, "e2e-gpu-queue"));
+        for file in QUEUE_STEP_FILES {
+            assert!(
+                gate.contains(&format!("step-results/{file}")),
+                "the gate must read {file}"
+            );
+        }
         assert!(
-            gate.contains(&format!("== {QUEUE_NIGHTLY_REFUSAL}*")),
-            "the gate must read the nightly refusal by its `{QUEUE_NIGHTLY_REFUSAL}` prefix"
+            gate.contains(&format!(
+                "results=step-results/{}",
+                QUEUE_REPORT_PATH.trim_end_matches("/report.json")
+            )),
+            "the gate must read the MI325X release results directory"
         );
-        assert!(
-            gate.contains("queue-results/refused.txt")
-                && gate.contains(&format!(
-                    "results=queue-results/{}",
-                    QUEUE_REPORT_PATH.trim_end_matches("/report.json")
-                )),
-            "the gate must read refused.txt and the MI325X release results directory"
-        );
-        let doc = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../docs/nightly-on-the-queue.md"),
-        )
-        .expect("read docs/nightly-on-the-queue.md");
-        for needle in [QUEUE_NIGHTLY_REFUSAL, QUEUE_REPORT_PATH, "refused.txt"] {
+        let doc = docs_nightly_on_the_queue();
+        for needle in std::iter::once(QUEUE_REPORT_PATH).chain(QUEUE_STEP_FILES) {
             assert!(
                 doc.contains(needle),
                 "docs/nightly-on-the-queue.md must state the queue contract: `{needle}`"
@@ -13848,8 +14669,8 @@ esac
                 continue;
             }
             let mut found = queue_runner_references(&read_workflow(&name), &workflow_name);
-            if QUEUE_PR_RUN_CALLERS.contains(&name.as_ref()) {
-                found.retain(|word| word != "queue-pr-run");
+            if QUEUE_PR_STEP_CALLERS.contains(&name.as_ref()) {
+                found.retain(|word| word != "queue-pr-step");
             }
             assert!(
                 found.is_empty(),
@@ -13891,11 +14712,17 @@ esac
                         .is_some_and(word_char)
             })
         };
-        let mut found: Vec<String> = ["queue-report", "nightly-queue", "queue-run", "queue-pr-run"]
-            .into_iter()
-            .filter(|word| names_word(word))
-            .map(str::to_owned)
-            .collect();
+        let mut found: Vec<String> = [
+            "queue-report",
+            "nightly-queue",
+            "queue-run",
+            "queue-pr-run",
+            "queue-pr-step",
+        ]
+        .into_iter()
+        .filter(|word| names_word(word))
+        .map(str::to_owned)
+        .collect();
         let name = squeeze(queue_workflow_name);
         if squeezed.contains(name.as_str()) {
             found.push(name);
@@ -13934,6 +14761,10 @@ esac
             (
                 job("    run: gh workflow run queue-pr-run.yml --ref main"),
                 vec!["queue-pr-run"],
+            ),
+            (
+                job("    run: gh workflow run queue-pr-step.yml --ref main"),
+                vec!["queue-pr-step"],
             ),
             (job("    needs: [queue-run]"), vec!["queue-run"]),
             (
@@ -14005,6 +14836,18 @@ esac
                 "{file}"
             );
         }
+        // The steps have no group at all: GitHub would cancel a step still
+        // pending when another gate's step of the same group was dispatched.
+        let text = read_workflow("queue-pr-step.yml");
+        let plain = without_comments(&text);
+        assert!(
+            !plain.contains("continue-on-error"),
+            "queue-pr-step.yml must not let a step fail quietly"
+        );
+        assert!(
+            !plain.contains("concurrency"),
+            "queue-pr-step.yml must not join a concurrency group"
+        );
     }
 
     #[test]
@@ -14188,21 +15031,21 @@ esac
     /// its time limit GitHub cuts the job off, the lane reads as cancelled and
     /// nothing is published. Each run job's limit is the command's bound, rounded
     /// up to a minute, plus the 20 minutes its comment names for the runner's own
-    /// delays; the gate job's is the pull request run's plus 10 minutes, and a
+    /// delays. The gate job follows a pull request's run by its steps: its limit
+    /// is their bound plus room for looks that get no answer, and a
     /// GitHub-hosted job ends at 360 minutes whatever it says.
     #[test]
     fn the_queue_job_timeouts_cover_the_publish_commands_bound() {
         let doc = docs_nightly_on_the_queue();
         let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
         let margin = 20;
-        let mut run_timeouts = Vec::new();
         // The lanes' wait and run limits: the nightly's are read from the doc's
         // run inputs; a pull request's are the preset in the doc's "Pull requests"
         // section, checked below.
         let (nightly_wait, nightly_run) = queue_run_limits(&flat);
         for (file, wait_secs, run_secs) in [
             ("queue-run.yml", nightly_wait, nightly_run),
-            ("queue-pr-run.yml", 45 * 60, 75 * 60),
+            ("queue-pr-run.yml", QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS),
         ] {
             let bound_secs = publish_bound_secs(wait_secs, run_secs);
             let follow_secs = publish_follow_secs(wait_secs, run_secs);
@@ -14242,39 +15085,126 @@ esac
                     "docs/nightly-on-the-queue.md must say, for {file}: {needed}"
                 );
             }
-            run_timeouts.push(timeout);
         }
-        assert!(
-            flat.contains("lane that waits at most 45 minutes to be started and runs at most 75"),
-            "the doc must give a pull request's lane limits, 45 and 75 min, which the bound above uses"
+        let preset = format!(
+            "lane that waits at most {} minutes to be started and runs at most {}",
+            QUEUE_PR_WAIT_SECS / 60,
+            QUEUE_PR_RUN_SECS / 60
         );
+        assert!(
+            flat.contains(&preset),
+            "the doc must give a pull request's lane limits, which the steps' bound below uses: {preset}"
+        );
+        // The gate follows a pull request's run by its steps (queue-pr-step.yml),
+        // whose bound is the queue side's figure for the preset it runs now.
+        let (wait, run) = (QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS);
+        let bound_secs = steps_bound_secs(wait, run);
+        let bound = bound_secs.div_ceil(60);
         let selfhosted = read_workflow("e2e-selfhosted.yml");
         let gate = job_timeout_minutes(job_block(&selfhosted, "e2e-gpu-queue"));
-        let pr_run = run_timeouts[1];
-        assert_eq!(
-            gate,
-            pr_run + 10,
-            "e2e-gpu-queue waits for queue-pr-run.yml: its timeout-minutes is that job's {pr_run} plus 10"
+        let margin = gate.checked_sub(bound).unwrap_or_else(|| {
+            panic!("e2e-gpu-queue's timeout-minutes {gate} is below the steps' {bound} min")
+        });
+        assert!(
+            margin >= STEP_START_SECS.div_ceil(60),
+            "e2e-gpu-queue's margin over the steps' {bound} min must cover at least one look \
+             queued behind another job's start ({STEP_START_SECS} s): {margin} min"
         );
-        for needed in [
-            format!("The queue run's own limit is {pr_run} min;"),
-            format!("add\n    # 10 min: {gate}. A GitHub-hosted job ends at 360 min"),
-        ] {
-            assert!(
-                selfhosted.contains(&needed),
-                "e2e-selfhosted.yml: the comment above e2e-gpu-queue's timeout-minutes must say: {needed}"
-            );
-        }
         assert!(
             gate <= 360,
             "e2e-gpu-queue runs on a GitHub-hosted runner, which ends a job at 360 min: {gate} would never be reached"
         );
-        assert!(
-            flat.contains(&format!(
-                "plus 10 min for the dispatch and the download: {gate}"
-            )),
-            "docs/nightly-on-the-queue.md must give the gate job's {gate} min limit"
+        let comment = selfhosted
+            .lines()
+            .map(|line| line.trim().trim_start_matches("# "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let needed = format!(
+            "a run takes at most {bound} min from the start step to the finish step's files, where its finish is done within one bound (docs/nightly-on-the-queue.md has the sum). {margin} min are margin for looks that get no answer and the upload: {gate}."
         );
+        assert!(
+            comment.contains(&needed),
+            "e2e-selfhosted.yml: the comment above e2e-gpu-queue's timeout-minutes must say: {needed}"
+        );
+        for needed in [
+            format!("the preset it runs now, with `W` {wait} s and `R` {run} s"),
+            format!("the whole is {bound_secs} s, {bound} min"),
+            format!("`timeout-minutes` is {gate}"),
+        ] {
+            assert!(
+                flat.contains(&needed),
+                "docs/nightly-on-the-queue.md must say, for the steps: {needed}"
+            );
+        }
+        // The doc and both workflows' comments give that start bound as it is.
+        for (what, text) in [
+            ("docs/nightly-on-the-queue.md", flat.clone()),
+            ("e2e-selfhosted.yml", selfhosted.clone()),
+            ("queue-pr-step.yml", read_workflow("queue-pr-step.yml")),
+        ] {
+            assert!(
+                text.contains(&format!("{STEP_START_SECS} s")),
+                "{what} must give a start's bound as {STEP_START_SECS} s"
+            );
+        }
+        // One step's job: a start asked again for STEP_START_SECS at most, then
+        // the upload.
+        let step = job_timeout_minutes(job_block(&read_workflow("queue-pr-step.yml"), "run"));
+        assert_eq!(
+            step,
+            STEP_START_SECS.div_ceil(60) + 9,
+            "queue-pr-step.yml's timeout-minutes is a start's {STEP_START_SECS} s and 9 min for the upload"
+        );
+        assert!(
+            flat.contains(&format!("`queue-pr-step.yml`, has {step} min")),
+            "docs/nightly-on-the-queue.md must give the step job's {step} min"
+        );
+        // The gate gives up on a step that waits for a runner after 80 polls 30 s
+        // apart: longer than another job's start holds one, and its upload.
+        let gate_script = job_block(&selfhosted, "e2e-gpu-queue");
+        assert!(
+            gate_script.contains("[ \"$waiting\" -ge 80 ]") && gate_script.contains("sleep 30\n"),
+            "the gate's runner wait is 80 polls of 30 s"
+        );
+        const {
+            assert!(
+                80 * 30 >= STEP_START_SECS + 5 * 60,
+                "the gate's runner wait must outlast a start's bound and its upload"
+            );
+        }
+    }
+
+    /// A pull request's run as the queue side's preset gives it now: at most
+    /// this long to be started, and this long to run.
+    const QUEUE_PR_WAIT_SECS: u64 = 6000;
+    const QUEUE_PR_RUN_SECS: u64 = 4500;
+    /// The steps' figures, kept with the queue side's publish command
+    /// (`steps_job_seconds` there): a start asked again for 1200 s, a pause of
+    /// 30 s and one last call of 600 s; a dispatch found and its files read
+    /// within 300 s; a look every 300 s; a status call of 60 s and a finish call
+    /// of 120 s; and the run's cancel grace (120 s), export wait (600 s) and
+    /// finish bound (1800 s).
+    const STEP_START_SECS: u64 = 1200 + 30 + 600;
+    const STEP_OVERHEAD_SECS: u64 = 300;
+    const STEP_INTERVAL_SECS: u64 = 300;
+    const STEP_FINISH_CALL_SECS: u64 = 120;
+
+    /// The longest a gate following a run by its steps waits: the start step,
+    /// the run's budgets, four looks each up to an interval late, the grace,
+    /// the export wait and the finish's bound between them, and the last finish
+    /// step.
+    fn steps_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
+        let look = STEP_INTERVAL_SECS + STEP_OVERHEAD_SECS + STEP_FINISH_CALL_SECS.max(60);
+        STEP_OVERHEAD_SECS
+            + STEP_START_SECS
+            + wait_secs
+            + run_secs
+            + 4 * look
+            + 120
+            + 600
+            + 1800
+            + STEP_OVERHEAD_SECS
+            + STEP_FINISH_CALL_SECS
     }
 
     #[test]
@@ -14284,6 +15214,8 @@ esac
             ("queue-run.yml", "queue-run-results"),
             ("nightly-queue.yml", "nightly-queue-results"),
             ("queue-pr-run.yml", "queue-pr-run-results"),
+            // Its finish step's files are what queue-pr-run.yml's run uploads.
+            ("queue-pr-step.yml", "queue-pr-run-results"),
         ] {
             let upload = yaml_block(file, "      - name: Upload lane results");
             // Uploaded whatever the run's verdict: a failed run's files are

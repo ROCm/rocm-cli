@@ -52,6 +52,8 @@ prek install -t pre-push    # heavier checks on push (clippy + tests of the crat
 
 The pre-push hooks (`cargo clippy`, the e2e harness clippy, and `cargo test`) check only the crates your push affects: the crates whose files changed plus every crate that depends on them, selected the way CI's `cargo xtask affected` does. Each step prints the scope it chose and why.
 
+The `cargo test` step also runs the tests with `ROCM_TEST_WORK_DIR` set to a fresh directory, and fails when they pass but leave anything in it, naming what was left. When it runs, it fails before running cargo if your own `ROCM_TEST_WORK_DIR`, or the system temp dir, is one the tests cannot use; a recorded pass can skip the step without that check. See [Test scratch directories](https://github.com/ROCm/rocm-cli/blob/main/docs/testing/rust-tests.md#test-scratch-directories).
+
 The hooks check the whole workspace when:
 
 - A change cannot be confined to specific crates (the lockfile, the root manifest, the toolchain file, `clippy.toml`, workflow files, a doc an xtask test reads, or a path no crate owns).
@@ -156,7 +158,7 @@ Run the tests with these commands:
 | Rust (all crates) | `cargo test` |
 | Lint and format check | `prek run --all-files` |
 
-See the [test guide](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md) for the full set of tests and the [manual testing guide](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md) for manual QA steps. [AGENTS.md section 8](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) says how hooks and CI gate a change, including the end-to-end scenarios that `cargo test` skips.
+See the [testing guide](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md) for how to write, run and check tests and the [manual testing guide](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md) for manual QA steps. [AGENTS.md section 8](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) says how hooks and CI gate a change, including the end-to-end scenarios that `cargo test` skips.
 
 ## Making changes
 

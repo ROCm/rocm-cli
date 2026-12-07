@@ -529,6 +529,7 @@ pub fn discover_managed_services(records: &[ServiceRecord]) -> ManagedDiscovery 
 mod tests {
     use super::*;
     use chrono::{DateTime, TimeZone, Utc};
+    use rocm_core::test_scratch::TestRoot;
     use rocm_dash_core::observation::GenerationObservationTracker;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -613,35 +614,17 @@ mod tests {
         Utc.timestamp_opt(secs, 0).unwrap()
     }
 
-    fn test_dir(name: &str) -> PathBuf {
-        // The pid alone repeats for every test in one `cargo test` process, so
-        // two tests sharing a label would wipe each other's directory; the
-        // counter makes every call unique.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("daemon-registry")
-            .join(format!(
-                "{name}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn test_dir(name: &str) -> TestRoot {
+        TestRoot::new(&format!("daemon-registry-{name}"))
     }
 
     #[test]
     fn test_dir_gives_each_call_its_own_directory_even_for_one_label() {
         let first = test_dir("same-label");
         let second = test_dir("same-label");
-        let _ = fs::remove_dir_all(&first);
-        let _ = fs::remove_dir_all(&second);
         assert_ne!(
-            first, second,
+            first.path(),
+            second.path(),
             "two calls with one label must not share a root"
         );
     }
@@ -677,7 +660,8 @@ mod tests {
 
     #[test]
     fn load_missing_services_dir_is_empty() {
-        let dir = test_dir("absent").join("nope");
+        let root = test_dir("absent");
+        let dir = root.join("nope");
         assert!(load_service_records(&dir).is_empty());
     }
 
@@ -708,7 +692,8 @@ mod tests {
 
     #[test]
     fn read_missing_dir_is_confirmed_empty() {
-        let dir = test_dir("read-absent").join("nope");
+        let root = test_dir("read-absent");
+        let dir = root.join("nope");
         let read = read_service_records(&dir).expect("an absent registry is confirmed empty");
         assert!(read.records.is_empty());
         assert!(read.malformed.is_empty());
@@ -865,7 +850,8 @@ mod tests {
 
     /// A registry with three records, one of which the injected reader refuses
     /// with a permission error. Runs on every platform, unlike the mode-000 test.
-    fn registry_with_one_record_refused() -> (PathBuf, impl Fn(&Path) -> std::io::Result<Vec<u8>>) {
+    fn registry_with_one_record_refused() -> (TestRoot, impl Fn(&Path) -> std::io::Result<Vec<u8>>)
+    {
         let dir = test_dir("scan-refused-record");
         for (name, id, created) in [
             ("a", "svc-a", 100),

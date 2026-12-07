@@ -1187,8 +1187,6 @@ fn slugify(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    use super::test_support::workspace_test_artifact_dir;
     use super::test_support::{test_paths, test_runtime_manifest};
     use super::*;
 
@@ -1196,6 +1194,11 @@ mod tests {
     /// WSL, and touches nothing otherwise. Driven with the gate supplied, so both
     /// branches run on every Unix host; the real gate is tested in
     /// `runtime_rocdxg::tests` through a simulated host root (hooks lane).
+    ///
+    /// Known gaps: no test fails when the `report_runtime_librocdxg_link` call
+    /// in `install_wheel_runtime` is deleted (only the compiler's `dead_code`
+    /// lint notices), and a different directory list passed to the core entry
+    /// from inside the wrapper is caught by nothing.
     #[cfg(unix)]
     #[test]
     fn the_install_report_links_only_the_probes_library_directories_when_wsl() {
@@ -1739,10 +1742,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn install_sdk_rejects_tarball_on_windows_before_resolution() {
-        let root = workspace_test_artifact_dir().join(format!(
-            "rocm-cli-therock-test-{}",
-            crate::test_support::unique_suffix()
-        ));
+        let root = crate::test_support::TestRoot::new("rocm-cli-therock-test");
         let paths = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),

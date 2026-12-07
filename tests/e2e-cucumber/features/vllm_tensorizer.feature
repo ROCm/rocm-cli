@@ -12,6 +12,12 @@ Feature: vLLM's tensorizer dependency must import before an install is reported 
   # file the scenario can read, so each message is asserted together with the
   # state it describes. No GPU, network or real vLLM is needed. Linux only: the
   # stand-ins are shell scripts and the install path is not reached on Windows.
+  # The real Python 3.14 import is only exercised by hand
+  # (docs/manual-testing.md, "6d. The tensorizer upgrade on Python 3.14"). The
+  # classification, probe command, timeouts and repair decision are unit-tested
+  # in engines/vllm/src/install.rs and repair.rs: run them with
+  # `cargo test -p rocm-engine-vllm -- install::tests repair::tests`, since a
+  # `tensorizer` name filter misses the probe-command, timeout and hung-child tests.
   @id:vllm-tensorizer-upgraded-when-pin-cannot-import @requires-os:linux
   Scenario: vllm-tensorizer-01 - An unimportable tensorizer pin is upgraded and reported as a deliberate divergence
     Given a managed vLLM runtime whose pinned tensorizer cannot be imported

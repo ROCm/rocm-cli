@@ -1266,7 +1266,9 @@ mod tests {
     /// arguments and variables it builds, Linux), and the spawn by the
     /// Windows-only `a_logged_lemond_start_on_windows_receives_the_pinning_and_not_the_sdk`.
     /// The one line that hands the first to the second, in
-    /// `spawn_lemond_unchecked`, compiles only on Windows and has no test of its own.
+    /// `spawn_lemond_unchecked`, compiles only on Windows and has no test of its own;
+    /// the Lemonade serve scenarios on a Windows lane (`serve-07` and others) are
+    /// what exercise serving with that environment.
     #[test]
     fn every_variable_becomes_a_windows_override_with_its_value() {
         let vars = vec![
@@ -1538,7 +1540,9 @@ mod tests {
     }
 
     /// Build the real backend-install command for a console state and report
-    /// whether the window was hidden, along with the command itself.
+    /// whether the window was hidden, along with the command itself. Whether the
+    /// progress then reaches a real Windows console is a manual check
+    /// (docs/manual-testing.md, the Windows Lemonade install in section 3).
     fn backend_install_for(consoles: OutputConsoles) -> (ProcessCommand, bool) {
         let mut hidden = false;
         let root = crate::test_support::scratch_dir("backend-install-command");

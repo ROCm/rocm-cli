@@ -261,7 +261,8 @@ Feature: Chat and endpoint detection
   # run keeps it as one argument. The pip index fixture and the installed `uv`
   # are therock-next-15's (an unpinned preview reads the ROCm 10 index, which
   # needs a `uv` to resolve), so the preview resolves without network or GPU.
-  # Runs on mock (no GPU).
+  # That the refused call installed nothing is checked by the chat-turn unit
+  # tests in apps/rocm/src/providers.rs, not here. Runs on mock (no GPU).
   @id:chat-assistant-value-unsafe-to-paste-refused
   Scenario: chat-22 - A folder the chat assistant chose that a Windows shell would split is refused, not offered to paste
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
@@ -413,3 +414,19 @@ Feature: Chat and endpoint detection
     Then the chat names the model that is answering
     When the user quits interactive chat
     Then interactive chat exits successfully
+
+  # `rocm chat --provider` is not applied by the interactive chat, which
+  # chooses its own provider. The CLI says so on standard error before the chat
+  # takes over the terminal, and `chat_route` in chat_cmd.rs decides it; this
+  # drives the real terminal path, which a unit test cannot reach. The note is
+  # written before the chat switches to its own screen, and the driver reads the
+  # visible screen, so the note is checked after the chat has closed. Runs on
+  # mock (no GPU); run it alone with `cargo xtask e2e -- -n 'chat-32 '`.
+  # Section 24 of docs/manual-testing.md repeats it by hand.
+  @id:chat-interactive-notes-unapplied-provider-flag @requires-os:linux
+  Scenario: chat-32 - Interactive chat says --provider is not applied and how to switch
+    Given interactive chat uses an offline assistant
+    When the user opens interactive chat naming the Anthropic provider
+    And the user quits interactive chat
+    Then interactive chat exits successfully
+    And the terminal shows that --provider was not applied and how to switch

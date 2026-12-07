@@ -184,9 +184,13 @@ jobs:
       - run: echo "PR closed; its earlier E2E runs are superseded by this run."
 
   # The queue lane of a pull request: an MI325X (gfx942) on the shared GPU queue
-  # (docs/nightly-on-the-queue.md). It dispatches queue-pr-run.yml on main with
-  # the PR's branch, waits for that run, and publishes its release-channel report
-  # as `e2e-gpu-report`. The consolidated grid labels that artifact "MI300X" (an
+  # (docs/nightly-on-the-queue.md). It runs the queue run in short steps, each a
+  # dispatch of queue-pr-step.yml on main: a start with the PR's branch, then a
+  # status look every 5 min until the run is ready, then a finish, which
+  # publishes the run. The job does the waiting; each step holds the queue's
+  # runner only for its call, so the runners do not limit how many pull request
+  # runs go at once. It publishes the run's release-channel report as
+  # `e2e-gpu-report`. The consolidated grid labels that artifact "MI300X" (an
   # MI325X lane probes as `mi300x`), so the cell reads MI300X though the queue
   # ran it on an MI325X. The queue run is the pull request's only gfx942 check.
   # This job runs on a GitHub-hosted runner and holds no queue credential:
@@ -205,22 +209,37 @@ jobs:
   # commit has a run of its own, and a dispatch from a branch without one simply
   # ends skipped. The lane runs the queue's release channel once: no
   # `sdk_version` n-1/n-2 legs, unlike the Strix lanes on a release-branch push.
-  # A run the queue does
-  # not take (too many going, or the nightly's window) fails this job, with the
-  # queue's reason, rather than passing: a missing report is never green.
+  # A run the queue does not take (too many going, no healthy worker, or any
+  # other reason it gives) fails this job, with the queue's reason, rather than
+  # passing: a missing report is never green.
   e2e-gpu-queue:
     name: E2E tests (MI325X, queue)
     runs-on: ubuntu-24.04 # one LTS: only calls the GitHub API and copies files
-    # The queue run's own limit is 286 min; the dispatch and the download add
-    # 10 min: 296. A GitHub-hosted job ends at 360 min whatever is set here.
-    timeout-minutes: 296
+    # Followed by its steps, a run takes at most 308 min from the start step to
+    # the finish step's files, where its finish is done within one bound
+    # (docs/nightly-on-the-queue.md has the sum). 42 min are margin for looks
+    # that get no answer and the upload: 350. A GitHub-hosted job ends at 360
+    # min whatever is set here.
+    timeout-minutes: 350
     needs: [changes]
     permissions:
       actions: write
-    # Set when this job skipped itself on purpose (the queue refused for the
-    # nightly window, the lane is switched off, or the branch moved on): a skip,
-    # not a failure. On a pull request the gfx942 check in `e2e-report` still
-    # fails then: a skipped lane is never a pass.
+    # One queue run at a time per pushed branch: a push's start carries no pull
+    # request number, so the queue side never supersedes its run, and each
+    # push to main would otherwise hold a place under the queue's pull request
+    # cap. A newer push's gate waits for the older one's, every waiting one kept
+    # (`queue: max`, up to 100), so none is cancelled unstarted; once it
+    # starts, a gate whose branch has moved on skips. A pull request's gate and
+    # a dispatch's are each in a group of their own run: the workflow's own
+    # group supersedes an older push to a pull request.
+    concurrency:
+      group: ${{ github.event_name == 'push' && format('e2e-gpu-queue-push-{0}', github.ref) || format('e2e-gpu-queue-run-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
+    # Set when this job skipped itself on purpose (the lane is switched off, this
+    # branch adds queue-pr-step.yml, or the branch moved on): a skip, not a
+    # failure. On a pull request the gfx942 check in `e2e-report` still fails
+    # then: a skipped lane is never a pass. A refusal by the queue is never a skip.
     outputs:
       skipped: ${{ steps.queue.outputs.skipped }}
     # No `always()`: a job that keeps its condition true through a cancellation
@@ -246,6 +265,10 @@ jobs:
       # Empty on a pull request, whose run is superseded by the next push to it;
       # the commit a push or dispatch run was started for, otherwise.
       STARTED_FOR_SHA: ${{ github.event_name != 'pull_request' && github.sha || '' }}
+      # The pull request's number, empty for a push or a dispatch: with it, the
+      # queue side cancels this pull request's older runs of another commit once
+      # the new run's lanes are on the queue.
+      PR_NUMBER: ${{ github.event.pull_request.number }}
       QUEUE_PR_GATE: ${{ vars.QUEUE_PR_GATE }}
     steps:
       - name: Run on the queue
@@ -254,7 +277,8 @@ jobs:
           set -euo pipefail
           # The switch for the queue side: the gate does nothing until the
           # repository variable QUEUE_PR_GATE is `true`, which is set once the queue
-          # side (the runner's allow-list and the pull request run kind) is
+          # side (the runner's allow-list and the pull request run kind, and what
+          # the steps need of it: docs/nightly-on-the-queue.md, "Merge order") is
           # deployed. A switched-off lane is a skipped one, and a skipped lane is
           # never a pass, so while it is off every pull request's gfx942 check
           # (`gfx942-gate.sh`) is red: the switch records that the queue side is
@@ -288,134 +312,286 @@ jobs:
             fi
           fi
           # A dispatch runs the workflow as it is on main. The pull request that
-          # adds queue-pr-run.yml cannot dispatch it until it is merged: that is a
+          # adds queue-pr-step.yml cannot dispatch it until it is merged: that is a
           # skip, said so, not a failure. It is a skip only when the branch itself
           # carries the file; a file gone from main and from the branch (renamed or
           # removed) stays red, as does any other error from either check. Drop
-          # this once queue-pr-run.yml is on main.
-          if ! out=$(gh api "repos/${GH_REPO}/contents/.github/workflows/queue-pr-run.yml?ref=main" --jq .name 2>&1); then
+          # this once queue-pr-step.yml is on main.
+          if ! out=$(gh api "repos/${GH_REPO}/contents/.github/workflows/queue-pr-step.yml?ref=main" --jq .name 2>&1); then
             if [[ "$out" == *"HTTP 404"* ]] &&
-              gh api "repos/${GH_REPO}/contents/.github/workflows/queue-pr-run.yml?ref=${HEAD_REF}" --jq .name > /dev/null 2>&1; then
+              gh api "repos/${GH_REPO}/contents/.github/workflows/queue-pr-step.yml?ref=${HEAD_REF}" --jq .name > /dev/null 2>&1; then
               echo "skipped=true" >> "$GITHUB_OUTPUT"
-              echo "::notice::queue-pr-run.yml is not on main yet: the queue lane cannot run"
-              echo "The queue lane does not run: this branch adds queue-pr-run.yml and a dispatch uses main's copy." >> "$GITHUB_STEP_SUMMARY"
+              echo "::notice::queue-pr-step.yml is not on main yet: the queue lane cannot run"
+              echo "The queue lane does not run: this branch adds queue-pr-step.yml and a dispatch uses main's copy." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-            echo "::error::queue-pr-run.yml is not on main, or main could not be checked: ${out}"
+            echo "::error::queue-pr-step.yml is not on main, or main could not be checked: ${out}"
             exit 1
           fi
-          caller="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh workflow run queue-pr-run.yml --ref main -f "branch=${HEAD_REF}" -f "caller=${caller}"
-          # The run is not listed at once: the step that cancels it looks for it
-          # when this job ends before the id was found, but only after a dispatch.
-          touch "${RUNNER_TEMP}/queue-dispatched"
 
-          # The dispatch does not say which run it started; the run's title names
-          # this job, so look for that.
-          run_id=""
-          for _ in $(seq 1 36); do
+          # One step of the run: dispatch queue-pr-step.yml on main with these
+          # inputs, find the run by the caller in its title, wait for it, and
+          # download what it left into step-results/. Each step's caller is this
+          # job's run and attempt and the step's count, so no two are alike. The
+          # step's run id and conclusion are left in step_run and step_conclusion.
+          url() { echo "https://github.com/${GH_REPO}/actions/runs/$1"; }
+          steps=0
+          find_step() {
             # A failed call is asked again, not the end of the job.
-            run_id=$(gh run list --workflow queue-pr-run.yml --event workflow_dispatch \
+            step_run=$(gh run list --workflow queue-pr-step.yml --event workflow_dispatch \
               --limit 50 --json databaseId,displayTitle |
-              jq -r --arg c "caller ${caller};" '[.[] | select(.displayTitle | contains($c))][0].databaseId // empty') || run_id=""
-            [ -n "$run_id" ] && break
-            sleep 5
-          done
-          if [ -z "$run_id" ]; then
-            echo "::error::the dispatched queue run did not appear within 3 minutes"
-            exit 1
-          fi
-          url="https://github.com/${GH_REPO}/actions/runs/${run_id}"
-          echo "queue run: ${url}"
-          # Kept for the step that cancels the run if this job is.
-          echo "$run_id" > "${RUNNER_TEMP}/queue-run-id"
-          echo "### gfx942 on the queue" >> "$GITHUB_STEP_SUMMARY"
-          echo "Run: ${url}" >> "$GITHUB_STEP_SUMMARY"
-
-          # Polled once a minute, not `gh run watch`, which polls every few
-          # seconds against this job's token. The job's own timeout bounds this,
-          # and a call that fails (a 502, a rate limit) is asked again.
-          failures=0
-          while true; do
-            if status=$(gh run view "$run_id" --json status --jq .status); then
-              failures=0
-            else
-              status=""
-              failures=$((failures + 1))
-              # A run that cannot be read (deleted, a token problem) would
-              # otherwise hold this job to its timeout.
-              if [ "$failures" -ge 10 ]; then
-                echo "::error::could not read the queue run's status ${failures} times in a row"
+              jq -r --arg c "caller ${1};" '[.[] | select(.displayTitle | contains($c))][0].databaseId // empty') || step_run=""
+            [ -n "$step_run" ]
+          }
+          step() {
+            steps=$((steps + 1))
+            local caller="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${steps}"
+            # Kept for the step that cancels a step run if this job is: the run
+            # is not listed at once, and a dispatch whose answer was lost may
+            # have started one, so it looks for it by this caller.
+            rm -f "${RUNNER_TEMP}/queue-step-run-id"
+            echo "$caller" > "${RUNNER_TEMP}/queue-step-caller"
+            # A failed dispatch is sent again, 5 times at most. A dispatch that
+            # reached GitHub before its answer was lost has started a step all
+            # the same, and two starts would be two runs, so before each new
+            # dispatch the step is looked for as long as a dispatched one is
+            # given to appear (3 min).
+            step_run=""
+            for attempt in 1 2 3 4 5; do
+              if gh workflow run queue-pr-step.yml --ref main -f "caller=${caller}" "$@"; then
+                break
+              fi
+              if [ "$attempt" -ge 5 ]; then
+                echo "::error::could not dispatch the queue step: 5 attempts failed"
                 exit 1
               fi
+              for _ in $(seq 1 36); do
+                sleep 5
+                find_step "$caller" && break
+              done
+              [ -n "$step_run" ] && break
+            done
+            if [ -z "$step_run" ]; then
+              for _ in $(seq 1 36); do
+                find_step "$caller" && break
+                sleep 5
+              done
             fi
-            [ "$status" = completed ] && break
-            sleep 60
+            if [ -z "$step_run" ]; then
+              echo "::error::the dispatched queue step did not appear within 3 minutes"
+              exit 1
+            fi
+            echo "$step_run" > "${RUNNER_TEMP}/queue-step-run-id"
+            # Polled every 30 s, not `gh run watch`, which polls every few
+            # seconds against the repository's shared token budget. A read that
+            # fails (a 502, a rate limit) or says completed with no conclusion
+            # yet is asked again; 10 in a row (5 min: the run deleted, a token
+            # problem) end the job, which its timeout would otherwise do. A step
+            # that waits 40 min (80 polls) for a runner ends it too, saying so:
+            # longer than another job's start may hold one (the queue side's
+            # bound on a start, 1830 s, mirrored as STEP_START_SECS in
+            # xtask/src/workflow_contract.rs) and its upload, so every runner is
+            # then held by a long job: queue-run.yml's full run, or a release
+            # branch's queue-pr-run.yml.
+            failures=0
+            waiting=0
+            while true; do
+              state=""
+              if state=$(gh run view "$step_run" --json status,conclusion --jq '.status + " " + .conclusion') &&
+                [ "$state" != "completed " ]; then
+                failures=0
+                if [[ "$state" == "completed "* ]]; then
+                  step_conclusion="${state#completed }"
+                  break
+                fi
+                if [[ "$state" != "in_progress "* ]]; then
+                  waiting=$((waiting + 1))
+                  if [ "$waiting" -ge 80 ]; then
+                    echo "::error::the queue step has waited 40 min for one of the queue's runners: $(url "$step_run")"
+                    exit 1
+                  fi
+                fi
+              else
+                failures=$((failures + 1))
+                if [ "$failures" -ge 10 ]; then
+                  echo "::error::could not read the queue step's status ${failures} times in a row"
+                  exit 1
+                fi
+              fi
+              sleep 30
+            done
+            rm -f "${RUNNER_TEMP}/queue-step-caller" "${RUNNER_TEMP}/queue-step-run-id"
+            # A step that ended green always uploaded files (the queue side's
+            # publish command writes request.txt, status.txt, pending.txt or
+            # the publication before it exits 0, or 4 with pending.txt), so a
+            # download of it that fails is asked again for longer (5 times)
+            # before the step is read as having left none: losing a start's
+            # request id would leave its run with nobody following it, and a
+            # refused start's refused.txt holds the reason the gate shows, so a
+            # start is asked 5 times either way. Another failed step may have
+            # uploaded nothing, so it is asked twice.
+            rm -rf step-results
+            mkdir step-results
+            tries=2
+            [ "$step_conclusion" = success ] && tries=5
+            case " $* " in *" step=start "*) tries=5 ;; esac
+            for attempt in $(seq 1 "$tries"); do
+              if gh run download "$step_run" --name queue-pr-run-results --dir step-results; then
+                break
+              fi
+              if [ "$attempt" -ge "$tries" ]; then
+                echo "::warning::the queue step left no files: $(url "$step_run")"
+                break
+              fi
+              sleep $((attempt * 10))
+            done
+          }
+
+          # The start. A pull request's number goes with it; a push's run has none.
+          if [ -n "${PR_NUMBER:-}" ]; then
+            step -f step=start -f "branch=${HEAD_REF}" -f "pr=${PR_NUMBER}"
+          else
+            step -f step=start -f "branch=${HEAD_REF}"
+          fi
+          echo "queue start: $(url "$step_run") (${step_conclusion})"
+          echo "### gfx942 on the queue" >> "$GITHUB_STEP_SUMMARY"
+          echo "Start: $(url "$step_run")" >> "$GITHUB_STEP_SUMMARY"
+          # Every refusal fails the job, whatever its reason: a lane the queue did
+          # not take is never a silent green.
+          if [ -f step-results/refused.txt ]; then
+            echo "::error::the queue did not take the run: $(head -n 1 step-results/refused.txt)"
+            echo "The queue did not take the run: $(head -n 1 step-results/refused.txt)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          request=""
+          [ -f step-results/request.txt ] && request=$(head -n 1 step-results/request.txt)
+          if ! [[ "$request" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]; then
+            echo "::error::the queue's start step left no request id (it ${step_conclusion}); see its run above"
+            exit 1
+          fi
+          echo "queue run: ${request}"
+          echo "Run: \`${request}\`" >> "$GITHUB_STEP_SUMMARY"
+
+          # Its status, every 5 min, until it is ready to finish (or already
+          # finished). A look that gets no answer is asked again at the next
+          # one: the queue side could not be reached (pending.txt says
+          # `unanswered:`), or the step never ran to an end (cancelled, its
+          # runner lost). 6 in a row, at least 30 min, end the job. A step that
+          # failed and left nothing is the queue side's final answer that it
+          # cannot follow the run (the step ends green on "ask again"): it is
+          # asked once more, in case its runner was lost, then ends the job.
+          unanswered=0
+          failed=0
+          while true; do
+            sleep 300
+            step -f step=status -f "request=${request}"
+            status=""
+            [ -f step-results/status.txt ] && status=$(head -n 1 step-results/status.txt)
+            case "$status" in
+              ready | done) break ;;
+              running) unanswered=0 failed=0 ;;
+              *)
+                if [ ! -f step-results/pending.txt ] && [ "$step_conclusion" = failure ]; then
+                  failed=$((failed + 1))
+                  unanswered=0
+                  echo "::warning::the queue's status step failed and left no answer: $(url "$step_run")"
+                  if [ "$failed" -ge 2 ]; then
+                    echo "::error::the queue cannot follow ${request}: its status step failed ${failed} times in a row; see the run above"
+                    exit 1
+                  fi
+                else
+                  unanswered=$((unanswered + 1))
+                  failed=0
+                  echo "::warning::the queue's status step got no answer (it ${step_conclusion}): $(url "$step_run")"
+                  if [ "$unanswered" -ge 6 ]; then
+                    echo "::error::the queue gave no status for ${request} ${unanswered} times in a row"
+                    exit 1
+                  fi
+                fi
+                ;;
+            esac
           done
-          # The run has finished: a failed call is asked again, a few times and
-          # a while apart, so two API errors in a row do not turn a passing run red.
-          conclusion=unknown
-          for attempt in 1 2 3 4 5; do
-            conclusion=$(gh run view "$run_id" --json conclusion --jq .conclusion) && [ -n "$conclusion" ] && break
-            conclusion=unknown
-            sleep $((attempt * 10))
+
+          # The finish, asked for at once and then every 2 min while the queue
+          # side finishes the run: it leaves pending.txt until the run is
+          # finished, then the run's publication. A finish that gets no answer
+          # (pending.txt says `unanswered:`, or the step never ran to an end) is
+          # asked again; 6 in a row end the job. A finish that failed and left
+          # nothing is the run's own end (no lane results, or it could not be
+          # finished): asked once more, then the job ends with its own error.
+          unanswered=0
+          failed=0
+          while true; do
+            step -f step=finish -f "request=${request}"
+            if [ -f step-results/pending.txt ]; then
+              pending=$(head -n 1 step-results/pending.txt)
+              echo "queue finish: ${pending}"
+              failed=0
+              case "$pending" in
+                unanswered:*) unanswered=$((unanswered + 1)) ;;
+                *) unanswered=0 ;;
+              esac
+            elif [ -n "$(ls -A step-results)" ]; then
+              break
+            elif [ "$step_conclusion" = failure ]; then
+              failed=$((failed + 1))
+              unanswered=0
+              echo "::warning::the queue's finish step failed and left nothing: $(url "$step_run")"
+              if [ "$failed" -ge 2 ]; then
+                echo "::error::the queue's finish of ${request} failed ${failed} times and published nothing; see the run above"
+                echo "The queue's finish failed and published nothing: $(url "$step_run")" >> "$GITHUB_STEP_SUMMARY"
+                exit 1
+              fi
+            else
+              unanswered=$((unanswered + 1))
+              failed=0
+              echo "::warning::the queue's finish step left nothing (it ${step_conclusion}): $(url "$step_run")"
+            fi
+            if [ "$unanswered" -ge 6 ]; then
+              echo "::error::the queue did not finish ${request}: no answer ${unanswered} times in a row"
+              exit 1
+            fi
+            sleep 120
           done
-          echo "queue run concluded: ${conclusion}"
+          conclusion="$step_conclusion"
+          echo "queue run concluded: ${conclusion}: $(url "$step_run")"
+          echo "Finish: $(url "$step_run")" >> "$GITHUB_STEP_SUMMARY"
 
           # What the run published: the lanes' files, one directory per lane,
           # each with a directory per channel. Only the MI325X lane's release
           # channel is the report of this job.
-          mkdir -p queue-results report
-          gh run download "$run_id" --name queue-pr-run-results --dir queue-results ||
-            echo "::warning::the queue run published no results"
-          # The nightly's window is by design, not a fault: the lane is skipped
-          # for this push, said in the summary, and the job ends green with no
-          # report, which the consolidated report reads as skipped. Any other
-          # refusal stays red.
-          if [ -f queue-results/refused.txt ] && [[ "$(head -n 1 queue-results/refused.txt)" == nightly:* ]]; then
-            echo "skipped=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::the queue lane does not run for this push: the nightly window"
-            echo "The queue lane will not run for this push: the queue side keeps its GPUs for the nightly while the nightly's window lasts. Re-run this job once the window has passed." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [ -f queue-results/refused.txt ]; then
-            echo "::error::the queue did not take the run: $(head -n 1 queue-results/refused.txt)"
-            echo "The queue did not take the run: $(head -n 1 queue-results/refused.txt)" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          results=queue-results/mi325x/release/results
-          # The queue side moves its pull request lane from mi300x to mi325x when
-          # it is redeployed, which may come before or after this change: take
-          # the lane it published. Drop the fallback once it runs mi325x.
-          [ -f "${results}/report.json" ] || results=queue-results/mi300x/release/results
+          mkdir -p report
+          results=step-results/mi325x/release/results
           if [ -f "${results}/report.json" ]; then
             cp -R "${results}/." report/
           else
-            echo "::error::the queue run left no MI325X (or, until the queue side moves, MI300X) release report (it ${conclusion}); it may be incomplete, which is capacity, not a failing test"
-            echo "No MI325X (or MI300X) release report: the run ${conclusion}. Incomplete lanes are capacity, not a failing test; see the run above." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::the queue run left no MI325X release report (it ${conclusion}); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
+            echo "No MI325X release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          # A failing suite fails the queue run, and the report above shows
+          # A failing suite fails the finish step, and the report above shows
           # which scenarios; the job follows the run's verdict.
           [ "$conclusion" = success ]
 
-      # A push that supersedes this one cancels the job, and a job that fails
-      # after the dispatch (the run never appeared in the list) ends too; either
-      # would otherwise leave its queue run holding the runner it waits on: cancel
-      # that run too. Cancelling a run that has finished is harmless. The queue
-      # side's lanes are left to their own budgets.
-      - name: Cancel the queue run this job started
+      # A push that supersedes this one cancels the job, and a job can fail
+      # while a step is going. Cancel that step's run, which spares the runner
+      # a call nobody will read; a start cancelled after the queue took it
+      # leaves its run to the next push's start or to its budgets. The queue run itself is
+      # not cancelled from here: the next push's start cancels it (a pull
+      # request's older runs of another commit), and otherwise its lanes are left
+      # to their own budgets.
+      - name: Cancel the queue step this job started
         if: failure() || cancelled()
         run: |
           run_id=""
-          [ -f "${RUNNER_TEMP}/queue-run-id" ] && run_id=$(cat "${RUNNER_TEMP}/queue-run-id")
-          # The run was dispatched but its id was not found yet: look for it by the
-          # same title, as long as the main step would have (a run is not listed
-          # at once). Nothing was dispatched without the marker: nothing to look for.
-          if [ -z "$run_id" ] && [ -f "${RUNNER_TEMP}/queue-dispatched" ]; then
-            caller="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [ -f "${RUNNER_TEMP}/queue-step-run-id" ] && run_id=$(cat "${RUNNER_TEMP}/queue-step-run-id")
+          # The step was dispatched but its id was not found yet: look for it by
+          # the same title, as long as the main step would have (a run is not
+          # listed at once). Nothing is going without the caller file.
+          if [ -z "$run_id" ] && [ -f "${RUNNER_TEMP}/queue-step-caller" ]; then
+            caller=$(cat "${RUNNER_TEMP}/queue-step-caller")
             for _ in $(seq 1 36); do
-              run_id=$(gh run list --workflow queue-pr-run.yml --event workflow_dispatch \
+              run_id=$(gh run list --workflow queue-pr-step.yml --event workflow_dispatch \
                 --limit 50 --json databaseId,displayTitle |
                 jq -r --arg c "caller ${caller};" '[.[] | select(.displayTitle | contains($c))][0].databaseId // empty') || run_id=""
               [ -n "$run_id" ] && break
@@ -599,7 +775,8 @@ jobs:
           # needing it carry `@requires-oom-fault-injection`, which this lane
           # cannot satisfy (no `ROCM_E2E_OOM_FAULT_INJECTION=1`, since only xtask
           # sets it), so they resolve to a reported skip rather than a silent
-          # pass — see docs/testing.md, "The OOM fault-injection capability".
+          # pass — see the `@requires-oom-fault-injection` row of the tags table
+          # in tests/e2e-cucumber/README.md.
           cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
           export ROCM_CLI_BINARY="$CARGO_TARGET_DIR/release/rocm"
           export ROCM_CLI_ROCMD_BINARY="$CARGO_TARGET_DIR/release/rocmd"
@@ -1013,6 +1190,8 @@ jobs:
   # are not needed for WSL coverage. Same suite as every other platform —
   # scenarios the host cannot satisfy resolve to skip from the capability
   # probe, so nothing is filtered out here.
+  # This host is a WSL host, so the @requires-wsl scenarios whose other needs it
+  # meets run here; nightly.yml's e2e-wsl-nightly runs them too.
   e2e-wsl:
     name: E2E tests (Strix Halo, WSL2, ${{ matrix.sdk_version }})
     # 120min: like the native pool lanes, every job here is cold (fresh distro,
@@ -1324,9 +1503,10 @@ jobs:
       # job (`rocm install driver`), and the @requires-wsl driver scenarios
       # assert on the plan it produces. A lane that pre-installed ROCDXG would
       # hand those scenarios a host that is already in the state the command
-      # under test exists to reach. Leaving the distro bare costs no coverage
-      # today: @requires-gpu scenarios already resolve to skip here, since
-      # `rocm-smi` is absent too (see the GPU preflight below). If this lane
+      # under test exists to reach. The price is that @requires-gpu scenarios
+      # skip here: under WSL the probe also needs `rocm examine` to report
+      # `wsl_rocdxg_ready`, which a bare distro never does (`host_has_usable_gpu`
+      # in tests/e2e-cucumber/src/capability.rs). If this lane
       # ever needs a real GPU, provision it through the CLI as a separate,
       # explicitly-not-under-test step rather than restoring the old script,
       # and flip the job's E2E_EXPECT_GPU to "1".
@@ -1738,9 +1918,6 @@ jobs:
             [ -n "$job" ] || continue
             result=$(jq -r --arg job "$job" '.[$job].result // "absent"' <<<"$NEEDS")
             [ "$result" = skipped ] && continue
-            # A lane that said it skipped itself on purpose (the queue's nightly
-            # window) uploads nothing and is not missing.
-            [ "$(jq -r --arg job "$job" '.[$job].outputs.skipped // ""' <<<"$NEEDS")" = true ] && continue
             IFS=',' read -ra wanted <<<"$artifacts"
             for artifact in "${wanted[@]}"; do
               if ! grep -qxF "$artifact" <<<"$uploaded"; then

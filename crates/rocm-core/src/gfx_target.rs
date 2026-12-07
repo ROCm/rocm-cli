@@ -922,6 +922,33 @@ mod tests {
         );
     }
 
+    // Mutants of the two functions, measured on Linux with
+    // `cargo test -p rocm-core -p rocm --all-targets --no-fail-fast` and then
+    // `cargo xtask e2e -- -n "runtime-19"`. Re-run them rather than trusting
+    // this list if either function changes, and confirm the mutated file really
+    // differs first: a mutant that fails to apply looks like one that survived.
+    //
+    // 1. Delete the gfx90c arm from `normalize_therock_family`: `runtime-19`
+    //    goes red (the dry run resolves `gfx90X-dcgpu`), as do about 30
+    //    rocm-core tests, among them this test,
+    //    `normalize_therock_family_has_no_family_for_gfx90c` and
+    //    `windows_display_parser_prefers_a_supported_gpu_over_a_vega_igpu`, and
+    //    the `therock::` tests `gfx90c_resolves_to_no_family_instead_of_the_datacenter_one`
+    //    and `requesting_gfx90c_by_name_fails_instead_of_installing_another_family`.
+    //    `no_rocm_build_implies_no_therock_family` holds vacuously here.
+    // 2. Reduce the predicate to `normalize_therock_family(gfx).is_none()`:
+    //    `runtime-19` stays green; this test catches it, among others.
+    // 3. Reduce the predicate to a bare `starts_with("gfx90c")` and delete the
+    //    mapping arm: `runtime-19` stays green through the regression it exists
+    //    to catch. `no_rocm_build_implies_no_therock_family` fires against this
+    //    one, with `normalize_therock_family_has_no_family_for_gfx90c` and the
+    //    `host_gpu::render` gfx90c tests.
+    //
+    // The detected-host door (a real Ryzen 4000/5000 laptop) has no end-to-end
+    // scenario: on Linux `detect_host_gfx_target` reads the KFD topology through
+    // `host_path`, which a simulated host root can plant but no scenario does,
+    // and the Windows WMI read has no override. So a green `runtime-19` (the
+    // `--family` door) is no evidence about host detection.
     #[test]
     fn gfx_target_has_no_rocm_build_names_only_gfx90c() {
         assert!(gfx_target_has_no_rocm_build("gfx90c"));
@@ -948,7 +975,7 @@ mod tests {
     /// counterfactual, not a description of the current code; drop both and
     /// `runtime-19` goes green through the regression it exists to catch, which
     /// is the one mutant this test fires against. Measured — see the mutant
-    /// list under "GPU targets with no ROCm build" in `docs/testing.md`.
+    /// list above `gfx_target_has_no_rocm_build_names_only_gfx90c`.
     ///
     /// Note this is an implication, so it holds vacuously when the predicate
     /// answers `false`: it pins the two together but is not on its own the

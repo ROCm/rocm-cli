@@ -232,7 +232,7 @@ Feature: Model serving
   # on the host but is hidden by an active visibility mask
   # (HIP_VISIBLE_DEVICES/ROCR_VISIBLE_DEVICES) must be validated against the
   # VISIBLE set and refused — never silently remapped onto a visible device. This
-  # is distinct from scenario 13 (an index beyond the device count): here the index
+  # is distinct from serve-16 (an index beyond the device count): here the index
   # is in range yet masked out. On a multi-GPU host (e.g. MI300X) `--gpu 1` under
   # `HIP_VISIBLE_DEVICES=0` is in range but masked, exercising the visible-set
   # rejection directly. It holds on a single-GPU host too, so this stays ungated:
@@ -472,9 +472,9 @@ Feature: Model serving
   # reaches the reuse short-circuit even on a GPU-less host.
   #
   # This is the only scenario that proves the exemption's happy path end to end,
-  # and the only one of the five that can: serve-27 plants a record for a
-  # different model, serve-28 and serve-30 each plant one this invocation cannot
-  # actually reuse, and serve-29 runs on a host that *has* a GPU. It runs on the
+  # and the only one of the five that can: serve-29 plants a record for a
+  # different model, serve-30 and serve-32 each plant one this invocation cannot
+  # actually reuse, and serve-31 runs on a host that *has* a GPU. It runs on the
   # no-GPU mock host, so it gates every PR and allocates no GPU memory.
   @id:serve-reuse-exempt-from-no-gpu-refusal @requires-no-gpu @requires-os:linux
   Scenario: serve-28 - Reuse succeeds on a GPU-less host
@@ -546,7 +546,7 @@ Feature: Model serving
     And the user is not told to stop the running server
 
   # The reuse pre-gate's OTHER half, and the only lane that can see it. serve-28,
-  # 27, 28 and 30 all run on GPU-less hosts, where `host_has_no_usable_gpu` is
+  # 29, 30 and 32 all run on GPU-less hosts, where `host_has_no_usable_gpu` is
   # true and the gate's outcome is decided entirely by the live-service term — so
   # none of them can tell the current gate from the one it replaced. Neither can the
   # unit test (`the_reuse_pregate_stays_shut_on_a_host_that_has_a_usable_gpu`):
@@ -735,9 +735,11 @@ Feature: Model serving
     And the deployment summary quotes the engine's own failing line
     And the deployment summary reports the launch as failed to start
     # The fabricated launch has no process behind it, so `rocm serve` must not
-    # start the background automation daemon to supervise one. Without this the
-    # suppression was untested: deleting the guard left the scenario green and a
-    # `rocm daemon` outliving the checkout.
+    # start the background automation daemon to supervise one. This step records
+    # that none was started but does not catch the guard's removal: the helper
+    # starts only when a watcher is enabled, and the isolated config enables
+    # none (the comment above the `e2e_simulate_oom_launch` branch in
+    # apps/rocm/src/serve_cmd.rs).
     And no background automation daemon was left behind
 
   # ROCMAI-873: on WSL the GPU is reached through /dev/dxg and ROCDXG, and there
@@ -892,6 +894,10 @@ Feature: Model serving
     Then the response contains a tool_use content block
     And the tool_use block names a tool and arguments from the request
 
+  # The stream's failure cases (a stream that ends early, an engine refusal
+  # before the first byte, and the refusal of a streaming request that offers
+  # `tools`) have no scenario; `apps/rocmd/src/anthropic_proxy.rs`'s unit tests
+  # cover them against a stand-in engine.
   @id:serve-anthropic-messages-streaming @requires-gpu
   Scenario: serve-54 - A served model streams responses via the Anthropic Messages API
     Given a managed runtime is active
@@ -1010,6 +1016,11 @@ Feature: Model serving
   # `ready` mode, pointed at a mock engine that fails every chat request. The
   # unit and provider tests prove the rendering and the failure classes; this
   # proves `serve()` carries the smoke test's failure into the summary.
+  # What the other steps prove: the exit code 0 is asserted in the `When` step;
+  # "exactly one chat request" and "the record is left as ready" pass with the
+  # fix reverted (they show no retry, and back the README's "ROCm CLI does not
+  # stop the server"); "the engine's own reason" also pins rocm's wording around
+  # the HTTP status.
   @id:serve-smoke-failure-summary @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-60 - A launch whose first chat request fails is not presented as ready
     Given a managed vLLM launch that becomes ready but whose engine fails its first chat request
@@ -1035,7 +1046,15 @@ Feature: Model serving
   # lanes (MI300X and MI350P among them).
   # Not `@merge-queue`: the merge queue runs no lane where vLLM is the engine
   # (the gfx942 queue lane does not run on `merge_group`), so under that tag it
-  # skipped everywhere.
+  # skipped everywhere. To run it on a branch before merge, run
+  # `cargo xtask e2e -- --name '^serve-61 '` on a gfx942 host: a name filter
+  # bypasses the tag gates, `@nightly` included. `e2e-selfhosted.yml` cannot do
+  # it, since its `gfx942-queue` platform runs the queue's release-channel suite
+  # and its `name_filter` input does not reach the queue.
+  # Only vLLM (here) and AIM (serve-63) have a scenario showing the running
+  # server refuse a keyless request; no test does that for Lemonade or a direct
+  # llama-server. The one call no unit test reaches is `spawn_vllm_server`
+  # handing the key to `vllm_server_command`: it probes the host first.
   @id:serve-vllm-key-guards-every-route @requires-gpu @requires-engine:vllm @nightly
   Scenario: serve-61 - A key-protected vLLM endpoint refuses keyless requests outside the OpenAI API
     Given a managed runtime is active
@@ -1109,6 +1128,9 @@ Feature: Model serving
   # binaries, so @requires-oom-fault-injection keeps this off the self-hosted
   # lanes. The log command the failure names is run, and the record is checked,
   # so the message cannot claim a log or a settled launch that is not there.
+  # The stall, deadline and engine-failed branches of the wait need an engine
+  # the test controls, so the `decide_serve_startup` and
+  # `wait_for_serve_startup` tests in serve_progress.rs are their state matrix.
   @id:serve-startup-exit-names-log @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-65 - An engine that exits during interactive startup fails the serve and names its log
     Given a managed engine will exit while it starts
@@ -1294,6 +1316,14 @@ Feature: Model serving
   # settling and the sentence are the shipped code; @requires-oom-fault-injection
   # keeps it off the self-hosted lanes. The record is checked too, so the note
   # cannot name a fault for a launch that was not settled.
+  #
+  # Its PTY is grown to 60 rows right after spawn, because the assertion reads
+  # the *last screen* and `vt100::Parser` keeps no scrollback: the failure plus
+  # `anyhow`'s `Stack backtrace:` lands within one row of the default 24, so a
+  # backtrace one frame longer -- whether `rocm::run` is inlined into
+  # `rocm::main` is a codegen decision, and it flipped on an unrelated
+  # chat-provider change -- scrolled `failed: the server process exited` off the
+  # top and failed the scenario on a message the CLI had printed correctly.
   @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
     Given a managed vLLM engine will die of a GPU fault while it starts

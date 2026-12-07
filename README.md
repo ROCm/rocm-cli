@@ -1719,6 +1719,15 @@ rather than printing an empty list, and where this machine's GPU memory could no
 be read the list is not narrowed at all and says it is not host-specific — an
 unmeasured machine is never told its options are narrow.
 
+An integrated GPU allocates from a pool it shares with the operating system
+rather than from memory set aside for it, so that pool is the figure its list is
+narrowed against — not the smaller BIOS carve-out such a part usually also
+reports as VRAM — and the closing line says so: how much of that pool is free
+depends on what else is running. A machine whose shared pool cannot be read
+counts as unmeasured and is not narrowed: sharing memory and having a readable
+amount of it are different things. `--verbose` names the figure the same way, as
+a shared pool rather than as VRAM.
+
 Pass `--verbose` to list every recipe, including ones hidden from the default
 list and ones too large for this machine, with details such as aliases, data
 type, minimum GPU memory, and preferred engines. The AMD Inference Microservices (AIM) Docker
@@ -1918,9 +1927,8 @@ headed `(smoke test failed)`, shows the status as `started, smoke test failed`
 instead of `ready`, and a note gives the reason and points at
 `rocm logs --service <id>`. ROCm CLI does not stop the server, and the command
 still exits 0. Which failures are detected, and which still read as `ready`, is
-listed under
-[Serve Smoke Test Failure](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md#serve-smoke-test-failure)
-in the testing guide.
+listed in the docs of `run_smoke_test` and `SmokeOutcome` in
+[serve_summary.rs](https://github.com/ROCm/rocm-cli/blob/main/apps/rocm/src/serve_summary.rs).
 
 A model that is still loading is not reported as a finished "not ready"
 summary. The wait fails, and `rocm serve` exits non-zero, when:
@@ -2510,7 +2518,8 @@ standard input, it sends one prompt and prints the reply.
   being served. Any other model that `rocm serve` runs needs `--model`.
 - `--tools` lets an OpenAI-compatible provider request ROCm tool calls.
 - `--provider`, `--model`, and `--tools` apply to the one-prompt form. The
-  dashboard chat ignores them.
+  dashboard chat ignores them; when `--provider` is given there, one note on
+  standard error says it is not applied and to use `/provider <name>`.
 - `--temperature`, `--top-p`, and `--max-tokens` are optional sampling controls
   forwarded to the request. Each is independent, so omit any of them to use the
   provider's default.

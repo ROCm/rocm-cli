@@ -1323,6 +1323,8 @@ exit 1
     /// published for. ROCm 10 takes 3.10 to 3.14 (each with its own wheel tag and
     /// the version `uv` is asked for); the canonical layout takes only its own 3.12;
     /// everything else is refused with the allowed set named, not ignored.
+    /// Scenarios `runtime-29` and `runtime-30` cover the preview; no scenario
+    /// installs or updates a runtime on a non-default Python.
     #[test]
     fn python_version_is_a_choice_among_the_layouts_published_pythons() {
         for (version, tag) in [
@@ -1761,7 +1763,7 @@ exit 1
     /// prepares Python is visible as a marker instead of a download.
     #[cfg(unix)]
     struct PythonHost {
-        root: PathBuf,
+        _root: crate::test_support::TestRoot,
         paths: AppPaths,
         search_dir: PathBuf,
         uv_marker: PathBuf,
@@ -1788,7 +1790,7 @@ exit 1
                 ("ROCM_CLI_MANAGED_PYTHON_VERSION", None),
             ]);
             Ok(Self {
-                root,
+                _root: root,
                 paths,
                 search_dir,
                 uv_marker,
@@ -1836,13 +1838,6 @@ exit 1
                 },
             )?;
             Ok(fs::read(managed_python_manifest_path(&self.paths))?)
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for PythonHost {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.root).ok();
         }
     }
 
