@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Context, Result, bail};
+use rocm_core::step_progress::{ProgressConfig, StepProgress};
 use rocm_core::{
-    AppPaths, download_file_to_path, normalize_runtime_path_for_host, runtime_is_windows,
+    AppPaths, download_file_to_path_with_progress, normalize_runtime_path_for_host,
+    runtime_is_windows,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -145,6 +147,36 @@ pub(crate) fn prepare_embeddable_with<F>(
 where
     F: FnMut(&str, &Path) -> Result<()>,
 {
+    prepare_embeddable_with_progress(
+        paths,
+        env_root,
+        reinstall,
+        version,
+        expected_sha256,
+        download,
+        || StepProgress::start(EXTRACTION_LABEL),
+    )
+}
+
+const EXTRACTION_LABEL: &str = "Extracting the Lemonade engine";
+
+/// [`prepare_embeddable_with`] with the extraction's progress report supplied by the
+/// caller: `start_extraction_progress` runs when an extraction begins and the value
+/// it returns is dropped when the extraction ends, as [`StepProgress`] is, so a test
+/// sees when the report starts and stops without waiting for a real heartbeat.
+pub(crate) fn prepare_embeddable_with_progress<F, P, G>(
+    paths: &AppPaths,
+    env_root: Option<&Path>,
+    reinstall: bool,
+    version: &str,
+    expected_sha256: &str,
+    download: F,
+    start_extraction_progress: P,
+) -> Result<LemonadeInstallManifest>
+where
+    F: FnMut(&str, &Path) -> Result<()>,
+    P: FnOnce() -> G,
+{
     let root = lemonade_root(paths, env_root);
     let version = version.to_owned();
     let archive_name = embeddable_archive_name(&version);
@@ -180,6 +212,9 @@ where
             .join("extract")
             .join(format!("{}", current_unix_millis()));
         let staging_dir = staging_dir_for(&runtime_dir);
+        // Extraction reports no bytes, so the heartbeat is what keeps a slow
+        // disk from looking like a hang. It stops when this block ends.
+        let _extracting = start_extraction_progress();
         // The new tree is built beside `runtime_dir` and swapped in only once
         // it is complete, so a failed extraction or copy leaves the installed
         // runtime as it was.
@@ -676,8 +711,33 @@ const fn embeddable_archive_sha256() -> &'static str {
     }
 }
 
+const ENGINE_DOWNLOAD_LABEL: &str = "Downloading the Lemonade engine";
+
 fn download_file(url: &str, destination: &Path) -> Result<()> {
-    download_file_to_path(url, destination, Duration::from_mins(15))
+    download_file_to(url, destination, Box::new(std::io::stderr()))
+}
+
+/// Download `url` to `destination`, writing how much has arrived to `out`, so a
+/// test can read what the user would see.
+fn download_file_to(
+    url: &str,
+    destination: &Path,
+    out: Box<dyn std::io::Write + Send>,
+) -> Result<()> {
+    let progress = StepProgress::start_with(ENGINE_DOWNLOAD_LABEL, ProgressConfig::default(), out);
+    // Named from the URL: the archive cache downloads to a temporary file whose name
+    // is random, which is not what the user is waiting for.
+    let name = url
+        .split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .filter(|name| !name.is_empty());
+    download_file_to_path_with_progress(
+        url,
+        destination,
+        Duration::from_mins(15),
+        &mut progress.download_callback(name),
+    )
 }
 
 fn find_embeddable_root(extract_root: &Path) -> Result<PathBuf> {
@@ -799,6 +859,71 @@ mod tests {
         assert_eq!(
             written["runtime_dir"],
             serde_json::json!(manifest.runtime_dir)
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A writer a test can read back while the progress thread owns the other end.
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The engine download is the first long, silent step of `rocm serve`: it
+    /// must report how much has arrived, and must still leave the file whole.
+    #[test]
+    fn the_engine_download_reports_how_much_has_arrived() {
+        use crate::test_http::{Reply, spawn_fixture};
+
+        let body = "x".repeat(8192);
+        let (port, server) = spawn_fixture(Duration::from_secs(10), {
+            let body = body.clone();
+            move |_| Reply {
+                status: 200,
+                body: body.clone(),
+                last: true,
+            }
+        });
+        let dir = scratch_dir("engine-download-progress");
+        // The name the archive cache really downloads to: random, and not the archive's.
+        let destination = dir.join(".lemonade-download-Ab3xYz");
+        let out = SharedBuf::default();
+
+        download_file_to(
+            &format!("http://127.0.0.1:{port}/lemonade-fixture.zip"),
+            &destination,
+            Box::new(out.clone()),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(fs::read_to_string(&destination).unwrap(), body);
+        let written = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert!(
+            lines.first().is_some_and(|line| line.starts_with(
+                "Downloading the Lemonade engine: lemonade-fixture.zip 0 B / 8.0 KiB (0%)"
+            )),
+            "the first line names the file and the expected size: {written:?}"
+        );
+        assert!(
+            lines.last().is_some_and(|line| line.starts_with(
+                "Downloading the Lemonade engine: lemonade-fixture.zip 8.0 KiB / 8.0 KiB (100%)"
+            )),
+            "the last line reports the finished download: {written:?}"
+        );
+        assert!(
+            !written.contains(".lemonade-download"),
+            "the archive is named, not the temporary file it arrives in: {written:?}"
         );
         fs::remove_dir_all(&dir).ok();
     }
@@ -1085,32 +1210,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prepare_embeddable_records_the_version_after_a_real_extraction() {
-        // The write-side sibling of the test above: an isolated caller
-        // extracting into an empty `runtime_dir` for the first time must
-        // leave a marker behind, or the *next* isolated caller sharing this
-        // tree sees no marker, wipes, and re-extracts on every call — the
-        // same defect the read-side regression guards against, from the
-        // write side instead. Dropping `record_runtime_version`'s call site
-        // in `prepare_embeddable` fails this test.
-        let env_root = tempfile::tempdir().unwrap();
-        let paths = AppPaths {
-            config_dir: env_root.path().join("config"),
-            data_dir: env_root.path().join("data"),
-            cache_dir: env_root.path().join("cache"),
-        };
-        let version = "1.2.3";
-
-        // A real, well-formed archive (unlike the stub above): this test
-        // exercises the extraction branch, so `extract_archive` must succeed.
-        // `extract_archive` dispatches on the destination's extension, which
-        // `prepare_embeddable_with` derives from the current platform (see
-        // `embeddable_os_arch`) — so the bytes built here must be in that
-        // same format, not always a tar.gz.
+    /// A real, well-formed embeddable archive holding `lemond` and `lemonade`, in the
+    /// format `extract_archive` expects for this platform: it dispatches on the
+    /// destination's extension, which `prepare_embeddable_with` derives from
+    /// `embeddable_os_arch`, so the bytes must match it and not always be a tar.gz.
+    fn write_minimal_embeddable_archive(dir: &Path) -> PathBuf {
         let (_, extension) = embeddable_os_arch();
-        let archive_dir = tempfile::tempdir().unwrap();
-        let archive = archive_dir.path().join(format!("embeddable.{extension}"));
+        let archive = dir.join(format!("embeddable.{extension}"));
         let entry_names = [
             platform_binary_name("lemond"),
             platform_binary_name("lemonade"),
@@ -1141,6 +1247,30 @@ mod tests {
             }
             builder.into_inner().unwrap().finish().unwrap();
         }
+        archive
+    }
+
+    #[test]
+    fn prepare_embeddable_records_the_version_after_a_real_extraction() {
+        // The write-side sibling of the test above: an isolated caller
+        // extracting into an empty `runtime_dir` for the first time must
+        // leave a marker behind, or the *next* isolated caller sharing this
+        // tree sees no marker, wipes, and re-extracts on every call — the
+        // same defect the read-side regression guards against, from the
+        // write side instead. Dropping `record_runtime_version`'s call site
+        // in `prepare_embeddable` fails this test.
+        let env_root = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: env_root.path().join("config"),
+            data_dir: env_root.path().join("data"),
+            cache_dir: env_root.path().join("cache"),
+        };
+        let version = "1.2.3";
+
+        // A real, well-formed archive (unlike the stub above): this test
+        // exercises the extraction branch, so `extract_archive` must succeed.
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = write_minimal_embeddable_archive(archive_dir.path());
         let expected_sha256 = sha256_hex(fs::read(&archive).unwrap());
 
         let root = lemonade_root(&paths, Some(env_root.path()));
@@ -1164,6 +1294,105 @@ mod tests {
             installed_runtime_version(&runtime_dir).as_deref(),
             Some(version),
             "prepare_embeddable extracted the archive but never recorded the version"
+        );
+    }
+
+    /// What an extraction's progress report did, as the report itself sees it: when it
+    /// started, and whether the engine was in place when it ended, which holds only if
+    /// it outlived both the staging and the swap into `runtime`.
+    struct ExtractionProbe<'a> {
+        runtime_dir: PathBuf,
+        log: &'a std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Drop for ExtractionProbe<'_> {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push(format!(
+                "ended, engine in place: {}",
+                lemond_path_in(&self.runtime_dir).is_file()
+            ));
+        }
+    }
+
+    #[test]
+    fn an_extraction_is_reported_from_its_start_to_the_engine_being_in_place() {
+        let env_root = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: env_root.path().join("config"),
+            data_dir: env_root.path().join("data"),
+            cache_dir: env_root.path().join("cache"),
+        };
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = write_minimal_embeddable_archive(archive_dir.path());
+        let expected_sha256 = sha256_hex(fs::read(&archive).unwrap());
+        let runtime_dir = runtime_dir_in(&lemonade_root(&paths, Some(env_root.path())));
+        let log = std::cell::RefCell::new(Vec::new());
+
+        prepare_embeddable_with_progress(
+            &paths,
+            Some(env_root.path()),
+            false,
+            "1.2.3",
+            &expected_sha256,
+            |_, destination| {
+                fs::copy(&archive, destination)?;
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("started".to_owned());
+                ExtractionProbe {
+                    runtime_dir: runtime_dir.clone(),
+                    log: &log,
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            *log.borrow(),
+            ["started", "ended, engine in place: true"],
+            "the report starts with the extraction and stays until the swap is done"
+        );
+    }
+
+    #[test]
+    fn an_install_that_extracts_nothing_reports_no_extraction() {
+        let env_root = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: env_root.path().join("config"),
+            data_dir: env_root.path().join("data"),
+            cache_dir: env_root.path().join("cache"),
+        };
+        let version = "1.2.3";
+        let runtime_dir = runtime_dir_in(&lemonade_root(&paths, Some(env_root.path())));
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(lemond_path_in(&runtime_dir), b"fake lemond").unwrap();
+        fs::write(lemonade_path_in(&runtime_dir), b"fake lemonade").unwrap();
+        record_runtime_version(&runtime_dir, version).unwrap();
+        let archive_bytes = b"never parsed unless extraction wrongly triggers";
+        let expected_sha256 = sha256_hex(archive_bytes);
+        let log = std::cell::RefCell::new(Vec::new());
+
+        prepare_embeddable_with_progress(
+            &paths,
+            Some(env_root.path()),
+            false,
+            version,
+            &expected_sha256,
+            |_, destination| {
+                fs::write(destination, archive_bytes)?;
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("started".to_owned());
+            },
+        )
+        .unwrap();
+
+        assert!(
+            log.borrow().is_empty(),
+            "no heartbeat for a step that does not run: {:?}",
+            log.borrow()
         );
     }
 
