@@ -183,6 +183,14 @@ pub(super) fn fill_unidentified_gpus_from_hipinfo(gpus: &mut [Gpu], hipinfo_stdo
         let Some(gfx) = crate::extract_first_gfx_token(rest) else {
             continue;
         };
+        // A known limitation: only a block whose target an identified row
+        // already holds is consumed. A row whose target is a wrong name-table
+        // guess does not claim its block -- a Windows Mendocino named only
+        // "Radeon(TM) 610M" reads gfx1036 by name while `hipInfo` prints
+        // gfx1037 -- so that block goes to the next unidentified AMD row. It
+        // takes an iGPU guessed wrong beside a card nothing identifies. Device-
+        // id rows for such parts (Mendocino's `1506`, ROCm/rocm-cli#507) would
+        // remove the guess.
         if let Some(position) = already_identified.iter().position(|held| *held == gfx) {
             already_identified.swap_remove(position);
             continue;

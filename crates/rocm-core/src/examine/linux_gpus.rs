@@ -316,6 +316,8 @@ pub const TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_NOTHING: &str = "0000:c3:0
 /// | `rocminfo` | agent matched, flag without `APU`, any other final target | `false` |
 /// | `rocminfo` | agent matched, no `Memory Properties:` line | this function, on the target the entry ends with |
 /// | `rocminfo` | agent listed as a GPU of its own | the same three flag rows on the agent's own target, or this function from `None` when it has no flag |
+/// | Windows `hipInfo` | block fills an empty row target | this function |
+/// | Windows `hipInfo` | block whose target a row already holds | unchanged: the block is that row's and is consumed, not applied |
 pub(super) fn apu_verdict_from_target(current: Option<bool>, target: &str) -> Option<bool> {
     if gfx_is_apu_family(target) {
         Some(true)
