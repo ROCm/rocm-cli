@@ -104,19 +104,35 @@ const LOCAL_REFUSAL_BODY_CAP: u64 = 4096;
 /// Whatever of a streamed response's refusal body has already arrived, up to
 /// [`LOCAL_REFUSAL_BODY_CAP`] bytes, cut back to a character boundary.
 ///
+/// `headers` chooses the framing the same way [`read_sse_body`] does for a
+/// 200: an engine that answers a non-200 with `Transfer-Encoding: chunked` is
+/// de-framed, because its chunk-size lines are wire detail and would otherwise
+/// reach the user inside the error text. Any other framing — a
+/// `Content-Length`, or a body the connection close ends — is read flat, which
+/// is the same thing for a body that fits in one read.
+///
 /// Best effort on purpose. Only the headers have been read at this point, and
 /// the request asked for `Connection: close`, so the body normally arrives
 /// straight behind them and the close ends the read. Anything else — a read
 /// timeout (the socket carries one), a short read, an engine that keeps the
-/// connection open — just ends the body early and the status line still
-/// reports the refusal: a clean 400 must not become a hang or a different
-/// error because the engine framed its body in a way this does not follow.
-fn read_refusal_body<R: Read>(reader: R) -> String {
+/// connection open, a chunk size this cannot parse — just ends the body early
+/// and the status line still reports the refusal: a clean 400 must not become
+/// a hang or a different error because the engine framed its body in a way
+/// this does not follow.
+fn read_refusal_body<R: BufRead>(reader: &mut R, headers: &str) -> String {
+    let chunked = header_value(headers, "Transfer-Encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     let mut buffer = Vec::new();
-    let mut limited = reader.take(LOCAL_REFUSAL_BODY_CAP);
-    // The error is deliberately dropped: `read_to_end` keeps the bytes it did
-    // read, and a partial body is more use than none.
-    let _ = limited.read_to_end(&mut buffer);
+    if chunked {
+        read_chunked_refusal_bytes(reader, &mut buffer);
+    } else {
+        // The error is deliberately dropped: `read_to_end` keeps the bytes it
+        // did read, and a partial body is more use than none.
+        let _ = reader
+            .by_ref()
+            .take(LOCAL_REFUSAL_BODY_CAP)
+            .read_to_end(&mut buffer);
+    }
     // The cap counts bytes, so it can fall inside a multi-byte character — as
     // can an engine that stops sending part-way through one. Converting that
     // half character lossily would end the refusal the user reads with a
@@ -130,6 +146,52 @@ fn read_refusal_body<R: Read>(reader: R) -> String {
         buffer.truncate(error.valid_up_to());
     }
     String::from_utf8_lossy(&buffer).into_owned()
+}
+
+/// Append a chunked refusal body's payload bytes to `buffer`, stopping at
+/// [`LOCAL_REFUSAL_BODY_CAP`].
+///
+/// Unlike [`read_chunked_sse_body`], which fails the turn when the framing
+/// breaks, every exit here is a plain return: the refusal is already decided
+/// and whatever was de-framed before the break is more use to the reader than
+/// an error that replaces the status line. A chunk the cap cuts short ends the
+/// loop too — the bytes behind it can no longer be told from a size line.
+fn read_chunked_refusal_bytes<R: BufRead>(reader: &mut R, buffer: &mut Vec<u8>) {
+    loop {
+        let remaining = LOCAL_REFUSAL_BODY_CAP.saturating_sub(buffer.len() as u64);
+        if remaining == 0 {
+            return;
+        }
+        let mut size_line = String::new();
+        if !matches!(reader.read_line(&mut size_line), Ok(read) if read > 0) {
+            return;
+        }
+        let size_text = size_line.trim();
+        if size_text.is_empty() {
+            continue;
+        }
+        // A chunk extension (`1f;name=value`) is framing, not payload.
+        let Some(size) = size_text
+            .split(';')
+            .next()
+            .and_then(|text| usize::from_str_radix(text.trim(), 16).ok())
+        else {
+            return;
+        };
+        if size == 0 {
+            return;
+        }
+        let wanted = (size as u64).min(remaining);
+        let before = buffer.len() as u64;
+        let _ = reader.by_ref().take(wanted).read_to_end(buffer);
+        if buffer.len() as u64 - before != wanted || wanted < size as u64 {
+            return;
+        }
+        let mut terminator = [0_u8; 2];
+        if reader.read_exact(&mut terminator).is_err() {
+            return;
+        }
+    }
 }
 
 pub(super) fn stream_json_from_local_endpoint(
@@ -171,7 +233,7 @@ pub(super) fn stream_json_from_local_endpoint(
     }
     let status_line = headers.lines().next().unwrap_or_default();
     if !status_line.contains(" 200 ") {
-        let body = read_refusal_body(&mut reader);
+        let body = read_refusal_body(&mut reader, &headers);
         let refusal = local_endpoint_refusal(status_line, &body);
         bail!("{refusal}");
     }
@@ -350,6 +412,61 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    /// The framing a local engine actually uses for a refusal: a body the
+    /// `Connection: close` ends. Written out rather than built from
+    /// `header_value`'s input so a test cannot agree with the parser by
+    /// construction.
+    const CLOSE_DELIMITED_REFUSAL_HEADERS: &str =
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n";
+
+    /// A non-200 answered with `Transfer-Encoding: chunked` is de-framed, not
+    /// read flat. Read flat, the chunk-size lines and their CRLFs land inside
+    /// the error text the user reads and the log keeps — `25\r\n{"error"...`
+    /// — which is exactly the wire detail ROCMAI-1407 exists to remove. The
+    /// 200 path has branched on this framing since it was written
+    /// (`read_sse_body`); the refusal path did not.
+    #[test]
+    fn a_chunked_refusal_body_is_de_framed_rather_than_read_flat() {
+        let headers = "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let body = r#"{"error":{"message":"model not loaded"}}"#;
+        // Two chunks, the second carrying a chunk extension, then the
+        // terminating zero chunk and its trailer line.
+        let (first, second) = body.split_at(17);
+        let wire = format!(
+            "{:x}\r\n{first}\r\n{:x};name=value\r\n{second}\r\n0\r\n\r\n",
+            first.len(),
+            second.len()
+        );
+
+        let de_framed = read_refusal_body(&mut Cursor::new(wire.into_bytes()), headers);
+        assert_eq!(de_framed, body);
+        for framing in ["\r\n", "name=value", &format!("{:x}", first.len())] {
+            assert!(
+                !de_framed.contains(framing),
+                "chunk framing `{framing}` reached the message: {de_framed}"
+            );
+        }
+    }
+
+    /// A chunked refusal the engine abandons mid-chunk still reports what was
+    /// de-framed, the same as the close-delimited case above: the refusal is
+    /// already decided, so a broken frame must not replace the status line
+    /// with a transport error.
+    #[test]
+    fn a_chunked_refusal_body_cut_mid_chunk_reports_what_arrived() {
+        let headers = "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // A complete 9-byte chunk, then a chunk that announces 0xff bytes and
+        // delivers ten before the engine stops answering.
+        let wire = "9\r\n{\"error\":\r\nff\r\n{\"message\"";
+        assert_eq!(
+            read_refusal_body(
+                &mut BufReader::new(StallsAfter(Cursor::new(wire.as_bytes().to_vec()))),
+                headers
+            ),
+            r#"{"error":{"message""#
+        );
+    }
+
     #[test]
     fn local_provider_endpoint_parser_supports_ipv6_loopback() {
         assert_eq!(
@@ -370,9 +487,12 @@ mod tests {
     /// discards the error and keeps the bytes (ROCMAI-1407).
     #[test]
     fn a_refusal_body_that_stops_part_way_through_reports_what_arrived() {
-        let partial = read_refusal_body(StallsAfter(Cursor::new(
-            br#"{"error":{"message":"model not"#.to_vec(),
-        )));
+        let partial = read_refusal_body(
+            &mut BufReader::new(StallsAfter(Cursor::new(
+                br#"{"error":{"message":"model not"#.to_vec(),
+            ))),
+            CLOSE_DELIMITED_REFUSAL_HEADERS,
+        );
         assert_eq!(partial, r#"{"error":{"message":"model not"#);
         assert_eq!(
             local_endpoint_refusal("HTTP/1.1 400 Bad Request", &partial),
@@ -394,7 +514,10 @@ mod tests {
     fn a_refusal_body_is_cut_on_a_character_boundary() {
         let whole = "{\"error\":{\"message\":\"caf\u{e9} \u{6f22}\u{5b57} \u{1f680}\"}}";
         assert_eq!(
-            read_refusal_body(Cursor::new(whole.as_bytes().to_vec())),
+            read_refusal_body(
+                &mut Cursor::new(whole.as_bytes().to_vec()),
+                CLOSE_DELIMITED_REFUSAL_HEADERS
+            ),
             whole
         );
 
@@ -403,7 +526,10 @@ mod tests {
             // `\u{1f680}` is four bytes, `inside` of them before the cut.
             let filler = "o".repeat(cap - inside);
             let body = format!("{filler}\u{1f680} past the cap");
-            let kept = read_refusal_body(Cursor::new(body.into_bytes()));
+            let kept = read_refusal_body(
+                &mut Cursor::new(body.into_bytes()),
+                CLOSE_DELIMITED_REFUSAL_HEADERS,
+            );
             assert!(
                 !kept.contains('\u{fffd}'),
                 "a character cut after {inside} of its four bytes reached the message as a \

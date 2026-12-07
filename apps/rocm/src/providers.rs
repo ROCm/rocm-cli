@@ -223,8 +223,14 @@ pub(crate) fn provider_stream_chat_with_callback(
 /// `rocm-core`'s `net.rs` states as its policy for `http_post_json_with_auth`,
 /// and these two funnels are the one seam every CLI chat caller passes through
 /// (`chat/turn.rs`, `serve_summary.rs`, `freeform_planner.rs`). One rewrite
-/// here therefore covers them all, and covers the remote providers for free,
+/// here therefore covers them all, and reaches the remote providers for free,
 /// since `post_json_with_headers` already includes the body (ROCMAI-1407).
+/// Reaching them is not the same as rewriting them: `context_overflow_message`
+/// keys on `exceed_context_size_error`, which is the local engine's own error
+/// type, and OpenAI and Anthropic word their context-length errors differently,
+/// so today only a locally served overflow is rewritten. What the remote
+/// providers gain is that their refusal arrives here at all, ready for a rule
+/// that recognises their shape.
 ///
 /// The `warn!` mirrors `chat_error_message` in the dashboard's
 /// `app/chat_runtime.rs`, so on both front ends the raw body still reaches
@@ -1072,12 +1078,14 @@ pub(crate) mod tests {
     }
 
     /// The refusal a llama.cpp-backed server sends when a request does not fit
-    /// the window it was served with. Three copies of this body exist and must
-    /// stay in step: this one, the mock's
+    /// the window it was served with. Every place this body literal is served
+    /// or asserted must stay in step with it — today this one, the mock's
     /// `start_refusing_as_context_overflow` in
     /// `tests/e2e-cucumber/src/mock_server.rs`, and the `CONTEXT_OVERFLOW_ERROR`
     /// the unit tests fabricate in `crates/rocm-dash-core/src/chat_error.rs`
-    /// and `crates/rocm-dash-tui/src/app/chat_runtime.rs`.
+    /// and `crates/rocm-dash-tui/src/app/chat_runtime.rs`. Grep for
+    /// `exceed_context_size_error` rather than trusting that list to be
+    /// complete.
     const LOCAL_CONTEXT_OVERFLOW_BODY: &str = r#"{"error":{"code":400,"message":"request (53820 tokens) exceeds the available context size (32768 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":53820,"n_ctx":32768}}"#;
 
     /// A refusal the user can act on reaches the one-shot CLI as a sentence,
@@ -1085,6 +1093,19 @@ pub(crate) mod tests {
     /// print `local provider returned HTTP/1.1 400 Bad Request` and drop the
     /// body that said why, while the dashboard's Chat tab explained the same
     /// refusal properly (ROCMAI-1407).
+    ///
+    /// The buffered `provider_chat` this drives is the funnel a `rocm chat`
+    /// invocation reaches when it resolves a prompt — from `--prompt` or from
+    /// piped stdin, both rendered through `chat::render_chat_prompt_text`. That
+    /// is one of the three ways `run_chat_command` (`apps/rocm/src/chat_cmd.rs`)
+    /// can branch, and the other two reach neither funnel: with `--prompt`
+    /// absent and stdin and stdout both terminals it hands off to the dashboard
+    /// chat, which sends through a backend of its own and explains an overflow
+    /// with its own `chat_error_message`; and where no prompt is resolved at all
+    /// it prints the status screen through `chat::render_chat_text`, which asks
+    /// `providers::provider_status` and sends no chat request for an overflow to
+    /// arise from. Outside `rocm chat` the freeform planner
+    /// (`apps/rocm/src/freeform_planner.rs`) reaches this same buffered funnel.
     #[test]
     fn a_local_context_overflow_is_explained_in_plain_language_not_as_a_status_line() -> Result<()>
     {
