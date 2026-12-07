@@ -414,6 +414,18 @@ Feature: Chat and endpoint detection
     When the user quits interactive chat
     Then interactive chat exits successfully
 
+  # `rocm chat --provider` is not applied by the interactive chat, which
+  # chooses its own provider. The CLI says so on standard error before the chat
+  # takes over the terminal, and `chat_route` in chat_cmd.rs decides it; this
+  # drives the real terminal path, which a unit test cannot reach.
+  @id:chat-interactive-notes-unapplied-provider-flag @requires-os:linux
+  Scenario: chat-32 - Interactive chat says --provider is not applied and how to switch
+    Given interactive chat uses an offline assistant
+    When the user opens interactive chat naming the Anthropic provider
+    And the user quits interactive chat
+    Then interactive chat exits successfully
+    And the terminal shows that --provider was not applied and how to switch
+
   # The dashboard's own view of what is running comes from the managed-service
   # registry, which is blind to an endpoint it never registered — one restored
   # from config, or an engine started outside the CLI. For those the tab kept
@@ -422,7 +434,7 @@ Feature: Chat and endpoint detection
   # by stopping the server itself rather than by removing its record, so the
   # registry cannot be what notices.
   @id:chat-stopped-model-reported-on-return @requires-os:linux
-  Scenario: chat-32 - Returning to the Chat view reports a model that stopped while the user was away
+  Scenario: chat-33 - Returning to the Chat view reports a model that stopped while the user was away
     Given a running managed model is available locally
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
@@ -434,7 +446,7 @@ Feature: Chat and endpoint detection
     Then interactive chat exits successfully
 
   @id:chat-stopped-model-refuses-the-message @requires-os:linux
-  Scenario: chat-33 - A message to a stopped model is refused rather than failing against it
+  Scenario: chat-34 - A message to a stopped model is refused rather than failing against it
     Given a running managed model is available locally
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
@@ -450,10 +462,10 @@ Feature: Chat and endpoint detection
   # slash branch — which the refusal used to sit below, so this route reached
   # the dead endpoint and produced the raw transport error the scenario above
   # exists to prevent. A separate scenario rather than another send appended to
-  # chat-33: the refusal from that scenario's first message is still on screen,
+  # chat-34: the refusal from that scenario's first message is still on screen,
   # so asserting it again there would pass whatever this route did.
   @id:chat-stopped-model-refuses-the-slash-command @requires-os:linux
-  Scenario: chat-34 - A /chat command to a stopped model is refused like any other message
+  Scenario: chat-35 - A /chat command to a stopped model is refused like any other message
     Given a running managed model is available locally
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation

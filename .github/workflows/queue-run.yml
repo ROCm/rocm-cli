@@ -7,8 +7,12 @@
 # prints the run's report and lane matrix, uploads the lanes' files, and passes
 # or fails with the run's verdict. It needs no credential and no permission:
 # the runner asks from where it stands. The runner is set up to run only this
-# workflow, nightly-queue.yml and queue-pr-run.yml as they are on main; that is
-# enforced on the runner, outside this repository.
+# workflow, nightly-queue.yml, queue-pr-run.yml and queue-pr-step.yml as they
+# are on main; that is enforced on the runner, outside this repository.
+# Any job naming `queue-report` can reach this persistent runner, so no queue
+# workflow may bring a credential onto it
+# (`assert_queue_workflow_holds_no_credential` in xtask/src/workflow_contract.rs,
+# which a test runs for each one).
 # What that protects is in docs/nightly-on-the-queue.md.
 name: E2E on the queue
 
@@ -28,6 +32,7 @@ on:
 permissions: {}
 
 # One run at a time; the queue side refuses a second while one is unfinished.
+# GitHub keeps one pending run: a newer dispatch or the schedule replaces it.
 concurrency:
   group: queue-run
   cancel-in-progress: false

@@ -409,10 +409,11 @@ pub(crate) enum Command {
     /// [preview] Chat with a configured assistant provider.
     ///
     /// In a terminal with no --prompt, opens the interactive chat (switch providers
-    /// there with /provider; --provider, --model, and --tools don't apply). With
-    /// --prompt, or a prompt piped on standard input, sends that one prompt and prints
-    /// the reply without terminal escape sequences. With --provider local and no
-    /// ready server that answers the prompt, it exits non-zero with the reason on
+    /// there with /provider; --provider, --model, and --tools don't apply, and a
+    /// --provider is noted on stderr before the chat opens). With --prompt, or a
+    /// prompt piped on standard input, sends that one prompt and prints the reply
+    /// without terminal escape sequences. With --provider local and no ready
+    /// server that answers the prompt, it exits non-zero with the reason on
     /// stderr, naming any other ready server and the --model that uses it. With
     /// --provider local, --tools always uses the built-in assistant and ignores
     /// --model. With --tools, an assistant-chosen value a Windows shell reads as
@@ -522,7 +523,9 @@ rocm update --json")]
     ///
     /// The default list is the curated recommendations, narrowed to the models this
     /// machine's GPU memory can hold and saying so; where that memory could not be read
-    /// it is not narrowed, and says that instead. The AMD Inference Microservices
+    /// it is not narrowed, and says that instead. On an integrated GPU the figure is the
+    /// pool it shares with the operating system, named as such rather than as VRAM, and
+    /// a shared pool that cannot be read counts as unmeasured. The AMD Inference Microservices
     /// (AIM) catalog of pre-built Docker images is not part of it: use --verbose to see
     /// every AIM image with the GPU families it supports, how many GPUs it needs, and
     /// whether it requires a Hugging Face token. Serve one with
@@ -910,6 +913,20 @@ mod tests {
     #[test]
     fn cli_command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// The serve wizard in the dashboard lists "automatic" followed by the
+    /// engines `rocm serve --engine` accepts. The dashboard cannot depend on
+    /// `rocm-core`, so it spells the list itself; this pins it to
+    /// `SUPPORTED_ENGINES`, and the literals are asserted too so changing both
+    /// sides together is caught.
+    #[test]
+    fn dash_engine_list_is_automatic_then_the_clis_supported_engines() {
+        use rocm_dash_tui::ui::serve_wizard::{ENGINE_AUTO, ENGINES};
+        assert_eq!(ENGINES[ENGINE_AUTO], "automatic");
+        assert_eq!(&ENGINES[ENGINE_AUTO + 1..], SUPPORTED_ENGINES.as_slice());
+        assert_eq!(ENGINES, ["automatic", "lemonade", "vllm", "aim"]);
+        assert_eq!(SUPPORTED_ENGINES, ["lemonade", "vllm", "aim"]);
     }
 
     /// `cli_version_string` is `ROCM_CLI_VERSION`, the one string

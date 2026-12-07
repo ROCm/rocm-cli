@@ -192,6 +192,12 @@ pub struct E2eWorld {
     /// a run whose failure is already the expected outcome — see the relaunch
     /// budget in `setup_gpu_model`.
     pub expect_xfail: bool,
+    /// Which kind of GPU memory a `model_catalog.feature` Given step planted,
+    /// so the step that checks the offered rows can require the one label that
+    /// host must produce instead of accepting either. Recorded here rather than
+    /// read back from `command_env`, which the first `rocm` invocation drains.
+    /// `None` outside those scenarios.
+    pub listing_gpu_memory_kind: Option<e2e::model_catalog_steps::ListingMemoryKind>,
     /// Extra environment for this scenario's next `rocm` invocation. A Given step
     /// records a behavioral precondition here; the When step remains a plain user
     /// action and consumes the fixture without exposing its mechanism in Gherkin.
@@ -469,6 +475,7 @@ impl Default for E2eWorld {
             legacy_rocm_path: None,
             serve_timeout_override: None,
             expect_xfail: false,
+            listing_gpu_memory_kind: None,
             command_env: Vec::new(),
             command_dir: None,
             route_statuses: Vec::new(),
@@ -910,12 +917,17 @@ impl Drop for E2eWorld {
 /// scenario. Black-box: reads the service_id from each on-disk record and calls
 /// `rocm services stop <id> --yes` with the same isolated env the scenario used.
 ///
-/// Returns a one-line account of what it found and how each stop went. Teardown
-/// discards it — there, a failure to stop is unfortunate but has no reader. The
-/// serve retry quotes it, because there this is the load-bearing step: if no
-/// record existed yet, or the stop failed, the next attempt runs against a device
-/// the previous one still owns, and the run must say so rather than let it look
-/// like a genuinely broken serve.
+/// Returns an account of what it found and how each stop went, one line per
+/// service (see [`e2e_cucumber::join_stop_outcomes`]). A stop that failed quotes
+/// the stop's stderr as one line, header first and cut to a maximum length (see
+/// [`e2e_cucumber::stop_failure_summary`]), since stderr is where the stop says
+/// why.
+///
+/// Teardown discards the account — there, a failure to stop is unfortunate but
+/// has no reader. The serve retry quotes it, because there this is the
+/// load-bearing step: if no record existed yet, or the stop failed, the next
+/// attempt runs against a device the previous one still owns, and the run must
+/// say so rather than let it look like a genuinely broken serve.
 fn stop_managed_services(
     root: &std::path::Path,
     env: &[(&'static str, std::ffi::OsString)],
@@ -972,7 +984,7 @@ fn stop_managed_services(
     if outcomes.is_empty() {
         return format!("no services recorded in {}", services_dir.display());
     }
-    outcomes.join("; ")
+    e2e_cucumber::join_stop_outcomes(&outcomes)
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────
