@@ -414,21 +414,22 @@ fn parse_cli() -> Result<Cli> {
 }
 
 /// What every version-reporting surface (`-V`/`--version`, `rocm version`, and
-/// the MCP in-process handler) prints. `format_cli_version` in `build.rs`
+/// the MCP in-process handler) prints. `format_cli_version` in `build-support/version.rs`
 /// computes this once from the ref and commit hash it already resolves and
 /// exports it as `ROCM_CLI_VERSION`, so these surfaces cannot disagree.
 ///
-/// A release tag `vX.Y.Z` is shown as `X.Y.Z (vX.Y.Z, <hash>)`. A branch,
-/// including `main`, is shown as `0.0.0-dev (<ref>, <hash>)`. Only an
+/// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A branch,
+/// including `main`, is shown as `0.0.0-dev (branch <ref>, commit <hash>)`, and a nightly as
+/// `X.(Y+1).0-nightly.<date> (branch <ref>, commit <hash>)`. Only an
 /// unresolved ref falls back to the workspace package version, which is not
-/// bumped per release (see the module docs in `build.rs`).
+/// bumped per release (see the module docs in `build-support/version.rs`).
 fn cli_version_string() -> String {
     env!("ROCM_CLI_VERSION").to_owned()
 }
 
 /// The leading version of [`cli_version_string`], without the parenthetical
 /// ref and hash. For one-token fields such as `rocm update`'s `cli: installed=`
-/// and a problem report's `cli_version`. `build.rs` exports it beside the full
+/// and a problem report's `cli_version`. `build-support/version.rs` exports it beside the full
 /// string, from the same function, so nothing here parses that string.
 fn cli_version_number() -> String {
     env!("ROCM_CLI_VERSION_NUMBER").to_owned()

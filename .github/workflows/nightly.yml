@@ -79,6 +79,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # build-support/version.rs derives the nightly version from the
+          # highest stable `v*` tag, so the tags must be present.
+          fetch-tags: true
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
@@ -130,8 +133,20 @@ jobs:
           restore-keys: |
             Linux-manylinux-release-
 
+      - name: Set nightly metadata
+        id: meta
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Build release binaries
         if: steps.check.outputs.skip != 'true'
+        env:
+          # The date the assets are named with. build-support/version.rs turns
+          # it into the nightly version, e.g. 0.4.0-nightly.20261203, and the
+          # docker run below forwards it for the same reason as the ref.
+          NIGHTLY_DATE: ${{ steps.meta.outputs.date }}
         run: |
           # The bind-mount source must exist and be owned by the runner user;
           # Docker would otherwise create it as root, leaving the non-root
@@ -157,13 +172,14 @@ jobs:
           #
           # ROCM_CLI_RELEASE_REF is forwarded explicitly: see release.yml's
           # Linux build step for why (this container sees none of GitHub's own
-          # GITHUB_REF_* env, which apps/rocm/build.rs would otherwise fall
+          # GITHUB_REF_* env, which build-support/version.rs would otherwise fall
           # back to).
           docker run --rm \
             -u "$(id -u):$(id -g)" \
             -e CARGO_HOME=/host-cargo \
             -e RUSTUP_HOME=/host-cargo/rustup \
             -e ROCM_CLI_RELEASE_REF="${GITHUB_REF_NAME}" \
+            -e ROCM_CLI_NIGHTLY_DATE="${NIGHTLY_DATE}" \
             -e AWS_LC_SYS_USE_SYSTEM \
             -v "$HOME/.cargo":/host-cargo \
             -v "$PWD":/work \
@@ -177,13 +193,6 @@ jobs:
               export PATH="/host-cargo/bin:$PATH"
               cargo build --release -p rocm -p rocmd -p xtask
             '
-
-      - name: Set nightly metadata
-        id: meta
-        if: steps.check.outputs.skip != 'true'
-        run: |
-          echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Package nightly bundle
         if: steps.check.outputs.skip != 'true'
@@ -270,6 +279,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # build-support/version.rs derives the nightly version from the
+          # highest stable `v*` tag, so the tags must be present.
+          fetch-tags: true
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
 
@@ -286,6 +298,8 @@ jobs:
         # can't recover the branch name either).
         env:
           ROCM_CLI_RELEASE_REF: ${{ needs.nightly.outputs.ref }}
+          # The date from the `nightly` job, so both platforms report one version.
+          ROCM_CLI_NIGHTLY_DATE: ${{ needs.nightly.outputs.date }}
         run: cargo build --release -p rocm -p rocmd -p xtask
 
       - name: Package Windows bundle
@@ -838,7 +852,7 @@ jobs:
       # than let that read as a product failure; a genuine hang still fails,
       # just later.
       E2E_TUI_TIMEOUT_SECS: "90"
-      # apps/rocm/build.rs falls back to GitHub's own GITHUB_HEAD_REF/
+      # build-support/version.rs falls back to GitHub's own GITHUB_HEAD_REF/
       # GITHUB_REF_NAME when this isn't set, but those never reach the WSL
       # guest's cargo build (wsl.exe doesn't share the calling process's
       # environment, and the guest's own checkout is a detached-HEAD clone by

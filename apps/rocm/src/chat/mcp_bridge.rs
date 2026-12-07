@@ -1384,13 +1384,20 @@ mod tests {
         // `cli_version_string()`, the function the handler itself calls, so a
         // regression in that function's content fails here too. Which leading
         // version a tag, `main`, or an unknown ref produces is the
-        // `format_cli_version_*` tests in `build.rs` (run via
+        // `format_cli_version_*` tests in `build-support/version.rs` (run via
         // `tests/build_metadata.rs`).
         let text = mcp_tool_result_text(&result);
+        let reference = env!("ROCM_CLI_VERSION_REF");
+        let kind = if reference == "unknown" {
+            "ref"
+        } else if reference.strip_prefix('v') == Some(env!("ROCM_CLI_VERSION_NUMBER")) {
+            "tag"
+        } else {
+            "branch"
+        };
         let version_line = format!(
-            "rocm-cli {} ({}, {})",
+            "rocm-cli {} ({kind} {reference}, commit {})",
             env!("ROCM_CLI_VERSION_NUMBER"),
-            env!("ROCM_CLI_VERSION_REF"),
             env!("ROCM_CLI_GIT_HASH")
         );
         assert!(text.lines().any(|line| line == version_line), "{text}");

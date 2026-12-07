@@ -1246,7 +1246,7 @@ jobs:
       E2E_INCLUDE_NIGHTLY: "${{ inputs.include_nightly && '1' || '' }}"
       # Heavy @merge-queue serves run only in the merge queue.
       E2E_MERGE_QUEUE: "${{ github.event_name == 'merge_group' && '1' || '' }}"
-      # apps/rocm/build.rs falls back to GitHub's own GITHUB_HEAD_REF/
+      # build-support/version.rs falls back to GitHub's own GITHUB_HEAD_REF/
       # GITHUB_REF_NAME when this isn't set, but those never reach the WSL
       # guest's cargo build (wsl.exe doesn't share the calling process's
       # environment, and the guest's own checkout is a detached-HEAD clone by
