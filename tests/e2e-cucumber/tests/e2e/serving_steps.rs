@@ -821,10 +821,13 @@ async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
     // `Stack backtrace:` of a dozen more under it. That lands within one row of
     // 24 — so a backtrace one frame longer pushes `failed: the server process
     // exited` off the top and the assertion fails on a message the CLI printed
-    // perfectly well. The frame count is not fixed: whether `rocm::run` is
-    // inlined into `rocm::main` is a codegen decision, and it flipped on an
-    // unrelated chat-provider change (ROCMAI-1407), turning this scenario red
-    // with nothing on the serve path touched. Grow the rows so the assertion
+    // perfectly well. The frame count is not fixed: the backtrace grew by a
+    // frame on an unrelated chat-provider change (ROCMAI-1407), turning this
+    // scenario red with nothing on the serve path touched. An inlining
+    // decision around `rocm::run`/`rocm::main` is the likely cause and would
+    // explain it, but that was not reproduced by building both commits and
+    // diffing the backtraces — what is established is that the margin is one
+    // row and that an unrelated change consumed it. Grow the rows so the assertion
     // reads the whole message instead of whatever last fitted, the same fix
     // `therock_steps.rs` and `comfyui_steps.rs` already carry.
     //

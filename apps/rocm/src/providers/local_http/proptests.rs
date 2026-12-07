@@ -2,13 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Property tests for the local provider's SSE transport readers, declared
-//! from `local_http.rs` so they sit with the readers they test.
+//! Property tests for the local provider's transport readers — the SSE ones
+//! for a 200 and the refusal one for anything else — declared from
+//! `local_http.rs` so they sit with the readers they test.
 //!
-//! Each property re-frames one of the SSE bodies the unit tests in
-//! `providers.rs` already use (plus the same shape with CRLF line endings and
-//! multi-byte UTF-8 content): it re-chunks it, truncates it, stalls it, or
-//! interrupts its reads. None of them generates SSE text from scratch.
+//! Each property re-frames one of the bodies the unit tests in `providers.rs`
+//! and `local_http.rs` already use (plus the same shape with CRLF line endings
+//! and multi-byte UTF-8 content): it re-chunks it, truncates it, stalls it, or
+//! interrupts its reads. None of them generates body text from scratch.
 
 use super::*;
 use crate::test_support::{proptest_cases, split_at_offsets};
@@ -306,6 +307,87 @@ proptest! {
         let result = close_delimited_events(&mut close_delimited);
         prop_assert!(result.is_ok(), "close-delimited read failed: {:#}", result.unwrap_err());
         prop_assert_eq!(result.unwrap(), whole);
+    }
+}
+
+/// The refusal bodies a non-200 carries, as the unit tests already use them:
+/// the context-overflow body `providers.rs` serves, the plain refusal beside
+/// it, and one with 2-, 3- and 4-byte UTF-8 sequences so a cap cut or a
+/// truncation can land inside a character. None contains a CRLF, so chunk
+/// framing in a result is framing that leaked rather than payload.
+const REFUSAL_FIXTURES: &[&str] = &[
+    r#"{"error":{"code":400,"message":"request (53820 tokens) exceeds the available context size (32768 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":53820,"n_ctx":32768}}"#,
+    r#"{"error":{"message":"model not loaded"}}"#,
+    "{\"error\":{\"message\":\"caf\u{e9} \u{6f22}\u{5b57} \u{1f680} refus\u{e9}\"}}",
+];
+
+const CHUNKED_REFUSAL_HEADERS: &str =
+    "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n";
+const CLOSE_DELIMITED_REFUSAL_HEADERS: &str =
+    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n";
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(proptest_cases(256)))]
+
+    /// Chunked transfer coding is transparent to the refusal reader too: any
+    /// chunk layout of a body under the cap de-frames back to exactly the
+    /// body, with no size line, extension or CRLF left in the text the user
+    /// reads. The unit tests pin one hand-written layout; this pins every
+    /// layout the generator reaches.
+    #[test]
+    fn refusal_reader_is_chunk_layout_invariant(
+        fixture in 0..REFUSAL_FIXTURES.len(),
+        offsets in prop::collection::vec(any::<usize>(), 0..32),
+    ) {
+        let body = REFUSAL_FIXTURES[fixture];
+        prop_assert!(
+            (body.len() as u64) < LOCAL_REFUSAL_BODY_CAP,
+            "a fixture at or over the cap would be cut, not de-framed"
+        );
+        let (wire, _) = chunk_encode(body.as_bytes(), &offsets);
+        let mut reader = BufReader::new(EofSpinGuard::new(wire));
+        prop_assert_eq!(read_refusal_body(&mut reader, CHUNKED_REFUSAL_HEADERS), body);
+    }
+
+    /// Whatever the framing, however the body is chunked and wherever the
+    /// engine stops sending, the refusal reader returns a prefix of what the
+    /// engine meant to send, never more than the cap, never a replacement
+    /// character from a cut mid-sequence, and never spinning at end-of-stream.
+    /// The repeat count takes the body past the cap for part of the range, so
+    /// the bound and the prefix property are tested together rather than on
+    /// disjoint inputs.
+    #[test]
+    fn refusal_reader_returns_a_bounded_prefix_whatever_the_framing(
+        fixture in 0..REFUSAL_FIXTURES.len(),
+        repeats in 1usize..40,
+        offsets in prop::collection::vec(any::<usize>(), 0..32),
+        cut in any::<usize>(),
+        chunked in any::<bool>(),
+    ) {
+        let body = REFUSAL_FIXTURES[fixture].repeat(repeats);
+        let (wire, headers) = if chunked {
+            (chunk_encode(body.as_bytes(), &offsets).0, CHUNKED_REFUSAL_HEADERS)
+        } else {
+            (body.as_bytes().to_vec(), CLOSE_DELIMITED_REFUSAL_HEADERS)
+        };
+        let cut = cut % (wire.len() + 1);
+        let mut reader = BufReader::new(EofSpinGuard::new(wire[..cut].to_vec()));
+        let kept = read_refusal_body(&mut reader, headers);
+        prop_assert!(
+            kept.len() as u64 <= LOCAL_REFUSAL_BODY_CAP,
+            "{} bytes past the cap",
+            kept.len()
+        );
+        prop_assert!(
+            body.starts_with(kept.as_str()),
+            "the reader invented bytes the engine did not send: {:?}",
+            kept
+        );
+        prop_assert!(
+            !kept.contains('\u{fffd}'),
+            "a cut mid-character reached the message: {:?}",
+            kept
+        );
     }
 }
 
