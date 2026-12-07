@@ -739,9 +739,11 @@ pub const APU_UNIFIED_MEMORY_FIX_ID: &str = "fix-25-apu-unified-memory";
 ///
 /// Built from the probe's own constants rather than typed out, so a correction
 /// to the kernel's wording moves the detector, the paste table and this gate
-/// together. Both are plain lower-case text with no regex metacharacter in
-/// them, so each drops straight into an alternation branch.
-/// `the_anchor_is_built_from_the_probes_own_phrases` holds that.
+/// together -- a property held by the code below, which no test can pin, since
+/// a hand-typed copy is the same text until the kernel's wording changes. Both
+/// are plain lower-case text with no regex metacharacter, so each drops into an
+/// alternation branch; that and the gate behaviour are held by
+/// `the_anchor_gate_admits_the_refusal_and_refuses_the_collision`.
 fn apu_unified_memory_anchor_pattern() -> String {
     format!(
         "{}|{}",
@@ -898,7 +900,7 @@ fn kernel_ceiling_rule(ram_gib: f64) -> &'static str {
     if ram_gib.mul_add(-KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED, ram_gib)
         < 2.0 * KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB
     {
-        "half of RAM - RAM/64, which is what it uses once that would leave under 3 GiB"
+        "half of (RAM - RAM/64), which the kernel uses when RAM - RAM/64 is under 3 GiB"
     } else {
         "RAM - RAM/64 - 1.5 GiB"
     }
@@ -953,7 +955,9 @@ fn recommended_limits(ram_gib: f64) -> Option<(u64, u64)> {
 /// `Examination` is deserialized as well as probed, so a `system_ram_gib` of
 /// `0.0` reaches this check from a replayed or hand-written document even on a
 /// host whose own `/proc/meminfo` could never produce one -- and this function
-/// would then print a ceiling of "about -0.7 GiB".
+/// would then quote a kernel ceiling derived from no memory at all. No figure
+/// is named for it: the one that would appear depends on which ceiling model is
+/// in force, and goes stale when that moves.
 fn no_recommendation_reason(ram_gib: f64) -> String {
     let kernel_ceiling_gib = kernel_host_memory_ceiling_gib(ram_gib);
     let rule = kernel_ceiling_rule(ram_gib);
@@ -1247,44 +1251,39 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
         }
     }
 
-    // What the two figures above are, and what they are not. Both come from
-    // `/proc/cmdline`, which is the command line the running kernel was booted
-    // with -- so they are the boot-time request, not necessarily what is being
-    // enforced right now.
+    // Both figures come from `/proc/cmdline`: the boot-time request. Neither
+    // drifts after boot, and an earlier version of this comment was wrong to
+    // say the page limit could. Both are consumed once at init --
+    // `amdgpu_ttm_init` sizes the aperture, and
+    // `amdgpu_amdkfd_gpuvm_init_mem_limits` copies
+    // `max_ttm_mem_limit = ttm_tt_pages_limit() << PAGE_SHIFT`. The sysfs file
+    // is mode 0644, but its only live reader is `ttm_tt_populate`'s loop, a
+    // soft swap-out threshold that `break`s when `ttm_global_swapout` finds
+    // nothing to swap. A write there moves neither number, so a cmdline pair
+    // cannot have been "corrected" or "narrowed" live. The refusal this entry
+    // reports never touches that cap anyway: `svm_range_new` reserves
+    // `USERPTR`, for which `amdgpu_amdkfd_reserve_mem_limit` sets only
+    // `system_mem_needed` against the RAM-derived `max_system_mem_limit`.
     //
-    // The two differ in how far that can drift. `amdgpu.gttsize` is consumed
-    // once, when amdgpu sets the aperture up at probe time, so the cmdline
-    // value is the value in force. `ttm.pages_limit` is a writable module
-    // parameter that TTM consults on each populate, so a root user who writes
-    // a different number through sysfs after boot changes the ceiling
-    // immediately and nothing on the command line records it. That can read
-    // either way: a host whose cmdline pair disagrees may have been corrected
-    // live, and a host whose cmdline pair agrees may have been narrowed live.
-    //
-    // The sysfs path is named with its module directory left open because the
-    // module has two names, exactly as the cmdline parameter does: in-tree TTM
-    // is `/sys/module/ttm/parameters/pages_limit` and the out-of-tree
-    // `amdgpu-dkms` build is `/sys/module/amdttm/parameters/pages_limit`.
-    // Confirmed on a gfx942 host carrying both, each `-rw-r--r--` and so
-    // root-writable. Naming only one would send half the readers to a path
-    // their machine does not have, and this entry already treats
-    // `ttm.`/`amdttm.` as the same parameter on the command line.
-    //
-    // Disclosed rather than worked around. The remedy this entry recommends is
-    // a GRUB edit plus a reboot, which is the path `/proc/cmdline` does
-    // reflect, and reading the sysfs file would need the examination to carry
-    // a second source for one of the two parameters -- so the honest fix is to
-    // say which reading this is, in the same place the entry already discloses
-    // the discrete-card ambiguity and the kernel-log scan window.
-    if pages_limit.is_some() {
-        evidence.push(
-            "these figures are read from /proc/cmdline, the command line this kernel booted \
-             with: ttm.pages_limit can also be set live under /sys/module/ttm/parameters/ (or \
-             /sys/module/amdttm/parameters/ with the out-of-tree driver), and a change made \
-             there after boot is not visible here"
-                .to_owned(),
-        );
-    }
+    // What the reading does miss is a parameter set as a module option in
+    // `/etc/modprobe.d/`: in force from module load, never on `/proc/cmdline`.
+    // That is exactly the host the `(None, None)` and single-parameter arms
+    // above call "not set", so the caveat is unconditional -- the arm reporting
+    // nothing set is the one that most needs it. Both sysfs spellings are named
+    // because the module has two, as the cmdline parameter does: in-tree `ttm`
+    // and out-of-tree `amdttm`, confirmed on a gfx942 host. Reading sysfs as
+    // the primary source would give the value in force whichever way it was set
+    // -- the better source, not a hazard -- but needs a second reading carried
+    // for both parameters; until then this says which reading it is.
+    evidence.push(
+        "these figures are read from /proc/cmdline, the command line this kernel booted with: \
+         either parameter can instead be set as a module option in /etc/modprobe.d/ (options \
+         ttm pages_limit=..., options amdgpu gttsize=...), in force from module load and never \
+         shown there, so one reported here as not set may still be in force -- \
+         /sys/module/ttm/parameters/pages_limit (or /sys/module/amdttm/parameters/ with the \
+         out-of-tree driver) and /sys/module/amdgpu/parameters/gttsize show what is in force"
+            .to_owned(),
+    );
 
     // The two bare parameter-name keywords are scored only once the paste has
     // named a refused reservation; see `apu_unified_memory_anchor_pattern`.
@@ -1321,7 +1320,8 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
         // plan below, which is what such a reading honestly deserves. Zero and
         // negative belong there for the same reason and were missed: they are
         // not measurements either, and `no_recommendation_reason` ran on them
-        // and told a user their kernel caps host memory "at about -0.7 GiB".
+        // and quoted a kernel host-memory cap derived from no memory at all.
+        // No figure is named for it: see `no_recommendation_reason`.
         // `detect_system_ram_gib` now refuses to report one, as its own Windows
         // branch always has, but `Examination` is deserialized as well as
         // probed -- a replayed or hand-written document still reaches here --
@@ -3085,8 +3085,10 @@ mod tests {
              {summary}"
         );
         assert!(
-            summary.contains("half of RAM - RAM/64"),
-            "the quoted rule has to be the branch the figure came from: {summary}"
+            summary.contains("half of (RAM - RAM/64)"),
+            "the quoted rule has to be the branch the figure came from, and has to bracket \
+             the subtraction: the kernel computes (RAM - RAM/64)/2, not RAM/2 - RAM/64: \
+             {summary}"
         );
         assert!(
             !summary.contains("at about RAM - RAM/64 - 1.5 GiB"),
@@ -3207,72 +3209,78 @@ mod tests {
         }
     }
 
-    /// The evidence says which reading the two parameters are, because one of
-    /// them can be changed after boot without the command line showing it.
+    /// The evidence says which reading the two parameters are, and names the
+    /// gap that reading actually has.
     ///
-    /// `/proc/cmdline` is the boot-time request. `amdgpu.gttsize` is consumed
-    /// once at probe, so for it the command line is the live value; but
-    /// `ttm.pages_limit` is a writable module parameter that TTM consults as it
-    /// populates, so a root user can narrow or widen the real ceiling through
-    /// `/sys/module/ttm/parameters/pages_limit` and leave the cmdline pair
-    /// saying something else. The entry cannot see that, and so says so --
-    /// beside the discrete-card ambiguity and the kernel-log scan window it
-    /// already discloses.
-    ///
-    /// Only where a page limit was actually read: a host that sets neither
-    /// parameter has no such reading to qualify, and the sentence would be
-    /// noise on the commonest APU there is.
+    /// `/proc/cmdline` is the boot-time request, and for both parameters it is
+    /// also the value in force: `amdgpu.gttsize` sizes the aperture at probe,
+    /// and `amdgpu_amdkfd_gpuvm_init_mem_limits` snapshots `ttm.pages_limit`
+    /// once. What the command line really misses is a parameter set as a module
+    /// option in `/etc/modprobe.d/`, which is in force from module load and
+    /// never appears there. That is true of every host, including -- most
+    /// importantly -- the one this entry reports as setting neither parameter,
+    /// so the caveat is unconditional and every arm is checked for it here.
     #[test]
-    fn the_evidence_says_the_page_limit_is_the_boot_time_reading() {
-        const LIVE_PATH: &str = "/sys/module/ttm/parameters/";
+    fn the_evidence_names_the_module_option_gap_on_every_arm() {
+        const MODPROBE_DIR: &str = "/etc/modprobe.d/";
+        const CMDLINE: &str = "/proc/cmdline";
 
         let mut inconsistent = apu_host();
         inconsistent.amdgpu_gttsize_mib = Some(98_304);
         inconsistent.ttm_pages_limit = Some(8_388_608);
-        let evidence = check_25_apu_unified_memory(&inconsistent, "")
-            .evidence
-            .join("\n");
-        assert!(
-            evidence.contains(LIVE_PATH) && evidence.contains("/proc/cmdline"),
-            "a page limit that was read has to be labelled as the boot-time one, and the live \
-             override named: {evidence}"
-        );
 
-        // The page limit alone, with no gttsize beside it: still a reading
-        // that can have been overridden, so still qualified.
         let mut pages_only = apu_host();
         pages_only.ttm_pages_limit = Some(8_388_608);
-        let pages_only_evidence = check_25_apu_unified_memory(&pages_only, "")
-            .evidence
-            .join("\n");
-        assert!(
-            pages_only_evidence.contains(LIVE_PATH),
-            "the single-parameter arm reads the same figure and needs the same caveat: \
-             {pages_only_evidence}"
-        );
 
-        // Neither parameter set: nothing was read off the command line that a
-        // sysfs write could contradict.
-        let untouched = check_25_apu_unified_memory(&apu_host(), "")
-            .evidence
-            .join("\n");
-        assert!(
-            !untouched.contains(LIVE_PATH),
-            "with no page limit read there is nothing to qualify: {untouched}"
-        );
-
-        // And a gttsize on its own does not drag the caveat in: that parameter
-        // really is consumed once, so the command line is its live value.
         let mut gttsize_only = apu_host();
         gttsize_only.amdgpu_gttsize_mib = Some(98_304);
-        let gttsize_only_evidence = check_25_apu_unified_memory(&gttsize_only, "")
-            .evidence
-            .join("\n");
-        assert!(
-            !gttsize_only_evidence.contains(LIVE_PATH),
-            "amdgpu.gttsize is consumed at probe time and is not live-overridable, so the \
-             caveat must not be attached to it: {gttsize_only_evidence}"
-        );
+
+        for (what, host) in [
+            ("a disagreeing pair", inconsistent),
+            ("the page limit alone", pages_only),
+            ("gttsize alone", gttsize_only),
+            // The arm that reports "sets neither": a modprobe.d option is
+            // invisible here, so this is the host the caveat matters most on,
+            // and it is the arm an earlier gate left without one.
+            ("neither parameter", apu_host()),
+        ] {
+            let evidence = check_25_apu_unified_memory(&host, "").evidence.join("\n");
+            assert!(
+                evidence.contains(CMDLINE) && evidence.contains(MODPROBE_DIR),
+                "{what}: the reading has to be labelled as the boot command line and the \
+                 module-option gap named: {evidence}"
+            );
+        }
+    }
+
+    /// The evidence does not tell users a sysfs write can move the ceiling.
+    ///
+    /// It cannot. `ttm_tt_populate` is the only live reader of
+    /// `ttm.pages_limit` and treats it as a soft swap-out threshold -- its loop
+    /// breaks when `ttm_global_swapout` finds nothing to swap and the populate
+    /// proceeds -- while the GTT aperture and KFD's `max_ttm_mem_limit` are
+    /// both fixed at init. This entry claimed the opposite for several rounds,
+    /// so the retraction is pinned here rather than left to the comment above
+    /// the evidence line.
+    #[test]
+    fn the_evidence_does_not_claim_a_live_sysfs_override() {
+        let mut host = apu_host();
+        host.amdgpu_gttsize_mib = Some(98_304);
+        host.ttm_pages_limit = Some(8_388_608);
+        let evidence = check_25_apu_unified_memory(&host, "").evidence.join("\n");
+        for wrong in [
+            "set live",
+            "corrected",
+            "narrowed live",
+            "after boot",
+            "changes the ceiling",
+        ] {
+            assert!(
+                !evidence.contains(wrong),
+                "the live-override claim was retracted as wrong against upstream TTM and KFD, \
+                 so {wrong:?} must not come back: {evidence}"
+            );
+        }
     }
 
     /// The two amdkfd SVM lines are different faults, and the log detector
@@ -3899,21 +3907,28 @@ mod tests {
         );
     }
 
-    /// The anchor gate quotes the probe's own phrases, not a third copy of
-    /// them.
+    /// The anchor admits the kernel's refusal, refuses the address collision,
+    /// and carries nothing a regex would reinterpret.
     ///
-    /// All three sites that match the amdkfd refusal -- `svm_log_kind`, the
-    /// paste table `KEYWORDS_APU_UNIFIED_MEMORY`, and this gate -- now read
-    /// `examine`'s constants, so a correction to the kernel's wording moves
-    /// them together. The gate carried its own hand-typed copy of both halves,
-    /// which is how a correction could have reached two of the three.
+    /// **It does not pin that the pattern is built from `examine`'s constants,
+    /// and the earlier name said it did.** `pattern.contains(...)` is equally
+    /// true of a hand-typed copy of the same words, so swapping the constants
+    /// back for literals leaves this green -- confirmed by mutation. There is
+    /// no assertion that would catch it either: a test can only compare text
+    /// with text, and the two are the same text until the kernel's wording
+    /// changes. The single-definition property is held by the code reading
+    /// `crate::examine`'s constants directly, which review can see and a test
+    /// cannot.
     ///
-    /// The regex-metacharacter check is not incidental: the pattern is compiled
-    /// by `symptom_matches`, so a phrase that acquired a `(` or a `*` would
-    /// either stop meaning what it says or fail to compile at all, and
+    /// What is pinned here is behaviour. The resident-limit refusal anchors
+    /// the bare parameter names and the collision phrase does not, driven
+    /// through the public entry point; and both phrases are plain lower-case
+    /// text. That last check is not incidental: the pattern is compiled by
+    /// `symptom_matches`, so a phrase that acquired a `(` or a `*` would either
+    /// stop meaning what it says or fail to compile at all, and
     /// `Regex::new(...).is_ok_and(...)` swallows the second silently.
     #[test]
-    fn the_anchor_is_built_from_the_probes_own_phrases() {
+    fn the_anchor_gate_admits_the_refusal_and_refuses_the_collision() {
         let pattern = apu_unified_memory_anchor_pattern();
         assert!(
             pattern.contains(crate::examine::SVM_MAPPING_FAILED)

@@ -1150,8 +1150,10 @@ fn offload_suggestion(
 /// more than it does, and an integer figure sits beside the integer figures in
 /// the report. The `1e-6` keeps floating-point error in the GiB figure from
 /// costing a whole MiB. Every line that shows the host's memory in MiB goes
-/// through here, so two lines never show it differently.
-const fn whole_mib_offered(gib: f64) -> f64 {
+/// through here, so two lines never show it differently -- including the
+/// repository-wide table in [`crate::gguf_repo_fit`], which is why this is
+/// visible past this module.
+pub(crate) const fn whole_mib_offered(gib: f64) -> f64 {
     gib.mul_add(1024.0, 1e-6).floor()
 }
 

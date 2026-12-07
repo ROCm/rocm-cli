@@ -282,7 +282,7 @@ pub(super) const KEYWORDS_APU_UNIFIED_MEMORY: KeywordTable = &[
     // all, only add to one (50 + 20 = 70). Pinned by
     // `a_cmdline_paste_alone_cannot_reach_the_threshold_by_summing` and
     // `the_parameter_names_are_withheld_without_a_failure_anchor`; the same
-    // defect, and the same fix, as `KEYWORDS_VLLM_EXTENSION_LOAD` above.
+    // defect, and the same fix, as `KEYWORDS_VLLM_EXTENSION_LOAD` below.
     (
         r"(?:amd)?ttm\.pages_limit",
         20,

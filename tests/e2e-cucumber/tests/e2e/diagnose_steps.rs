@@ -5681,6 +5681,52 @@ async fn machine_with_a_discrete_card_that_measures(world: &mut E2eWorld) {
     );
 }
 
+/// A single integrated GPU whose shared pool is readable, so the repository
+/// answer compares against a pool rather than against dedicated VRAM.
+///
+/// The same gfx1151 host diagnose-81 plants, with its aperture readable for the
+/// reason that scenario needs it: an APU whose pool cannot be read reaches
+/// "not compared" instead, and the disclosure this scenario is about is never
+/// rendered. One card only -- a second AMD card sends the examination down the
+/// ordinal-ambiguity guard and the pool is withheld.
+#[given("a machine whose only GPU is integrated and shares system memory")]
+async fn machine_with_an_integrated_gpu_that_measures(world: &mut E2eWorld) {
+    plant_single_gpu_with_memory(
+        world,
+        GFX1151_TARGET_VERSION,
+        Some(CARVE_OUT_BYTES),
+        Some(APERTURE_BYTES),
+    );
+}
+
+#[then(
+    "the repository answer says the pool is shared with the operating system, not dedicated VRAM"
+)]
+async fn assert_the_repository_answer_discloses_the_shared_pool(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "{:?}", world.cli_stderr);
+    let output = world.cli_output.clone().unwrap_or_default();
+    // The premise: a row actually reached a verdict. Without one the answer is
+    // "not compared", there is no figure to disclose, and the assertions below
+    // would be checking the wrong branch.
+    assert!(
+        output.contains("fits: about") || output.contains("does not fit: about"),
+        "premise: a quantization has to have been compared with the pool:\n{output}"
+    );
+    assert!(
+        output.contains("integrated GPU"),
+        "the figure behind those verdicts has to be named as an integrated GPU's:\n{output}"
+    );
+    assert!(
+        output.contains("shares with the operating system"),
+        "and has to be disclosed as shared with the OS, as the single-file answer \
+         discloses it:\n{output}"
+    );
+    assert!(
+        !output.contains("dedicated VRAM"),
+        "an APU's pool is the one thing this answer must not call it:\n{output}"
+    );
+}
+
 #[then("the heading counts the quantizations that were compared, not every row of the table")]
 async fn assert_the_heading_counts_what_was_compared(world: &mut E2eWorld) {
     assert_eq!(world.cli_rc, Some(0), "{:?}", world.cli_stderr);

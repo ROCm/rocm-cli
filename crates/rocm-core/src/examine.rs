@@ -374,16 +374,21 @@ pub struct Examination {
     /// aperture is made of, so a limit below `gttsize * 256` caps the aperture
     /// no matter what `gttsize` says.
     ///
-    /// This is the **boot-time** figure, and unlike `gttsize` it can go stale.
-    /// `amdgpu.gttsize` is consumed once, when amdgpu sets the aperture up, so
-    /// the command line is the value in force; `ttm.pages_limit` is a writable
-    /// module parameter (`/sys/module/ttm/parameters/pages_limit`, or
+    /// This is the **boot-time** figure, as `gttsize` is, and like `gttsize` it
+    /// is also the value in force: KFD snapshots the page limit once, in
+    /// `amdgpu_amdkfd_gpuvm_init_mem_limits`, and the GTT aperture is sized
+    /// once in `amdgpu_ttm_init`. `/sys/module/ttm/parameters/pages_limit` (or
     /// `/sys/module/amdttm/...` with the out-of-tree driver -- the same two
-    /// spellings the command line has) that TTM consults as it populates, so a
-    /// root user can change the ceiling after boot with nothing on the command
-    /// line to record it. The reader is
+    /// spellings the command line has) is writable, but its only live reader is
+    /// `ttm_tt_populate`, where it is a soft swap-out threshold rather than the
+    /// ceiling; writing it moves neither the aperture nor KFD's cap.
+    ///
+    /// What this reading does miss is a value set as a module option
+    /// (`options ttm pages_limit=...` in `/etc/modprobe.d/`), which is in force
+    /// from module load and never reaches `/proc/cmdline` -- so `None` here
+    /// means "not on the command line", not "not set". The reader is
     /// `diagnose::linux::check_25_apu_unified_memory`, which says so in its
-    /// evidence rather than presenting the pair as the live configuration.
+    /// evidence rather than presenting the pair as the whole configuration.
     #[serde(default)]
     pub ttm_pages_limit: Option<u64>,
     pub kfd: Option<Device>,

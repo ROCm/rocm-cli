@@ -842,16 +842,25 @@ pub struct ContextRequest {
 /// Size a GGUF model outside the catalog from its file header.
 ///
 /// Acts only on an answer of [`UndeterminedReason::ModelNotCurated`] whose
-/// reference names a GGUF. Every other answer keeps its verdict, plan and
-/// alternatives; the only thing added to it is, when `--context-size` or
+/// reference names a single GGUF. Every other answer keeps its verdict, plan
+/// and alternatives; the only thing added to it is, when `--context-size` or
 /// `--kv-cache-type` was passed, an evidence line saying why the flag did not
 /// apply. The verdict stays `Undetermined`: what is added is [`ModelReadiness::estimate`]
 /// and the evidence that goes with it. `source` is the only thing that reads a
 /// file or the network, and it reads the header, never the weights.
 ///
+/// **One answer is left silent rather than explained**: a bare `owner/repo`
+/// with no quantization, which names a repository instead of one file. Both
+/// flags *do* apply there -- [`crate::gguf_repo_fit::attach_repository_fit`],
+/// which the caller runs beside this, sizes every quantization in the
+/// repository for them -- so no note about a flag that did not apply is owed,
+/// and this returns a no-op carrying none, for a default request and for an
+/// explicit override alike.
+///
 /// Three steps, each its own function: [`plan_context_estimate`] decides whether
 /// there is a file to read (and, when there is not, what to say about flags that
-/// were passed), [`read_context_estimate`] reads the header and sizes it, and
+/// were passed -- subject to the repository exception above),
+/// [`read_context_estimate`] reads the header and sizes it, and
 /// [`apply_context_estimate`] rewrites the readiness for what came back.
 pub fn attach_context_estimate(
     readiness: &mut ModelReadiness,

@@ -3308,12 +3308,23 @@ sized to this machine's usable RAM (three quarters of it, rounded down to a
 whole GiB, with the page limit the MiB figure x 256), says it needs sudo and a
 reboot, and leaves the BIOS carve-out in the notes rather than among the
 commands. `rocm fix fix-25-apu-unified-memory` prints the plan and changes
-nothing. The evidence also says the pair was read off the boot command line and
-that `ttm.pages_limit` can be set live under `/sys/module/ttm/parameters/` (or
-`/sys/module/amdttm/parameters/` with the out-of-tree driver). Worth confirming
-on this host which of the two directories exists and that `pages_limit` in it
-is writable, since that caveat is the reason the figures are not presented as
-the live configuration.
+nothing. The evidence also says the pair was read off the boot command line, and
+that either parameter can instead be set as a module option in
+`/etc/modprobe.d/` — which is in force from module load and never appears on
+`/proc/cmdline`, so one reported as "not set" may still be in force. Check that
+sentence is present on this host, and check it is present again after removing
+both parameters from `GRUB_CMDLINE_LINUX_DEFAULT` and rebooting: the arm that
+reports neither parameter set is the one the caveat matters most on.
+
+Then confirm the values it points at. `cat /sys/module/ttm/parameters/pages_limit`
+(or `/sys/module/amdttm/parameters/pages_limit` with the out-of-tree driver) and
+`cat /sys/module/amdgpu/parameters/gttsize` show what is actually in force,
+whichever way it was set, so they should agree with the command line on this
+host. Note which of the two TTM directories exists here. Writing to
+`pages_limit` is *not* a way to change the aperture: it is mode `0644`, but its
+only live reader is `ttm_tt_populate`'s swap-out loop, and both the GTT aperture
+and KFD's `max_ttm_mem_limit` are fixed at init — a GRUB edit plus a reboot
+remains the only route, which is what the plan offers.
 
 "Usable" rather than "installed" is the figure to check it against: the pair is
 sized from `MemTotal`, which is what `free -g` totals and is already net of the

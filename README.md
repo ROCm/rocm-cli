@@ -808,13 +808,18 @@ closing line names the first cause listed.
   the same sentence.
   `rocm examine --json` shows the values it read as `amdgpu_gttsize_mib`,
   `ttm_pages_limit` and `system_ram_gib`. The two parameters come from
-  `/proc/cmdline`, the command line this kernel booted with: `amdgpu.gttsize`
-  is consumed once when the aperture is set up, so that is the value in force,
-  but `ttm.pages_limit` can also be written at any time under
-  `/sys/module/ttm/parameters/` (or `/sys/module/amdttm/parameters/` where the
-  out-of-tree driver is installed, the same two spellings as above), and a
-  change made there after boot is not visible on the command line. The
-  diagnosis says so beside the pair it reports. The same entry reports the kernel's
+  `/proc/cmdline`, the command line this kernel booted with. Both are consumed
+  once at init — the aperture is sized in `amdgpu_ttm_init` and KFD snapshots
+  the page limit in `amdgpu_amdkfd_gpuvm_init_mem_limits` — so the command line
+  is the value in force for each. What it does not show is either parameter set
+  as a module option (`options ttm pages_limit=…`, `options amdgpu gttsize=…`
+  in `/etc/modprobe.d/`): those are in force from module load and never appear
+  there, so a parameter the report calls "not set" may still be in force.
+  `/sys/module/ttm/parameters/pages_limit` (or `/sys/module/amdttm/parameters/`
+  where the out-of-tree driver is installed, the same two spellings as above)
+  and `/sys/module/amdgpu/parameters/gttsize` show the values actually in
+  force, whichever way they were set. The diagnosis says so beside the pair it
+  reports, on every host rather than only where the command line carried one. The same entry reports the kernel's
   own `SVM mapping failed, exceeds resident system memory limit` line when it
   is in the recent kernel log; only a bounded window of that log is read, so
   its absence is reported as "not in the log that was read", never as "this
@@ -1796,6 +1801,15 @@ read, or one whose layout the estimate declines to judge — each of those says
 so on its own row instead. A multimodal projector is not a language model and
 is left out, and a repository whose only GGUF files are projectors says so
 rather than showing an empty list.
+
+The memory every row was weighed against is stated once under the table, with
+the same disclosure the single-file answer carries: on an integrated GPU the
+figure is a ceiling on a pool **shared with the operating system**, not
+dedicated VRAM, and memory other processes already hold is not subtracted from
+it. A host whose memory was never compared gets no such figure — the line
+saying nothing was compared gives the reason instead, rather than a number the
+answer cannot stand behind. Where no `--context-size` was passed, the table
+also says which default it sized every row at.
 
 ### Curated models
 

@@ -1755,3 +1755,30 @@ Feature: Diagnosing failures and listing fixes
     Given an integrated-GPU machine whose kernel log cannot be read at all
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the report says the kernel log could not be read, rather than that it was clean
+
+  # The repository answer on the host it was built for, which no scenario asked
+  # before this one. diagnose-106 plants a discrete card, and the ones before it
+  # plant no GPU at all -- so every repository scenario so far has read the
+  # dedicated-VRAM wording or no memory sentence at all, and the shared-pool
+  # branch of the same sentence was never rendered end to end.
+  #
+  # It matters more here than on any other surface. An integrated GPU's figure
+  # is a ceiling on memory shared with the operating system, not VRAM it owns,
+  # and the single-file and curated paths have disclosed that for several
+  # releases. The whole-repository path printed a bare "fits: about N needed"
+  # against the same pool and said nothing -- so the APU user this feature was
+  # added for was the one user it withheld the caveat from.
+  #
+  # The assertion is the disclosure beside a real verdict, not the verdict: a
+  # host whose pool could not be read reaches "not compared" and would satisfy
+  # a looser check without ever rendering the branch. The aperture is planted
+  # readable for that reason, as diagnose-81 plants it.
+  #
+  # @requires-os:linux for the reason diagnose-106 is: the seam the GPU is
+  # planted through re-roots Linux paths only.
+  @id:diagnose-a-repository-answer-on-an-apu-discloses-the-shared-pool @requires-os:linux
+  Scenario: diagnose-109 - A repository answer on an integrated GPU says the pool it compared against is shared with the operating system
+    Given a Hugging Face repository publishing three quantizations and a multimodal projector
+    And a machine whose only GPU is integrated and shares system memory
+    When the user asks the CLI whether that repository would run, and reads the report
+    Then the repository answer says the pool is shared with the operating system, not dedicated VRAM

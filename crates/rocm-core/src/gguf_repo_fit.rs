@@ -21,8 +21,9 @@
 
 use crate::diagnose::Fix;
 use crate::gguf_fit::{
-    CannotEstimateReason, ContextEstimate, ESTIMATE_CAVEAT, EstimateOutcome, FitRequest,
-    KvCacheType, SERVE_CONTEXT_NOTE, estimate_fit, shown_total_need, tokens,
+    CannotEstimateReason, ContextEstimate, DEDICATED_VRAM_OPENING, ESTIMATE_CAVEAT,
+    EstimateOutcome, FitRequest, KvCacheType, SERVE_CONTEXT_NOTE, SHARED_POOL_OPENING,
+    estimate_fit, shown_total_need, tokens, whole_mib_offered,
 };
 use crate::gguf_source::{
     GgufRef, GgufSource, NotProbed, QuantProbeOutcome, RepositoryProbe, is_safe_variant,
@@ -522,6 +523,82 @@ fn apply_repository_fit(readiness: &mut ModelReadiness, fit: RepositoryFit) {
     } else if fit.compared() > 0 && fit.fitting() == 0 {
         readiness.evidence.push(format!(
             "no quantization that was compared fits in the memory this host offers at {}",
+            tokens(fit.context_size)
+        ));
+    }
+    // The memory every verdict above was measured against, said once.
+    //
+    // The single-file path opens its memory line with `SHARED_POOL_OPENING` or
+    // `DEDICATED_VRAM_OPENING` (`gguf_fit::evidence_lines`) and the curated
+    // path discloses the same thing in its own voice. A table of a dozen rows
+    // is not a reason to drop it: on an integrated GPU the figure is a ceiling
+    // on memory shared with the operating system rather than dedicated VRAM,
+    // and a bare "fits" read without that reads as a promise the host cannot
+    // make. The APU audience is the one this whole-repository answer was added
+    // for, so this was the surface that could least afford to omit it -- it did
+    // omit it, and this is the fix.
+    //
+    // Said once here rather than on every row, for the same reason the
+    // "none of them was compared" line above is: it is one fact about the host,
+    // and a dozen repetitions of it would crowd out the rows.
+    //
+    // Taken from a row that reached a verdict, which is two conditions asked as
+    // one. `QuantFit::sized` already withholds a row with no total, so among
+    // the rows this walks, "carries a host figure" and "was compared" are the
+    // same question -- `ContextEstimate::compared_with_memory` asks both halves
+    // and would be the redundant second guard here, not a stricter one. Both
+    // halves still have to hold, and each fails on its own host: a split shard
+    // carries the host's memory with no total of its own, and a host whose
+    // memory could not be read is sized all the same and carries a total with
+    // no figure. `a_host_with_no_verdicts_is_given_no_memory_sentence` plants
+    // one of each.
+    //
+    // `available_gib` and `available_is_shared_pool` are facts about the host,
+    // so every row that carries them carries the same pair and the first will
+    // do. Where nothing reached a verdict, the branch above has already named
+    // the host-level reason, and this says nothing rather than attaching a
+    // figure to verdicts that do not exist.
+    if let Some((available, shared_pool)) = fit
+        .quantizations
+        .iter()
+        .filter_map(QuantFit::sized)
+        .find_map(|estimate| {
+            estimate
+                .available_gib
+                .map(|available| (available, estimate.available_is_shared_pool))
+        })
+    {
+        let offered = whole_mib_offered(available);
+        readiness.evidence.push(if shared_pool {
+            format!(
+                "{SHARED_POOL_OPENING}{offered} MiB ({}) in total; that is a ceiling it shares \
+                 with the operating system, and memory other processes already hold is not \
+                 subtracted -- every verdict above is against that figure",
+                format_gib(available)
+            )
+        } else {
+            format!(
+                "{DEDICATED_VRAM_OPENING}{offered} MiB ({}) in total; memory other processes \
+                 already hold is not subtracted -- every verdict above is against that figure",
+                format_gib(available)
+            )
+        });
+    }
+    // The context size the whole table was sized for, where the user never
+    // asked for one. The single-file path appends this to its own parts line
+    // (`gguf_fit::evidence_lines`); here the heading names one context size for
+    // every row, so the notice belongs beside the table rather than on any row
+    // of it. Read off a sized row rather than carried on `RepositoryFit`,
+    // because every row is built from the one `FitRequest` and so agrees.
+    if fit
+        .quantizations
+        .iter()
+        .filter_map(QuantFit::sized)
+        .any(|estimate| estimate.context_size_defaulted)
+    {
+        readiness.evidence.push(format!(
+            "every row above was sized at {} because no context size was asked for; pass \
+             --context-size to size them for the context you mean",
             tokens(fit.context_size)
         ));
     }
@@ -2173,5 +2250,179 @@ mod tests {
             !rendered.contains("ran out before this file's header was reached"),
             "{rendered}"
         );
+    }
+
+    /// An APU is told its pool is shared with the operating system, here as on
+    /// every other surface that compares a figure against it.
+    ///
+    /// The single-file path (`gguf_fit::evidence_lines`) and the curated path
+    /// (`model_readiness`) both disclose this, and this path did not: its rows
+    /// printed a bare "fits: about N needed" and nothing anywhere said the
+    /// figure behind that verdict is a ceiling shared with the OS rather than
+    /// dedicated VRAM. An APU user asking about a bare repository is the
+    /// audience this whole path was built for, so it was the worst surface to
+    /// omit it from.
+    ///
+    /// Mutation: delete the `available_is_shared_pool` arm's evidence push in
+    /// `apply_repository_fit` and the shared-pool assertions go red; swap the
+    /// two arms and the "not dedicated VRAM" assertion goes red.
+    #[test]
+    fn a_shared_pool_is_disclosed_by_the_repository_answer_too() {
+        let source = FakeRepository::new(RepositoryProbe {
+            quants: vec![read("m-Q4_K_M.gguf", 4 << 30)],
+            projectors: 0,
+        });
+        let mut readiness = not_curated("o/r");
+        attach_repository_fit(
+            &mut readiness,
+            &ContextRequest::default(),
+            &HostFacts {
+                accelerator_memory: AcceleratorMemory::Unified {
+                    gtt_total_gib: 24.0,
+                },
+                system_ram_gib: Some(64.0),
+            },
+            &source,
+        );
+        let fit = readiness.quantizations.as_ref().expect("a repository fit");
+        assert_eq!(
+            fit.compared(),
+            1,
+            "premise: the row has to have been compared with the pool: {fit:?}"
+        );
+
+        let evidence = readiness.evidence.join("\n");
+        assert!(
+            evidence.contains("integrated GPU"),
+            "the answer has to name the figure as an integrated GPU's: {evidence}"
+        );
+        assert!(
+            evidence.contains("shares with the operating system"),
+            "and has to say the pool is shared with the OS: {evidence}"
+        );
+        assert!(
+            !evidence.contains("dedicated VRAM"),
+            "an APU's pool is the one thing it must not be called: {evidence}"
+        );
+    }
+
+    /// A discrete card gets the dedicated-VRAM wording instead, so the sentence
+    /// above is a disclosure rather than a constant.
+    ///
+    /// Without this the shared-pool test passes on an implementation that
+    /// prints the shared-pool sentence for every host, which would be a worse
+    /// bug than the one it fixes.
+    #[test]
+    fn a_discrete_card_is_not_told_its_vram_is_shared() {
+        let source = FakeRepository::new(RepositoryProbe {
+            quants: vec![read("m-Q4_K_M.gguf", 4 << 30)],
+            projectors: 0,
+        });
+        let mut readiness = not_curated("o/r");
+        attach_repository_fit(
+            &mut readiness,
+            &ContextRequest::default(),
+            &host(24.0),
+            &source,
+        );
+        let evidence = readiness.evidence.join("\n");
+        assert!(
+            evidence.contains("dedicated VRAM"),
+            "a discrete card's figure is dedicated VRAM: {evidence}"
+        );
+        assert!(
+            !evidence.contains("shares with the operating system"),
+            "and is not shared with the OS: {evidence}"
+        );
+    }
+
+    /// Where nothing reached a verdict there is no memory sentence, because the
+    /// sentence claims every verdict above was measured against that figure and
+    /// there are none.
+    ///
+    /// Two ways to get there, and they fail differently -- which is why both
+    /// are here. The first is a host whose pool could not be read: there is no
+    /// figure to print, and the `available_gib` guard stops it. The second is
+    /// the one that actually pins the `compared_with_memory` filter: a host
+    /// whose memory reads perfectly well, whose only sized row is a split
+    /// shard carrying no total. A figure exists, so the `available_gib` guard
+    /// passes; nothing was compared against it, so the sentence would be false.
+    ///
+    /// Mutation: dropping the `compared_with_memory` filter leaves the first
+    /// half green -- the shard half is what goes red, and the first half alone
+    /// would have let that mutation through.
+    #[test]
+    fn a_host_with_no_verdicts_is_given_no_memory_sentence() {
+        for (what, host, quants) in [
+            (
+                "a pool that could not be read",
+                host_without_memory(AcceleratorMemory::UnifiedMemoryUnreadable),
+                vec![read("m-Q4_K_M.gguf", 4 << 30)],
+            ),
+            (
+                "readable memory, but only an unsizeable shard to compare",
+                host(24.0),
+                vec![read_shard("m-Q8_0-00001-of-00003.gguf", 8 << 30)],
+            ),
+        ] {
+            let source = FakeRepository::new(RepositoryProbe {
+                quants,
+                projectors: 0,
+            });
+            let mut readiness = not_curated("o/r");
+            attach_repository_fit(&mut readiness, &ContextRequest::default(), &host, &source);
+            let fit = readiness.quantizations.as_ref().expect("a repository fit");
+            assert_eq!(
+                fit.compared(),
+                0,
+                "{what}: premise is that nothing reached a verdict: {fit:?}"
+            );
+
+            let evidence = readiness.evidence.join("\n");
+            for invented in [SHARED_POOL_OPENING, DEDICATED_VRAM_OPENING] {
+                assert!(
+                    !evidence.contains(invented),
+                    "{what}: no row was compared, so no figure may be claimed as the one they \
+                     were compared against: {invented:?} in {evidence}"
+                );
+            }
+        }
+    }
+
+    /// A defaulted context size is said once for the whole table, and an
+    /// explicit one is not.
+    ///
+    /// The heading names one context size for every row, so a reader cannot
+    /// tell a default from a choice without this; the single-file path says it
+    /// on its own parts line and this path said nothing.
+    ///
+    /// Mutation: drop the `context_size_defaulted` guard and the explicit-size
+    /// half goes red; delete the push and the defaulted half does.
+    #[test]
+    fn a_defaulted_context_size_is_named_once_for_the_table() {
+        for (request, expected) in [
+            (ContextRequest::default(), true),
+            (
+                ContextRequest {
+                    context_size: Some(8192),
+                    kv_cache_type: None,
+                },
+                false,
+            ),
+        ] {
+            let source = FakeRepository::new(RepositoryProbe {
+                quants: vec![read("m-Q4_K_M.gguf", 4 << 30)],
+                projectors: 0,
+            });
+            let mut readiness = not_curated("o/r");
+            attach_repository_fit(&mut readiness, &request, &host(24.0), &source);
+            let evidence = readiness.evidence.join("\n");
+            assert_eq!(
+                evidence.contains("because no context size was asked for"),
+                expected,
+                "{request:?}: the table has to say whether its context size was asked for: \
+                 {evidence}"
+            );
+        }
     }
 }
