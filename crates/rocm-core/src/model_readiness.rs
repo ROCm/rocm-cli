@@ -3338,10 +3338,29 @@ mod tests {
         );
         note_unverified_mask(&mut compared, true, &[24_576, 8192]);
         assert_eq!(flagged(&compared), 1, "{:?}", compared.warnings);
+        let rendered = render_model_readiness_text(&compared);
+        assert!(rendered.contains("has not been verified"), "{rendered}");
+        // The label, not just the sentence. A repository answer carries no
+        // curated recipe -- `estimate` is `None` and `quantizations` is what
+        // supplies the figures -- so this caveat is a note *about the figures*,
+        // and calling it a recipe note credits it to a recipe nobody read.
+        //
+        // Asserted as the rendered prefix rather than as the sentence, because
+        // the sentence is identical under both labels. This is the assertion
+        // that fails when the label predicate's repository half
+        // (`|| readiness.quantizations.is_some()`) is reverted; without it the
+        // fix for that defect had no test in the suite that could notice it.
         assert!(
-            render_model_readiness_text(&compared).contains("has not been verified"),
-            "{}",
-            render_model_readiness_text(&compared)
+            compared.estimate.is_none() && compared.quantizations.is_some(),
+            "premise: a repository answer with no curated estimate beside it"
+        );
+        assert!(
+            rendered.contains(&format!("   note: {MASK_UNVERIFIED_NOTE}")),
+            "a repository answer's caveats are notes about the figures: {rendered}"
+        );
+        assert!(
+            !rendered.contains("recipe note:"),
+            "nothing here came from a recipe: {rendered}"
         );
         // Sized against this host but compared with nothing: no figure to doubt.
         let mut uncompared = repository_answer(AcceleratorMemory::Unknown);

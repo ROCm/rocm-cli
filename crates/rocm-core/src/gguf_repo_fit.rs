@@ -1114,6 +1114,91 @@ mod tests {
         assert!(readiness.fix.is_none(), "{:?}", readiness.fix);
     }
 
+    /// A row that cannot be named on a command line costs the plan, and does
+    /// not cost the table.
+    ///
+    /// `quantization_reference` returns `None` for a label or file name
+    /// `rocm diagnose --model` would not accept, and the plan is then omitted
+    /// rather than written with that name in it: a step whose command does not
+    /// run is worse than no step. That decision had no test -- no fixture in
+    /// any of the three GGUF files put an unnameable row in the position the
+    /// plan is built from -- so a change that printed the name anyway, or that
+    /// quietly fell back to a different row, would have passed the suite.
+    ///
+    /// Falling back is the wrong repair and is asserted against as well: every
+    /// wording the plan has names *which* quantization it is about ("the
+    /// largest that fits", "the smallest this command could size"), so a plan
+    /// pointing at a different row than the one the sentence describes would
+    /// be a false statement rather than a lesser answer.
+    #[test]
+    fn a_quantization_that_cannot_be_named_on_a_command_line_gets_no_plan() {
+        // Spaces: `is_safe_variant` refuses the file name, and
+        // `quantization_label` finds no label in it, so there is no other name
+        // to fall back on. The premise is asserted rather than assumed,
+        // because a later loosening of either rule would otherwise turn this
+        // test into one that exercises the ordinary path and still passes.
+        const UNNAMEABLE: &str = "m Q4 K M.gguf";
+        assert_eq!(quantization_label(UNNAMEABLE), None, "premise");
+        assert!(!crate::gguf_source::is_safe_variant(UNNAMEABLE), "premise");
+
+        let fit = repository_fit(
+            "o/r",
+            RepositoryProbe {
+                quants: vec![read(UNNAMEABLE, 4 << 30)],
+                projectors: 0,
+            },
+            &request(),
+            &host(24.0),
+        );
+        let row = &fit.quantizations[0];
+        assert!(
+            row.fits(),
+            "premise: this row is the one the plan would otherwise be built from: {row:?}"
+        );
+
+        let mut readiness = not_curated("o/r");
+        apply_repository_fit(&mut readiness, fit);
+        assert!(
+            readiness.fix.is_none(),
+            "no name this command accepts, so no command may be printed: {:?}",
+            readiness.fix
+        );
+
+        // The row itself is still reported. Dropping the plan must not drop
+        // the answer the user actually asked for.
+        let quantizations = readiness
+            .quantizations
+            .as_ref()
+            .expect("the table is still the answer");
+        assert_eq!(quantizations.quantizations.len(), 1);
+        assert_eq!(quantizations.fitting(), 1);
+
+        // And a repository where the unnameable row is the one that fits, with
+        // a nameable row beside it that does not, still offers nothing: the
+        // plan names the row its own sentence describes or it is not written.
+        let mixed = repository_fit(
+            "o/r",
+            RepositoryProbe {
+                quants: vec![read(UNNAMEABLE, 4 << 30), read("m-F16.gguf", 60 << 30)],
+                projectors: 0,
+            },
+            &request(),
+            &host(24.0),
+        );
+        assert!(
+            mixed.quantizations.iter().filter(|q| q.fits()).count() == 1
+                && !mixed.quantizations[1].fits(),
+            "premise: only the unnameable row fits: {mixed:?}"
+        );
+        let mut readiness = not_curated("o/r");
+        apply_repository_fit(&mut readiness, mixed);
+        assert!(
+            readiness.fix.is_none(),
+            "the plan must not silently point at a row its own wording does not describe: {:?}",
+            readiness.fix
+        );
+    }
+
     /// The sibling of the case above, and the likelier one in practice: an
     /// ordinary Hugging Face repository that publishes no GGUF at all, named
     /// with `--model owner/repo` by someone who expected it to hold one.

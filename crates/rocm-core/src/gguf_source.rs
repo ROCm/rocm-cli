@@ -1074,6 +1074,23 @@ fn is_a_read_timeout(error: &io::Error) -> bool {
     )
 }
 
+/// Whether a body read that failed is the shared budget running out, rather
+/// than a response that broke.
+///
+/// The body-read half of what [`stopped_by_the_budget`] decides for a request,
+/// and a named function for the same reason it is: both conjuncts matter, and
+/// while this one lived inline in `RangedReader::fill` only two of its four
+/// combinations were ever driven. The deadline is necessary and not
+/// sufficient. A socket carries what is left of the shared budget, so a read
+/// *its* deadline stopped is the budget -- but a body that ended for any other
+/// reason is a broken response however late it lands, and a timeout with
+/// budget still on the clock is a hub too slow for its own per-request cap
+/// rather than the run being out of time. Calling either one the budget tells
+/// the reader to come back with more of it, which would not help.
+fn body_read_was_the_budget(error: &io::Error, now: Instant, deadline: Instant) -> bool {
+    is_a_read_timeout(error) && now >= deadline
+}
+
 /// Send one request and follow its redirects by hand, each hop under what is
 /// left of `deadline`, keeping the `Range` header on every hop.
 ///
@@ -1284,7 +1301,7 @@ impl RangedReader {
             // socket carries what is left of the shared deadline, so a read it
             // timed out is the budget running out; a connection that ended for
             // any other reason is the response being broken.
-            self.budget_expired |= is_a_read_timeout(&error) && Instant::now() >= self.deadline;
+            self.budget_expired |= body_read_was_the_budget(&error, Instant::now(), self.deadline);
             return Err(io::Error::other(format!(
                 "the connection ended after {} of the {wanted} bytes asked for: {error}",
                 window.len()
@@ -1916,6 +1933,60 @@ mod tests {
             !stopped_by_the_budget(&timed_out, Instant::now(), running),
             "a request stopped by its own per-request cap while the shared budget still has \
              time left is one slow file, not the budget running out"
+        );
+    }
+
+    /// The body-read classifier, over all four combinations of its two
+    /// conjuncts.
+    ///
+    /// Its sibling [`stopped_by_the_budget`] has each term independently
+    /// exercised by the test above; this one, while it lived inline in
+    /// `RangedReader::fill`, had only two: "deadline already passed, and a
+    /// timeout kind" and "short body, non-timeout kind". The two that were
+    /// never driven are the ones a mutation hides in -- dropping either
+    /// conjunct still passes both of the old cases.
+    ///
+    /// The errors are built rather than provoked over a socket: what is being
+    /// decided here is a pure function of a kind and a clock, and reaching the
+    /// "timeout with budget still on the clock" case through a real server
+    /// would mean a per-request cap shorter than the shared budget and a server
+    /// that stalls for exactly the gap between them.
+    #[test]
+    fn a_body_read_is_the_budget_only_when_the_clock_agrees_with_the_kind() {
+        let a_while = Duration::from_mins(1);
+        let spent = Instant::now()
+            .checked_sub(a_while)
+            .expect("the clock reaches back a minute");
+        let running = Instant::now() + a_while;
+
+        let timed_out = io::Error::from(io::ErrorKind::TimedOut);
+        let would_block = io::Error::from(io::ErrorKind::WouldBlock);
+        // What a body that simply ended early surfaces as, which is the case
+        // the whole classifier exists to keep out of the budget's name.
+        let short_body = io::Error::from(io::ErrorKind::UnexpectedEof);
+
+        assert!(
+            body_read_was_the_budget(&timed_out, Instant::now(), spent),
+            "the socket deadline is what is left of the budget, so a read it stopped after the \
+             deadline is the budget"
+        );
+        assert!(
+            body_read_was_the_budget(&would_block, Instant::now(), spent),
+            "a non-blocking socket reports the same stop as WouldBlock"
+        );
+        assert!(
+            !body_read_was_the_budget(&timed_out, Instant::now(), running),
+            "a read stopped by its own per-request cap while the shared budget still has time \
+             left is one slow file, and the next quantization is still worth asking for"
+        );
+        assert!(
+            !body_read_was_the_budget(&short_body, Instant::now(), spent),
+            "a body that ended early is a broken response however late it lands; calling it the \
+             budget offers a retry that cannot work"
+        );
+        assert!(
+            !body_read_was_the_budget(&short_body, Instant::now(), running),
+            "and it is not the budget before the deadline either"
         );
     }
 
