@@ -2535,7 +2535,8 @@ standard input, it sends one prompt and prints the reply.
   being served. Any other model that `rocm serve` runs needs `--model`.
 - `--tools` lets an OpenAI-compatible provider request ROCm tool calls.
 - `--provider`, `--model`, and `--tools` apply to the one-prompt form. The
-  dashboard chat ignores them.
+  dashboard chat ignores them; when `--provider` is given there, one note on
+  standard error says it is not applied and to use `/provider <name>`.
 - `--temperature`, `--top-p`, and `--max-tokens` are optional sampling controls
   forwarded to the request. Each is independent, so omit any of them to use the
   provider's default.
