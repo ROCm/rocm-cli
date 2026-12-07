@@ -1164,8 +1164,14 @@ mod tests {
         // Each entry is read from the `--yes` argument's own help, not the whole
         // page, so a sibling flag cannot satisfy it.
         // The trailing comma keeps `exit 1` from matching `exit 10`. Everything
-        // refuses with 1 except `fix`, whose exit 5 is its own declined status.
-        const REFUSES: &[&str] = &["(default: no)", "refuses with exit 1,"];
+        // refuses with 1 except `fix`, whose exit 5 covers that refusal as well.
+        // A typed no ends with exit 5 for `fix` and for the commands whose help
+        // says so (uninstall-13 to -15, runtime-lifecycle-37, storage-02 prove it).
+        const REFUSES: &[&str] = &[
+            "(default: no)",
+            "refuses with exit 1,",
+            "Answering no removes nothing and exits with code 5,",
+        ];
         const NEVER_ASKS: &[&str] = &["never asks for confirmation"];
         const NEVER_PROMPTS: &[&str] = &["never prompts"];
         let cases: &[(&[&str], &[&str])] = &[
@@ -1174,6 +1180,7 @@ mod tests {
                 &[
                     "(default: no)",
                     "refuses with exit 1,",
+                    "Answering no removes nothing and exits with code 5,",
                     "ends with a `Try:` line",
                     "Run it in the same environment",
                 ],

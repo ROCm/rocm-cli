@@ -41,11 +41,18 @@ use std::io::{BufRead, IsTerminal, Write, stdin, stdout};
 
 /// The exit status of a command that asked a `[y/N]` question and was told no.
 ///
-/// One number for every command that asks, so a script can tell "the user
-/// declined, nothing the question guarded changed" from success (0) and from a
-/// failure (1). It is `rocm fix`'s published `declined` code
-/// ([`crate::fix_exit::DECLINED`], which the manifest test holds to a literal),
-/// taken from there so the two cannot differ.
+/// A script can tell "the user declined, nothing the question guarded changed"
+/// from success (0) and from a failure (1). It is `rocm fix`'s published
+/// `declined` code ([`crate::fix_exit::DECLINED`], which the manifest test holds
+/// to a literal), taken from there so the two cannot differ.
+///
+/// Today `rocm fix`, `rocm uninstall`, `rocm runtimes uninstall` and
+/// `rocm storage remove-downloads` / `remove-old-installs` end a typed no with
+/// it. The SDK-overwrite prompt of `rocm install sdk` does not yet: its decline
+/// returns a plan result, so that command still ends successfully. Outside a
+/// terminal, `rocm fix` ends a refusal with this code too (its `declined` covers
+/// both), while the other commands keep exit 1 for that refusal, which they
+/// document.
 pub const DECLINED_EXIT_CODE: i32 = crate::fix_exit::DECLINED;
 
 /// How a typed response to a `[y/N]` prompt reads.
@@ -490,12 +497,11 @@ mod tests {
         );
     }
 
-    /// The number is the contract scripts read, so it is pinned here, and the
-    /// code `rocm fix` has published since before this constant existed must
-    /// still be the same one.
+    /// The number is the contract scripts read, so it is pinned here as a
+    /// literal. It is `rocm fix`'s published `declined` code by construction (the
+    /// constant is defined from it), so the pin also holds `rocm fix`'s.
     #[test]
-    fn the_declined_exit_code_is_five_for_every_command_that_asks() {
+    fn the_declined_exit_code_is_five_and_is_fixs_declined_code() {
         assert_eq!(DECLINED_EXIT_CODE, 5);
-        assert_eq!(crate::fix_exit::DECLINED, DECLINED_EXIT_CODE);
     }
 }

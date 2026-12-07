@@ -440,15 +440,17 @@ async fn uninstall_reported_cancelled(world: &mut E2eWorld) {
 }
 
 /// What a script sees when a person said no: not success (0), and not a
-/// failure (1) either. The number is `rocm_core::confirm::DECLINED_EXIT_CODE`,
-/// which a unit test pins to 5 and which `rocm fix` publishes as `declined`.
-/// Shared by every command that asks, so its scenarios reuse this step.
+/// failure (1) either. The number is the literal `rocm fix` publishes as
+/// `declined` and the README gives for these commands, asserted here rather
+/// than read from the constant production returns, which would follow the
+/// constant to whatever it became. The scenarios of the commands that end a no
+/// this way reuse this step.
 #[then("the command ends with the status for a declined confirmation, not the one for success")]
 async fn ends_with_the_declined_status(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no exit code captured");
     assert_eq!(
         rc,
-        rocm_core::confirm::DECLINED_EXIT_CODE,
+        5,
         "declining must end with the declined status, got exit {rc}:\n{}",
         output(world)
     );
@@ -1435,6 +1437,21 @@ async fn preview_lists_the_config(world: &mut E2eWorld) {
     assert!(
         text.contains(&format!("config: {config}")),
         "the preview must list the config folder ({config}):\n{text}"
+    );
+}
+
+#[then("the preview shows how much space the config folder holds")]
+async fn preview_shows_config_size(world: &mut E2eWorld) {
+    let text = preview_text(world);
+    // The `Given` plants one file of this many bytes and nothing else.
+    let line = format!(
+        "config: {} ({} bytes)",
+        config_dir(world).display(),
+        "user data".len()
+    );
+    assert!(
+        text.contains(&line),
+        "the preview must show what the config folder holds (`{line}`):\n{text}"
     );
 }
 

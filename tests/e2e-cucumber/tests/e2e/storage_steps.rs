@@ -7,8 +7,9 @@
 //!
 //! Black-box throughout: the report scenario plants a local server record the
 //! same way `rocm serve --managed` would, then reads the real binary's rendered
-//! report; the removal scenario plants a download and runs the real binary with
-//! no terminal. No GPU and no network, so these run on the mock lane every PR.
+//! report; the removal scenarios plant a download and run the real binary, with
+//! no terminal (refused) and under a pseudo-terminal where the prompt is reached
+//! and answered no. No GPU and no network, so these run on the mock lane every PR.
 
 use crate::E2eWorld;
 use crate::e2e::tui_driver::{TuiSession, default_timeout};

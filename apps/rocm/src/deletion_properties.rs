@@ -334,6 +334,12 @@ fn listed_in_render(rendered: &str) -> BTreeSet<PathBuf> {
                 continue;
             };
             if let Some((_, path)) = rest.split_once(": ") {
+                // The review prints what an entry holds after its path, in
+                // parentheses: `<path> (<size>)`. The planted names have none.
+                let path = match path.rsplit_once(" (") {
+                    Some((before, _)) if path.ends_with(')') => before,
+                    _ => path,
+                };
                 listed.insert(PathBuf::from(path));
             }
         }
@@ -730,13 +736,19 @@ fn uninstall_case(
             keep_binaries: true,
             ..UninstallOptions::default()
         };
-        let plan = crate::uninstall_plan::build_uninstall_plan_for_home(
+        let mut plan = crate::uninstall_plan::build_uninstall_plan_for_home(
             &paths,
             &AppPathSources::default(),
             &options,
             Some(&home),
         )
         .map_err(|error| TestCaseError::fail(format!("plan failed: {error:#}")))?;
+        // The review as the command prints it: with what each entry holds.
+        plan.sizes = crate::uninstall_plan::measure_plan_sizes(
+            &plan,
+            crate::disk_usage::measure_path,
+            || (),
+        );
         let notes = crate::uninstall_plan::shared_cache_notes_for(&plan.actions, &candidates);
         let rendered = crate::uninstall_plan::render_uninstall_plan(
             &plan,

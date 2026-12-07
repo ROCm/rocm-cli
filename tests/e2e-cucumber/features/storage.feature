@@ -3,7 +3,8 @@ Feature: Storage cleanup
   # `rocm storage remove-downloads` deletes files ROCm CLI can fetch again. Its
   # `--help` promises that, without --yes and outside a terminal, it prints what
   # it would remove and refuses rather than asking or assuming an answer. The
-  # harness runs the binary with no terminal, so these are that case.
+  # harness runs the binary with no terminal, so storage-01 is that case;
+  # storage-02 is the one that runs on a terminal and answers the prompt.
   #
   # `remove-old-installs` reaches the same gate through the same function; it is
   # not given its own scenario because planting an old runtime install is a

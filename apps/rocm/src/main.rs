@@ -32,6 +32,7 @@ mod diagnose_model;
 #[cfg(unix)]
 mod deletion_properties;
 mod diagnose_cmd;
+mod disk_usage;
 mod driver_install;
 mod driver_plan;
 mod endpoint_keys;
@@ -228,8 +229,9 @@ fn reset_sigpipe() {
 #[allow(clippy::missing_const_for_fn)]
 fn reset_sigpipe() {}
 
-/// Marker error carrying `rocm fix`'s exit code back through `main()`'s
-/// ordinary return path, instead of calling `std::process::exit` mid-stack
+/// Marker error carrying a command's chosen exit code back through `main()`'s
+/// ordinary return path (`rocm fix`'s codes, and the declined status other
+/// commands end a "no" with, see [`declined`]), instead of calling `std::process::exit` mid-stack
 /// and skipping the `_log_guard` destructor held in `run()`.
 ///
 /// `exit_code_for` recovers the code via `downcast_ref`, which searches the

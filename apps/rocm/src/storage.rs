@@ -27,6 +27,7 @@ use rocm_core::{AppPaths, RocmCliConfig, require_yes_or_interactive};
 use serde::Serialize;
 
 use crate::cli_report::{JsonOrText, print_json_or_text};
+use crate::disk_usage::measure_path;
 use crate::runtimes_cmd::{
     ActiveRuntimeMarker, InstallRootDecision, active_runtime_marker_path,
     should_remove_runtime_install_root,
@@ -39,79 +40,6 @@ use crate::{StorageCommand, format_bytes, therock};
 /// natural floor rather than a tuned value — see the maintainer question in the
 /// pull request description.
 pub(crate) const DEFAULT_KEEP: usize = 2;
-
-// ---------------------------------------------------------------------------
-// Best-effort directory sizing
-// ---------------------------------------------------------------------------
-
-/// Result of walking one directory tree.
-///
-/// `complete` is false when any entry below the root could not be read. A
-/// partial or failed measurement is never an error: a user who is out of disk
-/// needs the rest of the report more than they need strictness (same tolerant
-/// posture as `prune_old_logs`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Measurement {
-    pub bytes: u64,
-    pub complete: bool,
-}
-
-/// Walk `path` and total the apparent size of every regular file below it.
-///
-/// Symlinks *below* the root are counted as their own (tiny) size and never
-/// followed, so a symlinked-in model folder is not attributed to the runtime
-/// that points at it. The root itself is resolved with `metadata` rather than
-/// `symlink_metadata`: relocating a cache to a bigger disk by symlinking it is
-/// normal, and measuring the link instead of its target reported a multi-gigabyte
-/// cache as a few bytes, marked complete. This also keeps sizing consistent with
-/// the `Path::exists` gates in [`PathUsage::measure`] and [`build_report`],
-/// which follow the link too.
-pub(crate) fn measure_path(path: &Path) -> Measurement {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Measurement {
-            bytes: 0,
-            complete: false,
-        };
-    };
-    if !metadata.is_dir() {
-        return Measurement {
-            bytes: metadata.len(),
-            complete: true,
-        };
-    }
-
-    let mut total = 0_u64;
-    let mut complete = true;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            complete = false;
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                complete = false;
-                continue;
-            };
-            let Ok(metadata) = entry
-                .metadata()
-                .or_else(|_| entry.path().symlink_metadata())
-            else {
-                complete = false;
-                continue;
-            };
-            if metadata.is_dir() && !metadata.is_symlink() {
-                stack.push(entry.path());
-            } else {
-                total = total.saturating_add(metadata.len());
-            }
-        }
-    }
-    Measurement {
-        bytes: total,
-        complete,
-    }
-}
 
 /// One measured location in the report.
 #[derive(Debug, Clone, Serialize)]
@@ -1117,9 +1045,10 @@ fn approved(action: &str, yes: bool) -> Result<bool> {
     confirm_uninstall()
 }
 
-/// [`approved`], ending a "no" the way every command that asks ends one: a line
-/// saying nothing was removed, and the declined status. Both removal commands
-/// go through here, so neither can end a decline differently from the other.
+/// [`approved`], ending a "no" with a line saying nothing was removed and the
+/// declined status, as `rocm uninstall` and `rocm runtimes uninstall` end one.
+/// Both removal commands go through here, so neither can end a decline
+/// differently from the other.
 fn confirm_removal(action: &str, yes: bool) -> Result<()> {
     if approved(action, yes)? {
         return Ok(());
@@ -2215,18 +2144,6 @@ mod tests {
     }
 
     #[test]
-    fn measuring_a_missing_path_reports_an_incomplete_zero() {
-        let measurement = measure_path(Path::new("definitely-not-here-rocm-storage"));
-        assert_eq!(
-            measurement,
-            Measurement {
-                bytes: 0,
-                complete: false
-            }
-        );
-    }
-
-    #[test]
     fn downloads_plan_collects_cached_archives_and_never_model_files() -> Result<()> {
         let (root, paths) = test_paths("downloads");
         let archives = paths.cache_dir.join("therock");
@@ -2286,40 +2203,6 @@ mod tests {
         // The plan is what the removal loop iterates, so an empty plan is what
         // keeps the file on disk.
         assert!(outside.join("not-a-download.bin").is_file());
-
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    /// A symlinked cache used to measure as the length of the link itself —
-    /// about 17 bytes, reported as a complete measurement — which is exactly
-    /// backwards for the caches this feature exists to surface.
-    #[cfg(unix)]
-    #[test]
-    fn measuring_a_symlinked_directory_reports_the_target_size() -> Result<()> {
-        let (root, paths) = test_paths("measure-symlink-root");
-        let target = root.join("real-cache");
-        std::fs::create_dir_all(&target)?;
-        std::fs::write(target.join("payload.bin"), vec![0_u8; 4096])?;
-        std::fs::create_dir_all(&paths.cache_dir)?;
-        let link = paths.cache_dir.join("linked");
-        std::os::unix::fs::symlink(&target, &link)?;
-
-        let measurement = measure_path(&link);
-
-        assert!(
-            measurement.bytes >= 4096,
-            "a symlinked cache must measure its target, got {measurement:?}"
-        );
-        assert!(measurement.complete);
-
-        // Symlinks *below* the root are still counted as themselves and never
-        // followed, so a linked-in model folder is not attributed to the
-        // runtime pointing at it.
-        let runtime_root = root.join("runtime");
-        std::fs::create_dir_all(&runtime_root)?;
-        std::os::unix::fs::symlink(&target, runtime_root.join("models"))?;
-        assert!(measure_path(&runtime_root).bytes < 4096);
 
         let _ = std::fs::remove_dir_all(root);
         Ok(())

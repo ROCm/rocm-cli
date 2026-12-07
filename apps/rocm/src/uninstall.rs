@@ -162,7 +162,7 @@ pub(crate) fn approval(
 pub(crate) fn uninstall(options: UninstallOptions) -> Result<()> {
     let (paths, sources) = AppPaths::discover_with_sources()?;
     let mut plan = build_uninstall_plan(&paths, &sources, &options)?;
-    plan.sizes = crate::uninstall_plan::measure_plan_sizes_with_spinner(&plan);
+    plan.sizes = crate::uninstall_plan::measure_plan_sizes_with_spinner(&plan, &options);
     print!(
         "{}",
         render_uninstall_plan(

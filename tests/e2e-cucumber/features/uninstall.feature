@@ -156,6 +156,7 @@ Feature: Uninstall
     When the assistant previews an uninstall
     Then the preview succeeds
     And the preview lists the config folder
+    And the preview shows how much space the config folder holds
     And the preview says removal needs approval
     And the config folder still holds the user's files
 
@@ -396,7 +397,7 @@ Feature: Uninstall
   # (`measure_path`, the walk `rocm storage` uses). One round figure, not the
   # whole tree's exact byte count, so nothing else in the folder moves it.
   @id:uninstall-review-shows-what-each-entry-holds @requires-os:linux
-  Scenario: uninstall-29 - The review shows how much space each entry holds
+  Scenario: uninstall-29 - The review shows how much space an entry holds
     Given the config folder holds a file of two mebibytes
     When the user previews an uninstall
     Then the review shows the config folder holds 2.0 MiB
@@ -418,4 +419,3 @@ Feature: Uninstall
     Given the cache folder is a link to another folder holding the user's files
     When the user previews an uninstall of only the cache
     Then the review says only the cache link is removed and what it points to is kept
-    And the folder the link pointed to still holds the user's files

@@ -52,6 +52,10 @@
 //! `UninstallPlan::refused` with the advice that clears it, and records what
 //! each planned entry was (`PlannedAs`) so `uninstall.rs` can check it again
 //! right before removing it (with `entry_path`).
+//!
+//! `measure_plan_sizes` fills `UninstallPlan::sizes` before the review is printed, so
+//! each listed entry can show what it holds (`PlanSizes`, `EntrySize`); the walk itself
+//! is [`disk_usage.rs`](disk_usage.rs)'s, shared with `rocm storage`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -62,8 +66,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, daemon_binary_path};
 
+use crate::disk_usage::{Measurement, measure_path};
 use crate::managed_service_status::load_managed_services;
-use crate::storage::{Measurement, measure_path};
 use crate::{format_bytes, python_install, remote, uninstall};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -243,12 +247,17 @@ pub(crate) enum EntrySize {
     /// The entry is a link. Removal unlinks it and never follows it
     /// (`remove_path`), so what it points to is not what goes.
     LinkOnly,
+    /// The entry is a folder inside another planned folder, whose size already
+    /// holds it: on the default layout the cache folder sits inside the config
+    /// and data folder. Walking it again would only print a figure that is
+    /// counted twice by anyone who adds the lines up.
+    InsideAnother { kind: &'static str },
     /// The entry could not be looked at, for instance because it vanished.
     Unknown,
 }
 
-/// The size of each planned entry, by path: entries that share a path are
-/// measured once, and nothing pairs two lists by position.
+/// The size of each planned entry, by path; nothing pairs two lists by
+/// position.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PlanSizes(HashMap<PathBuf, EntrySize>);
 
@@ -275,6 +284,9 @@ impl PlanSizes {
             Some(EntrySize::LinkOnly) => {
                 " (a link: only the link is removed, what it points to is kept)".to_owned()
             }
+            Some(EntrySize::InsideAnother { kind }) => {
+                format!(" (inside the {kind} entry, already counted there)")
+            }
             Some(EntrySize::Unknown) => " (size unknown)".to_owned(),
         }
     }
@@ -283,10 +295,12 @@ impl PlanSizes {
 /// Measure what each entry of `plan` holds, so the review can show it before
 /// anyone is asked.
 ///
-/// `progress` starts something to show while the tree is walked, held until
-/// every entry is done and dropped before this returns, so whatever it drew is
-/// gone before the review prints. It is called only when there is a walk to wait
-/// for: a plan of links, or of entries that are already gone, never starts it.
+/// A refused plan is not measured: it removes nothing, so there is no size
+/// worth the wait. `progress` starts something to show while the tree is
+/// walked, held until every entry is done and dropped before this returns, so
+/// whatever it drew is gone before the review prints. It is called only when
+/// there is a walk to wait for: a plan of links, of folders inside another
+/// planned folder, or of entries that are already gone, never starts it.
 /// `rocm uninstall` passes a spinner on stderr. The assistant's preview passes
 /// nothing, because it runs inside the chat screen, where drawing on stderr
 /// would draw over the conversation.
@@ -295,15 +309,17 @@ pub(crate) fn measure_plan_sizes<G>(
     measure: impl Fn(&Path) -> Measurement,
     progress: impl FnOnce() -> G,
 ) -> PlanSizes {
+    if !plan.refused.is_empty() {
+        return PlanSizes::default();
+    }
     let mut progress = Some(progress);
     let mut running = None;
     let mut sizes = HashMap::new();
     for entry in &plan.actions {
-        if sizes.contains_key(&entry.path) {
-            continue;
-        }
         let size = if matches!(entry.planned, PlannedAs::Link { .. }) {
             EntrySize::LinkOnly
+        } else if let Some(outer) = enclosing_entry(plan, entry) {
+            EntrySize::InsideAnother { kind: outer.kind }
         } else if fs::symlink_metadata(&entry.path).is_err() {
             EntrySize::Unknown
         } else {
@@ -318,11 +334,30 @@ pub(crate) fn measure_plan_sizes<G>(
     PlanSizes(sizes)
 }
 
+/// The other planned folder that `entry` lies inside, judged on where each
+/// really is (`PlannedAs::Dir`), so a folder reached through a link is
+/// recognised as inside too.
+fn enclosing_entry<'a>(
+    plan: &'a UninstallPlan,
+    entry: &UninstallPlanEntry,
+) -> Option<&'a UninstallPlanEntry> {
+    let PlannedAs::Dir(inner) = &entry.planned else {
+        return None;
+    };
+    plan.actions.iter().find(|other| {
+        matches!(&other.planned, PlannedAs::Dir(outer) if outer != inner && inner.starts_with(outer))
+    })
+}
+
 /// [`measure_plan_sizes`] as `rocm uninstall` runs it: the real filesystem walk,
-/// with a spinner on stderr while it lasts, and nothing at all for a plan that
-/// will be refused, which removes nothing and so has no size worth the wait.
-pub(crate) fn measure_plan_sizes_with_spinner(plan: &UninstallPlan) -> PlanSizes {
-    if !plan.refused.is_empty() {
+/// with a spinner on stderr while it lasts. A `--yes` run is not measured: it
+/// removes straight after the review, so nobody is deciding on the sizes, and
+/// the walk would only delay the removal. A dry run is, whatever else was passed.
+pub(crate) fn measure_plan_sizes_with_spinner(
+    plan: &UninstallPlan,
+    options: &UninstallOptions,
+) -> PlanSizes {
+    if options.yes && !options.dry_run {
         return PlanSizes::default();
     }
     measure_plan_sizes(plan, measure_path, || {
@@ -953,8 +988,10 @@ pub(crate) fn render_uninstall_plan(
         }
     }
     uninstall::render_extra_plan(&mut output, plan);
-    // Said where the question follows. A dry run removes nothing and ends with
-    // its own footer, and a refused plan removes nothing either.
+    // Said on every real run that will remove something, with or without a
+    // question first: `--yes` skips the question, not the permanence. A dry run
+    // removes nothing and ends with its own footer, and a refused plan removes
+    // nothing either.
     if removals > 0 && !options.dry_run && plan.refused.is_empty() {
         let _ = writeln!(output);
         let _ = writeln!(
@@ -1758,7 +1795,7 @@ mod tests {
         );
         assert!(!asked_without_terminal, "asked with no terminal to answer");
         // A "no" is not an error to explain, but it is not success either: it
-        // ends with the declined status and nothing more on stderr. `uninstall-1`
+        // ends with the declined status and nothing more on stderr. `uninstall-15`
         // proves the same on a real terminal, with the config folder untouched.
         let mut stderr = Vec::new();
         assert_eq!(
@@ -3452,23 +3489,27 @@ mod tests {
         );
     }
 
-    /// On the default layout the config and data roots are the same folder: it is
-    /// walked once and both lines carry the one size.
+    /// On the default layout the cache folder sits inside the config and data
+    /// folder, whose size already holds it. It is not walked a second time, and
+    /// its line says where it is counted, so adding the lines up does not count it
+    /// twice.
     #[test]
-    fn entries_sharing_a_path_are_measured_once() {
-        let dir = scratch("shared");
-        let walks = std::cell::Cell::new(0_u32);
+    fn a_folder_inside_another_planned_folder_is_not_walked_again() {
+        let outer = scratch("nested");
+        let inner = outer.join("cache");
+        std::fs::create_dir_all(&inner).unwrap();
+        let walks = std::cell::RefCell::new(Vec::new());
         let plan = UninstallPlan {
             actions: vec![
-                planned_root("config", dir.clone()),
-                planned_root("data", dir.clone()),
+                entry_as("config", &outer, PlannedAs::Dir(outer.clone())),
+                entry_as("cache", &inner, PlannedAs::Dir(inner.clone())),
             ],
             ..UninstallPlan::default()
         };
         let sizes = measure_plan_sizes(
             &plan,
-            |_| {
-                walks.set(walks.get() + 1);
+            |path| {
+                walks.borrow_mut().push(path.to_path_buf());
                 Measurement {
                     bytes: 1024,
                     complete: true,
@@ -3477,17 +3518,103 @@ mod tests {
             || (),
         );
         let text = real_run(&UninstallPlan { sizes, ..plan });
+        let _ = std::fs::remove_dir_all(&outer);
+
+        assert_eq!(
+            *walks.borrow(),
+            std::slice::from_ref(&outer),
+            "the inner folder was walked"
+        );
+        assert!(
+            text.contains(&format!("  - config: {} (1.0 KiB)\n", outer.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "  - cache: {} (inside the config entry, already counted there)\n",
+                inner.display()
+            )),
+            "{text}"
+        );
+    }
+
+    /// A plan that will be refused removes nothing, so nothing is walked for it,
+    /// whoever asks: the command and the assistant's preview share this.
+    #[test]
+    fn a_refused_plan_is_never_measured() {
+        let dir = scratch("refused-sizes");
+        let mut plan = refused_plan(&dir);
+        plan.actions.push(planned_root("config", dir.clone()));
+        let sizes = measure_plan_sizes(
+            &plan,
+            |_| panic!("a refused plan was walked"),
+            || panic!("progress started for a refused plan"),
+        );
+        let text = real_run(&UninstallPlan { sizes, ..plan });
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(walks.get(), 1, "the same folder was walked twice");
         assert!(
-            text.contains(&format!("  - config: {} (1.0 KiB)\n", dir.display())),
+            !text.contains("bytes)") && !text.contains("(size unknown)"),
             "{text}"
         );
+    }
+
+    /// An empty folder that was read completely holds nothing, which is a size:
+    /// it is not "size unknown", which is for a folder that could not be opened.
+    #[test]
+    fn an_empty_folder_read_completely_shows_zero_bytes() {
+        let dir = scratch("empty");
+        let plan = UninstallPlan {
+            actions: vec![planned_root("config", dir.clone())],
+            ..UninstallPlan::default()
+        };
+        let sizes = measure_plan_sizes(&plan, measured_as(0, true), || ());
+        let text = real_run(&UninstallPlan { sizes, ..plan });
+        let _ = std::fs::remove_dir_all(&dir);
+
         assert!(
-            text.contains(&format!("  - data: {} (1.0 KiB)\n", dir.display())),
+            text.contains(&format!("  - config: {} (0 bytes)\n", dir.display())),
             "{text}"
         );
+    }
+
+    /// A `--yes` run removes straight after the review, so nobody is deciding on
+    /// the sizes and the walk would only delay the removal; a run that asks, and
+    /// a dry run whatever else was passed, are measured.
+    #[test]
+    fn only_a_run_that_removes_without_asking_skips_the_walk() {
+        let dir = scratch("yes-skips");
+        std::fs::write(dir.join("weights"), vec![0_u8; 1000]).unwrap();
+        let plan = UninstallPlan {
+            actions: vec![planned_root("config", dir.clone())],
+            ..UninstallPlan::default()
+        };
+        let render_for = |options: UninstallOptions| {
+            let sizes = measure_plan_sizes_with_spinner(&plan, &options);
+            render_uninstall_plan(
+                &UninstallPlan {
+                    sizes,
+                    ..plan.clone()
+                },
+                &options,
+                PlanAudience::Captured,
+            )
+        };
+        let asked = render_for(UninstallOptions::default());
+        let yes = render_for(UninstallOptions {
+            yes: true,
+            ..UninstallOptions::default()
+        });
+        let yes_dry_run = render_for(UninstallOptions {
+            yes: true,
+            dry_run: true,
+            ..UninstallOptions::default()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(asked.contains("(1000 bytes)"), "{asked}");
+        assert!(!yes.contains("bytes)"), "a --yes run was measured:\n{yes}");
+        assert!(yes_dry_run.contains("(1000 bytes)"), "{yes_dry_run}");
     }
 
     /// Whatever `progress` draws is held for the whole walk, started once, and
@@ -3543,8 +3670,8 @@ mod tests {
         assert!(idle.is_empty(), "{idle:?}");
     }
 
-    /// The real walk, through the same entry point the command uses: a folder
-    /// holding one file shows that file's size.
+    /// The real walk, through the function the command calls: a folder holding
+    /// one file shows that file's size.
     #[test]
     fn the_command_walk_totals_the_files_below_an_entry() {
         let dir = scratch("real");
@@ -3554,7 +3681,7 @@ mod tests {
             actions: vec![planned_root("config", dir.clone())],
             ..UninstallPlan::default()
         };
-        let sizes = measure_plan_sizes(&plan, measure_path, || ());
+        let sizes = measure_plan_sizes_with_spinner(&plan, &UninstallOptions::default());
         let text = real_run(&UninstallPlan { sizes, ..plan });
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -3564,12 +3691,13 @@ mod tests {
         );
     }
 
-    /// The permanence line sits where the question follows: a real run that will
-    /// remove something. A dry run removes nothing, a refused plan removes
-    /// nothing, and an empty plan has nothing to remove. `remove_path` is what
-    /// makes the claim true (it deletes; nothing here moves a file to a trash).
+    /// The permanence line is on every real run that will remove something, with
+    /// or without a question first: `--yes` skips the question, not the fact.
+    /// A dry run removes nothing, a refused plan removes nothing, and an empty
+    /// plan has nothing to remove. `remove_path` is what makes the claim true (it
+    /// deletes; nothing here moves a file to a trash).
     #[test]
-    fn the_review_says_removal_is_permanent_only_where_a_question_follows() {
+    fn the_review_says_removal_is_permanent_on_every_real_run_that_removes_something() {
         let dir = scratch("gate");
         let with_entry = UninstallPlan {
             actions: vec![planned_root("config", dir.clone())],
@@ -3578,6 +3706,14 @@ mod tests {
         let line = "Removal is permanent: nothing is moved to a trash, and rocm keeps no copy.";
 
         let asked = real_run(&with_entry);
+        let approved = render_uninstall_plan(
+            &with_entry,
+            &UninstallOptions {
+                yes: true,
+                ..UninstallOptions::default()
+            },
+            PlanAudience::Captured,
+        );
         let dry = render_uninstall_plan(&with_entry, &dry_run(), PlanAudience::Captured);
         let empty = real_run(&UninstallPlan::default());
         let mut refused = refused_plan(&dir);
@@ -3586,6 +3722,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(asked.contains(line), "{asked}");
+        assert!(approved.contains(line), "{approved}");
         assert!(!dry.contains(line), "{dry}");
         assert!(!empty.contains(line), "{empty}");
         assert!(!refused.contains(line), "{refused}");
