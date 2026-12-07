@@ -222,7 +222,12 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 /// numeric, so a registrable name merely *spelled* like one
 /// (`127.0.0.1.evil.com`, `127.1.evil.com`) stays remote and keeps the
 /// credential that was configured for it. Pure — no DNS.
+///
+/// A single trailing dot is the DNS root and is dropped first: `localhost.`
+/// and `127.0.0.1.` reach the same server as the undotted spellings, so the
+/// credential has to come off for them too.
 pub(crate) fn may_be_loopback_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
     is_loopback_host(host) || inet_aton_ipv4(host).is_some_and(|ip| ip.is_loopback())
 }
 
@@ -585,33 +590,68 @@ mod tests {
         }
     }
 
+    /// Same class as the shorthands, by a different spelling: a trailing dot
+    /// is the DNS root, so these reach the server on this machine exactly as
+    /// the undotted forms do and the configured key must not follow them.
+    #[test]
+    fn a_root_dotted_loopback_spelling_still_loses_its_credential() {
+        for url in ["http://127.0.0.1.:8000/v1", "http://localhost.:8000/v1"] {
+            let r = resolve_llm_config(
+                Some(url),
+                None,
+                None,
+                None,
+                Some("leaked-key"),
+                None,
+                Some("Ocp-Apim-Subscription-Key"),
+                true,
+            )
+            .expect("config");
+            assert_eq!(
+                r.api_key, None,
+                "root-dotted loopback strips api_key ({url})"
+            );
+            assert_eq!(
+                r.auth_header, None,
+                "root-dotted loopback strips auth_header ({url})"
+            );
+        }
+    }
+
     /// Widening the credential gate must not re-open the DNS hole the probe
     /// gate was narrowed to close. `127.1.evil.com` is a registrable name, not
     /// a shorthand address — a `starts_with("127.")` gate would strip the key
     /// its owner configured for it.
     #[test]
     fn a_name_spelled_like_a_shorthand_keeps_its_credential() {
-        let r = resolve_llm_config(
-            Some("http://127.1.evil.com:8000/v1"),
-            None,
-            None,
-            None,
-            Some("configured-key"),
-            None,
-            Some("Ocp-Apim-Subscription-Key"),
-            true,
-        )
-        .expect("config");
-        assert_eq!(
-            r.api_key.as_deref(),
-            Some("configured-key"),
-            "a name is not an address, however it is spelled"
-        );
-        assert_eq!(
-            r.auth_header.as_deref(),
-            Some("Ocp-Apim-Subscription-Key"),
-            "a name is not an address, however it is spelled"
-        );
+        // The second is the same name under its DNS root dot, which the
+        // credential gate strips: stripping it must not make a name numeric.
+        for url in [
+            "http://127.1.evil.com:8000/v1",
+            "http://127.0.0.1.evil.com.:8000/v1",
+        ] {
+            let r = resolve_llm_config(
+                Some(url),
+                None,
+                None,
+                None,
+                Some("configured-key"),
+                None,
+                Some("Ocp-Apim-Subscription-Key"),
+                true,
+            )
+            .expect("config");
+            assert_eq!(
+                r.api_key.as_deref(),
+                Some("configured-key"),
+                "a name is not an address, however it is spelled ({url})"
+            );
+            assert_eq!(
+                r.auth_header.as_deref(),
+                Some("Ocp-Apim-Subscription-Key"),
+                "a name is not an address, however it is spelled ({url})"
+            );
+        }
     }
 
     /// The two gates stay different functions. A shorthand is a credential's
