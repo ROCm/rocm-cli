@@ -237,8 +237,10 @@ const VLLM_ENDPOINT: &str = "http://localhost:8000/v1";
 ///
 /// The port mirrors `rocm_core::DEFAULT_LOCAL_PORT`; duplicated as a literal
 /// because this crate deliberately carries no `rocm-core` dependency (see
-/// `AppState::model_recipes`).
-const ROCM_SERVE_ENDPOINT: &str = "http://localhost:11435/v1";
+/// `AppState::model_recipes`). `pub` only so the `rocm` binary's test
+/// `dash_serve_endpoint_carries_the_cli_default_port` (`serve_port.rs`) can pin
+/// it against `DEFAULT_LOCAL_PORT`.
+pub const ROCM_SERVE_ENDPOINT: &str = "http://localhost:11435/v1";
 
 const LOCAL_ENDPOINT_CANDIDATES: [&str; 3] =
     [LEMONADE_ENDPOINT, VLLM_ENDPOINT, ROCM_SERVE_ENDPOINT];
