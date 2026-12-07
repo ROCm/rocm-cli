@@ -11165,7 +11165,7 @@ MIT License
 ================================================================================
 
 The following component(s) are licensed under MIT License:
-  - sysinfo 0.40.5 <https://github.com/GuillaumeGomez/sysinfo>
+  - sysinfo 0.40.4 <https://github.com/GuillaumeGomez/sysinfo>
 
 The MIT License (MIT)
 
