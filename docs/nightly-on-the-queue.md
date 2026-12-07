@@ -278,8 +278,12 @@ can be overridden for a single run (`queue-run.yml` sets the branch):
 - the lane image — the container every lane runs. It must meet the product's
   minimum supported Linux release as [README.md](../README.md) states it: the
   GPU preflight checks the image's glibc and libstdc++ inside the container,
-  where the engine runs, and fails the lane on an older image (see
-  [ci-hardware-testing.md](ci-hardware-testing.md#self-hosted-runner-baseline))
+  where the engine runs, and fails the lane on an older image or on one that
+  lacks a tool the check runs (see
+  [`host-baseline.sh`](../.github/scripts/host-baseline.sh)'s own "Needs on
+  the host" comment for the list, and
+  [ci-hardware-testing.md](ci-hardware-testing.md#self-hosted-runner-baseline)
+  for the floor itself)
 - the lane command — a single line run by `bash` under `set -euo pipefail` in
   that image, from the root of the checkout, with the commit in
   `ROCM_CLI_COMMIT`. The default is

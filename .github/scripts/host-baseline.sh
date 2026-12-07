@@ -36,6 +36,10 @@
 # Exit status: 0 when the floor is met, 1 otherwise — including every value
 # that could not be read. An unreadable runtime is not evidence of a good one.
 #
+# Needs on the host: `getconf` and `ldconfig` (glibc), GNU `sort -V`, a `grep`
+# with `-a`, `-o` and `-E`, and `sed`, `head`, `tail` and `tr`; the preflight
+# that runs it also needs `timeout`. A host missing one fails the preflight.
+#
 # Env:
 #   HOST_BASELINE_OS_RELEASE    space-separated os-release files to log the
 #                               OS name from; the first readable regular file
