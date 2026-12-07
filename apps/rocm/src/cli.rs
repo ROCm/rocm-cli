@@ -577,8 +577,9 @@ rocm model --verbose"
     /// first prints the service id and how to follow its log; while it starts, the status line
     /// follows what the engine is doing (download, load, or the latest log line) until
     /// the server is ready or that wait fails. A ready server then prints a deployment
-    /// summary (status, endpoint, model, smoke-test metrics, and the backend device
-    /// the engine reports). That device line is read back from the running server, so it
+    /// summary (status, endpoint, model, smoke-test metrics, the backend device the
+    /// engine reports, and, where the engine reports it, the ROCm version of that
+    /// backend). The device line is read back from the running server, so it
     /// is omitted until the engine can say; `rocm services list` shows it once known.
     /// A wait that fails
     /// while the server is still running names `rocm logs` and `rocm services stop`

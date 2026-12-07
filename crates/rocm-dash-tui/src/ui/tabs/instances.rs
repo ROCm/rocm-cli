@@ -269,6 +269,7 @@ pub(in crate::ui) mod tests {
             gpu_ids: vec!["0".into()],
             partition_info: None,
             quantization: None,
+            backend_rocm_version: None,
             tensor_parallel_size: 1,
             port: Some(8000),
             vram_used_mb: 0,
