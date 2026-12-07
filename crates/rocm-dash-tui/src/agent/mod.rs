@@ -245,9 +245,9 @@ mod request_timeout_tests {
 
     // Pins the two numbers the rest of this module only compares against
     // themselves. Without these, restoring the 45 s budget this change exists
-    // to replace leaves every other test green. Both values are published in
-    // README.md, docs/testing.md and docs/manual-testing.md section 4d; change
-    // them together or the docs drift silently.
+    // to replace leaves every other test green. README.md publishes both values
+    // and docs/manual-testing.md section 4d the default; change them together or
+    // the docs drift silently.
     #[test]
     fn the_budget_and_its_upper_bound_are_the_values_the_docs_promise() {
         assert_eq!(

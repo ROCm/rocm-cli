@@ -775,7 +775,8 @@ jobs:
           # needing it carry `@requires-oom-fault-injection`, which this lane
           # cannot satisfy (no `ROCM_E2E_OOM_FAULT_INJECTION=1`, since only xtask
           # sets it), so they resolve to a reported skip rather than a silent
-          # pass — see docs/testing.md, "The OOM fault-injection capability".
+          # pass — see the `@requires-oom-fault-injection` row of the tags table
+          # in tests/e2e-cucumber/README.md.
           cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
           export ROCM_CLI_BINARY="$CARGO_TARGET_DIR/release/rocm"
           export ROCM_CLI_ROCMD_BINARY="$CARGO_TARGET_DIR/release/rocmd"

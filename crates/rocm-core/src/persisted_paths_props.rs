@@ -15,7 +15,8 @@
 //! or still find the recorded root.
 //!
 //! No environment is read or written: `discover_from_paths` is the env-free
-//! core of `discover`.
+//! core of `discover`. Run them alone with
+//! `cargo test -p rocm-core --lib persisted_paths_props -- --nocapture`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

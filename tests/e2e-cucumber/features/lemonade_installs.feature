@@ -21,6 +21,17 @@ Feature: Lemonade installs on disk
   # -12 need it for the nearly full drive again, which stops them before
   # anything is downloaded, and lemonade-installs-13 needs it to report a
   # nearly full drive for a reinstall.
+  #
+  # Room for Lemonade but not for its multi-gigabyte ROCm backend only warns, and
+  # has no scenario because one would have to start the download:
+  # `only_space_below_the_smallest_install_refuses_and_less_than_the_rocm_backend_warns`
+  # in engines/lemonade/src/footprint.rs covers it. A copy inside another
+  # registered runtime is never marked reclaimable, since it is reused when that
+  # runtime becomes active: `a_copy_inside_another_registered_runtime_is_not_offered_for_deletion`
+  # in apps/rocm/src/storage.rs. A name filter skips the OS gates, so run them
+  # alone with the host's own set: on Linux
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-9]|1[013]) "`, on Windows
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-6]|12) "`.
 
   @id:lemonade-installs-refused-without-space
   Scenario: lemonade-installs-01 - A Lemonade install the drive cannot hold is refused before downloading

@@ -43,7 +43,7 @@
 //! [`EstimateOutcome::CannotEstimate`] rather than guessed at.
 //!
 //! This is the one place the figures above -- which loads, and how close the
-//! estimate came to them -- are written down. The README, `docs/testing.md` and
+//! estimate came to them -- are written down. The README and
 //! `docs/manual-testing.md` point here for them. The GPU and engine build are
 //! also named, without figures, in [`ESTIMATE_CAVEAT`], the README and the
 //! calibration tests' comments, so a recalibration on other hardware changes

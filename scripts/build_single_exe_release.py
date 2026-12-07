@@ -8,6 +8,11 @@
 This helper copies or archives the native `rocm`/`rocm.exe` binary for the
 current platform via `cargo build --release`. rocm-cli ships native per-OS
 binaries; there is no cross-OS universal binary.
+
+`standalone` writes the `rocm` binary itself (not a self-extracting launcher
+and not a model bundle) to `.rocm-work/standalone-release/`. Run with no
+arguments it opens the normal launcher, where "Set up this system" runs
+first-time setup; setup does not start on its own.
 """
 
 from __future__ import annotations

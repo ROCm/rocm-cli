@@ -5,6 +5,8 @@ Feature: Update report
   # model recipes, runtimes). The walkthrough verified it correctly distinguishes
   # published feeds from not-configured ones, but nothing pinned it. Run with no
   # managed runtimes so the report needs no network — mock lane, every PR.
+  # `rocm update --apply` updates runtimes only, until the other feeds publish
+  # production metadata.
 
   @id:update-report-distinguishes-feed-status
   Scenario: update-01 - The update report distinguishes configured from not-configured feeds
@@ -115,6 +117,9 @@ Feature: Update report
   #
   # Linux only, for the same empty-`PATH` host as runtime-23. The canonical
   # release index is served from a loopback fixture, so no network is needed.
+  # The canonical layout also needs no `uv`: on a ROCm 10 or newer runtime the
+  # check still resolves versions with `uv pip compile` and can fetch the
+  # managed `uv`, though never a Python.
   @id:update-check-prepares-no-python @requires-os:linux
   Scenario: update-09 - Checking for updates on a host with no usable Python prepares no Python
     Given a canonical release pip index fixture

@@ -360,7 +360,9 @@ Feature: Runtime configuration
   # The advice `rocm serve` prints for a missing llama-server is `rocm engines
   # install lemonade --reinstall`. The Givens install Lemonade and delete the
   # selected backend's llama-server, so the last Then can only pass if the
-  # reinstall put it back.
+  # reinstall put it back. Only the selected backend's binary is deleted, so a
+  # general damaged-runtime repair is not tested, and the Linux direct route,
+  # where that advice mostly fires, is not exercised here.
   @id:runtime-lemonade-backend-alignment-reported @requires-gpu @requires-os:windows @requires-engine:lemonade @nightly
   Scenario: runtime-16 - Reinstalling Lemonade pairs its ROCm backend with the active SDK
     Given a managed runtime is active
@@ -428,8 +430,8 @@ Feature: Runtime configuration
   # name gfx90c on its own, the explicit door would keep refusing from its own
   # copy of the target name and this scenario would stay green through exactly
   # the regression it exists to catch. Both halves of that are measured, not
-  # assumed -- see the mutant list under "GPU targets with no ROCm build" in
-  # docs/testing.md. The direct, non-transitive evidence about the mapping is
+  # assumed -- see the mutant list above `gfx_target_has_no_rocm_build_names_only_gfx90c`
+  # in crates/rocm-core/src/gfx_target.rs. The direct, non-transitive evidence about the mapping is
   # the unit tests, and `no_rocm_build_implies_no_therock_family` is what keeps
   # the predicate from drifting away from it.
   #

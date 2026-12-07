@@ -11,6 +11,45 @@ TheRock SDK venv with `python -m rocm_sdk` commands.
 
 It downloads TheRock wheels and can take a while, so it is not part of the
 default smoke suite.
+
+It runs `rocm examine`, then checks the plan `rocm install sdk` prints: the
+wheel format, a `pip_cache_dir`, a `rocm[libraries,device-...]` spec (with
+`--devel`, `rocm[libraries,devel,...]`; without it, no toolchain), pinned
+`torch`, `torchvision` and `torchaudio`, and never `device-all`. A dry run also
+checks that the pip cache is `<target>/pip-cache` and was not created. A real
+install then checks the runtime manifest and its pip cache at
+`<install-root>/pip-cache`, `python -m rocm_sdk version` and `targets`,
+`rocm_sdk.find_libraries("amdhip64", "hipblas")`, the installed SDK and PyTorch
+distributions, and that the vLLM adapter's `detect` runs (it reports
+`external_vllm` whether or not anything is installed, `detect_response_for` in
+engines/vllm/src/lib.rs, so this is not a detection check).
+
+Known stale against the current CLI: since the move from pip to uv, the plan
+(`write_wheel_plan` in apps/rocm/src/therock/wheel_plan.rs) prints no
+`pip_cache_dir:` line and a real install records `pip_cache_dir: None` in the
+runtime manifest (`install_wheel_runtime` in apps/rocm/src/therock.rs); and the
+torch and torchvision specs carry a `[device-...]` extra before `==`
+(`therock_pip_package_specs` in apps/rocm/src/therock/resolve/wheel.rs), so
+`torch==` and `torchvision==` no longer match. A run fails at those checks before it reaches the others. Treat a failure there as the script's, not the CLI's, until they are
+updated.
+
+    # full live run, GPU family auto-detected
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --fresh
+    # resolver and harness only, no SDK wheel download
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --dry-run --check-windows-tools
+    # first-time-setup style explicit folder, no download
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --dry-run --prefix .rocm-work/tests/rocm-folder
+    # fixed package selection, for developer tests only
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --fresh --family gfx1200
+
+`--check-windows-tools` lists which of these are on PATH, on Windows only
+(elsewhere it prints nothing): winget, the installer TheRock's Windows guide
+uses, and the source-build tools it installs (Git, CMake, Ninja, the MSVC
+compiler, DVC, Strawberry Perl and ccache). See
+https://github.com/ROCm/TheRock/blob/main/docs/development/windows_support.md#install-tools.
+They are for information only: a wheel install must not need any of them, nor a
+global Python or curl, since rocm-cli downloads natively and can bootstrap a
+managed Python under its data directory.
 """
 
 from __future__ import annotations
@@ -424,7 +463,9 @@ def verify_rocm_runtime_libraries(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--profile", choices=["debug", "release"], default="debug")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--target-dir", type=Path)
@@ -612,7 +653,7 @@ def main() -> int:
     verify_manifest_devel(manifest, args.devel)
 
     vllm_detect = run(
-        "vLLM adapter detects the managed TheRock runtime",
+        "vLLM adapter detect runs",
         [str(vllm), "detect"],
         env=env,
         timeout=120,
@@ -620,7 +661,7 @@ def main() -> int:
     assert_contains(
         vllm_detect,
         "external_vllm",
-        "vLLM TheRock runtime detection",
+        "vLLM adapter detect output",
     )
 
     print("therock-sdk-install: ok")

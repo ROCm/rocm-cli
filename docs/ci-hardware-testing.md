@@ -416,7 +416,8 @@ a lemonade lane (the Strix Halo, R9700 and W7900 rows serve on lemonade). `-n` i
 over the scenario name, not a prefix, and not the `@id:` slug the report
 anchors show. It skips the host capability checks, so pick a scenario whose
 `@requires-*` tags (such as `@requires-engine:vllm`) your host meets; see
-[testing.md](testing.md) for how to select a scenario.
+[Running tests](../tests/e2e-cucumber/README.md#running-tests) in the e2e README
+for how to select a scenario.
 
 `nightly.yml` also computes a mechanical GO/NO-GO release-readiness verdict
 via `cargo xtask release-readiness`: it gates on the nightly Linux/Windows

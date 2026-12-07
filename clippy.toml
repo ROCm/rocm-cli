@@ -3,6 +3,6 @@
 # test. Clippy only treats an item as a test when it carries `#[cfg(test)]` or
 # `#[test]` literally, so a helper that unwraps outside a `#[test]` fn under a
 # gate such as `#[cfg(all(test, unix))]` needs that gate written as `#[cfg(test)]`
-# and `#[cfg(unix)]` on separate lines. See docs/testing.md.
+# and `#[cfg(unix)]` on separate lines. See docs/testing/rust-tests.md.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true

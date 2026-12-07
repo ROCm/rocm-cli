@@ -1927,9 +1927,8 @@ headed `(smoke test failed)`, shows the status as `started, smoke test failed`
 instead of `ready`, and a note gives the reason and points at
 `rocm logs --service <id>`. ROCm CLI does not stop the server, and the command
 still exits 0. Which failures are detected, and which still read as `ready`, is
-listed under
-[Serve Smoke Test Failure](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md#serve-smoke-test-failure)
-in the testing guide.
+listed in the docs of `run_smoke_test` and `SmokeOutcome` in
+[serve_summary.rs](https://github.com/ROCm/rocm-cli/blob/main/apps/rocm/src/serve_summary.rs).
 
 A model that is still loading is not reported as a finished "not ready"
 summary. The wait fails, and `rocm serve` exits non-zero, when:

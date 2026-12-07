@@ -27,7 +27,8 @@ the resolver skips a build that is not yet complete, so a newer listing alone
 is not a fault.
 
 What it does not cover: the hardware install lane (a real GPU operation), and
-whether a newer listed build is complete. See docs/testing.md.
+whether a newer listed build is complete. See docs/ci-hardware-testing.md
+("Nightly stream canary").
 """
 
 from __future__ import annotations
