@@ -19,8 +19,10 @@ Feature: Lemonade installs on disk
   # real one; lemonade-installs-07, -08 and -09 need it to report old host
   # libraries on a host whose libraries are new; lemonade-installs-10, -11 and
   # -12 need it for the nearly full drive again, which stops them before
-  # anything is downloaded, and lemonade-installs-13 needs it to report a
-  # nearly full drive for a reinstall.
+  # anything is downloaded, lemonade-installs-13 needs it to report a nearly
+  # full drive for a reinstall, and lemonade-installs-14 to -17, about the
+  # backend install's progress, need it to send the install to a stand-in
+  # server (see the comment above them).
   #
   # Room for Lemonade but not for its multi-gigabyte ROCm backend only warns, and
   # has no scenario because one would have to start the download:
@@ -30,8 +32,8 @@ Feature: Lemonade installs on disk
   # runtime becomes active: `a_copy_inside_another_registered_runtime_is_not_offered_for_deletion`
   # in apps/rocm/src/storage.rs. A name filter skips the OS gates, so run them
   # alone with the host's own set: on Linux
-  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-9]|1[013]) "`, on Windows
-  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-6]|12) "`.
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-9]|1[013-7]) "`, on Windows
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-6]|12|1[4-7]) "`.
 
   @id:lemonade-installs-refused-without-space
   Scenario: lemonade-installs-01 - A Lemonade install the drive cannot hold is refused before downloading
@@ -192,3 +194,65 @@ Feature: Lemonade installs on disk
     And the drive for a new Lemonade install cannot hold even Lemonade itself
     When the user reinstalls the Lemonade engine
     Then the Lemonade reinstall is refused and the installed copy is left as it is
+
+  # What the user sees while `rocm serve` installs Lemonade's llama.cpp backend
+  # (ROCMAI-788). The install used to run `lemonade backends install` and print
+  # whatever it printed, and that command draws nothing for a file whose size
+  # Lemonade does not know, so a 3.3 GB backend sat silent for half an hour.
+  # ROCm CLI now asks the Lemonade server to install the backend and reports the
+  # progress itself.
+  #
+  # A stand-in Lemonade server answers the install request with a scripted
+  # stream, so these download nothing, need no GPU and run on the blocking mock
+  # lane. They need the `rocm/e2e-test-hooks` build `cargo xtask e2e` makes: it
+  # sends the install request to the stand-in, shortens the ten seconds of
+  # silence a user is allowed to one second, and shortens how long a silent
+  # Lemonade is waited on from fifteen minutes to two seconds. That the real
+  # limit is no more than ten seconds is held by a unit test in
+  # crates/rocm-core/src/step_progress.rs. The scripted install ends once the
+  # backend is installed instead of going on to fetch an engine onto the test
+  # host, so serving itself stops there, as in serve-18.
+  #
+  # What they reach is `install_backend_with_retry` (the install client with its one
+  # retry, in engines/lemonade/src/llamacpp_backend.rs), called by the scripted step
+  # the hook adds, and not the serve-time caller
+  # `ensure_best_llamacpp_backend_with_parent`, which router_serve.rs calls inside the
+  # detached engine process and which needs a real runtime. That caller reaches the
+  # same function; where its output goes (the service log) is what
+  # docs/manual-testing.md checks by hand.
+  #
+  # The engine package's own download and extraction have no scenario: the URL and
+  # digest are pinned, so the lane cannot hand the install a stand-in. The unit tests
+  # `the_engine_download_reports_how_much_has_arrived` and
+  # `an_extraction_is_reported_from_its_start_to_the_engine_being_in_place` in
+  # engines/lemonade/src/install.rs cover them.
+  @id:lemonade-installs-backend-download-shows-progress @requires-no-gpu
+  Scenario: lemonade-installs-14 - A Lemonade backend download shows which file is arriving and how much of it has
+    Given Lemonade's backend install downloads two files and does not know the size of the second
+    When the user serves a model and Lemonade installs its backend
+    Then the user sees the first file, which of the two it is, and how much of it has arrived with its percentage
+    And the user sees the second file and how much of it has arrived, with no percentage
+    And the backend install completes
+
+  @id:lemonade-installs-quiet-backend-install-keeps-talking @requires-no-gpu
+  Scenario: lemonade-installs-15 - A backend install that goes quiet still tells the user it is working
+    Given Lemonade's backend install goes quiet for several seconds after its first progress
+    When the user serves a model and Lemonade installs its backend
+    Then the user is told again and again that the backend install is still running, and for how long
+    And no such notice comes after the install has finished
+
+  @id:lemonade-installs-failed-backend-install-says-why-and-starts-over @requires-no-gpu
+  Scenario: lemonade-installs-16 - A failed backend install says why, and its retry counts from the start
+    Given Lemonade's backend install fails once with a reason and then succeeds
+    When the user serves a model and Lemonade installs its backend
+    Then the user is told the reason Lemonade gave for the failure
+    And Lemonade was asked to install the backend twice
+    And the second attempt's progress starts from its own beginning
+    And the backend install completes
+
+  @id:lemonade-installs-stalled-backend-install-is-given-up-on @requires-no-gpu
+  Scenario: lemonade-installs-17 - A Lemonade that stops answering does not hold serving forever
+    Given Lemonade's backend install stops sending anything after it starts
+    When the user serves a model and Lemonade installs its backend
+    Then serving stops with an error saying Lemonade sent nothing
+    And the user is told how to reinstall Lemonade and retry serving

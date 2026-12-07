@@ -120,10 +120,10 @@ first-party adapters do not hold it everywhere yet. Known cases where a child
 process they start can write to the adapter's stdout:
 
 - `aim` runs `docker pull` with inherited stdout when it starts a container.
-- `lemonade` runs its llama.cpp backend install with inherited stdout. When
-  it is given no log file, the Lemonade server it starts, the Lemonade CLI it
-  runs to pull or load a model, and a packaged `llama-server` it runs directly
-  on a GGUF file all inherit stdout too.
+- `lemonade`, when it is given no log file, lets the Lemonade server it starts,
+  the Lemonade CLI it runs to pull or load a model, and a packaged `llama-server`
+  it runs directly on a GGUF file inherit stdout. Its llama.cpp backend install
+  is an HTTP request to that server, and the progress it prints goes to stderr.
 - `vllm` leaves the server's stdout inherited when it is given no log file.
 
 These are known and not yet changed.
@@ -322,7 +322,8 @@ carries a date suffix compares by what that file records (`10.1.0` for
 
 Since the check is Lemonade's, the engine does not duplicate it: the install
 notice says the SDK is offered and what happens when its version does not
-match, and Lemonade's own `[1/1]` or `[2/2]` progress shows which happened.
+match, and the `[1/1]` or `[2/2]` in the backend install's progress lines shows
+which happened.
 On Windows the SDK's `amdhip64_7.dll` and `amd_comgr_3.dll` are not copied next
 to Lemonade's server as Lemonade does for its own runtime, so the driver's
 copies in `System32` load; the other libraries come from the SDK.

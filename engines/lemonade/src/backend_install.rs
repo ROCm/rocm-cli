@@ -1,0 +1,635 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! Installing a llama.cpp backend through `lemond`'s `POST /api/v1/install`
+//! event stream, so rocm-cli renders the progress itself.
+//!
+//! The install used to run `lemonade backends install` and inherit its output.
+//! That command is only a client of this same endpoint, and it draws a bar only
+//! for a file whose first event carries a size, so a split archive (the 3.3 GB
+//! backend in ROCMAI-788) printed `Total:` and then nothing for half an hour.
+//! Calling the endpoint here puts the stream's per-file bytes in front of
+//! [`StepProgress`], which writes them with a heartbeat for the quiet stretches
+//! (see `rocm_core::step_progress`).
+//!
+//! The request and the events are those of Lemonade 2026.44.1, the version
+//! `rocm_deps::LEMONADE_VERSION` pins: `{"recipe", "backend", "stream": true,
+//! "force": false}` in, `progress`, `complete` and `error` server-sent events
+//! out, an HTTP error status for a request it refuses before streaming. They
+//! are read from Lemonade's source at that tag: `Server::handle_install` and
+//! `download_progress_to_json` in `src/cpp/server/server.cpp` for the request and
+//! the events, and `LemonadeClient::install_backend` and `parse_sse_progress` in
+//! `src/cpp/cli/lemonade_client.cpp` for what the CLI sent and drew. A newer pin
+//! means reading that contract again: `the_install_request_body_is_pinned` holds
+//! the request side only against the literal written here, so it cannot notice a
+//! change in Lemonade.
+
+use std::io::{self, BufRead, BufReader};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use rocm_core::format_http_base_url;
+use rocm_core::step_progress::{ProgressConfig, Sample, StepProgress};
+use serde_json::{Value, json};
+
+use crate::LLAMACPP_RECIPE;
+
+const INSTALL_PATH: &str = "/api/v1/install";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest the stream may send nothing before the install is given up on.
+///
+/// Lemonade sends an event whenever its downloader reports bytes and nothing
+/// while it unpacks a finished file, and nothing in this repository bounds how long
+/// that takes, so the limit is a chosen margin over an unpack and not a derived
+/// figure. It is what ends an install whose server accepted the request and then
+/// stopped answering (a hung downloader, a stalled host): the connection stays open,
+/// so nothing else would end it, and `rocm serve` would wait for good. A `lemond`
+/// that exits closes the socket, which ends the stream without this limit.
+const INSTALL_STALL_TIMEOUT: Duration = Duration::from_mins(15);
+
+#[cfg(feature = "e2e-test-hooks")]
+const STALL_TIMEOUT_TEST_ENV: &str = "ROCM_E2E_LEMONADE_INSTALL_STALL_MS";
+#[cfg(feature = "e2e-test-hooks")]
+const PROGRESS_PERIOD_TEST_ENV: &str = "ROCM_E2E_LEMONADE_PROGRESS_PERIOD_MS";
+
+/// Install the `backend` of the llama.cpp recipe through the `lemond` listening
+/// on `host:port`, reporting on stderr.
+pub(crate) fn run_lemonade_backend_install(host: &str, port: u16, backend: &str) -> Result<()> {
+    let api_key = rocm_engine_protocol::resolve_endpoint_api_key();
+    install_over_endpoint(
+        &format_http_base_url(host, port),
+        backend,
+        api_key.as_deref(),
+    )
+}
+
+/// [`run_lemonade_backend_install`] against a whole endpoint URL.
+fn install_over_endpoint(endpoint: &str, backend: &str, api_key: Option<&str>) -> Result<()> {
+    let (stall, config) = install_timing();
+    let progress = StepProgress::start_with(
+        &format!("Installing Lemonade {LLAMACPP_RECIPE}:{backend} backend"),
+        config,
+        Box::new(std::io::stderr()),
+    );
+    install_backend_at(endpoint, backend, api_key, stall, &progress)
+}
+
+#[cfg(feature = "e2e-test-hooks")]
+fn install_timing() -> (Duration, ProgressConfig) {
+    let millis = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_millis)
+    };
+    let mut config = ProgressConfig::default();
+    if let Some(period) = millis(PROGRESS_PERIOD_TEST_ENV) {
+        config.heartbeat_period = period;
+        config.min_progress_interval = period / 2;
+    }
+    (
+        millis(STALL_TIMEOUT_TEST_ENV).unwrap_or(INSTALL_STALL_TIMEOUT),
+        config,
+    )
+}
+
+/// How long a scripted install waits after it has finished before the process
+/// ends: two heartbeat periods, so a progress thread that was not stopped has
+/// time to write a line a scenario can see.
+#[cfg(feature = "e2e-test-hooks")]
+pub(crate) fn scripted_wait_after_install() -> Duration {
+    2 * install_timing().1.heartbeat_period
+}
+
+#[cfg(not(feature = "e2e-test-hooks"))]
+fn install_timing() -> (Duration, ProgressConfig) {
+    (INSTALL_STALL_TIMEOUT, ProgressConfig::default())
+}
+
+fn install_request_body(backend: &str) -> Value {
+    json!({
+        "recipe": LLAMACPP_RECIPE,
+        "backend": backend,
+        "stream": true,
+        "force": false,
+    })
+}
+
+/// Send the install request to `endpoint` and follow its event stream until
+/// the server says it finished.
+fn install_backend_at(
+    endpoint: &str,
+    backend: &str,
+    api_key: Option<&str>,
+    stall: Duration,
+    progress: &StepProgress,
+) -> Result<()> {
+    let url = format!("{endpoint}{INSTALL_PATH}");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(stall)
+        .build();
+    let mut request = agent.post(&url).set("Accept", "text/event-stream");
+    if let Some(key) = api_key {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    let response = match request.send_json(install_request_body(backend)) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, response)) => bail!(
+            "Lemonade refused to install the {LLAMACPP_RECIPE}:{backend} backend (HTTP {code}): {}",
+            refusal_reason(response)
+        ),
+        Err(error) => {
+            // The read timeout also covers waiting for the response head, so a
+            // server that took the request and never answered is a stall too.
+            let error = anyhow::Error::new(error);
+            if let Some(io_error) = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<io::Error>())
+                && is_stall(io_error)
+            {
+                return Err(stream_error(io_error, stall).context(format!(
+                    "Lemonade at {url} never answered the install request"
+                )));
+            }
+            return Err(error.context(format!("could not reach Lemonade at {url}")));
+        }
+    };
+    follow_install_stream(BufReader::new(response.into_reader()), progress, stall)
+        .with_context(|| format!("Lemonade backend install of {LLAMACPP_RECIPE}:{backend} failed"))
+}
+
+fn refusal_reason(response: ureq::Response) -> String {
+    let body = response.into_string().unwrap_or_default();
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|json| json.get("error").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| body.trim().to_owned())
+}
+
+/// Read server-sent events from `reader` until `complete`, failing on `error`
+/// and on a stream that ends without either, which is a server that died.
+fn follow_install_stream(
+    reader: impl BufRead,
+    progress: &StepProgress,
+    stall: Duration,
+) -> Result<()> {
+    let mut event = String::new();
+    let mut data = String::new();
+    for line in reader.lines() {
+        let line = line.map_err(|error| stream_error(&error, stall))?;
+        if line.is_empty() {
+            if handle_event(&event, &data, progress)? {
+                return Ok(());
+            }
+            event.clear();
+            data.clear();
+        } else if let Some(name) = line.strip_prefix("event:") {
+            name.trim().clone_into(&mut event);
+        } else if let Some(text) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(text.trim_start());
+        }
+        // Anything else is a comment (`: keep-alive`) or a field this protocol
+        // does not use, and carries nothing to act on.
+    }
+    // A last event the server closed the connection on without the blank line.
+    if handle_event(&event, &data, progress)? {
+        return Ok(());
+    }
+    bail!("Lemonade closed the install stream without saying the install finished")
+}
+
+fn is_stall(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn stream_error(error: &io::Error, stall: Duration) -> anyhow::Error {
+    if is_stall(error) {
+        anyhow::anyhow!(
+            "Lemonade sent nothing for {} while installing, so the install was given up on",
+            rocm_core::step_progress::format_elapsed(stall)
+        )
+    } else {
+        anyhow::anyhow!("the Lemonade install stream broke: {error}")
+    }
+}
+
+/// Act on one event. `Ok(true)` means the install finished.
+fn handle_event(event: &str, data: &str, progress: &StepProgress) -> Result<bool> {
+    match event {
+        "progress" => {
+            if let Ok(json) = serde_json::from_str::<Value>(data) {
+                report_progress(&json, progress);
+            }
+            Ok(false)
+        }
+        "complete" => Ok(true),
+        "error" => {
+            let reason = serde_json::from_str::<Value>(data)
+                .ok()
+                .and_then(|json| json.get("error").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| data.to_owned());
+            bail!("{reason}")
+        }
+        _ => Ok(false),
+    }
+}
+
+fn report_progress(json: &Value, progress: &StepProgress) {
+    let number = |key: &str| json.get(key).and_then(Value::as_u64);
+    let Some(bytes) = number("bytes_downloaded") else {
+        return;
+    };
+    let count = number("total_files")
+        .and_then(|count| u32::try_from(count).ok())
+        .filter(|count| *count > 0);
+    let index = number("file_index").and_then(|index| u32::try_from(index).ok());
+    // A size of zero is Lemonade saying it does not know the file's size yet,
+    // which a split archive never resolves; `step_progress` reads zero as unknown.
+    progress.report(&Sample {
+        file: index.zip(count),
+        name: json
+            .get("file")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty()),
+        bytes,
+        total: number("bytes_total"),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::{self, JoinHandle};
+    use std::time::Instant;
+
+    use super::*;
+    use crate::test_support::SharedBuf;
+
+    fn quick(period_ms: u64) -> ProgressConfig {
+        ProgressConfig {
+            heartbeat_period: Duration::from_millis(period_ms),
+            min_progress_interval: Duration::from_millis(period_ms / 2),
+        }
+    }
+
+    fn progress_event(file: &str, index: u32, bytes: u64, total: u64) -> String {
+        format!(
+            "event: progress\ndata: {{\"file\":\"{file}\",\"file_index\":{index},\"total_files\":2,\"bytes_downloaded\":{bytes},\"bytes_total\":{total},\"total_download_size\":0,\"bytes_previously_downloaded\":0,\"percent\":0}}\n\n"
+        )
+    }
+
+    const COMPLETE: &str = "event: complete\ndata: {\"status\":\"ok\"}\n\n";
+
+    fn reporting(buf: &SharedBuf) -> StepProgress {
+        StepProgress::start_with("Installing", quick(5_000), Box::new(buf.clone()))
+    }
+
+    fn follow(stream: &str, buf: &SharedBuf) -> Result<()> {
+        follow_install_stream(
+            Cursor::new(stream.to_owned()),
+            &reporting(buf),
+            Duration::from_secs(1),
+        )
+    }
+
+    /// One accepted connection: reads the request, hands the socket to `reply`,
+    /// and returns the request it read.
+    fn serve(reply: impl FnOnce(&mut TcpStream) + Send + 'static) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            let (head_end, length) = loop {
+                let count = stream.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    break (end + 4, length);
+                }
+            };
+            while request.len() < head_end + length {
+                let count = stream.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..count]);
+            }
+            reply(&mut stream);
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (endpoint, handle)
+    }
+
+    fn start_stream(stream: &mut TcpStream) {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    }
+
+    fn send(stream: &mut TcpStream, text: &str) {
+        write!(stream, "{:x}\r\n{text}\r\n", text.len()).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn finish(stream: &mut TcpStream) {
+        stream.write_all(b"0\r\n\r\n").unwrap();
+    }
+
+    fn refuse(stream: &mut TcpStream, status: &str, body: &str) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_install_request_body_is_pinned() {
+        let (endpoint, server) = serve(|stream| {
+            start_stream(stream);
+            send(stream, COMPLETE);
+            finish(stream);
+        });
+        let buf = SharedBuf::default();
+        install_backend_at(
+            &endpoint,
+            "rocm",
+            Some("secret"),
+            Duration::from_secs(5),
+            &reporting(&buf),
+        )
+        .unwrap();
+
+        let request = server.join().unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /api/v1/install HTTP/1.1"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer secret"),
+            "{head}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"recipe": "llamacpp", "backend": "rocm", "stream": true, "force": false})
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_key_sends_no_authorization() {
+        let (endpoint, server) = serve(|stream| {
+            start_stream(stream);
+            send(stream, COMPLETE);
+            finish(stream);
+        });
+        install_backend_at(
+            &endpoint,
+            "vulkan",
+            None,
+            Duration::from_secs(5),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap();
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(!request.contains("authorization"), "{request}");
+    }
+
+    #[test]
+    fn a_file_with_a_known_size_shows_how_much_has_arrived_and_a_percentage() {
+        let buf = SharedBuf::default();
+        let stream = format!(
+            "{}{COMPLETE}",
+            progress_event("llama-b1.zip", 1, 1024, 4096)
+        );
+        follow(&stream, &buf).unwrap();
+        assert_eq!(
+            buf.text(),
+            "Installing: [1/2] llama-b1.zip 1.0 KiB / 4.0 KiB (25%), 0s elapsed\n"
+        );
+    }
+
+    #[test]
+    fn a_file_whose_size_is_unknown_shows_bytes_and_no_percentage() {
+        let buf = SharedBuf::default();
+        let stream = format!("{}{COMPLETE}", progress_event("rocm.zip", 2, 2048, 0));
+        follow(&stream, &buf).unwrap();
+        assert_eq!(
+            buf.text(),
+            "Installing: [2/2] rocm.zip 2.0 KiB, 0s elapsed\n"
+        );
+    }
+
+    #[test]
+    fn comments_and_crlf_line_endings_in_the_stream_are_ignored() {
+        let buf = SharedBuf::default();
+        let stream = format!(
+            ": keep-alive\r\n{}\r\n{COMPLETE}",
+            progress_event("a.zip", 1, 10, 0).replace('\n', "\r\n")
+        );
+        follow(&stream, &buf).unwrap();
+        assert!(buf.text().contains("[1/2] a.zip 10 B"), "{}", buf.text());
+    }
+
+    #[test]
+    fn an_error_event_fails_the_install_with_the_servers_reason() {
+        let stream = "event: error\ndata: {\"error\":\"disk full\"}\n\n";
+        let error = follow(stream, &SharedBuf::default()).unwrap_err();
+        assert_eq!(format!("{error}"), "disk full");
+    }
+
+    #[test]
+    fn a_stream_that_ends_without_completing_is_a_failure() {
+        let buf = SharedBuf::default();
+        let stream = progress_event("a.zip", 1, 10, 100);
+        let error = follow(&stream, &buf).unwrap_err();
+        assert!(
+            format!("{error}").contains("without saying the install finished"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_complete_event_the_server_closes_on_still_finishes() {
+        follow(
+            "event: complete\ndata: {\"status\":\"ok\"}",
+            &SharedBuf::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_refused_request_names_the_status_and_the_reason() {
+        let (endpoint, server) = serve(|stream| {
+            refuse(
+                stream,
+                "400 Bad Request",
+                "{\"error\":\"Cannot install llamacpp:rocm: unsupported\"}",
+            );
+        });
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            None,
+            Duration::from_secs(5),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            format!("{error}"),
+            "Lemonade refused to install the llamacpp:rocm backend (HTTP 400): Cannot install llamacpp:rocm: unsupported"
+        );
+    }
+
+    #[test]
+    fn a_wrong_key_is_reported_as_one() {
+        let (endpoint, server) = serve(|stream| {
+            refuse(
+                stream,
+                "401 Unauthorized",
+                "{\"error\":\"Invalid or missing API key\"}",
+            );
+        });
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            Some("wrong"),
+            Duration::from_secs(5),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            format!("{error}").contains("(HTTP 401): Invalid or missing API key"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unreachable_lemonade_is_named_with_its_address() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let error = install_backend_at(
+            &format!("http://127.0.0.1:{port}"),
+            "rocm",
+            None,
+            Duration::from_secs(5),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!(
+                "could not reach Lemonade at http://127.0.0.1:{port}/api/v1/install"
+            )),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_server_that_goes_quiet_gets_heartbeats_then_is_given_up_on() {
+        let (endpoint, server) = serve(|stream| {
+            start_stream(stream);
+            send(stream, &progress_event("llama-b1.zip", 1, 1024, 0));
+            // Never finishes: the stall limit below ends the install.
+            thread::sleep(Duration::from_millis(900));
+        });
+        let buf = SharedBuf::default();
+        let started = Instant::now();
+        let progress = StepProgress::start_with("Installing", quick(60), Box::new(buf.clone()));
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            None,
+            Duration::from_millis(400),
+            &progress,
+        )
+        .unwrap_err();
+        drop(progress);
+        server.join().unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a silent server must not hold the install"
+        );
+        assert!(
+            format!("{error:#}").contains("Lemonade sent nothing for"),
+            "{error:#}"
+        );
+        let text = buf.text();
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Installing: [1/2] llama-b1.zip 1.0 KiB")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Installing still running, 1.0 KiB so far (")),
+            "the quiet stretch must be covered by heartbeats: {text}"
+        );
+    }
+
+    #[test]
+    fn a_server_that_never_answers_the_request_is_given_up_on_as_a_stall() {
+        let (endpoint, server) = serve(|_stream| {
+            // Takes the request and says nothing: the response head never comes.
+            thread::sleep(Duration::from_millis(900));
+        });
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            None,
+            Duration::from_millis(300),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("never answered the install request"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Lemonade sent nothing for"), "{rendered}");
+        assert!(
+            !rendered.contains("could not reach"),
+            "a server that answered the connection is reachable: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_dropped_connection_mid_install_is_a_failure() {
+        let (endpoint, server) = serve(|stream| {
+            start_stream(stream);
+            send(stream, &progress_event("llama-b1.zip", 1, 10, 100));
+            // Dropped without the terminating chunk.
+        });
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            None,
+            Duration::from_secs(5),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            format!("{error:#}").contains("the Lemonade install stream broke"),
+            "a connection cut mid-stream is a broken stream, not a clean end: {error:#}"
+        );
+    }
+}

@@ -284,9 +284,9 @@ fn aim_board_note(
 ///
 /// Not "exactly when the bail fires", and the difference is only in test-hook
 /// builds: the bail is also waived by `gpu_bail_waived_by_test_hook` in
-/// `serve()` — the scripted Lemonade backend failure or free-space override,
-/// the simulated OOM launch, the stand-in engine that exits during startup,
-/// and the scripted engine startup death — each
+/// `serve()`: the scripted Lemonade backend failure, backend install against a
+/// stand-in server, or free-space override; the simulated OOM launch; the stand-in
+/// engine that exits during startup; and the scripted engine startup death. Each is
 /// compiled in only with a test feature and armed by an environment variable.
 /// Under any of them the gate can open while the bail cannot fire. That is
 /// deliberate — the hook stands in for the GPU the lane does not have, so the
@@ -740,10 +740,13 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     //
     // The scripted free-space override opens the same waiver: it exists to refuse a
     // Lemonade install on a drive that cannot hold it, which `rocm serve` only
-    // reaches past this bail.
-    let scripted_backend_failure = cfg!(feature = "e2e-test-hooks")
+    // reaches past this bail. So does the scripted backend install against a
+    // stand-in `lemond` (`lemonade-installs-14` to `-17`), which stands in for the
+    // GPU the lane does not have so serve reaches the backend install.
+    let scripted_backend_install = cfg!(feature = "e2e-test-hooks")
         && [
             "ROCM_E2E_LEMONADE_BACKEND_INSTALL_FAILURE",
+            "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT",
             "ROCM_E2E_LEMONADE_FREE_SPACE_BYTES",
         ]
         .iter()
@@ -761,7 +764,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     // `gpu_refusal_waived_for_reuse` below cannot disagree about which ones do.
     let scripted_engine_death =
         cfg!(feature = "e2e-test-hooks") && std::env::var_os("ROCM_E2E_SCRIPTED_ENGINE").is_some();
-    let gpu_bail_waived_by_test_hook = scripted_backend_failure
+    let gpu_bail_waived_by_test_hook = scripted_backend_install
         || scripted_engine_death
         || e2e_simulate_oom_launch()
         || crate::service_launch::e2e_simulate_startup_exit()

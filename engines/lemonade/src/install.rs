@@ -819,7 +819,7 @@ fn collect_embeddable_roots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestRoot, retired_pin_temp_path, scratch_dir};
+    use crate::test_support::{SharedBuf, TestRoot, retired_pin_temp_path, scratch_dir};
     use rocm_core::foreign_temp_probe::assert_write_spares_foreign_temp_files;
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -863,21 +863,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// A writer a test can read back while the progress thread owns the other end.
-    #[derive(Clone, Default)]
-    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl Write for SharedBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// The engine download is the first long, silent step of `rocm serve`: it
     /// must report how much has arrived, and must still leave the file whole.
     #[test]
@@ -907,7 +892,7 @@ mod tests {
         server.join().unwrap();
 
         assert_eq!(fs::read_to_string(&destination).unwrap(), body);
-        let written = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let written = out.text();
         let lines: Vec<&str> = written.lines().collect();
         assert!(
             lines.first().is_some_and(|line| line.starts_with(

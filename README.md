@@ -1523,7 +1523,21 @@ version) deletes it before the backend is downloaded, so its space counts as fre
 for that download and the notice says so. The new Lemonade is extracted beside
 the old one and swapped in only once that succeeds, so a failed extraction leaves
 the existing install in place.
-On Windows the backend download's own progress appears in the console.
+While the backend installs, `rocm` prints progress on stderr as Lemonade reports
+it: which file of how many, how much of it has arrived, a percentage when Lemonade
+knows the file's size, and the rate and time left once they can be told. A file
+gets a line at most every five seconds, apart from its first and, when Lemonade
+knows the file's size, its last. When
+Lemonade reports nothing, `rocm` prints a line every eight seconds saying the
+install is still running and for how long, so the output is not quiet for more than
+about ten seconds. The Lemonade engine's own download is reported the same way, and
+its extraction, which reports no bytes, prints the `still running` line. These lines go to the stderr of the process that runs the
+step: `rocm` itself when it installs the engine and its backend (so redirecting
+stderr to a file keeps them), and the server's own log when only the backend is
+missing as an installed engine starts serving, because that runs inside the
+detached engine process; read that log with `rocm services logs`. Two quieter steps are not covered
+by this: checking the downloaded engine archive's checksum, and restoring the
+packaged backend pins, which extracts the archive again.
 
 `--yes` approves the system-package installs vLLM needs (OpenMPI, libatomic and
 libnuma), including a `sudo` password prompt. `engines install` never asks for
