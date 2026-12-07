@@ -1267,7 +1267,8 @@ pub(crate) mod tests {
 
     /// The streamed path (`rocm serve`'s post-launch smoke test, its only
     /// caller outside tests — no `rocm chat` invocation reaches it) reads its
-    /// refusal body off the socket itself, apart from the buffered path above.
+    /// refusal body straight off the socket, where the buffered path above
+    /// hands an already-read body to the same `read_refusal_body`.
     /// A refusal there must carry the same words: the overflow is explained,
     /// any other refusal keeps the engine's own body (ROCMAI-1407). An engine
     /// that refuses with a body of only whitespace has said nothing, so the
@@ -1373,6 +1374,140 @@ pub(crate) mod tests {
             capped_body.len(),
             4096,
             "an unbounded refusal body must be cut at the cap: {} bytes",
+            capped_body.len()
+        );
+        assert!(
+            !oversized.contains(marker),
+            "nothing past the cap may reach the message: {oversized}"
+        );
+        Ok(())
+    }
+
+    /// The buffered funnel — the one `rocm chat --prompt` takes — must handle a
+    /// `Transfer-Encoding: chunked` refusal exactly as the streamed one does.
+    /// `read_http_response_bounded` judges such a response complete by its
+    /// terminal chunk marker and returns the accumulated bytes verbatim, so
+    /// before this was routed through `read_refusal_body` the chunk-size lines
+    /// reached the user inside the sentence, uncapped. Worse than cosmetic: a
+    /// size line between `"type":` and its value splits the key/value pair the
+    /// overflow match is anchored on, so the refusal this PR exists to explain
+    /// would arrive as raw wire detail instead. Both halves are pinned here.
+    #[test]
+    fn a_chunked_buffered_refusal_is_de_framed_and_capped_like_the_streamed_one() -> Result<()> {
+        let buffered_refusal = |wire: String| -> Result<String> {
+            let (root, paths) = temp_app_paths("local-provider-chunked-refusal");
+            paths.ensure()?;
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let server = spawn_local_provider_test_server(
+                listener,
+                "Qwen/Qwen3.5",
+                move |stream, _request| {
+                    stream.write_all(wire.as_bytes())?;
+                    Ok(())
+                },
+            );
+            let mut ready = ManagedServiceRecord::new(
+                &paths,
+                "svc-ready",
+                "vllm",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            ready.status = "ready".to_owned();
+            ready.inference_verified_at_unix_ms = Some(1);
+            ready.write()?;
+
+            let error = provider_chat(
+                &paths,
+                "local",
+                &ChatRequest {
+                    model: Some("Qwen/Qwen3.5".to_owned()),
+                    messages: vec![ChatMessage {
+                        role: "user".to_owned(),
+                        content: "hello".to_owned(),
+                    }],
+                    max_tokens: Some(16),
+                    rocm_tools: false,
+                    ..Default::default()
+                },
+            )
+            .expect_err("a 400 must fail the turn");
+            server.join().expect("server thread should not panic")?;
+            fs::remove_dir_all(root).ok();
+            Ok(error.to_string())
+        };
+
+        let chunked_response = |chunks: Vec<String>| -> String {
+            let framed = chunks
+                .iter()
+                .map(|chunk| format!("{:x}\r\n{chunk}\r\n", chunk.len()))
+                .collect::<Vec<_>>()
+                .concat();
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{framed}0\r\n\r\n"
+            )
+        };
+
+        // The split point is chosen inside the key/value pair the match is
+        // anchored on, so neither chunk carries it whole. Located rather than
+        // hard-coded because it is an offset into the fixture, not the value
+        // under test — and asserted to be a genuine split, so the test cannot
+        // quietly stop discriminating if the fixture body is ever reworded.
+        let anchor = r#""type":"exceed_context_size_error""#;
+        let anchor_at = LOCAL_CONTEXT_OVERFLOW_BODY
+            .find(anchor)
+            .expect("the fixture must carry the anchored key/value the overflow match looks for");
+        let split = anchor_at + anchor.len() / 2;
+        let (first, second) = LOCAL_CONTEXT_OVERFLOW_BODY.split_at(split);
+        assert!(
+            !first.contains(anchor) && !second.contains(anchor),
+            "the split must fall inside the anchored pair or this test pins nothing"
+        );
+
+        let overflow =
+            buffered_refusal(chunked_response(vec![first.to_owned(), second.to_owned()]))?;
+        assert_eq!(
+            overflow,
+            "This request is larger than the model's context window (53,820 of 32,768 tokens). \
+             The assistant's built-in instructions and any long ROCm check result both count \
+             toward it. Try a more specific question, or use a model served with a larger context."
+        );
+        for noise in ["HTTP/1.1", "400", "exceed_context_size_error", "\r\n"] {
+            assert!(
+                !overflow.contains(noise),
+                "`{noise:?}` leaked through the chunked framing: {overflow}"
+            );
+        }
+
+        // 4096 bytes of de-framed body and not one more, written out here
+        // rather than read from `LOCAL_REFUSAL_BODY_CAP` so widening the cap
+        // has to be a deliberate edit to this expectation too. Five chunks of
+        // 1,000 bytes: over the cap, with no single chunk reaching it.
+        let marker = "PAST-THE-CAP";
+        let chunk = "o".repeat(1000);
+        assert!(
+            5 * chunk.len() > 4096,
+            "the five chunks must together exceed the cap, or this test pins nothing"
+        );
+        let mut chunks = vec![chunk; 5];
+        chunks.push(marker.to_owned());
+        let oversized = buffered_refusal(chunked_response(chunks))?;
+        let capped_body = oversized
+            .strip_prefix("local provider returned HTTP/1.1 400 Bad Request: ")
+            .unwrap_or_else(|| panic!("the status line must introduce the body: {oversized}"));
+        assert_eq!(
+            capped_body.len(),
+            4096,
+            "an unbounded chunked refusal body must be cut at the cap: {} bytes",
             capped_body.len()
         );
         assert!(

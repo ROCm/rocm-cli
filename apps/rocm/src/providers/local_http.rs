@@ -13,9 +13,12 @@
 //! besides its shared types.
 //!
 //! Both posts answer a non-200 with the engine's own body alongside the status
-//! line ([`local_endpoint_refusal`]). The transport does not interpret it: a
-//! context overflow and any other refusal leave here in the same shape, and
-//! `providers.rs` decides which of them is worth rewriting (ROCMAI-1407).
+//! line ([`local_endpoint_refusal`]), and both take that body through the same
+//! [`read_refusal_body`], so chunk framing is stripped and the text is capped
+//! whichever funnel the caller came down. The transport does not interpret it
+//! beyond that: a context overflow and any other refusal leave here in the
+//! same shape, and `providers.rs` decides which of them is worth rewriting
+//! (ROCMAI-1407).
 
 use super::wire::OpenAiSseEmitter;
 use super::{ProviderStreamEvent, SseBytesEmitter};
@@ -76,7 +79,24 @@ fn post_json_to_local_endpoint_body(
         .context("local provider response was missing HTTP body")?;
     let status_line = headers.lines().next().unwrap_or_default();
     if !status_line.contains(" 200 ") {
-        let refusal = local_endpoint_refusal(status_line, body);
+        // `body` here has already been read whole, but it is still raw wire
+        // bytes: `read_http_response_bounded` judges a chunked response
+        // complete once it ends with the terminal chunk marker and returns
+        // what it accumulated, chunk-size lines and CRLFs included — it never
+        // de-frames. Handed straight to the refusal, that framing would land
+        // inside the sentence the user reads, and a size line falling between
+        // `"type":` and its value would stop `explain_chat_error` recognising
+        // an overflow at all. [`read_refusal_body`] is the streamed path's
+        // reader and works over any `BufRead`, so routing this body through it
+        // de-frames and caps both funnels identically (AGENTS.md §3) rather
+        // than only the streamed one.
+        //
+        // The cap bounds what reaches the user and the log, not what is read
+        // off the socket: that read is `rocm-core`'s shared bounded reader and
+        // its only bound is this call's deadline, which was equally true of
+        // this path before the body was shown at all.
+        let refusal_body = read_refusal_body(&mut std::io::Cursor::new(body.as_bytes()), headers);
+        let refusal = local_endpoint_refusal(status_line, &refusal_body);
         bail!("{refusal}");
     }
     Ok(body.to_owned())
@@ -95,14 +115,21 @@ fn local_endpoint_refusal(status_line: &str, body: &str) -> String {
     }
 }
 
-/// How much of a refusal body the streamed path reads back. A JSON error from
-/// any of the engines is far smaller than this; the cap is what stops an
-/// endpoint that answers a non-200 with an unbounded body from holding the
-/// error open.
+/// How much of a refusal body either funnel shows. A JSON error from any of
+/// the engines is far smaller than this; the cap is what stops an endpoint
+/// that answers a non-200 with an unbounded body from holding the streamed
+/// error open, and what bounds the text the buffered one puts in front of the
+/// user and in the log.
 const LOCAL_REFUSAL_BODY_CAP: u64 = 4096;
 
-/// Whatever of a streamed response's refusal body has already arrived, up to
-/// [`LOCAL_REFUSAL_BODY_CAP`] bytes, cut back to a character boundary.
+/// Whatever of a refusal body is available, up to [`LOCAL_REFUSAL_BODY_CAP`]
+/// bytes, cut back to a character boundary.
+///
+/// Both funnels read through this, over whatever `BufRead` each has: the
+/// streamed path passes the socket reader, with only the headers consumed so
+/// far; the buffered path passes a cursor over the body
+/// `read_http_response_bounded` already returned, which is raw wire bytes and
+/// no more de-framed than the socket's.
 ///
 /// `headers` chooses the framing the same way [`read_sse_body`] does for a
 /// 200: an engine that answers a non-200 with `Transfer-Encoding: chunked` is
@@ -111,14 +138,15 @@ const LOCAL_REFUSAL_BODY_CAP: u64 = 4096;
 /// `Content-Length`, or a body the connection close ends — is read flat, which
 /// is the same thing for a body that fits in one read.
 ///
-/// Best effort on purpose. Only the headers have been read at this point, and
-/// the request asked for `Connection: close`, so the body normally arrives
-/// straight behind them and the close ends the read. Anything else — a read
-/// timeout (the socket carries one), a short read, an engine that keeps the
-/// connection open, a chunk size this cannot parse — just ends the body early
-/// and the status line still reports the refusal: a clean 400 must not become
-/// a hang or a different error because the engine framed its body in a way
-/// this does not follow.
+/// Best effort on purpose. On the streamed path the request asked for
+/// `Connection: close`, so the body normally arrives straight behind the
+/// headers and the close ends the read. Anything else — a read timeout (the
+/// socket carries one), a short read, an engine that keeps the connection
+/// open, a chunk size this cannot parse — just ends the body early and the
+/// status line still reports the refusal: a clean 400 must not become a hang
+/// or a different error because the engine framed its body in a way this does
+/// not follow. The same tolerance serves the buffered path, where a cursor
+/// over an already-read body simply ends at its last byte.
 fn read_refusal_body<R: BufRead>(reader: &mut R, headers: &str) -> String {
     let chunked = header_value(headers, "Transfer-Encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
