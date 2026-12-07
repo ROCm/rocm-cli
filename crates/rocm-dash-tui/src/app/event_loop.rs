@@ -3,7 +3,12 @@
 // SPDX-License-Identifier: MIT
 
 //! The tick loop that drives the dashboard: `run` (set up, run, tear down) and
-//! `event_loop`, plus the frame gate and registry-probe seeding they use. Split
+//! `event_loop`, plus the frame gate and registry-probe seeding they use. It
+//! also carries the chat endpoint's liveness question, which is I/O and so
+//! cannot live in the reducer: `run_endpoint_recheck` re-asks a silent endpoint
+//! on the `ENDPOINT_RECHECK` cadence, and each tick drains
+//! `chat_probe_dispatch` into a `ClientMsg::ChatEndpointProbe` whose answer
+//! comes back as an event the reducer folds in. Split
 //! out of `app/mod.rs` to keep the core reducer focused; terminal restoration,
 //! the shutdown latch and the termination-signal watcher live in
 //! `app/terminal.rs`, the focused-host policy in `app/focus.rs`, the

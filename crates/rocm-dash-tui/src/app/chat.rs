@@ -417,6 +417,14 @@ const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// `None` means the request never produced a response at all — a refused
 /// connection, an unresolvable host, a timeout. Any HTTP reply, whatever its
 /// status, is `Some`.
+///
+/// Only the refused connection is covered by a test, and deliberately: it is
+/// the case the liveness work exists for (a stopped model's port stops
+/// accepting), and it is the one reachable hermetically. A timeout test would
+/// have to wait out [`MODELS_TIMEOUT`] or grow an injectable deadline on this
+/// path, and a resolver failure cannot be provoked without depending on what
+/// the host's DNS does with a name. All three reach `None` through the same
+/// single `.ok()` on `send`, so they are one branch here, not three.
 async fn get_models(base_url: &str) -> Option<reqwest::Response> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()

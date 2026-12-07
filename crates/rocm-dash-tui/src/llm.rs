@@ -685,6 +685,49 @@ mod tests {
         assert!(!may_be_loopback_host("127.0.0.0.1"));
     }
 
+    /// Each arity puts its parts in different octets, and nothing above pins
+    /// *which*: every loopback fixture has `127` in the top octet and zeros in
+    /// between, so a wrong shift amount moves only zeros and stays loopback.
+    /// Confirmed: mutating `c << 8` to `c << 16` left the whole file green.
+    ///
+    /// So these fixtures have a distinct non-zero value in every position, and
+    /// the expectation is a literal address rather than one rebuilt from the
+    /// same shifts the parser uses — which would track any change to them.
+    #[test]
+    fn inet_aton_puts_each_part_in_the_octet_it_belongs_in() {
+        use std::net::Ipv4Addr;
+
+        // Four labels: one octet each, in order.
+        assert_eq!(inet_aton_ipv4("1.2.3.4"), Some(Ipv4Addr::new(1, 2, 3, 4)));
+        // Three labels: the last spans the bottom two octets.
+        assert_eq!(
+            inet_aton_ipv4("1.2.772"),
+            Some(Ipv4Addr::new(1, 2, 3, 4)),
+            "772 == 0x0304 fills the low two octets"
+        );
+        // Two labels: the last spans the bottom three.
+        assert_eq!(
+            inet_aton_ipv4("1.131844"),
+            Some(Ipv4Addr::new(1, 2, 3, 4)),
+            "131844 == 0x020304 fills the low three octets"
+        );
+        // One label: the whole address.
+        assert_eq!(
+            inet_aton_ipv4("16909060"),
+            Some(Ipv4Addr::new(1, 2, 3, 4)),
+            "16909060 == 0x01020304"
+        );
+        // Radix prefixes land in the same octets.
+        assert_eq!(
+            inet_aton_ipv4("0x1.02.0x3.4"),
+            Some(Ipv4Addr::new(1, 2, 3, 4)),
+            "hex and octal labels are positional too"
+        );
+        // A part too wide for the octets left to it is not an address.
+        assert_eq!(inet_aton_ipv4("1.2.3.256"), None);
+        assert_eq!(inet_aton_ipv4("1.2.65536"), None);
+    }
+
     #[test]
     fn pick_first_model_reads_data_array() {
         let j = serde_json::json!({"object":"list","data":[{"id":"Llama-3.2-3B"},{"id":"qwen"}]});

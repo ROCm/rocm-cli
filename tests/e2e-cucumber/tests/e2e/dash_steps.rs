@@ -3703,9 +3703,26 @@ async fn send_slash_chat_to_stopped_model(world: &mut E2eWorld) {
 /// The refusal replaces the raw transport error the send used to produce, so
 /// both halves matter: the plain-language explanation, and the command that
 /// picks up another engine.
+///
+/// Matched as **one contiguous span** of `ENDPOINT_DOWN_MSG`
+/// (`crates/rocm-dash-tui/src/app/chat_state.rs`) rather than as two
+/// independent markers. `draw_input` (`ui/tabs/chat.rs`) renders its own idle
+/// hint, "model stopped — /detect to reconnect", from the moment the tab learns
+/// the endpoint is down — before anything is sent and regardless of what the
+/// refusal says. A separate `"/detect"` marker was therefore satisfied by that
+/// hint, so dropping `/detect` from the refusal itself still passed. Requiring
+/// the explanation and the command to be adjacent pins them to the same
+/// string. `squash_frame` removes all whitespace, so the TUI's wrapping of this
+/// sentence across rows does not break the span.
+///
+/// Keep this in step with `ENDPOINT_DOWN_MSG`; this crate cannot depend on
+/// `rocm-dash-tui`, so the text is copied, as elsewhere in this file.
 #[then("the user is told the model is no longer served and how to reconnect")]
 async fn assert_stopped_model_refusal(world: &mut E2eWorld) {
-    let markers = [squash("no longer being served"), squash("/detect")];
+    let markers = [squash(
+        "no longer being served — start it again and this tab will pick it up, \
+         or use `/detect`",
+    )];
     let tui = session(world);
     wait_for_frame(tui, "the stopped-endpoint refusal", move |screen| {
         let squashed = squash_frame(screen);

@@ -2324,4 +2324,67 @@ mod tests {
         assert_eq!(s.chat.last().unwrap().role, ChatRole::Error);
         assert!(!s.chat_sending);
     }
+
+    /// A chat accepted against a local HTTP endpoint and currently *not* on the
+    /// Chat tab, so arriving there is an arrival.
+    fn ready_to_arrive_at_chat() -> AppState {
+        let mut s = st();
+        s.active_tab = ActiveTab::Home;
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        assert!(
+            !s.chat_probe_dispatch,
+            "precondition: nothing has asked the endpoint yet"
+        );
+        s
+    }
+
+    /// The two production routes to the Chat tab go through `enter_tab`, which
+    /// is what asks the endpoint whether it is still serving. Every other test
+    /// of that question calls `enter_tab` directly, so reverting either call
+    /// site to a bare `active_tab` assignment left the whole suite green while
+    /// no real key press or palette selection ever probed again.
+    #[test]
+    fn a_key_press_switching_to_chat_asks_the_endpoint() {
+        let mut s = ready_to_arrive_at_chat();
+
+        apply_action(&mut s, KeyAction::SwitchTab(ActiveTab::Chat));
+
+        assert_eq!(s.active_tab, ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "arriving by key press must ask the endpoint"
+        );
+    }
+
+    #[test]
+    fn choosing_chat_in_the_command_palette_asks_the_endpoint() {
+        let mut s = ready_to_arrive_at_chat();
+        s.modal = Modal::Palette;
+        // Written as a literal rather than searched for in `PALETTE_DESTS`: an
+        // index derived from that table would follow it wherever it moved and
+        // so could never disagree with it.
+        s.palette_sel = 4;
+        assert_eq!(
+            PALETTE_DESTS[s.palette_sel].1,
+            ActiveTab::Chat,
+            "palette entry 4 is Chat"
+        );
+
+        apply_action(&mut s, KeyAction::MenuActivate);
+
+        assert_eq!(s.active_tab, ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "arriving by palette selection must ask the endpoint"
+        );
+    }
 }
