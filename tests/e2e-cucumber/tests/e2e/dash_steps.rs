@@ -619,10 +619,10 @@ async fn different_local_engine_available(world: &mut E2eWorld) {
 }
 
 /// Long enough that, even at the pty's ordinary 80-column geometry
-/// (`tui_driver.rs`'s default `COLS` — already the narrowest size this driver
-/// offers, so no resize is needed), `transcript_title`'s width budget
-/// (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`) cannot fit it, forcing the
-/// ellipsis branch instead of the full id.
+/// (`tui_driver.rs`'s default `COLS`), `transcript_title`'s width budget
+/// (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`) already cannot fit it, forcing
+/// the ellipsis branch instead of the full id — so no resize is needed for
+/// this scenario.
 const OVERLONG_MODEL_NAME: &str =
     "TestOrg/an-extremely-long-model-identifier-that-will-not-fit-the-chat-panel-title-row";
 
@@ -3469,6 +3469,10 @@ const UNRESOLVED_MODEL_PLACEHOLDER: &str = "local-model";
 /// `crates/rocm-dash-tui/src/ui/tabs/chat.rs`. Change them together.
 const UNRESOLVED_MODEL_SUFFIX: &str = " (endpoint reported no model)";
 
+/// Copied from `UNRESOLVED_MODEL_SHORT` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs`. Change them together.
+const UNRESOLVED_MODEL_SHORT: &str = "(model unknown)";
+
 #[then("the chat captions the connection as a model the endpoint never named")]
 async fn chat_captions_unresolved_model(world: &mut E2eWorld) {
     let tui = session(world);
@@ -3484,6 +3488,34 @@ async fn chat_captions_unresolved_model(world: &mut E2eWorld) {
         .await
         .unwrap_or_else(|e| {
             panic!("the chat never captioned the connection as unresolved ({title:?}): {e}")
+        });
+}
+
+#[when("the user shrinks the terminal until the chat title narrows")]
+async fn shrink_until_chat_title_narrows(world: &mut E2eWorld) {
+    // Only resizes; the `Then` step after this gates on a post-resize frame,
+    // for the reason `shrink_until_detail_overflows` spells out.
+    session(world)
+        .use_narrow_chat_size()
+        .unwrap_or_else(|e| panic!("failed to narrow the chat panel: {e}"));
+}
+
+#[then("the chat's caption narrows but still never names a model")]
+async fn chat_narrows_caption_to_unresolved_stand_in(world: &mut E2eWorld) {
+    let tui = session(world);
+    // The exact stand-in string is itself the proof the placeholder id was
+    // dropped: `transcript_title` draws this title as one literal
+    // replacement for the full caption, never alongside it, so a frame
+    // containing this exact string cannot also carry the stranded
+    // placeholder id — a separate "frame excludes the placeholder" assertion
+    // on top of this wait could never fail.
+    let title = format!("{CHAT_TITLE_NAMING}{UNRESOLVED_MODEL_SHORT}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the chat never narrowed the caption to the unresolved stand-in ({title:?}): {e}"
+            )
         });
 }
 
