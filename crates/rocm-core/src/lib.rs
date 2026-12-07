@@ -61,6 +61,7 @@ pub mod runtime_rocdxg;
 pub mod service_identity;
 pub mod service_record;
 mod sigpipe;
+pub mod step_progress;
 pub mod terminal;
 pub mod user_path;
 
