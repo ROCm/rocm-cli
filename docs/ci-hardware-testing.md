@@ -473,7 +473,10 @@ a reason it does not name.
 glibc from `getconf GNU_LIBC_VERSION` and the newest `GLIBCXX_3.4.N` from the
 first x86-64 `libstdc++.so.6` in the loader cache (the host's system copy, not
 one an engine's `LD_LIBRARY_PATH` might substitute), logs the distribution's name
-without gating on it, and fails on any value it cannot read. The shared GPU
+without gating on it, and fails on any value it cannot read. A host that runs
+it needs `getconf`, `ldconfig`, GNU `sort -V`, a `grep` with `-a`, `-o` and
+`-E`, `sed`, `head`, `tail`, `tr` and `timeout`; one missing fails the
+preflight. The shared GPU
 preflight, [`gpu-preflight.sh`](../.github/scripts/gpu-preflight.sh), runs it
 once before its GPU gates, without retrying, so it covers every job that runs
 that preflight: `e2e-gpu-strix-ubuntu` in `e2e-selfhosted.yml`,

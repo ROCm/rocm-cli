@@ -3,9 +3,10 @@
 #
 # SPDX-License-Identifier: MIT
 
-# GPU preflight for the self-hosted E2E lanes: fail fast (~90s) with a named
-# reason instead of hanging to the job cap when the GPU is missing, the driver
-# is wedged, or the card is still held by a serve leaked by a prior run.
+# GPU preflight for the self-hosted E2E lanes: fail fast (the host baseline's
+# 15s bound, then ~90s of GPU polling) with a named reason instead of hanging
+# to the job cap when the GPU is missing, the driver is wedged, or the card is
+# still held by a serve leaked by a prior run.
 #
 # Before either GPU gate it runs `host-baseline.sh` once: the runner's glibc and
 # libstdc++ must meet the product's own supported floor (README.md), or the
