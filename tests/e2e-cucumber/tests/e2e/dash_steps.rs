@@ -3706,14 +3706,21 @@ async fn send_slash_chat_to_stopped_model(world: &mut E2eWorld) {
 ///
 /// Matched as **one contiguous span** of `ENDPOINT_DOWN_MSG`
 /// (`crates/rocm-dash-tui/src/app/chat_state.rs`) rather than as two
-/// independent markers. `draw_input` (`ui/tabs/chat.rs`) renders its own idle
-/// hint, "model stopped — /detect to reconnect", from the moment the tab learns
-/// the endpoint is down — before anything is sent and regardless of what the
-/// refusal says. A separate `"/detect"` marker was therefore satisfied by that
-/// hint, so dropping `/detect` from the refusal itself still passed. Requiring
-/// the explanation and the command to be adjacent pins them to the same
-/// string. `squash_frame` removes all whitespace, so the TUI's wrapping of this
+/// independent markers, so the explanation and the command are pinned to the
+/// same string rather than to any two places on screen that happen to carry
+/// them. `squash_frame` removes all whitespace, so the TUI's wrapping of this
 /// sentence across rows does not break the span.
+///
+/// The hazard this guards against is real but is *not* currently live, and the
+/// difference is worth recording so nobody re-derives it wrongly. `draw_input`
+/// (`ui/tabs/chat.rs`) has its own idle hint, "model stopped — /detect to
+/// reconnect", which would satisfy a bare `"/detect"` marker on its own. It is
+/// drawn only in the unfocused-and-empty branch, and both scenarios using this
+/// step send a message first, which leaves the input focused — so the hint is
+/// off screen here and the old two-marker form did still fail when `/detect`
+/// was renamed in `ENDPOINT_DOWN_MSG` alone (checked by running exactly that
+/// mutation against both forms). The contiguous span keeps it that way if the
+/// step is ever reused from an unfocused state.
 ///
 /// Keep this in step with `ENDPOINT_DOWN_MSG`; this crate cannot depend on
 /// `rocm-dash-tui`, so the text is copied, as elsewhere in this file.
