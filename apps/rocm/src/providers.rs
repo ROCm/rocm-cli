@@ -163,6 +163,10 @@ pub(crate) fn provider_chat(
     request: &ChatRequest,
 ) -> Result<ChatResponse> {
     ensure_provider_prompt_enabled(paths, provider)?;
+    // No `.context(...)` between the adapter and this: `explain_chat_error`
+    // reads `Display`, which is anyhow's outermost message only, so a wrap
+    // added here would silently stop the overflow rewrite firing without
+    // failing anything. See `explain_chat_error`'s own note on the tradeoff.
     let response = provider_adapter(paths, provider)?
         .chat(request)
         .map_err(explain_chat_error)?;
@@ -200,6 +204,9 @@ pub(crate) fn provider_stream_chat_with_callback(
     on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<()>,
 ) -> Result<()> {
     ensure_provider_prompt_enabled(paths, provider)?;
+    // No `.context(...)` between the adapter and this, for the reason given
+    // at the buffered funnel above: the rewrite reads only anyhow's outermost
+    // message, so a wrap here would disable it silently.
     let summary = provider_adapter(paths, provider)?
         .stream_chat_with_callback(request, on_event)
         .map_err(explain_chat_error)?;
