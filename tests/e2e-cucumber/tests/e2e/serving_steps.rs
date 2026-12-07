@@ -4466,7 +4466,7 @@ async fn open_summary_asking_for_a_reservation(world: &mut E2eWorld) {
 /// The `note:` the default prints, as the plain and the attached outputs print it
 /// (`print_shared_memory_default_note`), whitespace as printed: these outputs are
 /// not wrapped by a terminal.
-const SHARED_MEMORY_DEFAULT_NOTE_LINE: &str = "note: this GPU shares system memory, where vLLM's default reservation (most of the device's memory) has crashed the engine at startup; reserving 0.3 instead (--gpu-memory-utilization 0.3).";
+const SHARED_MEMORY_DEFAULT_NOTE_LINE: &str = "note: this GPU shares system memory, where vLLM's default reservation (most of the device's memory) can crash the engine at startup; reserving 0.3 instead (--gpu-memory-utilization 0.3).";
 
 #[when("the user serves the model with piped output against that engine")]
 async fn serve_piped_against_answering_engine(world: &mut E2eWorld) {
@@ -4575,6 +4575,13 @@ async fn assert_summary_names_the_default_reservation(world: &mut E2eWorld) {
     assert!(
         screen_text.contains("reserving0.3instead(--gpu-memory-utilization0.3)"),
         "the summary must say which reservation was used:\n{screen}"
+    );
+    // A modal claim about the default, not a report of a crash: the launch this
+    // note is printed on has not failed.
+    assert!(
+        screen_text.contains("(mostofthedevice'smemory)cancrashtheengineatstartup")
+            && !screen_text.contains("hascrashed"),
+        "the note must say what the default can do, not that it crashed this launch:\n{screen}"
     );
 }
 

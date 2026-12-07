@@ -276,7 +276,9 @@ fn settle_exited_service(
 /// only waited on (`wait_on_existing_service`); it is handed to
 /// [`launch_ended_cause_on_disk`] as the attribution rule
 /// `serve_summary::launch_ended_cause` documents, so such a death names no cause
-/// and keeps the readiness-timeout wording.
+/// and keeps the readiness-timeout wording. `shared_memory_default` is the
+/// reservation `rocm serve` applied to the launch this call waited on (the launch
+/// report's), which lets the out-of-memory advice say so.
 pub(super) fn died_during_wait(
     paths: &AppPaths,
     service_id: &str,
@@ -284,6 +286,7 @@ pub(super) fn died_during_wait(
     readiness: EndpointReadiness,
     reused: bool,
     pid_alive: impl Fn(u32) -> bool,
+    shared_memory_default: Option<f64>,
 ) -> Option<anyhow::Error> {
     if !wait_until_ready
         || readiness == EndpointReadiness::Serving
@@ -304,7 +307,7 @@ pub(super) fn died_during_wait(
     // Read once: the message below and the note `report_ended_launch` appends
     // are both derived from this one value, so a log that grows between two
     // reads cannot give the message one reading and the note another.
-    let cause = launch_ended_cause_on_disk(paths, service_id, reused);
+    let cause = launch_ended_cause_on_disk(paths, service_id, reused, shared_memory_default);
     // The timeout advice is for a server that ran out its readiness budget. One
     // that stopped on a fatal engine error did not, and a longer timeout would
     // not have changed it, so it is not offered there; the note
@@ -343,17 +346,22 @@ fn launch_ended_cause_on_disk(
     paths: &AppPaths,
     service_id: &str,
     reused: bool,
+    shared_memory_default: Option<f64>,
 ) -> Option<EndedLaunchCause> {
     let record = ManagedServiceRecord::read_manifest(paths, service_id).ok()?;
-    // From the recipe the record carries, which cannot say whether the fraction
-    // was chosen or defaulted: the advice names it either way.
+    // The caller's `shared_memory_default` says whether `rocm serve` chose the
+    // fraction; without it the recorded recipe says only what the launch carried,
+    // which the advice states either way.
     crate::serve_summary::launch_ended_cause(
         &[],
         &record.engine,
         reused,
         "starting",
         Some(&record.log_path),
-        crate::serve_recipe::reservation_of_recorded_recipe(record.engine_recipe_json.as_deref()),
+        crate::serve_recipe::recorded_launch_reservation(
+            shared_memory_default,
+            record.engine_recipe_json.as_deref(),
+        ),
     )
 }
 
@@ -377,6 +385,7 @@ pub(super) fn settle_ended_launch(
     why: &str,
     message: String,
     pid_alive: &dyn Fn(u32) -> bool,
+    shared_memory_default: Option<f64>,
 ) -> String {
     settle_exited_service(
         paths,
@@ -384,7 +393,7 @@ pub(super) fn settle_ended_launch(
         pid_alive,
         UnexplainedDeath::IsRecordedAsStopped,
     );
-    let cause = launch_ended_cause_on_disk(paths, service_id, false);
+    let cause = launch_ended_cause_on_disk(paths, service_id, false, shared_memory_default);
     report_ended_launch(paths, service_id, why, message, cause.as_ref())
 }
 
@@ -655,8 +664,9 @@ fn simulate_extension_load_launch_failure(record: &mut ManagedServiceRecord) -> 
         rocm_engine_vllm::e2e_exited_before_ready_message(
             "exit status: 1",
             &record.log_path,
-            crate::serve_recipe::reservation_of_recorded_recipe(
-                record.engine_recipe_json.as_deref(),
+            crate::serve_recipe::recorded_launch_reservation(
+                None,
+                record.engine_recipe_json.as_deref()
             ),
         )
     )
@@ -968,9 +978,15 @@ fn finish_wait_on_existing_service(
     readiness: EndpointReadiness,
     pid_alive: impl Fn(u32) -> bool,
 ) -> Result<ManagedLaunchReport> {
-    if let Some(error) =
-        died_during_wait(paths, &report.service_id, true, readiness, true, pid_alive)
-    {
+    if let Some(error) = died_during_wait(
+        paths,
+        &report.service_id,
+        true,
+        readiness,
+        true,
+        pid_alive,
+        None,
+    ) {
         return Err(error);
     }
     report.status = status_for_readiness(readiness).to_owned();
@@ -2479,19 +2495,26 @@ mod tests {
 
         // Not waiting, already serving, or still alive: no failure, no change.
         let pending = EndpointReadiness::Unreachable;
-        assert!(died_during_wait(&paths, &id, false, pending, false, |_| false).is_none());
+        assert!(died_during_wait(&paths, &id, false, pending, false, |_| false, None).is_none());
         assert!(
-            died_during_wait(&paths, &id, true, EndpointReadiness::Serving, false, |_| {
-                false
-            })
+            died_during_wait(
+                &paths,
+                &id,
+                true,
+                EndpointReadiness::Serving,
+                false,
+                |_| { false },
+                None
+            )
             .is_none()
         );
-        assert!(died_during_wait(&paths, &id, true, pending, false, |_| true).is_none());
+        assert!(died_during_wait(&paths, &id, true, pending, false, |_| true, None).is_none());
         assert_eq!(status(), "starting");
         assert!(launch_errors().is_empty(), "{:?}", launch_errors());
 
         // Dead server: the error names the logs command and the record is settled.
-        let error = died_during_wait(&paths, &id, true, pending, false, |_| false).expect("died");
+        let error =
+            died_during_wait(&paths, &id, true, pending, false, |_| false, None).expect("died");
         let message = error.to_string();
         assert!(
             message.contains("exited before it became ready"),
@@ -2536,7 +2559,7 @@ mod tests {
         // the state assertion below would fail on fixture carry-over rather
         // than on the behaviour. Found by adding that assertion.
         let _ = fs::remove_file(&stopped.engine_state_path);
-        let error = died_during_wait(&paths, &id, true, pending, false, |_| false)
+        let error = died_during_wait(&paths, &id, true, pending, false, |_| false, None)
             .expect("the wait still ends");
         let message = error.to_string();
         assert!(
@@ -2581,7 +2604,7 @@ mod tests {
         .expect("log");
         let id = record.service_id;
         let pending = EndpointReadiness::Unreachable;
-        let message = died_during_wait(&paths, &id, true, pending, false, |_| false)
+        let message = died_during_wait(&paths, &id, true, pending, false, |_| false, None)
             .expect("died")
             .to_string();
         assert!(
@@ -2598,13 +2621,63 @@ mod tests {
         record.engine = "lemonade".to_owned();
         "starting".clone_into(&mut record.status);
         record.write().expect("write");
-        let message = died_during_wait(&paths, &id, true, pending, false, |_| false)
+        let message = died_during_wait(&paths, &id, true, pending, false, |_| false, None)
             .expect("died")
             .to_string();
         assert!(!message.contains("HSA_STATUS_ERROR"), "{message}");
         assert!(
             message.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS"),
             "{message}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_wait_death_after_the_apu_default_says_rocm_cli_applied_it() {
+        // The launch report's `shared_memory_default` reaches the wait-death
+        // advice, which cannot read it off the recorded recipe: the recipe holds
+        // `--gpu-memory-utilization 0.3` whether the user passed it or `rocm serve`
+        // chose it.
+        let (root, paths) = test_paths("wait-died-oom-apu-default");
+        paths.ensure().expect("paths");
+        let mut record = record_tracking_pid(&paths, std::process::id(), "starting");
+        record.engine = "vllm".to_owned();
+        record.engine_recipe_json = Some(
+            serde_json::to_string(&rocm_engine_protocol::EngineRecipeHint {
+                contract_version: rocm_engine_protocol::ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
+                engine: "vllm".to_owned(),
+                required_flags: vec!["--gpu-memory-utilization".to_owned(), "0.3".to_owned()],
+                ..rocm_engine_protocol::EngineRecipeHint::default()
+            })
+            .expect("recipe"),
+        );
+        record.write().expect("write");
+        fs::write(
+            &record.log_path,
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n",
+        )
+        .expect("log");
+        let id = record.service_id;
+        let pending = EndpointReadiness::Unreachable;
+
+        let chosen = died_during_wait(&paths, &id, true, pending, false, |_| false, None)
+            .expect("died")
+            .to_string();
+        assert!(
+            chosen.contains("ran vLLM with a 0.3 reservation")
+                && !chosen.contains("rocm-cli already limited"),
+            "{chosen}"
+        );
+
+        let mut record = ManagedServiceRecord::read_manifest(&paths, &id).unwrap();
+        "starting".clone_into(&mut record.status);
+        record.write().expect("write");
+        let applied = died_during_wait(&paths, &id, true, pending, false, |_| false, Some(0.3))
+            .expect("died")
+            .to_string();
+        assert!(
+            applied.contains("rocm-cli already limited vLLM to 0.3"),
+            "{applied}"
         );
         let _ = fs::remove_dir_all(root);
     }
@@ -2623,7 +2696,7 @@ mod tests {
         .expect("log");
         let id = record.service_id;
         let pending = EndpointReadiness::Unreachable;
-        let message = died_during_wait(&paths, &id, true, pending, false, |_| false)
+        let message = died_during_wait(&paths, &id, true, pending, false, |_| false, None)
             .expect("died")
             .to_string();
         assert!(message.contains("--gpu-memory-utilization"), "{message}");
@@ -2633,7 +2706,7 @@ mod tests {
         record.engine = "lemonade".to_owned();
         "starting".clone_into(&mut record.status);
         record.write().expect("write");
-        let message = died_during_wait(&paths, &id, true, pending, false, |_| false)
+        let message = died_during_wait(&paths, &id, true, pending, false, |_| false, None)
             .expect("died")
             .to_string();
         assert!(!message.contains("--gpu-memory-utilization"), "{message}");
@@ -2666,6 +2739,7 @@ mod tests {
             EndpointReadiness::Unreachable,
             false,
             |_| false,
+            None,
         )
         .expect("died")
         .to_string();
@@ -2761,6 +2835,7 @@ mod tests {
             "ProcessExited",
             "model on vllm failed: the server process exited".to_owned(),
             &|_| false,
+            None,
         );
 
         assert!(
@@ -2804,6 +2879,7 @@ mod tests {
             "ProcessExited",
             "headline".to_owned(),
             &|_| false,
+            None,
         );
 
         assert!(message.contains("ran out of GPU memory"), "{message}");

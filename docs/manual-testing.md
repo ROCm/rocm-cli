@@ -2141,16 +2141,19 @@ Expected result:
   and the engine recipe the launch uses carries `--gpu-memory-utilization 0.3`
   (pipe the serve through `cat` for the plain form, whose
   `engine_recipe_required_flags:` line lists it).
-- Stop that server (`rocm services stop <service id> --yes`), then re-run with
-  `--gpu-memory-utilization 0.8`: the recipe carries 0.8 and no default note is
-  printed. (With the first server still running, the 0.8 request is refused over
-  "different serve options", because the running server's recipe differs.)
-- Run the plain `rocm serve <small model> --engine vllm` again while its server is
-  still running: it reuses that server, since it was started with exactly the
-  recipe this request produces. The exemption that lets a server started
-  *without* the default be reused as it is needs one started by a build that
-  predates the default, so it has no manual step on a current build; serve-79 and
-  the `launch_recipe` unit tests cover it.
+- With that server still running, run the same plain `rocm serve <small model>
+  --engine vllm` again: it reuses that server, because the server was started with
+  exactly the recipe this request produces (the default included), and the output
+  still carries the `note:` about the 0.3 reservation. The exemption that lets a
+  server started *without* the default be reused as it is needs one started by a
+  build that predates the default, so it has no manual step on a current build;
+  serve-79 and the `launch_recipe` unit tests cover it.
+- Still with that server running, run `rocm serve <small model> --engine vllm
+  --gpu-memory-utilization 0.8`: it is refused over "different serve options",
+  because the running server's recipe carries 0.3 and this request's carries 0.8.
+- Stop that server (`rocm services stop <service id> --yes`) and run the 0.8
+  command again: it launches a new server, whose recipe carries 0.8, and no
+  default note is printed.
 - On a host with more than one usable GPU (a discrete one beside the APU, after
   `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES`), no default is applied. With
   `HIP_VISIBLE_DEVICES` set to the APU's ordinal only, the default is applied. If

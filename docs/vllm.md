@@ -434,9 +434,13 @@ pin is gone, so on a discrete GPU an unchanged command now reserves vLLM's own
 On a unified-memory APU (Strix Halo, for example) vLLM's default is a share of
 the machine's memory, not of a card's own: on a 108 GiB device it sized a ~98 GiB
 KV cache for a 0.6B model, and on a Strix Halo under WSL2 that crashed the engine
-during startup in 3 of 4 runs, with `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` (see
+during startup in 3 of 4 runs at the default, with
+`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` (see
 [#1132](https://github.com/ROCm/rocm-cli/issues/1132)). The same host served in both
-reported runs with `--gpu-memory-utilization 0.3`.
+runs it was given `--gpu-memory-utilization 0.3`. That is one report, the one
+[GPU memory faults while the KV cache is filled](#gpu-memory-faults-while-the-kv-cache-is-filled)
+describes below: its "three of three later runs" are three of those four, the
+fourth being an earlier immediate retry that passed.
 
 So when the host's GPU is an APU part and you pass no `--gpu-memory-utilization`
 (and the model's recipe sets none), `rocm serve` starts vLLM with 0.3 and prints
@@ -742,8 +746,11 @@ intermittently crashed the engine right after `GPU KV cache size: ...`, with
 `GPU stall detected ... possible device memory fault`,
 `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` in the KV-cache zero fill and
 `torch.AcceleratorError: illegal memory access` in `create_kv_cache_views`.
-Three of three later runs failed at the default and two of two passed with
-`--gpu-memory-utilization 0.3`. The cause is not established; it is thought to be
+Three of three later runs failed at the default (an earlier immediate retry had
+passed, so 3 of 4 in all) and two of two passed with
+`--gpu-memory-utilization 0.3`. This is the report that [APUs whose GPU shares
+system memory](#apus-whose-gpu-shares-system-memory) turns into a default. The
+cause is not established; it is thought to be
 in the runtime's memory mapping or the torch/HIP build, not in rocm-cli.
 
 The `GPU stall detected`, `HSA_STATUS_ERROR_` and `illegal memory access` lines are

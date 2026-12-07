@@ -187,6 +187,7 @@ pub(crate) fn start_managed_service<'a>(
         readiness,
         false,
         service_pid_is_alive,
+        shared_memory_default,
     ) {
         return Err(error);
     }
@@ -202,7 +203,14 @@ pub(crate) fn start_managed_service<'a>(
         let message = stop.user_message(requested_model, engine, service_id);
         let why = format!("{:?}", stop.reason);
         return Err(serve_progress::ServeStartupFailed {
-            message: settle_ended_launch(paths, service_id, &why, message, &service_pid_is_alive),
+            message: settle_ended_launch(
+                paths,
+                service_id,
+                &why,
+                message,
+                &service_pid_is_alive,
+                shared_memory_default,
+            ),
             server_running: false,
         }
         .into());

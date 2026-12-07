@@ -381,20 +381,19 @@ pub(crate) fn print_shared_memory_default_note(shared_memory_default: Option<f64
     }
 }
 
-/// The reservation a launch ran with, read from the recipe it recorded
-/// ([`rocm_core::ManagedServiceRecord::engine_recipe_json`]): the fraction in its
-/// `required_flags`, whoever chose it, or vLLM's own default when there is none.
-/// A recipe that does not decode reads as no reservation, which is the wording
-/// that does not name a fraction the launch may not have had.
-pub(crate) fn reservation_of_recorded_recipe(
+/// What a launch whose report says `shared_memory_default` ran with as its memory
+/// reservation, read from the recipe it recorded
+/// ([`rocm_core::ManagedServiceRecord::engine_recipe_json`]): the one
+/// [`launch_reservation`] gives for the launch `serve()` has the report of, for a
+/// caller that has the recorded JSON and not the decoded recipe (the wait-death
+/// paths in `service_launch/readiness.rs`).
+pub(crate) fn recorded_launch_reservation(
+    shared_memory_default: Option<f64>,
     engine_recipe_json: Option<&str>,
 ) -> rocm_core::VllmMemoryReservation {
     let hint =
         engine_recipe_json.and_then(|json| serde_json::from_str::<EngineRecipeHint>(json).ok());
-    rocm_core::VllmMemoryReservation::from_launch_flags(
-        hint.as_ref()
-            .map_or(&[][..], |hint| hint.required_flags.as_slice()),
-    )
+    launch_reservation(shared_memory_default, hint.as_ref())
 }
 
 /// What the launch whose report says `shared_memory_default` ran with as its
@@ -414,10 +413,15 @@ pub(crate) fn launch_reservation(
 
 /// The line to print about the default a launch ran with, built from the value
 /// the flag carries so it cannot name a fraction the engine was not given.
+///
+/// Printed on every launch that got the default, including the ones that go on to
+/// serve, so it says what the default can do on such a GPU and not that it did
+/// it to this launch (the same modal claim `VllmMemoryReservation::oom_hint`
+/// makes).
 pub(crate) fn shared_memory_default_note(value: f64) -> String {
     format!(
         "this GPU shares system memory, where vLLM's default reservation (most of the device's \
-         memory) has crashed the engine at startup; reserving {value} instead \
+         memory) can crash the engine at startup; reserving {value} instead \
          (--gpu-memory-utilization {value}). Pass `--gpu-memory-utilization <fraction greater \
          than 0 and at most 1>` to choose another value; a model that does not fit in that \
          share needs a larger one."
@@ -835,6 +839,10 @@ mod tests {
         );
         let note = shared_memory_default_note(SHARED_MEMORY_GPU_MEMORY_UTILIZATION);
         assert!(note.contains("--gpu-memory-utilization 0.3"), "{note}");
+        // What the default can do on such a GPU, not that it crashed this launch:
+        // the note is printed on launches that go on to serve.
+        assert!(note.contains("can crash the engine at startup"), "{note}");
+        assert!(!note.contains("has crashed"), "{note}");
         // Synthesizes a hint when the model has no recipe.
         let hint =
             engine_recipe_with_shared_memory_default("vllm", None).expect("a synthesized hint");

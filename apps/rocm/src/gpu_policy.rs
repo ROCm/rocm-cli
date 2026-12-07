@@ -1236,6 +1236,10 @@ mod tests {
     fn a_second_usable_gpu_makes_the_apu_target_unattributable() {
         use super::usable_gpus_leave_target_attributable as attributable;
         assert!(attributable(Some(&[0])));
+        // An authoritative "no usable GPU" is not more than one either. It never
+        // reaches a vLLM spawn (`serve()` refuses a GPU-required launch first), so
+        // the answer is only stated here, not relied on.
+        assert!(attributable(Some(&[])));
         // A set that could not be read counts as one GPU; see the caller.
         assert!(attributable(None));
         assert!(!attributable(Some(&[0, 1])));

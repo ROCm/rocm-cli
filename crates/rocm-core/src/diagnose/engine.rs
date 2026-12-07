@@ -2513,6 +2513,31 @@ mod tests {
     }
 
     #[test]
+    fn the_oom_summary_carries_the_shared_memory_caveat() {
+        // `diagnose` reads a pasted error, not a launch, so it cannot tell whether
+        // the failed server was on vLLM's own ~90% default or on the smaller
+        // reservation `rocm serve` applies on a GPU that shares system memory. The
+        // summary says both, through `vllm_oom_hint_without_launch_context`; the
+        // bare constant would tell an APU user to lower a reservation that is
+        // already 0.3 as if it were ~90%.
+        let report = diagnose(&linux_base(), "vllm: HIP out of memory");
+        let oom = report
+            .matched
+            .iter()
+            .find(|d| d.id == "fix-16-vllm-oom")
+            .expect("HIP out of memory must match");
+        let summary = &oom.fix.as_ref().expect("a plan").summary;
+        assert!(
+            summary.contains(crate::VLLM_SHARED_MEMORY_DEFAULT_CAVEAT),
+            "{summary}"
+        );
+        assert!(
+            summary.starts_with(crate::VLLM_GPU_MEMORY_UTILIZATION_HINT),
+            "{summary}"
+        );
+    }
+
+    #[test]
     fn the_fault_summary_names_the_fraction_rocm_serve_applies() {
         // Built from the constant the serve transform applies, like the
         // `fix-24` catalog rationale (tied to it by
