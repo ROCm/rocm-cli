@@ -308,8 +308,10 @@ pub(crate) enum Command {
         /// `data/runtimes` is what the lanes export as `E2E_SHARED_RUNTIMES_DIR`.
         #[arg(long)]
         prewarm_dir: PathBuf,
-        /// Pin the pre-warmed SDK to this exact TheRock package version instead
-        /// of tracking the channel's latest.
+        /// Pin the pre-warmed SDK to this TheRock version instead of tracking
+        /// the channel's latest: `major.minor.patch` is exact, and `major.minor`
+        /// is the newest stable release of that line, as `rocm install sdk
+        /// --version` reads it.
         #[arg(long, conflicts_with_all = ["build_date", "release_label"])]
         version: Option<String>,
         /// Pin the pre-warmed SDK to the TheRock package built on this date.

@@ -575,6 +575,9 @@ and `--channel nightly --build-date 2026-08-19` installs a nightly from before
 the nightly channel moved on 2026-08-23. If ROCm CLI can't tell which exact GPU
 architecture this computer has, or you want a different one, also add `--family` with the
 raw `gfx` code from `rocm examine`. For example: `--family gfx1200`.
+A `major.minor` pin such as `--version 7.14` or `--version 10.1` selects the
+newest stable release in that line (for example `10.1.0`); a `major.minor.patch`
+pin such as `--version 10.1.0` stays exact.
 
 On WSL, wheel runtime installs and updates (`rocm install sdk`,
 `rocm update --apply`) also link `librocdxg.so` to the runtime's own
@@ -923,7 +926,7 @@ variable it changes, it stops before changing anything, also with exit 4. Under
 
 ```
 rocm install sdk    [--channel release|nightly] [--format wheel|tarball]
-                    [--version x.y.z | --build-date YYYY-MM-DD]
+                    [--version x.y[.z] | --build-date YYYY-MM-DD]
                     [--family gfx1100] [--prefix PATH] [--devel] [--dry-run]
                     [--python-version X.Y]
                     [--approve-replacing-active-default] [--yes]
@@ -1101,9 +1104,10 @@ interpreter of your own) and `ROCM_CLI_MANAGED_PYTHON_VERSION` (the version
 ROCm CLI prepares itself) must name a Python the install accepts.
 
 If you see Python 3.14 without asking for it, the install resolved to ROCm 10
-or newer. That happens with `--version 10.x.y`, and also with no `--version` at
-all, because the newest build of both channels is ROCm 10 or newer. The install
-prints which Python it chose, and `--dry-run` shows it without changing anything.
+or newer. That happens with `--version 10.x.y` or a release line such as
+`--version 10.1`, and also with no `--version` at all, because the newest build
+of both channels is ROCm 10 or newer. The install prints which Python it chose,
+and `--dry-run` shows it without changing anything.
 
 #### ROCm 10 and newer
 
@@ -1111,7 +1115,9 @@ ROCm 10 and newer ship from a different source layout than ROCm 7: stable
 releases from `stable.repo.amd.com` and nightlies from `nightly.repo.amd.com`.
 That is the layout an install reads unless it asks for something older. The
 installs that read it are a stable pin of ROCm 10 or newer, a nightly pinned to
-a build date of 2026-08-23 or later, and an install with no pin at all.
+a build date of 2026-08-23 or later, and an install with no pin at all. A
+two-component pin (`--version 10.1`) is the 10.1 line and installs the newest
+stable release in it; `--version 10.1.0` installs that exact release.
 
 The earlier release stream (`repo.amd.com`) and the earlier nightly stream
 (`rocm.nightlies.amd.com`), which stopped receiving builds on 2026-08-22, are
@@ -1184,6 +1190,18 @@ installed from an earlier stream is not moved to the newest layout, and those
 streams no longer publish new builds, so reinstall with `rocm install sdk` to
 move it. `install sdk` doesn't quietly retry against the other layout when a
 lookup finds nothing; it tells you what it couldn't find instead.
+
+When a ROCm 10 pin can't be satisfied because that release isn't published, or
+has no installable packages for this computer, the error lists the other stable
+ROCm 10 releases that source publishes, if any, and suggests one of them to
+re-run with, in the same `--format` as the failed request. For a wheel install
+it lists only releases that publish torch, torchvision and torchaudio for this
+Python and platform; whether those resolve together is checked when you re-run. When `rocm update`
+fails the same way, it suggests a whole `rocm install sdk` command that keeps
+the runtime's format and `--devel` toolchain. A failure no other version can
+fix, such as an unknown GPU arch or a network error, suggests no version, and
+neither does a failed `--channel nightly` request, whose builds are not stable
+releases.
 
 #### Driver installation
 
