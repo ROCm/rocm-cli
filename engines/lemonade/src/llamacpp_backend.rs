@@ -96,6 +96,20 @@ pub(crate) const BACKEND_INSTALL_RETRY_FAILED: &str = concat!(
     "` and then retry `rocm serve`"
 );
 
+/// A failed backend install as the user reads it where the CLI goes on by itself:
+/// every layer of the error except the advice to reinstall and retry, which is right
+/// only where nothing follows (see [`BACKEND_INSTALL_RETRY_FAILED`]). The rest of
+/// the chain stays, because its outer layers say what was being done and the inner
+/// ones why it failed.
+pub(crate) fn without_retry_advice(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .map(ToString::to_string)
+        .filter(|layer| layer != BACKEND_INSTALL_RETRY_FAILED)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
 /// Ask Lemonade which llama.cpp backends it supports on this GPU, choose the best
 /// one (`LLAMACPP_BACKEND_PRIORITY`), install it if necessary, and return its name.
 /// Retry the backend install itself once (but not a failure the install client marked

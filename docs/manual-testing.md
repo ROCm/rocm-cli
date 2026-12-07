@@ -657,8 +657,12 @@ as it does for a version the lookup shows no build ships; it prints a `Warning:
 could not look up a llama.cpp build` line first. Expected result:
 
 - The first install prints `Warning: could not align Lemonade's ROCm backend to
-  7.99.0; reverting to the default pinned version.`, exits 0, and leaves
-  `.rocm-cli-alignment-failed.json` in the Lemonade runtime tree.
+  7.99.0; falling back to the backend pinned for ROCm <pinned version>.`, naming the
+  version Lemonade ships pinned, exits 0, and leaves
+  `.rocm-cli-alignment-failed.json` in the Lemonade runtime tree. The attempts
+  before it each print one `could not install ... for ROCm 7.99.0: <reason>` line
+  that names the reason and gives no command to run, because the install carries
+  on by itself.
 - The second install prints no alignment warning and does not download or
   reinstall the backend (`Using installed Lemonade llamacpp:rocm backend.`). It
   prints `Lemonade's ROCm backend could not be aligned to ROCm 7.99.0 less than
