@@ -343,7 +343,7 @@ impl AppState {
     /// back silent, and starts a local-engine search the user watches fail —
     /// and the registry's real `endpoint_url` landing afterwards discards the
     /// verdict anyway ([`forget_chat_probe`](Self::forget_chat_probe) on every
-    /// `set_chat_config`). `chat-33`..`chat-35` all fail on that. Asking has to
+    /// `set_chat_config`). `chat-36`..`chat-38` all fail on that. Asking has to
     /// follow the endpoint settling, which is what the tab arrival, the
     /// registry edge and the recheck cadence each already key off.
     pub const fn accept_chat_consent(&mut self) {
