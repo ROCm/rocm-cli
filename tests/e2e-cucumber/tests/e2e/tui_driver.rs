@@ -88,6 +88,28 @@ const NARROW_CHAT_ROWS: u16 = ROWS;
 const VT_ROWS: NonZeroU16 = NonZeroU16::new(ROWS).expect("ROWS must be non-zero");
 const VT_COLS: NonZeroU16 = NonZeroU16::new(COLS).expect("COLS must be non-zero");
 
+/// Lines of scrollback the emulated screen retains behind the visible grid.
+///
+/// This does **not** change what [`TuiSession::screen_text`] returns. `vt100`
+/// keeps the scrollback offset at 0 — the live view — unless something moves
+/// it, and [`TuiSession::transcript_text`] is the only reader here that ever
+/// does, restoring the offset before it releases the lock. So every existing
+/// assertion still sees exactly the visible screen a user would.
+///
+/// What it buys is that a row scrolling off the top is *retained* rather than
+/// discarded. With 0 lines of it a scrolled-off row read as absent whether or
+/// not it was ever actually cleared, which silently turned a positive assertion
+/// into a timeout and a negative one into a tautology — see
+/// [`TuiSession::grow_rows`], which exists to work around exactly that for
+/// journeys that can afford a taller screen.
+///
+/// `serve-74` and its `serve-6x`/`serve-7x` siblings cannot afford it: they
+/// assert on a failure headline whose distance from the bottom of the screen
+/// depends on how long the engine's log excerpt happens to be, which is not
+/// fixed. 2000 lines is far more than any scenario here emits, and costs only
+/// retained rows.
+const VT_SCROLLBACK: usize = 2000;
+
 /// `(rows, cols)` of `screen` as plain `u16`s. Read the size through this, not
 /// `Screen::size`, which returns `NonZeroU16`s.
 fn screen_size(screen: &vt100::Screen) -> (u16, u16) {
@@ -381,7 +403,11 @@ impl TuiSession {
             .take_writer()
             .map_err(|e| reap_orphan(format!("failed to take pty writer: {e}")))?;
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(VT_ROWS, VT_COLS, 0)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            VT_ROWS,
+            VT_COLS,
+            VT_SCROLLBACK,
+        )));
         let reader_stop = Arc::new(AtomicBool::new(false));
         let reader_failure = Arc::new(ReaderFailure::default());
         let reader = spawn_reader(
@@ -418,6 +444,51 @@ impl TuiSession {
     /// exactly what a user sees — color/attribute independent.
     pub fn screen_text(&self) -> String {
         self.screen_snapshot().0
+    }
+
+    /// Everything the child has painted that the emulator still holds: the
+    /// retained scrollback, oldest first, then the visible screen.
+    ///
+    /// Use this instead of [`Self::screen_text`] when the row an assertion
+    /// needs may have scrolled off the top, and the scenario cannot simply
+    /// [`Self::grow_rows`] to keep it on screen — because how far the row sits
+    /// from the bottom is not fixed. `rocm serve`'s failure report is the case:
+    /// it quotes a slice of the engine's own log, so a long excerpt pushes the
+    /// headline above the top of a 24-row screen and a short one does not. That
+    /// is why `serve-74` passed locally and failed in CI on the same commit.
+    ///
+    /// Reading this is worth more than a wider screen for *negative*
+    /// assertions too: on the visible screen alone, text that scrolled away
+    /// reads as absent, so "the failure does not say X" passes for the wrong
+    /// reason. Here it has to actually not have been written.
+    ///
+    /// Takes `&self` — the parser is behind the session's mutex, and the
+    /// scrollback offset this moves is put back to the live view before the
+    /// lock is released, so no other reader can observe it shifted.
+    pub fn transcript_text(&self) -> String {
+        let mut p = self
+            .parser
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, cols) = screen_size(p.screen());
+        let retained = p.screen().scrollback_len();
+        let mut out: Vec<String> = Vec::with_capacity(retained + 1);
+        // At offset `k` the view starts `k` lines above the live screen's top
+        // row, so row 0 is the `k`-th retained line counting back from the
+        // newest. Walking `k` down from `retained` to 1 and taking only row 0
+        // yields every retained line exactly once, oldest first, without the
+        // overlap successive full windows would have.
+        for k in (1..=retained).rev() {
+            p.screen_mut().set_scrollback(k);
+            if let Some(row) = p.screen().rows(0, cols).next() {
+                out.push(row);
+            }
+        }
+        // Back to the live view while the lock is still held: `screen_text` and
+        // every other reader must be unaffected by this call.
+        p.screen_mut().set_scrollback(0);
+        out.push(p.screen().contents());
+        out.join("\n")
     }
 
     /// Whether the top-left cell carries the dimmed-backdrop wash a popup
@@ -659,11 +730,15 @@ impl TuiSession {
     ///
     /// For a journey whose later output (e.g. a multi-line install summary)
     /// would otherwise scroll an earlier row off the visible 24-row screen
-    /// before an assertion can read it — with no scrollback (`vt100::Parser`
-    /// is constructed with 0 lines of it), a scrolled-off row reads as absent
-    /// whether or not it was ever actually cleared, silently turning a
-    /// negative assertion (e.g. "this spinner line is gone") into a
-    /// tautology. Widening to `DETAIL_COLS` would also change how much of a
+    /// before an assertion can read it. [`Self::screen_text`] reads only the
+    /// visible grid, so a scrolled-off row reads as absent there whether or not
+    /// it was ever actually cleared, silently turning a negative assertion
+    /// (e.g. "this spinner line is gone") into a tautology. The screen does
+    /// retain [`VT_SCROLLBACK`] lines behind it, but only
+    /// [`Self::transcript_text`] reads them — growing the screen is the better
+    /// answer whenever the content has a known, bounded height, because it also
+    /// keeps the assertion looking at what a user would actually see.
+    /// Widening to `DETAIL_COLS` would also change how much of a
     /// long label fits before truncation, which is exactly what some of
     /// these journeys are testing — so only rows grow here.
     pub fn grow_rows(&mut self, rows: u16) -> Result<(), String> {
