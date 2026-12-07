@@ -693,12 +693,12 @@ pub(crate) fn build_uninstall_plan_with(
         let services_dir = paths.services_dir().display().to_string();
         let total = managed_services.len();
         plan.warnings.push(if in_use == 0 {
-            // "none is in use", not "none has a running server": this counts
-            // statuses and recorded pids, and a record reads "stopped" the moment
-            // its supervisor is killed even if an engine grandchild kept the
-            // port. The stop pass probes for exactly that, so the plan must not
-            // promise it away — this line is the last thing read before
-            // confirming.
+            // "none is recorded as running", not "none has a running server":
+            // this counts statuses and recorded pids, and a record reads
+            // "stopped" the moment its supervisor is killed even if an engine
+            // grandchild kept the port. The stop pass probes for exactly that,
+            // so the plan must not promise it away — this line is the last
+            // thing read before confirming.
             format!("{total} managed service record(s) exist under {services_dir}; none is recorded as running")
         } else if !removes_recovery_tooling {
             // Cache-only and other tooling-preserving runs: say what is true —
@@ -3215,6 +3215,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn set_helper_facts(paths: &AppPaths, watcher_enabled: bool, helper_running: bool, pid: u32) {
         let mut config = rocm_core::RocmCliConfig::default();
         config.watcher_config_mut("server-recover").enabled = watcher_enabled;

@@ -457,14 +457,12 @@ pub(crate) const fn daemon_identity_outcome(
 
 /// Stop the background helper before uninstall stops the services it supervises.
 ///
-/// `rocmd` recovers managed services: a `ready`/`running` record whose endpoint
-/// is unreachable is treated as recoverable and respawned
-/// (`endpoint_status_unreachable`). That is precisely the state the stop pass
-/// creates — the engine is killed, and the record still says `ready` until
-/// `stop_internal_managed_service` writes it back. A daemon polling in that
-/// window brings the server straight back, after which uninstall would delete
-/// the binaries and every service record while a brand-new engine holds the GPU.
-/// Stopping the supervisor first closes the window instead of racing it.
+/// While `stop_internal_managed_service_confirmed_with` already writes
+/// `stop_requested_unix_ms` before signalling the engine (which `rocmd`'s
+/// `server-recover` watcher skips), a live `rocmd` can still respawn a server
+/// through its `RestartServer` sandbox tool action or outlive the uninstall
+/// after the binaries and records are gone. Stopping the helper first ensures
+/// nothing under `rocmd` can resurrect or outlive the removal.
 ///
 /// A daemon that cannot be confirmed stopped is a blocking failure for the same
 /// reason a service is: it can resurrect a server after the tooling is gone.
@@ -543,7 +541,7 @@ pub(crate) fn stop_background_helper_with(
 /// `failed` from the engine's own state file, and the liveness refresh returns
 /// early for a non-live status without consulting the pids, so a server whose
 /// engine reported failure while its process is still up reads as removable.
-/// `services remove` guards with [`managed_service_record_is_in_use`] for the
+/// `services remove` guards with `managed_service_record_is_in_use_with` for the
 /// same reason. A record that reads `stopped` is left to the port probe: that
 /// status is written only once the recorded processes are confirmed gone, so a
 /// live pid under it is a reused number, and refusing on it would block every

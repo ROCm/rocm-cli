@@ -176,7 +176,7 @@ pub(crate) fn uninstall(options: UninstallOptions) -> Result<()> {
 /// Split from [`uninstall`] so a test can drive the real command — plan,
 /// confirm gate, stop pass, removal — against an isolated root, instead of
 /// exercising the pieces separately and taking the wiring between them on faith.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn uninstall_with_paths(paths: &AppPaths, options: &UninstallOptions) -> Result<()> {
     uninstall_with_paths_and_sources(paths, &rocm_core::AppPathSources::default(), options)
 }
@@ -270,13 +270,19 @@ fn run_uninstall_plan_with_stop(
         } else {
             None
         };
-        stop_managed_services_then_remove_with_lock(plan, launch_lock, || {
-            if removes_recovery_tooling {
-                stop_managed_services_before_uninstall(paths)
-            } else {
-                Ok(ManagedServiceStopReport::default())
-            }
-        })?;
+        let services_dir = paths.services_dir();
+        stop_managed_services_then_remove_with_lock(
+            plan,
+            launch_lock,
+            Some(services_dir.as_path()),
+            || {
+                if removes_recovery_tooling {
+                    stop_managed_services_before_uninstall(paths)
+                } else {
+                    Ok(ManagedServiceStopReport::default())
+                }
+            },
+        )?;
     } else {
         apply_uninstall_plan(plan)?;
     }
@@ -308,11 +314,13 @@ fn stop_managed_services_then_remove(
 fn stop_managed_services_then_remove_with_lock(
     plan: &UninstallPlan,
     launch_lock: Option<rocm_core::FileLock>,
+    services_dir: Option<&Path>,
     stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
 ) -> Result<()> {
     stop_then_remove_writing_to_with_lock(
         plan,
         launch_lock,
+        services_dir,
         stop_managed_services,
         remove_path,
         delete_running_executable,
@@ -345,6 +353,7 @@ fn stop_then_remove_writing_to(
     stop_then_remove_writing_to_with_lock(
         plan,
         None,
+        None,
         stop_managed_services,
         remove,
         delete_running_executable,
@@ -355,6 +364,7 @@ fn stop_then_remove_writing_to(
 fn stop_then_remove_writing_to_with_lock(
     plan: &UninstallPlan,
     launch_lock: Option<rocm_core::FileLock>,
+    services_dir: Option<&Path>,
     stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
     remove: impl Fn(&Path) -> Result<()>,
     self_delete: impl Fn(&Path) -> Result<String>,
@@ -370,22 +380,16 @@ fn stop_then_remove_writing_to_with_lock(
         println!("{line}");
     }
 
-    // On Windows an open lock handle inside `services_dir` blocks removing
-    // `data_dir` with `ERROR_SHARING_VIOLATION`, so release it once the scan
-    // and stop pass have completed. On Unix an unlinked open fd stays valid, so
-    // keeping `_launch_lock` alive until removal completes keeps concurrent
-    // launches serialized across the entire deletion as well.
-    #[cfg(windows)]
-    drop(launch_lock);
-    #[cfg(not(windows))]
-    let _launch_lock = launch_lock;
-
     // PATH changes, the planned entries and the running executable go through
-    // `execute_plan_with`, which says exactly what is and is not removed when a
-    // step fails partway.
+    // `execute_plan_with`, which holds `launch_lock` across the removal (on
+    // Windows, dropping it only right before the single entry that removes
+    // `services_dir` so open-handle sharing rules do not block deletion) and
+    // says exactly what is and is not removed when a step fails partway.
     execute_plan_with(
         plan,
         &stopped_during_run_note(&stop_report),
+        launch_lock,
+        services_dir,
         &mut |line| println!("{line}"),
         &remove,
         &self_delete,
@@ -413,7 +417,15 @@ pub(crate) fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<()> {
 /// A fish completion script that cannot be removed is reported as a warning
 /// and the rest goes on.
 fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<()> {
-    execute_plan_with(plan, "", report, &remove_path, &delete_running_executable)
+    execute_plan_with(
+        plan,
+        "",
+        None,
+        None,
+        report,
+        &remove_path,
+        &delete_running_executable,
+    )
 }
 
 /// [`execute_plan`] with the removal of one path and the final self-delete step
@@ -447,6 +459,8 @@ impl RemovalStep<'_> {
 fn execute_plan_with(
     plan: &UninstallPlan,
     stopped_note: &str,
+    #[cfg_attr(not(windows), allow(unused_mut))] mut launch_lock: Option<rocm_core::FileLock>,
+    #[cfg_attr(not(windows), allow(unused_variables))] services_dir: Option<&Path>,
     report: &mut dyn FnMut(String),
     remove: &dyn Fn(&Path) -> Result<()>,
     self_delete: &dyn Fn(&Path) -> Result<String>,
@@ -539,6 +553,20 @@ fn execute_plan_with(
                     removed.push(name.clone());
                     continue;
                 };
+                // On Windows, an open lock handle inside `services_dir` blocks
+                // removing `data_dir` with `ERROR_SHARING_VIOLATION`. Defer
+                // releasing `launch_lock` until immediately before the single
+                // entry that removes `services_dir`, so earlier steps (rechecks,
+                // PATH-edit undo, other entries) remain serialized under the lock.
+                #[cfg(windows)]
+                if let Some(dir) = services_dir
+                    && (entry.path.starts_with(dir)
+                        || dir.starts_with(&entry.path)
+                        || target.starts_with(dir)
+                        || dir.starts_with(&target))
+                {
+                    drop(launch_lock.take());
+                }
                 if let Err(error) = remove(&target) {
                     let untouched: Vec<String> =
                         steps[index + 1..]
@@ -599,6 +627,7 @@ fn execute_plan_with(
             }
         }
     }
+    drop(launch_lock);
     Ok(())
 }
 
@@ -3649,6 +3678,7 @@ mod stop_gate_tests {
         let mut stderr_buf = Vec::new();
         let error = super::stop_then_remove_writing_to_with_lock(
             &plan,
+            None,
             None,
             || Ok(stop_report),
             crate::uninstall_plan::remove_path,

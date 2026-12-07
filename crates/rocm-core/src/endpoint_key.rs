@@ -165,24 +165,38 @@ pub fn relaunch_command_for(
     port: u16,
     require_api_key: bool,
 ) -> String {
-    let mut command =
-        serve_command(host, port, require_api_key).replacen("<model>", &shell_word(model), 1);
+    relaunch_command_for_platform(model, engine, host, port, require_api_key, cfg!(windows))
+}
+
+fn relaunch_command_for_platform(
+    model: &str,
+    engine: &str,
+    host: &str,
+    port: u16,
+    require_api_key: bool,
+    windows: bool,
+) -> String {
+    let mut command = serve_command(host, port, require_api_key).replacen(
+        "<model>",
+        &shell_word_for(model, windows),
+        1,
+    );
     if !engine.is_empty() {
         command.push_str(" --engine ");
-        command.push_str(&shell_word(engine));
+        command.push_str(&shell_word_for(engine, windows));
     }
     command
 }
 
-fn shell_word(value: &str) -> String {
+fn shell_word_for(value: &str, windows: bool) -> String {
     let plain = !value.is_empty()
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._/:@=+,-".contains(c));
     if plain {
         value.to_owned()
-    } else if cfg!(windows) {
-        format!("'{}'", value.replace('\'', "''"))
+    } else if windows {
+        crate::quoting::powershell_quote(value)
     } else {
         crate::posix_shell_quote(value)
     }
@@ -259,8 +273,7 @@ pub fn ensure_public_service_has_endpoint_key(
     };
     let would_open = start.would_open();
     let command = serve_command(host, port, requires_api_key);
-    let choose_key = "(add `--api-key <key>`, or set ROCM_SERVE_API_KEY, to choose the key \
-                      instead of generating one)";
+    let choose_key = RELAUNCH_KEY_CHOICE;
     if start.brings_back_a_service() {
         // Something outside this process may republish the port of a service that
         // asked for a key; that is a reason to refuse that only exists once the
@@ -851,5 +864,20 @@ mod tests {
                 "should accept {good:?}"
             );
         }
+    }
+
+    #[test]
+    fn relaunch_command_quotes_hostile_model_values_for_posix_and_powershell() {
+        let hostile = "C:\\o'neil\\m; rm -rf /";
+        let posix = relaunch_command_for_platform(hostile, "vllm", "0.0.0.0", 8123, true, false);
+        assert_eq!(
+            posix,
+            "rocm serve 'C:\\o'\\''neil\\m; rm -rf /' --host 0.0.0.0 --port 8123 --allow-public-bind --require-api-key --engine vllm"
+        );
+        let ps = relaunch_command_for_platform(hostile, "vllm", "0.0.0.0", 8123, true, true);
+        assert_eq!(
+            ps,
+            "rocm serve 'C:\\o''neil\\m; rm -rf /' --host 0.0.0.0 --port 8123 --allow-public-bind --require-api-key --engine vllm"
+        );
     }
 }
