@@ -656,7 +656,25 @@ fn record_kernel_log(
         e.kernel_log_unreadable = true;
         return;
     }
-    e.dmesg_amdgpu_tail = amdgpu_log_hits(&out);
+    // Trimmed to the same window `journalctl -k -n 400` was asked for. `dmesg`
+    // has no portable "last N lines" option, so the bound is applied here
+    // instead of in the argument list -- but applied it must be, because the
+    // check that reads this prints the window as a figure ("the last 400
+    // lines") and `dmesg` is the path a `kernel.dmesg_restrict=1` host with
+    // sudo actually takes. Unbounded, that sentence was a claim about a window
+    // nobody had chosen, inaccurate in either direction depending on how long
+    // the host had been up.
+    e.dmesg_amdgpu_tail = amdgpu_log_hits(&last_lines(&out, DMESG_LINES_SCANNED));
+}
+
+/// The last `n` lines of `text`, as `journalctl -n` would have returned them.
+///
+/// Kept whole rather than streamed: the kernel ring buffer is bounded by the
+/// kernel at a megabyte or so, and [`run`] has already read all of it into a
+/// `String` by the time this is reached.
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
 #[cfg(test)]
@@ -813,6 +831,58 @@ mod tests {
         assert!(
             KERNEL_LOG_UNREADABLE.contains("run `dmesg` on the host"),
             "and it must say what to do there instead: {KERNEL_LOG_UNREADABLE}"
+        );
+    }
+
+    /// The `dmesg` fallback reads the same window `journalctl` was asked for.
+    ///
+    /// `journalctl -k -n 400` is bounded by its own argument; `dmesg` has no
+    /// portable equivalent and was read whole. The check that consumes this
+    /// prints the window as a figure -- "the last 400 lines" -- so on the
+    /// `dmesg` path that sentence described a window nobody had chosen. It is
+    /// the common path, not an exotic one: `kernel.dmesg_restrict=1` is the
+    /// Debian/Ubuntu/Fedora default, so a sudo run lands here.
+    ///
+    /// Driven past the bound in both directions, and with the amdgpu lines laid
+    /// out so that a missing bound shows up as a *different* answer rather than
+    /// a larger one: the old line sits before the cut, the recent one after.
+    #[test]
+    fn the_dmesg_fallback_scans_the_same_window_journalctl_was_asked_for() {
+        let old = "amdgpu: SVM mapping failed, exceeds resident system memory limit (old boot)";
+        let recent = "amdgpu: amdgpu_device_init completed";
+
+        // 600 lines: the amdgpu line at the top is 599 lines back, well outside
+        // the 400-line window, and the one at the bottom is inside it.
+        let mut filler: Vec<String> = Vec::new();
+        filler.push(old.to_owned());
+        for n in 0..598 {
+            filler.push(format!(
+                "[{n}.0] kvm_amd: SVM: LBR virtualization supported"
+            ));
+        }
+        filler.push(recent.to_owned());
+        let log = filler.join("\n");
+        assert_eq!(log.lines().count(), 600);
+
+        let mut host = linux_host_with_a_gpu();
+        record_kernel_log(&mut host, (1, String::new()), || (0, log));
+        assert_eq!(
+            host.dmesg_amdgpu_tail,
+            vec![recent.to_owned()],
+            "only the last {DMESG_LINES_SCANNED} lines are the window, so the line 599 back is \
+             outside it"
+        );
+        assert!(!host.kernel_log_unreadable);
+
+        // And a log shorter than the window is not truncated, nor padded.
+        let mut short = linux_host_with_a_gpu();
+        record_kernel_log(&mut short, (1, String::new()), || {
+            (0, format!("{old}\n{recent}\n"))
+        });
+        assert_eq!(
+            short.dmesg_amdgpu_tail,
+            vec![old.to_owned(), recent.to_owned()],
+            "a log inside the window keeps every line of it"
         );
     }
 
