@@ -248,20 +248,37 @@ pub fn detect_system_ram_gib() -> Option<f64> {
     }
 
     if runtime_is_linux()
-        && let Some(kib) = fs::read_to_string(host_path("/proc/meminfo"))
+        && let Some(gib) = fs::read_to_string(host_path("/proc/meminfo"))
             .ok()
-            .and_then(|text| {
-                text.lines().find_map(|line| {
-                    let value = line.strip_prefix("MemTotal:")?.trim();
-                    let number = value.split_whitespace().next()?.parse::<f64>().ok()?;
-                    Some(number)
-                })
-            })
+            .and_then(|text| meminfo_total_to_gib(&text))
     {
-        return Some(kib / 1024.0 / 1024.0);
+        return Some(gib);
     }
 
     None
+}
+
+/// The `MemTotal:` line of a `/proc/meminfo`, in GiB.
+///
+/// Split out of [`detect_system_ram_gib`] so the parse can be driven without a
+/// re-rooted `/proc`, the way [`bytes_text_to_gib`] already is for the Windows
+/// branch, and so the two branches' guards can be read against each other.
+///
+/// `None` rather than zero for a non-positive figure, which is the guard
+/// `bytes_text_to_gib` has always had and this did not. A `MemTotal:` of `0`
+/// parses successfully and is not a measurement -- it is what a stubbed,
+/// truncated or container-shimmed `/proc/meminfo` yields -- and reporting it as
+/// a reading of zero GiB put a zero into arithmetic downstream: the APU
+/// unified-memory check's kernel-ceiling sentence told the user their kernel
+/// caps host memory "at about -1.5 GiB". `None` says what is actually known,
+/// and every caller already handles it.
+fn meminfo_total_to_gib(meminfo: &str) -> Option<f64> {
+    let kib = meminfo.lines().find_map(|line| {
+        let value = line.strip_prefix("MemTotal:")?.trim();
+        let number = value.split_whitespace().next()?.parse::<f64>().ok()?;
+        (number > 0.0).then_some(number)
+    })?;
+    Some(kib / 1024.0 / 1024.0)
 }
 
 pub(super) fn bytes_text_to_gib(value: &str) -> Option<f64> {
@@ -284,6 +301,41 @@ pub(super) fn normalize_cpu_model(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `MemTotal:` of zero is a parse success and not a measurement, and the
+    /// Linux branch has to refuse it the way the Windows branch's
+    /// `bytes_text_to_gib` always has.
+    ///
+    /// Without the guard, a zero travelled as `Some(0.0)` into the APU
+    /// unified-memory check, which told the user the kernel caps host memory
+    /// "at about -1.5 GiB". The expectations are literals: 8388608 KiB is 8
+    /// GiB exactly.
+    #[test]
+    fn a_non_positive_memtotal_is_not_a_ram_reading() {
+        assert_eq!(
+            meminfo_total_to_gib("MemTotal:        8388608 kB\nMemFree:  524288 kB\n"),
+            Some(8.0)
+        );
+        assert_eq!(
+            meminfo_total_to_gib("MemTotal:              0 kB\nMemFree:       0 kB\n"),
+            None,
+            "zero is what a stubbed /proc yields, not a host with no memory"
+        );
+        assert_eq!(
+            meminfo_total_to_gib("MemTotal:             -1 kB\n"),
+            None,
+            "and a negative one is not a reading either"
+        );
+        assert_eq!(meminfo_total_to_gib("MemFree:        524288 kB\n"), None);
+        assert_eq!(
+            meminfo_total_to_gib("MemTotal:        not-a-number\n"),
+            None
+        );
+
+        // The same refusal the Windows sibling makes, stated beside it so the
+        // two guards cannot silently diverge again.
+        assert_eq!(bytes_text_to_gib("0"), None);
+    }
 
     #[test]
     fn parses_os_release_pretty_name() {

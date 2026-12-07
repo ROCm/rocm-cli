@@ -756,8 +756,12 @@ const TTM_PAGES_PER_MIB: u64 = 256;
 /// It has to stay under the kernel's own ceiling on host memory the KFD will
 /// hand out. `amdgpu_amdkfd_gpuvm_init_mem_limits` in
 /// `drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gpuvm.c` sets `max_system_mem_limit`
-/// to `RAM - RAM/64 - 1.5 GiB`, and a reservation refused against that limit is
-/// what prints the `SVM mapping failed` line this check reads. Three quarters is
+/// to `RAM - RAM/64 - 1.5 GiB` on every host this share is ever applied to, and
+/// a reservation refused against that limit is what prints the
+/// `SVM mapping failed` line this check reads. (The driver has a second branch
+/// for very small hosts -- see [`kernel_host_memory_ceiling_gib`] -- but it is
+/// reached only below about 3.05 GiB of RAM, far under the floor this share is
+/// gated by, so the simple form is the one that governs here.) Three quarters is
 /// below `RAM - RAM/64 - 1.5 GiB` whenever RAM is at least 6.4 GiB, which is why
 /// [`MIN_RAM_GIB_FOR_RECOMMENDATION`] exists and sits above that break-even.
 /// `the_recommended_pair_stays_under_the_kernels_own_memory_limit` holds that
@@ -815,17 +819,79 @@ const MIN_RAM_GIB_FOR_RECOMMENDATION: f64 = 8.0;
 /// would fit but only by a fraction of a GiB, so declining is a margin
 /// judgement. Stating the forced reason across the whole band would be false
 /// of the upper part of it.
+///
+/// The subtraction branch is the right one to solve against, and only
+/// coincidentally so: at 6.4 GiB the kernel really is on it
+/// ([`kernel_host_memory_ceiling_gib`] halves only below about 3.05 GiB), and
+/// the halving branch lies wholly below this line anyway -- half of
+/// `RAM - RAM/64` is `0.492 * RAM`, which never reaches the three-quarter
+/// share. So the break-even is where this says it is however small the host.
 const RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING: f64 = KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB
     / (1.0 - KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED - RECOMMENDED_GTT_SHARE_OF_RAM);
 
 /// The fixed part of the kernel's host-memory ceiling, in GiB.
 ///
-/// `amdgpu_amdkfd_gpuvm_init_mem_limits` sets `max_system_mem_limit` to
-/// `RAM - RAM/64 - 1.5 GiB`; this is the 1.5.
+/// `AMDGPU_RESERVE_MEM_LIMIT` in `amdgpu_amdkfd_gpuvm.c`, which is
+/// `3UL << 29`: 1.5 GiB. See [`kernel_host_memory_ceiling_gib`] for the two
+/// branches it takes part in -- it is **not** simply subtracted on every host.
 const KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB: f64 = 1.5;
 
-/// The RAM-proportional part of that same ceiling: the `RAM/64` term.
+/// The RAM-proportional part of that same ceiling: the `mem >> 6` term.
 const KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED: f64 = 1.0 / 64.0;
+
+/// The host memory the kernel will hand out to the KFD, in GiB, on a host with
+/// `ram_gib` of usable RAM.
+///
+/// `amdgpu_amdkfd_gpuvm_init_mem_limits` is **two-branched**, and modelling only
+/// the second branch is a bug this function exists to have fixed:
+///
+/// ```c
+/// kfd_mem_limit.max_system_mem_limit = mem - (mem >> 6);
+/// if (kfd_mem_limit.max_system_mem_limit < 2 * AMDGPU_RESERVE_MEM_LIMIT)
+///         kfd_mem_limit.max_system_mem_limit >>= 1;
+/// else
+///         kfd_mem_limit.max_system_mem_limit -= AMDGPU_RESERVE_MEM_LIMIT;
+/// ```
+///
+/// So the fixed 1.5 GiB reserve is only taken off once `RAM - RAM/64` has
+/// reached 3 GiB -- about 3.05 GiB of RAM. Below that the kernel halves instead,
+/// because subtracting a flat 1.5 GiB from a small host would leave almost
+/// nothing. A flat `RAM - RAM/64 - 1.5` understated the ceiling by roughly half
+/// exactly there: a 2 GiB board was told 0.5 GiB where the kernel in fact allows
+/// about 1.0, in a sentence that cites the kernel function by name.
+///
+/// This changes no verdict. The halving band lies entirely below
+/// [`RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING`] either way -- half of
+/// `RAM - RAM/64` is `0.492 * RAM`, still under the three-quarter share -- so
+/// which of the two refusal reasons applies is unaffected. What it changes is
+/// the GiB figure the refusal prints, which is the only thing a user can check.
+fn kernel_host_memory_ceiling_gib(ram_gib: f64) -> f64 {
+    // `RAM - RAM/64`, written as a fused multiply-add because clippy's
+    // `suboptimal_flops` asks for one.
+    let after_fraction = ram_gib.mul_add(-KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED, ram_gib);
+    if after_fraction < 2.0 * KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB {
+        after_fraction / 2.0
+    } else {
+        after_fraction - KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB
+    }
+}
+
+/// How [`kernel_host_memory_ceiling_gib`] arrived at its figure on this host,
+/// as a phrase the refusal sentence can name the rule by.
+///
+/// The sentence quotes the arithmetic so a user can check the GiB figure
+/// against their own `free -g`. Quoting the subtraction branch on a host the
+/// kernel halves for would make the quoted rule and the quoted figure
+/// disagree with each other, which is worse than quoting neither.
+fn kernel_ceiling_rule(ram_gib: f64) -> &'static str {
+    if ram_gib.mul_add(-KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED, ram_gib)
+        < 2.0 * KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB
+    {
+        "half of RAM - RAM/64, which is what it uses once that would leave under 3 GiB"
+    } else {
+        "RAM - RAM/64 - 1.5 GiB"
+    }
+}
 
 /// The pair to recommend on a host with `ram_gib` of usable memory, as
 /// `(gttsize_mib, pages_limit)`.
@@ -869,19 +935,21 @@ fn recommended_limits(ram_gib: f64) -> Option<(u64, u64)> {
 /// arithmetic reason is simply being told something untrue about itself: its
 /// ceiling is 5.39 GiB and the share would be 5.
 ///
-/// Only called with a finite, positive reading below
+/// Only called with a reading that is finite and strictly positive and below
 /// [`MIN_RAM_GIB_FOR_RECOMMENDATION`]; the caller has already decided there is
-/// nothing to recommend.
+/// nothing to recommend, and `check_25_apu_unified_memory`'s match arm enforces
+/// the positivity this relies on rather than merely assuming it. It has to:
+/// `Examination` is deserialized as well as probed, so a `system_ram_gib` of
+/// `0.0` reaches this check from a replayed or hand-written document even on a
+/// host whose own `/proc/meminfo` could never produce one -- and this function
+/// would then print a ceiling of "about -0.7 GiB".
 fn no_recommendation_reason(ram_gib: f64) -> String {
-    // `RAM - RAM/64 - 1.5`, written as a fused multiply-add because clippy's
-    // `suboptimal_flops` asks for one; the subtraction of the fixed reserve
-    // stays outside it.
-    let kernel_ceiling_gib = ram_gib.mul_add(-KERNEL_MEM_LIMIT_RAM_FRACTION_RESERVED, ram_gib)
-        - KERNEL_MEM_LIMIT_FIXED_RESERVE_GIB;
+    let kernel_ceiling_gib = kernel_host_memory_ceiling_gib(ram_gib);
+    let rule = kernel_ceiling_rule(ram_gib);
     let share_gib = ram_gib * RECOMMENDED_GTT_SHARE_OF_RAM;
     if ram_gib < RAM_GIB_WHERE_SHARE_MEETS_KERNEL_CEILING {
         format!(
-            "The kernel caps the host memory it will hand out at about RAM - RAM/64 - 1.5 GiB, \
+            "The kernel caps the host memory it will hand out at about {rule}, \
              which on this host is about {kernel_ceiling_gib:.1} GiB, while the three-quarter \
              share this entry would otherwise name comes to {share_gib:.1} GiB. There is no \
              arithmetic here that works: any aperture worth setting would sit above that cap and \
@@ -889,7 +957,7 @@ fn no_recommendation_reason(ram_gib: f64) -> String {
         )
     } else {
         format!(
-            "The kernel caps the host memory it will hand out at about RAM - RAM/64 - 1.5 GiB, \
+            "The kernel caps the host memory it will hand out at about {rule}, \
              which on this host is about {kernel_ceiling_gib:.1} GiB. The share this entry would \
              name, {share_gib:.1} GiB, does fit under that -- but only by \
              {:.1} GiB, and the kernel recomputes the cap from whatever the BIOS carve-out and \
@@ -1197,11 +1265,18 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
     // then walks the user through setting one, asking for sudo and a reboot on
     // the way, would contradict its own summary.
     let (summary, commands, edits_grub) = match (recommended, e.system_ram_gib) {
-        // Guarded on `is_finite`: a reading that is not a measurement is not
-        // "a host too small to tune", and printing `NaN GiB of usable RAM`
-        // would be worse than the unknown-RAM plan below, which is what such a
-        // reading honestly deserves.
-        (None, Some(ram_gib)) if ram_gib.is_finite() => (
+        // Guarded on `is_finite` **and** on being strictly positive: a reading
+        // that is not a measurement is not "a host too small to tune", and
+        // printing `NaN GiB of usable RAM` would be worse than the unknown-RAM
+        // plan below, which is what such a reading honestly deserves. Zero and
+        // negative belong there for the same reason and were missed: they are
+        // not measurements either, and `no_recommendation_reason` ran on them
+        // and told a user their kernel caps host memory "at about -0.7 GiB".
+        // `detect_system_ram_gib` now refuses to report one, as its own Windows
+        // branch always has, but `Examination` is deserialized as well as
+        // probed -- a replayed or hand-written document still reaches here --
+        // so the guard is applied at both ends rather than at the probe only.
+        (None, Some(ram_gib)) if ram_gib.is_finite() && ram_gib > 0.0 => (
             format!(
                 // One decimal, not none. `{:.0}` rounds, so a board with 8 GiB
                 // fitted that reports 7.6 GiB usable after the firmware
@@ -2765,9 +2840,10 @@ mod tests {
     /// whose refusal prints `SVM mapping failed`.
     ///
     /// `amdgpu_amdkfd_gpuvm_init_mem_limits` caps host memory the KFD hands out
-    /// at `RAM - RAM/64 - 1.5 GiB`; this is the arithmetic that
-    /// [`RECOMMENDED_GTT_SHARE_OF_RAM`]'s doc comment claims, run over the RAM
-    /// sizes an APU actually ships with.
+    /// at `RAM - RAM/64 - 1.5 GiB` on every size here (its halving branch is
+    /// reached only below about 3.05 GiB, far under this entry's floor); this is
+    /// the arithmetic that [`RECOMMENDED_GTT_SHARE_OF_RAM`]'s doc comment
+    /// claims, run over the RAM sizes an APU actually ships with.
     #[test]
     fn the_recommended_pair_stays_under_the_kernels_own_memory_limit() {
         for ram_gib in [8.0, 16.0, 32.0, 64.0, 96.0, 128.0, 256.0] {
@@ -2876,6 +2952,132 @@ mod tests {
         }
     }
 
+    /// The printed ceiling must be the kernel's, on both of the kernel's
+    /// branches -- including the one a small APU is actually on.
+    ///
+    /// `amdgpu_amdkfd_gpuvm_init_mem_limits` halves `RAM - RAM/64` rather than
+    /// subtracting the 1.5 GiB reserve whenever subtracting it would leave
+    /// under 3 GiB. The check modelled only the subtraction, so a 2 GiB board
+    /// was told its kernel caps host memory at 0.5 GiB when the kernel in fact
+    /// allows about 1.0 -- in a sentence citing that kernel function by name.
+    ///
+    /// The expectations here are **literals worked out by hand from the C**,
+    /// not re-derived from the Rust: a test that recomputes the formula under
+    /// test passes for every formula.
+    ///   2 GiB:  2 - 2/64 = 1.96875, under 3, so halved -> 0.984375 -> "1.0"
+    ///   3 GiB:  3 - 3/64 = 2.953125, under 3, so halved -> 1.4765625 -> "1.5"
+    ///   4 GiB:  4 - 4/64 = 3.9375, over 3, so less 1.5  -> 2.4375 -> "2.4"
+    ///   7 GiB:  7 - 7/64 = 6.890625, over 3, so less 1.5 -> 5.390625 -> "5.4"
+    #[test]
+    fn the_printed_kernel_ceiling_takes_the_branch_the_kernel_takes() {
+        for (ram_gib, expected_gib) in [
+            (2.0_f64, 0.984_375_f64),
+            (3.0, 1.476_562_5),
+            (4.0, 2.437_5),
+            (7.0, 5.390_625),
+        ] {
+            assert!(
+                (kernel_host_memory_ceiling_gib(ram_gib) - expected_gib).abs() < 1e-9,
+                "{ram_gib} GiB: the kernel allows {expected_gib} GiB, not {}",
+                kernel_host_memory_ceiling_gib(ram_gib)
+            );
+        }
+
+        // The crossover is a property of the driver, not of this host list:
+        // `RAM - RAM/64 >= 3` is `RAM >= 3.047619...`, so these two sit either
+        // side of it and must come out on different branches.
+        assert!(
+            (kernel_host_memory_ceiling_gib(3.04) - 1.496_25).abs() < 1e-9,
+            "just under the crossover the kernel halves"
+        );
+        assert!(
+            (kernel_host_memory_ceiling_gib(3.06) - 1.512_187_5).abs() < 1e-9,
+            "just over it the kernel subtracts the 1.5 GiB reserve"
+        );
+
+        // And the user-facing sentence prints that figure, with the rule it
+        // came from, rather than quoting a rule the kernel did not use.
+        let mut e = apu_host();
+        e.system_ram_gib = Some(2.0);
+        e.dmesg_amdgpu_tail = vec![
+            "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                .to_owned(),
+        ];
+        let summary = check_25_apu_unified_memory(&e, "")
+            .fix
+            .expect("a matched finding carries a fix")
+            .summary;
+        assert!(
+            summary.contains("about 1.0 GiB"),
+            "a 2 GiB host's kernel ceiling is 1.0 GiB, not 0.5: {summary}"
+        );
+        assert!(
+            !summary.contains("about 0.5 GiB"),
+            "the flat RAM - RAM/64 - 1.5 figure must not be printed on the halving branch: \
+             {summary}"
+        );
+        assert!(
+            summary.contains("half of RAM - RAM/64"),
+            "the quoted rule has to be the branch the figure came from: {summary}"
+        );
+        assert!(
+            !summary.contains("at about RAM - RAM/64 - 1.5 GiB"),
+            "quoting the subtraction rule beside a halved figure makes the two disagree: \
+             {summary}"
+        );
+    }
+
+    /// A RAM reading of zero is not a reading, and must not be arithmetic'd
+    /// into a negative kernel ceiling.
+    ///
+    /// `detect_system_ram_gib`'s Linux branch parsed `MemTotal:` with no
+    /// `> 0.0` guard -- unlike its own Windows sibling, `bytes_text_to_gib` --
+    /// and the check's match arm admitted anything `is_finite`. A zero
+    /// therefore reached `no_recommendation_reason`, whose own doc comment
+    /// claimed it was only ever called with a positive reading, and the user
+    /// was told the kernel caps host memory "at about -1.5 GiB".
+    ///
+    /// The honest destination is the unknown-RAM plan, which tells them to
+    /// size the pair themselves off `free -g`.
+    #[test]
+    fn a_non_positive_ram_reading_gets_the_unknown_ram_plan_not_a_negative_ceiling() {
+        for ram_gib in [0.0_f64, -1.0, -4096.0] {
+            let mut e = apu_host();
+            e.system_ram_gib = Some(ram_gib);
+            e.dmesg_amdgpu_tail = vec![
+                "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                    .to_owned(),
+            ];
+            let fix = check_25_apu_unified_memory(&e, "")
+                .fix
+                .expect("a matched finding carries a fix");
+
+            assert!(
+                !fix.summary.contains("-0.") && !fix.summary.contains("-1."),
+                "{ram_gib}: no negative GiB figure may be printed: {}",
+                fix.summary
+            );
+            assert!(
+                !fix.summary.contains("of usable RAM"),
+                "{ram_gib}: a non-reading must not be quoted back as the RAM that was read: {}",
+                fix.summary
+            );
+            assert!(
+                fix.summary
+                    .contains("sized to the RAM the kernel reports as usable"),
+                "{ram_gib}: the honest plan is the unknown-RAM one: {}",
+                fix.summary
+            );
+            assert!(
+                fix.commands
+                    .iter()
+                    .any(|c| c.contains("Usable RAM could not be read here")),
+                "{ram_gib}: and its commands say so: {:?}",
+                fix.commands
+            );
+        }
+    }
+
     /// The two amdkfd SVM lines are different faults, and the log detector
     /// has to tell them apart the way the paste table already does.
     ///
@@ -2967,7 +3169,12 @@ mod tests {
                 None,
                 "{ram_gib} GiB is below the floor and must yield no pair"
             );
-            let kernel_limit_gib = ram_gib - ram_gib / 64.0 - 1.5;
+            // The driver's ceiling, taken from the shared model rather than
+            // from a flat copy of one of its two branches: at 2 GiB the kernel
+            // halves instead of subtracting, and a second copy here would have
+            // asserted the band claim against a formula the kernel does not
+            // use on that host.
+            let kernel_limit_gib = kernel_host_memory_ceiling_gib(ram_gib);
             assert!(
                 ram_gib * RECOMMENDED_GTT_SHARE_OF_RAM > kernel_limit_gib,
                 "{ram_gib} GiB: below the break-even the share must genuinely exceed the \
@@ -2988,7 +3195,7 @@ mod tests {
                 None,
                 "{ram_gib} GiB is below the floor and must yield no pair"
             );
-            let kernel_limit_gib = ram_gib - ram_gib / 64.0 - 1.5;
+            let kernel_limit_gib = kernel_host_memory_ceiling_gib(ram_gib);
             let share_gib = ram_gib * RECOMMENDED_GTT_SHARE_OF_RAM;
             let headroom = kernel_limit_gib - share_gib;
             assert!(
