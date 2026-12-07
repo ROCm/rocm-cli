@@ -4479,6 +4479,9 @@ jobs:
     /// #294), as the workflows name it.
     const SHARED_PREFLIGHT: &str = ".github/scripts/gpu-preflight.sh";
 
+    /// The host baseline the shared preflight runs first, as it names it.
+    const HOST_BASELINE: &str = ".github/scripts/host-baseline.sh";
+
     /// That script's source.
     fn shared_preflight_script() -> String {
         let p = repo_root().join(SHARED_PREFLIGHT);
@@ -5210,11 +5213,8 @@ exit "$rc"
         // way.
         if let Some(baseline) = baseline {
             std::fs::create_dir_all(dir.path().join(".github/scripts")).expect("baseline dir");
-            std::fs::write(
-                dir.path().join(".github/scripts/host-baseline.sh"),
-                baseline,
-            )
-            .expect("write host-baseline.sh");
+            std::fs::write(dir.path().join(HOST_BASELINE), baseline)
+                .expect("write host-baseline.sh");
         }
 
         let path = format!(
@@ -6246,7 +6246,7 @@ exit "$rc"
             eprintln!("skipping: no `timeout` on PATH (GNU coreutils)");
             return;
         }
-        let baseline_path = repo_root().join(".github/scripts/host-baseline.sh");
+        let baseline_path = repo_root().join(HOST_BASELINE);
         let baseline = std::fs::read_to_string(&baseline_path)
             .unwrap_or_else(|e| panic!("reading {}: {e}", baseline_path.display()));
         let fixture = smi_fixture(512 * MIB, 200 * MIB, Some((62 * GIB, GIB)));
@@ -6302,7 +6302,7 @@ exit "$rc"
             eprintln!("skipping: no `timeout` on PATH (GNU coreutils)");
             return;
         }
-        let baseline_path = repo_root().join(".github/scripts/host-baseline.sh");
+        let baseline_path = repo_root().join(HOST_BASELINE);
         let baseline = std::fs::read_to_string(&baseline_path)
             .unwrap_or_else(|e| panic!("reading {}: {e}", baseline_path.display()));
         let dir = tempfile::tempdir().expect("stub dir");
@@ -8979,9 +8979,11 @@ exit "$rc"
                 named.insert(c[1].to_owned());
             }
         }
+        // The names come from the consts the preflight tests read through,
+        // not from literals here: this file is scanned too, so a literal in
+        // this assertion would be found by the scan it is meant to check.
         assert!(
-            named.contains(".github/scripts/gpu-preflight.sh")
-                && named.contains(".github/scripts/host-baseline.sh"),
+            named.contains(SHARED_PREFLIGHT) && named.contains(HOST_BASELINE),
             "the scan must find the scripts the preflight contract tests read; found {named:?}"
         );
         let graph = crate::affected::load_graph().expect("read the workspace graph");
