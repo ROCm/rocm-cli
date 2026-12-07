@@ -473,7 +473,7 @@ Feature: Chat and endpoint detection
 
   # An endpoint can be reachable and able to answer chat without ever saying
   # which model it is running — an empty `/v1/models` listing is not the same
-  # failure as `chat-26`'s "no server running". The caption this first drives
+  # failure as `chat-27`'s "no server running". The caption this first drives
   # is the same one the unit test
   # `title_marks_the_placeholder_as_a_model_the_endpoint_never_named` builds
   # directly, so nothing held the real TUI to actually reaching it against an
