@@ -592,6 +592,110 @@ async fn managed_model_with_two_argument_sets(world: &mut E2eWorld) {
     world.register_mock_service_with(ServiceRecordOptions::default());
 }
 
+/// Model id the second local engine in chat-33 reports — distinct from
+/// `setup_managed_model`'s `"TestModel/E2E-1B"` so a renamed tab is
+/// unambiguous evidence of the switch, not a coincidence.
+const SWITCHED_LOCAL_ENGINE_MODEL: &str = "OtherEngine/E2E-2B";
+
+#[given("a different local engine is now available")]
+async fn different_local_engine_available(world: &mut E2eWorld) {
+    // Same shape as `setup_managed_model`'s plain path (`running_managed_model`):
+    // a mock on an OS-assigned port, registered as a managed service.
+    // `write_service_record_with` always writes the one file `e2e-mock.json`,
+    // so this *replaces* the first engine's record rather than adding a
+    // second one — which is exactly what makes `/detect`'s registry-first
+    // lookup (`detect_managed_chat` in `crates/rocm-dash-tui/src/app/chat.rs`)
+    // find THIS engine. Deliberately not a `MockServer::start_on_port` bind to
+    // a well-known port: that would make `/detect` reach its TCP-probe
+    // fallback instead, which risks colliding with whatever a real host
+    // already has listening on one of those (Lemonade's :13305, vLLM's
+    // :8000) — a registry-only switch exercises the same
+    // detect-and-rename behavior without that hazard.
+    let mock = MockServer::start(SWITCHED_LOCAL_ENGINE_MODEL).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(SWITCHED_LOCAL_ENGINE_MODEL.to_string());
+    world.mock = Some(mock);
+    world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Long enough that, even at the pty's ordinary 80-column geometry
+/// (`tui_driver.rs`'s default `COLS` — already the narrowest size this driver
+/// offers, so no resize is needed), `transcript_title`'s width budget
+/// (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`) cannot fit it, forcing the
+/// ellipsis branch instead of the full id.
+const OVERLONG_MODEL_NAME: &str =
+    "TestOrg/an-extremely-long-model-identifier-that-will-not-fit-the-chat-panel-title-row";
+
+#[given("a running managed model whose name is longer than the chat panel is wide")]
+async fn running_managed_model_with_long_name(world: &mut E2eWorld) {
+    // Same shape as `setup_managed_model`'s plain (no-metrics) path — see
+    // `running_managed_model` — with a model id chosen for its length.
+    let mock = MockServer::start(OVERLONG_MODEL_NAME).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(OVERLONG_MODEL_NAME.to_string());
+    world.mock = Some(mock);
+    world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Merge `{"dashboard": {"tui": {...}}}` into the scenario's isolated
+/// `config.json`, preserving whatever an earlier step (or
+/// `disable_lemonade_discovery_by_default`, called by `open_chat` itself)
+/// already wrote under `dashboard.daemon`. Mirrors `write_dashboard_config`'s
+/// read-merge-write shape, but for the `tui` subtree that helper does not
+/// touch (it asserts its update carries `dashboard.daemon` keys).
+fn write_dashboard_tui_config(world: &E2eWorld, chat_url: &str) {
+    let root = world.isolated_root.as_ref().expect("isolated root").path();
+    let dir = root.join("config");
+    std::fs::create_dir_all(&dir).expect("create config dir");
+    let path = dir.join("config.json");
+    let mut doc: serde_json::Map<String, serde_json::Value> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let dashboard = doc
+        .entry("dashboard".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !dashboard.is_object() {
+        *dashboard = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let tui = dashboard
+        .as_object_mut()
+        .expect("dashboard is an object")
+        .entry("tui".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !tui.is_object() {
+        *tui = serde_json::Value::Object(serde_json::Map::new());
+    }
+    tui.as_object_mut().expect("tui is an object").insert(
+        "chat_url".to_string(),
+        serde_json::Value::String(chat_url.to_string()),
+    );
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::Value::Object(doc)).expect("serialize config"),
+    )
+    .expect("write config");
+}
+
+#[given("a local endpoint that never reports which model it is serving")]
+async fn endpoint_with_hidden_model(world: &mut E2eWorld) {
+    let model = "Silent/E2E-Engine";
+    let mock = MockServer::start_reporting_no_model(model).await;
+    // Wired in through the configured `chat_url`, not `OPENAI_BASE_URL`: the
+    // pty driver (`tui_driver.rs`) deliberately strips that and every other
+    // provider-credential env var on every spawn, so these interactive
+    // journeys can never pick up a cloud backend by accident. No
+    // managed-service record is registered either, so startup resolves
+    // through the *configured*-endpoint path
+    // (`chat_runtime.rs`'s `StartupChatOutcome::Configured`), not local
+    // managed-service discovery — which is the precondition this scenario is
+    // actually about.
+    write_dashboard_tui_config(world, &mock.base_url());
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+}
+
 /// Re-point "e2e-mock"'s `supervisor_pid`/`engine_pid` at a disposable `sleep`
 /// child instead of this harness's own PID. `register_mock_service_with`
 /// always points those fields at the harness process, which is fine for a
@@ -1917,6 +2021,27 @@ async fn accept_local_endpoint(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("local endpoint consent did not appear: {e}"));
     tui.send("y")
         .unwrap_or_else(|e| panic!("failed to accept local endpoint: {e}"));
+}
+
+/// Mid-session re-detect-and-accept, through the `/detect` slash command
+/// (`crates/rocm-dash-tui/src/app/slash.rs`) — the only way to swap the local
+/// engine once chat is already accepted (the pre-accept gate's `d`/`y` keys no
+/// longer apply). Accepting consent already focused the input (see
+/// `send_managed_model_message`), so this types straight into it.
+#[when("the user detects and accepts a local engine")]
+async fn detect_and_accept_local_engine(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("/detect")
+        .unwrap_or_else(|e| panic!("failed to type /detect: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit /detect: {e}"));
+    tui.wait_for_screen("Detected a local engine:", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the local-engine detection offer never appeared: {e}"));
+    tui.send("/detect accept")
+        .unwrap_or_else(|e| panic!("failed to type /detect accept: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit /detect accept: {e}"));
 }
 
 #[when("the user sends a message to the managed model")]
@@ -3314,6 +3439,76 @@ async fn chat_names_the_answering_model(world: &mut E2eWorld) {
         .unwrap_or_else(|e| {
             panic!("the chat never named the model it is connected to ({title:?}): {e}")
         });
+}
+
+#[then("the chat names the newly connected model")]
+async fn chat_names_the_newly_connected_model(world: &mut E2eWorld) {
+    let model = world
+        .model_name
+        .clone()
+        .expect("the scenario's Given must record the newly detected model");
+    let tui = session(world);
+    // No gate to wait out here (chat was already accepted before the
+    // mid-session `/detect accept`), so the rendered title is the only place
+    // this model id appears — unlike `chat_names_the_answering_model`'s first
+    // accept, which also has the pre-accept gate's bare echo to get past.
+    let title = format!("{CHAT_TITLE_NAMING}{model}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never renamed itself to the newly connected model ({title:?}): {e}")
+        });
+}
+
+/// Copied from `crate::llm::DEFAULT_CHAT_MODEL` in
+/// `crates/rocm-dash-tui/src/llm.rs` because this crate does not depend on the
+/// TUI. Change them together.
+const UNRESOLVED_MODEL_PLACEHOLDER: &str = "local-model";
+
+/// Copied from `UNRESOLVED_MODEL_SUFFIX` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs`. Change them together.
+const UNRESOLVED_MODEL_SUFFIX: &str = " (endpoint reported no model)";
+
+#[then("the chat captions the connection as a model the endpoint never named")]
+async fn chat_captions_unresolved_model(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Same hazard as `chat_names_the_answering_model`: the pre-accept gate
+    // echoes the endpoint's own bare config first, so wait it out before
+    // reading the rendered title.
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    let title =
+        format!("{CHAT_TITLE_NAMING}{UNRESOLVED_MODEL_PLACEHOLDER}{UNRESOLVED_MODEL_SUFFIX}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never captioned the connection as unresolved ({title:?}): {e}")
+        });
+}
+
+#[then("the chat names a shortened form of the model, not its full name")]
+async fn chat_names_a_shortened_model(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    // Comfortably inside the cut `transcript_title`'s ellipsis branch keeps —
+    // see `OVERLONG_MODEL_NAME`'s own doc comment — so this does not depend on
+    // the exact column the cut lands on, only that it lands past this prefix.
+    let prefix = format!("{CHAT_TITLE_NAMING}{}", &OVERLONG_MODEL_NAME[..30]);
+    let frame = wait_for_frame(tui, "a shortened model title", move |screen| {
+        if screen.contains(&prefix) {
+            Vec::new()
+        } else {
+            vec![format!("{prefix:?}")]
+        }
+    })
+    .await;
+    assert!(
+        !frame.contains(OVERLONG_MODEL_NAME),
+        "the full model name must not reach the screen once the title shortens it: {frame:?}"
+    );
 }
 
 /// The sentence the Chat tab shows in place of a provider's context-overflow
