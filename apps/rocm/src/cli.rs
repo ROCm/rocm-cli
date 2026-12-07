@@ -916,6 +916,28 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// The `--gpu-memory-utilization` help says what `rocm serve` applies on a GPU
+    /// that shares system memory. A doc comment cannot be built from a constant,
+    /// so the figure in it is tied to the one the serve transform uses here.
+    #[test]
+    fn the_memory_flag_help_names_the_fraction_rocm_serve_applies() {
+        let command = Cli::command();
+        let serve = command
+            .find_subcommand("serve")
+            .expect("`rocm serve` is a subcommand");
+        let help = serve
+            .get_arguments()
+            .find(|arg| arg.get_id() == "gpu_memory_utilization")
+            .and_then(|arg| arg.get_long_help().or_else(|| arg.get_help()))
+            .expect("the flag has help")
+            .to_string();
+        let applied = format!(
+            "where {} is used",
+            rocm_core::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION
+        );
+        assert!(help.contains(&applied), "{help}");
+    }
+
     /// `cli_version_string` is `ROCM_CLI_VERSION`, the one string
     /// `format_cli_version` in `build.rs` embeds, clap's `-V`/`--version` is
     /// that same string, and `cli_version_number` leads it. This does not run

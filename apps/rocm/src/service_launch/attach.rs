@@ -16,6 +16,7 @@ use super::spawn::{ManagedSpawn, spawn_managed_engine_child};
 use super::start::render_endpoint_client_config;
 use crate::record_cli_audit_event;
 use crate::serve_port;
+use crate::serve_recipe::print_shared_memory_default_note;
 use crate::service_hints;
 use crate::services_text::{
     render_service_action_result, render_service_action_result_with_helper_note,
@@ -42,18 +43,6 @@ enum AttachOutcome {
     Stop,
     /// The engine process exited on its own while we were streaming its log.
     ServerExited,
-}
-
-/// The line the plain serve output prints about a memory reservation `rocm serve`
-/// chose, shared with `serve()`'s own plain path through
-/// [`crate::serve_recipe::shared_memory_default_note`].
-fn print_shared_memory_default_note(value: Option<f64>) {
-    if let Some(value) = value {
-        println!(
-            "  note: {}",
-            crate::serve_recipe::shared_memory_default_note(value)
-        );
-    }
 }
 
 /// Attached serve path for `--verbose`/`--foreground`: spawn the engine as a

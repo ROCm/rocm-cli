@@ -5,6 +5,21 @@
 use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The text of [`VLLM_SHARED_MEMORY_DEFAULT_CAVEAT`], as a macro so the static
+/// `fix-16` recipe rationale (`fix/catalog.rs`) can `concat!` the same literal
+/// into its own text: a `const` cannot be spliced into one, and a sentence typed
+/// twice drifts. Defined here, ahead of the modules that use it, because
+/// `macro_rules!` is textually scoped. The `0.3` is tied to
+/// [`VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION`] by
+/// `the_caveat_names_the_fraction_rocm_serve_applies`.
+macro_rules! shared_memory_default_caveat {
+    () => {
+        "On a GPU that shares system memory (an APU), `rocm serve` already reserves 0.3 unless \
+         you chose a value, so there the ~90% above does not apply: lower the reservation \
+         below 0.3, or free memory that other applications hold."
+    };
+}
+
 pub mod amd_smi;
 pub mod anthropic_endpoint;
 #[cfg(all(test, unix))]
@@ -573,12 +588,12 @@ pub fn vllm_oom_hint_without_launch_context() -> String {
 
 /// The sentence [`vllm_oom_hint_without_launch_context`] adds.
 ///
-/// Literal because the static `fix-16`/`fix-24` recipe text repeats its figure; a
-/// test in `fix/catalog.rs` ties that figure to
+/// Built from the `shared_memory_default_caveat!` literal, which `fix-16`'s
+/// rationale in `fix/catalog.rs` splices in too (`the_fix_16_rationale_carries_the_shared_caveat`
+/// holds them together); the `fix-24` text repeats only its figure, which
+/// `the_static_recipes_name_the_fraction_rocm_serve_applies` ties to
 /// [`VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION`].
-pub const VLLM_SHARED_MEMORY_DEFAULT_CAVEAT: &str = "On a GPU that shares system memory (an APU), \
-     `rocm serve` already starts vLLM at 0.3 unless you chose a value, so there the ~90% above \
-     does not apply: lower the reservation below 0.3, or free memory that other applications hold.";
+pub const VLLM_SHARED_MEMORY_DEFAULT_CAVEAT: &str = shared_memory_default_caveat!();
 
 pub fn sanitize_component(value: &str) -> String {
     value

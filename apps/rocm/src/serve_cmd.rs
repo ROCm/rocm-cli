@@ -81,8 +81,9 @@ use crate::serve_recipe::{
     ServeGenerationDefaults, engine_env_ignored_note, engine_recipe_enables_tool_choice,
     engine_recipe_with_extra_env, engine_recipe_with_generation_defaults,
     engine_recipe_with_gpu_memory_utilization_override, engine_recipe_with_tool_call_override,
-    launch_reservation, parse_gpu_memory_utilization, protocol_engine_recipe_hint,
-    render_serve_engine_recipe_lines, shared_memory_default_can_apply, shared_memory_default_note,
+    launch_reservation, parse_gpu_memory_utilization, print_shared_memory_default_note,
+    protocol_engine_recipe_hint, render_serve_engine_recipe_lines, shared_memory_default_can_apply,
+    shared_memory_default_note,
 };
 use crate::serve_summary;
 use crate::service_control::run_internal_sandbox_tool;
@@ -1092,9 +1093,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             print!("{}", serve_summary::render_summary(&summary));
         } else {
             spinner.clear();
-            if let Some(value) = report.shared_memory_default {
-                println!("  note: {}", shared_memory_default_note(value));
-            }
+            print_shared_memory_default_note(report.shared_memory_default);
             print_managed_launch_plain(&report, launched_key.as_deref());
         }
         return Ok(());

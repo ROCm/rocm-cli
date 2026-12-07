@@ -1446,3 +1446,38 @@ Feature: Model serving
     And the out-of-memory advice says rocm-cli had already limited the reservation to 0.3
     And the out-of-memory advice does not describe vLLM's own default reservation
     And the launched vLLM server was started with a 0.3 memory reservation
+
+  # `note:` on the outputs the interactive summary does not carry: serve-76 reads it
+  # off the summary, but a scripted or assistant-driven `rocm serve` prints the plain
+  # form and `--verbose`/`--foreground` the attached one, and both print it from the
+  # launch's own report (`print_shared_memory_default_note`). Piped stdout here, so
+  # no summary. The recorded recipe is read beside the output, so the note cannot
+  # name a reservation the launch was not given.
+  @id:serve-apu-default-note-on-the-plain-output @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-84 - A piped serve on an APU prints the note about the smaller memory reservation
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user serves the model with piped output against that engine
+    Then the serve output says vLLM was given a smaller memory reservation
+
+  # The attached half: `--verbose` spawns the managed child and streams its log, and
+  # the note is printed before the stream starts. The scripted engine
+  # (`ROCM_E2E_SCRIPTED_ENGINE`, see serve-67) stands in for vLLM, so the spawn is
+  # real and needs no GPU; it dies after startup, which ends the attach.
+  @id:serve-apu-default-note-on-the-attached-output @requires-no-gpu @requires-os:linux
+  Scenario: serve-85 - An attached serve on an APU prints the note about the smaller memory reservation
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And the scripted engine is armed to die shortly after startup
+    When the user serves the model on vLLM attached and the scripted engine crashes after startup
+    Then the serve output says vLLM was given a smaller memory reservation
+
+  # The attached output's other branch: `--verbose` on a model that already has a
+  # live server finds it under the launch lock and reuses it. The server was started
+  # by a current build with the default, so the output says so; serve-79 is the
+  # server started without it, for which no note is due.
+  @id:serve-apu-default-note-when-attaching-to-a-running-server @requires-no-gpu @requires-os:linux
+  Scenario: serve-86 - Attaching to a running server that was started with the APU default says so
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a live managed vLLM serve that was started with the APU memory default is already running
+    When the user attaches to that running serve with --verbose
+    Then the serve reports the model is already being served and notes the reservation it runs with

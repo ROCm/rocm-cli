@@ -2607,6 +2607,89 @@ async fn plant_live_managed_serve(world: &mut E2eWorld) {
     );
 }
 
+/// A live managed vLLM service that was started with the memory default, as
+/// `rocm serve` records it: the recipe a launch with nothing else chosen carries
+/// on an APU. Reuse compares that recorded recipe with the one the request
+/// produces, so this is the server a current build reuses and says so for.
+#[given(
+    "a live managed vLLM serve that was started with the APU memory default is already running"
+)]
+async fn plant_live_managed_serve_with_the_default(world: &mut E2eWorld) {
+    let recipe = rocm_engine_protocol::EngineRecipeHint {
+        contract_version: rocm_engine_protocol::ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
+        engine: "vllm".to_owned(),
+        required_flags: vec!["--gpu-memory-utilization".to_owned(), "0.3".to_owned()],
+        ..rocm_engine_protocol::EngineRecipeHint::default()
+    };
+    let recipe: &'static str = Box::leak(
+        serde_json::to_string(&recipe)
+            .expect("the recipe encodes")
+            .into_boxed_str(),
+    );
+    let root = world.isolated_root.as_ref().expect("no isolated root");
+    let services = root.path().join("data").join("services");
+    write_service_record_with(
+        &services,
+        LIVE_REUSE_MODEL,
+        65_534,
+        ServiceRecordOptions {
+            status: "starting",
+            startup_phase: Some("initializing"),
+            supervisor_pid: std::process::id(),
+            engine_pid: Some(std::process::id()),
+            engine_recipe_json: Some(recipe),
+            ..ServiceRecordOptions::default()
+        },
+    );
+}
+
+#[when("the user attaches to that running serve with --verbose")]
+async fn attach_to_the_running_serve(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            LIVE_REUSE_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-reuse",
+            "--verbose",
+        ],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then(
+    "the serve reports the model is already being served and notes the reservation it runs with"
+)]
+async fn assert_attached_reuse_notes_the_reservation(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "reusing a running server succeeds:\n{output}"
+    );
+    assert!(
+        output.contains("model already being served") && output.contains("service_id: e2e-mock"),
+        "the serve must report the running server it reused:\n{output}"
+    );
+    assert_eq!(
+        output.matches(SHARED_MEMORY_DEFAULT_NOTE_LINE).count(),
+        1,
+        "a server started with the default is reused and the output says so:\n{output}"
+    );
+    // The state the note describes: the reused server's own record, unchanged,
+    // holds that reservation.
+    assert_eq!(
+        recorded_memory_reservations(world),
+        vec!["0.3".to_owned()],
+        "the note names a reservation the reused server does not have"
+    );
+}
+
 /// Plant a live managed **Lemonade** service for a model the serve under test
 /// will not ask for.
 ///
@@ -4378,6 +4461,79 @@ async fn open_summary_against_answering_engine(world: &mut E2eWorld, extra: &[&s
 )]
 async fn open_summary_asking_for_a_reservation(world: &mut E2eWorld) {
     open_summary_against_answering_engine(world, &["--gpu-memory-utilization", "0.8"]).await;
+}
+
+/// The `note:` the default prints, as the plain and the attached outputs print it
+/// (`print_shared_memory_default_note`), whitespace as printed: these outputs are
+/// not wrapped by a terminal.
+const SHARED_MEMORY_DEFAULT_NOTE_LINE: &str = "note: this GPU shares system memory, where vLLM's default reservation (most of the device's memory) has crashed the engine at startup; reserving 0.3 instead (--gpu-memory-utilization 0.3).";
+
+#[when("the user serves the model with piped output against that engine")]
+async fn serve_piped_against_answering_engine(world: &mut E2eWorld) {
+    let port = world
+        .mock
+        .as_ref()
+        .expect("no mock engine was started")
+        .port()
+        .to_string();
+    // Not a terminal on stdout, so no interactive summary: the plain output.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            OOM_LAUNCH_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-memory-reservation",
+            "--port",
+            &port,
+        ],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[when("the user serves the model on vLLM attached and the scripted engine crashes after startup")]
+async fn serve_attached_on_vllm_with_scripted_engine(world: &mut E2eWorld) {
+    let port = scripted_engine_free_port();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            OOM_LAUNCH_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-attached-reservation",
+            "--port",
+            &port,
+            "--verbose",
+        ],
+    );
+    world.scripted_service_id = parse_service_id_from_output(&stdout);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the serve output says vLLM was given a smaller memory reservation")]
+async fn assert_serve_output_names_the_default(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert_scripted_hook_was_reached(&output);
+    assert_eq!(
+        output.matches(SHARED_MEMORY_DEFAULT_NOTE_LINE).count(),
+        1,
+        "the serve output must carry the default's note once:\n{output}"
+    );
+    // The note and the state it describes, together: the reservation the note
+    // names is the one the recorded launch has.
+    assert_eq!(
+        recorded_memory_reservations(world),
+        vec!["0.3".to_owned()],
+        "the note names a reservation the launch was not given"
+    );
 }
 
 /// The `--gpu-memory-utilization` values among the launched service's recorded

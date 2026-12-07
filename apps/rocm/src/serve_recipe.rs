@@ -370,6 +370,17 @@ pub(crate) fn engine_recipe_with_shared_memory_default(
     Some(hint)
 }
 
+/// Prints the `note:` line about a memory reservation `rocm serve` chose itself,
+/// when `shared_memory_default` (the launch report's) says it did. The one place
+/// the plain and the attached serve outputs print that line, so they cannot word
+/// or place it differently; the interactive summary adds the same text to its
+/// notes list instead.
+pub(crate) fn print_shared_memory_default_note(shared_memory_default: Option<f64>) {
+    if let Some(value) = shared_memory_default {
+        println!("  note: {}", shared_memory_default_note(value));
+    }
+}
+
 /// The reservation a launch ran with, read from the recipe it recorded
 /// ([`rocm_core::ManagedServiceRecord::engine_recipe_json`]): the fraction in its
 /// `required_flags`, whoever chose it, or vLLM's own default when there is none.

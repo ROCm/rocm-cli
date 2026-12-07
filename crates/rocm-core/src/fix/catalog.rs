@@ -621,7 +621,10 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-16-vllm-oom",
         title: "vLLM ran the GPU out of memory at startup",
-        rationale: "vLLM reserves a fixed fraction (~90%) of each GPU's TOTAL VRAM for its KV cache by default, regardless of the model size or how much is currently free. Two different faults surface the same OOM, and they need opposite responses. If the GPU is shared or already busy, that reservation collides with memory in use and lowering it (or moving to a less-busy GPU) is the fix. If the model genuinely does not fit in this GPU's VRAM, lowering the reservation only trades an earlier OOM for a later one -- use a smaller or quantized model instead (rocm-cli serves one model on a single GPU; it does not shard a model across GPUs). On a GPU that shares system memory `rocm serve` already reserves 0.3 when you chose no value, so there the ~90% above does not apply: lower the reservation below 0.3, or free memory that other applications hold.",
+        rationale: concat!(
+            "vLLM reserves a fixed fraction (~90%) of each GPU's TOTAL VRAM for its KV cache by default, regardless of the model size or how much is currently free. Two different faults surface the same OOM, and they need opposite responses. If the GPU is shared or already busy, that reservation collides with memory in use and lowering it (or moving to a less-busy GPU) is the fix. If the model genuinely does not fit in this GPU's VRAM, lowering the reservation only trades an earlier OOM for a later one -- use a smaller or quantized model instead (rocm-cli serves one model on a single GPU; it does not shard a model across GPUs). ",
+            shared_memory_default_caveat!()
+        ),
         commands: &[
             "# Case 1 -- shared/busy GPU (tenancy collision): lower the reservation,",
             "# or steer vLLM onto a less-busy device:",
@@ -1872,6 +1875,21 @@ mod tests {
             example, commanded,
             "the shared hint recommends `{FLAG} {example}` while `rocm fix fix-16-vllm-oom` \
              commands `{FLAG} {commanded}`; both can print in a single `rocm diagnose` report"
+        );
+    }
+
+    #[test]
+    fn the_fix_16_rationale_carries_the_shared_caveat() {
+        // The sentence is spliced in from the same literal the `diagnose` summary
+        // reads (`VLLM_SHARED_MEMORY_DEFAULT_CAVEAT`), so the two cannot word the
+        // same fact differently.
+        let recipe = find_recipe("fix-16-vllm-oom").expect("in the catalog");
+        assert!(
+            recipe
+                .rationale
+                .ends_with(crate::VLLM_SHARED_MEMORY_DEFAULT_CAVEAT),
+            "{}",
+            recipe.rationale
         );
     }
 
