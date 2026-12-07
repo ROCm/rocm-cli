@@ -617,7 +617,9 @@ Feature: Diagnosing failures and listing fixes
   # faking the read failing, so the abort this proves is a real one, not a
   # simulated one, and it never touches the real User PATH at all, so no
   # capture/restore is needed here. diagnose-69 and diagnose-70 hold fix-2 and
-  # fix-9 to the same rule.
+  # fix-9 to the same rule. The empty `PATH` denies PowerShell only: Rust's
+  # `Command` looks in System32 before `PATH`, so `setx.exe` is still found,
+  # while `powershell.exe`, in a System32 subdirectory, is not.
   @id:diagnose-fix-path-aborts-on-unreadable-user-path @requires-os:windows
   Scenario: diagnose-39 - A fix-6-path run that cannot read the real User PATH aborts instead of wiping it
     Given a Windows host with a HIP SDK install and no way to resolve PowerShell
@@ -1200,9 +1202,13 @@ Feature: Diagnosing failures and listing fixes
   # diagnose-40: a kernel topology naming a gfx1151 part and a DRM card
   # carrying both counters, so the scenario describes the same machine on every
   # lane rather than whatever GPU the runner has. Linux-gated because the
-  # simulation seam re-roots Linux paths only; the Windows source is covered by
-  # the unit tests in `host_gpu/unified_memory.rs`, which are the only coverage
-  # it can have: no CI lane runs a Windows APU.
+  # simulation seam re-roots Linux paths only. On Windows, the adapter choice
+  # and the implausible-reading rule are pure functions in
+  # `host_gpu/unified_memory.rs`, unit-tested on every platform. The Windows
+  # Strix Halo lane reaches the DXGI read through the `--model` scenarios, but
+  # their steps accept an unreadable pool, so no test checks the reading. The
+  # readings of a real APU are checked by hand in section 20 of
+  # docs/manual-testing.md.
   @id:diagnose-model-an-apu-is-measured-on-its-shared-pool @requires-os:linux
   Scenario: diagnose-81 - An integrated GPU is judged on the pool it allocates from, not its carve-out
     Given a machine whose only GPU shares system memory, with the pool it may use readable
@@ -1536,6 +1542,19 @@ Feature: Diagnosing failures and listing fixes
   # reporting 128 GiB, so the advice is sized against a machine the lane does
   # not have. @requires-os:linux because these are Linux kernel parameters;
   # the catalog scopes the entry to bare-metal Linux for the same reason.
+  #
+  # No APU runs this entry on real hardware: no CI lane and no development
+  # machine has one whose `gttsize` and `pages_limit` are set, so every check of
+  # it here is simulated, and the by-hand check on a Ryzen APU is section 25 of
+  # `docs/manual-testing.md`. The one outcome that stays unit-only is the
+  # consistent-but-small pair the entry deliberately does not score
+  # (`a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so` in
+  # `crates/rocm-core/src/diagnose/linux.rs`): it is a negative on a host shape
+  # no fixture here plants, since these hosts carry either 128 GiB or, in
+  # diagnose-101, no parameters at all.
+  #
+  # Run this cluster alone with
+  # `cargo xtask e2e -- -n 'diagnose-(9[89]|10[0128]) '`.
   @id:diagnose-apu-page-limit-caps-the-aperture @requires-os:linux
   Scenario: diagnose-98 - An integrated GPU whose page limit undercuts its aperture is told which one decides
     Given an integrated-GPU machine whose GTT aperture and TTM page limit disagree with each other
@@ -1621,6 +1640,9 @@ Feature: Diagnosing failures and listing fixes
   # shared offset. Three different figures therefore follow from three declared
   # sizes whether or not a header was fetched per file, which is exactly why the
   # connection count and not the figures is the proof a shortcut would break.
+  #
+  # Run the repository cluster alone with
+  # `cargo xtask e2e -- -n 'diagnose-(56|10[3-7]) '`.
   @id:diagnose-a-bare-repository-answers-for-every-quantization
   Scenario: diagnose-103 - A repository named without a quantization is answered for every quantization it publishes
     Given a Hugging Face repository publishing three quantizations and a multimodal projector

@@ -768,6 +768,24 @@ pub fn repository_fit_lines(fit: &RepositoryFit) -> Vec<String> {
     lines
 }
 
+/// The repository-level answer, driven here rather than through the hub.
+///
+/// What these cover: each quantization sized from its own file's length; a row
+/// the shared budget or the per-command cap never reached reported as not
+/// estimated **with its reason**, rather than left out or guessed at; the rows
+/// rendered smallest first with the label read off the file name (and a family
+/// name beginning with `Q` not mistaken for a quantization label); a repository
+/// whose only GGUFs are projectors; a listing that could not be read; a host
+/// none of the quantizations fits; and the guard that leaves every reference
+/// naming one file alone.
+///
+/// The hub-reading half -- which files are offered, projectors dropped, the
+/// shards of a split model collapsed to the first, one header per quantization
+/// and none for the projector, and the cap and the budget each stopping the
+/// requests, asserted on the stand-in server's own request log rather than on
+/// the wording -- belongs to `gguf_source.rs` and is tested there. So does
+/// `apps/rocm/tests/diagnose_model_sends_no_token.rs`, which is about what the
+/// hub reads carry rather than about this type.
 #[cfg(test)]
 mod tests {
     use super::*;

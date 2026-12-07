@@ -1092,7 +1092,7 @@ mod tests {
         assert!(
             scratch_problems.is_empty(),
             "test scratch paths under the checkout (tests make their scratch directories \
-             with rocm_core::test_scratch::TestRoot, outside it; see docs/testing.md, \
+             with rocm_core::test_scratch::TestRoot, outside it; see docs/testing/rust-tests.md, \
              \"Test scratch directories\"):\n{}",
             scratch_problems.join("\n")
         );

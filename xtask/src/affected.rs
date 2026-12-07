@@ -137,7 +137,7 @@ pub fn reverse_closure(
 /// `Selection::Empty`). Each also belongs in the `rust` path filter of
 /// `.github/actions/classify-changes/action.yml`, or the rust-gated jobs do not
 /// run at all for that edit, and in the "doc an xtask test reads" sentence in
-/// `docs/testing.md`. `every_cross_crate_read_is_in_the_rust_filter`
+/// `docs/testing/ci-test-selection.md`. `every_cross_crate_read_is_in_the_rust_filter`
 /// (workflow_contract.rs) checks this list against the filter, and
 /// `each_doc_an_xtask_test_reads_selects_the_whole_workspace` against that
 /// sentence and the selection. Without them the test that reads the file
@@ -148,7 +148,9 @@ pub fn reverse_closure(
 /// - `CONTRIBUTING.md`: carries the hawkeye and cargo-about pins that same
 ///   test reads.
 /// - `docs/ci-hardware-testing.md` and `tests/e2e-cucumber/README.md`: both
-///   read by `hardware_testing_docs_cover_all_self_hosted_platforms` (xtask).
+///   read by `hardware_testing_docs_cover_all_self_hosted_platforms` (xtask),
+///   and the README also by
+///   `ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios`.
 pub(crate) const XTASK_READ_DOCS: &[&str] = &[
     "MANIFEST.md",
     "CONTRIBUTING.md",
@@ -631,8 +633,9 @@ mod tests {
     fn select_e2e_cucumber_readme_forces_workspace() {
         // tests/e2e-cucumber/README.md is read by the same
         // hardware_testing_docs_cover_all_self_hosted_platforms test as
-        // docs/ci-hardware-testing.md above, for its lane lists; it must get
-        // the same treatment, not resolve to `Selection::Empty`.
+        // docs/ci-hardware-testing.md above, for its lane lists, and by
+        // ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios;
+        // it must get the same treatment, not resolve to `Selection::Empty`.
         let g = graph();
         assert_eq!(
             select(&["tests/e2e-cucumber/README.md".to_string()], &g),
@@ -915,7 +918,7 @@ mod tests {
         );
     }
 
-    /// Every doc in [`XTASK_READ_DOCS`] is the one `docs/testing.md` names as "a
+    /// Every doc in [`XTASK_READ_DOCS`] is the one `docs/testing/ci-test-selection.md` names as "a
     /// doc an xtask test reads", and an edit to it alone runs the whole
     /// workspace through [`select_with_readers`], so a doc dropped from the
     /// list (and left to `is_ignorable`) fails here.
@@ -924,9 +927,9 @@ mod tests {
         let testing = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
-                .join("docs/testing.md"),
+                .join("docs/testing/ci-test-selection.md"),
         )
-        .expect("read docs/testing.md");
+        .expect("read docs/testing/ci-test-selection.md");
         let marker = "a doc an xtask test reads \u{2014}";
         let start = testing.find(marker).expect("the sentence naming the docs") + marker.len();
         let sentence = &testing[start..start + testing[start..].find(')').expect("its end")];
@@ -934,7 +937,10 @@ mod tests {
         named.sort_unstable();
         let mut listed = XTASK_READ_DOCS.to_vec();
         listed.sort_unstable();
-        assert_eq!(listed, named, "XTASK_READ_DOCS against docs/testing.md");
+        assert_eq!(
+            listed, named,
+            "XTASK_READ_DOCS against docs/testing/ci-test-selection.md"
+        );
         for doc in named {
             assert_eq!(
                 select_with_readers(&[doc.to_string()], &graph()),
