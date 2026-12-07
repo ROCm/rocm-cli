@@ -3308,7 +3308,11 @@ sized to this machine's usable RAM (three quarters of it, rounded down to a
 whole GiB, with the page limit the MiB figure x 256), says it needs sudo and a
 reboot, and leaves the BIOS carve-out in the notes rather than among the
 commands. `rocm fix fix-25-apu-unified-memory` prints the plan and changes
-nothing.
+nothing. The evidence also says the pair was read off the boot command line and
+that `ttm.pages_limit` can be set live through
+`/sys/module/ttm/parameters/pages_limit`. Worth confirming on real hardware
+that the file exists and is writable, since that caveat is the reason the
+figures are not presented as the live configuration.
 
 "Usable" rather than "installed" is the figure to check it against: the pair is
 sized from `MemTotal`, which is what `free -g` totals and is already net of the

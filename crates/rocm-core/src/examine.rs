@@ -373,6 +373,15 @@ pub struct Examination {
     /// the whole point of carrying both: TTM hands out the pages the GTT
     /// aperture is made of, so a limit below `gttsize * 256` caps the aperture
     /// no matter what `gttsize` says.
+    ///
+    /// This is the **boot-time** figure, and unlike `gttsize` it can go stale.
+    /// `amdgpu.gttsize` is consumed once, when amdgpu sets the aperture up, so
+    /// the command line is the value in force; `ttm.pages_limit` is a writable
+    /// module parameter (`/sys/module/ttm/parameters/pages_limit`) that TTM
+    /// consults as it populates, so a root user can change the ceiling after
+    /// boot with nothing on the command line to record it. The reader is
+    /// `diagnose::linux::check_25_apu_unified_memory`, which says so in its
+    /// evidence rather than presenting the pair as the live configuration.
     #[serde(default)]
     pub ttm_pages_limit: Option<u64>,
     pub kfd: Option<Device>,

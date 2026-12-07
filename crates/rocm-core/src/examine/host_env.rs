@@ -1393,6 +1393,49 @@ mod tests {
         assert_eq!(examined.cpu_vendor, "amd");
     }
 
+    /// The three fields the APU unified-memory check reads are wired onto the
+    /// examination by `probe_os`, from a simulated host root.
+    ///
+    /// The parsers below are driven directly by their own unit tests, and the
+    /// catalog entry is driven from a hand-built `Examination` -- so between
+    /// them sat three one-line assignments that nothing executed. A field left
+    /// unassigned, or filled from the wrong parser, reads as "the host sets
+    /// neither parameter", which is a state the check has an answer for: it
+    /// would score and advise rather than fail. The os-release and CPU-model
+    /// probes beside this one are covered end to end for the same reason.
+    ///
+    /// All three come off the re-rooted `/proc`, so planted values no runner
+    /// has are what must come back: the runner's own `/proc/cmdline` carries
+    /// neither parameter, and its `MemTotal` is not this one.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn the_apu_memory_parameters_are_wired_onto_the_examination_by_probe_os() {
+        let examined = with_planted_host_root(
+            &[
+                (
+                    "proc/cmdline",
+                    "BOOT_IMAGE=/vmlinuz root=/dev/sda1 amdgpu.gttsize=4321 \
+                     ttm.pages_limit=1234567\n",
+                ),
+                // 134217728 kB is exactly 128 GiB, so the assertion is a
+                // literal rather than the parser's own arithmetic repeated.
+                (
+                    "proc/meminfo",
+                    "MemTotal:       134217728 kB\nMemFree:              1 kB\n",
+                ),
+            ],
+            || {
+                let mut examined = Examination::default();
+                probe_os(&mut examined);
+                examined
+            },
+        );
+
+        assert_eq!(examined.amdgpu_gttsize_mib, Some(4321));
+        assert_eq!(examined.ttm_pages_limit, Some(1_234_567));
+        assert_eq!(examined.system_ram_gib, Some(128.0));
+    }
+
     /// CPU-model pair, WSL: the summary reads the CPU and the examination does
     /// not. `probe_with_interpreter` returns from its WSL branch before
     /// `probe_cpu_linux`, so on every WSL host `cpu_model` is empty and

@@ -807,7 +807,13 @@ closing line names the first cause listed.
   carve-out and rounding that to "8" would contradict the 8 GiB floor named in
   the same sentence.
   `rocm examine --json` shows the values it read as `amdgpu_gttsize_mib`,
-  `ttm_pages_limit` and `system_ram_gib`. The same entry reports the kernel's
+  `ttm_pages_limit` and `system_ram_gib`. The two parameters come from
+  `/proc/cmdline`, the command line this kernel booted with: `amdgpu.gttsize`
+  is consumed once when the aperture is set up, so that is the value in force,
+  but `ttm.pages_limit` can also be written at any time through
+  `/sys/module/ttm/parameters/pages_limit`, and a change made there after boot
+  is not visible on the command line. The diagnosis says so beside the pair it
+  reports. The same entry reports the kernel's
   own `SVM mapping failed, exceeds resident system memory limit` line when it
   is in the recent kernel log; only a bounded window of that log is read, so
   its absence is reported as "not in the log that was read", never as "this

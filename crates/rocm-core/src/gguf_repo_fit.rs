@@ -166,7 +166,14 @@ impl RepositoryFit {
     }
 
     /// How many had their GGUF header fetched and parsed, whether or not a size
-    /// came out of it.
+    /// came out of it -- except a header read against a file whose length the
+    /// hub never reported. That row lands in
+    /// [`NotEstimatedReason::HeaderUnreadable`], which [`Self::unreadable`]
+    /// counts, and so is missing from this one. The pairing cannot arise
+    /// through `probe_quantizations`, whose `Read` outcome always carries a
+    /// length; it is representable only to a caller building a [`QuantProbe`]
+    /// by hand, as the e2e hub fixtures do, and the match arm that maps it
+    /// says so.
     ///
     /// Apart from [`Self::estimated`], which counts rows that reached figures.
     /// A header can be read and still yield none -- one shard of a split model

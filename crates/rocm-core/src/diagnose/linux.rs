@@ -1247,6 +1247,37 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
         }
     }
 
+    // What the two figures above are, and what they are not. Both come from
+    // `/proc/cmdline`, which is the command line the running kernel was booted
+    // with -- so they are the boot-time request, not necessarily what is being
+    // enforced right now.
+    //
+    // The two differ in how far that can drift. `amdgpu.gttsize` is consumed
+    // once, when amdgpu sets the aperture up at probe time, so the cmdline
+    // value is the value in force. `ttm.pages_limit` is a writable module
+    // parameter (`/sys/module/ttm/parameters/pages_limit`) that TTM consults
+    // on each populate, so a root user who writes a different number there
+    // after boot changes the ceiling immediately and nothing on the command
+    // line records it. That can read either way: a host whose cmdline pair
+    // disagrees may have been corrected live, and a host whose cmdline pair
+    // agrees may have been narrowed live.
+    //
+    // Disclosed rather than worked around. The remedy this entry recommends is
+    // a GRUB edit plus a reboot, which is the path `/proc/cmdline` does
+    // reflect, and reading the sysfs file would need the examination to carry
+    // a second source for one of the two parameters -- so the honest fix is to
+    // say which reading this is, in the same place the entry already discloses
+    // the discrete-card ambiguity and the kernel-log scan window.
+    if pages_limit.is_some() {
+        evidence.push(
+            "these figures are read from /proc/cmdline, the command line this kernel booted \
+             with: ttm.pages_limit can also be set live through \
+             /sys/module/ttm/parameters/pages_limit, and a change made there after boot is not \
+             visible here"
+                .to_owned(),
+        );
+    }
+
     // The two bare parameter-name keywords are scored only once the paste has
     // named a refused reservation; see `apu_unified_memory_anchor_pattern`.
     // Dropping them from 25 to 20 covered only the consistent-pair host, whose
@@ -1287,35 +1318,53 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
         // branch always has, but `Examination` is deserialized as well as
         // probed -- a replayed or hand-written document still reaches here --
         // so the guard is applied at both ends rather than at the probe only.
-        (None, Some(ram_gib)) if ram_gib.is_finite() && ram_gib > 0.0 => (
-            format!(
-                // One decimal, not none. `{:.0}` rounds, so a board with 8 GiB
-                // fitted that reports 7.6 GiB usable after the firmware
-                // carve-out was told it "reports only 8 GiB" -- a figure that
-                // is both wrong and, read against the 8 GiB floor named in the
-                // same breath, self-contradictory.
-                "This host reports only {ram_gib:.1} GiB of usable RAM, and no amdgpu.gttsize is \
+        //
+        // Bounded above as well, and for the same reason the lower bound
+        // exists. `recommended_limits` returns `None` for two different
+        // reasons: the host is below the floor, or its `checked_mul` chain
+        // overflowed because the reading was astronomical (an `f64` large
+        // enough that the `as u64` cast saturates). `None` cannot tell them
+        // apart, so without this bound an absurd reading reached
+        // `no_recommendation_reason`, whose own doc says it is called only
+        // below the floor, and the user was told their enormous machine is too
+        // small -- the mirror image of the negative-RAM defect above, missed
+        // when that one was fixed. Matching the documented precondition
+        // exactly sends it to the unknown-RAM plan instead, which is what a
+        // reading that is not a measurement deserves.
+        (None, Some(ram_gib))
+            if ram_gib.is_finite() && ram_gib > 0.0 && ram_gib < MIN_RAM_GIB_FOR_RECOMMENDATION =>
+        {
+            (
+                format!(
+                    // One decimal, not none. `{:.0}` rounds, so a board with 8 GiB
+                    // fitted that reports 7.6 GiB usable after the firmware
+                    // carve-out was told it "reports only 8 GiB" -- a figure that
+                    // is both wrong and, read against the 8 GiB floor named in the
+                    // same breath, self-contradictory.
+                    "This host reports only {ram_gib:.1} GiB of usable RAM, and no amdgpu.gttsize is \
                  recommended for it. {}. Raising the aperture is \
                  therefore not the fix here: run a smaller or more heavily quantised model, or \
                  use a machine with more memory. The figure above is what the kernel reports as \
                  usable, which is already net of the BIOS carve-out, so lowering the carve-out \
                  in firmware gives some of it back.",
-                // Which of the two reasons applies is a property of the host,
-                // not of the floor: the forced-arithmetic reason is only true
-                // below the break-even, and claiming it across the whole band
-                // under the floor misstates why a 7 GiB host is declined.
-                no_recommendation_reason(ram_gib),
-            ),
-            vec![
-                "# Inspect the current cmdline:".to_owned(),
-                "cat /proc/cmdline".to_owned(),
-                "# Confirm the memory this host actually has to hand out:".to_owned(),
-                "free -g".to_owned(),
-                "# No amdgpu.gttsize or ttm.pages_limit figure is recommended on this".to_owned(),
-                "# host, so there is nothing to edit here. See the summary.".to_owned(),
-            ],
-            false,
-        ),
+                    // Which of the two reasons applies is a property of the host,
+                    // not of the floor: the forced-arithmetic reason is only true
+                    // below the break-even, and claiming it across the whole band
+                    // under the floor misstates why a 7 GiB host is declined.
+                    no_recommendation_reason(ram_gib),
+                ),
+                vec![
+                    "# Inspect the current cmdline:".to_owned(),
+                    "cat /proc/cmdline".to_owned(),
+                    "# Confirm the memory this host actually has to hand out:".to_owned(),
+                    "free -g".to_owned(),
+                    "# No amdgpu.gttsize or ttm.pages_limit figure is recommended on this"
+                        .to_owned(),
+                    "# host, so there is nothing to edit here. See the summary.".to_owned(),
+                ],
+                false,
+            )
+        }
         (recommended, _) => {
             let mut commands = vec![
                 "# Inspect the current cmdline:".to_owned(),
@@ -3087,6 +3136,135 @@ mod tests {
                 fix.commands
             );
         }
+    }
+
+    /// A RAM reading too large to size is not a reading either, and must not
+    /// be answered with "this host is too small".
+    ///
+    /// The mirror image of the zero/negative defect above, and missed when
+    /// that one was fixed. `recommended_limits` answers `None` for two
+    /// unrelated reasons -- below the floor, or a `checked_mul` that overflowed
+    /// because `(ram_gib * share).floor() as u64` saturated -- and the match
+    /// arm could not tell them apart, so an absurd reading was handed to
+    /// `no_recommendation_reason`, whose own doc says it is called only below
+    /// the floor. The user of a machine reporting more memory than exists was
+    /// told it has too little.
+    ///
+    /// The destination is the same unknown-RAM plan: a figure that cannot be
+    /// arithmetic'd is not a measurement, whichever end it fails at.
+    #[test]
+    fn a_ram_reading_too_large_to_size_gets_the_unknown_ram_plan_not_the_too_small_one() {
+        for ram_gib in [f64::MAX, 1.0e18, 1.0e30] {
+            assert_eq!(
+                recommended_limits(ram_gib),
+                None,
+                "{ram_gib} GiB overflows the sizing arithmetic, so there is no pair"
+            );
+
+            let mut e = apu_host();
+            e.system_ram_gib = Some(ram_gib);
+            e.dmesg_amdgpu_tail = vec![
+                "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                    .to_owned(),
+            ];
+            let fix = check_25_apu_unified_memory(&e, "")
+                .fix
+                .expect("a matched finding carries a fix");
+
+            assert!(
+                !fix.summary.contains("of usable RAM"),
+                "{ram_gib}: a reading the arithmetic cannot use must not be quoted back as the \
+                 RAM that was read: {}",
+                fix.summary
+            );
+            assert!(
+                !fix.summary
+                    .contains("no amdgpu.gttsize is recommended for it"),
+                "{ram_gib}: this host is not too small, so it must not be told it is: {}",
+                fix.summary
+            );
+            assert!(
+                fix.summary
+                    .contains("sized to the RAM the kernel reports as usable"),
+                "{ram_gib}: the honest plan is the unknown-RAM one: {}",
+                fix.summary
+            );
+            assert!(
+                fix.commands
+                    .iter()
+                    .any(|c| c.contains("Usable RAM could not be read here")),
+                "{ram_gib}: and its commands say so: {:?}",
+                fix.commands
+            );
+        }
+    }
+
+    /// The evidence says which reading the two parameters are, because one of
+    /// them can be changed after boot without the command line showing it.
+    ///
+    /// `/proc/cmdline` is the boot-time request. `amdgpu.gttsize` is consumed
+    /// once at probe, so for it the command line is the live value; but
+    /// `ttm.pages_limit` is a writable module parameter that TTM consults as it
+    /// populates, so a root user can narrow or widen the real ceiling through
+    /// `/sys/module/ttm/parameters/pages_limit` and leave the cmdline pair
+    /// saying something else. The entry cannot see that, and so says so --
+    /// beside the discrete-card ambiguity and the kernel-log scan window it
+    /// already discloses.
+    ///
+    /// Only where a page limit was actually read: a host that sets neither
+    /// parameter has no such reading to qualify, and the sentence would be
+    /// noise on the commonest APU there is.
+    #[test]
+    fn the_evidence_says_the_page_limit_is_the_boot_time_reading() {
+        const LIVE_PATH: &str = "/sys/module/ttm/parameters/pages_limit";
+
+        let mut inconsistent = apu_host();
+        inconsistent.amdgpu_gttsize_mib = Some(98_304);
+        inconsistent.ttm_pages_limit = Some(8_388_608);
+        let evidence = check_25_apu_unified_memory(&inconsistent, "")
+            .evidence
+            .join("\n");
+        assert!(
+            evidence.contains(LIVE_PATH) && evidence.contains("/proc/cmdline"),
+            "a page limit that was read has to be labelled as the boot-time one, and the live \
+             override named: {evidence}"
+        );
+
+        // The page limit alone, with no gttsize beside it: still a reading
+        // that can have been overridden, so still qualified.
+        let mut pages_only = apu_host();
+        pages_only.ttm_pages_limit = Some(8_388_608);
+        let pages_only_evidence = check_25_apu_unified_memory(&pages_only, "")
+            .evidence
+            .join("\n");
+        assert!(
+            pages_only_evidence.contains(LIVE_PATH),
+            "the single-parameter arm reads the same figure and needs the same caveat: \
+             {pages_only_evidence}"
+        );
+
+        // Neither parameter set: nothing was read off the command line that a
+        // sysfs write could contradict.
+        let untouched = check_25_apu_unified_memory(&apu_host(), "")
+            .evidence
+            .join("\n");
+        assert!(
+            !untouched.contains(LIVE_PATH),
+            "with no page limit read there is nothing to qualify: {untouched}"
+        );
+
+        // And a gttsize on its own does not drag the caveat in: that parameter
+        // really is consumed once, so the command line is its live value.
+        let mut gttsize_only = apu_host();
+        gttsize_only.amdgpu_gttsize_mib = Some(98_304);
+        let gttsize_only_evidence = check_25_apu_unified_memory(&gttsize_only, "")
+            .evidence
+            .join("\n");
+        assert!(
+            !gttsize_only_evidence.contains(LIVE_PATH),
+            "amdgpu.gttsize is consumed at probe time and is not live-overridable, so the \
+             caveat must not be attached to it: {gttsize_only_evidence}"
+        );
     }
 
     /// The two amdkfd SVM lines are different faults, and the log detector

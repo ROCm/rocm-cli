@@ -238,8 +238,8 @@ pub(super) const KEYWORDS_IOMMU_HANG: KeywordTable = &[
 /// What an exhausted unified-memory pool leaves in a paste, for
 /// [`check_25_apu_unified_memory`](super::linux::check_25_apu_unified_memory).
 ///
-/// The first entry is the amdkfd driver's own line
-/// (`crate::examine::SVM_MAPPING_FAILED`), which clears
+/// The amdkfd driver's own line (`crate::examine::SVM_MAPPING_FAILED`) is the
+/// third entry, behind the two parameter names, and it clears
 /// [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH) alone because nothing
 /// else in the kernel prints it: it comes from one `pr_info` in
 /// `drivers/gpu/drm/amd/amdkfd/kfd_svm.c`'s `svm_range_new`, on the one path
