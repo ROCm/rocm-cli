@@ -319,7 +319,8 @@ fn plant_download_scenery(sandbox: &Path) -> AppPaths {
 }
 
 /// Paths the dry-run text says it would remove (`  - <kind>: <path>` lines in
-/// the would-be-removed block). Parsed from the rendered output the user reads.
+/// the would-be-removed block, less the ` (<size>)` the review prints after a
+/// measured path). Parsed from the rendered output the user reads.
 fn listed_in_render(rendered: &str) -> BTreeSet<PathBuf> {
     let mut listed = BTreeSet::new();
     let mut in_block = false;
@@ -860,6 +861,19 @@ fn uninstall_case(
             missed.is_empty(),
             "planned but survived: {:?}",
             describe(&missed)
+        );
+        // The review says removal is permanent, "nothing is moved to a trash,
+        // and rocm keeps no copy". That holds only if removing leaves nothing
+        // new behind in the sandbox, whose home folder is where a trash would be.
+        let appeared: Vec<String> = after
+            .iter()
+            .filter(|(id, _)| !before.contains_key(id))
+            .map(|(_, entry)| entry.path.display().to_string())
+            .collect();
+        prop_assert!(
+            appeared.is_empty(),
+            "removal left new entries behind (a copy, or a trash?): {:?}",
+            appeared
         );
 
         // Every shared cache is mentioned exactly once, and the review warns

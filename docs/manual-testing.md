@@ -2441,17 +2441,18 @@ Expected result:
   and the SDK-overwrite prompt, so the same answers are read the same way there;
   the status above is not yet applied to the SDK-overwrite prompt, because its
   decline returns a plan result from `rocm install sdk` rather than an error, so
-  that command still ends with 0 after a no.
+  that command still ends with 0 after a no (the `SdkInstallApproval::PromptOverwrite`
+  arms in [therock.rs](../apps/rocm/src/therock.rs)).
 
   Before the question, the review lists each folder with its size, for example
   `config: <path> (12.3 GiB)`, and says that removal is permanent. The size
   should be close to `du -sl --apparent-size` of the same folder: `-l` counts a
   hard-linked file once per name, as the review does (the managed `uv` cache
   hard-links packages into environments, so without `-l` `du` reads lower). `du`
-  also counts the folders themselves, so a few MiB of difference on a large tree
-  is expected. On the default layout the cache folder sits inside `~/.rocm` and
-  its line says it is already counted in the config entry. With `--yes` there is
-  no size at all.
+  can also count the folders themselves, so a small difference is expected. On
+  the default layout the cache folder sits inside `~/.rocm` and its line says it
+  is already counted in the config entry. A `--yes` run (without `--dry-run`)
+  shows no size at all.
 
   On a large install, several GiB spread over many files, a spinner shows on
   stderr while it measures. Check both sides of it: at a terminal,

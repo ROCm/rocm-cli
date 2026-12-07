@@ -1046,11 +1046,17 @@ fn approved(action: &str, yes: bool) -> Result<bool> {
 }
 
 /// [`approved`], ending a "no" with a line saying nothing was removed and the
-/// declined status, as `rocm uninstall` and `rocm runtimes uninstall` end one.
-/// Both removal commands go through here, so neither can end a decline
-/// differently from the other.
+/// declined status, the status `rocm uninstall` and `rocm runtimes uninstall`
+/// end theirs with. The two `rocm storage` removal verbs go through here, so
+/// neither can end a decline differently from the other.
 fn confirm_removal(action: &str, yes: bool) -> Result<()> {
-    if approved(action, yes)? {
+    end_unless_approved(approved(action, yes)?)
+}
+
+/// What a removal verb does with the answer: carry on when it was yes, otherwise
+/// say nothing was removed and end with the declined status.
+fn end_unless_approved(approved: bool) -> Result<()> {
+    if approved {
         return Ok(());
     }
     println!("nothing was removed");
@@ -1058,34 +1064,43 @@ fn confirm_removal(action: &str, yes: bool) -> Result<()> {
 }
 
 pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
-    let paths = AppPaths::discover()?;
+    storage_at(&AppPaths::discover()?, command, confirm_removal)
+}
+
+/// [`storage`] on `paths`, asking for confirmation through `confirm` (the action
+/// and whether `--yes` was given), so a test can answer without a terminal.
+fn storage_at(
+    paths: &AppPaths,
+    command: Option<StorageCommand>,
+    confirm: impl Fn(&str, bool) -> Result<()>,
+) -> Result<()> {
     // Deliberately not `unwrap_or_default()`. `load` already returns the
     // default for an absent file; an *unparseable* file returns an error, and
     // defaulting it away would silently drop the active, previous and default
     // runtime — every force-keep at once — on the one command here that
     // deletes. Failing loudly is the only safe reading of a corrupt config.
-    let mut config = RocmCliConfig::load(&paths)?;
+    let mut config = RocmCliConfig::load(paths)?;
 
     match command.unwrap_or(StorageCommand::Report { json: false }) {
         StorageCommand::Report { json } => {
-            let report = build_report(&paths, &config)?;
+            let report = build_report(paths, &config)?;
             print_json_or_text(json, &report)?;
         }
         StorageCommand::RemoveOldInstalls { keep, dry_run, yes } => {
-            let plan = build_prune_plan(&paths, &config, keep)?;
+            let plan = build_prune_plan(paths, &config, keep)?;
             print!("{}", render_prune_plan(&plan, keep, dry_run));
             if plan.remove.is_empty() || dry_run {
                 return Ok(());
             }
-            confirm_removal("removing old ROCm installs", yes)?;
+            confirm("removing old ROCm installs", yes)?;
             for entry in &plan.remove {
                 // The plan was built before the confirmation prompt blocked on
                 // stdin, so a runtime could have been activated in another
                 // terminal meanwhile. Re-check the holds against config as it
                 // is now, immediately before deleting. (The ownership guard is
                 // already re-checked inside `uninstall_runtime`.)
-                let manifests = therock::load_runtime_manifests(&paths)?;
-                let marker = read_active_runtime_marker(&paths);
+                let manifests = therock::load_runtime_manifests(paths)?;
+                let marker = read_active_runtime_marker(paths);
                 let inputs = RetentionInputs::from_config(&config, marker.as_ref());
                 let default_key = resolved_default_runtime_key(&manifests, &inputs);
                 if let Some(manifest) = manifests
@@ -1105,7 +1120,7 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                 // that folded them together would delete a different runtime
                 // than the one the user just confirmed.
                 let result =
-                    crate::runtimes_cmd::uninstall_runtime(&paths, &mut config, &entry.runtime_key)
+                    crate::runtimes_cmd::uninstall_runtime(paths, &mut config, &entry.runtime_key)
                         .with_context(|| format!("failed to remove {}", entry.runtime_key))?;
                 // `uninstall_runtime` re-evaluates ownership itself and can
                 // decline to delete the folder while still clearing the
@@ -1137,7 +1152,7 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                     );
                 }
                 crate::record_cli_audit_event(
-                    &paths,
+                    paths,
                     "runtime",
                     "storage_remove_old_installs",
                     "info",
@@ -1153,19 +1168,19 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
             println!("old ROCm installs removed");
         }
         StorageCommand::RemoveDownloads { dry_run, yes } => {
-            let plan = build_downloads_plan(&paths);
+            let plan = build_downloads_plan(paths);
             print!("{}", render_downloads_plan(&plan, dry_run));
             if plan.actions.is_empty() || dry_run {
                 return Ok(());
             }
-            confirm_removal("removing downloaded files", yes)?;
+            confirm("removing downloaded files", yes)?;
             for entry in &plan.actions {
                 remove_path(&entry.path)
                     .with_context(|| format!("failed to remove {}", entry.path.display()))?;
             }
             println!("{} downloaded file(s) removed", plan.actions.len());
             crate::record_cli_audit_event(
-                &paths,
+                paths,
                 "runtime",
                 "storage_remove_downloads",
                 "info",
@@ -1689,6 +1704,69 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
         Ok(())
+    }
+
+    /// A "no" ends both removal verbs as declined, with nothing removed: each
+    /// verb must carry the confirmation's answer out as its own result, which a
+    /// call site that ignored it (and returned success) would not. The answer is
+    /// given by the injected `confirm`, built from the same function the
+    /// command's real confirmation ends with.
+    #[test]
+    fn a_declined_confirmation_ends_both_removal_verbs_as_declined() -> Result<()> {
+        let (root, paths) = test_paths("decline-removals");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        let newer = install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let download = paths.cache_dir.join("therock").join("sdk.tar.gz");
+        std::fs::create_dir_all(download.parent().expect("a download has a parent"))?;
+        std::fs::write(&download, b"tarball")?;
+        let decline = |_: &str, _: bool| end_unless_approved(false);
+        let declined = |result: Result<()>| {
+            let mut stderr = Vec::new();
+            let code = crate::exit_code_reporting_to(result, &mut stderr);
+            (code, stderr)
+        };
+
+        let (old_installs, old_stderr) = declined(storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: false,
+            }),
+            decline,
+        ));
+        let (downloads, downloads_stderr) = declined(storage_at(
+            &paths,
+            Some(StorageCommand::RemoveDownloads {
+                dry_run: false,
+                yes: false,
+            }),
+            decline,
+        ));
+        let installs_left = newer.install_root.is_dir() && old.install_root.is_dir();
+        let download_left = download.is_file();
+        let _ = std::fs::remove_dir_all(root);
+
+        assert_eq!(old_installs, std::process::ExitCode::from(5));
+        assert_eq!(downloads, std::process::ExitCode::from(5));
+        assert!(
+            old_stderr.is_empty() && downloads_stderr.is_empty(),
+            "a decline prints no error"
+        );
+        assert!(installs_left, "a declined removal deleted an install");
+        assert!(download_left, "a declined removal deleted a download");
+        Ok(())
+    }
+
+    #[test]
+    fn the_answer_to_a_removal_question_is_carried_out_as_its_result() {
+        assert!(end_unless_approved(true).is_ok());
+        let error = end_unless_approved(false).expect_err("a no must end the command");
+        let mut stderr = Vec::new();
+        assert_eq!(
+            crate::exit_code_reporting_to(Err(error), &mut stderr),
+            std::process::ExitCode::from(5)
+        );
     }
 
     #[test]

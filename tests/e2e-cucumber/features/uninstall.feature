@@ -167,6 +167,11 @@ Feature: Uninstall
   # pseudo-terminal. An answer that is neither yes nor no used to be declined with
   # no sign it was not understood, and ending the input (Ctrl-D) left the
   # cancellation on the prompt line because no newline had been echoed.
+  # A no also ends the command with the declined status (exit 5, the code `rocm fix`
+  # publishes as `declined`), which each of these asserts beside the state it leaves.
+  # `rocm runtimes uninstall` and `rocm storage remove-downloads` end a no the same way
+  # (runtime-lifecycle-37, storage-02). The SDK-overwrite prompt does not yet: its decline
+  # returns a plan result from `rocm install sdk`, so no scenario asserts a status for it.
   @id:uninstall-unrecognized-answer-is-declined-and-said-so @requires-os:linux
   Scenario: uninstall-13 - An answer that is neither yes nor no is declined, and the user is told so
     Given the config folder holds the user's files
@@ -394,17 +399,27 @@ Feature: Uninstall
 
   # The question is only answerable if the review shows what is being decided
   # on. The size is the apparent size of the files below each listed folder
-  # (`measure_path`, the walk `rocm storage` uses). One round figure, not the
-  # whole tree's exact byte count, so nothing else in the folder moves it.
+  # (`measure_path` in `disk_usage.rs`, the walk `rocm storage` also uses). One
+  # round figure, not the whole tree's exact byte count, so nothing else in the
+  # folder moves it. The progress spinner shown while sizes are measured goes to
+  # stderr and is cleared before the review prints, and on the trees a scenario
+  # plants the walk ends in milliseconds, so no scenario can catch it on screen:
+  # its lifecycle is unit-tested in `uninstall_plan.rs`
+  # (`progress_spans_the_walk_and_is_gone_before_the_sizes_return`) and the
+  # spinner itself in `cli_progress.rs`.
+  # Linux only like the rest of this file: the size is platform-neutral code,
+  # but nothing here has been run on Windows, so the claim is not made there.
   @id:uninstall-review-shows-what-each-entry-holds @requires-os:linux
   Scenario: uninstall-29 - The review shows how much space an entry holds
     Given the config folder holds a file of two mebibytes
     When the user previews an uninstall
     Then the review shows the config folder holds 2.0 MiB
 
-  # The sentence is only true because removal deletes: `remove_path` unlinks or
-  # removes recursively and nothing is moved to a trash. The terminal is the
-  # only place a question follows, so this is where the order is checked.
+  # The sentence is only true because removal deletes and keeps no copy, which
+  # the property test `uninstall_removes_exactly_what_the_review_lists`
+  # (`apps/rocm/src/deletion_properties.rs`) proves against a real sandbox; this
+  # scenario answers no, so it pins only the text and its order. The terminal is
+  # the only place a question follows, so this is where the order is checked.
   @id:uninstall-review-says-removal-is-permanent @requires-os:linux
   Scenario: uninstall-30 - The user is told removal cannot be undone before being asked
     Given the config folder holds the user's files

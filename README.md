@@ -2793,7 +2793,8 @@ folder could not be read, and `size unknown` means none of it could. A folder
 inside another listed folder, such as the cache folder inside `~/.rocm`, says so
 instead of repeating a size that is already counted there. A folder that is a
 link is shown as one: only the link is removed, and what it points to is kept.
-With `--yes` nothing is measured, since nothing is left to decide. On every run
+A run with `--yes`, or one outside a terminal without it (which is refused), is not
+measured, since nobody is deciding on the sizes; a `--dry-run` always is. On every run
 that will remove something, with or without the question, the review says that
 removal is permanent: nothing is moved to a trash and ROCm CLI keeps no copy. (A
 `--dry-run` removes nothing, so it does not say this.)

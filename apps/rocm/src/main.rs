@@ -245,7 +245,7 @@ struct FixExitCode(i32);
 
 impl std::fmt::Display for FixExitCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "fix exited with code {}", self.0)
+        write!(f, "exited with code {}", self.0)
     }
 }
 
