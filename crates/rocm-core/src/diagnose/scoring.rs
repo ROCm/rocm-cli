@@ -293,9 +293,9 @@ pub(super) const KEYWORDS_APU_UNIFIED_MEMORY: KeywordTable = &[
         20,
         "user mentions the amdgpu.gttsize kernel parameter",
     ),
-    // The two SVM phrases are the probe's own constants rather than copies of
-    // them. Both are plain lower-case text with no regex metacharacter in them,
-    // so each drops straight into a pattern slot -- and a correction to the
+    // All three SVM phrases are the probe's own constants rather than copies of
+    // them. Each is plain lower-case text with no regex metacharacter in it, so
+    // each drops straight into a pattern slot -- and a correction to the
     // kernel's wording in `examine/host_env.rs` now moves the detector and this
     // table together, instead of leaving this one matching the old spelling
     // with nothing to say so.
@@ -305,7 +305,7 @@ pub(super) const KEYWORDS_APU_UNIFIED_MEMORY: KeywordTable = &[
         "error names the kernel's 'SVM mapping failed' line",
     ),
     (
-        "exceeds resident system memory limit",
+        crate::examine::SVM_RESIDENT_LIMIT_EXCEEDED,
         45,
         "error names the kernel's resident system memory limit",
     ),

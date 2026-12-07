@@ -736,8 +736,19 @@ pub const APU_UNIFIED_MEMORY_FIX_ID: &str = "fix-25-apu-unified-memory";
 /// proof. Letting it anchor the parameter names would hand it 30 + 20 = 50 and
 /// make it proof after all, through a phrase that names no failure -- the same
 /// verdict `svm_evidence` refuses the identical line in the kernel log.
-const APU_UNIFIED_MEMORY_ANCHOR_PATTERN: &str =
-    "svm mapping failed|exceeds resident system memory limit";
+///
+/// Built from the probe's own constants rather than typed out, so a correction
+/// to the kernel's wording moves the detector, the paste table and this gate
+/// together. Both are plain lower-case text with no regex metacharacter in
+/// them, so each drops straight into an alternation branch.
+/// `the_anchor_is_built_from_the_probes_own_phrases` holds that.
+fn apu_unified_memory_anchor_pattern() -> String {
+    format!(
+        "{}|{}",
+        crate::examine::SVM_MAPPING_FAILED,
+        crate::examine::SVM_RESIDENT_LIMIT_EXCEEDED,
+    )
+}
 
 /// 4 KiB pages per MiB.
 ///
@@ -1237,7 +1248,7 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
     }
 
     // The two bare parameter-name keywords are scored only once the paste has
-    // named a refused reservation; see `APU_UNIFIED_MEMORY_ANCHOR_PATTERN`.
+    // named a refused reservation; see `apu_unified_memory_anchor_pattern`.
     // Dropping them from 25 to 20 covered only the consistent-pair host, whose
     // structural score is 0. Every other host carries a non-zero one into this
     // line -- 15 for an untouched APU, 25 for a single parameter -- and 40
@@ -1245,7 +1256,7 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
     // machine with nothing wrong. The gate selects a subset of the table
     // rather than refusing to score, so the weaker failure lines still surface
     // as the sub-threshold evidence they are.
-    let anchored = symptom_matches(symptom, APU_UNIFIED_MEMORY_ANCHOR_PATTERN);
+    let anchored = symptom_matches(symptom, &apu_unified_memory_anchor_pattern());
     let (kw_score, kw_ev) = keyword_score(symptom, apu_unified_memory_keywords(anchored));
     score += kw_score;
     evidence.extend(kw_ev);
@@ -3674,7 +3685,7 @@ mod tests {
     /// This drives the one host where the structural score is 0, so lowering
     /// the weights to 20 was enough to make it pass. It was not enough for any
     /// other host, which is why the two entries now also sit behind
-    /// `APU_UNIFIED_MEMORY_ANCHOR_PATTERN` and why
+    /// `apu_unified_memory_anchor_pattern` and why
     /// `an_untuned_apu_given_only_the_parameter_names_is_not_diagnosed` exists
     /// beside this one.
     #[test]
@@ -3699,6 +3710,70 @@ mod tests {
         assert!(
             check_25_apu_unified_memory(&healthy, &with_failure).score >= MIN_SCORE_FOR_MATCH,
             "the parameters must still add to a real failure report"
+        );
+    }
+
+    /// The anchor gate quotes the probe's own phrases, not a third copy of
+    /// them.
+    ///
+    /// All three sites that match the amdkfd refusal -- `svm_log_kind`, the
+    /// paste table `KEYWORDS_APU_UNIFIED_MEMORY`, and this gate -- now read
+    /// `examine`'s constants, so a correction to the kernel's wording moves
+    /// them together. The gate carried its own hand-typed copy of both halves,
+    /// which is how a correction could have reached two of the three.
+    ///
+    /// The regex-metacharacter check is not incidental: the pattern is compiled
+    /// by `symptom_matches`, so a phrase that acquired a `(` or a `*` would
+    /// either stop meaning what it says or fail to compile at all, and
+    /// `Regex::new(...).is_ok_and(...)` swallows the second silently.
+    #[test]
+    fn the_anchor_is_built_from_the_probes_own_phrases() {
+        let pattern = apu_unified_memory_anchor_pattern();
+        assert!(
+            pattern.contains(crate::examine::SVM_MAPPING_FAILED)
+                && pattern.contains(crate::examine::SVM_RESIDENT_LIMIT_EXCEEDED),
+            "the anchor must quote both halves of the kernel's line: {pattern}"
+        );
+        assert!(
+            !pattern.contains(crate::examine::SVM_ALREADY_ALLOCATED),
+            "an address collision must not anchor the bare parameter names: {pattern}"
+        );
+        for phrase in [
+            crate::examine::SVM_MAPPING_FAILED,
+            crate::examine::SVM_RESIDENT_LIMIT_EXCEEDED,
+        ] {
+            assert!(
+                phrase
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == ' ' || c == ','),
+                "the phrase goes straight into a regex and must carry no metacharacter and no \
+                 upper case: {phrase}"
+            );
+        }
+        // And it is a real gate, driven through the public entry point: the
+        // resident-limit half alone anchors, the collision phrase alone does
+        // not.
+        let mut healthy = apu_host();
+        healthy.amdgpu_gttsize_mib = Some(98_304);
+        healthy.ttm_pages_limit = Some(25_165_824);
+        let parameters = "amdgpu.gttsize=98304 ttm.pages_limit=25165824";
+        assert!(
+            check_25_apu_unified_memory(
+                &healthy,
+                &format!("{parameters} exceeds resident system memory limit"),
+            )
+            .score
+                >= MIN_SCORE_FOR_MATCH,
+            "the resident-limit half must anchor on its own"
+        );
+        assert!(
+            check_25_apu_unified_memory(
+                &healthy,
+                &format!("{parameters} already allocated by svm")
+            )
+            .score
+                < MIN_SCORE_FOR_MATCH,
+            "a collision must not anchor the bare parameter names"
         );
     }
 
@@ -3761,11 +3836,13 @@ mod tests {
             e.system_ram_gib = Some(64.0);
             e.amdgpu_gttsize_mib = gttsize;
             e.ttm_pages_limit = pages_limit;
-            // The log an APU would be scored 50 for.
-            e.dmesg_amdgpu_tail = vec![
-                "amdgpu: svm_range_new: failed to reserve memory, already allocated by svm"
-                    .to_owned(),
-            ];
+            // The log an APU would be scored 50 for -- the refusal, which is
+            // `SVM_MAPPING_FAILED_LOG_SCORE`, not the 30 the address-collision
+            // line is worth. The gate has to hold against the strongest log
+            // signal there is, so the stronger of the two phrases is the one
+            // worth planting here.
+            e.dmesg_amdgpu_tail =
+                vec!["amdgpu: SVM mapping failed, exceeds resident system memory limit".to_owned()];
             e
         };
         // Inconsistent pair, gttsize alone, pages_limit alone: every arm that

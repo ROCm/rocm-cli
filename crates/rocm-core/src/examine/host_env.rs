@@ -376,6 +376,26 @@ pub(crate) const DMESG_HITS_KEPT: usize = 15;
 /// probe's keyword list and the check's detector read the same constant.
 pub(crate) const SVM_MAPPING_FAILED: &str = "svm mapping failed";
 
+/// The rest of that same `pr_info`'s text, lower-cased for matching.
+///
+/// One kernel line, two constants here, because the two halves are not matched
+/// in the same places. [`SVM_MAPPING_FAILED`] is what [`svm_log_kind`]
+/// classifies a whole *log line* by; a user pasting an error into
+/// `rocm diagnose` often quotes only this half, so the paste-scoring table
+/// `KEYWORDS_APU_UNIFIED_MEMORY` in `diagnose/scoring.rs` and the anchor
+/// pattern that gates it both need it on its own.
+///
+/// Named rather than typed out at each of those sites for the reason its two
+/// siblings are: a correction to the kernel's wording has to move the probe,
+/// the paste table and the anchor together. While this half was a bare literal
+/// in both of those places, nothing in the suite would have caught a correction
+/// that reached only one of them.
+///
+/// Not a [`svm_log_kind`] input: a log line carrying this phrase carries
+/// [`SVM_MAPPING_FAILED`] as well, so matching on this one too would buy the
+/// classifier nothing and give it a second way to disagree with itself.
+pub(crate) const SVM_RESIDENT_LIMIT_EXCEEDED: &str = "exceeds resident system memory limit";
+
 /// The companion line, emitted when a host buffer the application asked the GPU
 /// to use is already covered by an SVM range.
 ///
