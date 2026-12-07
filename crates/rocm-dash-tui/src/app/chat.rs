@@ -437,7 +437,12 @@ const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// request off this machine — offered, in the case this code is written for, by
 /// whatever process took the port over after the model stopped.
 async fn get_models(base_url: &str) -> Option<reqwest::Response> {
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    // `.trim()` before the slashes, to match `parse_host_port`/`is_http_endpoint`
+    // in `llm.rs`, which trim internally. Those decide whether this endpoint may
+    // be probed at all, so a `base_url` carrying accidental whitespace would
+    // otherwise clear the loopback gate on its trimmed form and then build the
+    // request from the untrimmed one.
+    let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(MODELS_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())

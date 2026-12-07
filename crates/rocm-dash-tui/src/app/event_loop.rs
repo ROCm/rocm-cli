@@ -6,9 +6,13 @@
 //! `event_loop`, plus the frame gate and registry-probe seeding they use. It
 //! also carries the chat endpoint's liveness question, which is I/O and so
 //! cannot live in the reducer: `run_endpoint_recheck` re-asks a silent endpoint
-//! on the `ENDPOINT_RECHECK` cadence, and each tick drains
+//! on the `ENDPOINT_RECHECK` cadence, and every loop iteration drains
 //! `chat_probe_dispatch` into a `ClientMsg::ChatEndpointProbe` whose answer
-//! comes back as an event the reducer folds in. Split
+//! comes back as an event the reducer folds in. Both sit after the `select!`
+//! rather than inside its `tick.tick()` arm, so a key press, a mouse event or a
+//! daemon message reaches them just as a timer tick does: the 250ms timer paces
+//! the *frame*, while the recheck is paced only by `run_endpoint_recheck`'s own
+//! `due`/`now` comparison. Split
 //! out of `app/mod.rs` to keep the core reducer focused; terminal restoration,
 //! the shutdown latch and the termination-signal watcher live in
 //! `app/terminal.rs`, the focused-host policy in `app/focus.rs`, the
