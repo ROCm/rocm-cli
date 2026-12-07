@@ -274,9 +274,9 @@ pub use runtime::{
 };
 pub use service_identity::{ServiceId, generate_service_id};
 pub use service_record::{
-    INFERENCE_PROBE_ATTEMPTED_STATE_KEY, INFERENCE_PROBE_RETRY_INTERVAL,
-    INFERENCE_VERIFIED_STATE_KEY, ManagedServiceNotFound, ManagedServiceRecord,
-    engine_stop_decides_confirmation,
+    BACKEND_ROCM_VERSION_STATE_KEY, INFERENCE_PROBE_ATTEMPTED_STATE_KEY,
+    INFERENCE_PROBE_RETRY_INTERVAL, INFERENCE_VERIFIED_STATE_KEY, ManagedServiceNotFound,
+    ManagedServiceRecord, engine_stop_decides_confirmation,
 };
 pub use sigpipe::with_sigpipe_ignored;
 pub use tensorizer_override::{

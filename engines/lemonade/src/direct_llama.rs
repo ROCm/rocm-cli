@@ -553,6 +553,10 @@ impl DirectServerSteps for RealDirectServerSteps<'_> {
                 "server_start_ticks": rocm_core::process_start_ticks(server_pid),
                 "backend_state": "ready",
                 "backend_requested": self.backend,
+                (rocm_core::BACKEND_ROCM_VERSION_STATE_KEY): crate::backend_alignment::backend_rocm_version(
+                    &self.runtime.manifest,
+                    self.backend,
+                ),
                 "backend_mode": "lemonade-packaged-llama-server",
                 "load_response": {
                     "status": "loaded",
@@ -3323,6 +3327,63 @@ mod tests {
         let state = fs::read_to_string(&state_path).unwrap();
         assert!(state.contains("failed"), "{state}");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The ready state is where the engine publishes the ROCm version of the backend
+    /// that is serving (ROCMAI-790), under the key the service record adopts it from.
+    #[test]
+    fn a_direct_server_publishes_the_rocm_version_of_a_rocm_backend_when_it_is_ready() {
+        for (backend, expected) in [
+            ("rocm", serde_json::json!("7.13.0")),
+            ("rocm-stable", serde_json::json!("7.13.0")),
+            ("rocm-nightly", serde_json::json!("7.13.0")),
+            ("vulkan", serde_json::Value::Null),
+        ] {
+            let dir = scratch_dir("direct-publishes-rocm-version");
+            let request = ServeHttpRequest {
+                service_id: "test".to_owned(),
+                model_ref: "owner/repo:Q4_0".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: 1,
+                device_policy: rocm_engine_protocol::DevicePolicy::GpuRequired,
+                gpu_indices: vec![0],
+                runtime_id: None,
+                env_id: None,
+                state_path: dir.join("state.json"),
+                log_path: None,
+                engine_recipe: None,
+            };
+            let runtime = LemonadeRuntime {
+                manifest: test_manifest(dir.join("runtime")),
+            };
+            let resources = runtime.manifest.runtime_dir.join("resources");
+            fs::create_dir_all(&resources).unwrap();
+            fs::write(
+                resources.join("backend_versions.json"),
+                r#"{"therock":{"version":"7.13.0"}}"#,
+            )
+            .unwrap();
+            fs::write(&request.state_path, "{}").unwrap();
+            let model_path = dir.join("model.gguf");
+            let mut steps = RealDirectServerSteps {
+                request: &request,
+                runtime: &runtime,
+                backend,
+                model_path: &model_path,
+                log_path: None,
+                ready_policy: test_ready_policy(5_000, 5_000),
+            };
+
+            steps.record_ready(4_000_000).unwrap();
+
+            let state = crate::state::read_service_state(&request.state_path).unwrap();
+            assert_eq!(
+                state.get(rocm_core::BACKEND_ROCM_VERSION_STATE_KEY),
+                Some(&expected),
+                "{backend}: {state}"
+            );
+            fs::remove_dir_all(dir).ok();
+        }
     }
 
     /// `wait_ready` gates `ready` on a chat completion as well as on

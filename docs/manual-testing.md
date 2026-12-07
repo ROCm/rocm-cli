@@ -522,6 +522,32 @@ Expected result:
   more than one AMD GPU (where naming one could name the wrong one). `rocm
   services` shows the same `device` while it runs. The first word is the half
   that decides this check.
+- When the engine is Lemonade on its ROCm backend, the deployment summary also has a
+  `backend ROCm:` row, and it names the ROCm version Lemonade pinned for that backend.
+  Read the same version from `rocm services list` (`backend ROCm:`) and from the
+  dashboard's instance detail (select the instance and open its detail; the
+  `backend ROCm:` label sits on the line with `partition`, `quantization` and
+  `vram`). After a fallback (see the alignment check below) all three name the
+  version Lemonade pins, not the active runtime's, and that agreement across the
+  three is the check for ROCMAI-790. There is no row for the Vulkan backend, and
+  none before the server is ready: the engine publishes the version when it reports
+  the server ready, so a `rocm serve` summary printed earlier than that has no row
+  and `rocm services list` gains it once the server is up. After
+  `rocm services restart`, the version is cleared and the next `rocm` command that
+  reads the server (`rocm services list`) adopts the new process's, so the dashboard
+  can show none until then. The scenario `serve-76` in
+  [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)
+  covers the services-list row from a planted record, and each hop has a unit test:
+  the engine's pin read (`backend_rocm_version` in
+  [backend_alignment.rs](../engines/lemonade/src/backend_alignment.rs)), the engine's
+  publication (the ready-state write in
+  [router_serve.rs](../engines/lemonade/src/router_serve.rs) and
+  [direct_llama.rs](../engines/lemonade/src/direct_llama.rs)), the record's adoption
+  (`refresh_from_engine_state` in
+  [service_record.rs](../crates/rocm-core/src/service_record.rs)), and the summary,
+  list and dashboard renderers. What no test drives end to end is a real Lemonade
+  falling back, which needs a host where the alignment fails, so this check stays
+  manual.
 - The whole `device:` row may be missing from the deployment summary, and that
   is not a failure of this check: the engine reports no device until it has
   verified it can serve, which a model still loading its weights has not. Run
@@ -616,7 +642,8 @@ then `rocm engines install lemonade`. Expected result:
   `.rocm-cli-alignment-failed.json` in the Lemonade runtime tree. The attempts
   before it each print one `could not install ... for ROCm 7.99.0: <reason>` line
   that names the reason and gives no command to run, because the install carries
-  on by itself.
+  on by itself. A `rocm serve` afterwards names that pinned ROCm version on its
+  `backend ROCm:` row.
 - The second install prints no alignment warning and does not download or
   reinstall the backend (`Using installed Lemonade llamacpp:rocm backend.`). It
   prints `Lemonade's ROCm backend could not be aligned to ROCm 7.99.0 less than

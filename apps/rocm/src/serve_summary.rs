@@ -77,6 +77,14 @@ pub(crate) struct DeploymentSummary {
     /// neither a caller nor a test may read a missing row as a failure to
     /// select a device.
     pub device: Option<String>,
+    /// The ROCm version Lemonade pinned for the engine's GPU backend, from the service's
+    /// record, which holds what the engine published when it reported the server
+    /// ready. Rendered as the `backend ROCm` row so the runtime inference runs on is
+    /// stated, and a backend that fell back to another version than the active ROCm
+    /// runtime's is not mistaken for it (ROCMAI-790). `None` renders no row: the
+    /// engine has not published one, which is every engine without a
+    /// ROCm-version-pinned backend and a server that is not ready yet.
+    pub backend_rocm_version: Option<String>,
     /// True when an equivalent server was already running and nothing was spawned.
     pub already_running: bool,
     pub metrics: SmokeMetrics,
@@ -234,6 +242,10 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
         .device
         .as_deref()
         .map(|device| ("device", device.to_owned()));
+    let backend_rocm_row = summary
+        .backend_rocm_version
+        .as_deref()
+        .map(|version| ("backend ROCm", version.to_owned()));
 
     let anthropic_rows: Vec<(&str, String)> = summary
         .anthropic_endpoint
@@ -255,6 +267,7 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
             ("engine", summary.engine.clone()),
         ],
         device_row.into_iter().collect(),
+        backend_rocm_row.into_iter().collect(),
         model_rows,
         vec![("endpoint", summary.chat_endpoint.clone())],
         anthropic_rows,
@@ -747,6 +760,7 @@ mod tests {
             service_id: "vllm-qwen-1720000000".to_owned(),
             status: "ready".to_owned(),
             device: None,
+            backend_rocm_version: None,
             already_running: false,
             metrics: SmokeMetrics {
                 ttft: Some(Duration::from_millis(180)),
@@ -1157,6 +1171,31 @@ mod tests {
                 .any(|line| line.trim_start().starts_with("device")
                     && line.trim_end().ends_with("vulkan gpu 0")),
             "{}",
+            redacted(&rendered)
+        );
+    }
+
+    #[test]
+    fn backend_rocm_row_names_the_version_after_the_device_and_only_when_reported() {
+        let without = render_summary(&base_summary());
+        assert!(
+            !without.contains("backend ROCm"),
+            "an engine with nothing to report adds no row: {}",
+            redacted(&without)
+        );
+
+        let mut summary = base_summary();
+        summary.device = Some("rocm gpu 0".to_owned());
+        summary.backend_rocm_version = Some("7.13.0".to_owned());
+        let rendered = render_summary(&summary);
+        let rows: Vec<&str> = rendered.lines().map(str::trim_start).collect();
+        let device = rows
+            .iter()
+            .position(|line| line.starts_with("device"))
+            .expect("the device row");
+        assert!(
+            rows[device + 1].starts_with("backend ROCm") && rows[device + 1].ends_with("7.13.0"),
+            "the backend ROCm row follows the device row: {}",
             redacted(&rendered)
         );
     }

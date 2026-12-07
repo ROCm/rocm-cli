@@ -1088,6 +1088,11 @@ pub struct ServiceRecordOptions {
     /// that probe, so the first scripted reply goes to the request the scenario
     /// is about instead of being consumed by readiness.
     pub inference_verified: bool,
+    /// The ROCm version of the engine's GPU backend, as the record carries it once
+    /// an engine has published one (`backend_rocm_version` on disk). `None` (the
+    /// default) writes `null`, the record of an engine that publishes none or a
+    /// server that is not ready yet.
+    pub backend_rocm_version: Option<&'static str>,
 }
 
 impl Default for ServiceRecordOptions {
@@ -1102,6 +1107,7 @@ impl Default for ServiceRecordOptions {
             runtime_id: None,
             host: None,
             inference_verified: false,
+            backend_rocm_version: None,
         }
     }
 }
@@ -1154,6 +1160,7 @@ pub fn write_service_record_with(
         "engine_pid": options.engine_pid,
         "runtime_id": options.runtime_id,
         "inference_verified_at_unix_ms": options.inference_verified.then_some(1_u64),
+        "backend_rocm_version": options.backend_rocm_version,
         "env_id": null,
         "device_policy": null,
         "gpu_indices": [],

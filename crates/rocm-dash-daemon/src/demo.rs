@@ -620,6 +620,7 @@ fn build_instances(t_s: f64, seed: &mut u64) -> Vec<Instance> {
                 gpu_ids: c.gpu_ids.iter().map(|s| (*s).to_string()).collect(),
                 partition_info: Some("SPX/NPS1".into()),
                 quantization: c.quantization.map(std::string::ToString::to_string),
+                backend_rocm_version: None,
                 tensor_parallel_size: c.tp,
                 port: Some(c.port),
                 vram_used_mb: vram_used,

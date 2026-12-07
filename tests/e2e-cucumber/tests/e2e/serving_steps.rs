@@ -1713,6 +1713,75 @@ async fn setup_failed_local_server(world: &mut E2eWorld) {
     });
 }
 
+/// Plant a ready record, with the ROCm version of its backend as given.
+async fn plant_ready_record_with_backend_rocm_version(
+    world: &mut E2eWorld,
+    backend_rocm_version: Option<&'static str>,
+) {
+    let mock = MockServer::start("TestModel/E2E-1B").await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some("TestModel/E2E-1B".to_string());
+    world.mock = Some(mock);
+    // Lemonade is the engine that publishes the version, so the record is the one
+    // it would leave.
+    world.register_mock_service_with(ServiceRecordOptions {
+        engine: "lemonade",
+        backend_rocm_version,
+        ..ServiceRecordOptions::default()
+    });
+}
+
+#[given("a served model whose backend was built for ROCm 7.13.0")]
+async fn setup_served_model_with_backend_rocm_version(world: &mut E2eWorld) {
+    plant_ready_record_with_backend_rocm_version(world, Some("7.13.0")).await;
+}
+
+#[given("a served model that has not reported a backend ROCm version")]
+async fn setup_served_model_without_backend_rocm_version(world: &mut E2eWorld) {
+    plant_ready_record_with_backend_rocm_version(world, None).await;
+}
+
+/// The `rocm services list` block of the planted service, so a check reads that
+/// service's own lines and not another's.
+fn planted_service_block(stdout: &str) -> &str {
+    stdout
+        .split("\n- ")
+        .find(|block| block.starts_with("e2e-mock"))
+        .unwrap_or_else(|| panic!("the planted service is not in the list:\n{stdout}"))
+}
+
+#[then("the list names ROCm 7.13.0 as the version of that server's backend")]
+async fn assert_list_names_backend_rocm_version(world: &mut E2eWorld) {
+    let stdout = world
+        .cli_output
+        .as_deref()
+        .expect("no CLI output captured - did the When step run?");
+    let block = planted_service_block(stdout);
+    assert!(
+        block.lines().any(|line| line == "  backend ROCm: 7.13.0"),
+        "the service's block must carry the backend's ROCm version:\n{block}"
+    );
+}
+
+#[then("the list names no ROCm version for that server's backend")]
+async fn assert_list_names_no_backend_rocm_version(world: &mut E2eWorld) {
+    let stdout = world
+        .cli_output
+        .as_deref()
+        .expect("no CLI output captured - did the When step run?");
+    let block = planted_service_block(stdout);
+    // The premise: the planted record is listed, so an absent row is the record's
+    // doing and not a service that fell out of the list.
+    assert!(
+        block.contains("  status: "),
+        "the planted service must be listed with its lines:\n{block}"
+    );
+    assert!(
+        !block.contains("backend ROCm"),
+        "a server that reported no version gets no backend ROCm row:\n{block}"
+    );
+}
+
 #[given("the served model has been detected")]
 async fn setup_model_detected(world: &mut E2eWorld) {
     let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);

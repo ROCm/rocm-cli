@@ -1936,6 +1936,18 @@ engine's own account of the backend it was launched on rather than an
 independent measurement of the hardware. `rocm services` reports the same
 `device` for each running service.
 
+When the engine reports the ROCm version it pinned for its GPU backend, the
+summary adds a `backend ROCm` row naming it, `rocm services list` shows the same
+version on a `backend ROCm:` line, and the dashboard's instance detail names it
+too. Lemonade reports it for its ROCm backend, as the version its pin named when the
+server became ready. That is the active ROCm runtime's version after a successful
+alignment, and the version Lemonade pins when the alignment failed and `rocm serve`
+fell back to the pinned backend, so a fallback is stated rather than assumed away.
+Every start of the server reports its own, and a later reinstall does not change what
+a running server shows. A restart clears the old value, and the new one is picked up
+by the next `rocm` command that reads the server (`rocm serve`, `rocm services`), so
+the dashboard can show none for a restarted or recovered server until then.
+
 On an interactive terminal, if the smoke test cannot complete, the summary is
 headed `(smoke test failed)`, shows the status as `started, smoke test failed`
 instead of `ready`, and a note gives the reason and points at
