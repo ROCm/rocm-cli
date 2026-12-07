@@ -460,7 +460,7 @@ async fn ends_with_the_declined_status(world: &mut E2eWorld) {
 async fn review_shows_config_size(world: &mut E2eWorld) {
     let line = format!("  - config: {} (2.0 MiB)", config_dir(world).display());
     assert!(
-        screen_lines(world).iter().any(|l| *l == line),
+        screen_lines(world).contains(&line),
         "expected a `{line}` line:\n{}",
         output(world)
     );
@@ -498,7 +498,7 @@ async fn review_says_link_only(world: &mut E2eWorld) {
         cache_link(world).display()
     );
     assert!(
-        screen_lines(world).iter().any(|l| *l == line),
+        screen_lines(world).contains(&line),
         "expected a `{line}` line:\n{}",
         output(world)
     );
