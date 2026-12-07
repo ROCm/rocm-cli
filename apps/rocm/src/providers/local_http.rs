@@ -148,6 +148,17 @@ fn read_refusal_body<R: BufRead>(reader: &mut R, headers: &str) -> String {
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
+/// How many blank lines the chunk framing may carry before the loop gives up.
+///
+/// A blank line is framing, not payload, so it does not grow the buffer the
+/// cap counts — and the cap is a byte count, so a run of them is bounded by
+/// the socket's read timeout rather than by [`LOCAL_REFUSAL_BODY_CAP`]. A
+/// buggy engine that streams blank lines would therefore hold a decided
+/// refusal open for the whole timeout. A handful is enough for the stray
+/// terminator a lenient framing leaves behind, which is all the `continue`
+/// below was ever for.
+const MAX_BLANK_CHUNK_LINES: u32 = 8;
+
 /// Append a chunked refusal body's payload bytes to `buffer`, stopping at
 /// [`LOCAL_REFUSAL_BODY_CAP`].
 ///
@@ -155,8 +166,11 @@ fn read_refusal_body<R: BufRead>(reader: &mut R, headers: &str) -> String {
 /// breaks, every exit here is a plain return: the refusal is already decided
 /// and whatever was de-framed before the break is more use to the reader than
 /// an error that replaces the status line. A chunk the cap cuts short ends the
-/// loop too — the bytes behind it can no longer be told from a size line.
+/// loop too — the bytes behind it can no longer be told from a size line — and
+/// so does a run of more than [`MAX_BLANK_CHUNK_LINES`] blank lines, which the
+/// cap alone cannot bound.
 fn read_chunked_refusal_bytes<R: BufRead>(reader: &mut R, buffer: &mut Vec<u8>) {
+    let mut blank_lines = 0_u32;
     loop {
         let remaining = LOCAL_REFUSAL_BODY_CAP.saturating_sub(buffer.len() as u64);
         if remaining == 0 {
@@ -168,6 +182,10 @@ fn read_chunked_refusal_bytes<R: BufRead>(reader: &mut R, buffer: &mut Vec<u8>) 
         }
         let size_text = size_line.trim();
         if size_text.is_empty() {
+            blank_lines += 1;
+            if blank_lines > MAX_BLANK_CHUNK_LINES {
+                return;
+            }
             continue;
         }
         // A chunk extension (`1f;name=value`) is framing, not payload.
@@ -446,6 +464,75 @@ mod tests {
                 "chunk framing `{framing}` reached the message: {de_framed}"
             );
         }
+    }
+
+    /// The 4 KiB cap bounds the de-framed path too, not only the flat one.
+    /// Every other chunked test here sends a body far under the cap, so until
+    /// this one existed `read_chunked_refusal_bytes`'s own `remaining` check
+    /// could be disabled without a single test noticing — the cap tests that
+    /// did exist all went down the `Content-Length` branch. The expected
+    /// length is the constant rather than a literal because the point is that
+    /// the two branches agree on wherever the cap sits; `providers.rs`'s
+    /// `a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained`
+    /// pins the value itself.
+    #[test]
+    fn a_chunked_refusal_body_over_the_cap_is_cut_at_it() {
+        let headers = "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let cap = LOCAL_REFUSAL_BODY_CAP as usize;
+        // Five 1,000-byte chunks: over the cap, and no single chunk reaches it,
+        // so the loop has to be counting across chunks rather than per chunk.
+        let chunk = "o".repeat(1000);
+        assert!(
+            5 * chunk.len() > cap,
+            "the five chunks must together exceed the cap, or this test pins nothing"
+        );
+        let framed = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+        let wire = format!("{}0\r\n\r\n", framed.repeat(5));
+
+        let kept = read_refusal_body(&mut Cursor::new(wire.into_bytes()), headers);
+        assert_eq!(
+            kept.len(),
+            cap,
+            "a chunked body of 5,000 bytes must stop at the cap"
+        );
+        assert_eq!(kept, "o".repeat(cap));
+    }
+
+    /// A blank line in the chunk framing costs a read without growing the
+    /// buffer, so the byte cap cannot bound a run of them — only the socket's
+    /// read timeout could, which means a buggy engine streaming blank lines
+    /// holds an already-decided refusal open for the whole timeout. The loop
+    /// gives up after [`MAX_BLANK_CHUNK_LINES`] instead; what arrives after
+    /// that is lost, which is the same best-effort trade every other exit in
+    /// this reader makes.
+    #[test]
+    fn a_run_of_blank_chunk_lines_ends_the_body_rather_than_reading_on() {
+        let headers = "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // The two counts below are literals, not `MAX_BLANK_CHUNK_LINES ± 1`:
+        // a test that builds its own input out of the constant it pins holds
+        // for every value of that constant, so it could not fail if the bound
+        // were lifted. This guard is what keeps them honest instead, and it
+        // fails loudly rather than silently if the allowance is ever retuned.
+        assert_eq!(
+            MAX_BLANK_CHUNK_LINES, 8,
+            "the 8 and 9 below are written for an allowance of 8"
+        );
+
+        let wire = format!("{}5\r\nhello\r\n0\r\n\r\n", "\r\n".repeat(9));
+        assert_eq!(
+            read_refusal_body(&mut Cursor::new(wire.into_bytes()), headers),
+            "",
+            "the reader must give up rather than read past nine blank lines"
+        );
+
+        // The allowance itself still passes: a lenient framing that leaves a
+        // stray terminator behind is tolerated, which is what the `continue`
+        // is for.
+        let tolerated = format!("{}5\r\nhello\r\n0\r\n\r\n", "\r\n".repeat(8));
+        assert_eq!(
+            read_refusal_body(&mut Cursor::new(tolerated.into_bytes()), headers),
+            "hello"
+        );
     }
 
     /// A chunked refusal the engine abandons mid-chunk still reports what was

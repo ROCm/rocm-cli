@@ -971,6 +971,47 @@ mod tests {
         );
     }
 
+    /// The other half of `chat_error_message`: everything that is not a
+    /// context overflow reaches the transcript exactly as the backend wrote
+    /// it, and is not logged a second time. The rewrite decision itself is
+    /// tested beside `context_overflow_message` in `rocm-dash-core`; what
+    /// only this file can say is that its `None` arm returns the input
+    /// untouched and leaves the `warn!` alone, since an error shown verbatim
+    /// is already in the log by the time it gets here.
+    #[test]
+    fn every_other_error_passes_through_unchanged_and_is_not_logged_again() {
+        let logs = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        for raw in [
+            "chat request failed: connection refused",
+            "request timed out after 120s",
+            // A 400 that is not an overflow keeps the engine's own words.
+            "chat request failed: HttpError: Invalid status code 400 Bad Request with message: \
+             {\"error\":{\"message\":\"model not loaded\",\"type\":\"invalid_request_error\"}}",
+            // Empty and whitespace shapes still round-trip rather than
+            // acquiring a sentence of their own.
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                chat_error_message(raw),
+                raw,
+                "`{raw}` was not passed through unchanged"
+            );
+        }
+        drop(guard);
+
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).expect("utf-8 log");
+        assert!(
+            logged.is_empty(),
+            "a verbatim error is already logged by the backend; this logged it again: {logged}"
+        );
+    }
+
     #[tokio::test]
     async fn a_submit_with_no_backend_surfaces_the_no_backend_error_turn() {
         let (tx, mut rx) = channel();

@@ -226,11 +226,12 @@ pub(crate) fn provider_stream_chat_with_callback(
 /// here therefore covers them all, and reaches the remote providers for free,
 /// since `post_json_with_headers` already includes the body (ROCMAI-1407).
 /// Reaching them is not the same as rewriting them: `context_overflow_message`
-/// keys on `exceed_context_size_error`, which is the local engine's own error
-/// type, and OpenAI and Anthropic word their context-length errors differently,
-/// so today only a locally served overflow is rewritten. What the remote
-/// providers gain is that their refusal arrives here at all, ready for a rule
-/// that recognises their shape.
+/// keys on the refusal body's own `"type"` *being* `exceed_context_size_error`,
+/// which is the local engine's error type — the name loose in the text is not
+/// enough — and OpenAI and Anthropic word their context-length errors
+/// differently, so today only a locally served overflow is rewritten. What the
+/// remote providers gain is that their refusal arrives here at all, ready for
+/// a rule that recognises their shape.
 ///
 /// The `warn!` mirrors `chat_error_message` in the dashboard's
 /// `app/chat_runtime.rs`, so on both front ends the raw body still reaches

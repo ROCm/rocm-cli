@@ -13,13 +13,19 @@
 //! the other (ROCMAI-1407). The rule therefore lives here, in the leaf crate
 //! both already depend on, as one copy with one set of tests.
 
+/// The engine's own error type for a request larger than the context window
+/// the model was loaded with, as it appears in the refusal body's `"type"`.
+const CONTEXT_OVERFLOW_TYPE: &str = "exceed_context_size_error";
+
 /// The plain-language form of a provider context-overflow error, or `None`
 /// when `raw` is some other failure.
 ///
 /// Matches on the provider's own error type rather than on the HTTP status:
 /// a 400 covers many unrelated mistakes, and only this one has a cause the
-/// user can act on. The token counts come out of the same body; a body that
-/// omits them still gets the sentence, without the numbers.
+/// user can act on. The match is anchored on the `"type"` key that carries
+/// that type — see [`json_string_field_is`] — not on the type's name
+/// appearing anywhere in the text. The token counts come out of the same
+/// body; a body that omits them still gets the sentence, without the numbers.
 ///
 /// The sentence does not blame a tool result: the body does not say whether
 /// one was involved, and a small window (4,096 tokens, what Lemonade
@@ -27,7 +33,7 @@
 /// instructions and tool definitions before any tool runs. It names both
 /// causes, so it is true for either.
 pub fn context_overflow_message(raw: &str) -> Option<String> {
-    if !raw.contains("exceed_context_size_error") {
+    if !json_string_field_is(raw, "type", CONTEXT_OVERFLOW_TYPE) {
         return None;
     }
     let counts = json_number_field(raw, "n_prompt_tokens")
@@ -46,6 +52,37 @@ pub fn context_overflow_message(raw: &str) -> Option<String> {
          both count toward it. Try a more specific question, or use a model \
          served with a larger context."
     ))
+}
+
+/// Whether `raw` carries `"<field>": "<value>"` — `field` as a JSON key and
+/// `value` as that key's whole JSON string.
+///
+/// The anchoring is the point. A bare `raw.contains(value)` also fires on the
+/// type's *name* echoed back inside unrelated prose — a 422 naming an
+/// unrecognised request field, an engine quoting the field list it expected —
+/// and the caller would then replace a possibly-informative error with a
+/// confident explanation of an overflow that never happened, which is worse
+/// for a reader than the raw text. Every occurrence of the key is tried
+/// rather than only the first, because an engine is free to wrap its error in
+/// an envelope carrying a `"type"` of its own.
+///
+/// Deliberately not a full parse, for the reason [`json_number_field`] gives:
+/// the body arrives wrapped in the backend's own error prose, so there is no
+/// single value to deserialize. The cost of that is a false negative on a
+/// body shaped some other way, which only means the raw error is shown — the
+/// same thing that happened before this rewrite existed.
+fn json_string_field_is(raw: &str, field: &str, value: &str) -> bool {
+    let key = format!("\"{field}\"");
+    // `value`'s own closing quote is part of the needle, so a longer type
+    // whose name starts with it (`exceed_context_size_error_v2`) is not a
+    // match.
+    let quoted = format!("\"{value}\"");
+    raw.match_indices(&key).any(|(at, _)| {
+        raw[at + key.len()..]
+            .trim_start()
+            .strip_prefix(':')
+            .is_some_and(|after| after.trim_start().starts_with(&quoted))
+    })
 }
 
 /// Read `"<field>": <integer>` out of a JSON fragment embedded in a longer
@@ -148,5 +185,42 @@ mod tests {
         ] {
             assert_eq!(context_overflow_message(raw), None, "{raw}");
         }
+    }
+
+    #[test]
+    fn an_error_that_only_names_the_overflow_type_in_passing_is_left_alone() {
+        // The type's name can reach the error text without being the error's
+        // type. Rewriting either of these would replace an error that says
+        // what went wrong with a confident explanation of something that did
+        // not happen — the one outcome worse than showing the raw body.
+        for raw in [
+            // A validation refusal echoing an unrecognised request field back.
+            "chat request failed: HttpError: Invalid status code 422 Unprocessable Entity with \
+             message: {\"error\":{\"message\":\"unknown field `exceed_context_size_error` in \
+             request, expected one of `model`, `messages`, `stream`\",\
+             \"type\":\"invalid_request_error\"}}",
+            // The name as a key of its own rather than as `"type"`'s value.
+            "chat request failed: {\"error\":{\"exceed_context_size_error\":false,\
+             \"type\":\"server_error\"}}",
+            // A longer type whose name merely starts with the one we match.
+            "chat request failed: {\"error\":{\"type\":\"exceed_context_size_error_v2\"}}",
+        ] {
+            assert_eq!(context_overflow_message(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_envelopes_own_type_does_not_hide_the_engines_further_in() {
+        // Anthropic-style envelopes put a `"type"` on the outside too, so the
+        // first one in the text is not necessarily the error's own.
+        let message = context_overflow_message(
+            "chat request failed: {\"type\":\"error\",\"error\":{\
+             \"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":9000,\"n_ctx\":4096}}",
+        )
+        .expect("the engine's own type is found past the envelope's");
+        assert!(
+            message.contains("(9,000 of 4,096 tokens)"),
+            "the counts beside the matched type are read: {message}"
+        );
     }
 }
