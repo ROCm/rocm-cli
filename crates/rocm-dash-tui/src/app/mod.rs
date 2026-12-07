@@ -573,6 +573,16 @@ impl AppState {
     /// palette, and the tab the dashboard opens on all come through here.
     /// Arriving at Chat asks the endpoint whether it is still serving, since
     /// the registry alone cannot tell for an endpoint it never registered.
+    ///
+    /// Deliberately *not* conditioned on the tab having changed: re-entering
+    /// Chat while already on it — its own digit pressed again, the command
+    /// palette, a tab-bar click — asks again. That is accepted, not overlooked.
+    /// The question goes only to an accepted loopback HTTP endpoint, carries no
+    /// credential, is bounded by `MODELS_TIMEOUT`, and `chat_probing` already
+    /// suppresses a second one while the first is in flight; a stale reply is
+    /// discarded by the epoch and `base_url` guards in `set_chat_probe_result`.
+    /// Against that, a changed-tab condition would sit on the one gateway every
+    /// arrival takes, including the tab the dashboard opens on.
     pub(crate) fn enter_tab(&mut self, tab: ActiveTab) {
         self.active_tab = tab;
         if tab == ActiveTab::Chat {

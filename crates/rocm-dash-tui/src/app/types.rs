@@ -343,6 +343,14 @@ pub enum ChatProbe {
     #[default]
     Unknown,
     /// Answered when last asked.
+    ///
+    /// Intentionally inert today: every read of `chat_probe` asks only whether
+    /// it is [`ChatProbe::Down`], so `Alive` and `Unknown` both fall through to
+    /// the registry's account of the endpoint. The two are kept distinct
+    /// because they differ in what they know — `Unknown` has no evidence,
+    /// `Alive` has a fresh answer — so a consumer that needs the distinction
+    /// (rechecking a never-answered endpoint sooner, say) finds it recorded
+    /// rather than having to reintroduce it.
     Alive,
     /// Did not answer when last asked.
     Down,

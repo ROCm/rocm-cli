@@ -98,12 +98,18 @@ pub fn resolve_llm_config(
     // Loopback base_urls talk to a local server that needs no gateway auth;
     // never attach a cloud subscription-key header/api_key to them (prevents a
     // startup-configured local endpoint from leaking a cloud credential).
-    let is_loopback = parse_host_port(&base_url).is_some_and(|(host, _)| is_loopback_host(&host));
+    //
+    // `may_be_loopback_host`, not `is_loopback_host`: this gate has to be wrong
+    // in the other direction from the liveness probe's. Missing a loopback
+    // spelling here *sends* the credential, so every numeric form a resolver
+    // expands into 127.0.0.0/8 counts, `127.1` included.
+    let may_be_loopback =
+        parse_host_port(&base_url).is_some_and(|(host, _)| may_be_loopback_host(&host));
 
     // Make the stripping debuggable: a user pointing at an authenticating local
     // proxy will otherwise see 401s with no on-host signal. Only warn when there
     // was actually a credential to discard.
-    if is_loopback && (env_key.is_some() || auth_header.is_some()) {
+    if may_be_loopback && (env_key.is_some() || auth_header.is_some()) {
         tracing::warn!(
             %base_url,
             "loopback endpoint: discarding configured api_key/auth_header (local servers use no gateway auth)"
@@ -114,12 +120,12 @@ pub fn resolve_llm_config(
         base_url,
         model,
         model_named: named.is_some(),
-        api_key: if is_loopback {
+        api_key: if may_be_loopback {
             None
         } else {
             env_key.map(str::to_string)
         },
-        auth_header: if is_loopback {
+        auth_header: if may_be_loopback {
             None
         } else {
             auth_header.map(str::to_string)
@@ -184,13 +190,90 @@ pub fn parse_host_port(base_url: &str) -> Option<(String, u16)> {
 /// it is local. [`is_local_http_endpoint`] turns this answer into a real HTTP
 /// request, so a false positive there is a request to somebody else's server.
 /// Shorthand spellings a resolver would expand (`127.1`) are not loopback here
-/// either, which is the conservative direction: the check is withheld rather
-/// than aimed at something unverified.
+/// either: for an outbound consumer that is the conservative direction, since
+/// the check is withheld rather than aimed at something unverified. **That is
+/// only conservative for a consumer whose false negative costs a request.** The
+/// credential rule in [`resolve_llm_config`] is the mirror image and uses
+/// [`may_be_loopback_host`] instead — see there.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// True when `host` *could* be a loopback address: the gate for **withholding
+/// a credential**, which fails in the opposite direction from
+/// [`is_loopback_host`].
+///
+/// A host [`is_loopback_host`] misses is simply not probed — a missed request.
+/// A host the credential rule in [`resolve_llm_config`] misses keeps its
+/// configured `api_key`/`auth_header`, and that credential is then attached to
+/// every chat turn with the engine on this machine. So the two gates cannot be
+/// the same function, and `127.1` is the case that separates them:
+/// `IpAddr::from_str` rejects it (std requires the full dotted quad) while
+/// `getaddrinfo` expands it to `127.0.0.1`, so a user who spells their local
+/// endpoint that way is talking to loopback and must not have a cloud key sent
+/// there.
+///
+/// This therefore accepts, on top of everything [`is_loopback_host`] does, the
+/// historical `inet_aton` numeric forms that land in `127.0.0.0/8` — `127.1`,
+/// `127.0.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`. Every label must be
+/// numeric, so a registrable name merely *spelled* like one
+/// (`127.0.0.1.evil.com`, `127.1.evil.com`) stays remote and keeps the
+/// credential that was configured for it. Pure — no DNS.
+pub(crate) fn may_be_loopback_host(host: &str) -> bool {
+    is_loopback_host(host) || inet_aton_ipv4(host).is_some_and(|ip| ip.is_loopback())
+}
+
+/// Parse the historical `inet_aton` IPv4 spellings that `IpAddr::from_str`
+/// rejects: one to four numeric parts, where the final part spans whatever
+/// octets the leading parts left, each part decimal, octal (leading `0`) or
+/// hex (leading `0x`).
+///
+/// Returns `None` for anything carrying a non-numeric label, so it can never
+/// widen a *name* into an address.
+fn inet_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let mut parts: Vec<u32> = Vec::with_capacity(4);
+    for label in host.split('.') {
+        if parts.len() == 4 {
+            return None;
+        }
+        parts.push(parse_c_integer(label)?);
+    }
+    let last = parts.pop()?;
+    if parts.iter().any(|leading| *leading > 255) {
+        return None;
+    }
+    // The last part fills every octet the leading ones did not: `127.1` is
+    // `127.0.0.1`, and a lone `2130706433` is the whole address.
+    let addr = match parts.as_slice() {
+        [] => last,
+        [a] if last <= 0x00ff_ffff => (a << 24) | last,
+        [a, b] if last <= 0x0000_ffff => (a << 24) | (b << 16) | last,
+        [a, b, c] if last <= 0xff => (a << 24) | (b << 16) | (c << 8) | last,
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
+/// Parse one `inet_aton` label: `0x`-prefixed hex, `0`-prefixed octal, or
+/// decimal. Empty is `None`, so `127..1` is not an address.
+fn parse_c_integer(label: &str) -> Option<u32> {
+    let (radix, digits) = match label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        Some(hex) => (16, hex),
+        None => match label.strip_prefix('0') {
+            Some(octal) if !octal.is_empty() => (8, octal),
+            _ => (10, label),
+        },
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    u32::from_str_radix(digits, radix).ok()
 }
 
 /// Whether `base_url` names something an HTTP request could reach.
@@ -466,6 +549,98 @@ mod tests {
             Some("configured-key"),
             "a remote host keeps the credential configured for it"
         );
+    }
+
+    /// The credential rule has to be wrong in the opposite direction from the
+    /// probe gate. `IpAddr::from_str` rejects every spelling below while
+    /// `getaddrinfo` expands all of them into `127.0.0.0/8`, so a user who
+    /// writes their local endpoint this way is on loopback and the configured
+    /// cloud credential must still be discarded. URLs are literals: the
+    /// expectation cannot move with the gate.
+    #[test]
+    fn a_shorthand_loopback_spelling_still_loses_its_credential() {
+        for url in [
+            "http://127.1:8000/v1",
+            "http://127.0.1:8000/v1",
+            "http://2130706433:8000/v1",
+            "http://0x7f000001:8000/v1",
+            "http://0177.0.0.1:8000/v1",
+        ] {
+            let r = resolve_llm_config(
+                Some(url),
+                None,
+                None,
+                None,
+                Some("leaked-key"),
+                None,
+                Some("Ocp-Apim-Subscription-Key"),
+                true,
+            )
+            .expect("config");
+            assert_eq!(r.api_key, None, "shorthand loopback strips api_key ({url})");
+            assert_eq!(
+                r.auth_header, None,
+                "shorthand loopback strips auth_header ({url})"
+            );
+        }
+    }
+
+    /// Widening the credential gate must not re-open the DNS hole the probe
+    /// gate was narrowed to close. `127.1.evil.com` is a registrable name, not
+    /// a shorthand address — a `starts_with("127.")` gate would strip the key
+    /// its owner configured for it.
+    #[test]
+    fn a_name_spelled_like_a_shorthand_keeps_its_credential() {
+        let r = resolve_llm_config(
+            Some("http://127.1.evil.com:8000/v1"),
+            None,
+            None,
+            None,
+            Some("configured-key"),
+            None,
+            Some("Ocp-Apim-Subscription-Key"),
+            true,
+        )
+        .expect("config");
+        assert_eq!(
+            r.api_key.as_deref(),
+            Some("configured-key"),
+            "a name is not an address, however it is spelled"
+        );
+        assert_eq!(
+            r.auth_header.as_deref(),
+            Some("Ocp-Apim-Subscription-Key"),
+            "a name is not an address, however it is spelled"
+        );
+    }
+
+    /// The two gates stay different functions. A shorthand is a credential's
+    /// problem, not the probe's: the probe withholds itself rather than aiming
+    /// an HTTP request at a spelling it did not verify.
+    #[test]
+    fn a_shorthand_loopback_spelling_is_not_probed() {
+        assert!(may_be_loopback_host("127.1"));
+        assert!(!is_loopback_host("127.1"));
+        assert!(!is_local_http_endpoint("http://127.1:8000/v1"));
+        assert!(!is_local_http_endpoint("http://2130706433:8000/v1"));
+    }
+
+    /// The shorthand parse has to stay an *address* parse. Expectations are
+    /// literal addresses, so a change to the parser moves the assertion.
+    #[test]
+    fn inet_aton_shorthands_outside_the_loopback_block_are_not_loopback() {
+        // Each of these is a well-formed inet_aton address somewhere else.
+        assert!(!may_be_loopback_host("10.1"));
+        assert!(!may_be_loopback_host("126.0.0.1"));
+        assert!(!may_be_loopback_host("128.1"));
+        // A lone `127` is 0.0.0.127, not 127.0.0.1.
+        assert!(!may_be_loopback_host("127"));
+        // Not a number anywhere: a name, an out-of-range part, an empty label.
+        assert!(!may_be_loopback_host("127.0.0.1.evil.com"));
+        assert!(!may_be_loopback_host("127.evil.com"));
+        assert!(!may_be_loopback_host("256.0.0.1"));
+        assert!(!may_be_loopback_host("127..1"));
+        assert!(!may_be_loopback_host("127.0.0.0.1"));
     }
 
     #[test]

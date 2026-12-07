@@ -3337,9 +3337,9 @@ async fn leave_and_return_to_chat(world: &mut E2eWorld) {
     tui.send_until("3", "● Serving", default_timeout())
         .await
         .unwrap_or_else(|e| panic!("failed to leave the Chat tab: {e}"));
-    tui.send_until("5", "● Chat", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("failed to return to the Chat tab: {e}"));
+    // The return half is exactly the existing step; call it rather than keep a
+    // second copy of "send 5, wait for ● Chat" here to drift from it.
+    open_chat_view(world).await;
 }
 
 /// Wait until the liveness verdict has actually reached the screen.
