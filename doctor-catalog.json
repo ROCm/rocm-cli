@@ -478,6 +478,27 @@
       "needs_sudo": false,
       "needs_reboot": false,
       "needs_relogin": false
+    },
+    {
+      "id": "fix-25-llamacpp-backend-crash",
+      "title": "The installed llama.cpp backend will not run",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "windows",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
     }
   ],
   "exit_codes": {

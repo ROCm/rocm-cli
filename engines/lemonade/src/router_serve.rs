@@ -214,6 +214,12 @@ impl RouterSteps for LemondRouterSteps<'_> {
     }
 
     fn wait_ready(&mut self) -> Result<()> {
+        // The child this spawned, so a `lemond` that died at the first
+        // instruction ends the wait at once instead of after its full timeout.
+        // `None` cannot happen on this path (`spawn_server` runs first and
+        // stores it), and reports the server as running rather than inventing
+        // an exit nobody observed.
+        let child = &mut self.child;
         crate::process::wait_for_lemonade_cli_status_with_parent(
             &self.runtime.manifest,
             &self.request.host,
@@ -222,6 +228,11 @@ impl RouterSteps for LemondRouterSteps<'_> {
             self.log_path,
             self.process_env,
             &self.parent,
+            &mut || {
+                child
+                    .as_mut()
+                    .map_or(crate::process::ServerProcess::Running, LemondChild::state)
+            },
         )
     }
 
@@ -299,6 +310,74 @@ mod tests {
     use super::*;
     use crate::install::LemonadeInstallManifest;
     use std::path::PathBuf;
+
+    /// `LemondRouterSteps::wait_ready` against a real (short-lived, stand-in)
+    /// `lemond` child: the wiring this adds is `self.child.as_mut()...state()`,
+    /// which every `FakeSteps` test below bypasses by construction. A `lemond`
+    /// that exits before it ever answers `status` ends the wait at once, with
+    /// its exit code, rather than waiting out the 30-second timeout
+    /// (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wait_ready_ends_at_once_when_the_spawned_lemond_has_already_exited() {
+        let dir = crate::test_support::scratch_dir("router-wait-ready-real-child");
+        // Never answers `status` successfully, so only the child's own exit can
+        // end the wait.
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemonade"),
+            "#!/bin/sh
+exit 1
+",
+        );
+        let manifest = LemonadeInstallManifest {
+            env_id: "test".to_owned(),
+            version: "test".to_owned(),
+            runtime_dir: dir.join("runtime"),
+            lemond: dir.join("lemond"),
+            lemonade: dir.join("lemonade"),
+            backend_recipe: LLAMACPP_RECIPE.to_owned(),
+            backend_name: "vulkan".to_owned(),
+            installed_at_unix_ms: 0,
+        };
+        let request = crate::ServeHttpRequest {
+            service_id: "svc".to_owned(),
+            model_ref: "model".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 1,
+            device_policy: rocm_engine_protocol::DevicePolicy::GpuRequired,
+            gpu_indices: Vec::new(),
+            runtime_id: None,
+            env_id: None,
+            state_path: dir.join("state.json"),
+            log_path: None,
+            engine_recipe: None,
+        };
+        let process_env = LemonadeProcessEnvironment::default();
+        let child = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut steps = LemondRouterSteps {
+            runtime: LemonadeRuntime { manifest },
+            request: &request,
+            process_env: &process_env,
+            log_path: None,
+            parent: crate::runtime_dir::ParentRuntimeEnvironment::rooted_at(&dir),
+            child: Some(crate::process::LemondChild::Child(child)),
+        };
+
+        let started = std::time::Instant::now();
+        let error = steps.wait_ready().unwrap_err().to_string();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the wait sat out its timeout against a server that had already exited"
+        );
+        assert!(error.contains("the server exited"), "{error}");
+        assert!(error.contains("exit code 7 (0x00000007)"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Fail {

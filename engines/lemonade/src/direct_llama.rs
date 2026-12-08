@@ -14,9 +14,10 @@ use std::time::Duration;
 use crate::install::{LemonadeInstallManifest, LemonadeRuntime};
 use crate::llamacpp_backend::{backend_server_dirs, find_llama_server_binary_for_backend};
 use crate::process::{
-    LemonadeProcessEnvironment, LogMode, apply_environment_vars, hide_child_console_window,
-    lemonade_process_environment_vars, query_chat_smoke_endpoint, run_lemonade_pull_with_parent,
-    spawn_lemond_with_parent, summarize_startup_log_tail, wait_for_lemonade_cli_status_with_parent,
+    LemonadeProcessEnvironment, LogMode, ServerProcess, apply_environment_vars,
+    describe_exit_status, hide_child_console_window, lemonade_process_environment_vars,
+    query_chat_smoke_endpoint, run_lemonade_pull_with_parent, spawn_lemond_with_parent,
+    summarize_startup_log_tail, wait_for_lemonade_cli_status_with_parent,
 };
 use crate::runtime_dir::ParentRuntimeEnvironment;
 use crate::state::{
@@ -284,6 +285,7 @@ pub(crate) fn ensure_model_in(
                 log_path,
                 process_env,
                 parent,
+                &mut || child.state(),
             )?;
             // Pull downloads without a model load, so this path neither guesses a
             // backend nor masks load errors.
@@ -389,14 +391,6 @@ const DIRECT_SERVER_READY_POLICY: DirectReadyPolicy = DirectReadyPolicy {
 
 /// Log lines quoted in a readiness failure.
 const READY_FAILURE_LOG_TAIL_LINES: usize = 20;
-
-/// What the readiness wait can see of the server process it is waiting on.
-#[derive(Debug, PartialEq, Eq)]
-enum ServerProcess {
-    Running,
-    /// The process ended; holds its exit status as text.
-    Exited(String),
-}
 
 #[allow(clippy::too_many_arguments)]
 fn serve_direct_llama_server_within(
@@ -603,7 +597,7 @@ fn supervise_direct_server<S: DirectServerSteps>(
     let started = (|| -> Result<()> {
         steps.record_running(server_pid)?;
         steps.wait_ready(&mut || match child.try_wait() {
-            Ok(Some(status)) => ServerProcess::Exited(status.to_string()),
+            Ok(Some(status)) => ServerProcess::Exited(describe_exit_status(&status)),
             // A failed look is not an exit: keep waiting, and let the readiness
             // probe and the deadline decide.
             Ok(None) | Err(_) => ServerProcess::Running,
@@ -635,7 +629,10 @@ fn supervise_direct_server<S: DirectServerSteps>(
     if status.success() {
         Ok(())
     } else {
-        bail!("Lemonade packaged llama-server exited with status {status}")
+        bail!(
+            "Lemonade packaged llama-server exited with {}",
+            describe_exit_status(&status)
+        )
     }
 }
 
@@ -707,8 +704,10 @@ fn wait_for_openai_models_ready(
         if let ServerProcess::Exited(status) = server() {
             bail!(
                 "Lemonade packaged llama-server did not become ready: the server exited \
-                 ({status}) before it listed the model (last readiness check: {last_check})\n{}",
-                quoted_log_tail(log_path)
+                 ({status}) before it listed the model (last readiness check: \
+                 {last_check})\n{}\napply with: rocm fix {}",
+                quoted_log_tail(log_path),
+                rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID
             );
         }
         let now = std::time::Instant::now();
@@ -3263,7 +3262,17 @@ mod tests {
             started.elapsed() < Duration::from_secs(30),
             "waited on a dead server"
         );
-        assert!(error.contains("exited (exit status: 3)"), "{error}");
+        // The exit code in hex as well as in decimal: 0xC0000005 is what
+        // names a Windows crash, and the decimal form of it names nothing
+        // (ROCMAI-545).
+        assert!(
+            error.contains("exited (exit code 3 (0x00000003))"),
+            "{error}"
+        );
+        assert!(
+            error.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "a server that exited before it served has a fix to point at: {error}"
+        );
         assert!(error.contains("error: out of memory"), "{error}");
         let state = fs::read_to_string(&state_path).unwrap();
         assert!(state.contains("failed"), "{state}");
@@ -3319,7 +3328,10 @@ mod tests {
         let error = supervise_direct_server(&mut guard.0, &state_path, &mut WaitsForExit)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("server exited: exit status: 3"), "{error}");
+        assert!(
+            error.contains("server exited: exit code 3 (0x00000003)"),
+            "{error}"
+        );
         let state = fs::read_to_string(&state_path).unwrap();
         assert!(state.contains("failed"), "{state}");
         fs::remove_dir_all(dir).unwrap();
@@ -3427,7 +3439,10 @@ mod tests {
                 outcome.unwrap();
             } else {
                 let error = outcome.unwrap_err().to_string();
-                assert!(error.contains("exited with status"), "{error}");
+                assert!(
+                    error.contains("exited with exit code 1 (0x00000001)"),
+                    "{error}"
+                );
             }
             let state: Value =
                 serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();

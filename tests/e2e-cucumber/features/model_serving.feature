@@ -1350,3 +1350,43 @@ Feature: Model serving
     When the user serves that same model with --wait on the running server
     Then the --wait failure says the server exited and offers the longer readiness timeout
     And the --wait failure names no fatal startup error from the earlier launch's log
+
+  # A GPU backend that dies the instant it is started used to reach the user
+  # only as a readiness wait running out two minutes later, with the exit code
+  # nowhere in the failure (ROCMAI-545: on Windows 11 the packaged Vulkan server
+  # crashed with 0xC0000005 against a Visual C++ runtime older than the build
+  # needed). Serving now runs the backend briefly first, so the refusal arrives
+  # at once and carries the code and a fix.
+  #
+  # The stand-in backend is a small script that exits with a chosen code, so no
+  # GPU, no download and no Lemonade server are involved and this runs on the
+  # mock lane every PR -- which is also the only lane where a crash can be
+  # staged on demand. The hook that points the test run at the planted binary
+  # (`ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY`) needs the `rocm/e2e-test-hooks`
+  # build `cargo xtask e2e` makes; everything the user sees -- the two runs, the
+  # wording, the exit code and the fix id -- is the shipped code.
+  #
+  # Linux only, because the stand-in is a shell script. The failure being
+  # reported is a Windows one, and the machinery that reports it is the same on
+  # both: the hex exit code, the fast refusal and the fix id are unit-tested
+  # against a Windows access-violation status in engines/lemonade/src/backend_probe.rs.
+  @id:serve-lemonade-backend-crash-refused @requires-no-gpu @requires-os:linux
+  Scenario: serve-76 - Serving with a GPU backend that crashes when it is run fails at once and names the exit code
+    Given the GPU backend Lemonade would serve with crashes as soon as it is run
+    When the user serves a model with Lemonade
+    Then serving is refused in seconds rather than after a readiness timeout
+    And the refusal reports the exit code the backend crashed with, in hexadecimal
+    And the refusal names a fix, and the CLI explains that fix when it is asked for
+
+  # The other half of the same test run. A llama.cpp server that starts
+  # perfectly well and sees no GPU serves the model on the CPU without
+  # complaint, however many layers it was told to put on the GPU: that is the
+  # silent downgrade this CLI does not do (AGENTS.md section 6). Same stand-in
+  # backend and same lane as serve-76, with the script answering as a build whose
+  # device list is empty.
+  @id:serve-lemonade-backend-without-gpu-refused @requires-no-gpu @requires-os:linux
+  Scenario: serve-77 - Serving with a GPU backend that reports no GPU device is refused rather than run on the CPU
+    Given the GPU backend Lemonade would serve with starts but reports no GPU device
+    When the user serves a model with Lemonade
+    Then serving is refused rather than run on the CPU
+    And the user is told to look at the GPU rather than at the backend

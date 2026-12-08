@@ -48,7 +48,7 @@ pub(crate) use catalog::{
     COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED, IGPU_PIN_LINUX, IGPU_PIN_WINDOWS, IGPU_QUERY_LINUX,
     IGPU_QUERY_WINDOWS, IGPU_VERIFY, RENDER_GROUP_VERIFY, is_catalog_id, path_export_line,
 };
-pub use catalog::{class_on, needs_on};
+pub use catalog::{LLAMACPP_BACKEND_CRASH_FIX_ID, class_on, needs_on};
 pub use consent::{DRY_RUN_NOTICE, NON_INTERACTIVE_REFUSAL};
 pub use manifest::{
     CATALOG_CONTRACT_VERSION, CatalogManifest, ManifestEntry, ManifestPlatform, catalog_manifest,

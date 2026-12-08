@@ -329,6 +329,41 @@ fn open_service_log(log_path: &Path, log_mode: LogMode) -> Result<fs::File> {
         .with_context(|| format!("failed to open {}", log_path.display()))
 }
 
+/// What a readiness wait can see of the server process it is waiting on.
+///
+/// Shared by both waits -- the `lemonade status` poll here and the `/v1/models`
+/// poll in [`crate::direct_llama`] -- because the question is the same one and
+/// the answer has to read the same way in both failures.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ServerProcess {
+    Running,
+    /// The process ended; holds its status as [`describe_exit_status`] names it.
+    Exited(String),
+}
+
+/// How an exited child is named in a failure: the exit code in decimal and in
+/// hexadecimal, or the signal that killed it.
+///
+/// Hex is there because the Windows status codes that name a crash are
+/// published that way and are unrecognisable otherwise: a user who searches
+/// `0xC0000005` finds an access violation, and one who searches `-1073741819`
+/// finds nothing (ROCMAI-545). The decimal stays because that is what the
+/// shell, the service record and every other tool reports.
+///
+/// A signal has no exit code, and `ExitStatus`'s own text already names it
+/// (`signal: 11 (SIGSEGV)`), so that is used unchanged.
+pub(crate) fn describe_exit_status(status: &std::process::ExitStatus) -> String {
+    status
+        .code()
+        .map_or_else(|| status.to_string(), describe_exit_code)
+}
+
+/// [`describe_exit_status`] for a code read without an `ExitStatus`, which is
+/// how Windows reports the exit of a process this one did not fork.
+pub(crate) fn describe_exit_code(code: i32) -> String {
+    format!("exit code {code} (0x{:08X})", code.cast_unsigned())
+}
+
 pub(crate) enum LemondChild {
     Child(std::process::Child),
     #[cfg(windows)]
@@ -344,13 +379,42 @@ impl LemondChild {
         }
     }
 
+    /// Whether this child is still running, for a readiness wait that must not
+    /// sit out its whole timeout against a server that is already gone.
+    ///
+    /// Only a process confirmed gone counts as exited. A look that fails -- a
+    /// `waitpid` error, or a Windows process this one cannot open -- leaves the
+    /// wait to the readiness probe and the timeout, because reporting an exit
+    /// that was never observed would end a serve that is merely slow.
+    pub(crate) fn state(&mut self) -> ServerProcess {
+        match self {
+            Self::Child(child) => match child.try_wait() {
+                Ok(Some(status)) => ServerProcess::Exited(describe_exit_status(&status)),
+                Ok(None) | Err(_) => ServerProcess::Running,
+            },
+            // `spawn_hidden_console_with_log` hands back a pid rather than a
+            // `Child`, so there is nothing to reap: the exit code is read from
+            // the process itself, and only once it is known to be gone (the
+            // wait then returns at once).
+            #[cfg(windows)]
+            Self::Pid(pid) => {
+                if rocm_core::probe_process(*pid) != rocm_core::ProcessProbe::Gone {
+                    return ServerProcess::Running;
+                }
+                rocm_core::wait_for_process_exit(*pid).map_or(ServerProcess::Running, |code| {
+                    ServerProcess::Exited(describe_exit_code(code.cast_signed()))
+                })
+            }
+        }
+    }
+
     pub(crate) fn wait(&mut self) -> Result<LemondExitStatus> {
         match self {
             Self::Child(child) => {
                 let status = child.wait().context("failed waiting for Lemonade server")?;
                 Ok(LemondExitStatus {
                     success: status.success(),
-                    description: status.to_string(),
+                    description: describe_exit_status(&status),
                 })
             }
             #[cfg(windows)]
@@ -358,7 +422,7 @@ impl LemondChild {
                 let code = rocm_core::wait_for_process_exit(*pid)?;
                 Ok(LemondExitStatus {
                     success: code == 0,
-                    description: format!("exit code {code}"),
+                    description: describe_exit_code(code.cast_signed()),
                 })
             }
         }
@@ -566,6 +630,7 @@ pub(crate) fn wait_for_lemonade_cli_status(
     timeout: Duration,
     log_path: Option<&Path>,
     process_env: &LemonadeProcessEnvironment,
+    server: &mut dyn FnMut() -> ServerProcess,
 ) -> Result<()> {
     wait_for_lemonade_cli_status_with_parent(
         manifest,
@@ -575,11 +640,20 @@ pub(crate) fn wait_for_lemonade_cli_status(
         log_path,
         process_env,
         &ParentRuntimeEnvironment::current(),
+        server,
     )
 }
 
 /// `wait_for_lemonade_cli_status` with the parent runtime environment supplied by
 /// the caller, so tests need not read or create anything under the real user dirs.
+///
+/// `server` reports whether the `lemond` this is waiting on is still running.
+/// Without it the wait had no way to tell a server that is still starting from
+/// one that died at the first instruction, and sat out its whole timeout
+/// either way -- two minutes for the serve path, with the exit code nowhere in
+/// the failure (ROCMAI-545). A server that is gone ends the wait at once, with
+/// its status and the log it left.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_for_lemonade_cli_status_with_parent(
     manifest: &LemonadeInstallManifest,
     host: &str,
@@ -588,6 +662,7 @@ pub(crate) fn wait_for_lemonade_cli_status_with_parent(
     log_path: Option<&Path>,
     process_env: &LemonadeProcessEnvironment,
     parent: &ParentRuntimeEnvironment,
+    server: &mut dyn FnMut() -> ServerProcess,
 ) -> Result<()> {
     let start = std::time::Instant::now();
     let mut last_status = None;
@@ -611,6 +686,18 @@ pub(crate) fn wait_for_lemonade_cli_status_with_parent(
             Ok(status) if status.success() => return Ok(()),
             Ok(status) => last_status = Some(status.to_string()),
             Err(error) => last_status = Some(error.to_string()),
+        }
+        // Asked after the probe, not before it: a server that answered on its
+        // way out has still become ready, and the probe above is what decides
+        // that. Only once it has not answered does the server's own state get
+        // to end the wait.
+        if let ServerProcess::Exited(status) = server() {
+            bail!(
+                "Lemonade server did not become ready: the server exited ({status}) before it \
+                 answered (last readiness check: {}); {}",
+                last_status.unwrap_or_else(|| "not checked".to_owned()),
+                summarize_startup_log_tail(log_path, STARTUP_FAILURE_LOG_TAIL_LINES)
+            );
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -2095,5 +2182,144 @@ helper line
         assert!(args.contains(&"--env-id".to_owned()));
         assert!(args.contains(&"env".to_owned()));
         assert!(!args.iter().any(|arg| arg == "cpu"));
+    }
+
+    /// The exit code reaches a reader in both bases. The decimal is what every
+    /// other tool reports; the hex is what makes a Windows crash code
+    /// recognisable -- `0xC0000005` is an access violation, and the decimal
+    /// `-1073741819` names nothing (ROCMAI-545).
+    #[test]
+    fn an_exit_code_is_named_in_decimal_and_in_hexadecimal() {
+        assert_eq!(describe_exit_code(1), "exit code 1 (0x00000001)");
+        assert_eq!(describe_exit_code(134), "exit code 134 (0x00000086)");
+        assert_eq!(
+            describe_exit_code(-1_073_741_819),
+            "exit code -1073741819 (0xC0000005)",
+            "the Windows access violation the reported crash died of"
+        );
+        assert_eq!(
+            describe_exit_code(-1_073_741_515),
+            "exit code -1073741515 (0xC0000135)",
+            "and the DLL-not-found status it is most often confused with"
+        );
+    }
+
+    /// A `lemonade` that never reports ready, so only the server's own state
+    /// can end the wait.
+    #[cfg(target_os = "linux")]
+    fn never_ready_runtime(dir: &Path) -> LemonadeInstallManifest {
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemonade"),
+            "#!/bin/sh\nexit 1\n",
+        );
+        let mut manifest = test_manifest();
+        manifest.lemonade = dir.join("lemonade");
+        manifest
+    }
+
+    /// The gap this closed: the wait polled `lemonade status` and nothing else,
+    /// so a `lemond` that died at its first instruction was waited out in full
+    /// -- and the failure said only that the server "did not become ready",
+    /// with the exit code nowhere (ROCMAI-545). A server reported gone now ends
+    /// the wait on the next pass, with its status and the log it left.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_that_exited_ends_the_readiness_wait_at_once_with_its_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = never_ready_runtime(dir.path());
+        let log_path = dir.path().join("lemond.log");
+        std::fs::write(&log_path, "lemond: loading\nlemond: unhandled exception\n").unwrap();
+
+        let started = std::time::Instant::now();
+        let error = wait_for_lemonade_cli_status_with_parent(
+            &manifest,
+            "127.0.0.1",
+            1,
+            // Long enough that waiting it out would be unmistakable.
+            Duration::from_mins(2),
+            Some(&log_path),
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+            &mut || ServerProcess::Exited(describe_exit_code(134)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the wait sat out its timeout against a server that was already gone"
+        );
+        assert!(error.contains("the server exited"), "{error}");
+        assert!(error.contains("exit code 134 (0x00000086)"), "{error}");
+        assert!(error.contains("unhandled exception"), "{error}");
+    }
+
+    /// The other side of it: a server that is still running is still waited
+    /// for, and the timeout failure is the one it always was. Without this, a
+    /// probe that reported every server as exited would pass the test above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_that_is_still_running_is_waited_for_until_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = never_ready_runtime(dir.path());
+
+        let error = wait_for_lemonade_cli_status_with_parent(
+            &manifest,
+            "127.0.0.1",
+            1,
+            Duration::from_millis(700),
+            None,
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+            &mut || ServerProcess::Running,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            !error.contains("the server exited"),
+            "a running server must not be reported as gone: {error}"
+        );
+        assert!(error.contains("did not become ready"), "{error}");
+    }
+
+    /// A child this process spawned and reaped reads as exited, with the code
+    /// it exited on -- the half of the wait that `ServerProcess` values alone
+    /// cannot show.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_child_that_has_exited_reads_as_exited_with_its_code() {
+        let child = ProcessCommand::new("sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lemond = LemondChild::Child(child);
+        // `try_wait` reaps on the first look that finds it gone, so poll until
+        // it does rather than racing the exit.
+        for _ in 0..500 {
+            if let ServerProcess::Exited(status) = lemond.state() {
+                assert_eq!(status, "exit code 7 (0x00000007)");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the child never read as exited");
+    }
+
+    /// And one that is still running does not, however long it is asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_child_that_is_still_running_does_not_read_as_exited() {
+        let child = ProcessCommand::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lemond = LemondChild::Child(child);
+        let state = lemond.state();
+        let _ = crate::state::terminate_pid(lemond.id(), true);
+        let _ = lemond.wait();
+        assert_eq!(state, ServerProcess::Running);
     }
 }

@@ -220,6 +220,17 @@ pub(super) const RENDER_GROUP_ID: &str = "fix-4-render-group";
 pub(super) const PATH_ID: &str = "fix-6-path";
 pub(super) const IGPU_DGPU_ID: &str = "fix-9-igpu-dgpu";
 
+/// The id the Lemonade engine's backend test run points a user at when the
+/// llama.cpp server it installed will not run.
+///
+/// Published from here, like [`crate::windows_driver::DISPLAY_DRIVER_OLD_FIX_ID`],
+/// because the engine that prints `apply with: rocm fix <id>` lives in another
+/// crate: a literal there could name an id this catalog does not have, and
+/// `rocm fix` would then answer the line the user was told to run with "unknown
+/// id". `the_backend_crash_id_is_in_the_catalog_and_answers_where_the_engine_runs`
+/// holds the pairing.
+pub const LLAMACPP_BACKEND_CRASH_FIX_ID: &str = "fix-25-llamacpp-backend-crash";
+
 /// The recipe registry. Mirrors the diagnosis catalog; only the small, safe
 /// fixes carry a `runner`, and what each one does can differ by platform.
 pub(super) const RECIPES: &[FixRecipe] = &[
@@ -1072,6 +1083,41 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         applies_on: PRINT_ON_LINUX_AND_WSL,
         runner: None,
     },
+    // No checker produces this id: it is raised by the Lemonade engine's own
+    // backend test run, which has the binary in its hand and knows the exit
+    // code, where `rocm diagnose` sees neither. The catalog still answers for
+    // it, because the engine prints `apply with: rocm fix <id>` and `rocm fix`
+    // has to resolve every id the CLI prints. Print-only on all three families:
+    // the remedy is a reinstall the user may not want run for them mid-serve,
+    // or a Visual C++ runtime that needs the Windows administrator prompt.
+    FixRecipe {
+        fix_id: LLAMACPP_BACKEND_CRASH_FIX_ID,
+        title: "The installed llama.cpp backend will not run",
+        rationale: "Lemonade's llama.cpp server is installed, but running it ends immediately instead of starting a server: rocm-cli ran it with --version and --list-devices after the install and it exited with a failure status, or never answered at all. Every library it names resolves, so a presence check passes; what fails is loading or starting the program itself. On Windows an access violation (0xC0000005) is almost always a Visual C++ runtime older than the build needs, which is fix-21-msvc-redist-outdated; a missing DLL reports 0xC0000135 instead. On Linux it is usually a system library of a different version than the build was made against. An interrupted download leaves a truncated binary that fails the same way on either.",
+        commands: &[
+            "# Run the server yourself to see what it prints. The message that sent",
+            "# you here names the binary it ran:",
+            "<llama-server path> --version",
+            "# Fetch the backend again, which replaces a truncated or mismatched build:",
+            "rocm engines install lemonade --reinstall",
+            "# Windows only, and only for exit code 0xC0000005: update the Visual C++",
+            "# runtime, which is a plan of its own:",
+            "#   rocm fix fix-21-msvc-redist-outdated",
+        ],
+        needs_sudo: false,
+        needs_reboot: false,
+        needs_relogin: false,
+        verify: "rocm serve <model> --engine lemonade",
+        verify_linux: None,
+        notes: &[
+            "The exit code is reported in hexadecimal as well as in decimal because the Windows status codes that name a crash are published in hex: 0xC0000005 is an access violation and 0xC0000135 a DLL that could not be found, while the same numbers in decimal (-1073741819 and -1073741515) say nothing.",
+            "A backend that starts but lists no GPU device is a different failure, and this entry is not it: serving is refused there rather than run on the CPU, and what to look at is the GPU driver, through `rocm examine` and `rocm diagnose`.",
+            "ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN=1 turns the test run off for a host where it is wrong about a backend that does work. It repairs nothing: the server that would not run is then started anyway, and the failure moves back to where it was, minutes later and without an exit code.",
+        ],
+        doc_url: None,
+        applies_on: PRINT_ON_LINUX_WINDOWS_AND_WSL,
+        runner: None,
+    },
 ];
 
 /// Assert that a recipe whose steps span more than one shell says which shell
@@ -1746,13 +1792,63 @@ mod tests {
         let count = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), count, "duplicate fix-id in RECIPES");
-        // 24 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
+        // 25 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
         // fix-18-comgr-conflict, fix-19-shm-too-small,
         // fix-21-msvc-redist-outdated, fix-22-display-driver-old,
-        // fix-23-vllm-extension-load, fix-24-vllm-gpu-memory-fault and the
-        // informational info-20-gpu-no-rocm-support among them) plus the 7 WSL
-        // ones.
-        assert_eq!(count, 31, "expected 31 catalog entries");
+        // fix-23-vllm-extension-load, fix-24-vllm-gpu-memory-fault,
+        // fix-25-llamacpp-backend-crash and the informational
+        // info-20-gpu-no-rocm-support among them) plus the 7 WSL ones.
+        assert_eq!(count, 32, "expected 32 catalog entries");
+    }
+
+    /// The id the Lemonade engine prints is in this catalog, and it applies on
+    /// every family that engine runs on, so the `apply with: rocm fix <id>`
+    /// line the engine prints is one `rocm fix` answers rather than refuses.
+    ///
+    /// This is the half of the pairing that lives here. The other half -- that
+    /// the engine's message names *this* constant rather than a literal of its
+    /// own -- is held in the engine, which reads the constant.
+    #[test]
+    fn the_backend_crash_id_is_in_the_catalog_and_answers_where_the_engine_runs() {
+        let recipe =
+            find_recipe(LLAMACPP_BACKEND_CRASH_FIX_ID).expect("the engine's id is in the catalog");
+        assert_eq!(
+            recipe.os_scope(),
+            vec!["linux", "windows", "wsl"],
+            "the Lemonade engine runs on all three, so `rocm fix` has to answer on all three"
+        );
+        for os in recipe.os_scope() {
+            assert_eq!(
+                recipe.class_on_os(os),
+                FixClass::PrintOnly,
+                "{os}: the remedy is a reinstall or an administrator-prompt install, \
+                 neither of which the CLI carries out for the user"
+            );
+        }
+        assert!(
+            !recipe.commands.is_empty() && !recipe.verify.is_empty(),
+            "a print-only entry with nothing to copy and nothing to verify tells the user nothing"
+        );
+    }
+
+    /// The crash entry points at the outdated-runtime entry by name, so the
+    /// Windows case that produced it has somewhere to go. A rename of either id
+    /// that left the reference behind would send a user to an unknown id.
+    #[test]
+    fn the_backend_crash_entry_points_at_an_id_that_exists() {
+        let recipe =
+            find_recipe(LLAMACPP_BACKEND_CRASH_FIX_ID).expect("the engine's id is in the catalog");
+        let text = std::iter::once(recipe.rationale)
+            .chain(recipe.commands.iter().copied())
+            .chain(recipe.notes.iter().copied())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let named = "fix-21-msvc-redist-outdated";
+        assert!(text.contains(named), "{named} is not named by the entry");
+        assert!(
+            is_catalog_id(named),
+            "{named} is named by the entry but is not in the catalog"
+        );
     }
 
     #[test]
