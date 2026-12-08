@@ -25,6 +25,11 @@ use crate::state::{MAX_TAIL_READ, parse_http_endpoint, resolve_lemonade_model_re
 
 const STARTUP_FAILURE_LOG_TAIL_LINES: usize = 80;
 
+/// The variable `lemond` reads its API key from, and Lemonade's own CLI presents.
+/// `lemonade_process_environment_vars` sets it and the backend install client
+/// reads it, so both name it through this.
+pub(crate) const LEMONADE_API_KEY_ENV: &str = "LEMONADE_API_KEY";
+
 /// Environment variables to set on a child: a name and a value.
 #[cfg(any(windows, test))]
 type EnvironmentVars = Vec<(&'static str, OsString)>;
@@ -520,7 +525,7 @@ pub(crate) fn lemonade_process_environment_vars(
     // `status` probe) auto-present the same env var — so translating it once here
     // both secures the server and keeps our readiness checks authenticated.
     if let Some(api_key) = rocm_engine_protocol::resolve_endpoint_api_key() {
-        vars.push(("LEMONADE_API_KEY", OsString::from(api_key)));
+        vars.push((LEMONADE_API_KEY_ENV, OsString::from(api_key)));
     }
     Ok(vars)
 }

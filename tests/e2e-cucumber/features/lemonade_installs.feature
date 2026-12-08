@@ -20,7 +20,7 @@ Feature: Lemonade installs on disk
   # libraries on a host whose libraries are new; lemonade-installs-10, -11 and
   # -12 need it for the nearly full drive again, which stops them before
   # anything is downloaded, lemonade-installs-13 needs it to report a nearly
-  # full drive for a reinstall, and lemonade-installs-14 to -18, about the
+  # full drive for a reinstall, and lemonade-installs-14 to -19, about the
   # backend install's progress, need it to send the install to a stand-in
   # server (see the comment above them).
   #
@@ -32,8 +32,8 @@ Feature: Lemonade installs on disk
   # runtime becomes active: `a_copy_inside_another_registered_runtime_is_not_offered_for_deletion`
   # in apps/rocm/src/storage.rs. A name filter skips the OS gates, so run them
   # alone with the host's own set: on Linux
-  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-9]|1[013-8]) "`, on Windows
-  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-6]|12|1[4-8]) "`.
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-9]|1[013-9]) "`, on Windows
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-6]|12|1[4-9]) "`.
 
   @id:lemonade-installs-refused-without-space
   Scenario: lemonade-installs-01 - A Lemonade install the drive cannot hold is refused before downloading
@@ -264,5 +264,17 @@ Feature: Lemonade installs on disk
   Scenario: lemonade-installs-18 - A failure Lemonade reports after saying the install completed still fails it
     Given Lemonade's backend install says it completed and then reports a failure
     When the user serves a model and Lemonade installs its backend
-    Then the user is told the reason Lemonade gave for the failure
+    Then serving stops with the reason Lemonade gave and does not ask it to install again
     And the backend install does not complete
+
+  # A `lemond` started from an environment that holds `LEMONADE_API_KEY` requires
+  # it, and the backend install request is the one `rocm` sends it, so the request
+  # carries that key (`install_api_key` in engines/lemonade/src/backend_install.rs).
+  # The stand-in enforces no key and records the header the request carried.
+  @id:lemonade-installs-environment-key-is-presented @requires-no-gpu
+  Scenario: lemonade-installs-19 - A Lemonade API key in the environment is presented by the backend install
+    Given Lemonade's backend install succeeds
+    And the user's environment holds a Lemonade API key
+    When the user serves a model and Lemonade installs its backend
+    Then Lemonade was asked to install the backend with that key
+    And the backend install completes

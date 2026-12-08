@@ -10,8 +10,9 @@
 //! of the Lemonade release the engine pins (`progress`, `complete` and `error`
 //! server-sent events). Each request takes the next scripted attempt in order
 //! and the last attempt answers every later one, so a script can fail once and
-//! then succeed, or hold a connection open for good. The engine reaches it
-//! through `ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT`.
+//! then succeed, or hold a connection open for good. It records the body and the
+//! `Authorization` header of every request but enforces no key. The engine reaches
+//! it through `ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT`.
 //!
 //! It runs on its own thread, so a blocking `rocm` subprocess cannot stall it.
 
@@ -22,7 +23,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::header;
+use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use futures::stream;
@@ -59,7 +60,8 @@ pub fn progress(file: &str, index: u32, files: u32, bytes: u64, total: u64) -> S
     }
 }
 
-/// The `complete` event that ends a successful install.
+/// The `complete` event. Lemonade sends it when the last runtime step is done and the
+/// install is finished only when the stream then ends without an `error` after it.
 pub fn complete() -> Step {
     Step::Event {
         name: "complete",
@@ -67,7 +69,7 @@ pub fn complete() -> Step {
     }
 }
 
-/// The `error` event that ends a failed install.
+/// The `error` event: the install failed, whether it comes before a `complete` or after it.
 pub fn failure(message: &str) -> Step {
     Step::Event {
         name: "error",
@@ -79,6 +81,7 @@ pub fn failure(message: &str) -> Step {
 struct Shared {
     attempts: Vec<Vec<Step>>,
     requests: Mutex<Vec<Value>>,
+    authorizations: Mutex<Vec<Option<String>>>,
 }
 
 /// A running stand-in; stops serving when dropped.
@@ -94,6 +97,7 @@ impl FakeLemond {
         let shared = Arc::new(Shared {
             attempts,
             requests: Mutex::new(Vec::new()),
+            authorizations: Mutex::new(Vec::new()),
         });
         let app = Router::new()
             .route("/api/v1/install", post(install))
@@ -109,6 +113,16 @@ impl FakeLemond {
         self.server.base_url()
     }
 
+    /// The `Authorization` header each install request carried (`None` for a
+    /// request without one), in the order the requests came.
+    pub fn authorizations(&self) -> Vec<Option<String>> {
+        self.shared
+            .authorizations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// The JSON bodies of the install requests received, oldest first.
     pub fn requests(&self) -> Vec<Value> {
         self.shared
@@ -119,7 +133,21 @@ impl FakeLemond {
     }
 }
 
-async fn install(State(shared): State<Arc<Shared>>, Json(request): Json<Value>) -> Response {
+async fn install(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    shared
+        .authorizations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        );
     let attempt = {
         let mut requests = shared
             .requests
@@ -158,18 +186,34 @@ mod tests {
 
     /// POST an install request and read the whole response.
     fn post_install(server: &FakeLemond) -> String {
+        post_install_with(server, "")
+    }
+
+    /// [`post_install`] with `extra_headers` (each line ending in `\r\n`) added.
+    fn post_install_with(server: &FakeLemond, extra_headers: &str) -> String {
         let port = server.server.port();
         let body = r#"{"recipe":"llamacpp","backend":"rocm"}"#;
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         write!(
             stream,
-            "POST /api/v1/install HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/v1/install HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         response
+    }
+
+    #[test]
+    fn the_authorization_header_of_each_request_is_recorded() {
+        let server = FakeLemond::start(vec![vec![complete()]]);
+        post_install(&server);
+        post_install_with(&server, "Authorization: Bearer secret\r\n");
+        assert_eq!(
+            server.authorizations(),
+            vec![None, Some("Bearer secret".to_owned())]
+        );
     }
 
     #[test]

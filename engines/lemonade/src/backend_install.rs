@@ -34,9 +34,9 @@ use rocm_core::step_progress::{ProgressConfig, Sample, StepProgress};
 use serde_json::{Value, json};
 
 use crate::LLAMACPP_RECIPE;
+use crate::process::LEMONADE_API_KEY_ENV;
 
 const INSTALL_PATH: &str = "/api/v1/install";
-const LEMONADE_API_KEY_ENV: &str = "LEMONADE_API_KEY";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest the stream may send nothing before the install is given up on.
@@ -61,7 +61,7 @@ pub(crate) fn run_lemonade_backend_install(host: &str, port: u16, backend: &str)
     let api_key = install_api_key(
         rocm_engine_protocol::resolve_endpoint_api_key(),
         std::env::var(LEMONADE_API_KEY_ENV).ok(),
-    );
+    )?;
     install_over_endpoint(
         &format_http_base_url(host, port),
         backend,
@@ -77,13 +77,27 @@ pub(crate) fn run_lemonade_backend_install(host: &str, port: u16, backend: &str)
 /// (`lemonade_process_environment_vars` in `process.rs`), so it requires whichever
 /// of the two this picks. `lemonade backends install`, which this request replaces,
 /// presented that variable itself (`--api-key` is bound to it in Lemonade's
-/// `src/cpp/cli/main.cpp`). A value that could not be sent in a header is treated
-/// as no key, as the managed key's own check does.
-fn install_api_key(managed: Option<String>, inherited: Option<String>) -> Option<String> {
-    managed.or_else(|| {
-        inherited
-            .filter(|key| !key.is_empty() && !rocm_core::endpoint_api_key_has_forbidden_chars(key))
-    })
+/// `src/cpp/cli/main.cpp`).
+///
+/// An inherited value that cannot go in a header is an error and not "no key": the
+/// `lemond` started from this environment requires exactly that value, so a request
+/// without it is a 401 that names nothing. (A managed key that fails the same check
+/// never reaches `lemond`, which is why [`resolve_endpoint_api_key`] may drop it.)
+///
+/// [`resolve_endpoint_api_key`]: rocm_engine_protocol::resolve_endpoint_api_key
+fn install_api_key(managed: Option<String>, inherited: Option<String>) -> Result<Option<String>> {
+    if managed.is_some() {
+        return Ok(managed);
+    }
+    match inherited {
+        Some(key) if rocm_core::endpoint_api_key_has_forbidden_chars(&key) => bail!(
+            "{LEMONADE_API_KEY_ENV} holds a control character, which cannot be sent in an HTTP \
+             header, and the Lemonade server started from this environment requires that exact \
+             value; unset it or use a key without one"
+        ),
+        Some(key) if key.is_empty() => Ok(None),
+        other => Ok(other),
+    }
 }
 
 /// [`run_lemonade_backend_install`] against a whole endpoint URL.
@@ -190,6 +204,40 @@ fn refusal_reason(response: ureq::Response) -> String {
         .unwrap_or_else(|| body.trim().to_owned())
 }
 
+/// An `error` Lemonade sent after it had already said `complete`: its check of the
+/// finished install failed. It is a failure of the install as it stands rather than
+/// of a transfer, so a second request would find the runtime in place and answer
+/// `complete` (Lemonade writes the runtime's `version.txt` before it sends
+/// `complete`, and a request for a runtime already installed has no runtime step),
+/// which is why [`install_llamacpp_backend_with_retry`] does not repeat it.
+///
+/// [`install_llamacpp_backend_with_retry`]: crate::llamacpp_backend::install_llamacpp_backend_with_retry
+#[derive(Debug)]
+pub(crate) struct FailedAfterComplete(String);
+
+impl FailedAfterComplete {
+    pub(crate) fn new(reason: impl Into<String>) -> Self {
+        Self(reason.into())
+    }
+}
+
+impl std::fmt::Display for FailedAfterComplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FailedAfterComplete {}
+
+/// `error`'s failure, as a [`FailedAfterComplete`] where `complete` came first.
+fn after_complete(error: anyhow::Error, completed: bool) -> anyhow::Error {
+    if completed {
+        anyhow::Error::new(FailedAfterComplete::new(format!("{error:#}")))
+    } else {
+        error
+    }
+}
+
 /// Read server-sent events from `reader` until the server ends the stream,
 /// failing on `error` at any point and on a stream that ends without `complete`,
 /// which is a server that died.
@@ -212,7 +260,8 @@ fn follow_install_stream(
     for line in reader.lines() {
         let line = line.map_err(|error| stream_error(&error, stall))?;
         if line.is_empty() {
-            completed |= handle_event(&event, &data, progress)?;
+            completed |= handle_event(&event, &data, progress)
+                .map_err(|error| after_complete(error, completed))?;
             event.clear();
             data.clear();
         } else if let Some(name) = line.strip_prefix("event:") {
@@ -227,7 +276,8 @@ fn follow_install_stream(
         // does not use, and carries nothing to act on.
     }
     // A last event the server closed the connection on without the blank line.
-    completed |= handle_event(&event, &data, progress)?;
+    completed |=
+        handle_event(&event, &data, progress).map_err(|error| after_complete(error, completed))?;
     if completed {
         return Ok(());
     }
@@ -423,18 +473,28 @@ mod tests {
     fn the_managed_key_wins_over_the_inherited_one_and_the_inherited_one_is_the_fallback() {
         let key = |text: &str| Some(text.to_owned());
         assert_eq!(
-            install_api_key(key("managed"), key("inherited")),
+            install_api_key(key("managed"), key("inherited")).unwrap(),
             key("managed")
         );
-        assert_eq!(install_api_key(None, key("inherited")), key("inherited"));
-        assert_eq!(install_api_key(None, None), None);
+        assert_eq!(
+            install_api_key(None, key("inherited")).unwrap(),
+            key("inherited")
+        );
+        assert_eq!(install_api_key(None, None).unwrap(), None);
+        assert_eq!(install_api_key(None, key("")).unwrap(), None);
     }
 
     #[test]
-    fn an_inherited_key_that_cannot_go_in_a_header_is_no_key() {
-        for bad in ["", "key\r\ninject", "tab\there"] {
-            assert_eq!(install_api_key(None, Some(bad.to_owned())), None, "{bad:?}");
+    fn an_inherited_key_that_cannot_go_in_a_header_is_refused_by_name() {
+        for bad in ["key\r\ninject", "tab\there"] {
+            let error = install_api_key(None, Some(bad.to_owned())).unwrap_err();
+            assert!(
+                format!("{error}").starts_with("LEMONADE_API_KEY holds a control character"),
+                "{bad:?}: {error}"
+            );
         }
+        // A managed key wins before the inherited one is looked at.
+        assert!(install_api_key(Some("managed".to_owned()), Some("a\tb".to_owned())).is_ok());
     }
 
     #[test]
@@ -532,15 +592,32 @@ mod tests {
             format!("{error}"),
             "ROCm cannot run from this cache directory"
         );
+        assert!(
+            error.downcast_ref::<FailedAfterComplete>().is_some(),
+            "an error after `complete` must be told apart from one before it: {error:#}"
+        );
+    }
+
+    #[test]
+    fn an_error_before_complete_is_not_a_failure_after_it() {
+        let stream = "event: error\ndata: {\"error\":\"disk full\"}\n\n";
+        let error = follow(stream, &SharedBuf::default()).unwrap_err();
+        assert!(error.downcast_ref::<FailedAfterComplete>().is_none());
     }
 
     #[test]
     fn a_second_complete_after_a_fallback_still_finishes() {
+        let buf = SharedBuf::default();
         let stream = format!(
             "{COMPLETE}{}{COMPLETE}",
             progress_event("tarball.zip", 2, 10, 100)
         );
-        follow(&stream, &SharedBuf::default()).unwrap();
+        follow(&stream, &buf).unwrap();
+        assert!(
+            buf.text().contains("[2/2] tarball.zip"),
+            "what Lemonade sent after the first `complete` must be followed: {}",
+            buf.text()
+        );
     }
 
     #[test]

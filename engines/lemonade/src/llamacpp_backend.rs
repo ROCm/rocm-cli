@@ -96,6 +96,13 @@ pub(crate) const BACKEND_INSTALL_RETRY_FAILED: &str = concat!(
     "` and then retry `rocm serve`"
 );
 
+/// The context [`install_llamacpp_backend_with_retry`] puts on a failure that came
+/// after Lemonade said the install was complete, which it does not retry. It names
+/// no command: what clears the failure is in the reason Lemonade gave, which is the
+/// error it is attached to.
+pub(crate) const BACKEND_INSTALL_FAILED_AFTER_COMPLETE: &str =
+    "Lemonade's check of the installed backend failed, so the install was not retried";
+
 /// Ask Lemonade which llama.cpp backends it supports on this GPU, choose the best
 /// one (`LLAMACPP_BACKEND_PRIORITY`), install it if necessary, and return its name.
 /// Retry the backend install itself once, rather than the whole Lemonade runtime
@@ -109,6 +116,15 @@ pub(crate) fn install_llamacpp_backend_with_retry(
 ) -> Result<()> {
     match install() {
         Ok(()) => Ok(()),
+        // A second request would find the runtime Lemonade has already put in
+        // place, answer `complete`, and report an install that failed as done.
+        Err(first_error)
+            if first_error
+                .downcast_ref::<crate::backend_install::FailedAfterComplete>()
+                .is_some() =>
+        {
+            Err(first_error.context(BACKEND_INSTALL_FAILED_AFTER_COMPLETE))
+        }
         Err(first_error) => {
             eprintln!("Lemonade backend installation failed; retrying once: {first_error:#}");
             install().context(BACKEND_INSTALL_RETRY_FAILED)
@@ -481,6 +497,29 @@ mod tests {
             "{BACKEND_INSTALL_RETRY_FAILED}"
         );
         assert!(rendered.contains("retry `rocm serve`"), "{rendered}");
+    }
+
+    #[test]
+    fn a_failure_after_lemonade_said_complete_is_not_retried() {
+        let mut attempts = 0;
+
+        let error = install_llamacpp_backend_with_retry(|| {
+            attempts += 1;
+            Err(crate::backend_install::FailedAfterComplete::new("disk full").into())
+        })
+        .unwrap_err();
+        let rendered = format!("{error:#}");
+
+        assert_eq!(attempts, 1, "{rendered}");
+        assert!(rendered.contains("disk full"), "{rendered}");
+        assert!(
+            rendered.contains(BACKEND_INSTALL_FAILED_AFTER_COMPLETE),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("retrying once"),
+            "no retry was made: {rendered}"
+        );
     }
 
     fn test_manifest(runtime_dir: PathBuf) -> LemonadeInstallManifest {

@@ -17,7 +17,7 @@
 //! lane, and only the ROCm version the alignment targets comes from an
 //! `e2e-test-hooks` override.
 //!
-//! And the steps of lemonade-installs-14 to -18, what `rocm serve` shows while
+//! And the steps of lemonade-installs-14 to -19, what `rocm serve` shows while
 //! Lemonade's backend installs (ROCMAI-788). A stand-in `lemond`
 //! (`e2e_cucumber::fake_lemond_install`) plays a scripted event stream, and the
 //! same build's hooks send the install to it, shorten the notice period and the wait
@@ -1381,25 +1381,77 @@ async fn lemonade_backend_fails_after_complete(world: &mut E2eWorld) {
         vec![vec![
             progress("llama.zip", 1, 2, 100, 0),
             complete(),
-            // Long enough that a client which stopped reading at `complete`
-            // would already have finished the install.
-            Step::Wait(Duration::from_millis(300)),
             failure("disk full"),
         ]],
     );
 }
 
+/// What the failure after `complete` ends serving with: Lemonade's reason, said
+/// once, and no second request, which would find the runtime in place and answer
+/// `complete` (`FailedAfterComplete` in `engines/lemonade/src/backend_install.rs`).
+#[then("serving stops with the reason Lemonade gave and does not ask it to install again")]
+async fn assert_failure_after_complete_is_final(world: &mut E2eWorld) {
+    let stderr = serve_stderr(world);
+    assert!(
+        stderr.contains(
+            "Lemonade's check of the installed backend failed, so the install was not retried"
+        ) && stderr.contains("disk full"),
+        "expected Lemonade's reason with the note that the install was not retried:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("retrying once"),
+        "a failure after `complete` must not be retried:\n{stderr}"
+    );
+    let requests = world
+        .fake_lemond
+        .as_ref()
+        .expect("the stand-in Lemonade was started")
+        .requests();
+    assert_eq!(requests.len(), 1, "install requests: {requests:?}");
+}
+
 #[then("the backend install does not complete")]
 async fn assert_backend_install_did_not_complete(world: &mut E2eWorld) {
-    assert_ne!(
-        world.cli_rc,
-        Some(0),
-        "serving must not succeed:\n{}",
-        serve_stderr(world)
-    );
+    // The scripted hook ends serving with an error whether or not the install
+    // worked, so the exit code says nothing; the marker it prints only after a
+    // successful install does.
     assert!(
         !serve_stderr(world).contains(SCRIPTED_INSTALL_FINISHED),
         "the install was reported finished although Lemonade failed it:\n{}",
+        serve_stderr(world)
+    );
+}
+
+#[given("Lemonade's backend install succeeds")]
+async fn lemonade_backend_install_succeeds(world: &mut E2eWorld) {
+    script_backend_install(
+        world,
+        vec![vec![progress("llama.zip", 1, 2, 100, 0), complete()]],
+    );
+}
+
+const ENVIRONMENT_API_KEY: &str = "key-from-the-environment";
+
+#[given("the user's environment holds a Lemonade API key")]
+async fn environment_holds_lemonade_api_key(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("LEMONADE_API_KEY", ENVIRONMENT_API_KEY.into()));
+}
+
+/// The stand-in enforces no key, so this is what shows the install client
+/// presents the variable its `lemond` would have required.
+#[then("Lemonade was asked to install the backend with that key")]
+async fn assert_install_presented_environment_key(world: &mut E2eWorld) {
+    let authorizations = world
+        .fake_lemond
+        .as_ref()
+        .expect("the stand-in Lemonade was started")
+        .authorizations();
+    assert_eq!(
+        authorizations,
+        vec![Some(format!("Bearer {ENVIRONMENT_API_KEY}"))],
+        "the install request must carry the key from the environment:\n{}",
         serve_stderr(world)
     );
 }
