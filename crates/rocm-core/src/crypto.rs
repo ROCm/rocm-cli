@@ -7,9 +7,10 @@
 //! Generic — not model-catalog-specific; the model-recipe-index signed-catalog
 //! verification built on top of these primitives lives elsewhere in the crate.
 //!
-//! Also home to the lowercase-hex SHA-256 helpers the rest of the workspace
-//! formats digests with: the `sha2` 0.11 digest output has no `LowerHex`
-//! implementation, so `format!("{:x}", hasher.finalize())` does not compile.
+//! Also home to the lowercase-hex SHA-256 helpers (`sha256_hex`, `hex_lower`,
+//! `hash_reader`) that crates in the workspace format and stream digests with:
+//! the `sha2` 0.11 digest output has no `LowerHex` implementation, so
+//! `format!("{:x}", hasher.finalize())` does not compile.
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -124,10 +125,10 @@ pub fn generate_rsa_signing_keypair() -> Result<(String, String)> {
     use rsa::PrivateKey;
     use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
 
-    // `SysRng` draws straight from the operating system CSPRNG. It is the
-    // workspace `rand`'s generator, and `PrivateKey::new` accepts it because
-    // `rsa` 0.10 and `rand` 0.10 share `rand_core` 0.10; a `rand` major that moved
-    // `rand_core` again would stop compiling here rather than mismatch silently.
+    // `SysRng` draws straight from the operating system CSPRNG. `PrivateKey::new`
+    // takes it because the workspace pins `rsa` 0.10 and `rand` 0.10 (root
+    // `Cargo.toml`), which both build on `rand_core` 0.10, and `rand` exposes it
+    // through its default `sys_rng` feature.
     let mut rng = rand::rngs::SysRng;
     let private_key =
         PrivateKey::new(&mut rng, 2048).context("failed to generate RSA signing key")?;
@@ -320,7 +321,8 @@ mod tests {
 
     #[test]
     fn hash_reader_digests_and_counts_every_byte_across_short_and_interrupted_reads() {
-        // Longer than the helper's 64 KiB buffer, so one `read` cannot take it all.
+        // 200 kB handed out in 7_919-byte pieces: many short reads, each preceded by an
+        // interruption.
         let data: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
         let mut reader = InterruptedThenChunked {
             data: &data,

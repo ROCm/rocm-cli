@@ -3987,7 +3987,6 @@ dependencies = [
  "rocm-engine-protocol",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "tokio",
  "ureq",
 ]
@@ -6200,7 +6199,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "syn 3.0.10",
  "tar",
  "tempfile",

@@ -723,6 +723,8 @@ fn fingerprint_with_limit(server: &Path, deadline: Instant, limit: u64) -> std::
         }
         hasher.update(&buffer[..read]);
     }
+    // Formatted here, not with `rocm_core::crypto::hex_lower`: this library has only a
+    // dev-dependency edge to rocm-core (see the comment in this crate's Cargo.toml).
     let mut hex = String::new();
     for byte in &hasher.finalize() {
         let _ = write!(hex, "{byte:02x}");

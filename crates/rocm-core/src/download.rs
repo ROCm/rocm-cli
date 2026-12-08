@@ -732,7 +732,7 @@ mod tests {
     }
     #[test]
     // This guards the resume path re-seeding `written` from the partial file
-    // already on disk (see `written = std::io::copy(...)` above), not the
+    // already on disk (the `hash_reader` call in `download_attempt`'s resume block), not the
     // high-water-mark clamp itself — it would pass unchanged with the clamp
     // removed entirely. `download_with_progress_stays_monotonic_after_a_discarded_restart`
     // below is the one that actually exercises the clamp.
