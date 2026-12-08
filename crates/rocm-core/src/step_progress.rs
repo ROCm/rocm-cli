@@ -247,9 +247,15 @@ struct Inner {
 impl Inner {
     fn write_line(&mut self, line: &str) {
         // One write per line so another writer to the same stream cannot land
-        // in the middle of it. A closed stream has nobody left to tell.
-        let _ = self.out.write_all(format!("{line}\n").as_bytes());
-        let _ = self.out.flush();
+        // in the middle of it. A closed stream has nobody left to tell, and
+        // `rocm` ends on SIGPIPE by default (`reset_sigpipe` in `apps/rocm`), so
+        // the write runs with it ignored: a reader that went away must not end
+        // the step this line only reports on.
+        let out = &mut self.out;
+        let _ = crate::with_sigpipe_ignored(|| {
+            out.write_all(format!("{line}\n").as_bytes())?;
+            out.flush()
+        });
     }
 }
 
@@ -678,6 +684,51 @@ mod tests {
                 .starts_with("Downloading engine: lemonade.zip 2.0 KiB / 4.0 KiB (50%), "),
             "{:?}",
             buf.text()
+        );
+    }
+
+    /// A line for a reader that has gone away must not end the process. `rocm`
+    /// runs with SIGPIPE at its default action (`reset_sigpipe` in `apps/rocm`),
+    /// under which the write to a closed pipe is fatal unless the writer ignores
+    /// the signal. The disposition is process-wide and the harness leaves it
+    /// ignored, so the check runs in a re-executed child that installs the
+    /// default first, as `sigpipe::tests` do.
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)] // libc::signal, to install the default action in the child
+    fn a_progress_line_for_a_reader_that_has_gone_does_not_end_the_process() {
+        use std::process::{Command, Stdio};
+
+        const ARM: &str = "ROCM_TEST_STEP_PROGRESS_SIGPIPE_ARM";
+        if std::env::var_os(ARM).is_some() {
+            // SAFETY: installing a signal disposition is always safe.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            }
+            let mut reader = Command::new("true")
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("spawn a process that exits immediately");
+            let stdin = reader.stdin.take().expect("its stdin");
+            reader.wait().expect("reap it, so the read end is closed");
+            let progress =
+                StepProgress::start_with("Installing", ProgressConfig::default(), Box::new(stdin));
+            progress.report(&sample(1, None));
+            return;
+        }
+
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "step_progress::tests::a_progress_line_for_a_reader_that_has_gone_does_not_end_the_process",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(ARM, "1")
+            .status()
+            .expect("re-exec the test arm in a child process");
+        assert!(
+            status.success(),
+            "the child was ended by the write to a closed pipe: {status:?}"
         );
     }
 }
