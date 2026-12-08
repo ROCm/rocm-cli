@@ -24,10 +24,12 @@ mod cli_report;
 mod comfyui;
 mod config_cmd;
 mod dash;
+mod dash_daemon;
 mod dash_seam;
 mod diagnose_model;
 // Unix-only: its generators plant symlinks with `std::os::unix::fs::symlink`.
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod deletion_properties;
 mod diagnose_cmd;
 mod driver_install;
@@ -51,21 +53,27 @@ mod model_fit;
 mod prompt_text;
 mod provider_keys;
 mod providers;
+mod python_install;
 mod remote;
 mod rocm_argv;
 mod runtime_adopt;
+mod runtime_advisory;
 mod runtime_install_finalize;
 mod runtime_registry;
 mod runtime_services;
 mod runtime_uninstall;
 mod runtimes_cmd;
 mod serve_cmd;
+mod serve_device_probe;
+mod serve_engine_select;
 mod serve_port;
+mod serve_progress;
 mod serve_recipe;
 mod serve_summary;
 mod service_control;
 mod service_hints;
 mod service_launch;
+mod service_log_follow;
 mod service_records;
 mod services_cmd;
 mod services_text;
@@ -102,13 +110,11 @@ mod update_cmd;
 // `update_cmd.rs`'s `apply_runtime_update`/`append_update_activate_summary`
 // call into `runtimes_cmd` directly too, via their own imports rather than
 // this re-export. `env_root_for_service`, `attach_background_stdio`,
-// `detach_background_command`, `managed_engine_startup_failure_detail`,
-// `managed_service_process_command`, and
-// `ensure_public_service_has_endpoint_key` are no longer needed here either:
-// their only caller outside `dispatch()`, `restart_internal_managed_service`
-// (and the endpoint-key check inside it), moved out to `services_text.rs` and
-// has since moved on to `service_control.rs`, which reaches them via its own
-// imports instead.
+// `detach_background_command`, `managed_engine_startup_failure_detail`, and
+// `managed_service_process_command` are no longer needed here either: their
+// only caller outside `dispatch()`, `restart_internal_managed_service`, moved
+// out to `services_text.rs` and has since moved on to `service_control.rs`,
+// which reaches them via its own imports instead.
 // `record_cli_audit_event`, `cli_lifecycle_log_path` and `sanitize_log_value`
 // (from `cli_audit.rs`) are re-imported so other modules keep reaching them as
 // `crate::<name>`.
@@ -169,13 +175,14 @@ use crate::model_fit::{
 use crate::runtimes_cmd::{current_runtime_manifest, runtimes};
 use crate::serve_cmd::{ServeArgs, serve};
 use crate::service_control::run_internal_sandbox_tool;
+use crate::service_log_follow::follow_service_logs;
 // Reached only as `super::run_approved_service_action` from
 // `advised_commands.rs`'s test, so a non-test build does not carry it.
 #[cfg(test)]
 use crate::services_cmd::run_approved_service_action;
 use crate::services_cmd::services;
 use crate::services_text::{
-    follow_service_logs, render_internal_status_text, render_logs_browser_text, render_logs_text,
+    render_internal_status_text, render_logs_browser_text, render_logs_text,
     render_service_logs_text,
 };
 use crate::setup_cmd::{render_setup_status_text, setup};
@@ -279,6 +286,12 @@ fn main() -> ExitCode {
 /// standard `Result<(), anyhow::Error>` `Termination` behavior (print the
 /// error to stderr, exit 1).
 fn exit_code_for(result: Result<()>) -> ExitCode {
+    exit_code_reporting_to(result, &mut io::stderr())
+}
+
+/// [`exit_code_for`] with the error report written to `stderr`, so a test can
+/// read what the user would see.
+fn exit_code_reporting_to(result: Result<()>, stderr: &mut dyn Write) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -291,11 +304,26 @@ fn exit_code_for(result: Result<()>) -> ExitCode {
                 // ignore a failed write here rather than `eprintln!`, which panics.
                 // A caller with a closed stderr pipe must still see exit code 1, not
                 // a panic that replaces it.
-                let _ = writeln!(io::stderr(), "Error: {e:?}");
+                let _ = writeln!(stderr, "{}", render_error_for_terminal(&e));
                 ExitCode::FAILURE
             }
         }
     }
+}
+
+/// The `Error: …` report `exit_code_for` prints, in the standard `{:?}` form,
+/// with terminal escape sequences and other display-altering characters
+/// removed: an error can quote text this process did not write — a model's
+/// tool name or argument, a provider's error body — and stderr is a terminal
+/// too.
+///
+/// Sanitized as a whole rather than cause by cause: the standard report puts
+/// each cause on its own line, and a string sequence left open ends at its
+/// line, so an open sequence in one message cannot reach the next cause or the
+/// `Caused by:` heading. Rebuilding the report from sanitized causes would have
+/// to reproduce anyhow's layout and would drop its backtrace.
+fn render_error_for_terminal(error: &anyhow::Error) -> String {
+    rocm_core::terminal::sanitize_terminal_text(&format!("Error: {error:?}"))
 }
 
 fn run() -> Result<()> {
@@ -661,6 +689,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Diagnose {
             symptom,
             symptom_file,
+            engine,
             top,
             json,
             distro,
@@ -674,6 +703,10 @@ fn dispatch(cli: Cli) -> Result<()> {
                 .map_err(|error| clap_exit_code(symptom_input::usage_error(&error)))?;
             let model = model.map(|model_ref| {
                 diagnose_model::ModelQuery::new(model_ref, context_size, kv_cache_type)
+            });
+            let symptom = symptom.map(|text| diagnose_cmd::SymptomQuery {
+                text,
+                engine: engine.map(Into::into),
             });
             diagnose(symptom, top, json, distro, model, report, send)
         }
@@ -797,10 +830,24 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Engines { command }) => engines(command),
         Some(Command::Model { verbose }) => {
             let paths = AppPaths::discover()?;
+            // Measure the host once and hand both renderers the same figures.
+            // These were hardcoded `None`, which left every fit verdict reading
+            // "unknown" and the recommendations unable to narrow to what this
+            // machine can run -- a 2 TB-RAM host was told its RAM telemetry was
+            // unavailable.
+            let facts = model_fit::host_model_listing_facts();
             let rendered = if verbose {
-                render_model_registry_verbose_text_with_context_and_host(Some(&paths), None, None)
+                render_model_registry_verbose_text_with_context_and_host(
+                    Some(&paths),
+                    facts.gpu,
+                    facts.host_ram_gib,
+                )
             } else {
-                render_model_registry_text_with_context_and_host(Some(&paths), None, None)
+                render_model_registry_text_with_context_and_host(
+                    Some(&paths),
+                    facts.gpu,
+                    facts.host_ram_gib,
+                )
             };
             print!("{rendered}");
             Ok(())
@@ -939,8 +986,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             force_dev_binaries,
             force,
         }) => {
-            uninstall::reject_force(force.is_some())?;
-            uninstall(UninstallOptions {
+            let options = UninstallOptions {
                 yes,
                 dry_run,
                 keep_binaries,
@@ -948,7 +994,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 keep_data,
                 keep_cache,
                 force_dev_binaries,
-            })
+            };
+            uninstall::reject_force(force.is_some(), &options)?;
+            uninstall(options)
         }
         Some(Command::Completions { shell }) => {
             let mut cmd = completion_command();
@@ -1101,7 +1149,7 @@ fn platform_refusal(ruled_out: PlatformRuleOut, action: GatedEngineAction) -> Op
 /// `append_update_activate_summary`, and `render_sdk_install_success` for the
 /// call sites.
 const ROLLBACK_RECOVERY_HINT: &str = "  next step: if this causes problems, run `rocm runtimes rollback` \
-(no history - undoes only this one activation)";
+to return to the runtime you just left (only one step back is remembered)";
 
 pub(crate) const fn engine_inventory() -> &'static [(&'static str, &'static str)] {
     &[
@@ -1412,6 +1460,49 @@ pub(crate) mod tests {
         assert_eq!(super::exit_code_for(Err(err)), ExitCode::FAILURE);
     }
 
+    /// `report` without the `Stack backtrace:` section anyhow appends when
+    /// `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` is set, so the tests below
+    /// compare the same text whether or not it is.
+    fn without_backtrace(report: &str) -> &str {
+        report
+            .split_once("\n\nStack backtrace")
+            .map_or(report, |(head, _)| head)
+    }
+
+    /// The report as `main` writes it to stderr: an OSC left open in the
+    /// outermost context costs the rest of that line, never the `Caused by:`
+    /// heading or the causes printed after it.
+    #[test]
+    fn an_error_report_on_stderr_carries_no_escape_and_loses_no_line() {
+        let error = anyhow::anyhow!("provider said `x`")
+            .context("chat request \u{9b}2Kfailed")
+            .context("rocm chat could not answer\u{1b}]0;never closed");
+        let mut stderr = Vec::new();
+        assert_eq!(
+            super::exit_code_reporting_to(Err(error), &mut stderr),
+            ExitCode::FAILURE
+        );
+        let stderr = String::from_utf8(stderr).expect("utf-8");
+        assert!(stderr.ends_with('\n'), "{stderr:?}");
+        assert_eq!(
+            without_backtrace(stderr.trim_end_matches('\n')),
+            "Error: rocm chat could not answer\n\nCaused by:\n    0: chat request failed\n    1: provider said `x`"
+        );
+    }
+
+    /// An error can quote a model's or a provider's text, and it is printed to
+    /// a terminal: the escape sequences go, the text around them stays, and
+    /// the `Caused by:` layout of the standard report survives.
+    #[test]
+    fn an_error_quoting_untrusted_text_is_printed_without_its_escapes() {
+        let error = anyhow::anyhow!("provider said `x\u{1b}[2K\u{1b}]0;title\u{7}y\u{9b}1A`")
+            .context("chat request failed");
+        assert_eq!(
+            without_backtrace(&super::render_error_for_terminal(&error)),
+            "Error: chat request failed\n\nCaused by:\n    provider said `xy`"
+        );
+    }
+
     /// Exercises the real `dispatch -> fix -> FixExitCode -> exit_code_for`
     /// chain end to end, not just `exit_code_for` in isolation. Guards against
     /// a future change at the `Command::Fix` dispatch arm (e.g. discarding the
@@ -1441,7 +1532,10 @@ pub(crate) mod tests {
 
     use super::*;
 
-    use crate::cli::PermissionsModeArg;
+    // From `cli_args`, its definition, rather than through `cli`'s re-export:
+    // the subcommand that names it now lives in `cli/subcommands.rs`, so `cli`
+    // itself no longer reaches the type.
+    use crate::cli_args::PermissionsModeArg;
     use clap::ValueEnum;
     use rocm_core::{ManagedServiceRecord, PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS};
 
@@ -2563,26 +2657,14 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("main")
-            .join(format!(
-                "rocm-cli-main-test-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        let _ = fs::remove_dir_all(&root);
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    pub(crate) fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-main-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]

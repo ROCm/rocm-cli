@@ -12,9 +12,10 @@
 //! `daemon_run_argv`, `managed_service_launcher_path`), the `ROCM_CLI_*`
 //! environment variables every managed child inherits
 //! (`app_path_env_var_values`/`app_path_env_var_refs`, over
-//! [`AppPaths::env_vars`]; a command gets them from `AppPaths::apply_env`), and polling a freshly launched service until it can
-//! actually answer inference requests (`wait_for_service_http_ready`,
-//! `wait_for_service_http_ready_with_progress`,
+//! [`AppPaths::env_vars`]; a command gets them from `AppPaths::apply_env`, and a `rocm`
+//! child also gets the folders' sources from `rocm_child_app_path_env`), and polling a freshly launched service until it can
+//! actually answer inference requests
+//! (`wait_for_service_http_ready_with_progress`,
 //! `service_http_readiness_paths`, `http_get_local_service`,
 //! `http_post_local_service_json`, `service_http_readiness_response_ready`,
 //! `lemonade_health_ready_for_model`, `model_list_ready_for_model`,
@@ -45,8 +46,8 @@
 //! dispatch/call-site re-import contract, but it is this cluster's own type —
 //! returned by `resolve_engine_selection`/`validate_engine_selection_runtime`
 //! and read nowhere else — so it moves with the functions that produce it,
-//! the same way `serve_cmd.rs`'s `ServeEngineSelection` stayed with
-//! `select_serve_engine`.
+//! the same way `ServeEngineSelection` stayed with `select_serve_engine`
+//! when both moved to `serve_engine_select.rs`.
 //!
 //! `resolve_engine_selection` and `validate_engine_selection_runtime` are
 //! `pub(crate)`, read from `engines_cmd.rs` and `serve_cmd.rs` (neither is
@@ -64,15 +65,20 @@
 //! `engine_recipe_json_arg` is `pub(crate)`, read from `engine_ipc.rs`'s
 //! `engine_request`; `parse_engine_recipe_json_arg` is `pub(crate)`, read
 //! from `main.rs`'s `dispatch()` and `service_control.rs`'s `restart_child_argv`.
+//! `rocm_child_app_path_env` is `pub(crate)`, read from `chat/mcp_bridge.rs`;
 //! `app_path_env_var_values`/
 //! `app_path_env_var_refs` are `pub(crate)`, read from `service_launch.rs`
 //! and `service_control.rs`'s `restart_internal_managed_service_with`.
 //! `daemon_run_argv` is `pub(crate)`, read from `main.rs`'s `dispatch()`;
 //! `managed_service_launcher_path` is `pub(crate)`, read from
 //! `service_launch.rs` and `service_control.rs`'s `restart_internal_managed_service_with`.
-//! `wait_for_service_http_ready` is `pub(crate)`, read from `service_control.rs`'s
-//! `restart_internal_managed_service_with`; `wait_for_service_http_ready_with_progress`
-//! is `pub(crate)`, read from `service_launch.rs`. `http_post_local_service_json`
+//! `wait_for_service_http_ready_with_progress` is `pub(crate)`, read from
+//! `service_launch.rs` and from `service_control.rs`'s
+//! `restart_internal_managed_service_with` — the latter for its per-tick hook
+//! rather than for progress, so a stop landing inside the readiness wait is
+//! seen (ROCMAI-541). `service_http_lists_model` and
+//! `service_http_inference_answers`, the two halves of its readiness probe, are
+//! `pub(crate)`, read from `serve_progress.rs`'s `wait_for_serve_startup`. `http_post_local_service_json`
 //! is `pub(crate)`, read from `service_control.rs`'s `unload_lemonade_service_model`.
 //! `service_model_names_match` is `pub(crate)`, read from `chat/turn.rs`.
 //! `service_http_readiness_paths`, `http_get_local_service`,
@@ -304,23 +310,24 @@ pub(crate) fn managed_service_launcher_path() -> Result<PathBuf> {
     Ok(current_exe)
 }
 
-pub(crate) fn wait_for_service_http_ready(
-    engine: &str,
-    host: &str,
-    port: u16,
-    canonical_model_id: &str,
-    endpoint_api_key: Option<&str>,
-    timeout: Duration,
-) -> EndpointReadiness {
-    wait_for_service_http_ready_with_progress(
-        engine,
-        host,
-        port,
-        &|| canonical_model_id.to_owned(),
-        endpoint_api_key,
-        timeout,
-        &mut |_elapsed| {},
-    )
+/// [`AppPaths::env_vars`] for a `rocm` child run on the user's behalf (the
+/// dashboard's and assistant's approved commands). The variables pin the
+/// child's folders, which would make it report every one as "set by
+/// ROCM_CLI_*_DIR"; this also tells it where each pinned folder really came
+/// from, so a refusal names a setting the user can change. Not used for an
+/// interactive shell or an engine, which have no use for it.
+pub(crate) fn rocm_child_app_path_env(paths: &AppPaths) -> Vec<(&'static str, OsString)> {
+    let mut vars = paths
+        .env_vars()
+        .into_iter()
+        .map(|(key, value)| (key, value.as_os_str().to_owned()))
+        .collect::<Vec<_>>();
+    if let Ok(sources) =
+        serde_json::to_string(&rocm_core::ForwardedAppPathSources::for_paths(paths))
+    {
+        vars.push((rocm_core::APP_PATH_SOURCES_ENV, OsString::from(sources)));
+    }
+    vars
 }
 
 /// Wait until the service can actually serve, reporting how far it got.
@@ -348,48 +355,83 @@ pub(crate) fn wait_for_service_http_ready_with_progress(
     on_tick: &mut dyn FnMut(Duration),
 ) -> EndpointReadiness {
     let start = std::time::Instant::now();
-    let endpoint = format_http_base_url(host, port);
     let mut best = EndpointReadiness::Unreachable;
     while start.elapsed() < timeout {
         // Re-evaluated each pass: a container engine reports the name its server
         // answers to only after it starts, so a name fixed up front can be wrong.
-        let canonical_model_id = model_name();
-        let canonical_model_id = canonical_model_id.as_str();
-        let listed = service_http_readiness_paths(engine).iter().any(|path| {
-            http_get_local_service(
-                host,
-                port,
-                path,
-                endpoint_api_key,
-                Duration::from_millis(750),
-            )
-            .is_ok_and(|(status, body)| {
-                service_http_readiness_response_ready(
-                    engine,
-                    path,
-                    status,
-                    &body,
-                    canonical_model_id,
-                )
-            })
-        });
-        if listed {
-            best = EndpointReadiness::Listing;
-            if rocm_core::openai_chat_completion_probe(
-                &endpoint,
-                canonical_model_id,
-                endpoint_api_key,
-                rocm_core::INFERENCE_PROBE_TIMEOUT,
-            )
-            .unwrap_or(false)
-            {
-                return EndpointReadiness::Serving;
-            }
+        match probe_service_http_readiness(engine, host, port, &model_name(), endpoint_api_key) {
+            EndpointReadiness::Serving => return EndpointReadiness::Serving,
+            EndpointReadiness::Listing => best = EndpointReadiness::Listing,
+            EndpointReadiness::Unreachable => {}
         }
         on_tick(start.elapsed());
         thread::sleep(Duration::from_millis(250));
     }
     best
+}
+
+/// One readiness probe: [`EndpointReadiness::Serving`] only after an inference
+/// request comes back, [`EndpointReadiness::Listing`] when the model is
+/// advertised but that request does not, otherwise unreachable.
+///
+/// Probes inference on every call. [`crate::serve_progress::wait_for_serve_startup`]
+/// spaces those probes out instead, through [`service_http_lists_model`] and
+/// [`service_http_inference_answers`], the same two checks, so the interactive
+/// status line and this wait cannot disagree about "ready".
+fn probe_service_http_readiness(
+    engine: &str,
+    host: &str,
+    port: u16,
+    canonical_model_id: &str,
+    endpoint_api_key: Option<&str>,
+) -> EndpointReadiness {
+    if !service_http_lists_model(engine, host, port, canonical_model_id, endpoint_api_key) {
+        return EndpointReadiness::Unreachable;
+    }
+    if service_http_inference_answers(host, port, canonical_model_id, endpoint_api_key) {
+        return EndpointReadiness::Serving;
+    }
+    EndpointReadiness::Listing
+}
+
+/// The cheap half of a readiness probe: the endpoint answers and advertises
+/// the model (a short GET per readiness path).
+pub(crate) fn service_http_lists_model(
+    engine: &str,
+    host: &str,
+    port: u16,
+    canonical_model_id: &str,
+    endpoint_api_key: Option<&str>,
+) -> bool {
+    service_http_readiness_paths(engine).iter().any(|path| {
+        http_get_local_service(
+            host,
+            port,
+            path,
+            endpoint_api_key,
+            Duration::from_millis(750),
+        )
+        .is_ok_and(|(status, body)| {
+            service_http_readiness_response_ready(engine, path, status, &body, canonical_model_id)
+        })
+    })
+}
+
+/// The expensive half: a real one-token chat request, which can wait up to
+/// [`rocm_core::INFERENCE_PROBE_TIMEOUT`] on a model that is still loading.
+pub(crate) fn service_http_inference_answers(
+    host: &str,
+    port: u16,
+    canonical_model_id: &str,
+    endpoint_api_key: Option<&str>,
+) -> bool {
+    rocm_core::openai_chat_completion_probe(
+        &format_http_base_url(host, port),
+        canonical_model_id,
+        endpoint_api_key,
+        rocm_core::INFERENCE_PROBE_TIMEOUT,
+    )
+    .unwrap_or(false)
 }
 
 fn service_http_readiness_paths(engine: &str) -> &'static [&'static str] {
@@ -809,13 +851,14 @@ mod tests {
             Ok(())
         });
 
-        let readiness = wait_for_service_http_ready(
+        let readiness = wait_for_service_http_ready_with_progress(
             "vllm",
             "127.0.0.1",
             port,
-            "Qwen3-0.6B-GGUF",
+            &|| "Qwen3-0.6B-GGUF".to_owned(),
             None,
             Duration::from_millis(600),
+            &mut |_elapsed| {},
         );
 
         assert_eq!(
@@ -863,13 +906,14 @@ mod tests {
             Ok(())
         });
 
-        let readiness = wait_for_service_http_ready(
+        let readiness = wait_for_service_http_ready_with_progress(
             "vllm",
             "127.0.0.1",
             port,
-            "Qwen3-0.6B-GGUF",
+            &|| "Qwen3-0.6B-GGUF".to_owned(),
             None,
             Duration::from_secs(5),
+            &mut |_elapsed| {},
         );
 
         assert_eq!(readiness, EndpointReadiness::Serving);
@@ -923,13 +967,14 @@ mod tests {
         });
 
         let started = Instant::now();
-        let readiness = wait_for_service_http_ready(
+        let readiness = wait_for_service_http_ready_with_progress(
             "vllm",
             "127.0.0.1",
             port,
-            "Qwen3-0.6B-GGUF",
+            &|| "Qwen3-0.6B-GGUF".to_owned(),
             None,
             Duration::from_secs(5),
+            &mut |_elapsed| {},
         );
 
         assert_eq!(readiness, EndpointReadiness::Serving);

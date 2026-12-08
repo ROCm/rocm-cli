@@ -120,11 +120,13 @@ they are not trust roots.
 ## Installer Verification
 
 Installers always verify checksums, and while a release key is pinned they
-verify the detached signature on every install whatever the channel. The
+verify the detached signature on every install whatever the channel, except
+a `pr-<number>` channel (see [Pull request builds](#pull-request-builds)). The
 release public key is pinned in both [install.sh](../install.sh) and
 [install.ps1](../install.ps1) (canonical copy
 [rocm-cli-release-current-public.pem](keys/rocm-cli-release-current-public.pem)),
-so a key always resolves and a missing `.sig` sidecar fails the install. An
+so a key always resolves and a missing `.sig` sidecar fails the install (again
+except on a `pr-<number>` channel, which empties the key list). An
 unset or `0` `ROCM_CLI_REQUIRE_SIGNATURE` does not turn verification off. A key
 supplied through `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH` or
 `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM` (or `install.ps1`'s `-SigningPublicKeyPath` or
@@ -172,15 +174,128 @@ install. The Windows scenarios additionally run a full signed install over a
 loopback HTTP download, proving `install.ps1` verifies with native .NET crypto.
 All of those checks happen before activation. Run the current host's set with
 `E2E_INCLUDE_LIFECYCLE=1 E2E_ONLY_LIFECYCLE=1 cargo xtask e2e` (see
-`docs/testing.md`).
+[`tests/e2e-cucumber/features/install_lifecycle.feature`](../tests/e2e-cucumber/features/install_lifecycle.feature)).
+
+### Pull request builds
+
+The `pr-<number>` channel (`install.sh pr-1234`, or `ROCM_CLI_CHANNEL=pr-1234`
+for `install.ps1`) installs the bundle CI built for a pull request. That bundle
+is a workflow artifact, not a release asset: CI does not sign it, so the
+pinned release keys are not applied and the install trusts the bundle's
+`.sha256` sidecar alone, which guards the download but not its origin. The
+installer says so when it installs. Asking for a signature anyway, with
+`ROCM_CLI_REQUIRE_SIGNATURE=1` or a public key, fails instead of being skipped,
+and `ROCM_CLI_DOWNLOAD_BASE` is refused with this channel by both installers,
+`ROCM_CLI_ARCHIVE` and `ROCM_CLI_DOWNLOAD_ONLY` by `install.sh`, which is the
+one that has them. These builds are for trying a pull request, never for a
+release or an offline mirror.
+
+## PyPI Wheel Channel
+
+The release workflow builds a Python wheel for each platform from the binaries
+it has just built and signed, and can publish them to PyPI. **Publishing is
+off**: the `publish-pypi` job in [release.yml](../.github/workflows/release.yml)
+runs only when the repository variable `ROCM_CLI_PUBLISH_PYPI` is `1` or `true`
+(every other value, including unset, leaves it skipped), and the owner must
+first register the `rocm-cli` project on PyPI, and on TestPyPI for a
+rehearsal, and add this workflow and its `pypi` environment as the project's
+Trusted Publisher. Until then the wheels are built, smoke-tested and kept as
+workflow artifacts, nothing is uploaded, and the release asset set is
+unchanged. Nothing in the user documentation tells anyone to
+`pip install rocm-cli` for that reason.
+
+A wheel is not covered by the detached `.sig` sidecar described above: PyPI
+stores only the uploaded distribution, so a wheel consumer has nowhere to fetch
+`<wheel>.sig` from and `pip` would not check it. Do not describe the wheel
+channel as detached-signature verified. What it has instead:
+
+- **Trusted Publishing (OIDC).** The publish job authenticates with a
+  short-lived OpenID Connect token minted for this repository's release
+  workflow and its `pypi` environment, so PyPI accepts `rocm-cli` uploads only
+  from that identity. There is no long-lived upload token to leak or rotate.
+- **PEP 740 attestations.** `pypa/gh-action-pypi-publish` publishes a signed
+  attestation with each wheel, binding the file digest to the workflow that
+  produced it; the publish steps do not opt out. `pip` does not verify
+  attestations at install time, so for a plain `pip install` this is an
+  auditable provenance record, not an install-time gate. It is served from
+  PyPI's integrity API,
+  `https://pypi.org/integrity/rocm-cli/<version>/<filename>/provenance`.
+- **In-pipeline verification.** Each wheel is built in the job that packaged
+  and signed the release archive, from the same `target/release` binaries, so
+  its `rocm` and `rocmd` are byte-identical to the copies in the signed archive
+  for that tag. The release job then installs the wheel into a throwaway
+  environment and checks that the installed files are native executables,
+  that `rocm --version` reports `rocm-cli X.Y.Z (<tag>, <hash>)` for this tag,
+  that `rocmd --version` runs, and that `rocm uninstall --dry-run` leaves them
+  alone. The Linux wheel's `manylinux_2_17` tag is read back from the
+  binaries with a pinned `auditwheel` (`--check-manylinux` in
+  [build_wheel.py](../scripts/build_wheel.py)). The publish job re-checks each
+  wheel against its `.sha256` sidecar before upload; the sidecar travels in the
+  same artifact, so that catches a file corrupted in storage, not a compromised
+  builder that wrote both consistently. The control against that is the
+  attestation's binding to the workflow identity.
+
+Anyone who needs the detached signature as their trust root installs from the
+release with `install.sh` or `install.ps1` and verifies there.
+
+Before turning publishing on, restrict the `pypi` environment to `v*` tags and
+add required reviewers: TestPyPI and PyPI share that one environment name, and a
+manual dispatch with `pypi_repository` set to `pypi` would otherwise publish
+irreversibly from any ref.
+
+### Version mapping
+
+[build_wheel.py](../scripts/build_wheel.py) maps the git tag onto a PEP 440
+version: `vX.Y.Z` to `X.Y.Z`, `-alpha.N` and `-experimental.N` to `X.Y.ZaN`,
+`-beta.N` to `X.Y.ZbN`, `-rc.N` to `X.Y.ZrcN`. The wheel's version is the
+tag's; it is not compared with `[workspace.package] version`, which is shared by
+every crate and not bumped per release. What ties the installed binaries to the
+tag is the smoke test's check of `rocm --version`.
+
+The release workflow accepts more tag shapes than PEP 440 can express, such as
+`v0.1.0-preview.1`. For those the wheel step prints `wheel skipped: ...` and a
+warning annotation, builds no wheel and the release carries on with its
+archives; the publish job is skipped too.
+
+While publishing is off, a wheel step that fails does not fail the release
+either: those steps are `continue-on-error`, the failure shows on the step and
+as a warning annotation, nothing is uploaded or staged, and the publish job
+stays skipped. Remove `continue-on-error` from the wheel steps in
+[release.yml](../.github/workflows/release.yml) when turning publishing on, so
+that a wheel regression blocks the release again.
+
+PyPI never lets a version be re-uploaded, even after deletion. Two consequences
+bind the tagging policy: a botched release is yanked and superseded by a new
+version rather than replaced, and because `-alpha.N` and `-experimental.N` both
+map to `X.Y.ZaN`, only one of the two spellings may be used for a given serial.
+Tagging both `v1.2.3-experimental.1` and `v1.2.3-alpha.1` makes the second
+release fail at upload.
+
+### What `rocm uninstall` does with a Python-installed binary
+
+`rocm uninstall` removes the `rocm*` files beside the running executable.
+Inside a Python environment those files are in the wheel's `RECORD`, so it
+leaves them and names the matching `pip`, `pipx` or `uv tool` command instead;
+[python_install.rs](../apps/rocm/src/python_install.rs) lists the layouts it
+recognises (a `pyvenv.cfg`, or a `RECORD` listing the executable under the
+`site-packages`/`dist-packages` folders of Linux, Debian, Fedora, Windows and
+`pip install --user`) and resolves a tree it cannot read to "managed". It cannot
+see a Windows `pipx` or `uv tool` install run from the launcher those tools copy
+into `%USERPROFILE%\.local\bin`, which has no Python environment above it and
+looks like an installer-managed binary: uninstall those with `pipx uninstall
+rocm-cli` or `uv tool uninstall rocm-cli`.
 
 ## WSL ROCDXG Package Verification
 
 The ROCDXG `.deb` is fetched over plain HTTPS from a release page and handed to
 `apt-get install`, which runs its maintainer scripts as root. rocm-cli therefore
 carries a SHA-256 digest for each published ROCDXG release and checks the
-download against it before the install step; on a mismatch the plan stops before
-anything runs as root. Verification is on by default and needs nothing set.
+package against it before the install step; on a mismatch the plan stops before
+the package's maintainer scripts run. The check is made on a copy root has
+placed in `/var/cache/rocm-cli/rocdxg/`, which only root can write, and that
+same file is what `apt-get install` reads, so no other local user can change
+the package between the check and the install. Verification is on by default
+and needs nothing set.
 
 `ROCM_CLI_ROCDXG_SHA256` supplies a digest for a release rocm-cli has none for,
 and overrides the pinned digest for one it does:
@@ -221,7 +336,9 @@ without a public key, or if the sidecar signature is missing or invalid, the
 metadata fetch fails and does not use unsigned data.
 
 Developer tests cover this path with generated local RSA keys and tampered
-payload rejection; see `docs/testing.md`.
+payload rejection:
+`metadata_signature_verification_accepts_generated_key_and_rejects_tamper` in
+[`apps/rocm/src/therock/fetch.rs`](../apps/rocm/src/therock/fetch.rs).
 
 ## Model Recipe Index Verification
 
@@ -242,7 +359,9 @@ of using the built-in registry for a configured-but-invalid external index.
 Without an external index, rocm-cli uses the built-in offline recipe registry.
 
 Developer tests cover signed-index loading with generated local RSA keys and
-tampered payload rejection; see `docs/testing.md`.
+tampered payload rejection:
+`model_recipe_index_signature_accepts_generated_key_and_rejects_tamper` in
+[`crates/rocm-core/src/model_catalog.rs`](../crates/rocm-core/src/model_catalog.rs).
 
 Signed recipe artifact records may also declare an optional `source_policy`
 object. Supported policy names are:
@@ -291,6 +410,13 @@ Set the gate and the specific base variable together, and only in tests or
 deliberate manual QA against a fixture server. The `therock-next` E2E scenarios
 use exactly this pairing to exercise next-layout dispatch hermetically.
 
+A wheel install records the pip index it resolved from, including an overridden
+base, in the runtime's manifest as `index_url`. `rocm engines install vllm` reads
+that value back for a ROCm 10.2 runtime and fetches the SDK's own torch stack from
+it, without checking its scheme or host, so an override used for one install keeps
+being used for that runtime's later vLLM installs, after the override is unset.
+Remove and reinstall the runtime, or edit its manifest, to stop that.
+
 ## ComfyUI Source Archive Override
 
 rocm-cli hardcodes the URL it downloads the ComfyUI source archive from. It
@@ -306,6 +432,24 @@ the override *logic* does not exist at all in a build without
 `e2e-test-hooks` — the accessor compiled in that configuration ignores the
 environment entirely and unconditionally returns the hardcoded default URL, so
 a stray environment variable can never redirect a production install.
+
+## ComfyUI Default Address Port Override
+
+This one is not about download integrity; it is listed here beside the other
+`e2e-test-hooks` override. `rocm comfyui status` and the chat's status answer
+check ComfyUI's default address when rocm-cli has no record of the ComfyUI it
+started, or one it cannot parse; `rocm comfyui stop` checks it only for a record
+it cannot parse. The port of that address can be overridden, only in builds
+compiled with `e2e-test-hooks`, so an E2E scenario decides whether anything
+answers there:
+
+```text
+ROCM_CLI_COMFYUI_DEFAULT_ADDRESS_PORT_OVERRIDE
+```
+
+A build without the feature ignores it. In a build with it, a value that is set
+but is not a port number stops the command with a panic rather than probing the
+real port.
 
 ## Dashboard Test Clock File
 
@@ -361,7 +505,7 @@ Cargo feature:
 ROCM_CLI_TEST_HOST_ROOT
 ```
 
-Same model as the ComfyUI override above: in a build without
+Same model as the ComfyUI source archive override above: in a build without
 `e2e-test-hooks`, `rocm_core::host_path` is the identity function and never
 reads the environment, so a release build always probes the real machine. The
 re-rooting changes only where the probes read; the CLI still names the logical
@@ -436,7 +580,7 @@ signing public key (`ROCM_CLI_SIGNING_PUBLIC_KEY_PATH`, else
 current release key, so CI verifies against the key users pin. The release and
 nightly workflows always run it; pull-request CI runs it when a
 change matches the `heavy` path filter in
-[ci.yml](../.github/workflows/ci.yml), which covers `docs/keys/`, the
+[classify-changes](../.github/actions/classify-changes/action.yml), which covers `docs/keys/`, the
 installers, every Rust source and `xtask/`. It reads the one assignment
 the installer actually uses, so each slot must be assigned exactly once as a
 plain declaration, and `install.sh` must mark both of its slots `readonly`.

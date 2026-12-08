@@ -12,8 +12,8 @@ use crate::persistence::load_service_record;
 use crate::supervise::restart_managed_service;
 use anyhow::{Context, Result};
 use rocm_core::{
-    AppPaths, AutomationRuntimeState, AutomationTriggerEvent, ManagedServiceRecord, WatcherMode,
-    format_host_port, unix_time_millis,
+    AppPaths, AutomationRuntimeState, AutomationTriggerEvent, IdentityState, ManagedServiceRecord,
+    ProcessIdentity, WatcherMode, format_host_port, unix_time_millis,
 };
 #[cfg(test)]
 use serde_json::json;
@@ -96,10 +96,14 @@ fn service_record_matches_recovery_event(
         return false;
     }
     match event.kind.as_str() {
+        // The same guarded reasons as the scan, so a live startup the scan
+        // spared cannot be restarted by an event raised before it was spared.
         "service.manifest_recoverable" => {
-            manifest_service_recovery_reason(record, unix_time_millis()).is_some()
+            stale_manifest_recovery_reason(record, unix_time_millis()).is_some()
         }
-        "service.endpoint_recoverable" => endpoint_service_recovery_reason(record).is_some(),
+        "service.endpoint_recoverable" => {
+            unreachable_endpoint_recovery_reason(record, unix_time_millis()).is_some()
+        }
         "service.healthcheck_recoverable" => crate::engine_ipc::engine_healthcheck_response(
             paths,
             &record.engine,
@@ -200,17 +204,20 @@ fn handle_server_recover_event_with_record(
             {
                 return Ok(());
             }
-            // A public service whose endpoint key is gone can never be recovered:
-            // the respawn guard in `supervise_service` refuses it by design.
+            // A service that needs a key (a public bind, or one launched with
+            // `--require-api-key`) and whose endpoint key is gone can never be
+            // recovered: the respawn guard in `supervise_service` refuses it by
+            // design.
             // Report it and stop, rather than letting a permanent failure
             // propagate out of `evaluate_watchers` and take the whole daemon —
             // and every other watcher — down on each 30s recovery tick.
-            if let Err(error) = crate::engine_ipc::ensure_public_service_has_endpoint_key(
+            if let Err(error) = rocm_core::ensure_public_service_has_endpoint_key(
                 &record.host,
-                rocm_engine_protocol::endpoint_key_file_if_present(paths, &record.service_id)
-                    .and_then(|path| rocm_engine_protocol::endpoint_api_key_file_if_valid(&path))
-                    .is_some(),
+                crate::engine_ipc::has_usable_endpoint_key(paths, &record.service_id),
                 record.requires_api_key,
+                rocm_core::ServiceStart::Respawn,
+                &record.service_id,
+                record.port,
             ) {
                 return crate::persistence::record_event(
                     paths,
@@ -326,16 +333,20 @@ pub(crate) fn find_recoverable_service(
         {
             continue;
         }
-        if let Some(reason) = manifest_service_recovery_reason(&record, now) {
+        if let Some(reason) = stale_manifest_recovery_reason(&record, now) {
             return Ok(Some((record, reason)));
         }
+        // A manifest reason the guard above spared (a live startup) needs no
+        // `continue`: `manifest_service_recovery_reason` only answers for
+        // `failed`, `exited`, `unreachable` and a stale `starting`/`recovering`,
+        // none of which the `ready`/`running` check below takes.
         if matches!(record.status.as_str(), "ready" | "running") {
             let Ok(healthcheck) = crate::engine_ipc::engine_healthcheck_response(
                 paths,
                 &record.engine,
                 &record.service_id,
             ) else {
-                if let Some(reason) = endpoint_service_recovery_reason(&record) {
+                if let Some(reason) = unreachable_endpoint_recovery_reason(&record, now) {
                     return Ok(Some((record, reason)));
                 }
                 continue;
@@ -346,12 +357,37 @@ pub(crate) fn find_recoverable_service(
                     format!("healthcheck_status_{}", healthcheck.status),
                 )));
             }
-            if let Some(reason) = endpoint_service_recovery_reason(&record) {
+            if let Some(reason) = unreachable_endpoint_recovery_reason(&record, now) {
                 return Ok(Some((record, reason)));
             }
         }
     }
     Ok(None)
+}
+
+/// Why a `ready`/`running` service whose endpoint does not answer should be
+/// recovered, or `None` when it should not.
+///
+/// A live `running` process that has not opened its port is still the
+/// interactive serve wait's job (`wait_for_launch_startup` in
+/// apps/rocm/src/service_launch/readiness.rs): restarting it kills a download
+/// the CLI is reporting. `running` is covered, not only `starting`, because
+/// the CLI records `running` once the endpoint lists the model
+/// (`status_for_readiness` in apps/rocm/src/main.rs) and the engines write
+/// their own state `running` before their port opens (`write_running_state`
+/// in engines/lemonade/src/state.rs, called before the server is ready). `ready` is not covered: a
+/// verified service that stops answering is a regression, not a startup.
+/// A dead pid is not spared. One function for every place that
+/// falls back to the endpoint, scan and event re-check, so none can drop the
+/// guard.
+fn unreachable_endpoint_recovery_reason(
+    record: &ManagedServiceRecord,
+    now_unix_ms: u128,
+) -> Option<String> {
+    if record.status == "running" && live_startup_still_in_progress(record, now_unix_ms) {
+        return None;
+    }
+    endpoint_service_recovery_reason(record)
 }
 
 /// Whether an operator asked for this service to stop and that stop is still
@@ -366,6 +402,75 @@ pub(crate) fn find_recoverable_service(
 /// stop apart from a crash; a confirmed stop, and any fresh launch, clear it.
 pub(crate) const fn stop_requested(record: &ManagedServiceRecord) -> bool {
     record.stop_requested_unix_ms.is_some()
+}
+
+/// A recorded process is alive and the service is younger than
+/// [`rocm_core::SERVE_STARTUP_DEADLINE`].
+///
+/// That is the window interactive `rocm serve` spends following a download
+/// or load before the port accepts connections. Endpoint-unreachable
+/// recovery during it restarts the process out from under that wait.
+fn live_startup_still_in_progress(record: &ManagedServiceRecord, now_unix_ms: u128) -> bool {
+    live_startup_still_in_progress_with(record, now_unix_ms, rocm_core::identity_state)
+}
+
+/// [`live_startup_still_in_progress`] with the identity check injected, so a
+/// test can give every answer a read can give.
+///
+/// A pid whose identity cannot be read (`IdentityState::Indeterminate`) is
+/// treated as possibly the startup and spared, as `proc_lifecycle` treats it
+/// as possibly alive and does not signal it: a failure to look is not an
+/// exit. Only `Recycled` and `Gone` are not the startup.
+fn live_startup_still_in_progress_with(
+    record: &ManagedServiceRecord,
+    now_unix_ms: u128,
+    identity: impl Fn(&ProcessIdentity) -> IdentityState,
+) -> bool {
+    let started_at = record
+        .last_restart_unix_ms
+        .unwrap_or(record.created_at_unix_ms);
+    let age_ms = now_unix_ms.saturating_sub(started_at);
+    if age_ms >= rocm_core::SERVE_STARTUP_DEADLINE.as_millis() {
+        return false;
+    }
+    // A recorded pid alone could have been recycled within the window, so the
+    // recorded start time must match too. A record with none is the
+    // best-effort `Matches` `identity_state` gives a legacy record.
+    [
+        Some((record.supervisor_pid, record.supervisor_start_ticks)),
+        record
+            .engine_pid
+            .map(|pid| (pid, record.engine_start_ticks)),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|(pid, start_ticks)| {
+        pid != 0
+            && matches!(
+                identity(&ProcessIdentity { pid, start_ticks }),
+                IdentityState::Matches | IdentityState::Indeterminate
+            )
+    })
+}
+
+/// Why a stale or failed manifest should be recovered, or `None`.
+///
+/// `rocm services` persists an engine's own `starting` state into the
+/// record (`ManagedServiceRecord::refresh_from_engine_state` in
+/// crates/rocm-core/src/service_record.rs), and the interactive serve wait
+/// records a launch that never listed the model as `starting`
+/// (`status_for_readiness` in apps/rocm/src/main.rs), so a live server still
+/// downloading under that wait (or left by a Ctrl-C of it) can read
+/// `starting` past the stale-start window. It is not stale until the startup deadline. Shared by the scan and
+/// the event re-check, so neither can drop the guard.
+fn stale_manifest_recovery_reason(
+    record: &ManagedServiceRecord,
+    now_unix_ms: u128,
+) -> Option<String> {
+    if record.status == "starting" && live_startup_still_in_progress(record, now_unix_ms) {
+        return None;
+    }
+    manifest_service_recovery_reason(record, now_unix_ms)
 }
 
 fn endpoint_service_recovery_reason(record: &ManagedServiceRecord) -> Option<String> {
@@ -768,6 +873,52 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
+    /// An engine that reported `failed` while its process is still up is a
+    /// recovery candidate: no liveness guard covers `failed`. This is what the
+    /// interactive serve's engine-failed message warns about when it says a
+    /// running daemon with `server-recover` may restart the server first
+    /// (`only_a_stall_or_the_deadline_leaves_the_server_running` in
+    /// apps/rocm/src/serve_progress.rs pins that sentence).
+    #[test]
+    fn a_failed_record_with_a_live_process_is_still_recovered() -> Result<()> {
+        let (root, paths) = temp_app_paths("recoverable-failed-live");
+        paths.ensure()?;
+        let mut failed = ManagedServiceRecord::new(
+            &paths,
+            "svc-failed-live",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            free_loopback_port(),
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        );
+        failed.status = "failed".to_owned();
+        failed.created_at_unix_ms = unix_time_millis();
+        failed.write()?;
+        let found = find_recoverable_service(&paths)?;
+        let event = service_record_matches_recovery_event(
+            &paths,
+            &failed,
+            &recovery_event(&failed, "service.manifest_recoverable"),
+        );
+        fs::remove_dir_all(root).ok();
+        assert_eq!(
+            found.map(|(record, reason)| (record.service_id, reason)),
+            Some((
+                "svc-failed-live".to_owned(),
+                "manifest_status_failed".to_owned()
+            )),
+            "a live `failed` record inside the startup deadline is restarted"
+        );
+        assert!(event, "the event re-check authorizes the same restart");
+        Ok(())
+    }
+
     #[test]
     fn find_recoverable_service_prefers_failed_managed_manifest() -> Result<()> {
         let (root, paths) = temp_app_paths("recoverable-service");
@@ -838,6 +989,59 @@ mod tests {
             Some("svc-abandoned")
         );
         assert!(abandoned.is_none(), "{abandoned:?}");
+        Ok(())
+    }
+
+    /// What ROCMAI-541's crash verdict actually leaves behind, pinned here
+    /// because it decides whether `rocmd` respawns a crashed engine.
+    ///
+    /// The launch and restart readiness paths, and the attached `ServerExited`
+    /// arm, stamp the manifest `failed` with no stop marker when the child died
+    /// — the ticket asks for exactly that, so a crash is visible rather than
+    /// silently `stopped`. The consequence is that such a record **is** a
+    /// recovery candidate: `mark_launch_abandoned()` is what takes a record out
+    /// of recovery, and a crash verdict deliberately does not call it.
+    ///
+    /// So a repeatedly-crashing engine is repeatedly restarted by the recovery
+    /// watcher, bounded by whatever `rocmd`'s automation mode allows. That is
+    /// the intended reading of "a crashed service should come back", but it is
+    /// a behaviour worth failing loudly on if it ever changes by accident,
+    /// which is what this test is for.
+    #[test]
+    fn a_crash_verdict_record_is_a_recovery_candidate() -> Result<()> {
+        let (root, paths) = temp_app_paths("recoverable-crash-verdict");
+        paths.ensure()?;
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-crashed",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11435,
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        // Exactly what `finalize_managed_launch_readiness` and
+        // `record_restart_readiness` leave: `failed`, and no stop marker,
+        // because a stop was ruled out before the stamp.
+        record.engine_pid = Some(UNCONFIRMED_STOP_PID);
+        record.status = "failed".to_owned();
+        record.stop_requested_unix_ms = None;
+        record.write()?;
+
+        let found = find_recoverable_service(&paths)?;
+        fs::remove_dir_all(root).ok();
+
+        assert_eq!(
+            found.map(|(record, _)| record.service_id).as_deref(),
+            Some("svc-crashed"),
+            "a crash verdict leaves a record recovery WILL pick up; if this ever \
+             changes, the crash-report path and rocmd recovery have diverged"
+        );
         Ok(())
     }
 
@@ -917,6 +1121,188 @@ mod tests {
         assert_eq!(proposals[0].action, "queue_restart_proposal");
         assert_eq!(proposals[0].service_id.as_deref(), Some("svc-1"));
         assert_eq!(proposals[0].status, "pending");
+        Ok(())
+    }
+
+    /// A public service whose key is gone is reported, not respawned, and the
+    /// report is the shared guard's refusal worded for a respawn — the same
+    /// text `rocm services restart` prints, bar the action.
+    #[test]
+    fn server_recover_refuses_a_keyless_public_service_in_the_guards_words() -> Result<()> {
+        let (root, paths) = temp_app_paths("server-recover-keyless-public");
+        paths.ensure()?;
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-public-no-key",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "0.0.0.0",
+            11452,
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        record.status = "failed".to_owned();
+        record.write()?;
+        let mut state = test_runtime_state(vec![test_watcher_snapshot(
+            "server-recover",
+            WatcherMode::Contained,
+            None,
+        )]);
+
+        evaluate_server_recover(&paths, WatcherMode::Contained, &mut state)?;
+        let reported = state.active_watchers[0].last_event.clone();
+        let reloaded = load_service_record(&paths, "svc-public-no-key");
+        fs::remove_dir_all(root).ok();
+
+        let expected = rocm_core::ensure_public_service_has_endpoint_key(
+            "0.0.0.0",
+            false,
+            false,
+            rocm_core::ServiceStart::Respawn,
+            "svc-public-no-key",
+            11452,
+        )
+        .unwrap_err()
+        .to_string();
+        let reported = reported.expect("a refused recovery is reported");
+        assert!(
+            reported
+                .starts_with("cannot recover managed service svc-public-no-key on 0.0.0.0:11452"),
+            "{reported}"
+        );
+        assert!(
+            reported.ends_with(&expected),
+            "the report must carry the guard's own refusal: {reported}"
+        );
+        // The refusal came before any restart: the record was not touched.
+        let reloaded = reloaded?;
+        assert_eq!(reloaded.status, "failed");
+        assert_eq!(reloaded.last_restart_unix_ms, None);
+        Ok(())
+    }
+
+    /// What the recovery watcher does with a loopback service whose recorded port
+    /// is occupied, given what its record and key file say. A guard that lets the
+    /// service through goes on to try the restart, which fails on the occupied
+    /// port without spawning anything; a guard that refuses reports that instead.
+    /// The logged action is what tells the two apart.
+    fn recovery_action_for(
+        test: &str,
+        requires_api_key: bool,
+        key_file: Option<&str>,
+    ) -> Result<(String, String, u16)> {
+        let (root, paths) = temp_app_paths(test);
+        paths.ensure()?;
+        fs::create_dir_all(paths.services_dir())?;
+        let occupant = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = occupant.local_addr()?.port();
+        let service_id = "svc-recover-key-site";
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            service_id,
+            "lemonade",
+            "qwen",
+            "qwen-canonical".to_owned(),
+            rocm_core::DEFAULT_LOCAL_HOST,
+            port,
+            "managed",
+            0,
+            None,
+            None,
+            None,
+        );
+        record.status = "failed".to_owned();
+        record.requires_api_key = requires_api_key;
+        record.write()?;
+        if let Some(contents) = key_file {
+            fs::write(
+                rocm_engine_protocol::endpoint_key_file_path(&paths, service_id),
+                contents,
+            )?;
+        }
+        let mut state = test_runtime_state(vec![test_watcher_snapshot(
+            "server-recover",
+            WatcherMode::Contained,
+            None,
+        )]);
+        let event = AutomationTriggerEvent {
+            at_unix_ms: 1,
+            kind: "service.manifest_recoverable".to_owned(),
+            source: "manifest_scan".to_owned(),
+            watcher_hint: Some("server-recover".to_owned()),
+            service_id: Some(record.service_id.clone()),
+            reason: Some("manifest_status_failed".to_owned()),
+            payload: json!({}),
+        };
+        handle_server_recover_event_with_record(
+            &paths,
+            WatcherMode::Contained,
+            &mut state,
+            &event,
+            &mut record,
+        )?;
+        let event_text = fs::read_to_string(paths.automation_events_path())?;
+        let logged = serde_json::from_str::<AutomationEventRecord>(event_text.trim())?;
+        fs::remove_dir_all(root).ok();
+        drop(occupant);
+        Ok((logged.action, logged.message, port))
+    }
+
+    /// The watcher's guard call passes the record's `requires_api_key`: a
+    /// loopback service that asked for a key and has none is refused, and the same
+    /// service without the requirement is let through to the restart.
+    #[test]
+    fn server_recover_passes_the_recorded_key_requirement_to_the_guard() -> Result<()> {
+        let (action, message, port) = recovery_action_for("recover-site-requires", true, None)?;
+        assert_eq!(action, "restart_managed_service_refused");
+        let expected = rocm_core::ensure_public_service_has_endpoint_key(
+            "127.0.0.1",
+            false,
+            true,
+            rocm_core::ServiceStart::Respawn,
+            "svc-recover-key-site",
+            port,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(message.ends_with(&expected), "{message}");
+        // The relaunch it names is for the port the record had, which is the one the
+        // watcher read off the record and not one the guard could pick itself.
+        assert!(
+            message.contains(&format!("--port {port} ")),
+            "the refusal must name the recorded port {port}: {message}"
+        );
+
+        let (action, message, _) = recovery_action_for("recover-site-not-required", false, None)?;
+        assert_eq!(action, "restart_managed_service_failed", "{message}");
+        assert!(message.contains("recorded port is in use"), "{message}");
+        Ok(())
+    }
+
+    /// The watcher's guard call passes whether the key file holds a *usable* key,
+    /// not whether a file exists: the engine adapters enforce nothing for an
+    /// empty or malformed one.
+    #[test]
+    fn server_recover_passes_whether_the_key_file_is_usable_to_the_guard() -> Result<()> {
+        let (action, message, _) =
+            recovery_action_for("recover-site-key-usable", true, Some("a-usable-key\n"))?;
+        assert_eq!(action, "restart_managed_service_failed", "{message}");
+        assert!(message.contains("recorded port is in use"), "{message}");
+
+        for (test, contents) in [
+            ("recover-site-key-empty", ""),
+            ("recover-site-key-blank", "  \n"),
+        ] {
+            let (action, message, _) = recovery_action_for(test, true, Some(contents))?;
+            assert_eq!(
+                action, "restart_managed_service_refused",
+                "an unusable key file ({contents:?}) is no key: {message}"
+            );
+        }
         Ok(())
     }
 
@@ -1120,6 +1506,270 @@ mod tests {
 
         let (record, _reason) = found?.expect("service B is recoverable");
         assert_eq!(record.service_id, "svc-backoff-b");
+        Ok(())
+    }
+
+    fn recovery_event(record: &ManagedServiceRecord, kind: &str) -> AutomationTriggerEvent {
+        AutomationTriggerEvent {
+            at_unix_ms: 1,
+            kind: kind.to_owned(),
+            source: "managed_service".to_owned(),
+            watcher_hint: Some("server-recover".to_owned()),
+            service_id: Some(record.service_id.clone()),
+            reason: None,
+            payload: json!({}),
+        }
+    }
+
+    /// A live process that has not opened its port yet is the interactive
+    /// `rocm serve` wait, not a crash. Endpoint recovery must leave it alone
+    /// until [`rocm_core::SERVE_STARTUP_DEADLINE`]. A dead pid at the same age
+    /// is still recovered: the guard is the live process, not the clock alone.
+    #[test]
+    fn recovery_leaves_a_live_startup_alone_and_still_restarts_a_dead_one() -> Result<()> {
+        let (root, paths) = temp_app_paths("recover-live-startup");
+        paths.ensure()?;
+
+        let mut live = ManagedServiceRecord::new(
+            &paths,
+            "svc-live-startup",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            free_loopback_port(),
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        );
+        live.status = "running".to_owned();
+        let now = unix_time_millis();
+        let deadline_ms = rocm_core::SERVE_STARTUP_DEADLINE.as_millis();
+        // Two seconds inside the bound, so the check below cannot cross it.
+        // A shorter window than the shared deadline would recover this.
+        live.created_at_unix_ms = now.saturating_sub(deadline_ms.saturating_sub(2_000));
+        live.write()?;
+
+        let found_inside = find_recoverable_service(&paths)?;
+        let event_inside = service_record_matches_recovery_event(
+            &paths,
+            &live,
+            &recovery_event(&live, "service.endpoint_recoverable"),
+        );
+
+        // The pid is alive but the recorded start time is not its own: a
+        // recycled pid is not the startup, so it is recovered.
+        live.supervisor_start_ticks = Some(u64::MAX);
+        live.write()?;
+        let found_recycled = find_recoverable_service(&paths)?;
+        live.supervisor_start_ticks = None;
+
+        live.supervisor_pid = u32::MAX;
+        live.engine_pid = None;
+        live.write()?;
+        let found_dead = find_recoverable_service(&paths)?;
+
+        live.supervisor_pid = std::process::id();
+        // Age equal to the deadline is no longer the interactive wait.
+        // A longer window than the shared deadline would spare this.
+        live.created_at_unix_ms = now.saturating_sub(deadline_ms);
+        live.write()?;
+        let found_at_deadline = find_recoverable_service(&paths)?;
+        fs::remove_dir_all(root).ok();
+
+        assert!(
+            found_inside.is_none(),
+            "a live process inside the startup deadline must not be restarted: {found_inside:?}"
+        );
+        assert!(
+            !event_inside,
+            "an endpoint event raised earlier must not restart it either"
+        );
+        for (found, why) in [
+            (
+                found_recycled,
+                "a recycled pid is not a startup still in progress",
+            ),
+            (found_dead, "a dead pid is not a startup still in progress"),
+        ] {
+            assert_eq!(
+                found.map(|(record, reason)| (record.service_id, reason)),
+                Some((
+                    "svc-live-startup".to_owned(),
+                    "endpoint_status_unreachable".to_owned()
+                )),
+                "{why}"
+            );
+        }
+        assert_eq!(
+            found_at_deadline.map(|(record, reason)| (record.service_id, reason)),
+            Some((
+                "svc-live-startup".to_owned(),
+                "endpoint_status_unreachable".to_owned()
+            )),
+            "at the startup deadline a live process with a closed port is recoverable"
+        );
+        Ok(())
+    }
+
+    /// The guard covers `running` (and `starting`) but not `ready`: a service
+    /// that was verified serving and then stopped answering is recovered at
+    /// once, even with a live process inside the startup deadline.
+    #[test]
+    fn recovery_does_not_spare_a_ready_service_that_stopped_answering() -> Result<()> {
+        let (root, paths) = temp_app_paths("recover-ready-live");
+        paths.ensure()?;
+        let mut ready = ManagedServiceRecord::new(
+            &paths,
+            "svc-ready-live",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            free_loopback_port(),
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        );
+        ready.status = "ready".to_owned();
+        ready.created_at_unix_ms = unix_time_millis();
+        ready.write()?;
+        let found = find_recoverable_service(&paths)?;
+        let event = service_record_matches_recovery_event(
+            &paths,
+            &ready,
+            &recovery_event(&ready, "service.endpoint_recoverable"),
+        );
+        fs::remove_dir_all(root).ok();
+        assert_eq!(
+            found.map(|(record, reason)| (record.service_id, reason)),
+            Some((
+                "svc-ready-live".to_owned(),
+                "endpoint_status_unreachable".to_owned()
+            )),
+        );
+        assert!(event, "the event re-check authorizes the same restart");
+        Ok(())
+    }
+
+    /// Every identity answer: the startup is spared when its pid matches or
+    /// cannot be read, and not when it was recycled or is gone, or past the
+    /// deadline whatever the answer.
+    #[test]
+    fn the_live_startup_guard_spares_a_matching_or_unreadable_pid_only() {
+        let (root, paths) = temp_app_paths("recover-identity-answers");
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-identity",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11435,
+            "managed",
+            4242,
+            None,
+            None,
+            None,
+        );
+        let now = unix_time_millis();
+        record.created_at_unix_ms = now;
+        for (answer, spared) in [
+            (IdentityState::Matches, true),
+            (IdentityState::Indeterminate, true),
+            (IdentityState::Recycled, false),
+            (IdentityState::Gone, false),
+        ] {
+            assert_eq!(
+                live_startup_still_in_progress_with(&record, now, |_| answer),
+                spared,
+                "{answer:?}"
+            );
+            assert!(
+                !live_startup_still_in_progress_with(
+                    &record,
+                    now + rocm_core::SERVE_STARTUP_DEADLINE.as_millis(),
+                    |_| answer
+                ),
+                "{answer:?} past the deadline"
+            );
+        }
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// `rocm services` writes an engine's own `starting` state into the
+    /// record, so a live startup can read `starting` past the five-minute
+    /// stale-start window. That record is spared until
+    /// [`rocm_core::SERVE_STARTUP_DEADLINE`] like a `running` one; a dead pid
+    /// at the same age, or a live one past the deadline, is still stale.
+    #[test]
+    fn recovery_leaves_a_live_starting_record_alone_until_the_startup_deadline() -> Result<()> {
+        let (root, paths) = temp_app_paths("recover-live-starting");
+        paths.ensure()?;
+
+        let mut live = ManagedServiceRecord::new(
+            &paths,
+            "svc-live-starting",
+            "lemonade",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            free_loopback_port(),
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        );
+        live.status = "starting".to_owned();
+        let now = unix_time_millis();
+        let deadline_ms = rocm_core::SERVE_STARTUP_DEADLINE.as_millis();
+        // Past the stale-start window, two seconds inside the startup deadline.
+        live.created_at_unix_ms = now.saturating_sub(deadline_ms.saturating_sub(2_000));
+        assert!(now.saturating_sub(live.created_at_unix_ms) >= SERVER_TRANSIENT_STALE_MS);
+        live.write()?;
+        let found_inside = find_recoverable_service(&paths)?;
+        let event_inside = service_record_matches_recovery_event(
+            &paths,
+            &live,
+            &recovery_event(&live, "service.manifest_recoverable"),
+        );
+
+        live.supervisor_pid = u32::MAX;
+        live.write()?;
+        let found_dead = find_recoverable_service(&paths)?;
+
+        live.supervisor_pid = std::process::id();
+        live.created_at_unix_ms = now.saturating_sub(deadline_ms);
+        live.write()?;
+        let found_at_deadline = find_recoverable_service(&paths)?;
+        fs::remove_dir_all(root).ok();
+
+        assert!(
+            found_inside.is_none(),
+            "a live starting process inside the startup deadline must not be restarted: {found_inside:?}"
+        );
+        assert!(
+            !event_inside,
+            "a manifest event raised earlier must not restart it either"
+        );
+        for (found, why) in [
+            (found_dead, "a dead pid is a stale start"),
+            (found_at_deadline, "a live start past the deadline is stale"),
+        ] {
+            assert_eq!(
+                found.map(|(record, reason)| (record.service_id, reason)),
+                Some((
+                    "svc-live-starting".to_owned(),
+                    "manifest_status_starting_stale".to_owned()
+                )),
+                "{why}"
+            );
+        }
         Ok(())
     }
 }

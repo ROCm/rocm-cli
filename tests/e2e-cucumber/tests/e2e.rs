@@ -7,6 +7,11 @@
 // same way. Many steps neither `.await` nor mutate the world; allow both rather
 // than splitting the step API into sync/async and mut/non-mut variants.
 #![allow(clippy::unused_async, clippy::needless_pass_by_ref_mut)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "cucumber step definitions run without `#[test]` fns; a failed step must panic its scenario"
+)]
 
 use std::path::{Path, PathBuf};
 
@@ -50,8 +55,11 @@ mod e2e {
     pub mod symptom_file_steps;
     pub mod therock_steps;
     pub mod tui_driver;
+    pub mod uninstall_managed_python_steps;
+    pub mod uninstall_python_steps;
     pub mod uninstall_steps;
     pub mod update_steps;
+    pub mod vllm_companion_steps;
     pub mod vllm_tensorizer_steps;
 }
 
@@ -83,6 +91,14 @@ pub struct E2eWorld {
     pub artifact_marker_path: Option<PathBuf>,
     pub endpoint: Option<String>,
     pub model_name: Option<String>,
+    /// Stdout of the `rocm serve` that this scenario's Given step launched,
+    /// kept so a Then can assert on the deployment summary it printed.
+    ///
+    /// Separate from `cli_output`, which belongs to the scenario's When step:
+    /// these serves happen in a *precondition*, and overwriting `cli_output`
+    /// from a Given would change what every existing Then on those scenarios
+    /// reads. `None` when the scenario served nothing.
+    pub serve_summary: Option<String>,
     pub chat_response: Option<serde_json::Value>,
     /// The reply to a request sent to the served model's Anthropic-compatible
     /// `/v1/messages` endpoint.
@@ -93,6 +109,13 @@ pub struct E2eWorld {
     pub cli_output: Option<String>,
     pub cli_outputs: Option<Vec<String>>,
     pub cli_stderr: Option<String>,
+    /// Output of a SECOND command, for a scenario whose point is that two commands
+    /// agree: the human `examine` report against its `--json` form, help examples
+    /// against the model listing. Usually that command's stdout.
+    ///
+    /// Keep `cli_stderr` for what a command wrote to stderr: a step that reads a
+    /// second command's stdout out of it looks like a claim about stderr.
+    pub cli_other_output: Option<String>,
     pub cli_rc: Option<i32>,
     /// One entry per `rocm serve` run a scenario made, with the stderr and exit
     /// code `cli_outputs` has no room for (see `e2e_cucumber::serve_plan`).
@@ -115,6 +138,10 @@ pub struct E2eWorld {
     /// read from its stderr by the step that checks the refusal, for the step
     /// that follows that advice after other commands have replaced `cli_stderr`.
     pub suggested_settings_rename: Option<(String, String)>,
+    /// What `config-12`'s concurrent settings writers found: one line per
+    /// command that failed and per change a writer saw undone. Set by the When
+    /// step that runs them, read by its Then steps.
+    pub concurrent_settings_findings: Option<e2e::config_steps::ConcurrentSettingsFindings>,
     /// Extra environment for `rocm remote` scenarios: a `PATH` carrying the
     /// tailscale stand-in, and the status document it should serve. Set by a
     /// Given step so the When steps stay about what the user does.
@@ -155,8 +182,9 @@ pub struct E2eWorld {
     pub legacy_rocm_path: Option<PathBuf>,
     /// Per-scenario serve-readiness timeout override (seconds), set by the
     /// `before` hook from `expectations.toml` when this scenario is a known bug
-    /// with a `serve_timeout_secs`. Lets an xfail serve that never becomes ready
-    /// fail fast instead of burning the full cold-start window. `None` → the
+    /// with a `serve_timeout_secs` (which wins over a `@serve-timeout` tag), else
+    /// from that tag. Lets an xfail serve that never becomes ready fail fast
+    /// instead of burning the full cold-start window. `None` → the
     /// step's default / `E2E_SERVE_TIMEOUT_SECS`.
     pub serve_timeout_override: Option<u64>,
     /// Whether `expectations.toml` marks this scenario a known bug on this host,
@@ -164,6 +192,12 @@ pub struct E2eWorld {
     /// a run whose failure is already the expected outcome — see the relaunch
     /// budget in `setup_gpu_model`.
     pub expect_xfail: bool,
+    /// Which kind of GPU memory a `model_catalog.feature` Given step planted,
+    /// so the step that checks the offered rows can require the one label that
+    /// host must produce instead of accepting either. Recorded here rather than
+    /// read back from `command_env`, which the first `rocm` invocation drains.
+    /// `None` outside those scenarios.
+    pub listing_gpu_memory_kind: Option<e2e::model_catalog_steps::ListingMemoryKind>,
     /// Extra environment for this scenario's next `rocm` invocation. A Given step
     /// records a behavioral precondition here; the When step remains a plain user
     /// action and consumes the fixture without exposing its mechanism in Gherkin.
@@ -173,11 +207,22 @@ pub struct E2eWorld {
     /// from. Consumed by [`run_rocm_with_scenario_env`] like `command_env`; `None`
     /// leaves the harness's own working directory.
     pub command_dir: Option<PathBuf>,
+    /// `(request, HTTP status)` for each server route a step called directly,
+    /// in call order, for a later Then step to judge.
+    pub route_statuses: Vec<(String, u16)>,
     /// The interactive dash/chat TUI spawned under a pseudo-terminal for this
     /// scenario, if any (see `e2e::tui_driver`). Torn down in `Drop` before the
     /// mock server and isolated directory so the child process never outlives
     /// the scenario. `None` for the non-interactive (piped `Command`) scenarios.
     pub tui: Option<e2e::tui_driver::TuiSession>,
+    /// A second dashboard open at the same time as `tui`, sharing its isolated
+    /// environment and so its telemetry socket (dash-56). Torn down in `Drop`
+    /// right after `tui`, for the same reasons.
+    pub second_tui: Option<e2e::tui_driver::TuiSession>,
+    /// How many dashboard connections to a telemetry daemon the client log
+    /// held when the first of two dashboards was quit (dash-56, dash-58), so a
+    /// later step can tell the surviving one has connected again.
+    pub dash_connections_before_quit: Option<usize>,
     /// Set by the "interactive chat uses an offline assistant" step so the chat
     /// launch step knows to pass `--chat-mock` (deterministic offline agent, no
     /// endpoint detection) instead of driving the real detection/consent path.
@@ -210,6 +255,16 @@ pub struct E2eWorld {
     /// field rather than borrowing `model_name`, which means a served model and
     /// has nothing to do with a user's error report.
     pub skill_symptom: Option<String>,
+    /// The eval replay of `rocm fix` that skill-08 holds the real command to, and
+    /// what the command printed. See `e2e::skill_steps`.
+    pub skill_apply: Option<e2e::skill_steps::ApplyReplay>,
+    /// The `therock.version` Lemonade's `backend_versions.json` held after
+    /// runtime-33's failed alignment had reverted it, so the install that follows
+    /// can be held to leaving exactly that pin in place.
+    pub lemonade_pin_after_failed_alignment: Option<String>,
+    /// The Lemonade runtime tree runtime-33's install reported, so a failed
+    /// check can attach what the tree holds (see `lemonade_runtime_evidence`).
+    pub lemonade_runtime_dir: Option<PathBuf>,
     /// The pasted error a diagnose-59 or diagnose-60 scenario hands to
     /// `rocm diagnose --symptom-file`. Its own field for the reason
     /// `skill_symptom` is.
@@ -234,6 +289,12 @@ pub struct E2eWorld {
     /// reads the record, but a real `rocm services stop e2e-mock --yes` would
     /// then signal the harness process itself.
     pub recorded_process: Option<std::process::Child>,
+    /// The scripted-engine `service_id` a serve step captured from the CLI's
+    /// own printed output (ROCMAI-541) — not by scanning the services dir
+    /// for "the newest record" after the fact, which a concurrent recovery
+    /// mechanism could make ambiguous. Set as soon as the id is known; read
+    /// by the later `Then` steps instead of re-deriving it.
+    pub scripted_service_id: Option<String>,
     /// The identity of a process the recorded one started (`service-stop-07`'s
     /// `ping`). Teardown ends it on its own account, because a stop that fails
     /// to take it down leaves it running with a dead parent, where nothing else
@@ -247,9 +308,14 @@ pub struct E2eWorld {
     /// local webhook it listens on. Held here so `Drop` can kill and reap it
     /// whatever the scenario's outcome.
     pub automation_daemon: Option<e2e::automations_steps::AutomationDaemon>,
-    /// Every file of a Lemonade tree a Given planted, with its bytes, so a Then
-    /// can show a refused install left that tree exactly as it was.
+    /// Every file of a tree, with its bytes, recorded before a command runs so
+    /// a Then can show the command left that tree exactly as it was: a planted
+    /// Lemonade tree a refused install must not touch, or the CLI's settings
+    /// and data folders a diagnosis must not change (diagnose-89).
     pub planted_tree_snapshot: Option<Vec<(PathBuf, Vec<u8>)>>,
+    /// The size of this machine's `/dev/shm`, in bytes, as a Given measured it,
+    /// so a Then can show a fix that only explains itself left it as it was.
+    pub shm_allowance_before: Option<u64>,
 }
 
 /// One scenario's resolved expectation plus the identity needed to report it.
@@ -263,6 +329,9 @@ struct Resolution {
     engine: String,
     feature: String,
     scenario: String,
+    /// Tagged `@requires-gpu` or `@requires-multi-gpu`, for the post-run check
+    /// that a GPU-declaring lane executed at least one of them.
+    requires_gpu: bool,
 }
 
 /// Resolve a CI-provided shared-directory env var to a validated, existing path.
@@ -383,17 +452,20 @@ impl Default for E2eWorld {
             artifact_marker_path: None,
             endpoint: None,
             model_name: None,
+            serve_summary: None,
             chat_response: None,
             anthropic_response: None,
             anthropic_stream: None,
             cli_output: None,
             cli_outputs: None,
             cli_stderr: None,
+            cli_other_output: None,
             cli_rc: None,
             serve_runs: None,
             cli_elapsed: None,
             suggested_data_dir: None,
             suggested_settings_rename: None,
+            concurrent_settings_findings: None,
             remote_env: Vec::new(),
             launch_release: None,
             launch_stage: None,
@@ -403,9 +475,13 @@ impl Default for E2eWorld {
             legacy_rocm_path: None,
             serve_timeout_override: None,
             expect_xfail: false,
+            listing_gpu_memory_kind: None,
             command_env: Vec::new(),
             command_dir: None,
+            route_statuses: Vec::new(),
             tui: None,
+            second_tui: None,
+            dash_connections_before_quit: None,
             chat_use_mock: false,
             comfyui_baseline_torch_stack: None,
             comfyui_baseline_distributions: None,
@@ -413,14 +489,19 @@ impl Default for E2eWorld {
             side_by_side: None,
             skill_reference: None,
             skill_symptom: None,
+            skill_apply: None,
+            lemonade_pin_after_failed_alignment: None,
+            lemonade_runtime_dir: None,
             symptom_paste: None,
             symptom_file_runs: Vec::new(),
             helper_identity: None,
             recorded_process: None,
+            scripted_service_id: None,
             recorded_descendant: None,
             dash_report_refused: None,
             automation_daemon: None,
             planted_tree_snapshot: None,
+            shm_allowance_before: None,
         }
     }
 }
@@ -498,9 +579,11 @@ impl E2eWorld {
         if let Some(path) = &self.legacy_rocm_path {
             env.push(("ROCM_PATH", path.clone().into_os_string()));
         }
-        // When a scenario declares a longer serve-readiness window (via a
-        // `@serve-timeout:<secs>` tag → serve_timeout_override), also raise the
-        // CLI's OWN per-engine readiness cap(s) to match. `rocm serve --managed`
+        // When a scenario declares a serve-readiness window (via a
+        // `@serve-timeout:<secs>` tag, or a matching xfail row's
+        // `serve_timeout_secs`, which wins over the tag and can be shorter →
+        // serve_timeout_override), also set the CLI's OWN per-engine readiness
+        // cap(s) to match, lowering them when the override is shorter. `rocm serve --managed`
         // otherwise kills/fails a server that isn't ready within its default (5
         // min, EAI-7393), which a large model's cold load legitimately exceeds —
         // so extending only the harness's poll (`model_is_ready`) isn't enough;
@@ -746,6 +829,9 @@ impl Drop for E2eWorld {
         if let Some(tui) = self.tui.take() {
             drop(tui);
         }
+        if let Some(tui) = self.second_tui.take() {
+            drop(tui);
+        }
         // Stop the automation daemon before the isolated directory it writes its
         // state and logs into is removed, so it never outlives the scenario.
         if let Some(daemon) = self.automation_daemon.take() {
@@ -808,13 +894,19 @@ impl Drop for E2eWorld {
         // hence the returned status is discarded here. The serve retry, where a
         // failed stop changes the next attempt's meaning, does read it.
         if let Some(root) = &self.isolated_root {
-            stop_managed_services(root.path());
+            let env = self.isolate_env();
+            stop_managed_services(root.path(), &env);
         }
         // A scenario that made the audit directory read-only must give it back
         // before the TempDir below tries to remove it, even if a step panicked.
         #[cfg(unix)]
         if self.isolated_root.is_some() {
             e2e::automations_steps::restore_audit_dir_permissions(&self.app_paths().audit_dir());
+        }
+        // Likewise the telemetry socket's directory (dash-59).
+        #[cfg(unix)]
+        if let Some(root) = &self.isolated_root {
+            e2e::dash_steps::restore_telemetry_socket_dir_permissions(root.path());
         }
         // `isolated_root` is a `TempDir`; its own Drop removes the directory.
     }
@@ -825,13 +917,21 @@ impl Drop for E2eWorld {
 /// scenario. Black-box: reads the service_id from each on-disk record and calls
 /// `rocm services stop <id> --yes` with the same isolated env the scenario used.
 ///
-/// Returns a one-line account of what it found and how each stop went. Teardown
-/// discards it — there, a failure to stop is unfortunate but has no reader. The
-/// serve retry quotes it, because there this is the load-bearing step: if no
-/// record existed yet, or the stop failed, the next attempt runs against a device
-/// the previous one still owns, and the run must say so rather than let it look
-/// like a genuinely broken serve.
-fn stop_managed_services(root: &std::path::Path) -> String {
+/// Returns an account of what it found and how each stop went, one line per
+/// service (see [`e2e_cucumber::join_stop_outcomes`]). A stop that failed quotes
+/// the stop's stderr as one line, header first and cut to a maximum length (see
+/// [`e2e_cucumber::stop_failure_summary`]), since stderr is where the stop says
+/// why.
+///
+/// Teardown discards the account — there, a failure to stop is unfortunate but
+/// has no reader. The serve retry quotes it, because there this is the
+/// load-bearing step: if no record existed yet, or the stop failed, the next
+/// attempt runs against a device the previous one still owns, and the run must
+/// say so rather than let it look like a genuinely broken serve.
+fn stop_managed_services(
+    root: &std::path::Path,
+    env: &[(&'static str, std::ffi::OsString)],
+) -> String {
     let services_dir = root.join("data").join("services");
     let entries = match std::fs::read_dir(&services_dir) {
         Ok(entries) => entries,
@@ -863,9 +963,14 @@ fn stop_managed_services(root: &std::path::Path) -> String {
         }
         let mut cmd = std::process::Command::new(rocm_binary());
         cmd.args(["services", "stop", service_id, "--yes"]);
-        cmd.env("ROCM_CLI_CONFIG_DIR", root.join("config"));
-        cmd.env("ROCM_CLI_DATA_DIR", root.join("data"));
-        cmd.env("ROCM_CLI_CACHE_DIR", root.join("cache"));
+        // The scenario's own environment (`E2eWorld::isolate_env`), not a rebuilt
+        // subset of it: the cache directory in particular is not always
+        // `root/cache` (a CI lane redirects it to a shared dir, see `cache_dir_for`),
+        // so a hand-rolled copy runs the stop against a different cache
+        // directory than the scenario used.
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
         outcomes.push(match cmd.output() {
             Ok(out) if out.status.success() => format!("{service_id}: stopped"),
             Ok(out) => format!(
@@ -879,7 +984,7 @@ fn stop_managed_services(root: &std::path::Path) -> String {
     if outcomes.is_empty() {
         return format!("no services recorded in {}", services_dir.display());
     }
-    outcomes.join("; ")
+    e2e_cucumber::join_stop_outcomes(&outcomes)
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────
@@ -986,6 +1091,37 @@ pub fn run_rocm_bounded(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> (String, String, i32) {
+    run_rocm_bounded_with_env(world, args, &[], timeout)
+}
+
+/// Like [`run_rocm_bounded`], but sets `envs` on the child on top of the
+/// scenario's isolated env, for a value that must not appear in the recorded
+/// argv (an endpoint API key).
+pub fn run_rocm_bounded_with_env(
+    world: &E2eWorld,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> (String, String, i32) {
+    run_rocm_bounded_in(
+        &world.isolate_env(),
+        world.current_scenario.as_deref(),
+        args,
+        envs,
+        timeout,
+    )
+}
+
+/// [`run_rocm_bounded_with_env`] with the scenario's environment and name
+/// passed in rather than read from the world, for steps that run commands from
+/// several threads at once.
+pub fn run_rocm_bounded_in(
+    env: &[(&'static str, std::ffi::OsString)],
+    scenario: Option<&str>,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> (String, String, i32) {
     use std::process::Stdio;
 
     let binary = rocm_binary();
@@ -994,7 +1130,10 @@ pub fn run_rocm_bounded(
     let err_path = dir.path().join("stderr");
     let mut cmd = std::process::Command::new(&binary);
     cmd.args(args);
-    world.isolate_cmd(&mut cmd);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    cmd.envs(envs.iter().copied());
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::from(
         std::fs::File::create(&out_path).expect("stdout file"),
@@ -1030,7 +1169,7 @@ pub fn run_rocm_bounded(
             timeout.as_secs()
         );
     }
-    record_command(world.current_scenario.as_deref(), args, rc, &stdout);
+    record_command(scenario, args, rc, &stdout);
     (stdout, stderr, rc)
 }
 
@@ -1399,13 +1538,22 @@ fn inference_timeout_for(world: &E2eWorld) -> u64 {
     inference_timeout_secs().max(world.serve_timeout_override.unwrap_or(0))
 }
 
-/// Discover the served model id over `/models` and POST one chat completion to
-/// it, returning the decoded response.
+/// POST one chat completion to the scenario's served model, returning the
+/// decoded response.
+///
+/// The model is discovered over `/models` from `world.model_name`, so a router
+/// listing several models is not chatted with at its first entry.
 ///
 /// `tools` is merged into the request body for the tool-definitions scenario.
-/// The exchange itself lives in [`e2e_cucumber::chat_request`], which runs it
-/// off the scenario-polling thread so a step blocked on a `rocm` command
-/// elsewhere cannot time it out.
+/// `thinking` says whether a reasoning model may think first; see
+/// [`e2e_cucumber::chat_request::Thinking`]. The exchange itself lives in
+/// [`e2e_cucumber::chat_request`], which runs it off the scenario-polling thread
+/// so a step blocked on a `rocm` command elsewhere cannot time it out.
+///
+/// When every attempt fails, the panic carries the scenario's service log and
+/// the router's `/health` next to the attempts' diagnostics (see
+/// [`e2e_cucumber::serve_log::chat_failure_evidence`]): the log is archived
+/// here because teardown stops the service and deletes it.
 ///
 /// Retries once on a TRANSPORT failure of either request, and only for a
 /// scenario expected to PASS — the same rule the serve relaunch uses. The FIRST
@@ -1420,6 +1568,7 @@ pub async fn request_chat_completion(
     world: &mut E2eWorld,
     prompt: &str,
     tools: Option<serde_json::Value>,
+    thinking: e2e_cucumber::chat_request::Thinking,
 ) -> serde_json::Value {
     let endpoint = world.endpoint.clone().expect("no endpoint configured");
     // Only the FIRST attempt gets this scenario's full (possibly `@serve-timeout`
@@ -1437,11 +1586,47 @@ pub async fn request_chat_completion(
     } else {
         vec![first, retry]
     };
-    e2e_cucumber::chat_request::request_chat_completion(&endpoint, prompt, tools, &budgets).await
+    let failure = match e2e_cucumber::chat_request::request_chat_completion(
+        &endpoint,
+        world.model_name.as_deref(),
+        prompt,
+        tools,
+        thinking,
+        &budgets,
+    )
+    .await
+    {
+        Ok(response) => return response,
+        Err(failure) => failure,
+    };
+    let services_dir = world
+        .isolated_root
+        .as_ref()
+        .map(|root| root.path().join("data").join("services"))
+        .unwrap_or_default();
+    let evidence = e2e_cucumber::serve_log::chat_failure_evidence(
+        &endpoint,
+        &services_dir,
+        &results_path(),
+        world.current_scenario.as_deref().unwrap_or("scenario"),
+    )
+    .await;
+    panic!("{failure}\n{evidence}");
 }
 
+/// The chat of the scenarios that only assert a reply from the right model.
+///
+/// It asks for no thinking, which on a small reasoning model is what keeps the
+/// reply inside the inference budget (see
+/// [`e2e_cucumber::chat_request::Thinking`]).
 pub async fn send_chat(world: &mut E2eWorld) {
-    let response = request_chat_completion(world, "Hello", None).await;
+    let response = request_chat_completion(
+        world,
+        "Hello",
+        None,
+        e2e_cucumber::chat_request::Thinking::Off,
+    )
+    .await;
     world.chat_response = Some(response);
 }
 
@@ -1499,6 +1684,7 @@ async fn run_suite() {
     use e2e_cucumber::expectation::{
         Expectation, ScenarioDecl, lifecycle_lane_includes, resolve, unmatched_also_run_ids,
     };
+    use e2e_cucumber::lane_verdict;
     use e2e_cucumber::monotonic_clock::MonotonicClockWriter;
 
     let dir = results_dir();
@@ -1558,6 +1744,19 @@ async fn run_suite() {
         "Host capability: platform={} os={} gpu={} effective_engine={}",
         cap.platform_slug, cap.os_family, cap.has_amd_gpu, cap.effective_serve_engine,
     );
+
+    // Refuse to run when the result could not mean anything: a probe that could
+    // not read the binary, or a lane that declares a GPU the probe did not find,
+    // would resolve every GPU scenario to skip and pass. See `lane_verdict`.
+    let preflight = lane_verdict::preflight(
+        std::env::var_os(lane_verdict::EXPECT_GPU_ENV).as_deref(),
+        cap.probe_error.as_deref(),
+        cap.has_amd_gpu,
+        &e2e_cucumber::capability::probe_facts_summary(cap),
+    )
+    .unwrap_or_else(|fatal| lane_failure(&fatal));
+    print_lane_notes(&preflight.notes);
+    let gpu_declaration = preflight.declaration;
 
     // Shared record of each scenario's resolved expectation, keyed by @id.
     // Populated by `filter_run` (which sees every scenario, run or skipped) so
@@ -1620,14 +1819,13 @@ async fn run_suite() {
             // cold-start window (keeps the collapsed one-job-per-platform run
             // inside its time budget).
             let decl = ScenarioDecl::from_tags(&scenario.tags);
-            if let Some(id) = &decl.id {
-                let engine = decl.effective_engine(cap);
-                // A `@serve-timeout:<secs>` tag on an expected-pass scenario (a
-                // genuinely slow serve, e.g. a large model) takes precedence;
-                // otherwise fall back to any xfail matrix override (fail-fast for
-                // a known-bug serve). Absent both → the step default.
+            if decl.id.is_some() {
+                // A matching xfail matrix override (fail-fast for a known-bug
+                // serve) takes precedence; otherwise a `@serve-timeout:<secs>` tag
+                // (a genuinely slow serve, e.g. a large model) applies. Absent
+                // both → the step default.
                 world.serve_timeout_override = matrix.serve_timeout_override(&decl, cap);
-                world.expect_xfail = matrix.is_xfail(id, cap, engine);
+                world.expect_xfail = matrix.is_xfail(&decl, cap);
             }
             Box::pin(async {})
         })
@@ -1681,6 +1879,7 @@ async fn run_suite() {
                             engine,
                             feature: feature.name.clone(),
                             scenario: scenario.name.clone(),
+                            requires_gpu: lane_verdict::needs_gpu(&decl),
                         },
                     );
                     // Two scenarios sharing an `@id` would silently overwrite each
@@ -1736,31 +1935,41 @@ async fn run_suite() {
     // OS is always collected (every platform, incl. mock); ROCm/vLLM/lemonade come
     // from the shared runtimes tree CI provides (E2E_SHARED_RUNTIMES_DIR) — absent
     // on mock (no runtime) and on local runs (per-scenario dirs already dropped),
-    // where those render as "n/a". Best-effort.
+    // where those render as "n/a". Best-effort. Collected before the lane check
+    // so that, once decided, nothing stands between it and platform.json.
     let shared = shared_runtimes_dir();
     let versions = e2e_cucumber::capability::collect_versions(shared.as_deref());
 
+    // A run with nothing to fail passes; check it executed something, and on
+    // a GPU-declaring lane something that needed the GPU. `resolutions` is empty
+    // when a cucumber `--name`/`--tags` filter replaced `filter_run`, and then
+    // which scenarios need a GPU is unknown. The verdict goes into platform.json,
+    // so the consolidated report shows a failed lane check as red.
+    let resolved: Vec<lane_verdict::ResolvedRun<'_>> = resolutions
+        .iter()
+        .map(|(id, r)| lane_verdict::ResolvedRun {
+            id,
+            feature: &r.feature,
+            scenario: &r.scenario,
+            engine: &r.engine,
+            expectation: &r.expectation,
+            needs_gpu: r.requires_gpu,
+        })
+        .collect();
+    let executed: Vec<&str> = actual.iter().map(|(id, _)| id.as_str()).collect();
+    let (post_run, manifest) =
+        lane_verdict::finish_run(cap, versions, &resolved, &executed, gpu_declaration);
+    print_lane_notes(&post_run.notes);
+
     // Write the platform.json sidecar (probed capability + every resolution,
-    // including skips) for the central report's expected-vs-actual grid.
-    let manifest = e2e_cucumber::expectation::PlatformManifest {
-        platform_slug: &cap.platform_slug,
-        capability: cap,
-        versions,
-        expectations: resolutions
-            .iter()
-            .map(|(id, r)| {
-                e2e_cucumber::expectation::ResolvedScenario::new(
-                    id,
-                    &r.feature,
-                    &r.scenario,
-                    &r.engine,
-                    &r.expectation,
-                )
-            })
-            .collect(),
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&manifest) {
-        let _ = std::fs::write(dir.join("platform.json"), json);
+    // including skips, + any lane failure) for the central report's grid.
+    let written = serde_json::to_string_pretty(&manifest)
+        .map_err(|error| error.to_string())
+        .and_then(|json| {
+            std::fs::write(dir.join("platform.json"), json).map_err(|error| error.to_string())
+        });
+    if let Err(error) = written {
+        eprintln!("warning: could not write platform.json: {error}");
     }
 
     // Classify actual results against the matrix. A deterministic XPASS is
@@ -1805,7 +2014,7 @@ async fn run_suite() {
             "XPASS (flaky, tolerated): '{x}' passed this run; the intermittent bug remains tracked."
         );
     }
-    if !stale_xpass.is_empty() || !unexpected_fail.is_empty() {
+    if lane_verdict::run_failed(stale_xpass.len(), unexpected_fail.len(), &post_run) {
         for x in &stale_xpass {
             eprintln!(
                 "XPASS: '{x}' is expected to fail on this host but PASSED \u{2014} the bug appears \
@@ -1817,6 +2026,24 @@ async fn run_suite() {
                 "FAIL: '{f}' was expected to pass on this host but FAILED \u{2014} a regression."
             );
         }
+        if let Some(fatal) = &post_run.fatal {
+            lane_failure(fatal);
+        }
         std::process::exit(1);
+    }
+}
+
+/// Print a lane-check failure (see `lane_verdict::failure_lines`) and exit
+/// non-zero.
+fn lane_failure(message: &str) -> ! {
+    for line in e2e_cucumber::lane_verdict::failure_lines(message) {
+        eprintln!("{line}");
+    }
+    std::process::exit(1);
+}
+
+fn print_lane_notes(notes: &[String]) {
+    for note in notes {
+        eprintln!("{}", e2e_cucumber::lane_verdict::note_line(note));
     }
 }

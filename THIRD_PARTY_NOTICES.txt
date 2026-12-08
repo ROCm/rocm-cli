@@ -645,11 +645,14 @@ Apache License 2.0
 
 The following component(s) are licensed under Apache License 2.0:
   - as-any 0.3.2 <https://codeberg.org/fogti/as-any>
+  - cmov 0.5.4 <https://github.com/RustCrypto/utils>
+  - ctutils 0.4.9 <https://github.com/RustCrypto/utils>
   - encode_unicode 1.0.0 <https://github.com/tormol/encode_unicode>
   - encoding_rs 0.8.35 <https://github.com/hsivonen/encoding_rs>
   - static_assertions 1.1.0 <https://github.com/nvzqz/static-assertions-rs>
   - utf8_iter 1.0.4 <https://github.com/hsivonen/utf8_iter>
   - zeroize 1.9.0 <https://github.com/RustCrypto/utils>
+  - zeroize_derive 1.5.0 <https://github.com/RustCrypto/utils>
 
 
                                  Apache License
@@ -1935,6 +1938,7 @@ Apache License 2.0
 ================================================================================
 
 The following component(s) are licensed under Apache License 2.0:
+  - crypto-primes 0.7.2 <https://github.com/entropyxyz/crypto-primes>
   - rustls-platform-verifier 0.7.0 <https://github.com/rustls/rustls-platform-verifier>
   - unicode-linebreak 0.1.5 <https://github.com/axelf4/unicode-linebreak>
   - ureq 2.12.1 <https://github.com/algesten/ureq>
@@ -2567,14 +2571,14 @@ Apache License 2.0
 ================================================================================
 
 The following component(s) are licensed under Apache License 2.0:
-  - clap 4.6.7 <https://github.com/clap-rs/clap>
+  - clap 4.6.9 <https://github.com/clap-rs/clap>
   - clap_builder 4.6.7 <https://github.com/clap-rs/clap>
-  - clap_complete 4.6.11 <https://github.com/clap-rs/clap>
-  - clap_derive 4.6.7 <https://github.com/clap-rs/clap>
+  - clap_complete 4.6.12 <https://github.com/clap-rs/clap>
+  - clap_derive 4.6.9 <https://github.com/clap-rs/clap>
   - serde_spanned 1.1.3 <https://github.com/toml-rs/toml>
-  - toml 1.1.8+spec-1.1.0 <https://github.com/toml-rs/toml>
+  - toml 1.2.2+spec-1.1.0 <https://github.com/toml-rs/toml>
   - toml_datetime 1.1.3+spec-1.1.0 <https://github.com/toml-rs/toml>
-  - toml_parser 1.1.5+spec-1.1.0 <https://github.com/toml-rs/toml>
+  - toml_parser 1.1.7+spec-1.1.0 <https://github.com/toml-rs/toml>
   - toml_writer 1.2.0+spec-1.1.0 <https://github.com/toml-rs/toml>
 
                                  Apache License
@@ -5531,8 +5535,8 @@ Apache License 2.0
 ================================================================================
 
 The following component(s) are licensed under Apache License 2.0:
-  - apple-native-keyring-store 1.0.2 <https://github.com/open-source-cooperative/apple-native-keyring-store.git>
-  - keyring-core 1.0.1 <https://github.com/open-source-cooperative/keyring-core.git>
+  - apple-native-keyring-store 1.0.3 <https://github.com/open-source-cooperative/apple-native-keyring-store.git>
+  - keyring-core 1.1.0 <https://github.com/open-source-cooperative/keyring-core.git>
   - zbus-secret-service-keyring-store 1.0.1 <https://github.com/open-source-cooperative/zbus-secret-service-keyring-store.git>
 
                               Apache License
@@ -5744,7 +5748,7 @@ Apache License 2.0
 
 The following component(s) are licensed under Apache License 2.0:
   - async-recursion 1.1.1 <https://github.com/dcchut/async-recursion>
-  - rsa 0.9.10 <https://github.com/RustCrypto/RSA>
+  - rsa 0.10.0 <https://github.com/RustCrypto/RSA>
   - sealed 0.6.0 <https://github.com/jmg-duarte/sealed-rs>
 
                               Apache License
@@ -5995,9 +5999,9 @@ The following component(s) are licensed under Apache License 2.0:
   - eyre 0.6.12 <https://github.com/eyre-rs/eyre>
   - fastrand 2.4.1 <https://github.com/smol-rs/fastrand>
   - filetime 0.2.29 <https://github.com/alexcrichton/filetime>
-  - flate2 1.1.10 <https://github.com/rust-lang/flate2-rs>
+  - flate2 1.1.11 <https://github.com/rust-lang/flate2-rs>
   - fnv 1.0.7 <https://github.com/servo/rust-fnv>
-  - form_urlencoded 1.2.2 <https://github.com/servo/rust-url>
+  - form_urlencoded 1.2.3 <https://github.com/servo/rust-url>
   - futures-lite 2.6.1 <https://github.com/smol-rs/futures-lite>
   - futures-timer 3.0.4 <https://github.com/async-rs/futures-timer>
   - gherkin 0.16.0 <https://github.com/cucumber-rs/gherkin>
@@ -6019,7 +6023,6 @@ The following component(s) are licensed under Apache License 2.0:
   - lock_api 0.4.14 <https://github.com/Amanieu/parking_lot>
   - log 0.4.33 <https://github.com/rust-lang/log>
   - mime 0.3.17 <https://github.com/hyperium/mime>
-  - num-bigint-dig 0.8.6 <https://github.com/dignifiedquire/num-bigint>
   - num-bigint 0.4.6 <https://github.com/rust-num/num-bigint>
   - num-complex 0.4.6 <https://github.com/rust-num/num-complex>
   - num-integer 0.1.46 <https://github.com/rust-num/num-integer>
@@ -6038,9 +6041,9 @@ The following component(s) are licensed under Apache License 2.0:
   - percent-encoding 2.3.2 <https://github.com/servo/rust-url/>
   - piper 0.2.5 <https://github.com/smol-rs/piper>
   - polling 3.11.0 <https://github.com/smol-rs/polling>
-  - regex-automata 0.4.18 <https://github.com/rust-lang/regex>
-  - regex-syntax 0.8.11 <https://github.com/rust-lang/regex>
-  - regex 1.13.1 <https://github.com/rust-lang/regex>
+  - regex-automata 0.4.19 <https://github.com/rust-lang/regex>
+  - regex-syntax 0.8.12 <https://github.com/rust-lang/regex>
+  - regex 1.13.2 <https://github.com/rust-lang/regex>
   - ring 0.17.14 <https://github.com/briansmith/ring>
   - rustc-demangle 0.1.27 <https://github.com/rust-lang/rustc-demangle>
   - rustix 1.1.4 <https://github.com/bytecodealliance/rustix>
@@ -6076,7 +6079,7 @@ The following component(s) are licensed under Apache License 2.0:
   - unicode-truncate 2.0.1 <https://github.com/Aetf/unicode-truncate>
   - unicode-width 0.2.3 <https://github.com/unicode-rs/unicode-width>
   - unicode-xid 0.2.6 <https://github.com/unicode-rs/unicode-xid>
-  - url 2.5.8 <https://github.com/servo/rust-url>
+  - url 2.5.9 <https://github.com/servo/rust-url>
   - uuid 1.23.3 <https://github.com/uuid-rs/uuid>
   - wasi 0.11.1+wasi-snapshot-preview1 <https://github.com/bytecodealliance/wasi>
   - wasm-bindgen-futures 0.4.75 <https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures>
@@ -6928,24 +6931,32 @@ The following component(s) are licensed under Apache License 2.0:
   - aes 0.8.4 <https://github.com/RustCrypto/block-ciphers>
   - base64ct 1.8.3 <https://github.com/RustCrypto/formats>
   - block-buffer 0.10.4 <https://github.com/RustCrypto/utils>
+  - block-buffer 0.12.2 <https://github.com/RustCrypto/utils>
   - block-padding 0.3.3 <https://github.com/RustCrypto/utils>
   - cbc 0.1.2 <https://github.com/RustCrypto/block-modes>
   - chacha20 0.10.2 <https://github.com/RustCrypto/stream-ciphers>
   - cipher 0.4.4 <https://github.com/RustCrypto/traits>
-  - const-oid 0.9.6 <https://github.com/RustCrypto/formats/tree/master/const-oid>
+  - const-oid 0.10.3 <https://github.com/RustCrypto/formats>
+  - cpubits 0.1.1 <https://github.com/RustCrypto/utils>
   - cpufeatures 0.2.17 <https://github.com/RustCrypto/utils>
   - cpufeatures 0.3.1 <https://github.com/RustCrypto/utils>
+  - crypto-bigint 0.7.12 <https://github.com/RustCrypto/crypto-bigint>
   - crypto-common 0.1.7 <https://github.com/RustCrypto/traits>
-  - der 0.7.10 <https://github.com/RustCrypto/formats/tree/master/der>
+  - crypto-common 0.2.2 <https://github.com/RustCrypto/traits>
+  - der 0.8.3 <https://github.com/RustCrypto/formats>
   - digest 0.10.7 <https://github.com/RustCrypto/traits>
+  - digest 0.11.3 <https://github.com/RustCrypto/traits>
   - hmac 0.12.1 <https://github.com/RustCrypto/MACs>
+  - hmac 0.13.0 <https://github.com/RustCrypto/MACs>
+  - hybrid-array 0.4.15 <https://github.com/RustCrypto/hybrid-array>
   - inout 0.1.4 <https://github.com/RustCrypto/utils>
-  - pem-rfc7468 0.7.0 <https://github.com/RustCrypto/formats/tree/master/pem-rfc7468>
-  - pkcs1 0.7.5 <https://github.com/RustCrypto/formats/tree/master/pkcs1>
-  - pkcs8 0.10.2 <https://github.com/RustCrypto/formats/tree/master/pkcs8>
+  - pem-rfc7468 1.0.0 <https://github.com/RustCrypto/formats>
+  - pkcs1 0.8.0 <https://github.com/RustCrypto/formats>
+  - pkcs8 0.11.0 <https://github.com/RustCrypto/formats>
   - sha2 0.10.9 <https://github.com/RustCrypto/hashes>
-  - signature 2.2.0 <https://github.com/RustCrypto/traits/tree/master/signature>
-  - spki 0.7.3 <https://github.com/RustCrypto/formats/tree/master/spki>
+  - sha2 0.11.3 <https://github.com/RustCrypto/hashes>
+  - signature 3.0.0 <https://github.com/RustCrypto/traits>
+  - spki 0.8.1 <https://github.com/RustCrypto/formats>
 
                               Apache License
                         Version 2.0, January 2004
@@ -8351,10 +8362,11 @@ Apache License 2.0
 The following component(s) are licensed under Apache License 2.0:
   - allocator-api2 0.2.21 <https://github.com/zakarumych/allocator-api2>
   - android_system_properties 0.1.5 <https://github.com/nical/android_system_properties>
-  - anyhow 1.0.104 <https://github.com/dtolnay/anyhow>
+  - anyhow 1.0.105 <https://github.com/dtolnay/anyhow>
   - async-trait 0.1.92 <https://github.com/dtolnay/async-trait>
   - aws-lc-sys 0.46.0 <https://github.com/aws/aws-lc-rs>
   - bollard-stubs 1.53.1-rc.29.3.1
+  - constant_time_eq 0.6.2 <https://codeberg.org/cesarb/constant_time_eq>
   - cucumber-codegen 0.23.0 <https://github.com/cucumber-rs/cucumber>
   - directories 6.0.0 <https://github.com/soc/directories-rs>
   - dirs-sys 0.5.0 <https://github.com/dirs-dev/dirs-sys-rs>
@@ -8379,19 +8391,18 @@ The following component(s) are licensed under Apache License 2.0:
   - num-conv 0.2.2 <https://github.com/jhpratt/num-conv>
   - objc2-core-foundation 0.3.2 <https://github.com/madsmtm/objc2>
   - objc2-io-kit 0.3.2 <https://github.com/madsmtm/objc2>
-  - objc2-open-directory 0.3.2 <https://github.com/madsmtm/objc2>
   - pin-project-internal 1.1.13 <https://github.com/taiki-e/pin-project>
   - pin-project-lite 0.2.17 <https://github.com/taiki-e/pin-project-lite>
   - pin-project 1.1.13 <https://github.com/taiki-e/pin-project>
   - proc-macro2-diagnostics 0.10.1 <https://github.com/SergioBenitez/proc-macro2-diagnostics>
   - proc-macro2 1.0.107 <https://github.com/dtolnay/proc-macro2>
-  - quote 1.0.46 <https://github.com/dtolnay/quote>
+  - quote 1.0.47 <https://github.com/dtolnay/quote>
   - r-efi 6.0.0 <https://github.com/r-efi/r-efi>
-  - rand 0.10.3 <https://github.com/rust-random/rand>
+  - rand 0.10.4 <https://github.com/rust-random/rand>
   - rand 0.8.7 <https://github.com/rust-random/rand>
   - ref-cast-impl 1.0.25 <https://github.com/dtolnay/ref-cast>
   - ref-cast 1.0.25 <https://github.com/dtolnay/ref-cast>
-  - rpassword 7.5.4 <https://github.com/conradkleinespel/rpassword>
+  - rpassword 7.5.5 <https://github.com/conradkleinespel/rpassword>
   - rtoolbox 0.0.5 <https://github.com/conradkleinespel/rtoolbox>
   - rustls-platform-verifier-android 0.1.1 <https://github.com/rustls/rustls-platform-verifier>
   - rustversion 1.0.22 <https://github.com/dtolnay/rustversion>
@@ -8408,7 +8419,7 @@ The following component(s) are licensed under Apache License 2.0:
   - serial2 0.2.37 <https://github.com/de-vri-es/serial2-rs>
   - simdutf8 0.1.5 <https://github.com/rusticstuff/simdutf8>
   - syn 2.0.119 <https://github.com/dtolnay/syn>
-  - syn 3.0.9 <https://github.com/dtolnay/syn>
+  - syn 3.0.10 <https://github.com/dtolnay/syn>
   - sync_wrapper 1.0.2 <https://github.com/Actyx/sync_wrapper>
   - thiserror-impl 1.0.69 <https://github.com/dtolnay/thiserror>
   - thiserror-impl 2.0.21 <https://github.com/dtolnay/thiserror>
@@ -10793,10 +10804,6 @@ MIT License
 The following component(s) are licensed under MIT License:
   - async-stream-impl 0.3.6 <https://github.com/tokio-rs/async-stream>
   - async-stream 0.3.6 <https://github.com/tokio-rs/async-stream>
-  - libm 0.2.16 <https://github.com/rust-lang/compiler-builtins>
-  - objc2-encode 4.1.0 <https://github.com/madsmtm/objc2>
-  - objc2-foundation 0.3.2 <https://github.com/madsmtm/objc2>
-  - objc2 0.6.4 <https://github.com/madsmtm/objc2>
   - peg-macros 0.6.3 <https://github.com/kevinmehall/rust-peg>
   - peg-runtime 0.6.3 <https://github.com/kevinmehall/rust-peg>
 
@@ -11008,36 +11015,7 @@ MIT License
 ================================================================================
 
 The following component(s) are licensed under MIT License:
-  - spin 0.9.8 <https://github.com/mvdnes/spin-rs.git>
-
-The MIT License (MIT)
-
-Copyright (c) 2014 Mathijs van de Nes
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
-MIT License
-================================================================================
-
-The following component(s) are licensed under MIT License:
-  - zip 9.3.0 <https://github.com/zip-rs/zip2>
+  - zip 9.8.2 <https://github.com/zip-rs/zip2>
 
 The MIT License (MIT)
 
@@ -11167,7 +11145,7 @@ MIT License
 ================================================================================
 
 The following component(s) are licensed under MIT License:
-  - sysinfo 0.39.6 <https://github.com/GuillaumeGomez/sysinfo>
+  - sysinfo 0.40.4 <https://github.com/GuillaumeGomez/sysinfo>
 
 The MIT License (MIT)
 

@@ -416,7 +416,7 @@ pub(super) fn download_text_cached(
     let cache_dir = body_path
         .parent()
         .context("metadata cache path has no parent directory")?;
-    fs::create_dir_all(cache_dir)?;
+    prepare_metadata_cache_dir(paths, cache_dir)?;
 
     let tmp_public_key = body_path.with_extension("public-key.pem");
     let mut headers = Vec::new();
@@ -468,6 +468,14 @@ pub(super) fn download_text_cached(
     let _ = fs::remove_file(&body_path);
     let _ = fs::remove_file(&signature_path);
     Ok(CachedHttpText { text: entry.body })
+}
+
+/// Creates `cache_dir`, the metadata folder inside the cache folder, marking
+/// the cache folder itself as ROCm CLI's own when this is what creates it.
+fn prepare_metadata_cache_dir(paths: &AppPaths, cache_dir: &Path) -> Result<()> {
+    rocm_core::create_marked_root(&paths.cache_dir)?;
+    fs::create_dir_all(cache_dir)?;
+    Ok(())
 }
 
 fn metadata_cache_paths(paths: &AppPaths, cache_key: &str) -> (PathBuf, PathBuf) {
@@ -527,7 +535,7 @@ pub(super) fn download_file(
 /// install.
 fn head_content_length(url: &str) -> Option<u64> {
     let timeout = Duration::from_secs(THEROCK_HEAD_PROBE_TIMEOUT_SECS);
-    let agent = ureq::AgentBuilder::new()
+    let agent = rocm_core::http_proxy::agent_builder(url)
         // `timeout_connect` takes precedence over `timeout` and defaults to 30s,
         // so without it a host that blackholes rather than refuses would stall
         // the probe well past the intended ceiling.
@@ -601,7 +609,7 @@ fn http_get(
     // timeout. Without this, a blackholed host stalls the connect phase for the full
     // overall timeout on every request instead of failing fast.
     let connect_timeout = timeout.min(Duration::from_secs(THEROCK_HEAD_PROBE_TIMEOUT_SECS));
-    let agent = ureq::AgentBuilder::new()
+    let agent = rocm_core::http_proxy::agent_builder(url)
         .timeout_connect(connect_timeout)
         .timeout(timeout)
         .build();
@@ -650,28 +658,14 @@ mod tests {
     use rocm_core::{generate_rsa_signing_keypair, sign_rsa_pkcs1_sha256_signature};
     use std::io::Write;
 
-    fn workspace_test_artifact_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("therock")
-    }
-
-    fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = workspace_test_artifact_dir().join(format!(
-            "rocm-cli-fetch-test-{name}-{}",
-            crate::test_support::unique_suffix()
-        ));
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-fetch-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]
@@ -801,6 +795,35 @@ mod tests {
 
         assert_eq!(preserved, previous);
         assert_eq!(leftovers, vec![OsString::from("index.json")]);
+    }
+
+    /// The metadata download marks the cache folder as ROCm CLI's own when it
+    /// creates it, so `rocm uninstall` may remove it later, and leaves a cache
+    /// folder that already existed unmarked.
+    #[test]
+    fn the_metadata_cache_marks_a_cache_folder_it_creates_and_not_an_existing_one() {
+        let (root, fresh) = test_paths("metadata-cache-marks");
+        let (body, _) = metadata_cache_paths(&fresh, "key");
+        prepare_metadata_cache_dir(&fresh, body.parent().unwrap()).unwrap();
+        let fresh_marked = fresh
+            .cache_dir
+            .join(rocm_core::ROCM_CLI_ROOT_MARKER)
+            .is_file();
+        let metadata_dir_made = body.parent().unwrap().is_dir();
+
+        let (other_root, existing) = test_paths("metadata-cache-keeps-existing");
+        fs::create_dir_all(&existing.cache_dir).unwrap();
+        let (body, _) = metadata_cache_paths(&existing, "key");
+        prepare_metadata_cache_dir(&existing, body.parent().unwrap()).unwrap();
+        let existing_marked = existing
+            .cache_dir
+            .join(rocm_core::ROCM_CLI_ROOT_MARKER)
+            .exists();
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&other_root);
+        assert!(fresh_marked, "the cache folder it created is not marked");
+        assert!(metadata_dir_made);
+        assert!(!existing_marked, "an existing cache folder was marked");
     }
 
     #[test]
@@ -1088,12 +1111,7 @@ mod tests {
 
         let url = format!("http://127.0.0.1:{port}/artifact.bin");
 
-        let temp = workspace_test_artifact_dir().join(format!(
-            "native-http-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&temp)?;
+        let temp = crate::test_support::TestRoot::new("native-http");
         let destination = temp.join("artifact.bin");
 
         download_file(&url, &destination, &mut |_, _| {})?;
@@ -1104,7 +1122,6 @@ mod tests {
         assert_eq!(response.body, body);
 
         server.join().expect("localhost server thread panicked")?;
-        let _ = fs::remove_dir_all(&temp);
         Ok(())
     }
 
@@ -1198,12 +1215,7 @@ mod tests {
 
         let url = format!("http://127.0.0.1:{port}/artifact.bin");
 
-        let temp = workspace_test_artifact_dir().join(format!(
-            "download-progress-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&temp)?;
+        let temp = crate::test_support::TestRoot::new("download-progress");
         let destination = temp.join("artifact.bin");
 
         let mut calls: Vec<(u64, Option<u64>)> = Vec::new();
@@ -1213,7 +1225,6 @@ mod tests {
         assert_eq!(fs::read(&destination)?, body);
 
         server.join().expect("localhost server thread panicked")?;
-        let _ = fs::remove_dir_all(&temp);
 
         let total = Some(body.len() as u64);
         assert!(

@@ -1156,7 +1156,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     use std::process::Command as ProcessCommand;
 
-    use super::rocdxg::scoped_rocdxg_env;
+    use super::rocdxg::{ROCDXG_STAGING_DIR, scoped_rocdxg_env};
     use super::*;
     use crate::tests::ScopedTestEnv;
 
@@ -1252,6 +1252,7 @@ pub(crate) mod tests {
             detected_gfx_target: Some("gfx1201".to_owned()),
             compatible_therock_family: Some("gfx120X-all".to_owned()),
             detected_therock_family: None,
+            vulkan: None,
             driver: rocm_core::DriverSummary {
                 policy: "linux_official_amd_dkms_wrapper".to_owned(),
                 status: "amdgpu_missing".to_owned(),
@@ -3061,7 +3062,7 @@ VERSION_ID="41"
         // assertions below hold against a plan that installs nothing at all.
         // Only a real install plan carries this command.
         assert!(
-            rendered.contains("apt-get install -y '/tmp/"),
+            rendered.contains(&format!("apt-get install -y '{ROCDXG_STAGING_DIR}/")),
             "expected a real install plan, got:\n{rendered}"
         );
         assert!(rendered.contains("post_install_checks:"));

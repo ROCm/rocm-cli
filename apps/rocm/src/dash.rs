@@ -8,8 +8,9 @@
 //! telemetry daemon's [`RunnerOptions`] — wiring `services_dir =
 //! AppPaths::services_dir()` so the managed services that `rocm serve --managed`
 //! writes there surface live in the dashboard (the D7 registry→scrape→`gen_tps`
-//! seam) — auto-starts an embedded daemon when none is already listening, and
-//! runs the ratatui dashboard TUI.
+//! seam) — keeps the embedded telemetry daemon available through
+//! [`crate::dash_daemon`] (served by whichever open dashboard owns the socket),
+//! and runs the ratatui dashboard TUI.
 //!
 //! The rest of `rocm` is synchronous; the async daemon/TUI run on a tokio
 //! runtime built here. The TUI lives entirely in the `rocm-dash-tui` crate.
@@ -130,12 +131,12 @@ const fn gpu_reachable_for_preflight(is_wsl_host: bool, has_usable_gpu: bool) ->
 /// been deleted — leaves the directive frozen at its last value, pinning the
 /// logical clock rather than restoring wall time. The warning goes to `tracing`, not
 /// stdout/stderr. It is reached through [`runner_options`], which runtime code
-/// calls only from [`maybe_spawn_embedded_daemon`]; `run_async` calls that only
+/// calls only from [`crate::dash_daemon::spawn_keeper`]; `run_async` calls that only
 /// when [`should_spawn_daemon`] holds, i.e. for a live `rocm dash` and for an
 /// interactive `rocm chat` (including the launcher's routes into them; a
 /// non-interactive `rocm chat` renders text and never enters `run_async`), not
 /// for a focused overlay or `rocm dash --replay`/`--demo`. All of this is
-/// unix-only: on Windows [`maybe_spawn_embedded_daemon`] never calls
+/// unix-only: on Windows [`crate::dash_daemon::spawn_keeper`] never calls
 /// [`runner_options`], so no entry point reaches the warning. On the paths that
 /// do reach it, the process is about to hand the terminal to the TUI, and the
 /// client log is file-only (see `logging.rs`), so a stray stdout/stderr write
@@ -187,16 +188,86 @@ fn anthropic_api_key_for_dash() -> Option<String> {
 /// Adapt the built-in `rocm-core` model recipes into the TUI-local summaries the
 /// serve-wizard picker consumes (the bin owns the `rocm-core` dependency so
 /// `rocm-dash-tui`, which `crate_edges.rs` still forbids one, stays free of it).
-fn model_recipe_summaries() -> Vec<ModelRecipeSummary> {
+fn model_recipe_summaries(config: &RocmCliConfig) -> Vec<ModelRecipeSummary> {
+    model_recipe_summaries_on(
+        rocm_core::runtime_is_windows(),
+        config.default_engine.as_deref(),
+    )
+}
+
+/// [`model_recipe_summaries`] with the host's OS injected, so both branches are
+/// assertable from Linux CI (see [`crate::serve_engine_select::select_serve_engine_on`]).
+///
+/// A recipe is marked unavailable when the engine `rocm serve` *would actually
+/// pick for it here* is one the platform gate refuses. That question is put to
+/// the resolver rather than answered again from `preferred_engines`, because
+/// the two give different answers: a recipe listing `["aim", "vllm"]` falls
+/// past both on native Windows and lands on Lemonade, so reading the list
+/// would condemn 36 recipes that serve perfectly well.
+fn model_recipe_summaries_on(
+    windows: bool,
+    configured_default_engine: Option<&str>,
+) -> Vec<ModelRecipeSummary> {
     builtin_model_recipes()
         .into_iter()
-        .map(|r| ModelRecipeSummary {
-            // Same rule as the chat planner: a host-gated AIM first choice is
-            // not pre-selected when the recipe lists another engine.
-            preferred_engine: crate::freeform_planner::planner_recipe_engine(&r).map(str::to_owned),
-            id: r.canonical_model_id,
-            aliases: r.aliases,
-            task: r.task,
+        .map(|r| {
+            let unavailable_reason =
+                recipe_unavailable_reason(&r, windows, configured_default_engine);
+            ModelRecipeSummary {
+                // Same rule as the chat planner: a host-gated AIM first choice is
+                // not pre-selected when the recipe lists another engine.
+                preferred_engine: crate::freeform_planner::planner_recipe_engine(&r)
+                    .map(str::to_owned),
+                unavailable_reason,
+                id: r.canonical_model_id,
+                aliases: r.aliases,
+                task: r.task,
+            }
+        })
+        .collect()
+}
+
+/// Why `rocm serve <recipe>` would be refused on this host, if it would be.
+///
+/// No GPU summary is passed: that branch of the resolver only fires for the
+/// Instinct families, which do not exist on native Windows, so it cannot change
+/// the verdict — and probing the GPU to draw a list would put a hardware scan on
+/// the dash's launch path.
+fn recipe_unavailable_reason(
+    recipe: &rocm_core::ModelRecipeRecord,
+    windows: bool,
+    configured_default_engine: Option<&str>,
+) -> Option<String> {
+    let selection = crate::serve_engine_select::select_serve_engine_on(
+        None,
+        configured_default_engine,
+        Some(recipe),
+        None,
+        windows,
+    );
+    // Docker is treated as reachable, as the early `ensure_engine_allowed_on_os`
+    // gate does: whether a daemon is up is a different question from whether
+    // this OS has the adapter at all, and the dash must not shell out to
+    // `docker info` to draw a list.
+    let ruled_out =
+        crate::model_fit::engine_ruled_out_by_platform_on(&selection.engine, windows, || true);
+    crate::model_fit::unsupported_here_for(&selection.engine, ruled_out)
+}
+
+/// The serve-wizard engines this host has no adapter for, with the reason.
+///
+/// Driven off the wizard's own `ENGINES` inventory so the two cannot drift, and
+/// skipping its automatic entry, which names no engine — the CLI resolves that
+/// one, and only ever to something this host can run.
+fn unavailable_engines_on(windows: bool) -> Vec<(String, String)> {
+    rocm_dash_tui::ui::serve_wizard::ENGINES
+        .iter()
+        .skip(rocm_dash_tui::ui::serve_wizard::ENGINE_AUTO + 1)
+        .filter_map(|engine| {
+            let ruled_out =
+                crate::model_fit::engine_ruled_out_by_platform_on(engine, windows, || true);
+            crate::model_fit::unsupported_here_for(engine, ruled_out)
+                .map(|reason| ((*engine).to_owned(), reason))
         })
         .collect()
 }
@@ -212,9 +283,11 @@ fn runtime_summaries(paths: &AppPaths, config: &RocmCliConfig) -> Vec<RuntimeSum
     let active_key = config.active_runtime_key.as_deref();
     let prev_key = config.previous_runtime_key.as_deref();
     let default_id = config.default_runtime_id.as_deref();
-    // Mirror `render_runtimes_text`: a runtime is active by an explicit
-    // active_runtime_key, or — absent one — by being the single manifest whose
-    // runtime_id matches the configured default_runtime_id.
+    // The dash matches exactly: a runtime is active when its key equals
+    // active_runtime_key, or, with no active_runtime_key, when it is the single
+    // runtime whose id equals default_runtime_id; it is the rollback target
+    // when its key equals previous_runtime_key. docs/json-output.md compares
+    // these rules with what `rocm runtimes list` marks.
     let default_matches: Vec<&str> = manifests
         .iter()
         .filter(|m| Some(m.runtime_id.as_str()) == default_id)
@@ -324,7 +397,8 @@ pub fn resolved_args(
         anthropic_api_key: anthropic_api_key_for_dash(),
         chat_auto_consent: false,
         chat_mock: false,
-        model_recipes: model_recipe_summaries(),
+        model_recipes: model_recipe_summaries(config),
+        unavailable_engines: unavailable_engines_on(rocm_core::runtime_is_windows()),
         runtimes: runtime_summaries(paths, config),
         automations: automation_summaries(config),
         // The dash chat used to send a four-sentence preamble that never said
@@ -369,7 +443,7 @@ pub fn resolved_args(
 /// is open, and the only source of truth at all on Windows, where
 /// `rocm_dash_tui::client`'s `#[cfg(windows)]` arm does connect and stream
 /// live GPU/CPU/memory every tick but — by design, there being no
-/// `rocmdashd` unix socket to source one from (`maybe_spawn_embedded_daemon`
+/// `rocmdashd` unix socket to source one from (`dash_daemon::spawn_keeper`
 /// is unix-only) — never sends an instance snapshot, so this probe is also
 /// where `AppState::instances` comes from there: the dashboard polls it
 /// (`ManagedRegistrySnapshot::instances`) once a second off the UI thread.
@@ -866,6 +940,11 @@ pub fn run_bench(a: BenchLoadArgs) -> Result<()> {
     let endpoint = v1_base(&endpoint);
 
     // Resolve the model: use the provided value or probe GET {endpoint}/models.
+    //
+    // First-listed, not the served-model preference `rocm_dash_tui::llm::pick_served_model`
+    // applies for the chat tab's managed endpoints: `--endpoint` is a URL the user
+    // named, so nothing records what it was launched with and there is no model to
+    // prefer. `--model` is the explicit override when the first listed is wrong.
     let model = if let Some(m) = model {
         m
     } else {
@@ -1030,27 +1109,43 @@ async fn run_async(
     // A live daemon is only needed for a connected full dashboard; replay/demo
     // feeds events straight into the TUI, and a focused host draws no telemetry
     // and streams its own job via the job-bridge — both skip the embedded daemon.
-    let embedded = if should_spawn_daemon(&args) {
-        maybe_spawn_embedded_daemon(&args.connect, &config, &paths).await
+    let keeper = if should_spawn_daemon(&args) {
+        crate::dash_daemon::spawn_keeper(&args.connect, &config, &paths).await
     } else {
         None
     };
 
+    // A signal or a typed Ctrl-C ends the process inside the TUI, so the
+    // report after `run` below never runs on those exits; this prints it from
+    // there instead. Dropped as soon as `run` returns, so after that only the
+    // report below is printed -- except for a signal that resolved in the
+    // instant before `run` cancelled its watcher (see `set_pre_exit_hook` in
+    // rocm-dash-tui's `app/terminal.rs`), which can print it once more.
+    let report_on_forced_exit = keeper
+        .as_ref()
+        .map(|keeper| crate::dash_daemon::report_on_forced_exit(keeper, paths.client_log_dir()));
     let result = rocm_dash_tui::app::run(args)
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()));
+    drop(report_on_forced_exit);
 
-    // Tidy up the embedded daemon on exit (best-effort).
-    if let Some((handle, socket)) = embedded {
-        handle.abort();
-        if let Some(path) = socket {
-            let _ = std::fs::remove_file(path);
-        }
+    // Stop this dashboard's keeper before the runtime goes. If it owned the
+    // daemon, that removes the daemon's socket so another open dashboard can
+    // take over; if it did not, the owner's socket is left alone.
+    if let Some(keeper) = keeper
+        && let Some(failure) = crate::dash_daemon::stop_keeper(keeper).await
+    {
+        // The TUI has left the alternate screen by now, so this lands on the
+        // terminal instead of inside the dashboard.
+        eprintln!(
+            "{}",
+            crate::dash_daemon::failure_report(&failure, &paths.client_log_dir())
+        );
     }
     result
 }
 
-/// Whether `run_async` should auto-start the embedded telemetry daemon: only for
+/// Whether `run_async` should run the embedded telemetry daemon's keeper: only for
 /// a live, non-replay FULL dashboard. A focused host (`args.focus.is_some()`)
 /// draws no telemetry and streams its own job via the job-bridge, so it needs no
 /// daemon — and must not re-surface the socket-crash class for a flow that never
@@ -1058,57 +1153,6 @@ async fn run_async(
 /// Pure predicate → unit-testable. Call after `args.replay` is set in `run_async`.
 const fn should_spawn_daemon(args: &ResolvedArgs) -> bool {
     args.replay.is_none() && args.focus.is_none()
-}
-
-/// Auto-start an embedded telemetry daemon when no local one is already
-/// listening, so `rocm dash` works without a separate `rocm daemon` terminal.
-/// Returns the task handle + socket to clean up on exit, or `None` when an
-/// existing daemon was found (we connect to it instead).
-// One function with `#[cfg]` blocks inside, not a cfg-split pair: the unix
-// body awaits, the Windows body does not. Callers `.await` this either way,
-// so dropping `async` off unix would not compile.
-#[allow(clippy::unused_async)]
-async fn maybe_spawn_embedded_daemon(
-    connect: &str,
-    config: &RocmCliConfig,
-    paths: &AppPaths,
-) -> Option<(tokio::task::JoinHandle<()>, Option<PathBuf>)> {
-    #[cfg(unix)]
-    {
-        // Only auto-manage a LOCAL unix-socket daemon.
-        let target = connect.strip_prefix("unix:")?;
-        if tokio::net::UnixStream::connect(target).await.is_ok() {
-            return None; // a daemon already answers here
-        }
-
-        let opts = runner_options(config, paths, false);
-        let listen = connect.to_string();
-        let socket = Some(PathBuf::from(target));
-
-        let handle = tokio::spawn(async move {
-            if let Err(e) = rocm_dash_daemon::server::run(&listen, opts).await {
-                eprintln!("rocm: embedded telemetry daemon exited: {e:#}");
-            }
-        });
-        // Poll until the daemon has bound and is accepting connections.
-        // A fixed sleep is race-prone on slow or loaded systems.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if tokio::net::UnixStream::connect(target).await.is_ok() {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                break; // Proceed anyway; the TUI client will retry with backoff.
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Some((handle, socket))
-    }
-    #[cfg(windows)]
-    {
-        let _ = (connect, config, paths);
-        None
-    }
 }
 
 #[cfg(test)]
@@ -1204,17 +1248,7 @@ mod tests {
     /// asserts 0 and so still passes against an empty registry. Keep both.
     #[test]
     fn resolved_args_counts_records_that_are_no_longer_running() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "past-attempts-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("past-attempts");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1263,17 +1297,7 @@ mod tests {
     /// that. Keep the two together.
     #[test]
     fn resolved_args_does_not_refresh_liveness_so_a_stale_running_record_is_missed() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "past-attempts-stale-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("past-attempts-stale");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1305,17 +1329,7 @@ mod tests {
     /// the registry rather than always returning `false`.
     #[test]
     fn resolved_args_reports_a_live_managed_service_at_startup() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1347,17 +1361,7 @@ mod tests {
     /// this is the one that would actually catch that regression.
     #[test]
     fn live_registry_probe_reflects_a_record_written_after_resolved_args_was_built() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "reread-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("reread");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1399,17 +1403,7 @@ mod tests {
     /// record and one with no bound port must not.
     #[test]
     fn live_registry_probe_carries_the_live_managed_instances() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "probe-instances-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("probe-instances");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1456,17 +1450,7 @@ mod tests {
     /// `starting`/`recovering`.
     #[test]
     fn resolved_args_managed_ids_includes_a_starting_record() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "managed-ids-starting-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("managed-ids-starting");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1507,17 +1491,7 @@ mod tests {
     /// via the `running` record.
     #[test]
     fn resolved_args_reports_a_ready_managed_service_at_startup() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-ready-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live-ready");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1543,17 +1517,7 @@ mod tests {
     /// precede, the real snapshot it stands in for.
     #[test]
     fn resolved_args_does_not_count_a_record_with_no_bound_port() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-noport-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live-noport");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1578,17 +1542,7 @@ mod tests {
     /// set `managed_service_is_live` (`apps/rocm/src/main.rs`) uses.
     #[test]
     fn resolved_args_reports_no_live_managed_service_when_none_are_ready_or_running() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-none-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live-none");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1621,17 +1575,7 @@ mod tests {
     /// `is_serving()` exactly, not just the bare status string.
     #[test]
     fn resolved_args_does_not_count_a_running_record_still_in_a_startup_phase() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("dash")
-            .join(format!(
-                "startup-live-phase-{}-{}",
-                std::process::id(),
-                rocm_core::unix_time_millis()
-            ));
+        let root = crate::test_support::TestRoot::new("startup-live-phase");
         let p = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1650,15 +1594,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A private scratch directory under `target/`, matching the convention the
-    /// bench-parent test below already uses (no `tempfile` dev-dependency in
-    /// this crate). Named per test so parallel tests cannot collide.
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("{name}-{}", crate::test_support::unique_suffix()));
-        std::fs::remove_dir_all(&dir).ok();
-        dir
+    /// A private scratch directory, removed when the test ends.
+    fn scratch_dir(name: &str) -> crate::test_support::TestRoot {
+        crate::test_support::TestRoot::new(name)
     }
 
     #[test]
@@ -1776,7 +1714,7 @@ mod tests {
         assert!(!opts.enable_docker);
     }
 
-    /// EAI-7359 regression: the embedded daemon (`maybe_spawn_embedded_daemon`)
+    /// EAI-7359 regression: the embedded daemon (`dash_daemon::spawn_keeper`)
     /// always calls `runner_options(.., enable_docker=false)`, so the vLLM
     /// Prometheus scraper must NOT be gated on `enable_docker` — otherwise it
     /// is permanently dead in the common no-Docker / managed-vLLM case even
@@ -1856,15 +1794,11 @@ mod tests {
 
     #[test]
     fn ensure_bench_csv_parent_creates_explicit_output_directory() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("bench-parent-test-{}", std::process::id()));
+        let root = crate::test_support::TestRoot::new("bench-parent-test");
         let csv = root.join("nested").join("results.csv");
 
         ensure_bench_csv_parent(&csv).unwrap();
         assert!(csv.parent().unwrap().is_dir());
-
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2004,7 +1938,7 @@ mod tests {
     #[test]
     fn model_recipe_summaries_carry_id_and_engine() {
         let records = builtin_model_recipes();
-        let summaries = model_recipe_summaries();
+        let summaries = model_recipe_summaries_on(false, None);
         assert!(!summaries.is_empty());
         assert_eq!(summaries.len(), records.len(), "no recipes dropped");
         // Every summary has a non-empty canonical id (the serve argv target).
@@ -2023,6 +1957,96 @@ mod tests {
         assert_eq!(
             first_summary.preferred_engine.as_ref(),
             first.preferred_engines.first()
+        );
+    }
+
+    /// Exactly which recipes the picker marks on native Windows.
+    ///
+    /// Named rather than counted on purpose. The tempting shortcut — mark
+    /// anything whose engines mention vLLM — would condemn the 36 `aim, vllm`
+    /// recipes too, and a bare count or an `any()` would not notice. Both lists
+    /// are asserted, so over-marking fails as loudly as under-marking.
+    #[test]
+    fn native_windows_marks_the_vllm_only_recipes_and_no_others() {
+        let summaries = model_recipe_summaries_on(true, None);
+        let marked: Vec<&str> = summaries
+            .iter()
+            .filter(|s| !s.is_available())
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(
+            marked,
+            vec![
+                "Qwen/Qwen2.5-0.5B-Instruct",
+                "Qwen/Qwen3.5-4B",
+                "Qwen/Qwen3-32B-FP8",
+                "zai-org/GLM-5-FP8",
+                "meta-llama/Llama-3.2-3B-Instruct",
+                "sshleifer/tiny-gpt2",
+                "Qwen/Qwen3.6-27B",
+                "google/gemma-4-31B-it",
+            ],
+            "only the recipes whose resolved engine is vLLM"
+        );
+        // The rest are servable, and the catalog is not silently shortened.
+        assert_eq!(summaries.len(), builtin_model_recipes().len());
+        for s in summaries.iter().filter(|s| s.is_available()) {
+            assert_eq!(s.unavailable_reason, None, "{}", s.id);
+        }
+        // A recipe listing AIM first and vLLM second falls past both here and
+        // lands on Lemonade, so it stays available — this is the case the
+        // shortcut above gets wrong.
+        let aim_then_vllm = summaries
+            .iter()
+            .find(|s| s.id == "meta-llama/Llama-3.3-70B-Instruct")
+            .expect("an aim,vllm recipe");
+        assert!(aim_then_vllm.is_available());
+    }
+
+    #[test]
+    fn nothing_is_marked_where_every_engine_has_an_adapter() {
+        let summaries = model_recipe_summaries_on(false, None);
+        let marked: Vec<&str> = summaries
+            .iter()
+            .filter(|s| !s.is_available())
+            .map(|s| s.id.as_str())
+            .collect();
+        assert!(marked.is_empty(), "nothing marked off Windows: {marked:?}");
+    }
+
+    /// A configured `default_engine` wins over every recipe preference in
+    /// `select_serve_engine`, so on native Windows it condemns the whole
+    /// catalog — and the picker has to say so rather than imply otherwise.
+    #[test]
+    fn a_configured_vllm_default_marks_every_recipe_on_native_windows() {
+        let summaries = model_recipe_summaries_on(true, Some("vllm"));
+        assert!(
+            summaries.iter().all(|s| !s.is_available()),
+            "a vLLM default rules out every recipe here"
+        );
+        assert!(
+            model_recipe_summaries_on(true, Some("lemonade"))
+                .iter()
+                .all(ModelRecipeSummary::is_available),
+            "a Lemonade default rules out none"
+        );
+    }
+
+    #[test]
+    fn the_engine_gate_names_vllm_and_aim_on_native_windows_only() {
+        let gated = unavailable_engines_on(true);
+        assert_eq!(
+            gated.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>(),
+            vec!["vllm", "aim"],
+            "lemonade stays available, and `automatic` is not an engine"
+        );
+        for (engine, reason) in &gated {
+            assert!(reason.contains("native Windows"), "{engine}: {reason}");
+            assert!(reason.contains("WSL or Linux"), "{engine}: {reason}");
+        }
+        assert!(
+            unavailable_engines_on(false).is_empty(),
+            "every engine is available off Windows"
         );
     }
 

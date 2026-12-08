@@ -9,17 +9,20 @@
 /// `runtime.rs` and `wheel_builds.rs` can both match against it without either
 /// importing the other's discover-build code.
 pub(crate) fn rocm_sdk_series_matches(recorded: &str, table_key: &str) -> bool {
-    fn series(version: &str) -> Option<(u64, u64)> {
-        let mut parts = version.trim().split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor: String = parts
-            .next()?
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        Some((major, minor.parse().ok()?))
-    }
-    series(recorded).is_some_and(|version| Some(version) == series(table_key))
+    rocm_series(recorded).is_some_and(|version| Some(version) == rocm_series(table_key))
+}
+
+/// The `(major, minor)` of a ROCm version string, ignoring patch and any
+/// dev/pre-release suffix.
+pub(crate) fn rocm_series(version: &str) -> Option<(u64, u64)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor.parse().ok()?))
 }
 
 /// How a [`VllmRocmDiscoverBuild`] row constrains the release discovery may
@@ -47,10 +50,26 @@ impl DiscoverVersion {
     }
 }
 
+/// Where a [`VllmRocmDiscoverBuild`] row gets its torch, torchvision and
+/// torchaudio from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TorchStack {
+    /// Resolved from the row's `torch_index_url` by series, newest first.
+    Discover,
+    /// The versions the SDK install already put in the runtime, checked
+    /// against the row's series and ROCm line. For an index that serves
+    /// several ROCm lines at once, where the newest build of a series belongs
+    /// to the newest line: the nightly index lists about two dozen
+    /// `+rocm10.3.0aDATE` torch builds after the last `+rocm10.2.0a20261022`
+    /// one, and PEP 440 has no local-version wildcard to ask for the line.
+    FromInstalledSdk,
+}
+
 /// A ROCm SDK version whose vLLM/flash-attn/amd-aiter wheels aren't published
 /// under a fixed filename (AMD rotates the dev-tag suffix constantly), so the
 /// exact wheel must be discovered from the index at install time instead of
 /// pinned in `wheel_builds::VLLM_ROCM_BUILD_TABLE`.
+#[derive(Clone, Copy)]
 pub(crate) struct VllmRocmDiscoverBuild {
     pub(crate) rocm_sdk_version: &'static str,
     /// PEP 425 interpreter tag this row's wheels are published for. AMD builds
@@ -70,10 +89,9 @@ pub(crate) struct VllmRocmDiscoverBuild {
     /// torchvision's version prefix is always the ROCm "Next" torch minor
     /// plus 15 (torch 2.12 pairs with torchvision 0.27); torchaudio has no
     /// such rule and is hardcoded per row to whatever AMD has actually
-    /// published for it. Both are discovered fresh alongside torch rather
-    /// than trusted from a pre-install snapshot, so the triplet installed
-    /// here is always coherent with the torch version this row actually pins
-    /// (see `install_vllm_rocm10_discover`).
+    /// published for it. `torch_stack_pins` discovers the trio together for a
+    /// `Discover` row, or checks the installed SDK trio against these constraints
+    /// for a `FromInstalledSdk` row before retaining it.
     pub(crate) torchvision_version_prefix: &'static str,
     /// [`DiscoverVersion::Exact`] wherever the row's index publishes more than
     /// one rebuild of a torchaudio series, which `whl-next` does (`2.11.0`,
@@ -87,6 +105,7 @@ pub(crate) struct VllmRocmDiscoverBuild {
     /// [`verified_torchaudio_release`](crate::wheel_builds::verified_torchaudio_release): set one only for a build confirmed to
     /// load against the row's torch on real hardware, never as a guess.
     pub(crate) torchaudio_version: DiscoverVersion,
+    pub(crate) torch_stack: TorchStack,
 }
 
 /// Every ROCm SDK `major.minor` line the engine installs by live wheel
@@ -120,15 +139,17 @@ pub(crate) const VLLM_ROCM_DISCOVER_BUILD_TABLE: &[VllmRocmDiscoverBuild] = &[
         // establish, and this row has no coverage on the self-hosted lanes.
         // `rocm install sdk` reads this field too: see `torchaudio_version`.
         torchaudio_version: DiscoverVersion::Series("2.11"),
+        torch_stack: TorchStack::Discover,
     },
     VllmRocmDiscoverBuild {
         rocm_sdk_version: "10.1.0",
         python_tag: "cp314",
         vllm_index_url: "https://rocm.frameworks-prereleases.amd.com/whl-multi-arch-staging/vllm/",
-        // Torch stack from `whl-next`, not staging: it is the index
-        // `rocm install sdk` resolves the 10.1 SDK's own `+rocm10.1.0` torch
-        // stack from, so vLLM realigns onto the same builds rather than
-        // staging's `rc` ones.
+        // The torch stack is the SDK's own and is read back from `uv pip
+        // freeze`, then realigned from the index the runtime manifest
+        // recorded (see `TorchStack::FromInstalledSdk`); this URL is only the
+        // fallback when none was recorded. Not staging's `rc` torch: that is
+        // not what the 10.1 release SDK installs.
         torch_index_url: "https://stable.repo.amd.com/rocm/whl-next/",
         vllm_version_prefix: "0.29",
         flash_attn_version_prefix: "2.8",
@@ -138,8 +159,7 @@ pub(crate) const VLLM_ROCM_DISCOVER_BUILD_TABLE: &[VllmRocmDiscoverBuild] = &[
         // `TORCHVISION_VERSION=0.28.0`) builds this exact vllm release
         // against torch 2.13, not 2.12. `vllm` 0.29's own `_rocm_C.abi3.so`
         // needs a `c10::NotImplementedError` constructor symbol torch
-        // 2.12.0+rocm10.1.0 does not export; 2.13 is published on this same
-        // `whl-next` index and matches what vllm was actually built against.
+        // 2.12.0+rocm10.1.0 does not export.
         torch_version_prefix: "2.13",
         torchvision_version_prefix: "0.28",
         // Exact, not `2.11.*`: `whl-next` publishes three `+rocm10.1.0`
@@ -151,10 +171,45 @@ pub(crate) const VLLM_ROCM_DISCOVER_BUILD_TABLE: &[VllmRocmDiscoverBuild] = &[
         // builds against that same stable ABI (confirmed on a live Strix Halo
         // box: torch 2.13.0+rocm10.1.0 exports both symbols as `T`, and
         // torchaudio 2.11.0.2 imports them as `U`); a series match would
-        // resolve the newest, `2.11.0.3`, so pin the lower of the two
-        // confirmed-working builds instead. `rocm install sdk` pins this same
-        // build for the 10.1 line: see `torchaudio_version`.
+        // resolve the newest, `2.11.0.3`, so keep the known-good build exact.
+        // `rocm install sdk` pins this same build for the 10.1 line: see
+        // `torchaudio_version`.
         torchaudio_version: DiscoverVersion::Exact("2.11.0.2"),
+        // A series pin (`torch==2.13.*`) can resolve to another ROCm line on
+        // mixed indexes. Reuse the SDK's own stack for this row too.
+        torch_stack: TorchStack::FromInstalledSdk,
+    },
+    VllmRocmDiscoverBuild {
+        rocm_sdk_version: "10.2.0",
+        python_tag: "cp314",
+        // Same staging host as 10.1: it publishes the `.rocm102` vLLM builds
+        // (`0.32.1.dev0+g<sha>.d<date>.rocm102`) next to the 10.1 ones.
+        vllm_index_url: "https://rocm.frameworks-prereleases.amd.com/whl-multi-arch-staging/vllm/",
+        // The torch stack is the SDK's own, fetched again from the index its
+        // runtime manifest records (see `TorchStack::FromInstalledSdk`); the
+        // nightly index below is only the fallback for a manifest that
+        // recorded none. Not the staging
+        // host's `+rocm10.2.0rcN` torch: that build requires
+        // `amd-torch-device-gfx*==2.14.0+rocm10.2.0rcN` and
+        // `rocm==10.2.0rc2`, which staging answers 403 for, so a GPU payload
+        // for it cannot be installed, and it is a different release than the
+        // `10.2.0aDATE` SDK that `rocm install sdk` installs. The 10.2 vLLM
+        // wheel imports (`import vllm._C`) against the SDK's own torch
+        // `2.14.0+rocm10.2.0a20261022`.
+        torch_index_url: "https://nightly.repo.amd.com/rocm/whl-next/",
+        vllm_version_prefix: "0.32",
+        flash_attn_version_prefix: "2.8",
+        amd_aiter_version_prefix: "0.1",
+        // 2.14 or newer, not 2.13: with `torch 2.13.0+rocm10.1.0`,
+        // `import vllm._C` fails on the undefined symbol
+        // `_ZN3c104cuda19CUDAErrorLogCaptureC1Ev`; 2.14 imports cleanly.
+        torch_version_prefix: "2.14",
+        torchvision_version_prefix: "0.29",
+        // A series match, not Exact: an Exact pin would make `rocm install
+        // sdk` treat it as verified for a 10.2 SDK, which nobody has run on a
+        // GPU.
+        torchaudio_version: DiscoverVersion::Series("2.11"),
+        torch_stack: TorchStack::FromInstalledSdk,
     },
 ];
 
@@ -198,7 +253,7 @@ mod tests {
             .collect();
         assert_eq!(
             versions,
-            ["10.0.0", "10.1.0"],
+            ["10.0.0", "10.1.0", "10.2.0"],
             "the discover-build table's versions or order changed: install routing, the \
              launch environment and the fail-closed static fallback all follow it"
         );
@@ -230,11 +285,9 @@ mod tests {
         );
     }
     /// The 10.1 row must reach the staging host for vLLM, which is only
-    /// published there, but takes its torch stack from `whl-next` just like
-    /// 10.0, the same index `rocm install sdk` resolves its own
-    /// `+rocm10.1.0` torch stack from (though the SDK's resolve and this
-    /// row's discovery are independent: this row pins its own version
-    /// prefixes rather than matching whatever the SDK happened to install).
+    /// published there, and keeps its torch stack from the SDK runtime the
+    /// install is targeting, then realigns from the index that runtime's
+    /// manifest recorded.
     /// Its torchaudio is pinned exactly: a `2.11.*` match resolves the
     /// newest rebuild, `2.11.0.3`; `2.11.0.2` is the lower of the two builds
     /// confirmed (on a live Strix Halo box) to load against torch 2.13
@@ -277,8 +330,28 @@ mod tests {
             DiscoverVersion::Exact("2.11.0.2")
         );
 
+        let ten_two = vllm_rocm_discover_build("10.2.0a20261022").expect("10.2 has a discover row");
+        assert_eq!(
+            ten_two.vllm_index_url,
+            "https://rocm.frameworks-prereleases.amd.com/whl-multi-arch-staging/vllm/"
+        );
+        // Still read by the torch install and the realign for the 10.2 row, as the
+        // fallback when the runtime manifest records no index of its own.
+        assert_eq!(
+            ten_two.torch_index_url,
+            "https://nightly.repo.amd.com/rocm/whl-next/"
+        );
+        assert_eq!(ten_two.vllm_version_prefix, "0.32");
+        // 2.14, not 2.13: vLLM 0.32's `_C` needs a torch 2.14 symbol.
+        assert_eq!(ten_two.torch_version_prefix, "2.14");
+        assert_eq!(ten_two.torchvision_version_prefix, "0.29");
+        // The row keeps the SDK's own stack rather than rediscovering series
+        // pins on an index that can publish several ROCm lines at once.
+        assert_eq!(ten_two.torch_stack, TorchStack::FromInstalledSdk);
+        assert_eq!(ten_one.torch_stack, TorchStack::FromInstalledSdk);
+
         // An unpublished line must not borrow another line's wheels.
-        assert!(vllm_rocm_discover_build("10.2.0").is_none());
+        assert!(vllm_rocm_discover_build("10.3.0").is_none());
         assert!(vllm_rocm_discover_build("7.2.3").is_none());
     }
 }

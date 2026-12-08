@@ -22,8 +22,9 @@ use rocm_engine_protocol::{
     DetectResponse, DevicePolicy, EngineCapabilities, EngineDeviceAvailability, EngineMethod,
     EngineRecipeEndpointHint, EngineRecipeHint, EngineRecipeUnsupportedCombinationHint,
     EngineRequestEnvelope, EngineResponseEnvelope, GpuSelection, HealthcheckResponse,
-    LaunchRequest, LogsRequest, LogsResponse, ResolveModelRequest,
-    engine_id_from_plugin_binary_name, gpu_indices_to_csv, is_public_bind_host, launch_gpu_indices,
+    LaunchRequest, LogsRequest, LogsResponse, PRE_VERSIONING_PROTOCOL, ResolveModelRequest,
+    engine_id_from_plugin_binary_name, engine_protocol_compatible, gpu_indices_to_csv,
+    launch_gpu_indices,
 };
 use std::collections::BTreeMap;
 
@@ -457,37 +458,6 @@ proptest! {
             }
         }
     }
-
-    /// The loopback allowlist decides whether an endpoint gets an API key.
-    /// Anything that is not one of the three exact accepted spellings must be
-    /// classified public (key required) — misclassifying a public bind as
-    /// loopback opens an unauthenticated listener.
-    ///
-    /// A random host string essentially never lands near those spellings, so
-    /// most cases are drawn from the near-miss region: each loopback spelling
-    /// padded, re-cased, bracketed or extended, plus other addresses that
-    /// reach this host but are not on the list.
-    #[test]
-    fn only_exact_loopback_spellings_skip_the_api_key(
-        host in prop_oneof![
-            3 => (
-                prop::sample::select(LOOPBACK_SPELLINGS.to_vec()),
-                0u8..8,
-            )
-                .prop_map(|(spelling, kind)| near_loopback(spelling, kind)),
-            1 => prop::sample::select(OTHER_LOCAL_ADDRESSES.to_vec()).prop_map(str::to_owned),
-            1 => "[ -~]{0,24}",
-        ],
-    ) {
-        let loopback = !is_public_bind_host(&host);
-        let allowlisted = LOOPBACK_SPELLINGS.contains(&host.as_str());
-        prop_assert!(
-            loopback == allowlisted,
-            "host {host:?} was classified {} but only the exact spellings {LOOPBACK_SPELLINGS:?} \
-             may skip the key",
-            if loopback { "loopback" } else { "public" }
-        );
-    }
 }
 
 proptest! {
@@ -621,44 +591,6 @@ const METHOD_WIRE_NAMES: [&str; 9] = [
     "stop",
     "logs",
 ];
-
-/// The three spellings the CLI accepts as loopback, written out here rather than
-/// shared with the code under test.
-const LOOPBACK_SPELLINGS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
-
-/// Addresses that reach this host, or every interface, without being one of the
-/// accepted spellings: all must be treated as public.
-const OTHER_LOCAL_ADDRESSES: [&str; 9] = [
-    "0.0.0.0",
-    "::",
-    "[::1]",
-    "::ffff:127.0.0.1",
-    "127.0.0.2",
-    "127.000.0.1",
-    "0:0:0:0:0:0:0:1",
-    "localhost.localdomain",
-    "",
-];
-
-/// One near miss of a loopback spelling; kind 0 is the spelling itself.
-fn near_loopback(spelling: &str, kind: u8) -> String {
-    match kind {
-        0 => spelling.to_owned(),
-        1 => format!(" {spelling}"),
-        2 => format!("{spelling}\n"),
-        3 => spelling.to_ascii_uppercase(),
-        4 => {
-            let mut chars = spelling.chars();
-            chars
-                .next()
-                .map(|first| first.to_ascii_uppercase().to_string() + chars.as_str())
-                .unwrap_or_default()
-        }
-        5 => format!("[{spelling}]"),
-        6 => format!("{spelling}:8080"),
-        _ => format!("{spelling}."),
-    }
-}
 
 /// Present four times in five, so that a meaningful share of documents carry
 /// every required field and take the decode-succeeds path.
@@ -924,8 +856,79 @@ fn request_and_detect_documents_have_their_documented_wire_shape() {
 fn failure_envelope_has_its_documented_wire_shape() {
     assert_eq!(
         serde_json::to_value(EngineResponseEnvelope::failure("c", "m")).expect("encode"),
-        serde_json::json!({ "ok": false, "error": { "code": "c", "message": "m" } })
+        serde_json::json!({
+            "protocol_version": rocm_engine_protocol::ENGINE_PROTOCOL_VERSION,
+            "ok": false,
+            "error": { "code": "c", "message": "m" }
+        })
     );
+}
+
+/// What a protocol version is, generated: readable `MAJOR.MINOR.PATCH`
+/// versions, near misses, and arbitrary text.
+fn protocol_version_strategy() -> impl Strategy<Value = String> {
+    prop_oneof![
+        (0_u64..4, 0_u64..4, 0_u64..20).prop_map(|(a, b, c)| format!("{a}.{b}.{c}")),
+        (0_u64..4, 0_u64..4).prop_map(|(a, b)| format!("{a}.{b}")),
+        "[ -~]{0,12}",
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: proptest_cases(512),
+        ..ProptestConfig::default()
+    })]
+
+    /// The version field survives a round trip in both envelopes, whatever it
+    /// holds, so the reader judges what the writer wrote.
+    #[test]
+    fn protocol_version_roundtrips_in_both_envelopes(
+        version in prop::option::of(protocol_version_strategy()),
+    ) {
+        let mut request = EngineRequestEnvelope::new(EngineMethod::Stop, serde_json::json!({}));
+        request.protocol_version = version.clone();
+        let decoded: EngineRequestEnvelope =
+            serde_json::from_str(&serde_json::to_string(&request).expect("encode"))
+                .expect("decode");
+        prop_assert_eq!(&decoded.protocol_version, &version);
+
+        let mut response = EngineResponseEnvelope::success(1);
+        response.protocol_version = version.clone();
+        let decoded: EngineResponseEnvelope =
+            serde_json::from_str(&serde_json::to_string(&response).expect("encode"))
+                .expect("decode");
+        prop_assert_eq!(&decoded.protocol_version, &version);
+    }
+
+    /// A missing version is judged exactly as `0.1.0`, the format from before
+    /// the field existed, against any version this side might speak.
+    #[test]
+    fn a_missing_version_is_read_as_the_pre_versioning_protocol(
+        ours in protocol_version_strategy(),
+    ) {
+        prop_assert_eq!(
+            engine_protocol_compatible(&ours, None).is_ok(),
+            engine_protocol_compatible(&ours, Some("0.1.0")).is_ok()
+        );
+        prop_assert_eq!(PRE_VERSIONING_PROTOCOL, "0.1.0");
+    }
+
+    /// Every readable version is compatible with itself, and the rule is
+    /// symmetric between two readable versions.
+    #[test]
+    fn compatibility_is_reflexive_and_symmetric(
+        a in (0_u64..4, 0_u64..4, 0_u64..20),
+        b in (0_u64..4, 0_u64..4, 0_u64..20),
+    ) {
+        let a = format!("{}.{}.{}", a.0, a.1, a.2);
+        let b = format!("{}.{}.{}", b.0, b.1, b.2);
+        prop_assert!(engine_protocol_compatible(&a, Some(&a)).is_ok());
+        prop_assert_eq!(
+            engine_protocol_compatible(&a, Some(&b)).is_ok(),
+            engine_protocol_compatible(&b, Some(&a)).is_ok()
+        );
+    }
 }
 
 /// The plugin binary naming rule, positively: the `rocm-engine-` prefix with

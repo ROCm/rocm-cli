@@ -5,7 +5,8 @@
 //! Engine-agnostic deployment summary for `rocm serve`.
 //!
 //! By default `rocm serve <model>` no longer streams raw engine logs. Instead it
-//! shows an animated status indicator while the server starts, runs a small
+//! shows a status line that follows the engine (a download, a load, or the
+//! latest log line) while the server starts, runs a small
 //! inference smoke test, and then prints a compact summary table: deployment
 //! status, the full inference endpoint (with port), the API-qualified model name,
 //! and the measured time-to-first-token / throughput.
@@ -61,6 +62,21 @@ pub(crate) struct DeploymentSummary {
     pub service_id: String,
     /// `"ready"`, `"starting"`, or an existing service's status.
     pub status: String,
+    /// The backend/device the engine actually selected (e.g. `"vulkan gpu 0"`,
+    /// `"rocm gpu 0 (AMD Instinct MI300X)"`), read from the engine's own
+    /// `Healthcheck` response.
+    ///
+    /// **`None` is a supported outcome, and renders no `device:` row at all.**
+    /// A launch is `ready` once its server answers, but an engine can still be
+    /// unable to say which device it is on: `engines/lemonade` reports
+    /// `"unknown"` until its own inference probe returns, which for a model
+    /// still loading its weights can be minutes away. `rocm serve` retries
+    /// within `engine_ipc::SERVE_DEVICE_PROBE_BUDGET` and then prints the
+    /// summary without the row rather than making the user wait for it;
+    /// `rocm services list` shows it as soon as the engine can answer. So
+    /// neither a caller nor a test may read a missing row as a failure to
+    /// select a device.
+    pub device: Option<String>,
     /// True when an equivalent server was already running and nothing was spawned.
     pub already_running: bool,
     pub metrics: SmokeMetrics,
@@ -75,6 +91,13 @@ pub(crate) struct DeploymentSummary {
     pub api_key: Option<String>,
     /// GPU/device warnings folded in from the serve plan.
     pub notes: Vec<String>,
+    /// What a launch that never became ready died of, when its engine log says
+    /// ([`launch_ended_cause`]). Rendered as the last note and, because a launch
+    /// that is known to have ended is not "still loading", in place of the
+    /// generic did-not-report-ready explanation, and the heading and `status`
+    /// row read [`EndedLaunchCause::status_label`] instead of "not ready yet"
+    /// and the recorded `starting`: all of it comes from this one value.
+    pub ended_launch: Option<EndedLaunchCause>,
 }
 
 /// Result of the post-launch smoke test.
@@ -87,14 +110,16 @@ pub(crate) enum SmokeOutcome {
     /// `openai_chat_completion_probe` also allows for readiness. The status check
     /// is deliberately stricter than that probe's (any non-200 fails here, where
     /// the probe accepts anything below 500). Not detected here, and so
-    /// `Measured`: an error reported inside a 200 stream as a `data:` payload, a
-    /// 200 answer with no `data:` line at all (HTML, plain JSON, an empty body),
-    /// and a close-delimited stream cut after a token.
+    /// `Measured`: a 200 answer with no `data:` line at all (HTML, plain JSON, an
+    /// empty body), and a close-delimited stream cut after a token. An error
+    /// reported inside a 200 stream as a `data:` payload is detected and is
+    /// [`SmokeOutcome::Failed`] (`parse_openai_sse_line` in `providers/wire.rs`).
     Measured(SmokeMetrics),
     /// The smoke test could not complete: a transport error, an HTTP error
-    /// status, a parse error, a chunked or `Content-Length` stream cut short, or
-    /// a failure in the provider plumbing around the request (finding the ready
-    /// service, writing the audit event after the stream). Carries a one-line
+    /// status, a parse error, an error reported in-band as a `data:` payload in a
+    /// 200 stream, a chunked or `Content-Length` stream cut short, or
+    /// a failure in the provider plumbing around the request (the ones
+    /// [`run_smoke_test`] lists). Carries a one-line
     /// reason. It does not by itself prove the engine failed.
     Failed(String),
 }
@@ -168,20 +193,26 @@ pub(crate) fn format_tps(tps: Option<f64>) -> String {
 /// Render the deployment summary table as plain text (returned rather than
 /// printed so it is unit-testable and identical across engines).
 pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
-    // The server answered its health check within the startup window. A launch
-    // that timed out lands here with `status == "starting"`; the heading and a
-    // note must make that visibly different from a healthy deployment so the
-    // summary is never mistaken for success.
+    // A ready server answered an inference request. Any other status on a fresh
+    // launch gets a distinct heading so it cannot be read as success.
+    // Interactive `rocm serve` does not render this heading for a startup that
+    // is still loading: that wait ends in `ServeStartupStop::user_message`
+    // (`listing_at_the_deadline_stops_without_a_not_ready_summary`).
     let ready = summary.status == "ready";
     let smoke_failed = summary.smoke_failure.is_some() && !summary.already_running;
     let heading = if summary.already_running {
-        "Deployment summary (already running)"
+        "Deployment summary (already running)".to_owned()
     } else if smoke_failed {
-        "Deployment summary (smoke test failed)"
+        "Deployment summary (smoke test failed)".to_owned()
+    } else if let Some(cause) = &summary.ended_launch {
+        // A launch whose log says what it died of is not "not ready yet": that
+        // heading is for one that may still be loading. Derived from the cause
+        // that also drives the note below, so the two cannot disagree.
+        format!("Deployment summary ({})", cause.status_label())
     } else if ready {
-        "Deployment summary"
+        "Deployment summary".to_owned()
     } else {
-        "Deployment summary (not ready yet)"
+        "Deployment summary (not ready yet)".to_owned()
     };
 
     // (label, value) rows, in the order the ticket calls out. Throughput is
@@ -199,6 +230,11 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
         ]
     };
 
+    let device_row = summary
+        .device
+        .as_deref()
+        .map(|device| ("device", device.to_owned()));
+
     let anthropic_rows: Vec<(&str, String)> = summary
         .anthropic_endpoint
         .iter()
@@ -210,12 +246,15 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
                 "status",
                 if smoke_failed {
                     "started, smoke test failed".to_owned()
+                } else if let Some(cause) = &summary.ended_launch {
+                    cause.status_label().to_owned()
                 } else {
                     summary.status.clone()
                 },
             ),
             ("engine", summary.engine.clone()),
         ],
+        device_row.into_iter().collect(),
         model_rows,
         vec![("endpoint", summary.chat_endpoint.clone())],
         anthropic_rows,
@@ -229,7 +268,7 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
             ),
             (
                 "logs",
-                format!("rocm logs --service {}", summary.service_id),
+                crate::service_hints::service_logs_hint(&summary.service_id),
             ),
         ],
     ]
@@ -238,7 +277,7 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
     let label_width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
 
     let mut out = String::new();
-    out.push_str(heading);
+    out.push_str(&heading);
     out.push('\n');
     for (label, value) in rows {
         let _ = writeln!(out, "  {label:<label_width$}  {value}");
@@ -253,7 +292,10 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
             "  note: this key is shown only now - clients must send `Authorization: Bearer <key>`"
         );
     }
-    if !ready && !summary.already_running {
+    // A launch whose log names what it died of is not "still loading": the cause
+    // note below says what happened, so the generic explanation, which tells the
+    // user the server may recover, is not printed next to it.
+    if !ready && !summary.already_running && summary.ended_launch.is_none() {
         // Two different ways to miss "ready", and conflating them misleads: a
         // `running` service answered and advertised the model but could not serve
         // a request yet, which is also why the metrics rows are empty — the smoke
@@ -266,8 +308,8 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
         };
         let _ = writeln!(
             out,
-            "  note: {explanation} - follow `rocm logs --service {} --follow` or check `rocm services list`",
-            summary.service_id
+            "  note: {explanation} - follow `{}` or check `rocm services list`",
+            crate::service_hints::service_logs_follow_hint(&summary.service_id)
         );
     }
     if let (true, Some(reason)) = (smoke_failed, summary.smoke_failure.as_deref()) {
@@ -276,12 +318,15 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
         // empty, hedged: the reason may be rocm's own plumbing, not the engine.
         let _ = writeln!(
             out,
-            "  note: the smoke test could not complete, so no metrics were measured ({reason}); the server may not be able to serve requests - check `rocm logs --service {id}`",
-            id = summary.service_id
+            "  note: the smoke test could not complete, so no metrics were measured ({reason}); the server may not be able to serve requests - check `{logs}`",
+            logs = crate::service_hints::service_logs_hint(&summary.service_id)
         );
     }
     for note in &summary.notes {
         let _ = writeln!(out, "  note: {note}");
+    }
+    if let Some(cause) = &summary.ended_launch {
+        let _ = writeln!(out, "  note: {}", cause.note());
     }
     out
 }
@@ -375,13 +420,21 @@ pub(crate) fn oom_memory_note(
 /// that errors (refused, an HTTP error status other than 200, timed out) or
 /// whose stream is a chunked or `Content-Length` body cut short yields
 /// [`SmokeOutcome::Failed`] with the reason, rather than failing the launch. So
-/// does any other error from the provider call, including two that are not the
-/// engine's fault: no ready service found when it re-lists `/v1/models`, and the
-/// audit-log write after the stream. A request that completes without a content
-/// token is `Measured` with empty metrics, not a failure. Also `Measured`, and so
-/// not detected: an error `data:` payload inside a 200 stream, a 200 answer with
-/// no `data:` line at all, and a close-delimited stream cut after a token (it has
-/// no framing to cut short).
+/// does any other error from the provider call, including ones whose reason is
+/// rocm's own wording rather than the engine's: no ready service found when it
+/// re-lists `/v1/models` (`select_local_chat_service` in providers.rs), a
+/// services-directory entry that cannot be read, and the audit-log write after
+/// the stream. A
+/// request that completes without a content token is `Measured` with empty
+/// metrics, not a failure. An error reported in-band, as a `data:` payload
+/// inside a 200 stream, is detected and is `Failed` with the server's message,
+/// even after content tokens arrived. Also `Measured`, and so not detected: a
+/// 200 answer with no `data:` line at all, and a close-delimited stream cut
+/// after a token (it has no framing to cut short). The request is routed by
+/// `api_model`, not to the service just launched: if that service fails the
+/// `/v1/models` probe (`LOCAL_SERVICE_READY_TIMEOUT` in providers.rs), an older
+/// ready service with the same model answers, and the summary reads `ready`
+/// with its metrics, a false pass on a dead launch.
 pub(crate) fn run_smoke_test(paths: &AppPaths, api_model: &str) -> SmokeOutcome {
     let request = ChatRequest {
         model: Some(api_model.to_owned()),
@@ -451,8 +504,11 @@ fn compute_metrics(
     SmokeMetrics { ttft, gen_tps }
 }
 
-/// Appends the actionable memory-knob note when a managed serve failed to become
-/// ready and its engine log carries an out-of-memory signature.
+/// What a managed serve that failed to become ready died of, read from its
+/// engine log: an out-of-memory signature (the actionable memory-knob note), or,
+/// when the log carries no such signature but does carry another fatal engine
+/// error (a GPU fault, an engine core that gave up), the [`fatal_startup_note`]
+/// naming it. `None` when neither applies.
 ///
 /// This is the post-failure companion to the pre-launch low-VRAM warning in
 /// [`crate::collect_serve_notes`]. The reported low-VRAM environment ships no
@@ -467,19 +523,40 @@ fn compute_metrics(
 /// already-live service are never misattributed. The OOM-signature check in
 /// [`oom_memory_note`] narrows it further.
 ///
-/// The `already_running` exclusion is deliberately kept even though today's only
-/// producer of `already_running: true` — `spawn_managed_engine_child`'s reuse
-/// short-circuit — also reports `log_path: None`, so the `log_path` guard below
-/// would already catch that one case. The two say different things: `log_path`
-/// is a local "there is no log to read", while `already_running` is the
-/// attribution rule this function exists to enforce, and it must survive any
-/// future reuse path that does carry the reused service's log. The unit test
-/// `append_oom_serve_note_ignores_an_already_running_services_log` discriminates
-/// it directly — it passes a log path that *does* contain an OOM signature
-/// together with `already_running: true` — so dropping the clause turns that
-/// test red. No E2E scenario can discriminate it: every real reuse path reports
-/// `log_path: None`, so the note is already withheld on that ground alone and an
-/// end-to-end assertion on the reuse summary would be vacuous.
+/// The `already_running` exclusion is deliberately kept even though the producer
+/// of `already_running: true` that reaches the summary,
+/// `spawn_managed_engine_child`'s reuse short-circuit, also reports
+/// `log_path: None`, so the `log_path` guard below would already catch that one
+/// case. The two say different things: `log_path` is a local "there is no log
+/// to read", while `already_running` is the attribution rule this function
+/// exists to enforce, and it must survive a reuse path that does carry the
+/// reused service's log. `--wait` on a server an earlier invocation launched is
+/// one: `launch_ended_cause_on_disk` in `service_launch/readiness.rs` hands this
+/// function the manifest's log path together with `reused` as `already_running`.
+/// Three unit tests discriminate the clause, each by passing a log that *does*
+/// carry a cause together with `already_running: true`, so dropping the clause
+/// turns all three red:
+/// `launch_ended_cause_ignores_an_already_running_services_log` (an OOM
+/// signature), `the_fatal_note_applies_only_to_a_vllm_launch_that_failed_to_become_ready`
+/// (its "a reused service" case, a fatal engine error) and
+/// `a_wait_on_an_existing_server_that_dies_attributes_nothing_from_its_log` in
+/// `service_launch/readiness.rs` (the `--wait` path). No E2E assertion on the
+/// reuse *summary* can discriminate it: that path reports `log_path: None`, so
+/// the note is already withheld on that ground alone and the assertion would be
+/// vacuous. The `--wait` path is the one an E2E scenario can reach, because its
+/// reused server's log is read: `@id:serve-wait-on-reused-server-names-no-cause`
+/// (serve-75) plants a log with a fatal line and fails when this clause is
+/// dropped.
+///
+/// The caller reads the cause once and prints from that value alone. The
+/// interactive summary ([`DeploymentSummary::ended_launch`]) takes its note, its
+/// heading and `status` row, and whether to add the "may still be loading"
+/// explanation from it; a `--wait`
+/// failure (`died_during_wait` in `service_launch/readiness.rs`) takes its note
+/// and whether to offer the readiness-timeout advice from it; the interactive
+/// wait's failure (`settle_ended_launch` there) takes its note. None of them
+/// reads the log a second time, so a log that changes in between cannot give a
+/// message one reading and its note another.
 ///
 /// When the pre-launch low-VRAM warning already put the shared
 /// `--gpu-memory-utilization` hint in `notes`, the *fragment* is dropped from
@@ -489,13 +566,13 @@ fn compute_metrics(
 /// "if the model doesn't fit, lowering the reservation won't help" branch, and
 /// the `rocm diagnose --symptom` command with the user's real failing line — is
 /// absent from the pre-launch guess.
-pub(crate) fn append_oom_serve_note(
-    mut notes: Vec<String>,
+pub(crate) fn launch_ended_cause(
+    notes: &[String],
     engine: &str,
     already_running: bool,
     status: &str,
     log_path: Option<&Path>,
-) -> Vec<String> {
+) -> Option<EndedLaunchCause> {
     // Takes the engine *name*, not a pre-computed "is vLLM" boolean, and that is
     // deliberate: the caller holds `selected_engine` either way, and a bool
     // argument is a seam no test here can hold. Forcing it to `true` at the call
@@ -505,13 +582,13 @@ pub(crate) fn append_oom_serve_note(
     // so a fault-injected Lemonade launch would have to install one first).
     // Deriving the gate from the value it is about — AGENTS.md section 3's "a
     // message computed from the decision cannot disagree with it" — moves the
-    // branch inside, where `append_oom_serve_note_is_withheld_when_it_does_not_apply`
+    // branch inside, where `launch_ended_cause_is_withheld_when_it_does_not_apply`
     // kills it.
     if !engine.eq_ignore_ascii_case("vllm")
         || already_running
         || !serve_failed_to_become_ready(status)
     {
-        return notes;
+        return None;
     }
     // Whether the pre-launch low-VRAM warning already printed the shared hint.
     // This de-duplicates that one fragment at composition time; it is not a
@@ -520,9 +597,7 @@ pub(crate) fn append_oom_serve_note(
     let already_hinted = notes
         .iter()
         .any(|note| note.contains(rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT));
-    let Some(log_path) = log_path else {
-        return notes;
-    };
+    let log_path = log_path?;
     // The same tail *budget* the engine's own OOM surfaces use
     // (`rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES`), so the two surfaces do
     // not drift apart on independent magic literals.
@@ -545,16 +620,122 @@ pub(crate) fn append_oom_serve_note(
         "service log",
     )
     .join("\n");
-    if let Some(note) = oom_memory_note(status, &log_tail, already_hinted) {
-        notes.push(note);
+    ended_launch_cause(status, &log_tail, already_hinted)
+}
+
+/// What a managed vLLM serve that never became ready died of, as far as its log
+/// tail says. The one value the summary's note and framing
+/// ([`DeploymentSummary::ended_launch`]) and `died_during_wait`'s choice of
+/// message (in `service_launch/readiness.rs`) are each derived from, once per
+/// launch: [`launch_ended_cause`] reads the log, and its callers pass the result
+/// on rather than re-reading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EndedLaunchCause {
+    /// The log carries an out-of-memory signature; the payload is
+    /// [`oom_memory_note`]'s note.
+    OutOfMemory(String),
+    /// The log carries another fatal engine error and no out-of-memory
+    /// signature; the payload is [`fatal_startup_note`]'s note.
+    FatalEngineError(String),
+}
+
+impl EndedLaunchCause {
+    /// The note the launch's summary or failure message prints for this cause.
+    pub(crate) fn note(&self) -> &str {
+        match self {
+            Self::OutOfMemory(note) | Self::FatalEngineError(note) => note,
+        }
     }
-    notes
+
+    /// What the summary's heading and `status` row call a launch that ended
+    /// for this cause, in place of the recorded `starting` and the "not ready
+    /// yet" of a launch that may still be loading. The same for both causes:
+    /// each says the server will not become ready as it is, which is not the
+    /// same as the process having exited (the summary is printed for a server
+    /// that can still be up, with its engine core dead).
+    pub(crate) const fn status_label(&self) -> &'static str {
+        match self {
+            Self::OutOfMemory(_) | Self::FatalEngineError(_) => "failed to start",
+        }
+    }
+}
+
+/// Classify a vLLM launch that failed to become ready from its log tail.
+///
+/// An out-of-memory failure also ends in the engine core giving up (its log
+/// carries the `EngineCore failed to start` wrapper too), and the memory note
+/// already says what happened, so the fatal-startup note is the alternative to
+/// it rather than a second sentence about the same death: the out-of-memory
+/// signature wins. `None` when the tail shows neither, or when `status` is not
+/// a launch that failed to become ready. `hint_already_present` only shapes the
+/// out-of-memory note's text ([`oom_memory_note`]); it never changes which
+/// variant is returned.
+pub(crate) fn ended_launch_cause(
+    status: &str,
+    log_tail: &str,
+    hint_already_present: bool,
+) -> Option<EndedLaunchCause> {
+    oom_memory_note(status, log_tail, hint_already_present)
+        .map(EndedLaunchCause::OutOfMemory)
+        .or_else(|| fatal_startup_note(status, log_tail).map(EndedLaunchCause::FatalEngineError))
+}
+
+/// The note for a managed serve that never became ready because the engine
+/// reported a fatal error in its log (an engine core that gave up, a GPU fault;
+/// see [`rocm_core::vllm_fatal_startup_line`]), naming the line that says so.
+///
+/// `None` when the tail has no such line, or when `status` is not a launch that
+/// failed to become ready ([`serve_failed_to_become_ready`]). The engine's wait
+/// stops on a line of this kind within a poll or two of its being written (see
+/// `FatalLogWatch` in `rocm-engine-vllm`), so "waiting longer will not help" is
+/// true of the launch this note describes, not only advice.
+pub(crate) fn fatal_startup_note(status: &str, log_tail: &str) -> Option<String> {
+    if !serve_failed_to_become_ready(status) {
+        return None;
+    }
+    let line = rocm_core::vllm_fatal_startup_line(log_tail)?.replace('`', "'");
+    Some(format!(
+        "the engine reported a fatal error during startup: `{line}`. The server cannot recover \
+         from it, so waiting longer or raising the readiness timeout will not help. \
+         `rocm examine` reports the GPU and driver state, and the service log has the full trace."
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    /// A rendered summary with the api key masked, for panic messages.
+    ///
+    /// `render_summary` prints the key by design, and a failing assertion that
+    /// interpolated the whole summary would copy it into CI logs, which are
+    /// retained and widely readable. Assert on the real text; print this.
+    fn redacted(rendered: &str) -> String {
+        rendered
+            .lines()
+            .map(|line| match line.split_once("api key: ") {
+                Some((prefix, _)) => format!("{prefix}api key: <redacted>"),
+                None => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `notes` plus the note of the cause [`launch_ended_cause`] reads for the
+    /// launch, as the notes list the summary prints.
+    fn notes_with_cause(
+        mut notes: Vec<String>,
+        engine: &str,
+        already_running: bool,
+        status: &str,
+        log_path: Option<&Path>,
+    ) -> Vec<String> {
+        if let Some(cause) = launch_ended_cause(&notes, engine, already_running, status, log_path) {
+            notes.push(cause.note().to_owned());
+        }
+        notes
+    }
 
     fn base_summary() -> DeploymentSummary {
         DeploymentSummary {
@@ -565,6 +746,7 @@ mod tests {
             anthropic_endpoint: None,
             service_id: "vllm-qwen-1720000000".to_owned(),
             status: "ready".to_owned(),
+            device: None,
             already_running: false,
             metrics: SmokeMetrics {
                 ttft: Some(Duration::from_millis(180)),
@@ -573,6 +755,7 @@ mod tests {
             smoke_failure: None,
             api_key: None,
             notes: Vec::new(),
+            ended_launch: None,
         }
     }
 
@@ -694,17 +877,19 @@ mod tests {
                 line.trim_start().starts_with(label) && line.trim_end().ends_with(value)
             })
         };
-        assert!(row("requested model", "qwen"), "{rendered}");
+        assert!(row("requested model", "qwen"), "{}", redacted(&rendered));
         assert!(
             row("resolved model", "Qwen3-4B-Instruct-2507-GGUF"),
-            "{rendered}"
+            "{}",
+            redacted(&rendered)
         );
         // The bare `model` row is not used when the two differ.
         assert!(
             !rendered
                 .lines()
                 .any(|line| line.trim_start().starts_with("model ")),
-            "{rendered}"
+            "{}",
+            redacted(&rendered)
         );
     }
 
@@ -723,9 +908,136 @@ mod tests {
         let mut summary = base_summary();
         summary.status = "starting".to_owned();
         let rendered = render_summary(&summary);
-        assert!(rendered.contains("not ready yet"), "heading: {rendered}");
+        assert!(
+            rendered.contains("not ready yet"),
+            "heading: {}",
+            redacted(&rendered)
+        );
         assert!(rendered.contains("did not report ready"));
         assert!(rendered.contains("rocm logs --service"));
+    }
+
+    /// The not-ready summary of a vLLM launch whose log holds `log`, built the way
+    /// `serve_cmd` builds it: the cause is read once with [`launch_ended_cause`]
+    /// and handed to the renderer.
+    fn not_ready_summary_for_log(name: &str, log: &str) -> String {
+        let log_path =
+            std::env::temp_dir().join(format!("rocm-summary-{}-{name}.log", std::process::id()));
+        fs::write(&log_path, log).expect("write log");
+        let mut summary = base_summary();
+        summary.status = "starting".to_owned();
+        summary.metrics = SmokeMetrics::default();
+        summary.ended_launch = launch_ended_cause(
+            &summary.notes,
+            &summary.engine,
+            false,
+            &summary.status,
+            Some(&log_path),
+        );
+        let _ = fs::remove_file(&log_path);
+        render_summary(&summary)
+    }
+
+    #[test]
+    fn a_launch_that_died_of_a_fatal_error_is_not_called_still_loading() {
+        // The note says the server cannot recover, so the generic explanation,
+        // which says it may still be loading, must not sit next to it: the two
+        // sentences contradict each other, and the second sends the user to wait
+        // for something that will not happen.
+        let rendered = not_ready_summary_for_log(
+            "fatal",
+            "INFO loading weights\n\
+             (EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+        );
+        assert!(
+            rendered.contains("the engine reported a fatal error during startup")
+                && rendered.contains("The server cannot recover from it"),
+            "the cause is named: {}",
+            redacted(&rendered)
+        );
+        assert!(
+            !rendered.contains("may still be loading")
+                && !rendered.contains("did not report ready"),
+            "a launch known to have ended is not still loading: {}",
+            redacted(&rendered)
+        );
+        // The heading and the status row say the launch failed, together with
+        // the note, and the logs row is still there.
+        assert_failed_to_start(&rendered);
+        assert!(rendered.contains("rocm logs --service"));
+    }
+
+    /// The three places a failed launch's summary says what state it is in
+    /// agree: the heading, the `status` row and (by the caller) the note, and
+    /// none of them is the "not ready yet" / `starting` of a launch that may
+    /// still be loading.
+    fn assert_failed_to_start(rendered: &str) {
+        assert!(
+            rendered.starts_with("Deployment summary (failed to start)\n"),
+            "heading: {}",
+            redacted(rendered)
+        );
+        let status = rendered
+            .lines()
+            .find(|line| line.trim_start().starts_with("status"))
+            .unwrap_or_else(|| panic!("no status row: {}", redacted(rendered)));
+        assert!(
+            status.trim_end().ends_with("failed to start"),
+            "status row: {status}"
+        );
+        assert!(
+            !rendered.contains("not ready yet") && !status.contains("starting"),
+            "a launch known to have failed is not pending: {}",
+            redacted(rendered)
+        );
+    }
+
+    #[test]
+    fn a_launch_that_ran_out_of_memory_is_not_called_still_loading() {
+        let rendered = not_ready_summary_for_log(
+            "oom",
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n",
+        );
+        assert!(
+            rendered.contains("ran out of GPU memory"),
+            "{}",
+            redacted(&rendered)
+        );
+        assert!(
+            !rendered.contains("may still be loading"),
+            "{}",
+            redacted(&rendered)
+        );
+        // The memory note says the attempt ended, so the summary is framed the
+        // way the fatal-error one is: the two causes are one class.
+        assert_failed_to_start(&rendered);
+    }
+
+    #[test]
+    fn a_launch_whose_log_names_no_cause_keeps_the_still_loading_explanation() {
+        // The other side of the two above: with no cause the generic explanation
+        // is the only thing the summary can say, and it stays.
+        let rendered =
+            not_ready_summary_for_log("healthy", "INFO loading weights\nINFO Loading: 40%\n");
+        assert!(
+            rendered.contains("may still be loading"),
+            "{}",
+            redacted(&rendered)
+        );
+        assert!(
+            !rendered.contains("fatal error during startup")
+                && !rendered.contains("ran out of GPU memory"),
+            "{}",
+            redacted(&rendered)
+        );
+        // Nothing says it ended, so it keeps the pending framing.
+        assert!(
+            rendered.starts_with("Deployment summary (not ready yet)\n")
+                && !rendered.contains("failed to start"),
+            "{}",
+            redacted(&rendered)
+        );
     }
 
     #[test]
@@ -738,14 +1050,20 @@ mod tests {
         summary.status = "running".to_owned();
         summary.metrics = SmokeMetrics::default();
         let rendered = render_summary(&summary);
-        assert!(rendered.contains("not ready yet"), "heading: {rendered}");
+        assert!(
+            rendered.contains("not ready yet"),
+            "heading: {}",
+            redacted(&rendered)
+        );
         assert!(
             rendered.contains("no smoke test was run"),
-            "the skipped smoke test must be explained: {rendered}"
+            "the skipped smoke test must be explained: {}",
+            redacted(&rendered)
         );
         assert!(
             rendered.contains("still loading"),
-            "the user needs to know this resolves on its own: {rendered}"
+            "the user needs to know this resolves on its own: {}",
+            redacted(&rendered)
         );
         assert!(rendered.contains("rocm services list"));
     }
@@ -818,6 +1136,28 @@ mod tests {
         assert!(
             note.contains("rocm diagnose --symptom"),
             "the note must route the user to the conditional diagnose entry: {note}"
+        );
+    }
+
+    #[test]
+    fn device_row_shown_only_when_known() {
+        let without_device = render_summary(&base_summary());
+        assert!(
+            !without_device.contains("device"),
+            "{}",
+            redacted(&without_device)
+        );
+
+        let mut summary = base_summary();
+        summary.device = Some("vulkan gpu 0".to_owned());
+        let rendered = render_summary(&summary);
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.trim_start().starts_with("device")
+                    && line.trim_end().ends_with("vulkan gpu 0")),
+            "{}",
+            redacted(&rendered)
         );
     }
 
@@ -1008,14 +1348,22 @@ mod tests {
     fn api_key_client_config_shown_only_when_present() {
         // Loopback / no key: the summary must not mention an api key at all.
         let plain = render_summary(&base_summary());
-        assert!(!plain.contains("api key"), "{plain}");
+        assert!(!plain.contains("api key"), "{}", redacted(&plain));
 
         // Public bind: the key is shown once as secure client config.
         let mut summary = base_summary();
         summary.api_key = Some("endpoint-secret".to_owned());
         let rendered = render_summary(&summary);
-        assert!(rendered.contains("api key: endpoint-secret"), "{rendered}");
-        assert!(rendered.contains("shown only now"), "{rendered}");
+        assert!(
+            rendered.contains("api key: endpoint-secret"),
+            "{}",
+            redacted(&rendered)
+        );
+        assert!(
+            rendered.contains("shown only now"),
+            "{}",
+            redacted(&rendered)
+        );
     }
 
     #[test]
@@ -1049,7 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn append_oom_serve_note_reads_the_failed_serve_log_and_names_the_knobs() {
+    fn launch_ended_cause_reads_the_failed_serve_log_and_names_the_knobs() {
         // A managed vLLM serve that died on VRAM lands not-ready with the OOM
         // traceback only in its log; the note must be recovered from that log.
         let log_path =
@@ -1059,7 +1407,7 @@ mod tests {
             "loading weights\ntorch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n",
         )
         .expect("write log");
-        let notes = append_oom_serve_note(Vec::new(), "vllm", false, "starting", Some(&log_path));
+        let notes = notes_with_cause(Vec::new(), "vllm", false, "starting", Some(&log_path));
         let _ = fs::remove_file(&log_path);
         assert!(
             notes
@@ -1070,16 +1418,147 @@ mod tests {
         );
     }
 
+    const GPU_FAULT_LOG: &str = "INFO loading weights\n\
+        (EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception\n\
+        (EngineCore pid=7) ERROR EngineCore failed to start.\n";
+
     #[test]
-    fn append_oom_serve_note_is_withheld_when_it_does_not_apply() {
+    fn the_note_names_the_cause_under_the_wrapper_not_the_wrapper() {
+        // vLLM logs the wrapper first and the traceback with the cause after it;
+        // the note quotes the cause. With no cause beside it, the wrapper is what
+        // there is to quote.
+        let with_cause = "(EngineCore pid=7) ERROR EngineCore failed to start.\n\
+                          Traceback (most recent call last):\n\
+                          RuntimeError: HIP error: hipErrorIllegalAddress\n";
+        let note = fatal_startup_note("starting", with_cause).expect("a fatal note");
+        assert!(
+            note.contains("`RuntimeError: HIP error: hipErrorIllegalAddress`"),
+            "{note}"
+        );
+        assert!(!note.contains("EngineCore failed to start"), "{note}");
+
+        let alone = "(EngineCore pid=7) ERROR EngineCore failed to start.\n";
+        let note = fatal_startup_note("starting", alone).expect("a fatal note");
+        assert!(note.contains("EngineCore failed to start"), "{note}");
+    }
+
+    #[test]
+    fn a_fatal_engine_error_is_named_in_the_failed_launch_note() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log_path = dir.path().join("vllm.log");
+        fs::write(&log_path, GPU_FAULT_LOG).expect("log");
+
+        let notes = notes_with_cause(Vec::new(), "vllm", false, "starting", Some(&log_path));
+
+        let [note] = notes.as_slice() else {
+            panic!("one note expected, got {notes:?}");
+        };
+        assert!(
+            note.contains("HSA_STATUS_ERROR_EXCEPTION: hardware exception"),
+            "the first fatal line is the cause: {note}"
+        );
+        assert!(
+            !note.contains("GPU memory"),
+            "a GPU fault is not an out-of-memory failure: {note}"
+        );
+    }
+
+    #[test]
+    fn the_fatal_note_applies_only_to_a_vllm_launch_that_failed_to_become_ready() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log_path = dir.path().join("vllm.log");
+        fs::write(&log_path, GPU_FAULT_LOG).expect("log");
+
+        for (case, engine, already_running, status) in [
+            ("a ready launch", "vllm", false, "ready"),
+            ("another engine", "lemonade", false, "starting"),
+            ("a reused service", "vllm", true, "starting"),
+        ] {
+            assert!(
+                notes_with_cause(Vec::new(), engine, already_running, status, Some(&log_path))
+                    .is_empty(),
+                "{case}"
+            );
+        }
+        fs::write(&log_path, "INFO Application startup complete.\n").expect("log");
+        assert!(
+            notes_with_cause(Vec::new(), "vllm", false, "starting", Some(&log_path)).is_empty(),
+            "a log with no fatal line"
+        );
+    }
+
+    #[test]
+    fn an_out_of_memory_death_gets_the_memory_note_and_not_a_second_fatal_one() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log_path = dir.path().join("vllm.log");
+        fs::write(
+            &log_path,
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n\
+             (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+        )
+        .expect("log");
+
+        let notes = notes_with_cause(Vec::new(), "vllm", false, "starting", Some(&log_path));
+
+        let [note] = notes.as_slice() else {
+            panic!("one note expected, got {notes:?}");
+        };
+        assert!(note.contains("ran out of GPU memory"), "{note}");
+    }
+
+    #[test]
+    fn ended_launch_cause_lets_the_memory_signature_win_over_the_engine_core_wrapper() {
+        let wrapper = "(EngineCore pid=7) ERROR EngineCore failed to start.\n";
+        let oom = format!("torch.OutOfMemoryError: HIP out of memory.\n{wrapper}");
+        let gpu_fault =
+            format!("(EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: x\n{wrapper}");
+
+        let cause = ended_launch_cause("starting", &oom, false).expect("a cause");
+        assert!(
+            matches!(&cause, EndedLaunchCause::OutOfMemory(note) if note.contains("ran out of GPU memory")),
+            "{cause:?}"
+        );
+        let cause = ended_launch_cause("starting", &gpu_fault, false).expect("a cause");
+        assert!(
+            matches!(&cause, EndedLaunchCause::FatalEngineError(note) if note.contains("HSA_STATUS_ERROR_EXCEPTION")),
+            "{cause:?}"
+        );
+        // The wrapper alone is still a fatal engine error.
+        assert!(matches!(
+            ended_launch_cause("starting", wrapper, false),
+            Some(EndedLaunchCause::FatalEngineError(_))
+        ));
+        // Not a launch that failed to become ready, or a healthy log.
+        assert_eq!(ended_launch_cause("ready", &oom, false), None);
+        assert_eq!(
+            ended_launch_cause("starting", "INFO Application startup complete.\n", false),
+            None
+        );
+        // The pre-launch hint only reshapes the memory note's text, never the verdict.
+        assert!(matches!(
+            ended_launch_cause("starting", &oom, true),
+            Some(EndedLaunchCause::OutOfMemory(_))
+        ));
+    }
+
+    #[test]
+    fn the_fatal_note_never_breaks_out_of_its_backticks() {
+        let note = fatal_startup_note("starting", "ERROR HSA_STATUS_ERROR_X: `rm -rf` ran\n")
+            .expect("a fatal line");
+        assert!(
+            note.contains("`ERROR HSA_STATUS_ERROR_X: 'rm -rf' ran`"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn launch_ended_cause_is_withheld_when_it_does_not_apply() {
         let log_path =
             std::env::temp_dir().join(format!("rocm-oom-note-{}-miss.log", std::process::id()));
         fs::write(&log_path, "torch.OutOfMemoryError: HIP out of memory\n").expect("write log");
 
         // A ready serve is healthy even if the log mentions memory.
-        assert!(
-            append_oom_serve_note(Vec::new(), "vllm", false, "ready", Some(&log_path)).is_empty()
-        );
+        assert!(notes_with_cause(Vec::new(), "vllm", false, "ready", Some(&log_path)).is_empty());
         // A non-vLLM engine has no `--gpu-memory-utilization` to reach for, so a
         // failed Lemonade launch whose log happens to carry an allocator OOM
         // signature — a kernel OOM killer, a sibling process, ROCm's own
@@ -1089,29 +1568,26 @@ mod tests {
         // not accept. The engine name is the only input distinguishing the two
         // calls below, so this pair kills the gate.
         assert!(
-            append_oom_serve_note(Vec::new(), "lemonade", false, "starting", Some(&log_path))
-                .is_empty(),
+            notes_with_cause(Vec::new(), "lemonade", false, "starting", Some(&log_path)).is_empty(),
             "a failed non-vLLM launch must never be shown vLLM's memory knobs"
         );
         assert!(
-            !append_oom_serve_note(Vec::new(), "vllm", false, "starting", Some(&log_path))
-                .is_empty(),
+            !notes_with_cause(Vec::new(), "vllm", false, "starting", Some(&log_path)).is_empty(),
             "the same log under vLLM must produce the note, or the line above proves nothing"
         );
         // A missing log gives no signal to branch on.
-        assert!(append_oom_serve_note(Vec::new(), "vllm", false, "starting", None).is_empty());
+        assert!(notes_with_cause(Vec::new(), "vllm", false, "starting", None).is_empty());
 
         // A failure whose log carries no OOM signature is left alone.
         fs::write(&log_path, "OSError: model weights not found\n").expect("rewrite log");
         assert!(
-            append_oom_serve_note(Vec::new(), "vllm", false, "starting", Some(&log_path))
-                .is_empty()
+            notes_with_cause(Vec::new(), "vllm", false, "starting", Some(&log_path)).is_empty()
         );
         let _ = fs::remove_file(&log_path);
     }
 
     #[test]
-    fn append_oom_serve_note_is_withheld_for_a_healthy_still_loading_service() {
+    fn launch_ended_cause_is_withheld_for_a_healthy_still_loading_service() {
         // `running` means the endpoint is up and the model is still loading
         // normally — a healthy state deliberately kept distinct from `starting`
         // so `rocmd` does not restart a slow-loading model. An OOM string left in
@@ -1124,7 +1600,7 @@ mod tests {
             "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n",
         )
         .expect("write log");
-        let notes = append_oom_serve_note(Vec::new(), "vllm", false, "running", Some(&log_path));
+        let notes = notes_with_cause(Vec::new(), "vllm", false, "running", Some(&log_path));
         let _ = fs::remove_file(&log_path);
         assert!(
             notes.is_empty(),
@@ -1133,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn append_oom_serve_note_ignores_an_already_running_services_log() {
+    fn launch_ended_cause_ignores_an_already_running_services_log() {
         // Re-issuing `serve` against a service another invocation already
         // launched must never blame *this* invocation for that other process's
         // failure — even when its log carries a real OOM signature and the
@@ -1147,7 +1623,7 @@ mod tests {
             "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n",
         )
         .expect("write log");
-        let notes = append_oom_serve_note(Vec::new(), "vllm", true, "starting", Some(&log_path));
+        let notes = notes_with_cause(Vec::new(), "vllm", true, "starting", Some(&log_path));
         let _ = fs::remove_file(&log_path);
         assert!(
             notes.is_empty(),
@@ -1156,7 +1632,7 @@ mod tests {
     }
 
     #[test]
-    fn append_oom_serve_note_prints_the_shared_hint_exactly_once() {
+    fn launch_ended_cause_prints_the_shared_hint_exactly_once() {
         // The pre-launch low-VRAM warning fired, the user proceeded, and the
         // launch then OOMed -- the exact causal chain this note exists for. The
         // shared hint must not be printed twice, but the note itself must still
@@ -1174,7 +1650,7 @@ mod tests {
             "selected GPU 0 has low free VRAM".to_owned(),
             rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT.to_owned(),
         ];
-        let notes = append_oom_serve_note(
+        let notes = notes_with_cause(
             pre_launch_notes.clone(),
             "vllm",
             false,
@@ -1218,7 +1694,7 @@ mod tests {
     }
 
     #[test]
-    fn append_oom_serve_note_reads_the_shared_engine_tail_budget() {
+    fn launch_ended_cause_reads_the_shared_engine_tail_budget() {
         // The serve summary must read the same tail budget the engine's own OOM
         // surfaces use (`rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES`) so the two
         // surfaces never disagree on what counts as "the tail" of a failed
@@ -1239,7 +1715,7 @@ mod tests {
             std::process::id()
         ));
         fs::write(&log_path, format!("{in_window}\n")).expect("write log");
-        let notes = append_oom_serve_note(Vec::new(), "vllm", false, "starting", Some(&log_path));
+        let notes = notes_with_cause(Vec::new(), "vllm", false, "starting", Some(&log_path));
         let _ = fs::remove_file(&log_path);
         assert!(
             notes
@@ -1258,7 +1734,7 @@ mod tests {
             std::process::id()
         ));
         fs::write(&log_path, format!("{out_of_window}\n")).expect("write log");
-        let notes = append_oom_serve_note(Vec::new(), "vllm", false, "starting", Some(&log_path));
+        let notes = notes_with_cause(Vec::new(), "vllm", false, "starting", Some(&log_path));
         let _ = fs::remove_file(&log_path);
         assert!(
             notes.is_empty(),
@@ -1288,6 +1764,14 @@ mod tests {
         // The hedge: the note must not claim the server is broken, only that it
         // may be unable to serve.
         assert!(rendered.contains("; the server may not be able to serve requests"));
+        // The id goes through the shared hint, so one that needs quoting is
+        // quoted here as in the summary's other notes.
+        let mut hostile = failed_summary("connection closed mid-response");
+        hostile.service_id = "svc $(id)".to_owned();
+        let rendered = render_summary(&hostile);
+        // No `{rendered}` in the failure message: the rendered summary can
+        // carry an endpoint key, so it is not printed, like the asserts above.
+        assert!(rendered.contains("check `rocm logs --service 'svc $(id)'`"));
     }
 
     #[test]

@@ -273,6 +273,9 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
     state.active_tab = args.initial_tab;
     // Serve-wizard recipe picker source (Phase 3 Wave 1), adapted by the bin.
     state.model_recipes = args.model_recipes.clone();
+    // Which engines this host has no adapter for, decided by the bin from the
+    // platform gate `rocm serve` enforces.
+    state.unavailable_engines = args.unavailable_engines.clone();
     // Runtime manager source (Phase 3 Wave 2), adapted by the bin.
     state.runtimes = args.runtimes.clone();
     // Automations manager source (Phase 3 Wave 3), adapted by the bin.
@@ -328,7 +331,7 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                 match maybe_msg {
                     Some(ClientMsg::Connecting) => state.conn = ConnState::Connecting,
                     Some(ClientMsg::Connected { host, daemon_version }) => {
-                        state.conn = ConnState::Connected { host, version: daemon_version };
+                        state.on_connected(host, daemon_version);
                     }
                     Some(ClientMsg::Disconnected { reason }) => {
                         state.conn = ConnState::Disconnected { reason };
@@ -503,7 +506,9 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                     // swallow the console close keys (`q`, running-`Esc`) so the
                     // overlay is never nulled mid-job — which would trip the
                     // focused exit gate and tear the runtime down, killing the
-                    // child via kill_on_drop. `Ctrl+C` (cancel) and the scroll
+                    // child via kill_on_drop (except the serve launch console,
+                    // whose own confirmation modal gates leaving; see
+                    // `focused_close_key_blocked`). `Ctrl+C` (cancel) and the scroll
                     // keys above still flow, so the user can always stop a job;
                     // once it is terminal, `q`/`Esc` exit normally. Routed BEFORE
                     // the per-manager arms so the manager can't close first.

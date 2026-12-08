@@ -31,7 +31,8 @@ use rocm_core::{
 use rocm_engine_protocol::{EngineMethod, InstallRequest, InstallResponse};
 
 use crate::engine_install_env::{
-    engine_manages_own_runtime, env_root_for_engine_install, runtime_key_for_python,
+    engine_manages_own_runtime, env_root_for_engine_install, record_engine_install,
+    runtime_key_for_python,
 };
 use crate::engine_ipc::engine_request_with_env_root;
 use crate::runtimes_cmd::{
@@ -54,6 +55,8 @@ use torch_alignment::{
 #[derive(Debug, Clone)]
 pub(crate) struct SdkInstallFinalization {
     pub(crate) runtime_key: String,
+    /// The SDK version the installed manifest records, for host-specific advisories.
+    sdk_version: String,
     install_root: PathBuf,
     family: String,
     pub(crate) previous_runtime_key: Option<String>,
@@ -167,7 +170,7 @@ pub(crate) fn maybe_auto_install_sdk_preferred_engine(
 
     ensure_openmpi_for_vllm(approved)?;
 
-    let mut config = RocmCliConfig::load(paths)?;
+    let config = RocmCliConfig::load(paths)?;
     let env_root = env_root_for_engine_install(paths, &config, engine, &finalized.runtime_key)?;
     let response = match engine_request_with_env_root::<_, InstallResponse>(
         Some(paths),
@@ -210,14 +213,12 @@ pub(crate) fn maybe_auto_install_sdk_preferred_engine(
     if response.managed_env == Some(false) {
         println!("  note: external runtime");
     } else {
-        let engine_config = config.engine_config_mut(engine);
-        engine_config.last_installed_runtime_id = Some(finalized.runtime_key.clone());
-        engine_config.last_installed_env_id = Some(response.env_id.clone());
-        if engine_config.preferred_runtime_id.is_none() && engine_config.preferred_env_id.is_none()
-        {
-            engine_config.preferred_env_id = Some(response.env_id.clone());
-        }
-        config.save(paths)?;
+        record_engine_install(
+            paths,
+            engine,
+            &finalized.runtime_key,
+            Some(&response.env_id),
+        )?;
 
         settle_engine_install(paths, engine, &finalized.runtime_key, &response)?;
     }
@@ -1014,6 +1015,11 @@ fn render_engine_dependency_check(engine: &str, outcome: &EngineDependencyCheck)
 }
 
 pub(crate) fn render_sdk_install_success(finalized: &SdkInstallFinalization) -> String {
+    render_sdk_install_success_on(finalized, rocm_core::is_wsl_host())
+}
+
+/// [`render_sdk_install_success`] for a host that is (`is_wsl`) or is not WSL2.
+fn render_sdk_install_success_on(finalized: &SdkInstallFinalization, is_wsl: bool) -> String {
     let mut output = format!(
         "ROCm SDK installed successfully.\n  install folder: {}\n  active runtime: {}\n  next step: run `rocm help` to see how to use rocm-cli.\n",
         finalized.install_root.display(),
@@ -1030,6 +1036,9 @@ pub(crate) fn render_sdk_install_success(finalized: &SdkInstallFinalization) -> 
     if finalized.previous_runtime_key.is_some() {
         let _ = writeln!(output, "{ROLLBACK_RECOVERY_HINT}");
     }
+    if let Some(advisory) = crate::runtime_advisory::advisory_for(is_wsl, &finalized.sdk_version) {
+        let _ = writeln!(output, "{advisory}");
+    }
     output
 }
 
@@ -1039,21 +1048,22 @@ pub(crate) fn finalize_successful_sdk_install(
     let Some(manifest) = newest_installed_runtime_manifest(paths)? else {
         return Ok(None);
     };
-    let mut config = RocmCliConfig::load(paths)?;
-    config.setup.completed = true;
-    config.setup.therock_venv = Some(manifest.install_root.clone());
-    config.save(paths)?;
+    let config = RocmCliConfig::update(paths, |config| {
+        config.setup.completed = true;
+        config.setup.therock_venv = Some(manifest.install_root.clone());
+        Ok(config.clone())
+    })?;
 
     let activation_paths = paths
         .clone()
         .with_managed_root(manifest.install_root.clone(), false);
+    // `activate_runtime` loads the settings again under the config lock and
+    // records only the activation in them; the setup fields were saved above.
     if paths.config_dir != activation_paths.config_dir
         || paths.data_dir != activation_paths.data_dir
     {
         recover_setup_runtime_registration(paths, &config)?;
-        let mut current_config = RocmCliConfig::load(paths)?;
-        current_config.setup.completed = true;
-        current_config.setup.therock_venv = Some(manifest.install_root.clone());
+        let mut current_config = config.clone();
         // This activation re-activates in the caller's original root. The
         // user-facing reconciliation report comes from the activation against
         // `activation_paths` below, so the result here is intentionally discarded.
@@ -1062,13 +1072,12 @@ pub(crate) fn finalize_successful_sdk_install(
 
     recover_setup_runtime_registration(&activation_paths, &config)?;
 
-    let mut config = RocmCliConfig::load(&activation_paths)?;
-    config.setup.completed = true;
-    config.setup.therock_venv = Some(manifest.install_root.clone());
+    let mut config = config;
     let activation = activate_runtime(&activation_paths, &mut config, &manifest.runtime_key)?;
 
     Ok(Some(SdkInstallFinalization {
         runtime_key: activation.runtime_key,
+        sdk_version: manifest.version.clone(),
         sdk_python_version: therock::recorded_python_version(&manifest),
         install_root: manifest.install_root,
         family: manifest.family,
@@ -1599,6 +1608,7 @@ pub(crate) mod tests {
     fn sdk_install_finalization() -> SdkInstallFinalization {
         SdkInstallFinalization {
             runtime_key: "wheel-gfx942-7.13.0".to_owned(),
+            sdk_version: "7.13.0".to_owned(),
             install_root: PathBuf::from("/tmp/does-not-need-to-exist"),
             family: "gfx94X-dcgpu".to_owned(),
             previous_runtime_key: None,
@@ -1703,6 +1713,57 @@ pub(crate) mod tests {
             recon_pos < rollback_pos,
             "reconciliation section must precede the rollback hint:\n{rendered}"
         );
+    }
+
+    /// The install report says, in the install's own output, that the SDK it just
+    /// made active is the one with the known slow path on WSL2, and not otherwise.
+    /// The advisory text itself is pinned in `runtime_advisory.rs`.
+    #[test]
+    fn render_sdk_install_success_warns_for_the_slow_sdk_on_wsl_only() {
+        let slow = SdkInstallFinalization {
+            runtime_key: "release-wheel-multi-arch-10-2-0-abc".to_owned(),
+            sdk_version: "10.2.0".to_owned(),
+            ..sdk_install_finalization()
+        };
+        let on_wsl = render_sdk_install_success_on(&slow, true);
+        assert!(
+            on_wsl.contains("warning: ROCm SDK 10.2.0 on WSL2"),
+            "{on_wsl}"
+        );
+        assert!(
+            on_wsl.contains("active runtime: release-wheel-multi-arch-10-2-0-abc"),
+            "the warning rides on a report that says what became active:\n{on_wsl}"
+        );
+        for (finalized, is_wsl) in [(&slow, false), (&sdk_install_finalization(), true)] {
+            let rendered = render_sdk_install_success_on(finalized, is_wsl);
+            assert!(!rendered.contains("warning:"), "{rendered}");
+        }
+    }
+
+    /// The version in the warning comes from the manifest the install left, through
+    /// the real finalization: an installed 10.2.0 runtime warns on WSL2 in the report.
+    #[test]
+    fn a_finalized_slow_sdk_install_report_carries_the_warning_on_wsl() -> Result<()> {
+        let (_root, paths) = test_paths("install-sdk-slow-advisory");
+        crate::test_support::write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx1151-10-2-0",
+            "therock-release:gfx1151",
+            "10.2.0",
+            1,
+        )?;
+        let finalized = finalize_successful_sdk_install(&paths)?
+            .context("the install should finalize the planted runtime")?;
+        let report = render_sdk_install_success_on(&finalized, true);
+        assert!(
+            report.contains("warning: ROCm SDK 10.2.0 on WSL2"),
+            "{report}"
+        );
+        assert!(
+            !render_sdk_install_success_on(&finalized, false).contains("warning:"),
+            "not WSL2"
+        );
+        Ok(())
     }
 
     #[test]

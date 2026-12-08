@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use e2e_cucumber::device_memory::{
 };
 use e2e_cucumber::mock_server::{MockServer, ServiceRecordOptions, write_service_record_with};
 use e2e_cucumber::serve_log::{
-    ServeAttempt, archive_service_log, engine_from_serve_args, reported_engine,
+    ServeAttempt, archive_service_log, engine_from_serve_args, reported_endpoint, reported_engine,
     serve_attempt_report, service_log_tail,
 };
 use e2e_cucumber::serve_plan::{ServeRun, resolved_model};
@@ -73,10 +74,9 @@ fn serve_timeout_secs() -> u64 {
 
 /// Serve-readiness timeout for a scenario: a per-scenario override set by the
 /// `before` hook takes precedence over the global `E2E_SERVE_TIMEOUT_SECS` /
-/// default. The override is a `@serve-timeout:<secs>` tag on an expected-pass
-/// scenario (lengthen a genuinely slow serve, e.g. a large model), else an
-/// `expectations.toml` xfail `serve_timeout_secs` (shorten a known-bug serve so
-/// it fails fast).
+/// default. The override is an `expectations.toml` xfail `serve_timeout_secs`
+/// (shorten a known-bug serve so it fails fast), else a `@serve-timeout:<secs>`
+/// tag (lengthen a genuinely slow serve, e.g. a large model).
 pub(crate) fn serve_timeout_for(world: &E2eWorld) -> u64 {
     world
         .serve_timeout_override
@@ -95,9 +95,25 @@ pub(crate) async fn model_is_ready(
     expect_model: Option<&str>,
     timeout_secs: u64,
 ) -> bool {
+    model_is_ready_with_key(models_url, expect_model, timeout_secs, None).await
+}
+
+/// [`model_is_ready`] against an endpoint protected by `api_key`, which a
+/// keyless listing would only ever see refused.
+async fn model_is_ready_with_key(
+    models_url: &str,
+    expect_model: Option<&str>,
+    timeout_secs: u64,
+    api_key: Option<&str>,
+) -> bool {
+    let client = reqwest::Client::new();
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     while Instant::now() < deadline {
-        if let Ok(resp) = reqwest::get(models_url).await
+        let mut request = client.get(models_url);
+        if let Some(key) = api_key {
+            request = request.bearer_auth(key);
+        }
+        if let Ok(resp) = request.send().await
             && resp.status().is_success()
         {
             match expect_model {
@@ -123,14 +139,35 @@ static SERVE_BASE_URL: LazyLock<String> =
 static MODELS_URL: LazyLock<String> =
     LazyLock::new(|| format!("http://127.0.0.1:{SERVE_PORT}/v1/models"));
 
+/// The OpenAI-compatible base URL a serve printed for itself, in either
+/// rendering [`reported_endpoint`] reads, or [`SERVE_BASE_URL`] when nothing
+/// usable was printed.
+///
+/// That is the case for a launch that failed before reporting an endpoint, and
+/// for any output that carries no endpoint row at all. A caller that holds a
+/// serve's interactive summary screen does not take the fallback silently: see
+/// [`serve_exits_and_endpoint_lists_model`].
+fn served_base_url(output: &str) -> String {
+    reported_endpoint(output).map_or_else(|| SERVE_BASE_URL.to_string(), str::to_owned)
+}
+
+/// The model listing under [`served_base_url`].
+fn served_models_url(stdout: &str) -> String {
+    format!("{}/models", served_base_url(stdout))
+}
+
 /// The one-line verdict on a `--managed` serve that launched cleanly and then
 /// never produced a usable endpoint.
 ///
 /// Says "exited 0" out loud because that is the whole difficulty of this failure:
 /// nothing in the exit status, and nothing the CLI printed, distinguishes it from
 /// a healthy serve — the evidence sections below it are the only account there is.
-fn stall_headline(invocation: &str, ready_substr: &str, timeout_secs: u64) -> String {
-    let models_url = MODELS_URL.as_str();
+fn stall_headline(
+    invocation: &str,
+    models_url: &str,
+    ready_substr: &str,
+    timeout_secs: u64,
+) -> String {
     format!(
         "{invocation} exited 0, but {models_url} never served `{ready_substr}` within \
          {timeout_secs}s — the launch reported success and the engine then failed on its own"
@@ -173,6 +210,7 @@ async fn serve_failure_evidence(
         .isolated_root
         .as_ref()
         .map(|root| root.path().to_owned());
+    let stop_env = world.isolate_env();
     let (stop_status, backend_evidence) =
         e2e_cucumber::lemonade_diagnostics::backend_evidence_around_stop(
             move || {
@@ -181,7 +219,7 @@ async fn serve_failure_evidence(
                     .ok_or_else(|| "the scenario has no isolated root".to_owned())
             },
             engine,
-            move || stop_services_in(isolated_root.as_deref()),
+            move || stop_services_in(isolated_root.as_deref(), &stop_env),
         )
         .await;
     serve_attempt_report(&ServeAttempt {
@@ -215,26 +253,55 @@ async fn serve_and_wait(
     model: &str,
     ready_substr: &str,
 ) -> String {
+    serve_and_wait_with_key(world, args, model, ready_substr, None).await
+}
+
+/// [`serve_and_wait`], protecting the endpoint with `api_key` when one is
+/// given: `--require-api-key` is appended and the key travels in
+/// `ROCM_SERVE_API_KEY`, never argv, which is recorded verbatim in the
+/// uploaded `results/commands.jsonl`.
+async fn serve_and_wait_with_key(
+    world: &mut E2eWorld,
+    args: &[&str],
+    model: &str,
+    ready_substr: &str,
+    api_key: Option<&str>,
+) -> String {
     let timeout_secs = serve_timeout_for(world);
     let device_state = ensure_serve_port_free().await;
+    // The key goes through `ROCM_SERVE_API_KEY`, as `rocm serve --help`
+    // advises, not `--api-key`: argv is recorded verbatim in the uploaded
+    // `results/commands.jsonl`.
+    let mut args = args.to_vec();
+    let mut envs = Vec::new();
+    if let Some(key) = api_key {
+        args.push("--require-api-key");
+        envs.push(("ROCM_SERVE_API_KEY", key));
+    }
+    let args = args.as_slice();
     // Bounded: a `rocm serve` that never returns must fail this scenario, not
     // stall the lane until the job is cancelled. The bound is the readiness
     // timeout plus a margin, so a slow cold start fails through the CLI's own
     // diagnostic rather than a harness kill; readiness polling keeps the plain
     // timeout.
-    let (stdout, stderr, rc) = crate::run_rocm_bounded(
+    let (stdout, stderr, rc) = crate::run_rocm_bounded_with_env(
         world,
         args,
+        &envs,
         e2e_cucumber::serve_log::serve_cli_budget(timeout_secs),
     );
-    if rc == 0 && model_is_ready(&MODELS_URL, Some(ready_substr), timeout_secs).await {
-        world.endpoint = Some(SERVE_BASE_URL.to_string());
+    let models_url = served_models_url(&stdout);
+    if rc == 0
+        && model_is_ready_with_key(&models_url, Some(ready_substr), timeout_secs, api_key).await
+    {
+        world.endpoint = Some(served_base_url(&stdout));
         world.model_name = Some(model.to_string());
+        world.serve_summary = Some(stdout.clone());
         return stdout;
     }
     let invocation = format!("`rocm {}`", args.join(" "));
     let headline = if rc == 0 {
-        stall_headline(&invocation, ready_substr, timeout_secs)
+        stall_headline(&invocation, &models_url, ready_substr, timeout_secs)
     } else {
         format!("{invocation} failed (rc={rc})")
     };
@@ -268,12 +335,55 @@ const SERVE_PORT: u16 = 11435;
 /// too before serving.
 const ASSISTANT_PORT: u16 = 8001;
 
+/// Wait for loopback `port` to be both unanswered and bindable, killing the
+/// listeners on `kill_ports` between polls. `None` once it is usable, else a note
+/// naming what was wrong and who holds the port.
+///
+/// Waits longer than Linux's 60 s TIME_WAIT. Observed locally with `lemond`
+/// 2026.44.1 and 2026.45.3: after a request it closed first and a SIGKILL,
+/// `ss -tan` showed a TIME-WAIT socket on the port with no process behind
+/// it, connects were refused (so a connect-only check called the port
+/// free), `bind` failed with EADDRINUSE even with SO_REUSEADDR, and
+/// `fuser`/`lsof` listed nothing. The likely mechanism, not checked in
+/// `lemond` itself, is that the TIME_WAIT bucket inherits the dead
+/// listener's lack of SO_REUSEADDR. A refused connect alone proves only that
+/// nothing listens, so require a successful bind as well.
+async fn wait_for_port_usable_killing(port: u16, kill_ports: &[u16]) -> Option<String> {
+    e2e_cucumber::serve_log::wait_for_port_usable(
+        port,
+        Duration::from_secs(90),
+        Duration::from_secs(2),
+        || async {
+            // TcpStream connect succeeds only while something listens.
+            let refused = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err();
+            (refused, e2e_cucumber::serve_log::port_is_bindable(port))
+        },
+        || kill_listeners(kill_ports),
+    )
+    .await
+}
+
+/// Kill the listeners on each of `ports` (bounded and off the async worker, see
+/// [`e2e_cucumber::serve_log::kill_listeners_on_port_async`]), printing a note
+/// for any kill that could not run or had to be cut off.
+async fn kill_listeners(ports: &[u16]) {
+    for &port in ports {
+        if let Some(note) = e2e_cucumber::serve_log::kill_listeners_on_port_async(port).await {
+            eprintln!("listener kill for port {port}: {note}");
+        }
+    }
+}
+
 /// Best-effort: ensure the shared serve port is free before starting a new
 /// serve, so a leaked server from a prior scenario can't linger on the GPU.
-/// Polls until nothing answers on the port (bounded), killing any listener.
+/// Polls until nothing answers on the port and a loopback `bind` on it succeeds
+/// (bounded), killing any listener.
 ///
 /// Returns a one-line description of the device state the next serve starts on
-/// (see [`wait_for_free_vram`]). Callers that only need the reset can ignore it;
+/// (see [`wait_for_free_vram`]), followed by a note naming the port's holder when
+/// the port never became usable. Callers that only need the reset can ignore it;
 /// a serve that then fails to become ready reports it, because "the previous
 /// engine had not released the GPU yet" is otherwise invisible in the log.
 async fn ensure_serve_port_free() -> String {
@@ -287,20 +397,10 @@ async fn ensure_serve_port_free() -> String {
     // server too. Best-effort; then wait for the socket to actually close.
     // Also kill the CLI's auto-started lemonade assistant — it hogs a GPU core on
     // Vulkan (EAI-7052) and starves the vLLM serve under test; no scenario needs it.
-    kill_listeners_on_port(SERVE_PORT);
-    kill_listeners_on_port(ASSISTANT_PORT);
-    let deadline = Instant::now() + Duration::from_mins(1);
-    loop {
-        // TcpStream connect succeeds only while something holds the port.
-        let free = tokio::net::TcpStream::connect(("127.0.0.1", SERVE_PORT))
-            .await
-            .is_err();
-        if free || Instant::now() >= deadline {
-            break;
-        }
-        kill_listeners_on_port(SERVE_PORT);
-        kill_listeners_on_port(ASSISTANT_PORT);
-        tokio::time::sleep(Duration::from_secs(2)).await;
+    kill_listeners(&[SERVE_PORT, ASSISTANT_PORT]).await;
+    let port_note = wait_for_port_usable_killing(SERVE_PORT, &[SERVE_PORT, ASSISTANT_PORT]).await;
+    if let Some(note) = &port_note {
+        eprintln!("{note}");
     }
     // The port closing does NOT mean the prior serve's VRAM is back: a killed
     // vLLM releases ~tens of GiB of device memory only as the process fully
@@ -311,7 +411,11 @@ async fn ensure_serve_port_free() -> String {
     // request, so the next serve dies with "Free memory ... less than desired GPU
     // memory utilization" (engine core init failed). Wait for the device to
     // actually drain before returning.
-    wait_for_free_vram().await
+    let device_state = wait_for_free_vram().await;
+    match port_note {
+        None => device_state,
+        Some(note) => format!("{device_state}\n{note}"),
+    }
 }
 
 /// How long to wait for a stopped engine to hand its device memory back.
@@ -421,37 +525,6 @@ fn vram_pool(deadline: Instant) -> Probe<Pool> {
     amd_smi().or_else(rocm_smi)
 }
 
-/// Kill whatever process is listening on `port`. Best-effort and
-/// platform-specific; failures are ignored (the caller only needs the port
-/// eventually free, verified by polling).
-fn kill_listeners_on_port(port: u16) {
-    use std::process::Command;
-    #[cfg(unix)]
-    {
-        // `fuser -k <port>/tcp` kills listeners; fall back to lsof→kill if absent.
-        let _ = Command::new("bash")
-            .arg("-c")
-            .arg(format!(
-                "fuser -k {port}/tcp 2>/dev/null || \
-                 (for p in $(lsof -t -iTCP:{port} -sTCP:LISTEN 2>/dev/null); do kill -9 \"$p\"; done)"
-            ))
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Get-NetTCPConnection -LocalPort {port} -State Listen -EA SilentlyContinue | \
-                     ForEach-Object {{ Stop-Process -Id $_.OwningProcess -Force -EA SilentlyContinue }}"
-                ),
-            ])
-            .status();
-    }
-}
-
 // ── Given ──────────────────────────────────────────────────────────
 
 #[given("a model is being served on the default port")]
@@ -475,12 +548,13 @@ async fn occupy_default_serve_port(world: &mut E2eWorld) {
     let _ = ensure_serve_port_free().await;
     // A stale listener from a prior scenario (not just an unrelated process)
     // is the realistic way this probe finds the next port taken; clear it the
-    // same way `ensure_serve_port_free` clears the default port instead of
-    // panicking the whole run over leftover state.
-    kill_listeners_on_port(SERVE_PORT + 1);
-    let next = std::net::TcpListener::bind(("127.0.0.1", SERVE_PORT + 1))
-        .expect("the next automatic port must be free before this scenario starts");
-    drop(next);
+    // same way `ensure_serve_port_free` clears the default port (kill, then wait
+    // for a successful bind, which also rides out a lingering TIME_WAIT socket)
+    // instead of panicking the whole run over leftover state.
+    kill_listeners(&[SERVE_PORT + 1]).await;
+    if let Some(note) = wait_for_port_usable_killing(SERVE_PORT + 1, &[SERVE_PORT + 1]).await {
+        panic!("the next automatic port must be free before this scenario starts: {note}");
+    }
     world.automatic_port_guard = Some(
         std::net::TcpListener::bind(("127.0.0.1", SERVE_PORT))
             .expect("failed to occupy the default serve port"),
@@ -576,16 +650,22 @@ fn default_engine_serve_target() -> &'static str {
 /// attempt shares the device with this one, and that must be visible in the
 /// failure rather than inferred from a serve that looks broken.
 fn stop_scenario_services(world: &E2eWorld) -> String {
-    stop_services_in(world.isolated_root.as_ref().map(tempfile::TempDir::path))
+    stop_services_in(
+        world.isolated_root.as_ref().map(tempfile::TempDir::path),
+        &world.isolate_env(),
+    )
 }
 
 /// [`stop_scenario_services`] on the scenario's isolated root rather than the
 /// world, so a caller that must hand the stop to a `Send` closure (the world holds
 /// PTY handles and is not `Sync`) can capture the path alone.
-fn stop_services_in(isolated_root: Option<&std::path::Path>) -> String {
+fn stop_services_in(
+    isolated_root: Option<&std::path::Path>,
+    env: &[(&'static str, std::ffi::OsString)],
+) -> String {
     isolated_root.map_or_else(
         || "not attempted: scenario has no isolated root".to_owned(),
-        crate::stop_managed_services,
+        |root| crate::stop_managed_services(root, env),
     )
 }
 
@@ -623,9 +703,353 @@ fn claim_relaunch() -> bool {
         .is_ok()
 }
 
+#[when("the user serves a model on GPU under a real terminal")]
+async fn user_serves_gpu_model_under_pty(world: &mut E2eWorld) {
+    let (model, engine, _) = host_serve_target();
+    // Same free-port precondition as `serve_gpu_model`: a leaked server from a
+    // prior scenario would answer for this one.
+    let _ = ensure_serve_port_free().await;
+    // Summary mode (the interactive status line) is `stdout is a terminal` and
+    // neither `--verbose` nor `--foreground`, so the PTY is the whole setup.
+    let session = TuiSession::spawn(world, &["serve", model, "--engine", engine, "--managed"])
+        .unwrap_or_else(|e| panic!("failed to spawn `rocm serve` under a pty: {e}"));
+    world.tui = Some(session);
+}
+
+/// The id the wait line's `rocm logs --service <id> --follow` names.
+fn followed_service_id(screen: &str) -> Option<String> {
+    let rest = screen.split("rocm logs --service ").nth(1)?;
+    let id = rest.split_whitespace().next()?;
+    Some(id.trim_matches('\'').to_owned())
+}
+
+#[then("the terminal names the command that follows the server's log")]
+async fn terminal_names_log_command(world: &mut E2eWorld) {
+    let timeout = Duration::from_secs(serve_timeout_for(world));
+    let session = world.tui.as_mut().expect("no pty session for `rocm serve`");
+    session
+        .wait_for_screen("rocm logs --service ", timeout)
+        .await
+        .unwrap_or_else(|e| panic!("the wait line never named a log command: {e}"));
+    let screen = session.screen_text();
+    assert!(
+        screen.contains("Ctrl-C stops waiting"),
+        "the wait line does not say Ctrl-C stops waiting, not the server:\n{screen}"
+    );
+    followed_service_id(&screen)
+        .unwrap_or_else(|| panic!("no service id after `rocm logs --service`:\n{screen}"));
+}
+
+#[then("the named log command runs successfully")]
+async fn named_log_command_runs(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no pty session for `rocm serve`")
+        .screen_text();
+    let id = followed_service_id(&screen)
+        .unwrap_or_else(|| panic!("no service id after `rocm logs --service`:\n{screen}"));
+    // Without `--follow`, which never returns. The same id and subcommand the
+    // hint names, so a hint that points at nothing fails here.
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["logs", "--service", &id]);
+    assert_eq!(
+        rc, 0,
+        "`rocm logs --service {id}` failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[then("the serve exits cleanly and the endpoint lists the model")]
+async fn serve_exits_and_endpoint_lists_model(world: &mut E2eWorld) {
+    let timeout = Duration::from_secs(serve_timeout_for(world));
+    let (_, _, ready_substr) = host_serve_target();
+    let tui = world.tui.as_mut().expect("no pty session for `rocm serve`");
+    tui.assert_exits_cleanly("the interactive serve", timeout)
+        .await;
+    // The port may have moved off SERVE_PORT (#1130): read it from the summary
+    // table's `endpoint` row the serve left on screen (a terminal serve prints
+    // that table, not the piped `endpoint:` row; both are read by
+    // `reported_endpoint`). A summary on screen without a readable row means the
+    // table's format moved from the parser, so say so rather than probing the
+    // default port: the summary heading is above the endpoint row, so a screen
+    // that scrolled the row off has scrolled the heading off first.
+    let screen = tui.screen_text();
+    assert!(
+        reported_endpoint(&screen).is_some() || !screen.contains("Deployment summary"),
+        "the serve printed a deployment summary with no `endpoint` row \
+         `reported_endpoint` can read; update it to the table's format:\n{screen}"
+    );
+    let base_url = served_base_url(&screen);
+    let models_url = format!("{base_url}/models");
+    assert!(
+        model_is_ready(&models_url, Some(ready_substr), 30).await,
+        "serve exited 0 but {models_url} does not list {ready_substr}\n\
+         --- serve screen ---\n{screen}\n--- end screen ---"
+    );
+    world.endpoint = Some(base_url);
+}
+
+#[given("a managed engine will exit while it starts")]
+async fn arm_startup_exit_stand_in(world: &mut E2eWorld) {
+    // Consumed by `e2e_simulate_startup_exit` in
+    // `apps/rocm/src/service_launch/readiness.rs`; spelled out on both sides
+    // for the same reason as `ROCM_E2E_SIMULATE_OOM_LAUNCH`. A typo does not
+    // arm the stand-in, the no-GPU pre-flight refuses, and the Then steps fail.
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_STARTUP_EXIT", "1".into()));
+}
+
+#[when("the user serves a model with that engine under a real terminal")]
+async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
+    let mut session = TuiSession::spawn(
+        world,
+        &[
+            "serve",
+            OOM_LAUNCH_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-startup-exit",
+        ],
+    )
+    .unwrap_or_else(|e| panic!("failed to spawn `rocm serve` under a pty: {e}"));
+    let code = session
+        .wait_for_exit_code(interactive_summary_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("`rocm serve` did not exit: {e}"));
+    world.tui = Some(session);
+    world.cli_rc = Some(code);
+}
+
+/// The final screen with all whitespace removed: the 80-column PTY wraps the
+/// failure message across rows.
+fn startup_exit_screen(world: &E2eWorld) -> (String, String) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no pty session for `rocm serve`")
+        .screen_text();
+    (screen_without_whitespace(&screen), screen)
+}
+
+/// The id in the failure's "The log is `rocm logs --service <id>`".
+fn failed_launch_service_id(world: &E2eWorld) -> String {
+    let (flat, screen) = startup_exit_screen(world);
+    let marker = "Thelogis`rocmlogs--service";
+    let rest = flat
+        .split(marker)
+        .nth(1)
+        .unwrap_or_else(|| panic!("the failure does not name `rocm logs --service`:\n{screen}"));
+    let id = rest
+        .split('`')
+        .next()
+        .unwrap_or_default()
+        .trim_matches('\'');
+    assert!(!id.is_empty(), "no service id in the log hint:\n{screen}");
+    id.to_owned()
+}
+
+#[then("the serve fails saying the server process exited")]
+async fn serve_fails_with_process_exited(world: &mut E2eWorld) {
+    let (flat, screen) = startup_exit_screen(world);
+    let code = world.cli_rc;
+    assert!(
+        code.is_some_and(|code| code != 0),
+        "an engine that exited during startup must fail the serve (exit {code:?}):\n{screen}"
+    );
+    assert!(
+        flat.contains("failed:theserverprocessexited"),
+        "the failure must say the server process exited:\n{screen}"
+    );
+    assert!(
+        flat.contains("Theserverdidnotstart"),
+        "the failure must say the server did not start, not that it is still running:\n{screen}"
+    );
+}
+
+#[then("the failure names the command that shows the server's log")]
+async fn failure_names_log_command(world: &mut E2eWorld) {
+    failed_launch_service_id(world);
+}
+
+#[then("that log command shows the engine's last line")]
+async fn log_command_shows_engine_line(world: &mut E2eWorld) {
+    let id = failed_launch_service_id(world);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["logs", "--service", &id]);
+    assert_eq!(
+        rc, 0,
+        "`rocm logs --service {id}` failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("e2e stand-in engine: exiting during startup"),
+        "`rocm logs --service {id}` does not show the engine's last line:\n{stdout}"
+    );
+}
+
+#[then("the failed launch is recorded as stopped")]
+async fn failed_launch_recorded_stopped(world: &mut E2eWorld) {
+    let id = failed_launch_service_id(world);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "list", "--all", "--json"]);
+    assert_eq!(rc, 0, "`rocm services list --all --json` failed:\n{stderr}");
+    let records: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("services list --json did not parse: {e}\n{stdout}"));
+    let status = records
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|record| record.get("service_id").and_then(serde_json::Value::as_str) == Some(&id))
+        .and_then(|record| record.get("status").and_then(serde_json::Value::as_str))
+        .unwrap_or_else(|| panic!("no record for {id}:\n{stdout}"))
+        .to_owned();
+    // `stopped`, not `failed`: `rocmd` restarts a `failed` record with no stop
+    // marker, behind the error the user just read.
+    assert_eq!(status, "stopped", "{stdout}");
+}
+
 #[given("a model is being served on GPU")]
 async fn setup_gpu_model(world: &mut E2eWorld) {
     serve_gpu_model(world).await;
+}
+
+/// The key the keyed-serve scenario protects its endpoint with. A fixed value:
+/// what that scenario checks is whether the key is enforced, not how it is minted.
+const PROTECTED_ENDPOINT_KEY: &str = "e2e-protected-endpoint-key-7f3a91c2";
+
+#[given("a model is being served on GPU behind an API key")]
+async fn setup_gpu_model_behind_key(world: &mut E2eWorld) {
+    serve_gpu_model_with_key(world, Some(PROTECTED_ENDPOINT_KEY)).await;
+}
+
+/// Server routes outside the OpenAI `/v1` API that can run the model, read its
+/// tokenizer or report on it. Each must demand the key like `/v1` does; the
+/// bodies are valid requests, so a refusal can only come from authentication.
+fn routes_outside_the_openai_api(
+    model: &str,
+) -> Vec<(reqwest::Method, &'static str, serde_json::Value)> {
+    vec![
+        (
+            reqwest::Method::POST,
+            "/invocations",
+            serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 8,
+            }),
+        ),
+        (
+            reqwest::Method::POST,
+            "/tokenize",
+            serde_json::json!({"model": model, "prompt": "Hello"}),
+        ),
+        (
+            reqwest::Method::POST,
+            "/detokenize",
+            serde_json::json!({"model": model, "tokens": [9707]}),
+        ),
+        (reqwest::Method::GET, "/metrics", serde_json::Value::Null),
+    ]
+}
+
+/// The liveness probe, the one route the middleware answers without the key.
+const HEALTH_ROUTE: &str = "GET /health";
+
+/// Call every route in [`routes_outside_the_openai_api`] and then `GET /health`,
+/// with or without the key, recording each status in `world.route_statuses`.
+async fn call_routes_outside_the_openai_api(world: &mut E2eWorld, api_key: Option<&str>) {
+    let model = world.model_name.clone().expect("no model served");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_mins(2))
+        .build()
+        .expect("http client");
+    // The root of the endpoint the serve reported, which may not be SERVE_PORT (#1130).
+    let endpoint = world.endpoint.clone().expect("no endpoint configured");
+    let base = endpoint.strip_suffix("/v1").unwrap_or(&endpoint).to_owned();
+    world.route_statuses.clear();
+    for (method, path, body) in routes_outside_the_openai_api(&model) {
+        let mut request = client.request(method.clone(), format!("{base}{path}"));
+        if !body.is_null() {
+            request = request.json(&body);
+        }
+        if let Some(key) = api_key {
+            request = request.bearer_auth(key);
+        }
+        let status = request
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{method} {base}{path} failed: {e}"))
+            .status()
+            .as_u16();
+        world
+            .route_statuses
+            .push((format!("{method} {path}"), status));
+    }
+    let mut health = client.get(format!("{base}/health"));
+    if let Some(key) = api_key {
+        health = health.bearer_auth(key);
+    }
+    let status = health
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {base}/health failed: {e}"))
+        .status()
+        .as_u16();
+    world.route_statuses.push((HEALTH_ROUTE.to_owned(), status));
+}
+
+#[when("a client calls the server's routes without the key")]
+async fn client_calls_routes_without_key(world: &mut E2eWorld) {
+    call_routes_outside_the_openai_api(world, None).await;
+}
+
+#[when("the client repeats those calls with the key")]
+async fn client_repeats_calls_with_key(world: &mut E2eWorld) {
+    call_routes_outside_the_openai_api(world, Some(PROTECTED_ENDPOINT_KEY)).await;
+}
+
+#[then("every route outside the OpenAI API refuses the call as unauthorized")]
+async fn assert_other_routes_refused(world: &mut E2eWorld) {
+    let others: Vec<_> = world
+        .route_statuses
+        .iter()
+        .filter(|(route, _)| route != HEALTH_ROUTE)
+        .collect();
+    assert!(!others.is_empty(), "no routes were called");
+    let unrefused: Vec<_> = others
+        .into_iter()
+        .filter(|(_, status)| *status != 401)
+        .collect();
+    assert!(
+        unrefused.is_empty(),
+        "routes answered a client without the key instead of 401: {unrefused:?}"
+    );
+}
+
+#[then("the health check answers without the key")]
+async fn assert_health_answers(world: &mut E2eWorld) {
+    let health = world
+        .route_statuses
+        .iter()
+        .find(|(route, _)| route == HEALTH_ROUTE)
+        .expect("the health check was not called");
+    assert!(
+        (200..300).contains(&health.1),
+        "{HEALTH_ROUTE} answered {}; the liveness probe must stay open",
+        health.1
+    );
+}
+
+#[then("every one of those calls succeeds")]
+async fn assert_all_routes_succeed(world: &mut E2eWorld) {
+    assert!(!world.route_statuses.is_empty(), "no routes were called");
+    let failed: Vec<_> = world
+        .route_statuses
+        .iter()
+        .filter(|(_, status)| !(200..300).contains(status))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "routes refused a client presenting the key: {failed:?}"
+    );
 }
 
 #[when("the user serves a model on GPU from the installed runtime")]
@@ -638,6 +1062,12 @@ async fn user_serves_gpu_model_from_installed_runtime(world: &mut E2eWorld) {
 }
 
 async fn serve_gpu_model(world: &mut E2eWorld) {
+    serve_gpu_model_with_key(world, None).await;
+}
+
+/// Serve the host's GPU model, protecting the endpoint with `api_key` when one
+/// is given (`--require-api-key`, so even this loopback bind demands it).
+async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
     // Serve by the canonical HuggingFace ID (not the `qwen2.5` alias) with an
     // explicit engine matching this host. This step is a *precondition* for
     // scenarios that test inference/chat behavior, so it must not fail for
@@ -673,17 +1103,32 @@ async fn serve_gpu_model(world: &mut E2eWorld) {
     // which an assert would have skipped.
     let attempts = if world.expect_xfail { 1 } else { 2 };
     let mut made = 0;
+    let mut models_url = MODELS_URL.to_string();
     for attempt in 1..=attempts {
         made = attempt;
         let device_state = ensure_serve_port_free().await;
-        let (stdout, stderr, rc) = crate::run_rocm_bounded(
+        let mut args = vec!["serve", model, "--engine", engine, "--managed"];
+        // The key goes through `ROCM_SERVE_API_KEY`, as `rocm serve --help`
+        // advises, not `--api-key`: argv is recorded verbatim in the uploaded
+        // `results/commands.jsonl`.
+        let mut envs = Vec::new();
+        if let Some(key) = api_key {
+            args.push("--require-api-key");
+            envs.push(("ROCM_SERVE_API_KEY", key));
+        }
+        let (stdout, stderr, rc) = crate::run_rocm_bounded_with_env(
             world,
-            &["serve", model, "--engine", engine, "--managed"],
+            &args,
+            &envs,
             e2e_cucumber::serve_log::serve_cli_budget(timeout_secs),
         );
-        if rc == 0 && model_is_ready(&MODELS_URL, Some(ready_substr), timeout_secs).await {
-            world.endpoint = Some(SERVE_BASE_URL.to_string());
+        models_url = served_models_url(&stdout);
+        if rc == 0
+            && model_is_ready_with_key(&models_url, Some(ready_substr), timeout_secs, api_key).await
+        {
+            world.endpoint = Some(served_base_url(&stdout));
             world.model_name = Some(model.to_string());
+            world.serve_summary = Some(stdout);
             return;
         }
         // `serve_failure_evidence` reads and copies out the log BEFORE it stops
@@ -725,7 +1170,6 @@ async fn serve_gpu_model(world: &mut E2eWorld) {
             break;
         }
     }
-    let models_url = MODELS_URL.as_str();
     panic!(
         "endpoint {models_url} did not serve model {ready_substr} after {made} attempt(s) of {timeout_secs}s each:\n{}",
         diagnostics.join("\n\n")
@@ -877,10 +1321,21 @@ async fn setup_aim_model(world: &mut E2eWorld) {
     serve_aim_canary(world).await;
 }
 
+#[given("a model is being served on aim behind an API key")]
+async fn setup_aim_model_behind_key(world: &mut E2eWorld) {
+    serve_aim_canary_with_key(world, Some(PROTECTED_ENDPOINT_KEY)).await;
+}
+
 /// Serves the same hardware-verified AIM canary [`setup_aim_model`] does.
 /// Factored out so the lifecycle-parity scenario can call it a second time,
 /// after stopping the service, without duplicating the image/profile pin.
 async fn serve_aim_canary(world: &mut E2eWorld) {
+    serve_aim_canary_with_key(world, None).await;
+}
+
+/// [`serve_aim_canary`], protecting the endpoint with `api_key` when one is
+/// given (`--require-api-key`, so even this loopback bind demands it).
+async fn serve_aim_canary_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
     // Serves via the raw AIM Docker image reference rather than the catalog
     // recipe added in ROCMAI-555 — this is a hardware-verified serve+inference
     // canary pinned to one exact image/profile, not a catalog-discovery test.
@@ -898,7 +1353,7 @@ async fn serve_aim_canary(world: &mut E2eWorld) {
     // (not the Docker image reference) as `model` — confirmed live on Strix
     // Halo.
     let model = "Qwen/Qwen3.5-9B";
-    serve_and_wait(
+    serve_and_wait_with_key(
         world,
         &[
             "serve",
@@ -911,6 +1366,7 @@ async fn serve_aim_canary(world: &mut E2eWorld) {
         ],
         model,
         "Qwen3.5-9B",
+        api_key,
     )
     .await;
 }
@@ -923,8 +1379,11 @@ async fn serve_aim_canary(world: &mut E2eWorld) {
 #[when("the user stops the AIM service")]
 async fn stop_aim_service(world: &mut E2eWorld) {
     let status = stop_scenario_services(world);
+    // One line per service (`join_stop_outcomes`), each `<id>: stopped` only
+    // when its stop succeeded; `every_service_stopped` says why that is checked
+    // per line and why an empty status fails, and its unit tests pin both.
     assert!(
-        status.contains(": stopped"),
+        e2e_cucumber::every_service_stopped(&status),
         "expected the AIM service to stop cleanly, got: {status}"
     );
     // A stop that leaves the container running would let the next serve reuse
@@ -1210,19 +1669,27 @@ async fn setup_background_model(world: &mut E2eWorld) {
     // never assert on real generation — only that a served model answers. So it
     // doesn't need a real GPU serve: on a host WITH an AMD GPU we still exercise
     // the real `rocm serve --managed` path (extra real coverage where hardware
-    // exists), but on a no-GPU host we back it with the in-process MockServer +
-    // a planted managed-service record. This lets the scenarios drop
+    // exists), but where `backs_background_model_with_mock` holds we back it with
+    // the in-process MockServer + a planted managed-service record. This lets the scenarios drop
     // `@requires-gpu` and run on the GitHub-hosted mock lane every PR, with no
     // coverage loss. Real inference stays covered by the `@requires-gpu`
     // serve-*-inference scenarios.
-    if e2e_cucumber::capability::host_capability().has_amd_gpu {
-        setup_gpu_model(world).await;
-    } else {
+    //
+    // The same holds on a GPU lane whose pre-warm recorded the serving engine as
+    // not applicable: a real serve can only fail on the missing engine, so the
+    // mock backs it there too (`HostCapability::backs_background_model_with_mock`,
+    // which says when). `Expectations::applicable_entries` (the one place
+    // `resolve`, `is_xfail` and `serve_timeout_for` read the xfail rows through)
+    // then ignores engine-keyed rows for these scenarios, since the real engine
+    // never runs.
+    if e2e_cucumber::capability::host_capability().backs_background_model_with_mock() {
         let mock = MockServer::start("TestModel/E2E-1B").await;
         world.endpoint = Some(mock.base_url());
         world.model_name = Some("TestModel/E2E-1B".to_string());
         world.mock = Some(mock);
         world.register_mock_service();
+    } else {
+        setup_gpu_model(world).await;
     }
 }
 
@@ -1337,7 +1804,8 @@ async fn user_serves_default_engine(world: &mut E2eWorld) {
     // resolved model on the shared port; fall back to the requested id.
     let served = resolved_model(&stdout).unwrap_or(model).to_string();
     let ready_substr = ready_substr_for(&served).to_string();
-    world.endpoint = Some(SERVE_BASE_URL.to_string());
+    let models_url = served_models_url(&stdout);
+    world.endpoint = Some(served_base_url(&stdout));
     world.model_name = Some(served);
     // Both streams and the rc are carried on the World so whichever Then step
     // fires can explain itself: the scenarios behind this step assert on the
@@ -1358,9 +1826,10 @@ async fn user_serves_default_engine(world: &mut E2eWorld) {
     // 11435 may still answer from a prior scenario's leaked serve, and a
     // model-agnostic wait would then proceed against the wrong server.
     let timeout_secs = serve_timeout_for(world);
-    if rc == 0 && !model_is_ready(&MODELS_URL, Some(&ready_substr), timeout_secs).await {
+    if rc == 0 && !model_is_ready(&models_url, Some(&ready_substr), timeout_secs).await {
         let headline = stall_headline(
             &format!("`rocm serve {model} --managed`"),
+            &models_url,
             &ready_substr,
             timeout_secs,
         );
@@ -1680,12 +2149,7 @@ fn docker_call_log(world: &E2eWorld) -> std::path::PathBuf {
 /// by `e2e-test-hooks` builds) so the family the CLI detects does not depend on the
 /// runner's hardware. `gfx_target_version` is the kernel's decimal encoding.
 fn plant_single_gpu(world: &mut E2eWorld, gfx_target_version: u32) {
-    let host_root = world
-        .isolated_root
-        .as_ref()
-        .expect("scenario has no isolated root")
-        .path()
-        .join("host-root");
+    let host_root = planted_host_root(world);
     let node = host_root.join("sys/class/kfd/kfd/topology/nodes/1");
     std::fs::create_dir_all(&node).expect("failed to create the planted KFD node");
     // `cpu_cores_count 0` with a nonzero `simd_count` makes the node a GPU.
@@ -1694,9 +2158,7 @@ fn plant_single_gpu(world: &mut E2eWorld, gfx_target_version: u32) {
         format!("cpu_cores_count 0\nsimd_count 56\ngfx_target_version {gfx_target_version}\n"),
     )
     .expect("failed to write the planted KFD node properties");
-    world
-        .command_env
-        .push(("ROCM_CLI_TEST_HOST_ROOT", host_root.into_os_string()));
+    use_planted_host_root(world);
 }
 
 /// gfx942, TheRock family `gfx94X-dcgpu`.
@@ -1709,6 +2171,119 @@ async fn host_with_an_mi300x(world: &mut E2eWorld) {
 #[given("a host whose only GPU is an AMD Radeon PRO W7900")]
 async fn host_with_a_w7900(world: &mut E2eWorld) {
     plant_single_gpu(world, 110_000);
+}
+
+/// A Renoir/Cezanne laptop, planted under the simulated host root: the Vega
+/// iGPU is on the PCI bus and bound to `amdgpu`, and the kernel's KFD topology
+/// lists **only a CPU node** for it.
+///
+/// Not `plant_single_gpu`: that writes a KFD GPU node, which is precisely the
+/// thing this host does not have. With no compute node the target can only be
+/// named by the DRM `ip_discovery` read (GC 9.0.12 -> `gfx90c`), and the usable
+/// GPU count can only come from `combine_amd_gpu_counts`' zero-KFD fallback to
+/// the DRM card count. Both are driven off this one directory, which is what
+/// makes the scenario a statement about one host rather than two.
+fn plant_gfx90c_apu_without_a_kfd_node(world: &mut E2eWorld) {
+    let host_root = planted_host_root(world);
+    let device = host_root.join("sys/class/drm/card0/device");
+    std::fs::create_dir_all(&device).expect("failed to create the planted DRM card");
+    std::fs::write(device.join("vendor"), "0x1002\n").expect("failed to write the planted vendor");
+    let gc = device.join("ip_discovery/die/0/GC/0");
+    std::fs::create_dir_all(&gc).expect("failed to create the planted GC IP block");
+    for (file, value) in [("major", "9"), ("minor", "0"), ("revision", "12")] {
+        std::fs::write(gc.join(file), value).expect("failed to write the planted GC IP version");
+    }
+    let cpu_node = host_root.join("sys/class/kfd/kfd/topology/nodes/0");
+    std::fs::create_dir_all(&cpu_node).expect("failed to create the planted KFD node");
+    std::fs::write(
+        cpu_node.join("properties"),
+        "cpu_cores_count 16\nsimd_count 0\ngfx_target_version 0\n",
+    )
+    .expect("failed to write the planted KFD node properties");
+    use_planted_host_root(world);
+}
+
+/// Where a scenario's simulated `/` lives, by the same convention
+/// [`plant_single_gpu`] uses.
+fn planted_host_root(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path()
+        .join("host-root")
+}
+
+/// Point the *next* `rocm` invocation at the planted host.
+///
+/// Needed once per invocation: `run_rocm_with_scenario_env` takes
+/// `world.command_env` by `mem::take`, so a step that runs two commands would
+/// silently run the second one against the real machine — which for this
+/// scenario would mean asserting the serve pre-flight's answer for the runner's
+/// own hardware instead of for the host the refusal was printed on.
+fn use_planted_host_root(world: &mut E2eWorld) {
+    let host_root = planted_host_root(world);
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host_root.into_os_string()));
+}
+
+#[given("a host whose only GPU is a gfx90c Vega iGPU the kernel reports no compute node for")]
+async fn host_with_a_kfd_less_gfx90c(world: &mut E2eWorld) {
+    plant_gfx90c_apu_without_a_kfd_node(world);
+}
+
+/// Take the route the CLI itself sends this host down: let the SDK install
+/// refuse, then run the command that refusal names.
+///
+/// Both halves run against the same planted host, in order, so the scenario
+/// cannot pass by printing the advice on one machine and testing it on another.
+/// `--gpu 99` is what makes the result readable: it is validated *after* the
+/// no-usable-GPU pre-flight and reports the ordinals that pre-flight resolved,
+/// turning "the host was accepted" into something the output states rather than
+/// something inferred from the absence of a refusal. The model ref is arbitrary
+/// and nothing is launched: both bails are reached before any runtime or engine
+/// work.
+#[when("the user is told to serve on Lemonade because this GPU has no ROCm build")]
+async fn user_follows_the_lemonade_advice(world: &mut E2eWorld) {
+    let (install_stdout, install_stderr, install_rc) =
+        crate::run_rocm_with_scenario_env(world, &["install", "sdk", "--dry-run"]);
+    let refusal = format!("{install_stdout}\n{install_stderr}");
+    assert_ne!(
+        install_rc, 0,
+        "a gfx90c host has no ROCm SDK build to install:\n{refusal}"
+    );
+    assert!(
+        refusal.contains("gfx90c") && refusal.contains("rocm serve <model> --engine lemonade"),
+        "the planted host must be detected as gfx90c and advised to serve on \
+         Lemonade; without that this scenario is testing nothing:\n{refusal}"
+    );
+
+    use_planted_host_root(world);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &["serve", "some-model", "--engine", "lemonade", "--gpu", "99"],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("serving got past the no-GPU pre-flight and reported this host's usable GPU")]
+async fn assert_serve_accepted_the_drm_only_gpu(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert!(
+        !output.contains("no usable AMD GPU"),
+        "`rocm install sdk` told this host to run `rocm serve --engine lemonade`, \
+         and serve's pre-flight refused it for having no GPU - advice that cannot \
+         clear the condition it was printed for:\n{output}"
+    );
+    assert!(
+        output.contains("--gpu index 99 is not present on this host")
+            && output.contains("usable GPU indices: [0]"),
+        "the pre-flight must have resolved exactly the iGPU's ordinal, and said \
+         so where `--gpu` is validated:\n{output}"
+    );
 }
 
 fn run_serve_aim(world: &mut E2eWorld, args: &[&str]) {
@@ -2541,12 +3116,42 @@ async fn listed_anthropic_endpoint(world: &mut E2eWorld) -> Option<String> {
     }
 }
 
+/// What a missing `anthropic endpoint:` row has to be explained by: the
+/// listing, and the engine state file the row is read out of.
+///
+/// The row is absent for two very different reasons — the serving process never
+/// published, or something wrote the file whole and replaced the key — and the
+/// listing alone cannot tell them apart. That cost a round trip to the Windows
+/// GPU lane per guess while ROCMAI-550's regression was being chased, so the
+/// file goes in the failure message. `--json` is the records verbatim, so it
+/// carries `engine_state_path`; it also asks no device probe, so reading it
+/// costs nothing a failing step cannot afford.
+fn missing_anthropic_endpoint_evidence(world: &mut E2eWorld) -> String {
+    let listing = world.cli_output.clone().unwrap_or_default();
+    let (records, _, _) = crate::run_rocm(world, &["services", "list", "--json"]);
+    let states = serde_json::from_str::<serde_json::Value>(&records)
+        .ok()
+        .and_then(|records| records.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|record| record.get("engine_state_path")?.as_str().map(str::to_owned))
+        .map(|path| {
+            let body = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| format!("<unreadable: {error}>"));
+            format!("{path}:\n{body}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{listing}\nservices list --json:\n{records}\nengine state:\n{states}")
+}
+
 #[then("the service details include an Anthropic-compatible messages endpoint")]
 async fn assert_service_lists_anthropic_endpoint(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
-    let output = world.cli_output.clone().unwrap_or_default();
-    let endpoint = listed
-        .unwrap_or_else(|| panic!("no `anthropic endpoint:` row in `services list`:\n{output}"));
+    let Some(endpoint) = listed else {
+        let evidence = missing_anthropic_endpoint_evidence(world);
+        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}");
+    };
     assert!(
         endpoint.starts_with("http://") && !endpoint.contains("/v1"),
         "the Anthropic endpoint is a base URL clients append `/v1/messages` to, got `{endpoint}`"
@@ -2567,9 +3172,11 @@ async fn assert_service_still_lists_openai_endpoint(world: &mut E2eWorld) {
 /// POST `body` to the served model's Anthropic endpoint and return the JSON
 /// reply, whatever its status.
 async fn post_anthropic_messages(world: &mut E2eWorld, body: serde_json::Value) {
-    let base = listed_anthropic_endpoint(world)
-        .await
-        .expect("no Anthropic endpoint is listed for the served model");
+    let listed = listed_anthropic_endpoint(world).await;
+    let Some(base) = listed else {
+        let evidence = missing_anthropic_endpoint_evidence(world);
+        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}");
+    };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
     let reply = tokio::spawn(async move {
         reqwest::Client::builder()
@@ -2716,9 +3323,11 @@ async fn assert_anthropic_response_model_correct(world: &mut E2eWorld) {
 
 #[when("the user sends a streaming request to the Anthropic messages endpoint")]
 async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
-    let base = listed_anthropic_endpoint(world)
-        .await
-        .expect("no Anthropic endpoint is listed for the served model");
+    let listed = listed_anthropic_endpoint(world).await;
+    let Some(base) = listed else {
+        let evidence = missing_anthropic_endpoint_evidence(world);
+        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}");
+    };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
     // Same budget and model name as the non-streaming request above.
     let body = serde_json::json!({
@@ -2854,11 +3463,11 @@ async fn assert_both_endpoints_healthy(world: &mut E2eWorld) {
     // `services list` probes each endpoint it shows and marks one that does not
     // answer with `(not responding)`; a healthy service carries neither mark.
     let listed = listed_anthropic_endpoint(world).await;
+    if listed.is_none() {
+        let evidence = missing_anthropic_endpoint_evidence(world);
+        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}");
+    }
     let output = world.cli_output.clone().unwrap_or_default();
-    assert!(
-        listed.is_some(),
-        "no `anthropic endpoint:` row in `services list`:\n{output}"
-    );
     assert!(
         output.contains("status: ready"),
         "the OpenAI-compatible endpoint is not reported ready:\n{output}"
@@ -3221,6 +3830,435 @@ async fn assert_oom_launch_quotes_the_real_line(world: &mut E2eWorld) {
     );
 }
 
+#[given("a managed vLLM launch whose engine will hit a GPU fault during startup")]
+async fn plant_gpu_fault_launch(world: &mut E2eWorld) {
+    // The `gpu-fault` mode of the hook `@id:serve-oom-launch-memory-guidance`
+    // arms. It fabricates only what a GPU-less lane cannot produce: a launch that
+    // never became ready and the raw log a GPU fault leaves. The sentence the
+    // `Then` below asserts is composed by `fatal_startup_note` in
+    // `apps/rocm/src/serve_summary.rs` from the engine's own line.
+    //
+    // Consumed by `e2e_simulate_oom_launch` in
+    // `apps/rocm/src/service_launch/readiness.rs`; spelled out on both sides
+    // because the shipped binary's crate must not depend on this harness.
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_OOM_LAUNCH", "gpu-fault".into()));
+}
+
+#[then("the deployment summary names the engine's fatal startup error")]
+#[then("the serve failure names the engine's fatal startup error")]
+async fn assert_gpu_fault_named(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    // Whitespace-insensitive: the note is long and the 80-column PTY wraps it.
+    let flattened = screen_without_whitespace(&screen);
+    assert!(
+        flattened.contains("theenginereportedafatalerrorduringstartup"),
+        "the screen must say the engine hit a fatal error:\n{screen}"
+    );
+    // The engine's own line is what names the cause. The planted log carries it
+    // twice, once as the engine wrote it and once quoted by the supervisor's
+    // bail, which a real launch writes after it. The first specific-marker line wins, so
+    // this passes whether or not the bail is skipped; the skip itself is pinned
+    // by `the_engines_own_bail_is_not_read_back_as_a_second_failure` in
+    // `crates/rocm-core/src/vllm_fatal.rs`. What is asserted here is that the
+    // note shows the engine's line, which starts with the fault and not with
+    // rocm-cli's own prefix.
+    assert!(
+        flattened
+            .contains("HSA_STATUS_ERROR_EXCEPTION:AnHSAILoperationresultedinahardwareexception"),
+        "the screen must quote the engine's own fault line:\n{screen}"
+    );
+    assert!(
+        !flattened.contains(&screen_without_whitespace(
+            rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
+        )),
+        "the screen must not quote the supervisor's own bail back:\n{screen}"
+    );
+}
+
+#[then("the deployment summary does not blame GPU memory")]
+#[then("the serve failure does not blame GPU memory")]
+async fn assert_gpu_fault_is_not_blamed_on_memory(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    assert!(
+        !flattened.contains("ranoutofGPUmemory") && !flattened.contains("--gpu-memory-utilization"),
+        "a GPU fault is not an out-of-memory failure:\n{screen}"
+    );
+}
+
+#[then("the deployment summary reports the launch as failed to start")]
+async fn assert_summary_reports_failed_to_start(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    // The three places the summary says what state the launch is in. The note
+    // is asserted by the step beside this one; here are the heading and the
+    // status row, which `render_summary` derives from the same cause value as
+    // the note (`EndedLaunchCause::status_label`) and which used to read
+    // "not ready yet" and `starting` next to a note saying the server cannot
+    // recover.
+    assert!(
+        flattened.contains("Deploymentsummary(failedtostart)"),
+        "the heading must say the launch failed to start:\n{screen}"
+    );
+    assert!(
+        flattened.contains("statusfailedtostart"),
+        "the status row must say the launch failed to start:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("notreadyyet") && !flattened.contains("statusstarting"),
+        "a launch known to have failed must not be shown as still starting:\n{screen}"
+    );
+}
+
+#[given("a managed vLLM engine will die of a GPU fault while it starts")]
+async fn arm_gpu_fault_startup_exit_stand_in(world: &mut E2eWorld) {
+    // The `gpu-fault` value of the stand-in `a managed engine will exit while it
+    // starts` arms with `1`; consumed by `e2e_simulate_startup_exit` and
+    // `simulated_startup_exit_script` in
+    // `apps/rocm/src/service_launch/readiness.rs`, spelled out on both sides for
+    // the same reason. Unlike `ROCM_E2E_SIMULATE_OOM_LAUNCH`, this runs a real
+    // child through the production launch, so the process death, the record
+    // settling and the `--wait` failure are all the shipped code. What is
+    // planted is the log the engine core leaves when a GPU fault kills it.
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_STARTUP_EXIT", "gpu-fault".into()));
+}
+
+#[when("the user serves a model with --wait on that engine")]
+async fn serve_wait_on_gpu_fault_stand_in(world: &mut E2eWorld) {
+    // Not `run_rocm_bounded`, which hands the child no `command_env`: the
+    // scenario-env runners do, and this one waits on a blocking thread so the
+    // seconds the `--wait` takes do not stall the scenarios running beside it.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &[
+            "serve",
+            OOM_LAUNCH_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-wait-gpu-fault",
+            "--wait",
+        ],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the --wait failure names the engine's fatal startup error")]
+async fn wait_failure_names_gpu_fault(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no serve rc recorded");
+    let output = serve_output(world);
+    assert!(
+        rc != 0,
+        "a --wait whose server died must fail (exit {rc}):\n{output}"
+    );
+    assert!(
+        output.contains("the server exited before it became ready"),
+        "the failure must say the server exited:\n{output}"
+    );
+    assert!(
+        output.contains(
+            "HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception"
+        ),
+        "the failure must quote the engine's own fault line:\n{output}"
+    );
+    assert!(
+        output.contains("the engine reported a fatal error during startup"),
+        "the failure must carry the fatal-error note:\n{output}"
+    );
+}
+
+#[then("the --wait failure does not advise a longer readiness timeout")]
+async fn wait_failure_offers_no_longer_timeout(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert!(
+        !output.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS") && !output.contains("allow longer"),
+        "waiting longer would not have helped a launch that died of a fault:\n{output}"
+    );
+    assert!(
+        !output.contains("ran out of GPU memory") && !output.contains("--gpu-memory-utilization"),
+        "a GPU fault is not an out-of-memory failure:\n{output}"
+    );
+}
+
+/// How long the process planted for a reused server stays alive. The serve under
+/// test must find it live when it starts (it decides whether to reuse), and it
+/// must be gone by the time the `--wait` pass it is in ends (45 s, `READINESS_WAIT`
+/// in `apps/rocm/src/service_launch/readiness.rs`), which is when the death is
+/// noticed. 20 s leaves room on a loaded host at either end.
+const REUSED_SERVER_LIFETIME_SECS: u32 = 20;
+
+/// Start `sleep` detached from this test process and return its pid.
+///
+/// Started through a shell that exits at once, so the `sleep` is reparented and
+/// reaped by init: no zombie of ours, and nothing for scenario teardown to wait
+/// for. Its output is redirected, because `Command::output` would otherwise
+/// block until the `sleep` closed the inherited pipe.
+fn spawn_detached_sleeper(secs: u32) -> u32 {
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            &format!("sleep {secs} </dev/null >/dev/null 2>&1 & echo $!"),
+        ])
+        .output()
+        .expect("failed to start the stand-in server process");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("the shell did not report the stand-in server's pid")
+}
+
+#[given("a live managed vLLM serve is already running and its engine will die of a GPU fault")]
+async fn plant_live_serve_that_dies_of_a_gpu_fault(world: &mut E2eWorld) {
+    // The premise of `a live managed vLLM serve is already running`, with a real
+    // process behind the record so the death can happen during the `--wait`, and
+    // the log the earlier launch left: the engine core's GPU fault and its
+    // giving up, the lines `ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` writes for
+    // a launch this invocation makes. `starting` plus a live pid keeps the record
+    // live for the reuse decision, as for the other reuse scenarios.
+    let root = world.isolated_root.as_ref().expect("no isolated root");
+    let services = root.path().join("data").join("services");
+    let pid = spawn_detached_sleeper(REUSED_SERVER_LIFETIME_SECS);
+    write_service_record_with(
+        &services,
+        LIVE_REUSE_MODEL,
+        65_534,
+        ServiceRecordOptions {
+            status: "starting",
+            startup_phase: Some("initializing"),
+            supervisor_pid: pid,
+            engine_pid: Some(pid),
+            ..ServiceRecordOptions::default()
+        },
+    );
+    std::fs::write(
+        services.join("e2e-mock.log"),
+        "loading model weights\n\
+         (EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception\n\
+         (EngineCore pid=7) ERROR EngineCore failed to start.\n",
+    )
+    .expect("failed to write the earlier launch's log");
+}
+
+#[when("the user serves that same model with --wait on the running server")]
+async fn serve_wait_on_the_running_server(world: &mut E2eWorld) {
+    // The same arguments as the reuse scenarios, plus `--wait`. The planted
+    // service is reused rather than launched, so the GPU-required pre-flight is
+    // bypassed and the run reaches `wait_on_existing_service`. Off the executor
+    // for the same reason as `serve_wait_on_gpu_fault_stand_in`: the wait takes
+    // most of a readiness pass.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &[
+            "serve",
+            LIVE_REUSE_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-reuse",
+            "--wait",
+        ],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the --wait failure says the server exited and offers the longer readiness timeout")]
+async fn wait_failure_keeps_the_timeout_advice(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no serve rc recorded");
+    let output = serve_output(world);
+    assert!(
+        rc != 0,
+        "a --wait whose server died must fail (exit {rc}):\n{output}"
+    );
+    assert!(
+        output.contains("the server exited before it became ready"),
+        "the failure must say the server exited:\n{output}"
+    );
+    assert!(
+        output.contains("ROCM_CLI_VLLM_READY_TIMEOUT_SECS") && output.contains("allow longer"),
+        "a death with no known cause keeps the readiness-timeout advice:\n{output}"
+    );
+}
+
+#[then("the --wait failure names no fatal startup error from the earlier launch's log")]
+async fn wait_failure_names_no_cause_for_a_reused_server(world: &mut E2eWorld) {
+    // Asserted together with the outcome above: the exit and the unchanged
+    // timeout wording show the failure was produced, and these show what it
+    // withheld. The log does carry a fatal line, so a failure that read it would
+    // quote it and print the note (serve-73's assertions, inverted).
+    let output = serve_output(world);
+    assert!(
+        !output.contains("HSA_STATUS_ERROR_EXCEPTION")
+            && !output.contains("the engine reported a fatal error during startup"),
+        "a server this invocation did not launch must not be blamed from its log:\n{output}"
+    );
+    assert!(
+        !output.contains("failed to start") && !output.contains("The server cannot recover"),
+        "no launch of this invocation failed to start:\n{output}"
+    );
+}
+
+#[then("the deployment summary does not say the server may still be loading")]
+async fn assert_failed_launch_is_not_still_loading(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    // The launch is known to have ended, and the note says the server cannot
+    // recover, so the generic not-ready explanation (which tells the user the
+    // server may recover) must not sit next to it. The note is asserted by
+    // `assert_gpu_fault_named`; this is the other half of the same screen.
+    assert!(
+        !flattened.contains("maystillbeloading"),
+        "a launch whose log names its fatal error must not also be called still loading:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("didnotreportreadybeforethestartuptimeout"),
+        "the generic startup-timeout explanation contradicts the fatal-error note:\n{screen}"
+    );
+}
+
+#[given("a managed vLLM launch whose compiled extension will fail to load")]
+async fn plant_extension_load_launch(world: &mut E2eWorld) {
+    // The `extension-load` mode of the same hook `@id:serve-oom-launch-memory-guidance`
+    // arms, and the premise belongs in the premise step for the same reason.
+    //
+    // What the hook fabricates is only what a GPU-less lane cannot produce: that
+    // the vLLM process died, and the raw startup log it had written when it did
+    // (vLLM's own `Failed to import from vllm._C_stable_libtorch` warning, the
+    // engine core's `AttributeError`, and enough API-server traceback to push
+    // both out of the echoed tail). None of rocm-cli's own wording is planted.
+    // Every sentence the `Then` steps below assert is derived from that log by
+    // `startup_log_context` / `extension_load_failure_hint` in
+    // `engines/vllm/src/startup_diagnostics.rs` — the engine code this scenario
+    // exists to cover, which `@id:diagnose-recognises-a-vllm-extension-load-failure`
+    // cannot reach because it drives `rocm diagnose` and never `rocm serve`.
+    //
+    // Consumed by `e2e_simulate_oom_launch` in
+    // `apps/rocm/src/service_launch/readiness.rs`; spelled out on both sides
+    // because the shipped binary's crate must not depend on this harness.
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_OOM_LAUNCH", "extension-load".into()));
+}
+
+#[when("the user serves a model on that launch")]
+async fn user_serves_the_failing_extension_launch(world: &mut E2eWorld) {
+    // `--managed` rather than the interactive summary: the surface under test is
+    // the launch failure `rocm serve` reports, which is raised before any
+    // summary is rendered, and plain output keeps the long `rocm diagnose`
+    // command off an 80-column PTY's wrap boundaries.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            OOM_LAUNCH_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-extension-load",
+            "--managed",
+        ],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the startup failure names the vLLM compiled extension that did not load")]
+async fn assert_extension_load_failure_named(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert_ne!(world.cli_rc, Some(0), "the launch must fail:\n{output}");
+    assert!(
+        output.contains("Detected a vLLM compiled extension that failed to load"),
+        "the startup failure must say what it detected:\n{output}"
+    );
+    // The line it names is the one that carries the *cause*, which in the
+    // planted log is vLLM's import warning — and that line sits far above the
+    // echoed tail, so a hint that only read the tail would name the
+    // `AttributeError` instead and never mention glibc at all.
+    assert!(
+        output.contains("Failed to import from vllm._C_stable_libtorch"),
+        "the failure must name the extension whose import failed:\n{output}"
+    );
+    assert!(
+        output.contains("GLIBC_2.38' not found"),
+        "the failure must carry the loader's own reason:\n{output}"
+    );
+}
+
+#[then("the startup failure points at a diagnose command that reports a cause")]
+async fn assert_extension_load_diagnose_command(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    // The real `AttributeError` quotes its namespace, so the printed command
+    // falls back to the canonical symptom. Asserting the exact argument is what
+    // discriminates: a hint that quoted the unquotable raw line, or that fell
+    // back to another entry's canonical symptom, fails here.
+    let command = format!(
+        "rocm diagnose --symptom '{}'",
+        rocm_core::VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM
+    );
+    assert!(
+        output.contains(&command),
+        "the startup failure must print `{command}`:\n{output}"
+    );
+    // ...and that command must actually report the cause, run as printed, on
+    // this machine. Without this the scenario would pass on a command that finds
+    // nothing, which is the failure mode the canonical symptom exists to avoid.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "diagnose",
+            "--symptom",
+            rocm_core::VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM,
+            "--json",
+        ],
+    );
+    assert_eq!(rc, 0, "{stdout}\n{stderr}");
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout).expect("rocm diagnose --json must emit JSON");
+    // The threshold is read out of the report rather than written here, the way
+    // the diagnose scenarios read it, so this cannot drift from the CLI's own.
+    let threshold = report["min_score_for_match"].as_i64().unwrap_or(i64::MAX);
+    let score = report["matched"]
+        .as_array()
+        .and_then(|matches| {
+            matches
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some("fix-23-vllm-extension-load"))
+        })
+        .and_then(|entry| entry["score"].as_i64())
+        .unwrap_or(0);
+    assert!(
+        score >= threshold,
+        "the command the startup failure printed must report the extension-load \
+         cause, scored {score} against a threshold of {threshold}:\n{stdout}"
+    );
+}
+
 /// A managed vLLM launch that became ready, whose engine (a mock) answers
 /// `/v1/models` but fails every chat request with HTTP 500. The launch is
 /// fabricated by the `ready` mode of the same test-only hook that
@@ -3499,6 +4537,251 @@ async fn assert_service_in_list(world: &mut E2eWorld) {
         stdout.contains("127.0.0.1"),
         "endpoint not in services list:\n{stdout}"
     );
+}
+
+/// The `device:` value as `rocm serve` / `rocm services list` print it, split
+/// into the backend it names and the GPU ordinal it pinned, if any.
+///
+/// Every engine renders it through
+/// `rocm_engine_protocol::format_reported_device`, so the grammar is
+/// `<backend>`, then an optional ` gpu <n>`, then an optional ` (<gpu name>)`.
+/// `None` for anything else, which is what makes a hardcoded or malformed value
+/// fail rather than pass.
+fn parse_device_row(value: &str) -> Option<(&str, Option<u32>)> {
+    // The name is the only part that may contain spaces, and it is always last
+    // and parenthesised. Split on the FIRST " (" so a name with its own
+    // parentheses ("AMD Radeon (TM) Graphics") still leaves the head intact.
+    let head = match value.split_once(" (") {
+        Some((head, name)) if name.ends_with(')') => head,
+        Some(_) => return None,
+        None => value,
+    };
+    let mut parts = head.split_whitespace();
+    let backend = parts.next()?;
+    let ordinal = match parts.next() {
+        Some("gpu") => Some(parts.next()?.parse().ok()?),
+        // A bare `gpu` with no ordinal is the shape ROCMAI-550 removed; so is
+        // any other trailing word.
+        Some(_) => return None,
+        None => None,
+    };
+    parts.next().is_none().then_some((backend, ordinal))
+}
+
+/// How long the `device:` row may take to show up after the serve returned.
+///
+/// It is not available the instant a service is recorded `ready`:
+/// `engines/lemonade` reports `"unknown"` until its own `inference_verified`
+/// probe has come back, and `fetch_service_device` drops `"unknown"` rather
+/// than printing it. So there is a real window in which a correct
+/// implementation has no row yet, and failing on the first look would make
+/// this step flake on timing rather than on behavior.
+const DEVICE_ROW_DEADLINE: Duration = Duration::from_secs(90);
+
+/// The value of the first row labelled `device` in `text`, trimmed.
+///
+/// Two renderers, two shapes, and this has to read both: `services_text.rs`
+/// writes `device: <value>`, while `serve_summary.rs`'s `render_summary`
+/// writes a column of padded labels and no colon at all
+/// (`  device        <value>` — pinned by its own
+/// `device_row_shown_only_when_known` test, which asserts
+/// `starts_with("device")`). An earlier revision looked only for `"device:"`,
+/// so it could never have matched a deployment summary even when one carried
+/// the row.
+///
+/// The label has to end where it ends: `rocm serve`'s non-interactive plan
+/// prints a `device_policy:` row, and matching that here would compare a
+/// policy against a device.
+fn device_row_value(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("device")?;
+        let rest = rest.strip_prefix(':').unwrap_or(rest);
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some(rest.trim()).filter(|value| !value.is_empty())
+    })
+}
+
+/// ROCMAI-550: `rocm services list` must show the backend/device the engine
+/// actually selected (read live from its `Healthcheck` RPC), not just that a
+/// service exists. Reuses `assert_service_in_list`'s model-name match so this
+/// only checks the row for the service this scenario just started.
+///
+/// It asserts the VALUE, not merely the presence of the row. A row whose value
+/// were empty, malformed, or nailed to a constant would satisfy "starts with
+/// `device:`" while reporting nothing real, so this parses it and holds it to
+/// three independent facts:
+///
+/// 1. it has the `<backend> [gpu <n>] [(<name>)]` shape every engine reports;
+/// 2. the backend is one this engine can actually have selected - only
+///    Lemonade has a Vulkan path, so `vulkan` from `vllm` or `aim` is wrong,
+///    and `unknown` is wrong from any of them;
+/// 3. it equals what the `rocm serve` deployment summary printed for the same
+///    service — *when* that summary printed a device row at all, which is a
+///    documented maybe rather than a promise (see the comment at that
+///    comparison, and `serve_summary::DeploymentSummary::device`). Facts 1 and
+///    2 are what discriminate on today's lanes; fact 3 does not run, because
+///    the summary these scenarios capture is pipe-redirected and therefore the
+///    row-less plain form. The comment at that comparison says so in full
+///    rather than letting the name of this step imply coverage it has not got.
+/// The row is polled rather than read once: see [`DEVICE_ROW_DEADLINE`] for
+/// the window in which a correct implementation legitimately has no row yet.
+/// Running out of that window is an assertion naming what was last seen, not a
+/// panic on the first look.
+#[then("the services list reports the engine's actual backend device")]
+async fn assert_services_list_reports_device(world: &mut E2eWorld) {
+    let model = world.model_name.clone().unwrap_or_default();
+    let deadline = Instant::now() + DEVICE_ROW_DEADLINE;
+    // The last thing looked at, so a timeout can show it rather than just
+    // saying it timed out: the service's own block when there was one, else the
+    // whole listing (which is the evidence for the service having gone missing).
+    let mut last_seen;
+    let device = loop {
+        let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+        match stdout
+            .split("\n- ")
+            .find(|block| block.to_lowercase().contains(&model.to_lowercase()))
+        {
+            Some(block) => {
+                last_seen = block.to_owned();
+                if let Some(device) = device_row_value(&last_seen) {
+                    break device.to_owned();
+                }
+            }
+            None => last_seen = stdout,
+        }
+        assert!(
+            Instant::now() < deadline,
+            "after {}s `rocm services list` still reports no `device:` line for \
+             {model} - the engine's Healthcheck RPC should report the backend it \
+             actually selected once the service is serving:\n{last_seen}",
+            DEVICE_ROW_DEADLINE.as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    };
+    let block = last_seen.as_str();
+    let (backend, ordinal) = parse_device_row(&device).unwrap_or_else(|| {
+        panic!(
+            "`device: {device}` is not the `<backend> [gpu <n>] [(<name>)]` shape \
+             every engine reports, so it cannot be the engine's own answer:\n{block}"
+        )
+    });
+
+    let engine = block
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("engine:"))
+        .map_or_else(
+            || panic!("services-list entry for {model} has no engine:\n{block}"),
+            str::trim,
+        );
+    // Only Lemonade has a Vulkan llama.cpp backend; vLLM and AIM are ROCm-only,
+    // so `vulkan` from either would mean the row is not coming from the engine
+    // that served. `unknown` is the engines' own "I have no state for this",
+    // which `fetch_service_device` is supposed to drop rather than print.
+    let allowed: &[&str] = match engine {
+        "lemonade" => &["rocm", "vulkan"],
+        _ => &["rocm"],
+    };
+    assert!(
+        allowed.contains(&backend),
+        "`device: {device}` names backend `{backend}`, which the `{engine}` \
+         engine cannot have selected (expected one of {allowed:?}):\n{block}"
+    );
+
+    // The dynamic half of the row, which the backend check above cannot reach.
+    //
+    // `vllm` and `aim` hardcode their backend word (`reported_device` in each
+    // engine's `state.rs` passes the literal `"rocm"`, correctly - neither has a
+    // non-ROCm backend), so for those engines the allow-list above is satisfied
+    // by any implementation, including a static one. What is NOT static is the
+    // GPU name: it comes from the engine's own recorded `gpu_name`, so a stub
+    // that reports nothing, or echoes the backend word back as the name, fails
+    // here. That is what lets this step discriminate on the vLLM canary at all,
+    // rather than only on Lemonade.
+    //
+    // Conditional on the name being present, and that is a limitation rather
+    // than an oversight: `Launched::gpu_indices` is an `Option` precisely so
+    // "could not tell" is distinct from "no GPU", so a correct engine may
+    // legitimately report a bare backend. Asserting presence outright is the
+    // same false failure this function's note below records an earlier revision
+    // making.
+    //
+    // The ORDINAL is deliberately not asserted — a finding answered, not a gap
+    // overlooked. `parse_device_row` already rejects anything that is not a
+    // `u32`, and every current lane is single-GPU, so the only value a correct
+    // implementation can report is `0` — exactly what a stubbed or reverted one
+    // would report too. A bound like `ordinal < 64` reads as a check and
+    // discriminates nothing. Making it mean something needs a second source for
+    // the expected ordinal: a scenario that pins `--gpu`, or a multi-GPU lane.
+    // Neither exists today, so the honest thing is to not imply otherwise.
+    let _ = ordinal;
+    if let Some((_, name)) = device.split_once(" (") {
+        let name = name.trim_end_matches(')').trim();
+        assert!(
+            !name.is_empty() && !name.eq_ignore_ascii_case(backend),
+            "`device: {device}` carries a GPU name that is empty or just the \
+             backend word echoed back, so it cannot be the adapter the engine \
+             actually reported:\n{block}"
+        );
+    }
+
+    // The same fact, read from the other surface. `rocm serve` printed this row
+    // at launch; nothing else in these scenarios inspects that summary, so
+    // without this the summary half of ROCMAI-550 has no live assertion at all.
+    //
+    // Only when the summary HAS the row. Its absence is not a defect and must
+    // not be asserted against, in either direction:
+    //
+    // * `serve` asks the engine once the launch reports `ready` and retries
+    //   only within `engine_ipc::SERVE_DEVICE_PROBE_BUDGET` (~6s), because the
+    //   row is informational and the alternative is holding a terminal;
+    // * `engines/lemonade` answers `"unknown"` until its own
+    //   `inference_verified` probe returns, which for a model still loading can
+    //   be far longer than that - which is exactly why the Given step then
+    //   polls `/v1/models` for up to minutes;
+    // * so a correct `rocm serve` can print `status ready` with no `device:`
+    //   row, while `rocm services list` - asked later, after this step has
+    //   waited - has one.
+    //
+    // An earlier revision asserted that a `ready` summary must carry the row.
+    // That is the exact false failure this note describes, and it was invisible
+    // only because serve-07 is xfail'd on lemonade+linux (see the comment on
+    // that scenario in model_serving.feature). What remains asserted is the
+    // half that is a real invariant: the two surfaces read one engine over one
+    // RPC, so where both speak they must say the same thing.
+    //
+    // **State plainly what this cannot do today.** On every current lane the
+    // comparison below does not run at all, and not for the reason above:
+    // `world.serve_summary` is `rocm serve`'s stdout captured by
+    // `run_rocm_bounded`, which redirects it to a file, so
+    // `serve_cmd.rs`'s `summary_mode` (`background && stdout().is_terminal()`)
+    // is false and the CLI takes `print_managed_launch_plain`, which renders no
+    // device row in any state. The device row is an interactive-summary
+    // feature. So this is a cross-check that is *armed* — `device_row_value`
+    // reads both renderers' shapes, and it fires for any Given that captures a
+    // summary through a PTY — but today nothing drives these two scenarios
+    // that way, and the backend assertion above is what actually discriminates
+    // for serve-05 and serve-07. Making it live means driving the vLLM and
+    // Lemonade per-PR serve canaries through a `TuiSession` (as serve-28/41/60
+    // do for their mock launches), which is a change to the canaries' own
+    // harness and is tracked separately rather than smuggled in here.
+    // And only when a summary was recorded at all. The backend assertion above
+    // is this step's real invariant and has already run; the cross-surface
+    // comparison is an extra that needs a Given which captured `rocm serve`'s
+    // own output. serve-05 and serve-07 both have one today, but panicking here
+    // would fail any future scenario reusing this Then for the backend check
+    // alone — a failure about the fixture rather than about the product.
+    let Some(summary) = world.serve_summary.as_deref() else {
+        return;
+    };
+    if let Some(summary_device) = device_row_value(summary) {
+        assert_eq!(
+            summary_device, device,
+            "`rocm serve` and `rocm services list` must report the same device \
+             for one service; they read it from the same Healthcheck RPC"
+        );
+    }
 }
 
 #[then("the list reports the attempt and how to look at it")]
@@ -4042,6 +5325,160 @@ async fn no_background_automation_daemon_was_left_behind(world: &mut E2eWorld) {
     );
 }
 
+/// Arms the scripted startup death. Also waives serve's no-GPU pre-flight and
+/// engine preparation, so the black-box test reaches a real spawn on a host with
+/// neither GPU hardware nor an installed runtime.
+#[given("the managed engine dies during startup")]
+async fn managed_engine_dies_during_startup(world: &mut E2eWorld) {
+    world.command_env.push((
+        rocm_core::MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV,
+        "1".into(),
+    ));
+}
+
+#[then("serving fails and names the engine's own log")]
+async fn assert_startup_death_names_log(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    // A binary built without `rocm/e2e-test-hooks` never arms the scripted death:
+    // on a GPU lane it launches a real engine, which this exit-code check is the
+    // first to notice — so it names the feature as the likely cause.
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "an engine that died at startup must fail the serve (if it did not die at \
+         all, check the binary under test was built with `rocm/e2e-test-hooks`):\n{output}"
+    );
+    // See the note in assert_lemonade_preparation_retry_is_bounded: the seam that
+    // scripts the death also waives the no-GPU pre-flight, so this refusal can
+    // only appear when the binary under test was built without the feature. That
+    // diagnosis is specific to a host with no usable GPU, where the pre-flight is
+    // what stops such a binary.
+    assert!(
+        !output.contains("no usable AMD GPU detected"),
+        "serve stopped at the no-GPU pre-flight, so the binary under test was \
+         built without the `rocm/e2e-test-hooks` feature and never reached the \
+         engine launch:\n{output}"
+    );
+    assert!(
+        output.contains("managed engine exited immediately"),
+        "expected the launch to report the engine's immediate exit:\n{output}"
+    );
+    // The child is detached, so its own log is the only account of why it died —
+    // the user has to be told where it is. The path is read off the record the
+    // launch left behind, not matched as a `.log` suffix that any incidental
+    // mention of a log would satisfy; and it is the path `rocm` itself recorded,
+    // so a Windows 8.3 short form cannot make the comparison disagree with itself.
+    //
+    // The two platforms reach this through different branches of the message.
+    // On Unix the parent redirects the child's stdio into the log, so the dead
+    // child's output is there and the message carries a tail. On Windows the
+    // detached spawn does not redirect, and the scripted child never receives
+    // `--log`, so the log stays empty and only the no-tail branch runs. Naming
+    // the path is the claim both branches share, and it is the one pinned here.
+    let records = lemonade_service_records(world);
+    let log_paths: Vec<&str> = records
+        .iter()
+        .filter_map(|record| record["log_path"].as_str())
+        .collect();
+    assert!(
+        !log_paths.is_empty(),
+        "the failed launch left no lemonade service record"
+    );
+    assert!(
+        log_paths.iter().any(|path| output.contains(path)),
+        "expected the failure to name the engine's own service log {log_paths:?}:\n{output}"
+    );
+    assert_failed_launches_left_their_claims(&records, 1);
+}
+
+/// Every lemonade service record in the scenario's isolated data folder, read
+/// raw from disk.
+fn lemonade_service_records(world: &E2eWorld) -> Vec<serde_json::Value> {
+    let services = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path()
+        .join("data")
+        .join("services");
+    std::fs::read_dir(&services)
+        .unwrap_or_else(|e| panic!("no services dir at {}: {e}", services.display()))
+        .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+        .filter_map(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .filter(|record| record["engine"] == "lemonade")
+        .collect()
+}
+
+/// `launches` failed launches of an engine that died at startup each left one
+/// record: `stopped`, and still the claim as it was written.
+fn assert_failed_launches_left_their_claims(records: &[serde_json::Value], launches: usize) {
+    // Read raw from disk, not through `rocm services`, whose liveness refresh
+    // would rewrite the very fields pinned here. `stopped`, not `failed`:
+    // `rocmd`'s recovery restarts a managed `failed` record that carries no stop
+    // marker, which would respawn the launch this serve just reported as failed.
+    let statuses: Vec<&str> = records
+        .iter()
+        .filter_map(|record| record["status"].as_str())
+        .collect();
+    assert_eq!(
+        statuses,
+        vec!["stopped"; launches],
+        "each failed launch must leave its record `stopped`, not claiming the engine \
+         and model"
+    );
+    // The startup check saw the child die, so the record never names it: the
+    // pid is free, and a later stop or cleanup must not signal whatever process
+    // reuses it. On Windows no start-time token was captured for the dead
+    // engine, so nothing else would tell that process from it. Both platforms
+    // leave the claim as it was written, before any child was put on record.
+    let pids: Vec<(serde_json::Value, serde_json::Value)> = records
+        .iter()
+        .map(|record| {
+            (
+                record["supervisor_pid"].clone(),
+                record["engine_pid"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pids,
+        vec![(serde_json::json!(0), serde_json::Value::Null); launches],
+        "a child the startup check saw die must not be named by the record"
+    );
+}
+
+#[when("the user serves the same model again")]
+async fn user_serves_the_same_model_again(world: &mut E2eWorld) {
+    // Re-arm the scripted death: the runner consumes the scenario env on each
+    // invocation, and the retry has to die the same way to be recognisable.
+    world.command_env.push((
+        rocm_core::MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV,
+        "1".into(),
+    ));
+    user_serves_with_failing_lemonade_preparation(world).await;
+}
+
+#[then("that serve reaches the engine launch again and fails the same way")]
+async fn assert_retry_reaches_the_engine_launch(world: &mut E2eWorld) {
+    // The retry reaches the engine launch again and dies there the same way,
+    // rather than being answered by the first launch's record as an engine already
+    // starting. The `stopped` status asserted by the previous step is what frees
+    // the engine and model for it.
+    let output = serve_output(world);
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "the retry should fail the same way, not succeed:\n{output}"
+    );
+    assert!(
+        output.contains("managed engine exited immediately"),
+        "the retry must reach the engine launch again rather than being turned \
+         away by the previous failed launch:\n{output}"
+    );
+    // The retry's own cleanup left its record the same way, beside the first.
+    assert_failed_launches_left_their_claims(&lemonade_service_records(world), 2);
+}
+
 /// Serve this host's small model on loopback with `--require-api-key`, so the
 /// CLI generates a key and stores it before the engine starts. The serve still
 /// waits a fixed 45 seconds for the engine (`READINESS_WAIT` in
@@ -4073,6 +5510,160 @@ async fn user_serves_model_requiring_api_key(world: &mut E2eWorld) {
         "`rocm serve {model} --engine {engine} --managed --require-api-key` failed:\n\
          stdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+// ── ROCMAI-541: scripted-engine post-startup death / external stop ─────────
+//
+// Both scenarios below spawn a REAL managed child — the `rocm` binary itself,
+// re-invoked as `__engine-serve-http` — rather than a planted record, but swap
+// out the real Lemonade/vLLM dispatch for a scripted stand-in
+// (`run_scripted_e2e_engine_serve_http` in `apps/rocm/src/engine_ipc.rs`, armed by
+// `ROCM_E2E_SCRIPTED_ENGINE`) so the child can survive past both platforms'
+// early-startup liveness checks and then either die or run until stopped,
+// without any GPU. Both attach with `--verbose` under piped (non-TTY) stdio,
+// so both exercise `stream_attached_logs_no_tty` and
+// `run_attached_service`'s `AttachOutcome::ServerExited` arm specifically —
+// the ROCMAI-541 code path, not the background-launch readiness wait
+// (covered by unit tests instead: a real HTTP readiness wait never completes
+// early against an engine that never binds a port, so driving that path here
+// would cost the full 45s timeout for no extra coverage).
+
+/// Engine the scripted-engine scenarios launch under. Lemonade because it
+/// manages its own runtime, so `serve_cmd.rs`'s "no active ROCm runtime
+/// configured" guard is skipped for it and reaching the scripted dispatch
+/// needs only the no-GPU pre-flight and the self-managed-install call
+/// bypassed — not a fake ROCm runtime too. Not the *only* engine that would
+/// do: `engine_manages_own_runtime` (`engine_install_env.rs`) answers true
+/// for `aim` as well. See `scripted_engine_death` in `serve_cmd.rs`.
+const SCRIPTED_ENGINE: &str = "lemonade";
+/// A short recipe name `resolve_lemonade_model_ref` resolves purely locally
+/// (no network, no GPU) — the same model `serve-18` already relies on this
+/// resolving on the no-GPU lane.
+const SCRIPTED_ENGINE_MODEL: &str = "Qwen3-0.6B-GGUF";
+
+/// A port nothing holds right now, asked of the OS rather than hardcoded.
+///
+/// These two scenarios used fixed 11483/11484, which a busy self-hosted lane
+/// can collide on — and a collision fails the serve for a reason that has
+/// nothing to do with what the scenario tests. The listener closes before this
+/// returns, so it is the same inherently racy bind-then-release every other
+/// port helper in this suite uses; the scenario's own serve claims the port
+/// immediately afterwards.
+fn scripted_engine_free_port() -> String {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("failed to bind a loopback port for the scripted serve")
+        .local_addr()
+        .expect("failed to read the bound loopback address")
+        .port()
+        .to_string()
+}
+
+fn scripted_engine_services_dir(world: &E2eWorld) -> PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path()
+        .join("data")
+        .join("services")
+}
+
+fn read_json_file(path: &std::path::Path) -> serde_json::Value {
+    let bytes = std::fs::read(path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("failed to parse {}: {error}", path.display()))
+}
+
+/// The scripted engine's service record and its paired engine-state file
+/// (named by the record's own `engine_state_path` field).
+///
+/// Reads the manifest by its known `service_id` (`<service_id>.json` — see
+/// `AppPaths::service_manifest_path`) rather than scanning the services dir
+/// for "the newest record" (ROCMAI-541): a concurrent recovery mechanism
+/// could otherwise make that ambiguous.
+fn scripted_engine_record_and_state_for(
+    world: &E2eWorld,
+    service_id: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    let manifest_path = world.app_paths().service_manifest_path(service_id);
+    let record = read_json_file(&manifest_path);
+    record_and_state_from(record)
+}
+
+fn record_and_state_from(record: serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+    let engine_state_path = record
+        .get("engine_state_path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("record has no engine_state_path: {record}"));
+    let engine_state = read_json_file(std::path::Path::new(engine_state_path));
+    (record, engine_state)
+}
+
+/// Extract the `service_id` the CLI printed for an attached managed launch
+/// (`println!("  service_id: {service_id}");` in `run_attached_service`) from
+/// its captured stdout (ROCMAI-541). Deterministic and tied to this exact
+/// invocation, unlike scanning the services dir afterward for "the newest
+/// record".
+fn parse_service_id_from_output(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix("service_id: ")
+            .map(str::to_owned)
+    })
+}
+
+/// Guard against a binary built without `rocm/e2e-test-hooks`: without that
+/// feature `ROCM_E2E_SCRIPTED_ENGINE` does not exist, so serving falls through
+/// to the ordinary no-GPU pre-flight refusal instead of reaching the scripted
+/// engine — the same failure mode (and the same guard shape)
+/// `assert_lemonade_preparation_retry_is_bounded` already checks for.
+fn assert_scripted_hook_was_reached(output: &str) {
+    assert!(
+        !output.contains("no usable AMD GPU detected"),
+        "serve stopped at the no-GPU pre-flight, so the binary under test was \
+         built without the `rocm/e2e-test-hooks` feature and never reached the \
+         scripted engine. E2E lanes that pre-build `rocm` and export \
+         ROCM_CLI_BINARY must pass `--features rocm/e2e-test-hooks`, matching \
+         what `cargo xtask e2e` builds for itself:\n{output}"
+    );
+}
+
+#[given("the scripted engine is armed to die shortly after startup")]
+async fn scripted_engine_armed_to_die(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("ROCM_E2E_SCRIPTED_ENGINE", "1".into()));
+    // Long enough to clear both platforms' early-startup liveness checks
+    // (~200ms) with margin; short enough that the scenario stays fast.
+    world
+        .command_env
+        .push(("ROCM_E2E_SCRIPTED_ENGINE_DEATH_MS", "1500".into()));
+}
+
+#[when("the user serves a model expecting the engine to crash after startup")]
+async fn user_serves_expecting_scripted_crash(world: &mut E2eWorld) {
+    let port = scripted_engine_free_port();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            SCRIPTED_ENGINE_MODEL,
+            "--engine",
+            SCRIPTED_ENGINE,
+            "--port",
+            &port,
+            "--verbose",
+        ],
+    );
+    // Captured from the CLI's own printed output (ROCMAI-541) — right here,
+    // before any `Then` step would otherwise need to re-derive it by scanning
+    // the services dir for "the newest record", which a concurrent recovery
+    // mechanism could make ambiguous.
+    world.scripted_service_id = parse_service_id_from_output(&stdout);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -4126,4 +5717,334 @@ async fn endpoint_key_is_owner_only(world: &mut E2eWorld) {
     }
     #[cfg(not(unix))]
     panic!("this step checks a Unix file mode; its scenario is tagged @requires-os:linux");
+}
+
+#[then("serving fails with a non-zero exit and names the crash")]
+async fn assert_scripted_crash_fails(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no serve rc recorded");
+    let output = serve_output(world);
+    assert_scripted_hook_was_reached(&output);
+    assert_ne!(rc, 0, "expected a non-zero exit, got 0:\n{output}");
+    assert!(
+        output.contains("exited unexpectedly"),
+        "expected the crash to be reported as an unexpected exit: {output}"
+    );
+    // That wrapper is not enough on its own. `managed_engine_exit_failure_detail`
+    // prints "exited unexpectedly" even when the log tail is EMPTY, so asserting
+    // only it would stay green in exactly the failure ROCMAI-541 is about: the
+    // engine's reason reaching neither the log nor the user. Pin the engine's
+    // OWN message in both places instead.
+    //
+    // What this does NOT pin, despite an earlier comment here claiming it: the
+    // Windows stdio attach. The in-child backstop
+    // (`record_engine_serve_http_failure`) appends the reason to this same log
+    // file directly, independent of stdout/stderr, so the assertion below stays
+    // green with the attach reverted — and on Linux the attach is not exercised
+    // at all. What it pins is that the reason reaches the log by *some* route,
+    // which is the user-visible guarantee; the attach itself is covered at the
+    // unit level by `a_detached_child_writes_both_streams_into_the_log`.
+    let service_id = world
+        .scripted_service_id
+        .clone()
+        .expect("no scripted service_id captured from the serve's own output");
+    let log = scripted_service_log(world, &service_id);
+    assert!(
+        log.contains(SCRIPTED_ENGINE_DEATH_REASON),
+        "the engine's own failure reason never reached the service log — the bug \
+         this scenario exists for. Log was:\n{log}"
+    );
+    assert!(
+        output.contains(SCRIPTED_ENGINE_DEATH_REASON),
+        "the engine's own failure reason never reached the user:\n{output}"
+    );
+}
+
+/// The scripted engine's own death message, which must survive from the
+/// detached child all the way to the service log and the user. Must match the
+/// `bail!` in `run_scripted_e2e_engine_serve_http`.
+const SCRIPTED_ENGINE_DEATH_REASON: &str = "scripted e2e engine death after startup";
+
+/// Read the service log the way `rocm logs` would: off the `log_path` the
+/// manifest records, rather than re-deriving it.
+fn scripted_service_log(world: &E2eWorld, service_id: &str) -> String {
+    let manifest_path = world.app_paths().service_manifest_path(service_id);
+    let record = read_json_file(&manifest_path);
+    let log_path = record
+        .get("log_path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("record has no log_path: {record}"));
+    match std::fs::read(log_path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) => panic!("failed to read service log {log_path}: {error}"),
+    }
+}
+
+#[then("the service record and its engine state both read failed")]
+async fn assert_scripted_crash_marks_failed(world: &mut E2eWorld) {
+    let service_id = world
+        .scripted_service_id
+        .clone()
+        .expect("no scripted service_id captured from the serve's own output");
+    let (record, engine_state) = scripted_engine_record_and_state_for(world, &service_id);
+    // These two halves pin DIFFERENT writers, and only the first is parent-side.
+    // The manifest is never touched by the engine child, so `failed` there can
+    // only have come from `run_attached_service`'s `ServerExited` branch and its
+    // `still_watching_this_supervisor` guard.
+    assert_eq!(record["status"], "failed", "manifest: {record}");
+    // The engine state file, by contrast, is stamped by
+    // `record_engine_serve_http_failure` inside the child itself, so this half
+    // would stay green even if the parent-side write were deleted. It is kept
+    // deliberately: that in-child backstop is part of the same fix (it covers
+    // engines that error without updating their own state file), and is worth
+    // pinning — just not as evidence for the parent-side path.
+    assert_eq!(
+        engine_state["status"], "failed",
+        "engine state: {engine_state}"
+    );
+}
+
+#[given("the scripted engine is armed to run until stopped")]
+async fn scripted_engine_armed_to_run(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("ROCM_E2E_SCRIPTED_ENGINE", "1".into()));
+}
+
+/// Kill `child` and collect its combined stdout+stderr, best-effort. Used to
+/// diagnose a hung wait before it falls through to a generic timeout panic
+/// (ROCMAI-541).
+fn kill_and_collect_combined_output(mut child: std::process::Child) -> String {
+    let _ = child.kill();
+    match child.wait_with_output() {
+        Ok(output) => format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(error) => format!("(failed to collect output after kill: {error})"),
+    }
+}
+
+#[when("the user attaches to the scripted serve in the background")]
+async fn user_attaches_scripted_serve_in_background(world: &mut E2eWorld) {
+    let port = scripted_engine_free_port();
+    let mut cmd = Command::new(crate::rocm_binary());
+    cmd.args([
+        "serve",
+        SCRIPTED_ENGINE_MODEL,
+        "--engine",
+        SCRIPTED_ENGINE,
+        "--port",
+        &port,
+        "--verbose",
+    ]);
+    world.isolate_cmd(&mut cmd);
+    for (key, value) in std::mem::take(&mut world.command_env) {
+        cmd.env(key, value);
+    }
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let child = cmd
+        .spawn()
+        .expect("failed to spawn the attached scripted serve");
+    world.recorded_process = Some(child);
+
+    // Wait for the service record to name a real, running engine pid — not
+    // merely for the file to exist. `spawn_managed_engine_child` writes the
+    // record twice: once before the child spawns (a placeholder with pid 0,
+    // which `terminate_recorded_service_pids` would silently skip), and again
+    // after, with the real pid and `status: "running"`. Stopping on the first
+    // write's strength would stop nothing and let the scripted engine run to
+    // its own safety ceiling instead.
+    let dir = scripted_engine_services_dir(world);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Captured here, the moment the record is first seen `running` (ROCMAI-541
+    // N5/N3) — not re-derived later by scanning the services dir for "the
+    // newest record", which a concurrent recovery mechanism could make
+    // ambiguous by the time `another shell stops that service` or the final
+    // `Then` step runs.
+    let found_service_id = loop {
+        let running_service_id = std::fs::read_dir(&dir).ok().and_then(|entries| {
+            entries.flatten().find_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    return None;
+                }
+                let value = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())?;
+                if value["status"] != "running" {
+                    return None;
+                }
+                value["service_id"].as_str().map(str::to_owned)
+            })
+        });
+        if let Some(service_id) = running_service_id {
+            break service_id;
+        }
+        if Instant::now() >= deadline {
+            // Diagnose before the generic timeout panic (ROCMAI-541): a
+            // binary under test built without the `rocm/e2e-test-hooks`
+            // feature never reaches the scripted engine at all, so this loop
+            // would otherwise just spin for the full 30s and panic with a
+            // message that gives no hint why. Kill the attached process and
+            // check its own output for that specific cause first.
+            let child = world
+                .recorded_process
+                .take()
+                .expect("scenario recorded no attached serve process");
+            let output = kill_and_collect_combined_output(child);
+            assert_scripted_hook_was_reached(&output);
+            panic!(
+                "the scripted engine's service record never reached `running` under {}:\n{output}",
+                dir.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    world.scripted_service_id = Some(found_service_id);
+}
+
+#[when("another shell stops that service while it is attached")]
+async fn another_shell_stops_scripted_service(world: &mut E2eWorld) {
+    // The id captured when `user_attaches_scripted_serve_in_background` first
+    // saw this exact record `running` (ROCMAI-541) — not re-derived here by
+    // scanning the services dir for "the newest record", which a concurrent
+    // recovery mechanism could make ambiguous.
+    let service_id = world
+        .scripted_service_id
+        .clone()
+        .expect("no scripted service_id captured while waiting for the attach to come up");
+    let stdout = crate::run_rocm_ok(world, &["services", "stop", &service_id, "--yes"]);
+    assert!(
+        stdout.contains("stopped"),
+        "the stop must report success:\n{stdout}"
+    );
+}
+
+#[then("the attached serve exits zero and reports a stop, not a crash")]
+async fn assert_attached_serve_reports_stop(world: &mut E2eWorld) {
+    let child = world
+        .recorded_process
+        .take()
+        .expect("scenario recorded no attached serve process");
+    let output = child
+        .wait_with_output()
+        .expect("failed to wait for the attached serve process");
+    let rc = output.status.code().unwrap_or(-1);
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_scripted_hook_was_reached(&combined);
+    assert_eq!(
+        rc, 0,
+        "an externally stopped attach must exit 0, got {rc}:\n{combined}"
+    );
+    assert!(
+        combined.contains("server process exited"),
+        "expected the benign-stop message: {combined}"
+    );
+    assert!(
+        !combined.contains("exited unexpectedly"),
+        "an intentional external stop must not be reported as a crash: {combined}"
+    );
+}
+
+#[then("the service record does not read failed")]
+async fn assert_scripted_stop_not_marked_failed(world: &mut E2eWorld) {
+    // Read by the id captured at attach time (ROCMAI-541), not by scanning
+    // for "the newest record" — see `another_shell_stops_scripted_service`.
+    let service_id = world
+        .scripted_service_id
+        .clone()
+        .expect("no scripted service_id captured while waiting for the attach to come up");
+    let (record, engine_state) = scripted_engine_record_and_state_for(world, &service_id);
+    assert_ne!(
+        record["status"], "failed",
+        "manifest wrongly marked failed: {record}"
+    );
+    assert_ne!(
+        engine_state["status"], "failed",
+        "engine state wrongly marked failed: {engine_state}"
+    );
+}
+
+// ── Device policies the command offers ─────────────────────────────
+
+#[when("the user serves a model under each device policy the command offers")]
+async fn user_serves_under_each_device_policy(world: &mut E2eWorld) {
+    let (help, _, _) = crate::run_rocm(world, &["serve", "--help"]);
+    let policies = e2e_cucumber::help_text::advertised_values(&help, "device");
+    // A harness guard, not the contract: `serve --help` has always advertised
+    // some device policy, so an empty list means this step could not read the
+    // shape it renders today, not that the command stopped offering any. It is
+    // its own failure so a help-format change cannot be mistaken for the command
+    // refusing a policy it advertises.
+    assert!(
+        !policies.is_empty(),
+        "could not read any device policy out of `--device`'s block in `serve --help`, in \
+         either an inline `[possible values: ...]` or a `Possible values:` list of `- name:` \
+         entries. This is a harness read failure, not a verdict on the command:\n{help}"
+    );
+    let (model, engine, _) = host_serve_target();
+    // One line per policy, so a failure names which one was refused. This runs
+    // only where there is no GPU, so no serve can actually start and each of
+    // these returns promptly.
+    let mut transcript = Vec::new();
+    for policy in &policies {
+        let (stdout, stderr, rc) = crate::run_rocm(
+            world,
+            &["serve", model, "--engine", engine, "--device", policy],
+        );
+        transcript.push(format!("{policy}\t{rc}\t{stdout}{stderr}"));
+    }
+    world.cli_outputs = Some(transcript);
+}
+
+#[then("no policy is refused for being that policy")]
+async fn assert_no_policy_refused(world: &mut E2eWorld) {
+    let transcript = world
+        .cli_outputs
+        .as_ref()
+        .expect("no serve attempts recorded");
+    // On this lane every policy is refused for the same host-level reason, that
+    // the machine has no GPU, and that refusal is not what this scenario is
+    // about. What it must not find is a refusal aimed at the POLICY: a command
+    // that offers a choice and then rejects the user for making it.
+    //
+    // Matched on the refusal wording rather than on "named the policy and
+    // failed", because the ordinary host-level refusal names the policy too
+    // (`device_policy: gpu_required; no active ROCm runtime is configured`), so a
+    // name-plus-nonzero-rc rule would call every run on this lane a rejection.
+    // Three wordings are recognised: the two `parse_device_policy` in
+    // `apps/rocm/src/gpu_policy.rs` uses to turn a policy down for being that
+    // policy ("CPU mode is not a fallback path", "unsupported device policy"),
+    // and clap's own, which is what a value that is advertised but not accepted
+    // as a value looks like. Matched lowercased, which is why the literals below
+    // differ in case from the source. If a product wording moves, this falls back
+    // to the clap branch alone, still a check but no longer the one described, so
+    // a miss here means the strings need re-sourcing, not that the command
+    // stopped refusing.
+    let rejected: Vec<&String> = transcript
+        .iter()
+        .filter(|line| {
+            let lower = line.to_lowercase();
+            lower.contains("cpu mode is not a fallback path")
+                || lower.contains("unsupported device policy")
+                || (lower.contains("invalid value") && lower.contains("--device"))
+        })
+        .collect();
+    assert!(
+        rejected.is_empty(),
+        "`serve --help` offers these device policies, but the command refuses one for being \
+         what it is:\n{}",
+        rejected
+            .iter()
+            .map(|line| format!("  {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }

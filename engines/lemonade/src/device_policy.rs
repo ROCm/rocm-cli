@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+use crate::ROCM_BACKEND_NAME;
 use anyhow::{Result, bail};
 use rocm_engine_protocol::{DevicePolicy, EngineDeviceAvailability, GpuSelection};
 use serde_json::Value;
@@ -134,14 +135,65 @@ pub(crate) const fn device_policy_name(policy: &DevicePolicy) -> &'static str {
     }
 }
 
-/// The device string reported once a model is loaded. Reflects the backend that
-/// actually ran (`rocm`, `vulkan`, …) and the pinned GPU ordinal when known,
-/// rather than a hardcoded value, so the report matches observed execution.
-pub(crate) fn reported_device(state: Option<&Value>, backend: &str) -> String {
-    match state.and_then(first_gpu_index_from_state) {
-        Some(index) => format!("{backend} gpu {index}"),
-        None => format!("{backend} gpu"),
+/// The backend word the `device:` row leads with for a recorded
+/// `backend_requested`.
+///
+/// The router route records the Lemonade backend word (`rocm`, `vulkan`); the
+/// direct route records the `bin/llamacpp/<dir>` its packaged llama-server runs
+/// from (`direct_llama.rs`), and for ROCm that is a build channel such as
+/// `rocm-stable` or `rocm-nightly`. A channel is a build directory inside the ROCm
+/// family, not a backend, so `rocm` and `rocm-<channel>` (ignoring case and
+/// surrounding whitespace) report as `rocm`. Every other word, Vulkan included,
+/// is reported as recorded; that is narrower than `non_rocm_backend_notice`,
+/// which treats any word starting `rocm` as ROCm, and no writer records a word
+/// the two would disagree on. Only the report folds: the state keeps the directory,
+/// which the e2e step `assert_simple_model_served_directly` reads to check the
+/// served directory belongs to the selected backend.
+fn reported_backend(backend: &str) -> &str {
+    let trimmed = backend.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == ROCM_BACKEND_NAME || lower.starts_with("rocm-") {
+        ROCM_BACKEND_NAME
+    } else {
+        trimmed
     }
+}
+
+/// The device string reported once a model is loaded: the backend this service
+/// was launched on (`rocm`, `vulkan`, …), the pinned GPU ordinal when known, and
+/// the GPU name recorded at launch.
+///
+/// Read back from the service's own recorded `backend_requested` rather than
+/// from a hardcoded value — so it follows the backend selection this launch
+/// actually made, including a ROCm-to-Vulkan fallback, folded to the backend word
+/// by [`reported_backend`]. It is this engine's
+/// account of what it asked llama.cpp for, not an independent measurement of
+/// which device executed, which is why the CLI's docs say the row *reports* a
+/// device rather than naming the one observed.
+///
+/// Formatted by [`rocm_engine_protocol::format_reported_device`] so all three
+/// engines render one shape; see that function for why the ordinal-less row
+/// drops the `gpu` noun rather than printing a bare `vulkan gpu`. The ordinal
+/// is read by [`rocm_engine_protocol::first_gpu_index_from_state`] for the same
+/// reason — `engines/vllm` reads the same `gpu_indices` key out of a state file
+/// of the same shape, and kept a byte-identical copy of that read until it
+/// moved next to the formatter.
+pub(crate) fn reported_device(state: Option<&Value>, backend: &str) -> String {
+    rocm_engine_protocol::format_reported_device(
+        reported_backend(backend),
+        state.and_then(rocm_engine_protocol::first_gpu_index_from_state),
+        state.and_then(gpu_name_from_state).as_deref(),
+    )
+}
+
+/// The GPU name recorded in service state at launch, if any.
+///
+/// Read back rather than re-probed: `healthcheck_service` runs on the
+/// `rocm services list` render path (see `fetch_service_devices`), where an
+/// extra host probe per service is latency the row is not worth, and the launch
+/// host is the one whose GPU actually ran the server.
+fn gpu_name_from_state(state: &Value) -> Option<String> {
+    crate::state::value_string(state, "gpu_name")
 }
 
 /// A one-line notice naming the backend actually serving when it is a GPU
@@ -174,16 +226,6 @@ pub(crate) fn announce_non_rocm_backend(backend: &str, log_path: Option<&Path>) 
         let _ = writeln!(log, "{notice}");
     }
     Some(notice)
-}
-
-/// The first pinned GPU ordinal recorded in service state, if any.
-fn first_gpu_index_from_state(state: &Value) -> Option<u32> {
-    state
-        .get("gpu_indices")
-        .and_then(Value::as_array)
-        .and_then(|indices| indices.first())
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
 }
 
 #[cfg(test)]
@@ -240,11 +282,54 @@ mod tests {
     }
 
     #[test]
-    fn reported_device_reflects_backend_and_pinned_ordinal() {
-        let state = json!({ "gpu_indices": [1] });
-        assert_eq!(reported_device(Some(&state), "vulkan"), "vulkan gpu 1");
+    fn reported_device_reflects_backend_pinned_ordinal_and_gpu_name() {
+        let state = json!({ "gpu_indices": [1], "gpu_name": "AMD Instinct MI300X" });
+        assert_eq!(
+            reported_device(Some(&state), "vulkan"),
+            "vulkan gpu 1 (AMD Instinct MI300X)"
+        );
         // Without a recorded ordinal the backend is still reported truthfully.
-        assert_eq!(reported_device(None, "rocm"), "rocm gpu");
+        assert_eq!(reported_device(None, "rocm"), "rocm");
+    }
+
+    #[test]
+    fn reported_device_names_the_backend_family_not_the_build_directory() {
+        // The direct route records the `bin/llamacpp/<dir>` its packaged
+        // llama-server runs from (`rocm-stable`, `rocm-nightly`) as
+        // `backend_requested`; the row is documented to carry the backend.
+        let state = json!({ "gpu_indices": [0], "gpu_name": "AMD Instinct MI300X" });
+        for recorded in [
+            "rocm",
+            "ROCM",
+            "rocm-stable",
+            "rocm-nightly",
+            "ROCm-Stable",
+            " rocm ",
+        ] {
+            assert_eq!(
+                reported_device(Some(&state), recorded),
+                "rocm gpu 0 (AMD Instinct MI300X)",
+                "recorded backend `{recorded}`"
+            );
+        }
+        assert_eq!(reported_device(None, "rocm-stable"), "rocm");
+        // Only the ROCm family folds: Vulkan and anything else keep their own word.
+        assert_eq!(reported_device(None, "vulkan"), "vulkan");
+        assert_eq!(reported_device(None, "rocmish"), "rocmish");
+    }
+
+    #[test]
+    fn reported_device_names_the_gpu_when_no_ordinal_was_pinned() {
+        let state = json!({ "gpu_indices": [], "gpu_name": "AMD Radeon(TM) Graphics" });
+        assert_eq!(
+            reported_device(Some(&state), "vulkan"),
+            "vulkan (AMD Radeon(TM) Graphics)"
+        );
+
+        // An older state file, written before `gpu_name` was recorded, still
+        // reports its backend rather than a dangling noun.
+        let legacy = json!({ "gpu_indices": [] });
+        assert_eq!(reported_device(Some(&legacy), "vulkan"), "vulkan");
     }
 
     #[test]

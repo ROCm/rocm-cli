@@ -15,8 +15,9 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # This scenario and comfyui-02/-03 below are hermetic and Windows-portable
   # (no `@requires-os:linux`), but nothing in required CI ran them on Windows
   # until the `windows-release` job of the required `windows-build-and-test` lane
-  # started selecting their ids explicitly via `E2E_ALSO_RUN_IDS` (see
-  # `docs/testing.md`'s "Install lifecycle" section) — before that, Windows
+  # started selecting their ids explicitly via `E2E_ALSO_RUN_IDS` (see the
+  # comment on that job's `Acceptance install lifecycle` step in `ci.yml`, and
+  # tests/e2e-cucumber/README.md to run it locally) — before that, Windows
   # coverage depended entirely on the optional, self-hosted
   # `e2e-selfhosted.yml` lane.
   @id:comfyui-uv-install-failure-names-log
@@ -135,14 +136,15 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # use and have no shell dependency of their own, so they now run on both
   # platforms too (#697).
   #
-  # rocm-cli's saved record of a ComfyUI it started is unreadable here. `stop`
-  # cannot read it either, so it must not block the reinstall; the reinstall
-  # says it could not tell.
+  # rocm-cli's saved record of a ComfyUI it started is unreadable here. It
+  # names no process, so `stop` cannot stop one either (it only sets the
+  # record aside, comfyui-20); the record must not block the reinstall, and
+  # the reinstall says it could not tell.
   @id:comfyui-reinstall-keeps-user-data
   Scenario: comfyui-05 - Reinstalling ComfyUI replaces its code and keeps the user's own files
     Given a ComfyUI install holding the user's models, workflows, images and custom nodes
     And a newer ComfyUI release is available to download
-    And rocm-cli's saved record of the ComfyUI it started cannot be read
+    And rocm-cli's saved record of the ComfyUI it started cannot be parsed
     When the user reinstalls ComfyUI
     Then the reinstall reports the user's folders as kept and they still hold the user's files
     And ComfyUI's code is the newer release
@@ -292,7 +294,12 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   #
   # The contract: after installing an optional app, the machine's ROCm runtime must
   # still be a ROCm runtime — its torch, torchvision and torchaudio versions are unchanged and
-  # no `nvidia-*` CUDA distributions appear in it. Since #298 the install exits 0,
+  # no `nvidia-*` CUDA distribution is ADDED to it. The runtime may already carry
+  # `nvidia-*` wheels before the install (the gfx942/gfx950 lanes hold 15, issue
+  # #1154), so the scenario records that baseline and compares against it instead of
+  # requiring none. The consequence is a gap on such a runtime: a CUDA torch whose
+  # `nvidia-*` dependencies are names the baseline already has adds none, so there the
+  # exact torch-stack version comparison is the check that catches it. Since #298 the install exits 0,
   # so the scenario also requires that. It is also the step that catches a revert
   # of #298 (the post-install GPU probe then bails and the install exits non-zero),
   # so do not relax it as a mere premise: a bail-out (no runtime, download failure)
@@ -324,10 +331,16 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # tracks lifting that gate. Separately, if Windows is ever admitted, note the
   # `nvidia-*` check has no teeth there (PyPI's Windows torch wheels are CPU
   # builds).
+  #
+  # Never select it with `-n`/`--name` or the self-hosted dispatch's
+  # `name_filter`: either bypasses every gate above, so on WSL2, Windows or a
+  # host with no GPU it would still run the real install. Run it through the
+  # nightly opt-in (`E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e`) on a bare-metal
+  # Linux AMD GPU host.
   @id:comfyui-install-preserves-the-rocm-runtime @requires-gpu @nightly @requires-os:linux @requires-bare-metal
   Scenario: comfyui-14 - Installing ComfyUI does not replace the ROCm runtime with a CUDA one
     Given a machine with a managed ROCm runtime
-    And the runtime has torch and no CUDA packages
+    And the runtime has torch
     When the user installs ComfyUI without choosing a runtime
     Then the ComfyUI install succeeds
     And ComfyUI's dependencies were installed into the runtime
@@ -416,3 +429,70 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
     When the user previews a ComfyUI install without choosing a runtime
     Then the preview selects the registered runtime
     And the runtime registry holds only the registered runtime
+
+  # A truncated or empty record of the ComfyUI rocm-cli started used to make
+  # `status`, `logs` and `stop` fail outright, and nothing the CLI offered
+  # cleared it. `status` and the plain-words status answer now say the running
+  # state is unknown and name `rocm comfyui stop` as the next step, and `logs`
+  # still shows the run log `start` wrote beside the install's `source` folder
+  # under the runtime, which it used to miss once the record could not be
+  # parsed. The scenario runs that step as `status` printed it and proves what
+  # it promises: with nothing answering on ComfyUI's default address the record
+  # is moved aside to `running.json.unreadable`, no process is stopped (the
+  # record names none), and `status` afterwards no longer reports it. The
+  # default address is pointed at a free port so a ComfyUI the host runs
+  # itself cannot change the outcome. Unit tests pin the rest:
+  # `comfyui/process.rs` (stop over an empty record, a record that cannot be
+  # moved aside, and that no process is stopped) and `comfyui.rs` (status and
+  # the chat answer over an empty record, a read error that is not a parse
+  # error, and the atomic writes that stop `start` leaving a record cut short).
+  @id:comfyui-unreadable-run-record-keeps-status-logs-and-stop-working
+  Scenario: comfyui-20 - ComfyUI status, logs and stop keep working when rocm-cli's record of the ComfyUI it started cannot be parsed
+    Given ComfyUI is installed into a ROCm runtime rocm-cli manages
+    And a run log saved when rocm-cli started that ComfyUI
+    And rocm-cli's saved record of the ComfyUI it started cannot be parsed
+    And nothing answers on ComfyUI's default address
+    When the user checks ComfyUI status
+    Then status says it cannot tell whether the ComfyUI rocm-cli started is running
+    When the user asks in plain words for ComfyUI's status
+    Then the answer says it cannot tell whether ComfyUI is running and does not advise starting it
+    When the user reads the ComfyUI logs
+    Then the logs show that run log
+    When the user runs the stop that status advised
+    Then stop says it stopped nothing and set the unreadable record aside
+    And ComfyUI status no longer reports an unreadable record
+
+  # With something answering on ComfyUI's default address, rocm-cli cannot
+  # tell whether that is the ComfyUI its unreadable record was about, so
+  # `stop` keeps the record, says only that address was checked, and exits
+  # non-zero, telling the user to stop what answers there first or, if it is
+  # not that ComfyUI, to move the record aside by hand. The scenario takes the
+  # first way and proves the same stop then goes through; the unit test
+  # `stop_over_an_unreadable_record_keeps_it_while_something_answers` in
+  # `comfyui/process.rs` proves the second.
+  @id:comfyui-unreadable-run-record-kept-while-something-answers
+  Scenario: comfyui-21 - ComfyUI stop keeps an unreadable record while something answers on ComfyUI's default address
+    Given rocm-cli's saved record of the ComfyUI it started cannot be parsed
+    And something answers on ComfyUI's default address
+    When the user checks ComfyUI status
+    Then status says something answers there and advises stopping it before running stop again
+    When the user asks the assistant about ComfyUI while no assistant model is running
+    Then the assistant's summary says it cannot tell whether ComfyUI is running and why
+    When the user stops ComfyUI while its record cannot be parsed
+    Then stop fails, keeps the record and says to stop what answers there first
+    Given what answered on ComfyUI's default address has stopped
+    When the user stops ComfyUI while its record cannot be parsed
+    Then stop says it stopped nothing and set the unreadable record aside
+    And ComfyUI status no longer reports an unreadable record
+
+  # A ComfyUI that answers on the default address but that rocm-cli has no
+  # record of starting is running. Asked in chat with no assistant model
+  # running, rocm-cli answers from its own read-only `comfyui status` call and
+  # prints a deterministic "ROCm CLI summary"; that summary must say running,
+  # as the plain-words status answer does, not "not running". No model is
+  # involved: the chat falls back to the read-only tools.
+  @id:comfyui-assistant-summary-running-outside-rocm-cli
+  Scenario: comfyui-22 - The assistant's summary calls a ComfyUI rocm-cli did not start running
+    Given something answers on ComfyUI's default address
+    When the user asks the assistant about ComfyUI while no assistant model is running
+    Then the assistant's summary says ComfyUI is running but was not started by rocm-cli

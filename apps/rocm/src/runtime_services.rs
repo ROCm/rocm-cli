@@ -22,6 +22,7 @@
 use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
+use rocm_core::recovery_hint::with_try;
 use rocm_core::{AppPaths, ManagedServiceRecord};
 
 use crate::engine_install_env::{engine_manages_own_runtime, runtime_manifest_for_selector};
@@ -337,9 +338,10 @@ pub(crate) fn ensure_service_restart_approved(
     command: &str,
 ) -> Result<()> {
     if restart_services && !yes {
-        bail!(
-            "restarting running local servers requires --yes.\n\nTry: rocm runtimes {command} --restart-services --yes"
-        );
+        bail!(with_try(
+            "restarting running local servers requires --yes.",
+            &format!("rocm runtimes {command} --restart-services --yes")
+        ));
     }
     Ok(())
 }
@@ -398,9 +400,9 @@ pub(crate) fn restart_stale_runtime_services(
 /// The service's record if it is still running, having failed to restart.
 ///
 /// A failed restart does NOT imply a stopped server:
-/// `restart_internal_managed_service` refuses a public bind with no endpoint key
-/// before it stops anything, and `restart_service_onto_runtime` can fail earlier
-/// still while rewriting the record. `load_managed_service` refreshes the record
+/// `restart_internal_managed_service` refuses a service that needs an endpoint
+/// key and has none before it stops anything, and `restart_service_onto_runtime`
+/// can fail earlier still while rewriting the record. `load_managed_service` refreshes the record
 /// against the real processes, so this is read from the world rather than
 /// inferred from how far the code got. A record that cannot be read back
 /// returns `None` here, and the report is a bi-state rather than a tri-state:

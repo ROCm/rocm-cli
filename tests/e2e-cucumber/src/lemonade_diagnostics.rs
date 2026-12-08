@@ -9,6 +9,17 @@
 //! pins, candidate paths, fingerprints) is collected while the failed service is
 //! still in the state being diagnosed, and the `llama-server` probes, which
 //! execute a backend binary, run after it has been stopped.
+//!
+//! Read the report as evidence, not identity: a candidate or a configured pin
+//! does not prove which binary the router launched, and the probes inherit the
+//! harness environment rather than the engine's managed library paths, so a
+//! probe's loader error alone does not say why the serve failed. No lane has
+//! shown whether a probe initialises a GPU backend, which is why the probes stay
+//! on the far side of the stop. The `kill/reap failed` branch of a timed-out
+//! probe is untested: it needs an OS that refuses to kill a child it just
+//! started. The evidence was added for the Strix Halo Ubuntu investigation of
+//! ROCMAI-898 (issue #897); `cargo test -p e2e-cucumber --lib lemonade` runs
+//! these tests without a GPU.
 
 use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
@@ -712,7 +723,11 @@ fn fingerprint_with_limit(server: &Path, deadline: Instant, limit: u64) -> std::
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut hex = String::new();
+    for byte in &hasher.finalize() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
 }
 
 #[derive(Default)]

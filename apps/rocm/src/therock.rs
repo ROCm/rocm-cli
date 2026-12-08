@@ -43,7 +43,7 @@ pub(crate) use self::probe::{
 use self::process::{extract_tarball_and_discard_archive, progress_line, run_uv_progress_command};
 pub(crate) use self::python::NEXT_MANAGED_PYTHON_VERSION;
 use self::python::{
-    ensure_uv_venv, managed_python_version, python_for_install, python_requirement,
+    ensure_marked_uv_venv, managed_python_version, python_for_install, python_requirement,
     python_requirement_for_version,
 };
 use self::resolve::{
@@ -85,6 +85,7 @@ use crate::runtime_registry::{
 #[cfg(test)]
 use crate::shell_quote::shell_quote;
 use anyhow::{Context, Result, bail};
+use rocm_core::crypto::hex_lower;
 use rocm_core::{
     AppPaths, detect_host_gpu_diagnostics, detect_legacy_rocm_summary, ensure_uv_binary,
     interactive_terminal, runtime_is_windows, runtime_python_executable_in_env, unix_time_millis,
@@ -639,7 +640,7 @@ fn install_wheel_runtime(
         "Creating Python environment at {}.",
         install_root.display()
     ));
-    ensure_uv_venv(paths, &uv, &python_launcher.executable, &install_root)?;
+    ensure_marked_uv_venv(paths, &uv, &python_launcher.executable, &install_root)?;
     let env_python = venv_python_path(&install_root);
     // `ensure_uv_venv` recreates an environment built for another interpreter, and
     // the recreated one holds no torch. Asked again, so that case installs the
@@ -998,9 +999,7 @@ fn install_tarball_runtime(
         }
     }
 
-    fs::create_dir_all(paths.cache_dir.join("therock"))?;
-    fs::create_dir_all(&install_root)?;
-    ensure_tarball_install_target_is_clean(&install_root)?;
+    prepare_tarball_install_root(paths, &install_root)?;
 
     if let Some(warning) = preflight_tarball_space(&artifact.url, &cache_path, &install_root)? {
         let _ = writeln!(output, "  {warning}");
@@ -1083,7 +1082,7 @@ fn wheel_runtime_key(
         hasher.update([0]);
         hasher.update(target.as_bytes());
     }
-    let fingerprint = format!("{:x}", hasher.finalize());
+    let fingerprint = hex_lower(&hasher.finalize());
     slugify(&format!(
         "{}-wheel-multi-arch-{version}-{}",
         channel.as_str(),
@@ -1149,6 +1148,16 @@ fn resolved_install_root(
     rocm_core::resolve_path_through_symlinks(&requested)
 }
 
+/// The folders a tarball install writes to before it downloads: the TheRock
+/// download cache, and `install_root`, marked as ROCm CLI's own when this is
+/// what creates it (so `rocm uninstall` may remove it later) and refused when
+/// it already holds something.
+fn prepare_tarball_install_root(paths: &AppPaths, install_root: &Path) -> Result<()> {
+    fs::create_dir_all(paths.cache_dir.join("therock"))?;
+    rocm_core::create_marked_root(install_root)?;
+    ensure_tarball_install_target_is_clean(install_root)
+}
+
 /// Refuses to extract a tarball into a root that already holds a payload.
 ///
 /// "Holds a payload" is [`rocm_core::install_root_has_payload`]: dot-entries (the
@@ -1179,8 +1188,6 @@ fn slugify(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    use super::test_support::workspace_test_artifact_dir;
     use super::test_support::{test_paths, test_runtime_manifest};
     use super::*;
 
@@ -1188,6 +1195,11 @@ mod tests {
     /// WSL, and touches nothing otherwise. Driven with the gate supplied, so both
     /// branches run on every Unix host; the real gate is tested in
     /// `runtime_rocdxg::tests` through a simulated host root (hooks lane).
+    ///
+    /// Known gaps: no test fails when the `report_runtime_librocdxg_link` call
+    /// in `install_wheel_runtime` is deleted (only the compiler's `dead_code`
+    /// lint notices), and a different directory list passed to the core entry
+    /// from inside the wrapper is caught by nothing.
     #[cfg(unix)]
     #[test]
     fn the_install_report_links_only_the_probes_library_directories_when_wsl() {
@@ -1731,10 +1743,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn install_sdk_rejects_tarball_on_windows_before_resolution() {
-        let root = workspace_test_artifact_dir().join(format!(
-            "rocm-cli-therock-test-{}",
-            crate::test_support::unique_suffix()
-        ));
+        let root = crate::test_support::TestRoot::new("rocm-cli-therock-test");
         let paths = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -1867,6 +1876,34 @@ mod tests {
         assert_eq!(
             warning,
             "ROCm 7.14.0 is the newest version in this repository but has no installable PyTorch wheels for this Python and platform; installing ROCm 7.13.0 instead"
+        );
+    }
+
+    /// A tarball install marks the install folder as ROCm CLI's own when it
+    /// creates it, so `rocm uninstall` may remove it later, and leaves an
+    /// existing empty folder unmarked.
+    #[test]
+    fn a_tarball_install_marks_the_install_folder_it_creates_and_not_an_existing_one() {
+        let base = tempfile::tempdir().expect("scratch dir");
+        let paths = AppPaths {
+            config_dir: base.path().join("config"),
+            data_dir: base.path().join("data"),
+            cache_dir: base.path().join("cache"),
+        };
+        let fresh = base.path().join("new-prefix");
+        prepare_tarball_install_root(&paths, &fresh).expect("a new folder is prepared");
+        assert!(
+            fresh.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file(),
+            "the install folder it created is not marked"
+        );
+        assert!(paths.cache_dir.join("therock").is_dir());
+
+        let existing = base.path().join("existing-prefix");
+        fs::create_dir_all(&existing).unwrap();
+        prepare_tarball_install_root(&paths, &existing).expect("an empty folder is clean");
+        assert!(
+            !existing.join(rocm_core::ROCM_CLI_ROOT_MARKER).exists(),
+            "an existing install folder was marked"
         );
     }
 

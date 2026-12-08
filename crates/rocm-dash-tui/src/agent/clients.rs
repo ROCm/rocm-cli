@@ -338,6 +338,9 @@ where
 pub struct RigAgentClient<H = reqwest::Client> {
     client: rig::providers::openai::CompletionsClient<H>,
     model: String,
+    /// Carried from the config: `model` is sent either way, but the Chat tab
+    /// captions a stand-in differently from an id something actually named.
+    model_is_placeholder: bool,
     preamble: String,
     /// Optional sampling controls (temperature/top_p/max_tokens).
     params: InferenceParams,
@@ -384,6 +387,7 @@ impl RigAgentClient<reqwest::Client> {
         Ok(Self {
             client,
             model: cfg.model,
+            model_is_placeholder: !cfg.model_named,
             preamble: DEFAULT_PREAMBLE.to_string(),
             params,
             executor,
@@ -411,6 +415,14 @@ impl<H> AgentClient for RigAgentClient<H>
 where
     H: rig::http_client::HttpClientExt + Clone + Default + std::fmt::Debug + Send + Sync + 'static,
 {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn model_is_placeholder(&self) -> bool {
+        self.model_is_placeholder
+    }
+
     async fn complete(
         &self,
         history: &[ChatTurn],
@@ -625,6 +637,15 @@ impl<H> AgentClient for ChatGptAgentClient<H>
 where
     H: rig::http_client::HttpClientExt + Clone + Default + std::fmt::Debug + Send + Sync + 'static,
 {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn model_is_placeholder(&self) -> bool {
+        // This backend resolves its provider's real default; never a stand-in.
+        false
+    }
+
     async fn complete(
         &self,
         history: &[ChatTurn],
@@ -757,6 +778,15 @@ impl<H> AgentClient for AnthropicAgentClient<H>
 where
     H: rig::http_client::HttpClientExt + Clone + Default + std::fmt::Debug + Send + Sync + 'static,
 {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn model_is_placeholder(&self) -> bool {
+        // This backend resolves its provider's real default; never a stand-in.
+        false
+    }
+
     async fn complete(
         &self,
         history: &[ChatTurn],
@@ -803,7 +833,13 @@ pub struct MockAgentClient {
     fail: bool,
     cited: Vec<String>,
     approval: Option<MockApprovalTrigger>,
+    /// Reported by [`AgentClient::model`]; `None` falls back to
+    /// [`MOCK_MODEL`]. `Option` so `failing()` can stay a `const fn`.
+    model: Option<String>,
 }
+
+/// Model id the offline mock reports when none was set.
+const MOCK_MODEL: &str = "mock";
 
 impl MockAgentClient {
     /// A mock that returns a fixed canned reply.
@@ -813,6 +849,17 @@ impl MockAgentClient {
             fail: false,
             cited: Vec::new(),
             approval: None,
+            model: None,
+        }
+    }
+
+    /// Report `model` instead of the default, so a test can tell two mock
+    /// backends apart by the name the UI would show for each.
+    #[must_use]
+    pub fn with_model(self, model: impl Into<String>) -> Self {
+        Self {
+            model: Some(model.into()),
+            ..self
         }
     }
 
@@ -824,6 +871,7 @@ impl MockAgentClient {
             fail: false,
             cited: vec![tool_name.into()],
             approval: None,
+            model: None,
         }
     }
 
@@ -855,12 +903,21 @@ impl MockAgentClient {
             fail: true,
             cited: Vec::new(),
             approval: None,
+            model: None,
         }
     }
 }
 
 #[async_trait]
 impl AgentClient for MockAgentClient {
+    fn model(&self) -> &str {
+        self.model.as_deref().unwrap_or(MOCK_MODEL)
+    }
+
+    fn model_is_placeholder(&self) -> bool {
+        false
+    }
+
     async fn complete(
         &self,
         history: &[ChatTurn],
@@ -1057,6 +1114,13 @@ mod tests {
         read_calls: Arc<Mutex<Vec<String>>>,
     }
     impl crate::tool_exec::RocmToolExecutor for RecordingExec {
+        fn execute_model_call(
+            &self,
+            name: &str,
+            args: &serde_json::Value,
+        ) -> crate::tool_exec::RocmToolOutcome {
+            self.execute(name, args)
+        }
         fn execute(&self, name: &str, args: &Value) -> crate::tool_exec::RocmToolOutcome {
             if name == "watcher_disable" {
                 crate::tool_exec::RocmToolOutcome::ApprovalRequired(
@@ -1197,6 +1261,7 @@ mod tests {
         let cfg = LlmConfig {
             base_url: "http://127.0.0.1:8000/v1".to_string(),
             model: "local-model".to_string(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
@@ -1222,6 +1287,7 @@ mod tests {
         let cfg = LlmConfig {
             base_url: "http://127.0.0.1:8000/v1".to_string(),
             model: "local-model".to_string(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
@@ -1262,6 +1328,7 @@ mod tests {
             LlmConfig {
                 base_url: String::new(),
                 model: String::new(),
+                model_named: true,
                 api_key: Some("dummy".to_string()),
                 auth_header: None,
             },
@@ -1572,6 +1639,7 @@ mod tests {
         let cfg = LlmConfig {
             base_url: "http://127.0.0.1:8000/v1".to_string(),
             model: "local-model".to_string(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
@@ -1604,6 +1672,7 @@ mod tests {
         let cfg = LlmConfig {
             base_url,
             model,
+            model_named: true,
             api_key: Some(key),
             auth_header,
         };
@@ -1765,6 +1834,114 @@ mod tests {
         );
     }
 
+    /// Each backend reports the id it will actually put on the wire. The TUI
+    /// titles the chat with this, so a getter reading the wrong field names a
+    /// model nobody is talking to.
+    #[test]
+    fn every_backend_reports_the_model_it_sends() {
+        let rig = RigAgentClient::new(
+            LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".to_string(),
+                model: "Qwen3-Coder-30B".to_string(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            },
+            InferenceParams::default(),
+            None,
+            None,
+        )
+        .expect("build rig client");
+        assert_eq!(AgentClient::model(&rig), "Qwen3-Coder-30B");
+        assert!(
+            !AgentClient::model_is_placeholder(&rig),
+            "a named config yields a named model"
+        );
+
+        // The Anthropic backend resolves its own default from an empty model,
+        // which is the case no other layer can report.
+        let anthropic = AnthropicAgentClient::new(
+            LlmConfig {
+                base_url: String::new(),
+                model: String::new(),
+                model_named: true,
+                api_key: Some("dummy".to_string()),
+                auth_header: None,
+            },
+            InferenceParams::default(),
+            None,
+            None,
+        )
+        .expect("build anthropic client");
+        assert_eq!(
+            AgentClient::model(&anthropic),
+            rig::providers::anthropic::completion::CLAUDE_SONNET_4_6
+        );
+        assert!(
+            !AgentClient::model_is_placeholder(&anthropic),
+            "the provider's own default is a real id, not a stand-in"
+        );
+
+        let named = AnthropicAgentClient::new(
+            LlmConfig {
+                base_url: String::new(),
+                model: "claude-opus-4-7".to_string(),
+                model_named: true,
+                api_key: Some("dummy".to_string()),
+                auth_header: None,
+            },
+            InferenceParams::default(),
+            None,
+            None,
+        )
+        .expect("build anthropic client");
+        assert_eq!(AgentClient::model(&named), "claude-opus-4-7");
+
+        let unnamed = RigAgentClient::new(
+            LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".to_string(),
+                model: crate::llm::DEFAULT_CHAT_MODEL.to_string(),
+                model_named: false,
+                api_key: None,
+                auth_header: None,
+            },
+            InferenceParams::default(),
+            None,
+            None,
+        )
+        .expect("build rig client");
+        assert!(
+            AgentClient::model_is_placeholder(&unnamed),
+            "an unnamed config yields the stand-in"
+        );
+
+        let token_dir = fresh_token_dir("reports-model");
+        let _cleanup = TokenDirGuard(token_dir.clone());
+        let oauth = ChatGptAgentClient::new_in(
+            token_dir,
+            None,
+            InferenceParams::default(),
+            |_url, _code| {},
+            None,
+            None,
+        )
+        .expect("build chatgpt oauth client");
+        assert_eq!(
+            AgentClient::model(&oauth),
+            rig::providers::chatgpt::GPT_5_3_CODEX
+        );
+        assert!(!AgentClient::model_is_placeholder(&oauth));
+
+        assert_eq!(AgentClient::model(&MockAgentClient::new("r")), "mock");
+        assert!(!AgentClient::model_is_placeholder(&MockAgentClient::new(
+            "r"
+        )));
+        assert_eq!(
+            AgentClient::model(&MockAgentClient::new("r").with_model("m-1")),
+            "m-1"
+        );
+    }
+
     #[test]
     fn anthropic_backend_constructs_and_is_agentclient() {
         // Offline construction with a dummy key (no network until complete()).
@@ -1773,6 +1950,7 @@ mod tests {
             LlmConfig {
                 base_url: String::new(),
                 model: String::new(),
+                model_named: true,
                 api_key: Some("dummy".to_string()),
                 auth_header: None,
             },
@@ -1798,6 +1976,7 @@ mod tests {
             LlmConfig {
                 base_url: String::new(),
                 model: String::new(),
+                model_named: true,
                 api_key: None,
                 auth_header: None,
             },
@@ -1820,6 +1999,7 @@ mod tests {
             LlmConfig {
                 base_url: String::new(),
                 model: "claude-opus-4-7".to_string(),
+                model_named: true,
                 api_key: Some("dummy".to_string()),
                 auth_header: None,
             },
@@ -2436,6 +2616,7 @@ mod tests {
         let client = RigAgentClient {
             client: rig_client,
             model: model.to_string(),
+            model_is_placeholder: false,
             preamble: TEST_PREAMBLE.to_string(),
             params,
             executor: None,
@@ -2736,6 +2917,7 @@ mod tests {
         let client = RigAgentClient {
             client: rig_client,
             model: "test-model".to_string(),
+            model_is_placeholder: false,
             preamble: TEST_PREAMBLE.to_string(),
             params: InferenceParams::default(),
             executor: Some(exec),
@@ -3283,6 +3465,7 @@ mod tests {
             LlmConfig {
                 base_url: String::new(),
                 model: String::new(),
+                model_named: true,
                 api_key: Some(key),
                 auth_header: None,
             },

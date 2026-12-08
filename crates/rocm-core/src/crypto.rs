@@ -6,8 +6,48 @@
 //!
 //! Generic — not model-catalog-specific; the model-recipe-index signed-catalog
 //! verification built on top of these primitives lives elsewhere in the crate.
+//!
+//! Also home to the lowercase-hex SHA-256 helpers the rest of the workspace
+//! formats digests with: the `sha2` 0.11 digest output has no `LowerHex`
+//! implementation, so `format!("{:x}", hasher.finalize())` does not compile.
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
+
+/// Lowercase hex encoding of `bytes`, two characters per byte.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// SHA-256 of `data` as 64 lowercase hex characters, the form `sha256sum` prints.
+pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
+    hex_lower(&Sha256::digest(data.as_ref()))
+}
+
+/// Feed `reader` to `hasher` until EOF and return the byte count.
+///
+/// Retries an interrupted read. Stands in for `io::copy` into the hasher, which
+/// stopped compiling when `Sha256` stopped implementing `io::Write` in `sha2` 0.11.
+pub fn hash_reader(reader: &mut impl std::io::Read, hasher: &mut Sha256) -> std::io::Result<u64> {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+                total = total.saturating_add(read as u64);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 /// Normalize a PEM document the way the OpenSSL CLI tolerated input, so keys
 /// produced or copied through other tooling still parse with the strict RFC 7468
@@ -42,13 +82,12 @@ pub fn verify_rsa_pkcs1_sha256_signature(
     signature: &[u8],
     label: &str,
 ) -> Result<()> {
-    use rsa::RsaPublicKey;
+    use rsa::PublicKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::pkcs8::DecodePublicKey;
     use rsa::signature::Verifier;
-    use sha2::Sha256;
 
-    let public_key = RsaPublicKey::from_public_key_pem(&normalize_pem(public_key_pem))
+    let public_key = PublicKey::from_public_key_pem(&normalize_pem(public_key_pem))
         .with_context(|| format!("{label} public key is not a valid RSA public key"))?;
     let signature = Signature::try_from(signature)
         .with_context(|| format!("{label} signature is malformed"))?;
@@ -65,13 +104,12 @@ pub fn verify_rsa_pkcs1_sha256_signature(
 /// byte-identical to `openssl dgst -sha256 -sign`, so artifacts signed here verify
 /// with either implementation.
 pub fn sign_rsa_pkcs1_sha256_signature(private_key_pem: &str, payload: &[u8]) -> Result<Vec<u8>> {
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use rsa::pkcs1v15::SigningKey;
     use rsa::pkcs8::DecodePrivateKey;
     use rsa::signature::{SignatureEncoding, Signer};
-    use sha2::Sha256;
 
-    let private_key = RsaPrivateKey::from_pkcs8_pem(&normalize_pem(private_key_pem))
+    let private_key = PrivateKey::from_pkcs8_pem(&normalize_pem(private_key_pem))
         .context("signing private key is not a valid PKCS#8 RSA private key")?;
     let signature = SigningKey::<Sha256>::new(private_key)
         .try_sign(payload)
@@ -83,23 +121,21 @@ pub fn sign_rsa_pkcs1_sha256_signature(private_key_pem: &str, payload: &[u8]) ->
 /// `(PKCS#8 private-key PEM, SubjectPublicKeyInfo public-key PEM)` — the same
 /// formats `openssl genpkey` / `openssl rsa -pubout` produce.
 pub fn generate_rsa_signing_keypair() -> Result<(String, String)> {
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
 
-    // `rsa` 0.9 is built against `rand_core` 0.6, while the workspace `rand` is
-    // on a newer `rand_core` — the two trait sets are not interchangeable, so an
-    // rng from `rand::rng()` does not satisfy `RsaPrivateKey::new`. Use the
-    // `rand_core` that `rsa` itself re-exports, which keeps the versions matched
-    // no matter which one `rand` moves to. `OsRng` draws straight from the
-    // operating system CSPRNG.
-    let mut rng = rsa::rand_core::OsRng;
+    // `SysRng` draws straight from the operating system CSPRNG. It is the
+    // workspace `rand`'s generator, and `PrivateKey::new` accepts it because
+    // `rsa` 0.10 and `rand` 0.10 share `rand_core` 0.10; a `rand` major that moved
+    // `rand_core` again would stop compiling here rather than mismatch silently.
+    let mut rng = rand::rngs::SysRng;
     let private_key =
-        RsaPrivateKey::new(&mut rng, 2048).context("failed to generate RSA signing key")?;
+        PrivateKey::new(&mut rng, 2048).context("failed to generate RSA signing key")?;
     let private_pem = private_key
         .to_pkcs8_pem(LineEnding::LF)
         .context("failed to encode private key")?
         .to_string();
-    let public_pem = rsa::RsaPublicKey::from(&private_key)
+    let public_pem = rsa::PublicKey::from(&private_key)
         .to_public_key_pem(LineEnding::LF)
         .context("failed to encode public key")?;
     Ok((private_pem, public_pem))
@@ -252,5 +288,73 @@ mod tests {
         assert!(error.contains("metadata signature verification failed"));
         std::fs::remove_dir_all(&root).ok();
         Ok(())
+    }
+
+    #[test]
+    fn hex_lower_pads_and_lowercases() {
+        assert_eq!(hex_lower(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
+        assert_eq!(hex_lower(&[]), "");
+    }
+
+    /// A reader that fails once with `Interrupted` before every successful read,
+    /// the way a signal-interrupted `read(2)` does, and hands out `chunk` bytes at
+    /// a time.
+    struct InterruptedThenChunked<'a> {
+        data: &'a [u8],
+        chunk: usize,
+        interrupt_next: bool,
+    }
+
+    impl std::io::Read for InterruptedThenChunked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.interrupt_next = !self.interrupt_next;
+            if !self.interrupt_next {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let take = self.chunk.min(self.data.len()).min(buf.len());
+            buf[..take].copy_from_slice(&self.data[..take]);
+            self.data = &self.data[take..];
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn hash_reader_digests_and_counts_every_byte_across_short_and_interrupted_reads() {
+        // Longer than the helper's 64 KiB buffer, so one `read` cannot take it all.
+        let data: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
+        let mut reader = InterruptedThenChunked {
+            data: &data,
+            chunk: 7_919,
+            interrupt_next: true,
+        };
+        let mut hasher = Sha256::new();
+        let counted = hash_reader(&mut reader, &mut hasher).expect("hash");
+        assert_eq!(counted, data.len() as u64);
+        assert_eq!(hex_lower(&hasher.finalize()), sha256_hex(&data));
+    }
+
+    #[test]
+    fn hash_reader_returns_a_real_read_error_instead_of_a_partial_count() {
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        let error = hash_reader(&mut Broken, &mut Sha256::new()).expect_err("must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn sha256_hex_matches_the_published_vectors() {
+        // FIPS 180-4 test vectors: the empty message and "abc".
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

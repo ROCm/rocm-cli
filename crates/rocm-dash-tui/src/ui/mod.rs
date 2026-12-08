@@ -193,7 +193,21 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
         panel::grey_overlay(f);
         // `true`: the dashboard's own `s` key (`quit_confirm_open_services_key`
         // in `event_loop`) can act on the hint this renders.
-        approval::draw_approval(f, body, &quit_confirm_request(state, true), choice, &theme);
+        // Scrolled, not plain: on a short screen the body outgrows even the
+        // rows `draw_approval_scrolled` now claims for it, and the line it
+        // would otherwise cut is the command that stops the model
+        // (ROCMAI-1050). The offset is written back so a stale one cannot
+        // blank the body on the next frame.
+        state
+            .quit_confirm_max_scroll
+            .set(approval::draw_approval_scrolled(
+                f,
+                body,
+                &quit_confirm_request(state, true),
+                choice,
+                state.quit_confirm_scroll,
+                &theme,
+            ));
     }
 }
 
@@ -271,7 +285,16 @@ pub fn draw_focused(f: &mut Frame, state: &mut AppState) {
 
     if let Some(choice) = state.quit_confirm {
         panel::grey_overlay(f);
-        approval::draw_approval(f, body, &quit_confirm_request(state, false), choice, &theme);
+        state
+            .quit_confirm_max_scroll
+            .set(approval::draw_approval_scrolled(
+                f,
+                body,
+                &quit_confirm_request(state, false),
+                choice,
+                state.quit_confirm_scroll,
+                &theme,
+            ));
     }
 }
 
@@ -285,7 +308,7 @@ pub(crate) fn manager_rect(body: Rect) -> Rect {
 /// mutually exclusive (only one `Some` at a time), so this draws at most one.
 /// `rect` is the ROCm/Serving Details pane when inline, or a centered overlay
 /// rect when a manager was opened from a non-domain tab. No-op when none open.
-fn draw_active_manager(f: &mut Frame, rect: Rect, state: &AppState, theme: &Theme) {
+fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &Theme) {
     if !state.has_open_overlay() {
         return;
     }
@@ -299,17 +322,39 @@ fn draw_active_manager(f: &mut Frame, rect: Rect, state: &AppState, theme: &Them
     // Console sub-view: whichever manager is streaming a job shows the shared
     // job console here, panned by the single `console_scroll`/`console_hscroll`
     // source. Centralized so the 13 managers don't each duplicate the branch.
-    if let Some(job) = state.active_job_id().and_then(|id| state.jobs.job(id)) {
-        let handles = job_console::draw_job_console(
-            f,
-            rect,
-            job,
-            (state.console_scroll, state.console_hscroll),
-            state.tick_count,
-            theme,
-        );
-        state.scrollbars.borrow_mut().extend(handles);
-        return;
+    if let Some(job_id) = state.active_job_id().map(ToOwned::to_owned) {
+        // A manager can point its console at a different job, or restart the
+        // same one, without the overlay ever closing — so the view is
+        // re-pointed here rather than only in `close_overlays`. Before the
+        // job is borrowed below, because this needs the state mutably.
+        let run = state.jobs.job(&job_id).map_or(0, |j| j.run);
+        state.sync_console_to_job(&job_id, run);
+        let exit = state.console_exit();
+        let scroll = job_console::ConsoleScroll {
+            vertical: state.console_scroll,
+            horizontal: state.console_hscroll,
+            follow: state.console_follow,
+        };
+        let tick_count = state.tick_count;
+        // A job id with no job behind it falls out of this block to the owning
+        // manager's own screen, as it did before the console learned to follow.
+        if let Some(job) = state.jobs.job(&job_id) {
+            let frame =
+                job_console::draw_job_console(f, rect, job, scroll, tick_count, exit, theme);
+            // Store the frame's own measurement back: the key handlers clamp
+            // against `console_max_scroll` and the follow state decides where the
+            // next frame renders, and only the frame knew the body's real height.
+            // A frame that laid nothing out measured nothing, and leaving the
+            // stored view alone is what keeps a too-small window from inventing a
+            // bound the next keypress would clamp against.
+            if frame.measured {
+                state.console_scroll = frame.scroll;
+                state.console_max_scroll = frame.max_scroll;
+                state.console_follow = frame.follow;
+            }
+            state.scrollbars.borrow_mut().extend(frame.handles);
+            return;
+        }
     }
     if let Some(sm) = &state.services {
         services_manager::draw_services_manager(
@@ -634,6 +679,101 @@ mod tests {
         assert!(
             painted.contains("quit"),
             "the focused-host renderer must render the quit-confirm prompt: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn re_running_a_job_in_place_resets_the_console_view_through_the_draw_path() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use rocm_dash_core::state::StateEvent;
+
+        // `sync_console_to_job` has its own tests, and they prove the function
+        // rather than that anything calls it — delete the one call in
+        // `draw_active_manager` and those stay green. This is the wiring: a
+        // manager re-running its job in place never touches `close_overlays`,
+        // so the draw path is the only thing that can notice.
+        let mut s = st();
+        s.logs_view = Some(crate::ui::logs_view::LogsViewState {
+            active_job: Some("examine".into()),
+            ..Default::default()
+        });
+        let start = || StateEvent::StartJob {
+            id: "examine".into(),
+            cmd: "rocm".into(),
+            args: vec!["examine".into()],
+        };
+        s.jobs.apply(start());
+        for i in 0..200 {
+            s.jobs.apply(StateEvent::JobLine {
+                id: "examine".into(),
+                line: format!("line {i}"),
+            });
+        }
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+        // Read the first run to the top and stay there — the offset the
+        // re-arm clause cannot rescue, because 0 is not past a bound of 0.
+        s.console_scroll = 0;
+        s.console_follow = false;
+
+        // The re-run: same id, same manager, no overlay close.
+        s.jobs.apply(StateEvent::JobDone {
+            id: "examine".into(),
+            code: 0,
+        });
+        s.jobs.apply(start());
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+
+        assert!(
+            s.console_follow,
+            "a re-run must follow its own output, not inherit the last run's pause"
+        );
+    }
+
+    #[test]
+    fn a_window_too_small_to_draw_the_console_leaves_the_stored_view_alone() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // The write-back below is the seam between the frame's measurement
+        // and the state the key handlers read, and it is the one place that
+        // can act on a frame that measured nothing. A console whose popup has
+        // no room returns its own offset as the bound; written back, that
+        // bound equals the offset, and the next keypress reads "at the tail"
+        // and resumes a reader's deliberately paused console.
+        let mut s = st();
+        s.logs_view = Some(crate::ui::logs_view::LogsViewState {
+            active_job: Some("logs".into()),
+            ..Default::default()
+        });
+        s.jobs.apply(rocm_dash_core::state::StateEvent::StartJob {
+            id: "logs".into(),
+            cmd: "rocm".into(),
+            args: vec!["logs".into()],
+        });
+        for i in 0..200 {
+            s.jobs.apply(rocm_dash_core::state::StateEvent::JobLine {
+                id: "logs".into(),
+                line: format!("line {i}"),
+            });
+        }
+        // Claim the job first, so the resize is the only thing under test and
+        // not the job-change reset.
+        s.sync_console_to_job("logs", 1);
+        s.console_max_scroll = 120;
+        s.console_scroll = 40;
+        s.console_follow = false;
+
+        let mut term = Terminal::new(TestBackend::new(4, 2)).unwrap();
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+
+        assert_eq!(s.console_scroll, 40, "the reader's place survives");
+        assert_eq!(s.console_max_scroll, 120, "and so does the real bound");
+        assert!(
+            !s.console_follow,
+            "a window too small to draw must not resume following"
         );
     }
 

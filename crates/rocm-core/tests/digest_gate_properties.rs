@@ -12,6 +12,12 @@
 //! from a prefix comparison, a truncating comparison, or a trimming one is a
 //! candidate that shares most of the real digest.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test crate: its helpers sit outside `#[test]` fns, and a failure must fail the test"
+)]
+
 #[path = "common/loopback.rs"]
 mod loopback;
 #[path = "common/proptest_cases.rs"]
@@ -22,8 +28,8 @@ use std::time::Duration;
 use loopback::LoopbackServer;
 use proptest::prelude::*;
 use proptest_cases::proptest_cases;
+use rocm_core::crypto::sha256_hex;
 use rocm_core::{DOWNLOAD_CHUNK_BYTES, DownloadRequest, download_file_streaming};
-use sha2::{Digest, Sha256};
 
 /// A fresh scratch directory, removed when the returned guard drops — including
 /// when an assertion fails, so a failing run leaves nothing in the temp dir.
@@ -91,7 +97,7 @@ fn is_digest_rejection(result: &Result<(), String>) -> bool {
 }
 
 fn digest_of(body: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(body))
+    sha256_hex(body)
 }
 
 /// How to perturb the true digest. Each variant lands in the region where a

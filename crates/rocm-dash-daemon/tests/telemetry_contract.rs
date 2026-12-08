@@ -97,6 +97,12 @@
 //! - Daemon marks each assembled snapshot `Fresh` only when newly observed this
 //!   tick; otherwise `Held` until validity expires, then `gen_tps = None`.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test crate: its helpers sit outside `#[test]` fns, and a failure must fail the test"
+)]
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1560,9 +1566,9 @@ vllm:num_requests_running{{model=\"mock\"}} 1
 # HELP vllm:num_requests_waiting waiting.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{{model=\"mock\"}} 0
-# HELP vllm:gpu_cache_usage_perc kv.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{{model=\"mock\"}} 0.25
+# HELP vllm:kv_cache_usage_perc kv.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{model=\"mock\"}} 0.25
 # HELP vllm:generation_tokens_total gen_tokens.
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
@@ -1570,10 +1576,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds tpot.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {gen_tokens_total}
+# HELP vllm:inter_token_latency_seconds tpot.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {gen_tokens_total}
 "
     )
 }
@@ -1605,10 +1611,10 @@ vllm:num_requests_waiting{{model=\"mock\"}} 0
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds tpot.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tick}
+# HELP vllm:inter_token_latency_seconds tpot.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tick}
 "
     )
 }
@@ -1674,10 +1680,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}\n\
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}\n\
-# HELP vllm:time_per_output_token_seconds tpot.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {gen_tokens_total}\n"
+# HELP vllm:inter_token_latency_seconds tpot.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {gen_tokens_total}\n"
                         );
                         http_ok(&body)
                     }

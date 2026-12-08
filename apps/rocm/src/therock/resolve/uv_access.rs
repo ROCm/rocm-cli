@@ -126,6 +126,12 @@ mod tests {
     /// present, because `ensure_uv_binary` does its own looking; a preview
     /// (`PresentOnly`) asks, and with none present stops. `Skip` therefore exists
     /// for exactly one row.
+    ///
+    /// No test reaches the real `uv` download a real install makes when none is
+    /// installed (a network call). That a real install and `rocm update` pass
+    /// `Acquire` rests on the literal in `resolve_pip_runtime_with_timeout`
+    /// (wheel.rs), the entry point they share. No unit test holds it: with that
+    /// literal changed to `PresentOnly` the `therock` unit tests still pass.
     #[test]
     fn the_version_step_is_decided_by_layout_access_and_a_present_uv_alone() {
         use SourceLayout::{Canonical, Next};

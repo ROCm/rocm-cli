@@ -10,9 +10,19 @@ use std::path::Path;
 ///
 /// Derived from [`DEFAULT_LOG_TAIL_LINES`] rather than spelled as its own
 /// literal so this surface and the CLI's serve summary — which reads the same
-/// protocol constant in `append_oom_serve_note` — cannot drift on what counts as
+/// protocol constant in `launch_ended_cause` — cannot drift on what counts as
 /// "the tail" of a failed launch. A change to the protocol budget moves both.
 const STARTUP_FAILURE_LOG_TAIL_LINES: usize = DEFAULT_LOG_TAIL_LINES;
+
+/// How far back [`extension_load_failure_hint`] reads the startup log.
+///
+/// Wider than the echoed tail on purpose. When a compiled extension fails to
+/// load, the engine core dies with the `AttributeError` and the API server then
+/// prints its own traceback, which alone fills the last
+/// [`STARTUP_FAILURE_LOG_TAIL_LINES`] lines. The line that names the failure
+/// sits above it. The log is created afresh for each launch, so a wider window
+/// still reads only this launch.
+const EXTENSION_LOAD_SCAN_LINES: usize = 2000;
 
 /// Builds a human-readable summary of the tail of the startup log, if available.
 /// Returns an empty string when no log is present or it cannot be read.
@@ -51,9 +61,13 @@ pub(crate) fn startup_log_context(log_path: Option<&Path>) -> String {
         return String::new();
     }
     let hint = format!(
-        "{}{}",
+        "{}{}{}",
         oom_utilization_hint(&summary),
-        import_failure_hint(&summary)
+        import_failure_hint(&summary),
+        log_path
+            .and_then(|p| summarize_startup_log_tail(p, EXTENSION_LOAD_SCAN_LINES).ok())
+            .map(|window| extension_load_failure_hint(&window))
+            .unwrap_or_default()
     );
     let summary = summary
         .lines()
@@ -71,6 +85,137 @@ pub(crate) fn startup_log_context(log_path: Option<&Path>) -> String {
         "\n\nStartup log, last {STARTUP_FAILURE_LOG_TAIL_LINES} lines as the terminal drew \
          them:\n{summary}{hint}"
     )
+}
+
+/// The whole message a vLLM launch that exited before becoming ready fails
+/// with: the bail line, then [`startup_log_context`] for the log it left.
+///
+/// One copy, because two surfaces produce it. The readiness wait raises it for
+/// real, and the e2e fault-injection hook in `rocm serve` raises it for a
+/// planted log on a host with no GPU (`@id:serve-vllm-extension-load-hint`).
+/// Were the hook to spell the message itself, the scenario could keep passing
+/// against text the real failure no longer prints.
+pub(crate) fn exited_before_ready_message(status: &str, log_path: Option<&Path>) -> String {
+    format!(
+        "vLLM server process exited before becoming ready (status: {status}){}",
+        startup_log_context(log_path)
+    )
+}
+
+/// The message the readiness wait fails with when it stops on a fatal line in
+/// the startup log instead of running out its timeout: the line that decided it,
+/// then [`startup_log_context`] for the log around it.
+///
+/// Opens with [`rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX`], which is how the
+/// line it quotes is told apart from the engine's own output once the supervisor
+/// writes this message back into the same log.
+pub(crate) fn fatal_startup_message(fatal_line: &str, log_path: Option<&Path>) -> String {
+    format!(
+        "{}{fatal_line}) in the startup log; the server will not become ready, so the wait \
+         stopped instead of running out its readiness timeout{}",
+        rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX,
+        startup_log_context(log_path)
+    )
+}
+
+/// The most [`FatalLogWatch::poll`] reads from the log in one call. A log that
+/// grew by more than this between two polls is read over several of them.
+const FATAL_WATCH_MAX_READ: u64 = 4 * 1024 * 1024;
+
+/// Follows the startup log between readiness polls and reports the first fatal
+/// line (see [`rocm_core::vllm_fatal_startup_finding`]) that appears in it.
+///
+/// vLLM's API-server process stays alive and silent after its engine core dies,
+/// so the child exiting is not a signal the wait can rely on; the log is. Each
+/// [`poll`](Self::poll) reads only the bytes added since the last one, at most
+/// [`FATAL_WATCH_MAX_READ`] of them, so the cost of watching grows with what the
+/// log gained between polls, not with the log. The one case that reads more than
+/// the new bytes is an unterminated line: it is left unconsumed and read again
+/// from its start on the next poll until its newline arrives, so a line that is
+/// repainted without one (a `\r` progress bar) costs up to the read budget on
+/// every poll. The log is created afresh for each launch, so reading from the
+/// start sees only this launch.
+pub(crate) struct FatalLogWatch {
+    path: Option<std::path::PathBuf>,
+    offset: u64,
+    /// The engine core's generic wrapper line, found with no cause beside it and
+    /// held back for one poll (see [`poll`](Self::poll)).
+    held_wrapper: Option<String>,
+}
+
+impl FatalLogWatch {
+    pub(crate) fn new(log_path: Option<&Path>) -> Self {
+        Self {
+            path: log_path.map(Path::to_path_buf),
+            offset: 0,
+            held_wrapper: None,
+        }
+    }
+
+    /// The first fatal line in what the log gained since the previous call.
+    ///
+    /// A line with a specific marker is reported at once. The engine core's
+    /// generic wrapper (`EngineCore failed to start`) is not: vLLM logs it before
+    /// the traceback that names the cause
+    /// ([`rocm_core::FatalStartupFinding::wrapper_only`]), and that traceback may
+    /// land in a later read than the wrapper. A wrapper with no cause beside it
+    /// is therefore held for one call, and reported by the next one unless that
+    /// read finds a specific marker, which is reported instead. A wrapper costs
+    /// one poll interval, and a child that exits within it is reported by the
+    /// wait's own exit check without a line; the failure that launch prints
+    /// afterwards names the cause from the whole log.
+    ///
+    /// A missing or unreadable log reports nothing: the watch is a shortcut past
+    /// the readiness timeout, not a requirement of it. An unterminated last line
+    /// is neither scanned nor consumed and is left to the next call, so a marker
+    /// the engine is still writing is neither split across two reads nor
+    /// reported cut short. The one exception is an unbroken run as long as the
+    /// read budget ([`FATAL_WATCH_MAX_READ`]), which is scanned and consumed so
+    /// the watch cannot stand still on it. A log that shrank (replaced
+    /// or truncated) is read again from its start.
+    pub(crate) fn poll(&mut self) -> Option<String> {
+        let finding = self.scan_new_bytes();
+        if let Some(specific) = finding.as_ref().filter(|finding| !finding.wrapper_only) {
+            self.held_wrapper = None;
+            return Some(specific.line.clone());
+        }
+        if let Some(held) = self.held_wrapper.take() {
+            return Some(held);
+        }
+        self.held_wrapper = finding.map(|finding| finding.line);
+        None
+    }
+
+    /// The finding in the complete lines the log gained since the last read.
+    fn scan_new_bytes(&mut self) -> Option<rocm_core::FatalStartupFinding> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut file = std::fs::File::open(self.path.as_deref()?).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len < self.offset {
+            self.offset = 0;
+        }
+        if len == self.offset {
+            return None;
+        }
+        file.seek(SeekFrom::Start(self.offset)).ok()?;
+        let mut chunk = Vec::new();
+        file.take(FATAL_WATCH_MAX_READ)
+            .read_to_end(&mut chunk)
+            .ok()?;
+        let consumed = match chunk.iter().rposition(|byte| *byte == b'\n') {
+            Some(newline) => newline + 1,
+            // One unbroken run as long as the read budget: take it, or the
+            // watch would stand still on it forever.
+            None if chunk.len() as u64 >= FATAL_WATCH_MAX_READ => chunk.len(),
+            None => 0,
+        };
+        // Only what is consumed is scanned: a line still being written is not
+        // read at all, so a bail never quotes it cut short, and the next call
+        // scans it whole.
+        self.offset += consumed as u64;
+        rocm_core::vllm_fatal_startup_finding(&String::from_utf8_lossy(&chunk[..consumed]))
+    }
 }
 
 /// Appends [`rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT`] when the startup-log
@@ -208,6 +353,84 @@ fn import_failure_line(log_tail: &str) -> Option<&str> {
                 lower.contains("file \"") && lower.contains("_optional_torch_c_dlpack")
             })
         })
+}
+
+/// Points at `rocm diagnose` when the engine died on an op missing from one of
+/// vLLM's own op namespaces (`AttributeError: '_OpNamespace' '_C' object has no
+/// attribute '...'`), which means one of its compiled extensions did not load.
+/// Prints nothing otherwise.
+///
+/// The detected line it echoes is the warning vLLM logged when the extension
+/// failed to import, when the window has one, because that line names the cause
+/// (`GLIBC_2.38' not found`, a missing library). The warning alone does not fire
+/// the hint: vLLM carries on past it, and a launch that failed for another reason
+/// must not be pointed here.
+///
+/// The quoted symptom follows the rule the other two hints use: the user's own
+/// line when the checker scores it *on its own* and it is one intact
+/// single-quoted argument, the canonical symptom otherwise. The real line quotes
+/// its namespace and op name, so in practice it is the canonical symptom.
+///
+/// "On its own" is the load-bearing half here, and it is a stricter test than
+/// the one that decides whether to print a hint at all. [`is_extension_op_missing`]
+/// may read a row as this failure on provenance — the log belongs to the vLLM
+/// launch that just failed — but the command printed below is one the *user*
+/// runs later, with nothing but the quoted text, so a row whose only vLLM
+/// identification was its provenance would print a command that reports
+/// nothing. Such a row is echoed as the detected line and the canonical symptom
+/// is quoted instead.
+fn extension_load_failure_hint(window: &str) -> String {
+    let rows: Vec<String> = window
+        .lines()
+        .flat_map(rocm_core::terminal::rendered_lines)
+        .map(|row| row.trim().to_owned())
+        .filter(|row| !row.is_empty())
+        .collect();
+    let Some(op_missing) = rows.iter().rev().find(|row| is_extension_op_missing(row)) else {
+        return String::new();
+    };
+    let detected = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.to_ascii_lowercase()
+                .contains("failed to import from vllm.")
+        })
+        .unwrap_or(op_missing);
+    let symptom = if rocm_core::quotable_in_single_quotes(op_missing)
+        && rocm_core::vllm_extension_load_symptom_is_diagnosable(op_missing)
+    {
+        op_missing.as_str()
+    } else {
+        rocm_core::VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM
+    };
+    format!(
+        "\n\nDetected a vLLM compiled extension that failed to load ({detected}).\n\
+         For conditional remediation, run `rocm diagnose --symptom '{symptom}'`."
+    )
+}
+
+/// Whether `row` is the error an op missing from one of vLLM's op namespaces
+/// raises. The substring test is a cheap filter, so the catalog only scores the
+/// few rows that pass it; the catalog decides, so this hint and `rocm diagnose`
+/// cannot disagree about which namespaces count.
+///
+/// The row is offered to the catalog with a `vllm` token in front of it, and
+/// that is not a way of forcing a match. `_C` is the ordinary name for a
+/// compiled extension across the PyTorch ecosystem, so the catalog refuses to
+/// read the namespace shape as vLLM's unless the text identifies vLLM — a user
+/// pasting an `xformers` error into `rocm diagnose --symptom` must not get
+/// vLLM's plan. Here the text is not a paste: it is a line out of the startup
+/// log of the vLLM launch that just failed, so vLLM's identity is established by
+/// provenance rather than by the line's own wording. Supplying it keeps the hint
+/// firing on a log that writes the error without vLLM's `(EngineCore pid=…)`
+/// prefix, while *which namespaces count* stays the catalog's decision alone —
+/// the drift this call exists to prevent.
+fn is_extension_op_missing(row: &str) -> bool {
+    let lower = row.to_ascii_lowercase();
+    lower.contains("_opnamespace")
+        && lower.contains("object has no attribute")
+        && rocm_core::vllm_extension_load_symptom_is_diagnosable(&format!("vllm {row}"))
 }
 
 /// Reads the last N lines from a log file and returns them as a formatted string.
@@ -871,7 +1094,7 @@ mod tests {
         assert!(
             rocm_core::vllm_oom_diagnose_symptom(&tail).is_none(),
             "this test pins the known window gap; if the CLI now finds the OOM the gap is \
-             closed — update the test, `append_oom_serve_note`'s comment and the README's \
+             closed — update the test, `launch_ended_cause`'s comment and the README's \
              \"absence is not evidence\" list together: {tail:?}"
         );
         Ok(())
@@ -1131,5 +1354,396 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
             quoted_symptom_argument(&hint),
             rocm_core::VLLM_IMPORT_CANONICAL_SYMPTOM
         );
+    }
+
+    // Lines from a real launch on a glibc 2.36 host whose managed vLLM wheel
+    // carries an extension built against glibc 2.38 (ROCMAI-1058). The runtime
+    // path is shortened; the log ends lines with `\r\n` as the engine wrote them.
+    const EXTENSION_IMPORT_WARNING: &str = "WARNING 11-16 11:48:27 [rocm.py:53] Failed to import \
+         from vllm._C_stable_libtorch with ImportError(\"/lib/x86_64-linux-gnu/libc.so.6: version \
+         `GLIBC_2.38' not found (required by /opt/rt/site-packages/vllm/_C_stable_libtorch.abi3.so)\")";
+    const EXTENSION_OP_MISSING: &str = "(EngineCore pid=629513) ERROR 11-16 11:48:44 \
+         [core.py:1374] AttributeError: '_OpNamespace' '_C' object has no attribute \
+         'get_cuda_view_from_cpu_tensor'";
+
+    /// The shape of the real log: the warning near the top, the engine core's
+    /// error, then far more than the echoed tail of API-server traceback.
+    fn extension_load_log() -> String {
+        let mut log = vec![
+            "(APIServer pid=629241) INFO 11-16 11:48:20 [utils.py:253] non-default args".to_owned(),
+            EXTENSION_IMPORT_WARNING.to_owned(),
+            "(EngineCore pid=629513) INFO 11-16 11:48:40 [core.py:98] Initializing engine"
+                .to_owned(),
+            EXTENSION_OP_MISSING.to_owned(),
+        ];
+        for frame in 0..(2 * STARTUP_FAILURE_LOG_TAIL_LINES) {
+            log.push(format!(
+                "(APIServer pid=629241)   File \"/opt/rt/site-packages/vllm/frame_{frame}.py\", line {frame}, in run"
+            ));
+        }
+        log.push(
+            "(APIServer pid=629241) RuntimeError: Engine core initialization failed. See root \
+             cause above. Failed core proc(s): {}"
+                .to_owned(),
+        );
+        let mut text = log.join("\r\n");
+        text.push_str("\r\n");
+        text
+    }
+
+    #[test]
+    fn extension_load_hint_names_the_import_warning_and_a_diagnosable_command() {
+        let hint = extension_load_failure_hint(&extension_load_log());
+        assert_eq!(
+            hint,
+            format!(
+                "\n\nDetected a vLLM compiled extension that failed to load ({EXTENSION_IMPORT_WARNING}).\n\
+                 For conditional remediation, run `rocm diagnose --symptom '{}'`.",
+                rocm_core::VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM
+            ),
+            "the warning names the cause, so it is the line echoed; the real error \
+             quotes its namespace, so the command quotes the canonical symptom"
+        );
+        assert!(
+            rocm_core::vllm_extension_load_symptom_is_diagnosable(quoted_symptom_argument(&hint)),
+            "the command the hint prints must find fix-23: {hint}"
+        );
+    }
+
+    #[test]
+    fn extension_load_hint_echoes_the_error_when_no_warning_was_logged() {
+        let hint = extension_load_failure_hint(EXTENSION_OP_MISSING);
+        assert!(
+            hint.contains(&format!("failed to load ({EXTENSION_OP_MISSING})")),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn extension_load_hint_quotes_a_quotable_line_that_scores() {
+        let line = "AttributeError: _OpNamespace _rocm_C object has no attribute paged_attention";
+        let hint = extension_load_failure_hint(line);
+        assert_eq!(quoted_symptom_argument(&hint), line, "{hint}");
+        assert!(rocm_core::vllm_extension_load_symptom_is_diagnosable(
+            quoted_symptom_argument(&hint)
+        ));
+    }
+
+    #[test]
+    fn extension_load_hint_fires_on_a_row_whose_only_vllm_identification_is_the_log_it_came_from() {
+        // The catalog will not read a bare `_C` namespace error as vLLM's: `_C`
+        // is what torchvision, xformers and the rest call their extension too,
+        // so a paste of this line into `rocm diagnose --symptom` gets nothing.
+        let bare = "AttributeError: _OpNamespace _C object has no attribute reshape_and_cache";
+        assert!(
+            !rocm_core::vllm_extension_load_symptom_is_diagnosable(bare),
+            "the catalog must not take a bare `_C` error for vLLM's"
+        );
+        // Here the same text is a line of the failed vLLM launch's own startup
+        // log, so the hint still fires...
+        let hint = extension_load_failure_hint(bare);
+        assert!(hint.contains(&format!("failed to load ({bare})")), "{hint}");
+        // ...and the command it prints quotes the canonical symptom, not the
+        // row, because the user runs that command with the provenance gone.
+        assert_eq!(
+            quoted_symptom_argument(&hint),
+            rocm_core::VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM,
+            "the printed command must report a cause when run on its own: {hint}"
+        );
+        assert!(rocm_core::vllm_extension_load_symptom_is_diagnosable(
+            quoted_symptom_argument(&hint)
+        ));
+    }
+
+    #[test]
+    fn extension_load_hint_stays_quiet_without_a_missing_vllm_op() {
+        for (case, log) in [
+            ("an empty log", ""),
+            (
+                "a healthy launch",
+                "(APIServer pid=1) INFO 11-16 11:50:02 [api_server.py:1820] Starting vLLM API server on http://127.0.0.1:8000",
+            ),
+            (
+                "an unrelated failure",
+                "torch.OutOfMemoryError: HIP out of memory",
+            ),
+            // vLLM logs the warning and carries on; a launch that then fails for
+            // another reason must not be pointed at fix-23.
+            ("the import warning alone", EXTENSION_IMPORT_WARNING),
+            (
+                "an op missing from PyTorch's own namespace",
+                "AttributeError: '_OpNamespace' '_c10d_functional' object has no attribute 'all_reduce'",
+            ),
+            (
+                "an unrelated AttributeError",
+                "AttributeError: 'NoneType' object has no attribute 'get_cuda_view_from_cpu_tensor'",
+            ),
+        ] {
+            assert_eq!(extension_load_failure_hint(log), "", "{case}");
+        }
+    }
+
+    #[test]
+    fn startup_log_context_finds_an_extension_failure_above_the_echoed_tail() {
+        let context = startup_log_context_for(&extension_load_log());
+        // The echoed tail is all API-server traceback: neither line that names
+        // the failure is in it, which is why the hint reads a wider window.
+        let (echoed, hint) = context
+            .split_once("\n\nDetected a vLLM compiled extension")
+            .unwrap_or_else(|| panic!("the extension-load hint must fire: {context}"));
+        assert!(!echoed.contains("_OpNamespace"), "{echoed}");
+        assert!(!echoed.contains("GLIBC_2.38"), "{echoed}");
+        assert!(hint.contains("GLIBC_2.38' not found"), "{hint}");
+        assert!(
+            !context.contains("Detected an engine import failure"),
+            "fix-17's hint must not fire on a vllm extension: {context}"
+        );
+    }
+
+    fn watched_log() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let path = dir.path().join("vllm.log");
+        fs::write(&path, "").expect("create log");
+        (dir, path)
+    }
+
+    fn append(path: &Path, text: &str) {
+        use std::io::Write as _;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .and_then(|mut log| log.write_all(text.as_bytes()))
+            .expect("append to log");
+    }
+
+    #[test]
+    fn the_watch_reports_a_fatal_line_only_once_it_is_written() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        assert_eq!(watch.poll(), None, "an empty log has nothing to report");
+
+        append(&path, "INFO Loading weights: 40%\n");
+        assert_eq!(watch.poll(), None, "a healthy line is not a fatal one");
+
+        append(
+            &path,
+            "ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception\n",
+        );
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception")
+        );
+    }
+
+    #[test]
+    fn the_watch_reads_each_byte_once() {
+        // A line already read and found healthy is not read again, so a fatal
+        // marker is attributed to the poll that saw it, and a poll reads what the
+        // log gained since the last one (up to `FATAL_WATCH_MAX_READ`), not the
+        // log from its start.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        // The write ends mid-line, so consuming the whole chunk (rather than
+        // stopping at the last newline) would put the offset past the finished
+        // lines.
+        append(&path, "INFO one\nINFO two\nINFO thr");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.offset,
+            "INFO one\nINFO two\n".len() as u64,
+            "complete lines are consumed, the unfinished one is not"
+        );
+        append(&path, "ee\n");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.offset,
+            "INFO one\nINFO two\nINFO three\n".len() as u64,
+            "the finished line is consumed once, by the poll that completes it"
+        );
+    }
+
+    #[test]
+    fn a_marker_split_across_two_writes_is_still_found() {
+        // The engine may be mid-line when the poll lands. The unterminated tail is
+        // left for the next poll, so the marker is whole when it is read.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(&path, "INFO ok\nGPU stall det");
+        assert_eq!(watch.poll(), None);
+        append(&path, "ected on queue 3\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
+    }
+
+    #[test]
+    fn a_marker_still_being_written_is_not_reported_cut_short() {
+        // The poll lands in the middle of the marker's own line. The text so far
+        // already contains a marker (`HSA_STATUS_ERROR_`), but the line is not
+        // finished, so it is neither reported nor consumed: the bail would
+        // otherwise quote a truncated line and stop the engine on its strength.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(&path, "INFO ok\nERROR HSA_STATUS_ERROR_");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.offset,
+            "INFO ok\n".len() as u64,
+            "the unterminated line stays unconsumed"
+        );
+        append(&path, "EXCEPTION: hardware exception\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception")
+        );
+    }
+
+    #[test]
+    fn a_poll_that_lands_mid_line_leaves_the_whole_line_for_the_next_one() {
+        // The common case: the chunk holds no newline at all, because the poll
+        // landed inside the first line written since the last one. Nothing is
+        // consumed, so the next poll reads the line from its start.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(&path, "GPU stall det");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(watch.offset, 0, "an unterminated chunk is not consumed");
+        append(&path, "ected on queue 3\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
+    }
+
+    #[test]
+    fn an_unbroken_run_as_long_as_the_read_budget_does_not_stall_the_watch() {
+        // A run with no newline that fills the whole read budget is taken, or
+        // the watch would read the same bytes on every poll and never reach what
+        // follows them. One byte short of the budget is still an unfinished line.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        let budget = usize::try_from(FATAL_WATCH_MAX_READ).expect("budget fits in usize");
+        append(&path, &"x".repeat(budget - 1));
+        assert_eq!(watch.poll(), None);
+        assert_eq!(watch.offset, 0, "a run under the budget is left unconsumed");
+        append(&path, "x");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.offset, FATAL_WATCH_MAX_READ,
+            "a run that fills the budget is consumed"
+        );
+        append(&path, "\nGPU stall detected on queue 3\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
+    }
+
+    #[test]
+    fn a_log_that_shrank_is_read_again_from_its_start() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(
+            &path,
+            "INFO a long healthy line that moves the offset forward\n",
+        );
+        assert_eq!(watch.poll(), None);
+
+        fs::write(&path, "GPU stall detected on queue 3\n").expect("replace the log");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("GPU stall detected on queue 3")
+        );
+    }
+
+    #[test]
+    fn the_wrapper_is_held_for_the_traceback_that_names_the_cause() {
+        // `logger.exception("EngineCore failed to start.")` writes the wrapper and
+        // then the traceback; a poll that lands between the two must not name the
+        // wrapper when the next one will have the cause.
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(
+            &path,
+            "(EngineCore pid=7) ERROR core.py:1510 EngineCore failed to start.\n",
+        );
+        assert_eq!(
+            watch.poll(),
+            None,
+            "the wrapper alone is held, not reported"
+        );
+        append(
+            &path,
+            "Traceback (most recent call last):\n\
+             RuntimeError: HIP error: hipErrorIllegalAddress\n",
+        );
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("RuntimeError: HIP error: hipErrorIllegalAddress")
+        );
+        assert_eq!(watch.poll(), None, "the held wrapper was dropped, not kept");
+    }
+
+    #[test]
+    fn a_wrapper_with_no_cause_after_it_is_reported_by_the_next_poll() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(
+            &path,
+            "(EngineCore pid=7) ERROR core.py:1510 EngineCore failed to start.\n",
+        );
+        assert_eq!(watch.poll(), None);
+        // Whatever the next read gains, if it names no cause, the wrapper is what
+        // there is to report.
+        append(&path, "INFO shutting down\n");
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("(EngineCore pid=7) ERROR core.py:1510 EngineCore failed to start.")
+        );
+        assert_eq!(watch.poll(), None, "it is reported once");
+    }
+
+    #[test]
+    fn a_wrapper_is_reported_by_the_next_poll_when_the_log_has_not_grown() {
+        let (_dir, path) = watched_log();
+        let mut watch = FatalLogWatch::new(Some(&path));
+        append(&path, "EngineCore failed to start.\n");
+        assert_eq!(watch.poll(), None);
+        assert_eq!(
+            watch.poll().as_deref(),
+            Some("EngineCore failed to start."),
+            "a log that went quiet must not keep the wrapper held forever"
+        );
+    }
+
+    #[test]
+    fn a_missing_log_reports_nothing() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let mut watch = FatalLogWatch::new(Some(&dir.path().join("absent.log")));
+        assert_eq!(watch.poll(), None);
+        assert_eq!(FatalLogWatch::new(None).poll(), None);
+    }
+
+    #[test]
+    fn the_fatal_message_names_the_line_and_carries_the_log_tail() {
+        let (_dir, path) = watched_log();
+        append(
+            &path,
+            "INFO starting\nERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception\n",
+        );
+        let message = fatal_startup_message(
+            "ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception",
+            Some(&path),
+        );
+        assert!(
+            message.starts_with(&format!(
+                "{}ERROR HSA_STATUS_ERROR_EXCEPTION",
+                rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
+            )),
+            "{message}"
+        );
+        assert!(message.contains("Startup log, last"), "{message}");
+        assert!(message.contains("INFO starting"), "{message}");
     }
 }
