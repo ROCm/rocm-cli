@@ -129,13 +129,40 @@ pub(crate) fn examine_human_report(
 ) -> Result<(String, ExamineSummary)> {
     recover_setup_runtime_registration(paths, config)?;
     let summary = ExamineSummary::gather()?;
-    let mut output = render_examine_plain_header(&summary);
+    let output = render_examine_human_report(paths, config, &summary)?;
+    Ok((output, summary))
+}
+
+/// [`examine_human_report`] for `rocm examine` itself, which also wants the
+/// `Examination` of the same host: it is probed once, as `--json` does, so the
+/// two documents are built from one inspection and the report cannot disagree
+/// with the examination about the machine.
+///
+/// The framework probe is skipped. It runs an interpreter, the report prints
+/// nothing from it, and `--json` is where a caller asks for it.
+pub(crate) fn examine_human_report_with_examination(
+    paths: &AppPaths,
+    config: &RocmCliConfig,
+) -> Result<(String, ExamineSummary, rocm_core::Examination)> {
+    recover_setup_runtime_registration(paths, config)?;
+    let (examination, summary) =
+        rocm_core::Examination::probe_with_summary(rocm_core::FrameworkProbe::Skip, None)?;
+    let output = render_examine_human_report(paths, config, &summary)?;
+    Ok((output, summary, examination))
+}
+
+fn render_examine_human_report(
+    paths: &AppPaths,
+    config: &RocmCliConfig,
+    summary: &ExamineSummary,
+) -> Result<String> {
+    let mut output = render_examine_plain_header(summary);
     output.push_str(&summary.render_text());
     append_examine_runtime_state(&mut output, paths, config)?;
     // `summary` already carries the Vulkan probe result, so the support level
     // here is the verified one: this is the surface other messages send people
     // to when they want a real answer.
-    let gpu_support_level = rocm_core::gpu_support_level_for_examine(&summary);
+    let gpu_support_level = rocm_core::gpu_support_level_for_examine(summary);
     append_examine_engine_inventory(
         &mut output,
         paths,
@@ -143,7 +170,7 @@ pub(crate) fn examine_human_report(
         &summary.default_engine,
         gpu_support_level,
     );
-    Ok((output, summary))
+    Ok(output)
 }
 
 fn render_examine_plain_header(summary: &ExamineSummary) -> String {

@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! `rocm examine`: the command handler (`examine`), which prints the human
-//! report through `examine_report_text.rs`'s `examine_human_report`, or with
+//! report through `examine_report_text.rs`'s
+//! `examine_human_report_with_examination` (the host probed once, as `--json`
+//! does, so both documents come from one inspection), or with
 //! `--json` the `ExamineJson` document built here — the `Examination`
 //! verbatim plus an `ExamineJsonSummary` of what the CLI knows but the probe
 //! cannot (`ExamineJson`, `ExamineJsonSummary`).
@@ -17,7 +19,7 @@
 use anyhow::Result;
 use rocm_core::{AppPaths, ExamineSummary, RocmCliConfig};
 
-use crate::examine_report_text::examine_human_report;
+use crate::examine_report_text::examine_human_report_with_examination;
 use crate::runtimes_cmd::{current_runtime_manifest, setup_runtime_paths};
 use crate::therock;
 
@@ -121,7 +123,7 @@ pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Resul
         println!("{}", serde_json::to_string_pretty(&document)?);
         return Ok(());
     }
-    let (text, summary) = examine_human_report(&paths, &config)?;
+    let (text, summary, _examination) = examine_human_report_with_examination(&paths, &config)?;
     print!("{text}");
     if summary.wsl.as_ref().is_some_and(|w| w.is_wsl) {
         // Informational platform guidance for humans (the verdict is also in
