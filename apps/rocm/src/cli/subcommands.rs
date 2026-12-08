@@ -488,7 +488,9 @@ pub(crate) enum ServicesCommand {
     Stop {
         /// Service id from `rocm services list`.
         service_id: String,
-        /// Required; stop refuses without it.
+        /// Do not ask for confirmation. Without it, the command asks `[y/N]`
+        /// (default: no) in an interactive terminal; outside one it refuses
+        /// with exit 1, stopping nothing.
         #[arg(long)]
         yes: bool,
     },
@@ -502,7 +504,9 @@ pub(crate) enum ServicesCommand {
     Restart {
         /// Service id from `rocm services list --all`.
         service_id: String,
-        /// Required; restart refuses without it.
+        /// Do not ask for confirmation. Without it, the command asks `[y/N]`
+        /// (default: no) in an interactive terminal; outside one it refuses
+        /// with exit 1, restarting nothing.
         #[arg(long)]
         yes: bool,
     },
