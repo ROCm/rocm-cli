@@ -466,8 +466,7 @@ summary instead of opening the launcher.
 
 The lightweight hub described above. It runs the guided **Set up**, **Serve**,
 **Diagnose**, and **Chat** flows in place, and hands off to the full dashboard
-when you need live instruments. This is the default surface for everyday use;
-the legacy full-screen setup assistant has been retired.
+when you need live instruments. This is the default surface for everyday use.
 
 ### The dashboard (`rocm dash`)
 
@@ -477,9 +476,12 @@ separate service to start. Several dashboards open at once share one daemon,
 and when the dashboard running it closes, one that is still open takes it
 over, so the others reconnect and keep their chart history. After that
 hand-off the GPU figures can stay empty for a while (up to about 15 seconds on
-some hosts) while the new daemon detects the GPU again. A dashboard that
-reconnects to the same daemon can show up to about 30 recent chart points
-twice, a known issue. If the daemon was failing when you quit the dashboard
+some hosts) while the new daemon detects the GPU again.
+
+Known issue: a dashboard that reconnects to the same daemon can show up to about
+30 recent chart points twice.
+
+If the daemon was failing when you quit the dashboard
 (it could not start, or stopped serving and had not recovered), and no other
 dashboard's daemon is serving by then, the dashboard says why after you quit
 it, however you opened it (`rocm dash`, interactive `rocm chat`, or the bare
@@ -622,7 +624,7 @@ form works depends on the engine your GPU selects.
 | `rocm dash` | Open the full-screen telemetry dashboard |
 | `rocm bench load --endpoint <url>` | Load-test a local OpenAI-compatible endpoint |
 | `rocm setup status` | Show first-time setup state |
-| `rocm version` | Print the ROCm CLI version, release tag or branch, and commit hash (a release `vX.Y.Z` reports `X.Y.Z`; a branch, including `main`, reports `0.0.0-dev`), plus the ROCm SDK and GPU driver in use |
+| `rocm version` | Print the ROCm CLI version and commit, plus the ROCm SDK and GPU driver in use |
 | `rocm completions <shell>` | Print a shell completion script (bash, zsh, fish, elvish, powershell) |
 
 ## Commands
@@ -827,8 +829,7 @@ generalized first:
   appears there. The CLI's own version is the exception, because it names the
   tool that wrote the report instead of something read off the machine.
 
-  That value is the version `rocm version` leads with (`X.Y.Z` for a release
-  tag `vX.Y.Z`, `0.0.0-dev` for any other resolved ref), without the ref and
+  That value is the version `rocm version` leads with, without the ref and
   commit hash that follow it there, because a local branch name is text from
   the machine. A release tag's suffix may only use letters, digits, `.`, `-`
   and `+`, and the version is at most 64 characters, so a release always
@@ -984,16 +985,15 @@ flattened into the document's `summary` member, so the object is there and not
 at the top level. The field is optional, so an older `rocm remote doctor`
 summary that predates it reads as unknown rather than as a false "no Vulkan".
 
-The probe runs wherever the full host summary is gathered, not on `rocm examine`
-alone: the text and JSON of `rocm examine`, the MCP and bridge snapshots, the
-free-form answer, `rocm install driver` and its `--reconcile` form, and `rocmd`'s
-host snapshot, MCP and sandbox paths. Each of those pays one `vulkaninfo` (or, on
-Windows, one registry read) per gather.
+The probe runs wherever ROCm CLI gathers the full host summary, not on
+`rocm examine` alone: the text and JSON of `rocm examine`, `rocm install driver`
+and its `--reconcile` form, the assistant's host snapshots and answers, the MCP
+tools, and the host snapshot and sandbox of `rocmd`. Each of those pays one
+`vulkaninfo` run (or, on Windows, one registry read) per gather.
 
-It does not run on the lean scope, `ExamineSummary::gather_without_driver_facts`,
-which the runtime-install finalizer uses to read the GPU target: that leaves
-`vulkan` as `None`, meaning "not probed", which reads as unknown rather than as a
-false "no Vulkan".
+A runtime install that only needs the GPU target skips the probe. Nothing is
+recorded for `vulkan` then, which reads as unknown rather than as a false "no
+Vulkan".
 
 `rocm engines` and the `rocm diagnose` finding `info-20-gpu-no-rocm-support` still
 speak from the gfx table alone, so they can name Vulkan on a host where `rocm
@@ -1496,11 +1496,10 @@ stages a small root of its own in `<data>/engines/lemonade/sdk-root` whose
 `lib/libamdhip64.so` links to the SDK's HIP library and whose `.info/version`
 copies the SDK's version; the libraries llama.cpp loads still come from the
 SDK. An SDK whose version differs, for example one newer than any Lemonade
-llama.cpp ROCm build, is not reused: Lemonade downloads its own ROCm runtime
-as it always did, and `rocm storage report` lists it with the rest of the
-Lemonade tree. The install notice below says whether the SDK is offered. On
-Windows only the install is given the SDK; the `lemond` that `rocm serve` starts
-is not (see
+llama.cpp ROCm build, is not reused: Lemonade downloads its own ROCm runtime,
+and `rocm storage report` lists it with the rest of the Lemonade tree. The
+install notice below says whether the SDK is offered. On Windows only the
+install is given the SDK; the `lemond` that `rocm serve` starts is not (see
 [Lemonade and the active ROCm SDK](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-and-the-active-rocm-sdk)).
 
 Before Lemonade writes a new install, whether from
@@ -1650,9 +1649,6 @@ The estimate is built from these parts:
   mixture-of-experts, state-space, hybrid or sliding-window model was among
   them.
 
-How close the estimate came to those loads, and why that describes the fit
-instead of a bound, is written down once, in the
-[`gguf_fit` module documentation](https://github.com/ROCm/rocm-cli/blob/main/crates/rocm-core/src/gguf_fit.rs).
 Another GPU, engine build or batch size can miss by more, so leave headroom.
 
 A sliding-window model still gets a verdict: its KV cache is sized as if every
@@ -1926,9 +1922,19 @@ On an interactive terminal, if the smoke test cannot complete, the summary is
 headed `(smoke test failed)`, shows the status as `started, smoke test failed`
 instead of `ready`, and a note gives the reason and points at
 `rocm logs --service <id>`. ROCm CLI does not stop the server, and the command
-still exits 0. Which failures are detected, and which still read as `ready`, is
-listed in the docs of `run_smoke_test` and `SmokeOutcome` in
-[serve_summary.rs](https://github.com/ROCm/rocm-cli/blob/main/apps/rocm/src/serve_summary.rs).
+still exits 0.
+
+The smoke test is one small chat request. It fails on a refused connection, a
+timeout, an HTTP error status other than 200, an error reported inside the
+response stream, or a response that ends before its declared length or chunked
+framing is complete. An answer with no text is not a failure, because a
+reasoning model can spend its small token budget before emitting any; the
+figures are then empty. It cannot detect a 200 response that carries no stream
+data (an HTML page or plain JSON) or a stream that is closed after its first
+token without such framing, so the summary reads `ready` for those. The
+request is addressed by model name, so when the new server is dead but an older
+ready server serves the same model name, that server answers and the summary
+reads `ready` with its figures.
 
 A model that is still loading is not reported as a finished "not ready"
 summary. The wait fails, and `rocm serve` exits non-zero, when:
@@ -1986,8 +1992,8 @@ services stop` from another shell — is not a crash: the service is never marke
 is the unconfirmed-stop case described above, which still exits with an error —
 that is a stop whose outcome is unknown, not a stop reported as a failure.
 
-The same rule now holds on **every** path a managed engine can die on, not only
-the attached one. A background `rocm serve` whose child dies during the readiness
+The same rule holds on **every** path a managed engine can die on, not only the
+attached one. A background `rocm serve` whose child dies during the readiness
 wait, a `rocm serve --wait` whose server dies before it answers, and a `rocm
 services restart` whose engine dies on start all fail loudly: non-zero exit, the
 reason, and both the service record and the engine state file left `failed`.
@@ -1996,21 +2002,19 @@ service log; `--wait` names the log to read instead of quoting it. A death that 
 `rocm dash`'s stop action — is reported as a stop on all of them instead, and
 rocm itself marks nothing `failed` for it.
 
-That changes the verdict and the message, not every exit code. `rocm serve
---wait` still exits non-zero when a stop ends its wait, because the thing it was
-asked to wait for — the server becoming ready — did not happen. What changed is
-that it now says `the server for service <id> was stopped before it became
-ready` rather than reporting an operator's own stop as the server failing to
-come up, and leaves the record `stopped` rather than `failed`. See the `--wait`
-description below.
+A stop is not always a zero exit. `rocm serve --wait` exits non-zero when a stop
+ends its wait, because the thing it was asked to wait for — the server becoming
+ready — did not happen. It says `the server for service <id> was stopped before
+it became ready`, not that the server failed to come up, and leaves the record
+`stopped` rather than `failed`. See the `--wait` description below.
 
-One caveat, because rocm is not the only writer. The Lemonade and vLLM adapters
-see a SIGTERM'd server as an unsuccessful exit, so they write `failed` to the
-engine state file themselves, and `refresh_from_engine_state` reads that back
-into the record. A deliberate stop of a real adapter-backed service can
-therefore still end up showing `failed`. That is the adapter's verdict rather
-than this stop-versus-crash check, and nothing covers it: the stop scenarios all
-use the scripted engine or planted records, so no real-adapter stop is exercised.
+One caveat, because rocm is not the only writer. The Lemonade and vLLM engine
+adapters treat a server that a termination signal ended as an unsuccessful exit
+and write `failed` to the engine state file themselves, and ROCm CLI reads that
+status back into the record. A deliberate stop of a Lemonade or vLLM server can
+therefore still show `failed`. That status is the engine adapter's report, not
+the result of the stop-versus-crash check above: `rocm services logs
+<service-id>` shows how the server ended.
 
 The distinction is made from the stop's own recorded evidence, not from the
 record's status: a reconciliation that merely notices the processes are gone
@@ -2136,10 +2140,9 @@ when `ROCR_VISIBLE_DEVICES` is set, because the two orderings can diverge.
 Under the default `gpu_required` policy, `rocm serve` on a host with no usable
 AMD GPU fails fast with `no usable AMD GPU detected`, before any engine is
 prepared or downloaded. A `rocm serve` that matches an **already-running
-managed service for the same engine and model** now skips that refusal and
-prints the reuse summary instead. This is a real change to a refusal you might be
-relying on: on a GPU-less host, `rocm serve <model>` can now succeed where it
-previously always failed.
+managed service for the same engine and model** skips that refusal and prints
+the reuse summary instead. So on a GPU-less host, `rocm serve <model>` can
+succeed when a matching service is already running, and fails fast otherwise.
 
 The exemption is limited to that case, and nothing else about `gpu_required`
 changes. The reused service was vetted against the policy at its own launch,
@@ -2323,9 +2326,9 @@ no `device` line rather than holding up the rest of the list. That cap is not
 universal: an external plugin engine is run as a child process and waited on
 without a deadline, so one that never exits can hold the listing indefinitely.
 Only the engines shipped here are bounded. The same applies to asking about servers in
-`rocm chat`, which prints the same list. `list --json` is unaffected: it emits
-the stored service records, which have no `device` field, asks no server
-anything, and returns as fast as it always did.
+`rocm chat`, which prints the same list. `list --json` asks no server anything:
+it emits the stored service records, which have no `device` field, so it
+returns immediately.
 
 `restart` starts a server again only once its stop has confirmed that every
 recorded process is gone; if the stop cannot confirm that, it says so, starts
@@ -2560,11 +2563,9 @@ read-only status question can still be answered from the CLI's own checks and
 exits 0.
 
 In the interactive chat session, if no local engine is reachable and no API
-key or URL is configured, chat falls back to the no-key ChatGPT OAuth sign-in.
-That backend logs a warning and ignores all three sampling flags. This is an
-upstream rig-core limitation that ROCm CLI can't forward around; see
-[#664](https://github.com/ROCm/rocm-cli/issues/664). The non-interactive
-`--prompt` and piped-input path never reaches this fallback.
+key or URL is configured, chat falls back to the no-key ChatGPT sign-in. That
+backend ignores all three sampling flags and logs a warning saying so. The
+non-interactive `--prompt` and piped-input path never reaches this fallback.
 
 ### ComfyUI
 
@@ -2886,8 +2887,9 @@ caches above, the interpreter folder is not named in the review. If
 it and `uv` uses that folder instead of `<data-dir>/python`; `uninstall` has no
 check of its own for it, so it is deleted, without a warning, only when it
 happens to sit inside a config, data or cache folder being removed, and left
-alone otherwise. Interpreters installed before this change stay where they were:
-they are not migrated or cleaned up, and `uninstall` does not touch them.
+alone otherwise. Interpreters that an earlier version provisioned somewhere else
+stay where they were: they are not migrated or cleaned up, and `uninstall` does
+not touch them.
 
 `rocm uninstall` removes a config, data, or cache folder inside your home
 folder as usual. It never removes:
