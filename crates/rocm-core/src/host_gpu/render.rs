@@ -355,6 +355,25 @@ impl ExamineSummary {
     }
 
     pub fn render_text(&self) -> String {
+        self.render_text_with_host_category(None)
+    }
+
+    /// [`render_text`](Self::render_text), with the `host_category:` line after
+    /// `rocm_support:` when a category is given.
+    ///
+    /// The summary cannot compute the category itself: it needs the
+    /// examination (container state, the GPU list), which only the caller
+    /// that probed both holds. `None` prints no line, so a caller without an
+    /// examination, or on an unsupported platform, prints what it always did.
+    pub fn render_text_with_host_category(
+        &self,
+        host_category: Option<crate::HostCategory>,
+    ) -> String {
+        let host_category_line = host_category.map_or_else(String::new, |category| {
+            format!("  host_category: {category}\n")
+        });
+        let mut rocm_support = self.rocm_support_line();
+        rocm_support.push_str(&host_category_line);
         let legacy_paths = if self.legacy_rocm.paths.is_empty() {
             "<none>".to_owned()
         } else {
@@ -390,7 +409,7 @@ impl ExamineSummary {
             self.compatible_therock_family
                 .as_deref()
                 .unwrap_or("<unknown>"),
-            self.rocm_support_line(),
+            rocm_support,
             self.detected_therock_family
                 .as_deref()
                 .unwrap_or("<not detected>"),
@@ -605,6 +624,65 @@ mod tests {
             }],
             ..VulkanSupport::default()
         })
+    }
+
+    #[test]
+    fn the_host_category_line_follows_rocm_support_and_nothing_else_changes() {
+        let summary = examine_summary_with_gpu(Some("gfx1100"), Some("gfx110X-all"));
+        let plain = summary.render_text();
+        let with_category =
+            summary.render_text_with_host_category(Some(crate::HostCategory::Supported));
+
+        assert!(!plain.contains("host_category"), "{plain}");
+        let lines: Vec<&str> = with_category.lines().collect();
+        let support = lines
+            .iter()
+            .position(|line| line.starts_with("  rocm_support:"))
+            .expect("the rocm_support line");
+        assert_eq!(
+            lines[support + 1],
+            "  host_category: supported",
+            "{with_category}"
+        );
+        let without_the_line: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| !line.starts_with("  host_category:"))
+            .collect();
+        assert_eq!(
+            without_the_line.join("\n") + "\n",
+            plain,
+            "every other line is as render_text prints it"
+        );
+        assert_eq!(
+            summary.render_text_with_host_category(None),
+            plain,
+            "no category, no line"
+        );
+    }
+
+    #[test]
+    fn the_host_category_line_states_each_category_by_its_json_name() {
+        let summary = examine_summary_with_gpu(None, None);
+        for (category, expected) in [
+            (crate::HostCategory::PlatformLimited, "platform-limited"),
+            (crate::HostCategory::NoGpu, "no-gpu"),
+            (
+                crate::HostCategory::UnrecognizedDevice,
+                "unrecognized-device",
+            ),
+            (
+                crate::HostCategory::UnsupportedHardware,
+                "unsupported-hardware",
+            ),
+            (crate::HostCategory::Supported, "supported"),
+        ] {
+            let rendered = summary.render_text_with_host_category(Some(category));
+            assert!(
+                rendered.contains(&format!("\n  host_category: {expected}\n")),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]

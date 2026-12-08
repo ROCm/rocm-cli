@@ -62,8 +62,8 @@ commands that do not have it yet.
 
 | Command | Today | Decision | Proven by |
 |---|---|---|---|
-| `rocm examine` | supported; pretty JSON | supported, frozen | `examine-07`, `examine-08`; `examination_top_level_keys_match_examine_py_contract` |
-| `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03` |
+| `rocm examine` | supported; pretty JSON | supported, frozen | `examine-07`, `examine-08`; `examination_top_level_keys_match_examine_py_contract`; `the_category_is_stated_under_summary_for_each_kind_of_host` |
+| `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03`; `the_report_states_the_host_category_for_each_kind_of_host` |
 | `rocm fix` | the catalog only: `--json` is refused with a fix id; `contract_version` 1 | catalog supported, frozen; a JSON result for applying one fix waits for the envelope | `skill-07` |
 | `rocm update` | supported for the check; one compact JSON line, not pretty, and refused with `--apply` and `--dry-run` | supported; the compact form is a known difference from the others | `update-02`, `update-03` |
 | `rocm storage report` | supported; pretty JSON through `JsonOrText` | supported | `json_or_text_impl_renders_the_report_and_serializes_it` |
@@ -80,6 +80,35 @@ commands that do not have it yet.
 Commands not in the table (for example `rocm engines list`, `rocm config show`,
 `rocm automations list`, `rocm comfyui status`, `rocm setup status`,
 `rocm version`) have no `--json` and no decision recorded yet.
+
+## `host_category` in `rocm examine --json` and `rocm diagnose --json`
+
+Both commands state what kind of machine this is for using ROCm, computed by the
+same function ([host_category.rs](../crates/rocm-core/src/host_category.rs)'s
+`HostCategory::of_examination`) from the examination, so they agree for one
+host. `rocm examine` prints it as a `host_category:` line after `rocm_support:`,
+and only when there is a category.
+
+| Where | Value |
+|---|---|
+| `rocm examine --json` | `summary.host_category`. Under `summary` and not at the top level because the Examination's top-level fields are a frozen contract (above) |
+| `rocm diagnose --json` | `host_category` at the top level of the report. Not part of the `--report` document, which carries no host description |
+
+| Value | Means |
+|---|---|
+| `platform-limited` | WSL2, or a container that cannot see the GPU device nodes (`/dev/kfd`, `/dev/dri/renderD*`). The environment limits ROCm here, whatever the hardware is |
+| `no-gpu` | no AMD GPU was found |
+| `unrecognized-device` | an AMD GPU is present but the CLI cannot place it: no gfx target was reported, or the target is in neither the supported families nor the known-unsupported list. A gap in what the CLI knows, not a verdict on the card |
+| `unsupported-hardware` | every AMD GPU is a target ROCm has no build for (gfx90c, for one) |
+| `supported` | an AMD GPU in a family ROCm builds for is present |
+
+The value is `null` (the key is still there) on a platform that is neither Linux,
+Windows nor WSL2, which is exactly when `rocm diagnose` reports `out_of_scope`. It
+describes the hardware and the environment and does not judge the install: a
+broken install on supported hardware is `supported`, and shows as a finding in
+`matched[]`. It sits beside, and does not replace, `Examination.status` (the
+environment verdict) and the `rocm_support` line (which keeps the finer Vulkan
+detail). One supported GPU makes the host `supported`, as `info-20` reasons.
 
 ## `rocm runtimes list --json`
 

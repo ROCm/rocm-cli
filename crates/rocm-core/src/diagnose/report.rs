@@ -346,6 +346,7 @@ mod tests {
                 url: "https://example.invalid".to_owned(),
             },
             out_of_scope: None,
+            host_category: None,
             model: None,
             provenance: None,
         };
@@ -578,6 +579,7 @@ mod tests {
             high_confidence_threshold: HIGH_CONFIDENCE,
             route_when_no_match: upstream_route("rocm-core"),
             out_of_scope: None,
+            host_category: None,
             model: None,
             provenance: None,
         };

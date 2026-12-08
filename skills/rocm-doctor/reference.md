@@ -65,6 +65,13 @@ that were ignored.
 - `out_of_scope` — set when the host's platform family has no catalog entries at all,
   and then `matched` is empty. Linux, Windows and WSL2 each have entries, so it does
   not fire on them.
+- `host_category` — what kind of machine this is for using ROCm: `platform-limited`
+  (WSL2, or a container that cannot see the GPU device nodes), `no-gpu`,
+  `unrecognized-device` (an AMD GPU the CLI cannot place), `unsupported-hardware`
+  (every AMD GPU is one ROCm has no build for) or `supported`. It is `null` exactly
+  when `out_of_scope` is set. It describes the hardware and the environment, not the
+  install: a broken install on supported hardware is still `supported`, and shows in
+  `matched[]`. `rocm examine --json` states the same value as `summary.host_category`.
 - `route_when_no_match` — `{ target, url }`, the upstream tracker for when
   `has_match` is false. [Framework routing](#framework-routing) lists what it returns.
 - `model` — set only when `--model <ref>` was passed; otherwise not set. Answers

@@ -77,6 +77,13 @@ impl HostCategory {
         }
     }
 
+    /// The category of the host an examination describes: what `rocm diagnose`
+    /// and `rocm examine --json` both state, computed here so they cannot
+    /// classify one examination two ways.
+    pub fn of_examination(e: &Examination) -> Option<Self> {
+        Self::classify(&HostCategoryInput::from_examination(e))
+    }
+
     /// The category of the host `input` describes.
     ///
     /// Precedence: platform-limited, no GPU, unrecognized device, unsupported

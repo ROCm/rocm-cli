@@ -13,8 +13,9 @@
 //! Mechanically relocated from `main.rs` with no behavior change; see
 //! `docs/architecture.md`. `examine` is `pub(crate)`: `dispatch()` calls it
 //! through the re-import `use crate::examine_cmd::examine;`. The two document
-//! types have no user outside this module and stay private. There is no test
-//! in this crate that calls `examine` or builds the document directly.
+//! types have no user outside this module and stay private. No test calls
+//! `examine` itself; the tests below build the document through
+//! `ExamineJsonSummary::new`, the one place `summary.host_category` is set.
 
 use anyhow::Result;
 use rocm_core::{AppPaths, ExamineSummary, RocmCliConfig};
@@ -47,6 +48,12 @@ struct ExamineJson<'a> {
 struct ExamineJsonSummary<'a> {
     #[serde(flatten)]
     host: &'a ExamineSummary,
+    /// What kind of machine this is for using ROCm, the same value
+    /// `rocm diagnose --json` states at its top level; `null` on a platform
+    /// that is neither Linux, Windows nor WSL2. Here and not on the examination
+    /// because `Examination`'s top-level fields mirror `examine.py` and are
+    /// frozen (`examination_top_level_keys_match_examine_py_contract`).
+    host_category: Option<rocm_core::HostCategory>,
     /// What the user configured — `None` means unset, exactly as the text form's
     /// `<platform default>` does. Distinct from `effective_default_engine`.
     configured_default_engine: Option<&'a str>,
@@ -70,6 +77,37 @@ struct ExamineJsonSummary<'a> {
     /// The text form's sibling fact, derived from `setup_runtime_root` rather
     /// than stored, so it cannot drift from where the pip cache actually goes.
     setup_runtime_pip_cache_dir: Option<String>,
+}
+
+/// The three paths `--json` reports about the runtimes, resolved by the caller
+/// from the registry and the config.
+struct RuntimeRoots {
+    active_runtime_root: Option<String>,
+    setup_runtime_root: Option<String>,
+    setup_runtime_pip_cache_dir: Option<String>,
+}
+
+impl<'a> ExamineJsonSummary<'a> {
+    fn new(
+        examination: &rocm_core::Examination,
+        host: &'a ExamineSummary,
+        config: &'a RocmCliConfig,
+        roots: RuntimeRoots,
+    ) -> Self {
+        let configured_default_engine = config.default_engine.as_deref();
+        Self {
+            configured_default_engine,
+            effective_default_engine: configured_default_engine.unwrap_or(&host.default_engine),
+            active_runtime_id: config.default_runtime_id.as_deref(),
+            active_runtime_key: config.active_runtime_key.as_deref(),
+            previous_runtime_key: config.previous_runtime_key.as_deref(),
+            active_runtime_root: roots.active_runtime_root,
+            setup_runtime_root: roots.setup_runtime_root,
+            setup_runtime_pip_cache_dir: roots.setup_runtime_pip_cache_dir,
+            host_category: rocm_core::HostCategory::of_examination(examination),
+            host,
+        }
+    }
 }
 
 pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Result<()> {
@@ -96,7 +134,6 @@ pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Resul
         // `has_amd_gpu`, so take it from here rather than leave the two forms
         // to disagree on a healthy host.
         examination.adopt_wsl_host_gpu(host.detected_gfx_target.is_some());
-        let configured_default_engine = config.default_engine.as_deref();
         // Same resolution the human report uses, minus the recovery write above:
         // an unreadable registry leaves the root `null` rather than failing the
         // inspection, which is the weaker answer but still an answer.
@@ -108,17 +145,16 @@ pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Resul
             .unzip();
         let document = ExamineJson {
             examination: &examination,
-            summary: ExamineJsonSummary {
-                configured_default_engine,
-                effective_default_engine: configured_default_engine.unwrap_or(&host.default_engine),
-                active_runtime_id: config.default_runtime_id.as_deref(),
-                active_runtime_key: config.active_runtime_key.as_deref(),
-                previous_runtime_key: config.previous_runtime_key.as_deref(),
-                active_runtime_root,
-                setup_runtime_root,
-                setup_runtime_pip_cache_dir,
-                host: &host,
-            },
+            summary: ExamineJsonSummary::new(
+                &examination,
+                &host,
+                &config,
+                RuntimeRoots {
+                    active_runtime_root,
+                    setup_runtime_root,
+                    setup_runtime_pip_cache_dir,
+                },
+            ),
         };
         println!("{}", serde_json::to_string_pretty(&document)?);
         return Ok(());
@@ -131,4 +167,91 @@ pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Resul
         println!("\n{}", rocm_core::WSL_PLATFORM_NOTE);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver_plan::tests::test_examine;
+    use rocm_core::examine::Gpu;
+
+    fn document_for(examination: &rocm_core::Examination) -> serde_json::Value {
+        let host = test_examine("linux", false);
+        let config = RocmCliConfig::default();
+        let document = ExamineJson {
+            examination,
+            summary: ExamineJsonSummary::new(
+                examination,
+                &host,
+                &config,
+                RuntimeRoots {
+                    active_runtime_root: None,
+                    setup_runtime_root: None,
+                    setup_runtime_pip_cache_dir: None,
+                },
+            ),
+        };
+        serde_json::to_value(&document).expect("the document serializes")
+    }
+
+    fn linux_with(gfx_targets: &[&str]) -> rocm_core::Examination {
+        rocm_core::Examination {
+            os_family: "linux".to_owned(),
+            has_amd_gpu: !gfx_targets.is_empty(),
+            gpus: gfx_targets
+                .iter()
+                .map(|gfx| Gpu {
+                    name: "GPU".to_owned(),
+                    gfx_target: (*gfx).to_owned(),
+                    pci_id: "0000:03:00.0".to_owned(),
+                    is_apu: None,
+                    is_amd: true,
+                    pci_device_id: None,
+                })
+                .collect(),
+            ..rocm_core::Examination::default()
+        }
+    }
+
+    #[test]
+    fn the_category_is_stated_under_summary_for_each_kind_of_host() {
+        let mut wsl = linux_with(&["gfx1100"]);
+        wsl.is_wsl = true;
+        let mut container = linux_with(&["gfx1100"]);
+        container.in_container = true;
+        container.container_kind = "docker".to_owned();
+        let cases = [
+            (linux_with(&["gfx1100"]), "supported"),
+            (linux_with(&["gfx90c"]), "unsupported-hardware"),
+            (linux_with(&["gfx9999"]), "unrecognized-device"),
+            (linux_with(&[]), "no-gpu"),
+            (wsl, "platform-limited"),
+            (container, "platform-limited"),
+        ];
+        for (examination, expected) in cases {
+            let value = document_for(&examination);
+            assert_eq!(
+                value["summary"]["host_category"], expected,
+                "{:?}",
+                examination.gpus
+            );
+            assert_eq!(
+                value.get("host_category"),
+                None,
+                "the category is not a top-level key: that set mirrors examine.py and is frozen"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unsupported_platform_states_a_null_category() {
+        let mut examination = linux_with(&["gfx1100"]);
+        examination.os_family = "darwin".to_owned();
+        let value = document_for(&examination);
+        assert_eq!(
+            value["summary"].get("host_category"),
+            Some(&serde_json::Value::Null),
+            "the key is present and null, not absent"
+        );
+    }
 }

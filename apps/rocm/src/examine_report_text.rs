@@ -129,7 +129,7 @@ pub(crate) fn examine_human_report(
 ) -> Result<(String, ExamineSummary)> {
     recover_setup_runtime_registration(paths, config)?;
     let summary = ExamineSummary::gather()?;
-    let output = render_examine_human_report(paths, config, &summary)?;
+    let output = render_examine_human_report(paths, config, &summary, None)?;
     Ok((output, summary))
 }
 
@@ -147,7 +147,8 @@ pub(crate) fn examine_human_report_with_examination(
     recover_setup_runtime_registration(paths, config)?;
     let (examination, summary) =
         rocm_core::Examination::probe_with_summary(rocm_core::FrameworkProbe::Skip, None)?;
-    let output = render_examine_human_report(paths, config, &summary)?;
+    let host_category = rocm_core::HostCategory::of_examination(&examination);
+    let output = render_examine_human_report(paths, config, &summary, host_category)?;
     Ok((output, summary, examination))
 }
 
@@ -155,9 +156,10 @@ fn render_examine_human_report(
     paths: &AppPaths,
     config: &RocmCliConfig,
     summary: &ExamineSummary,
+    host_category: Option<rocm_core::HostCategory>,
 ) -> Result<String> {
     let mut output = render_examine_plain_header(summary);
-    output.push_str(&summary.render_text());
+    output.push_str(&summary.render_text_with_host_category(host_category));
     append_examine_runtime_state(&mut output, paths, config)?;
     // `summary` already carries the Vulkan probe result, so the support level
     // here is the verified one: this is the surface other messages send people

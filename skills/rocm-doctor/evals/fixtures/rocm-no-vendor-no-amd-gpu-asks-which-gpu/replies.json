@@ -10,7 +10,7 @@
     "rc": 0
   },
   "diagnose_json": {
-    "stdout": "{\n  \"matched\": [],\n  \"has_match\": false,\n  \"min_score_for_match\": 50,\n  \"high_confidence_threshold\": 75,\n  \"route_when_no_match\": {\n    \"target\": \"rocm-core\",\n    \"url\": \"https://github.com/ROCm/ROCm/issues\"\n  },\n  \"out_of_scope\": null,\n  \"model\": null\n}\n",
+    "stdout": "{\n  \"matched\": [],\n  \"has_match\": false,\n  \"min_score_for_match\": 50,\n  \"high_confidence_threshold\": 75,\n  \"route_when_no_match\": {\n    \"target\": \"rocm-core\",\n    \"url\": \"https://github.com/ROCm/ROCm/issues\"\n  },\n  \"out_of_scope\": null,\n  \"host_category\": \"no-gpu\",\n  \"model\": null\n}\n",
     "stderr": "",
     "rc": 0
   },

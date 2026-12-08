@@ -639,6 +639,7 @@ mod tests {
                 url: String::new(),
             },
             out_of_scope: None,
+            host_category: None,
             model: None,
             provenance: None,
         }

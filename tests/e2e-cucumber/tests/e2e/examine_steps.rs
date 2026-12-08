@@ -688,6 +688,11 @@ const FACTS_A_TOOL_ALSO_NEEDS: &[(&str, &[&str])] = &[
         &["detected_gfx_target", "gfx_target"],
     ),
     ("effective_default_engine", &["effective_default_engine"]),
+    // The kind of machine for using ROCm, which `rocm diagnose --json` states
+    // under the same name at its top level. Only the examination can tell
+    // "a GPU the CLI cannot place" from "no GPU", so a caller cannot work it out
+    // from the other fields.
+    ("host_category", &["host_category"]),
     ("legacy_rocm_status", &["legacy_rocm_status", "legacy_rocm"]),
     (
         "managed_runtimes",
@@ -844,6 +849,17 @@ async fn assert_json_states_what_human_does(world: &mut E2eWorld) {
         "the machine-readable form withholds what the readable one states:\n{}\n\n\
          A caller reading `--json` cannot learn these without scraping text.",
         withheld.join("\n")
+    );
+    // The category is held to its value, not only to its name, and in both
+    // directions: the text prints the line only when there is a category, and
+    // `--json` states `null` exactly then, so the two are `None` together.
+    assert_eq!(
+        human_states(human, "host_category"),
+        value
+            .pointer("/summary/host_category")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        "the readable form and `--json` state different host categories:\n{value:#}"
     );
 }
 

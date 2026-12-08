@@ -319,6 +319,52 @@ mod tests {
         assert_eq!(parsed.groups_on_host, None);
     }
 
+    /// A CLI that predates the per-GPU PCI id lists its GPUs without it; the id
+    /// then reads as "not known", never as a failure to parse.
+    #[test]
+    fn a_remote_on_an_older_cli_without_a_gpu_pci_device_id_still_parses() {
+        let mut value: serde_json::Value = serde_json::from_str(&examine_json()).unwrap();
+        value["gpus"] = serde_json::json!([{
+            "name": "AMD Radeon RX 7900 XTX",
+            "gfx_target": "gfx1100",
+            "pci_id": "0000:c3:00.0",
+            "is_apu": false,
+            "is_amd": true
+        }]);
+        let parsed = parse_examination(&value.to_string()).expect("older remote must parse");
+        assert_eq!(parsed.gpus.len(), 1);
+        assert_eq!(parsed.gpus[0].pci_device_id, None);
+    }
+
+    /// A newer remote states its own `summary.host_category`. That describes the
+    /// machine that printed it, like every other summary field, so it is ignored:
+    /// the category of the machine as this CLI reads it comes from the examination.
+    #[test]
+    fn a_remotes_stated_host_category_is_ignored_not_adopted() {
+        let mut value: serde_json::Value = serde_json::from_str(&examine_json()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.insert("os_family".to_owned(), serde_json::json!("linux"));
+        object.insert("is_wsl".to_owned(), serde_json::json!(false));
+        object.insert("in_container".to_owned(), serde_json::json!(false));
+        object.insert(
+            "gpus".to_owned(),
+            serde_json::json!([{
+                "name": "AMD Radeon RX 7900 XTX",
+                "gfx_target": "gfx1100",
+                "pci_id": "0000:c3:00.0",
+                "is_apu": false,
+                "is_amd": true,
+                "pci_device_id": "1002:744c"
+            }]),
+        );
+        object["summary"]["host_category"] = serde_json::json!("unsupported-hardware");
+        let parsed = parse_examination(&value.to_string()).expect("a newer remote must parse");
+        assert_eq!(
+            rocm_core::HostCategory::of_examination(&parsed),
+            Some(rocm_core::HostCategory::Supported)
+        );
+    }
+
     #[test]
     fn a_remote_on_another_version_says_so_instead_of_failing_obscurely() {
         let error = parse_examination(r#"{"unexpected": true}"#)
@@ -371,6 +417,7 @@ mod tests {
                 url: "https://example.invalid/issues".to_owned(),
             },
             out_of_scope: None,
+            host_category: None,
             // These fixtures exercise the remote renderer, which prints the
             // environment half of a report. A model verdict rides on top of
             // that half rather than replacing it, so there is nothing for these

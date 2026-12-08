@@ -920,6 +920,7 @@ mod tests {
                 url: "https://example.invalid".to_owned(),
             },
             out_of_scope: None,
+            host_category: None,
             model: None,
             provenance: None,
         };

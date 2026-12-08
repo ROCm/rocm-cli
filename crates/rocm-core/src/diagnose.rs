@@ -22,6 +22,7 @@
 //! text report, and `linux`, `windows`, `wsl`, `host` and `engine` the checks.
 
 use crate::examine::Examination;
+use crate::host_category::HostCategory;
 use catalog::{
     platform_family, reads_engine_here, run_all_checks, take_applicability_from_the_catalog,
     uncovered_platform_message,
@@ -224,6 +225,19 @@ pub struct DiagnoseReport {
     /// `an_out_of_scope_report_never_carries_matched_entries`.
     #[serde(default)]
     pub out_of_scope: Option<String>,
+    /// What kind of machine this is for using ROCm, in the vocabulary
+    /// `rocm examine --json` states under `summary.host_category`
+    /// ([`HostCategory`]); both are derived from the same [`Examination`] by
+    /// the same rule, so they agree for one host.
+    ///
+    /// `None` exactly when the report is `out_of_scope`: an unsupported platform
+    /// has no category, and the test `the_category_is_absent_exactly_when_the_report_is_out_of_scope`
+    /// keeps the two in step. `#[serde(default)]` so a payload written before the
+    /// field existed still deserializes (`a_report_written_before_the_category_existed_still_reads`).
+    /// Not part of the shared report envelope, which carries no host
+    /// description.
+    #[serde(default)]
+    pub host_category: Option<HostCategory>,
     /// The verdict on a model, when `--model` named one.
     ///
     /// Attached by the caller after the fact rather than produced by
@@ -409,6 +423,11 @@ pub fn diagnose_with_engine(
         min_score_for_match: MIN_SCORE_FOR_MATCH,
         high_confidence_threshold: HIGH_CONFIDENCE,
         route_when_no_match: route_when_no_match(e),
+        host_category: if out_of_scope.is_none() {
+            HostCategory::of_examination(e)
+        } else {
+            None
+        },
         out_of_scope,
         model: None,
         provenance,
@@ -419,6 +438,105 @@ pub fn diagnose_with_engine(
 mod tests {
     use super::test_support::linux_base;
     use super::*;
+    fn amd_gpu(gfx: &str) -> crate::examine::Gpu {
+        crate::examine::Gpu {
+            name: "GPU".to_owned(),
+            gfx_target: gfx.to_owned(),
+            pci_id: "0000:03:00.0".to_owned(),
+            is_apu: None,
+            is_amd: true,
+            pci_device_id: None,
+        }
+    }
+
+    fn linux_with_gpus(gfx_targets: &[&str]) -> Examination {
+        let mut e = linux_base();
+        e.has_amd_gpu = !gfx_targets.is_empty();
+        e.gpus = gfx_targets.iter().map(|gfx| amd_gpu(gfx)).collect();
+        e
+    }
+
+    fn category_in_json(e: &Examination) -> serde_json::Value {
+        let json = render_report_json(&diagnose(e, "")).expect("the report serializes");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("it is JSON");
+        value
+            .get("host_category")
+            .cloned()
+            .expect("the key is always present")
+    }
+
+    #[test]
+    fn the_report_states_the_host_category_for_each_kind_of_host() {
+        let mut container = linux_with_gpus(&["gfx1100"]);
+        container.in_container = true;
+        container.container_kind = "docker".to_owned();
+        container.kfd = Some(crate::examine::Device {
+            path: "/dev/kfd".to_owned(),
+            exists: false,
+            ..crate::examine::Device::default()
+        });
+        let mut wsl = test_support::wsl_base();
+        wsl.gpus = vec![amd_gpu("gfx1100")];
+        let cases = [
+            (linux_with_gpus(&["gfx1100"]), "supported"),
+            (linux_with_gpus(&["gfx90c"]), "unsupported-hardware"),
+            (linux_with_gpus(&["gfx9999"]), "unrecognized-device"),
+            (linux_with_gpus(&[]), "no-gpu"),
+            (wsl, "platform-limited"),
+            (container, "platform-limited"),
+        ];
+        for (e, expected) in cases {
+            assert_eq!(category_in_json(&e), expected, "gpus {:?}", e.gpus);
+            assert_eq!(
+                category_in_json(&e),
+                serde_json::to_value(HostCategory::of_examination(&e)).expect("serializes"),
+                "the report and `rocm examine --json` classify one examination alike"
+            );
+        }
+    }
+
+    #[test]
+    fn the_category_is_absent_exactly_when_the_report_is_out_of_scope() {
+        for os_family in ["linux", "windows", "darwin", "freebsd", "unknown"] {
+            let mut e = linux_with_gpus(&["gfx1100"]);
+            e.os_family = os_family.to_owned();
+            let report = diagnose(&e, "");
+            assert_eq!(
+                report.out_of_scope.is_some(),
+                report.host_category.is_none(),
+                "{os_family}: {:?} vs {:?}",
+                report.out_of_scope,
+                report.host_category
+            );
+            if report.out_of_scope.is_some() {
+                assert_eq!(
+                    category_in_json(&e),
+                    serde_json::Value::Null,
+                    "{os_family}: the key is present and null, not absent"
+                );
+            }
+        }
+        assert!(
+            diagnose(&test_support::wsl_base(), "")
+                .host_category
+                .is_some(),
+            "WSL2 is a covered platform with a category"
+        );
+    }
+
+    #[test]
+    fn a_report_written_before_the_category_existed_still_reads() {
+        let report = diagnose(&linux_with_gpus(&["gfx1100"]), "");
+        assert_eq!(report.host_category, Some(HostCategory::Supported));
+        let mut value = serde_json::to_value(&report).expect("serializes");
+        value
+            .as_object_mut()
+            .expect("an object")
+            .remove("host_category");
+        let older: DiagnoseReport =
+            serde_json::from_value(value).expect("an older host's report must still read");
+        assert_eq!(older.host_category, None);
+    }
 
     /// `take_applicability_from_the_catalog` is the only place that may fill in
     /// `Fix::auto_applicable`. Every checker used to set it by hand instead --
