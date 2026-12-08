@@ -406,19 +406,7 @@ Feature: Model serving
   # e2e-selfhosted.yml) on a host that has Docker and a supported GPU.
   # On a host without Docker they skip (the nightly job logs whether Docker is
   # reachable). serve-27's stop failure on Strix Halo Ubuntu (rocm-cli#1058)
-  # passed on the 2026-11-15 and 2026-11-16 nightlies, so its xfail row is gone
-  # and it stays expect-pass. The stop can race: after a deliberate stop,
-  # `stop_service` and the supervisor's `finish_after_exit` (both in
-  # engines/aim/src/process.rs) each remove the container, and Docker refuses
-  # the second `docker rm -f` with `removal of container ... is already in
-  # progress`. `remove` in engines/aim/src/docker.rs retries on that reply until
-  # `REMOVAL_IN_PROGRESS_WAIT`; the unit tests
-  # `remove_waits_out_a_removal_that_is_already_in_progress`,
-  # `remove_fails_when_a_removal_in_progress_never_finishes` (docker.rs) and
-  # `a_forced_stop_survives_a_removal_already_in_progress` (process.rs, the stop
-  # `rocm services stop` sends) hold the retry and its bound. A stop that still
-  # fails with it ends its `not confirmed: the engine's own stop failed:`
-  # evidence line with `still in progress after`: the removal outlasted the wait.
+  # passed on the 2026-11-15 and 2026-11-16 nightlies, so its xfail row is gone.
   # `@serve-timeout:1200`
   # widens both the harness's readiness poll and the CLI's own
   # ROCM_CLI_AIM_READY_TIMEOUT_SECS (see isolate_cmd) — a cold-start HF weight
@@ -439,6 +427,20 @@ Feature: Model serving
   # on (`stop_managed_services`, via the `stop_aim_service` step), and the
   # same serve+inference fixture `serve-26` uses, rather than adding a new
   # stop/restart mechanism just for AIM.
+  #
+  # It stays expect-pass (no xfail row), but the stop it checks can race: after
+  # a deliberate stop, `stop_service` and the supervisor's `finish_after_exit`
+  # (both in engines/aim/src/process.rs) each remove the container, and Docker
+  # refuses the second `docker rm -f` with `removal of container ... is already
+  # in progress`. `remove` in engines/aim/src/docker.rs retries on that reply
+  # until `REMOVAL_IN_PROGRESS_WAIT`; the unit tests
+  # `remove_waits_out_a_removal_that_is_already_in_progress`,
+  # `remove_fails_when_a_removal_in_progress_never_finishes` (docker.rs) and
+  # `a_forced_stop_survives_a_removal_already_in_progress` (process.rs, the stop
+  # `rocm services stop` sends) hold the retry and its bound. A stop that still
+  # fails with it carries `still in progress after` and the wait (30s) in the
+  # `not confirmed: the engine's own stop failed:` evidence line (the line is
+  # built in apps/rocm/src/services_text.rs): the removal outlasted the wait.
   @id:serve-aim-lifecycle-parity @requires-gpu @requires-engine:aim @serve-timeout:1200 @nightly
   Scenario: serve-27 - A stopped AIM service can be restarted and serves inference again
     Given a managed runtime is active
