@@ -462,7 +462,7 @@ echo \"Summarize this\" | rocm chat --provider anthropic")]
         )]
         tools: bool,
         /// Use the offline chat mock when launching the interactive dash chat.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         chat_mock: bool,
     },
     /// Install ROCm, drivers, or related local AI components.
@@ -834,7 +834,7 @@ rocm logs --search error timeout")]
         #[arg(long, conflicts_with = "replay")]
         demo: bool,
         /// Use the offline mock chat backend (no live LLM).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         chat_mock: bool,
     },
     /// Saturate a local OpenAI-compatible endpoint and report rough client-side
@@ -1361,6 +1361,25 @@ mod tests {
                 help_says_preview,
                 "the Quick reference row for `rocm {name}` must start with `[preview]` exactly when `rocm --help` marks the command [preview]: {description}"
             );
+        }
+    }
+
+    #[test]
+    fn chat_mock_is_accepted_but_not_listed_in_help() {
+        for name in ["chat", "dash"] {
+            let mut root = Cli::command();
+            let help = root
+                .find_subcommand_mut(name)
+                .unwrap_or_else(|| panic!("no `{name}` subcommand"))
+                .render_long_help()
+                .to_string();
+            assert!(
+                !help.contains("--chat-mock"),
+                "`rocm {name} --help` must not list --chat-mock:\n{help}"
+            );
+            Cli::try_parse_from(["rocm", name, "--chat-mock"]).unwrap_or_else(|error| {
+                panic!("`rocm {name} --chat-mock` must still parse: {error}")
+            });
         }
     }
 
