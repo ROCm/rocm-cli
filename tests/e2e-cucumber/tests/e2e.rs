@@ -1188,6 +1188,23 @@ pub fn run_rocm_ok(world: &E2eWorld, args: &[&str]) -> String {
     stdout
 }
 
+/// [`run_rocm_ok`] that lets an SDK preview fail only with `dry_run_refusal:`.
+///
+/// For a scenario about what an earlier-layout plan resolved, not about the GPU
+/// target. That layout takes its exact target from the host, so on a host with no
+/// matching GPU the preview prints its whole plan and then exits non-zero with a
+/// `dry_run_refusal:` line, the refusal a real install makes (scenario runtime-34
+/// asserts that itself). Any other failure still fails the step.
+pub fn run_rocm_sdk_plan(world: &E2eWorld, args: &[&str]) -> String {
+    let (stdout, stderr, rc) = run_rocm(world, args);
+    assert!(
+        rc == 0 || stdout.contains("\n  dry_run_refusal:"),
+        "{}",
+        cli_failure_report(args, rc, &stdout, &stderr)
+    );
+    stdout
+}
+
 /// Like [`run_rocm`], but writes `stdin` to the child's standard input and sets
 /// extra environment variables on the child.
 ///

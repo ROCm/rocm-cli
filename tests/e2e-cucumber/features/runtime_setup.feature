@@ -762,3 +762,23 @@ Feature: Runtime configuration
     When the user installs the Lemonade engine
     Then the install reuses Lemonade's pinned backend without trying the alignment again
     And the user is told the alignment failed and how to try it again
+
+  # A preview is not allowed to succeed on a plan the real install refuses. A
+  # real wheel install needs the exact `device-<target>` of the GPU it runs on and
+  # refuses without one; the preview used to print a whole plan (carrying
+  # `device-<undetermined>` in its package specs) and exit 0, and the refusal then
+  # sent the user back to `--dry-run`. Now the preview prints the same plan, says a
+  # real install would fail and why, and exits non-zero.
+  #
+  # `@requires-no-gpu`: on a host that detects a GPU the target is determined and
+  # the preview is rightly a success. The real install's refusal text (no
+  # `--dry-run` advice, the command it names is `rocm examine`) is asserted by the
+  # unit test `the_undetermined_target_refusal_offers_no_dead_end` in
+  # `apps/rocm/src/therock.rs`; a real install here would first have to prepare a
+  # Python.
+  @id:runtime-install-preview-refused-without-a-gpu-target @requires-no-gpu
+  Scenario: runtime-34 - Previewing an SDK install on a host with no GPU target fails the way the install would
+    Given a canonical release pip index fixture
+    When the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release
+    Then the install fails
+    And the preview says a real install would fail for want of a GPU target, and still shows the plan

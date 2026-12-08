@@ -1107,7 +1107,7 @@ async fn user_dry_runs_nightly_sdk(world: &mut E2eWorld) {
 /// Python this ROCm layout installs.
 #[when("the user dry-runs a nightly SDK install pinned to a build from the earlier stream")]
 async fn user_dry_runs_earlier_nightly_sdk(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(
+    let stdout = crate::run_rocm_sdk_plan(
         world,
         &[
             "install",
