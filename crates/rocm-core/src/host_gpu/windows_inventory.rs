@@ -9,9 +9,7 @@
 use super::capture::{capture_optional_command, capture_optional_command_with_timeout};
 use super::os_facts::{bytes_text_to_gib, normalize_cpu_model};
 use crate::gfx_target::{
-    amd_pci_device_id_from_pnp_id, gfx_target_from_amd_marketing_name,
-    gfx_target_from_amd_pci_device_id, gfx_target_has_no_rocm_build,
-    parse_windows_display_gfx_target,
+    WindowsDisplayRank, gfx_target_from_amd_marketing_name, windows_display_candidate,
 };
 use crate::runtime_is_windows;
 use std::time::Duration;
@@ -50,8 +48,7 @@ fn detect_windows_display_gfx_target() -> Option<String> {
         ],
         WINDOWS_INVENTORY_QUERY_TIMEOUT,
     )
-    .map(|output| parse_windows_examine_inventory(&output).display_gfx_probe_text())
-    .and_then(|output| parse_windows_display_gfx_target(&output))
+    .and_then(|output| parse_windows_examine_inventory(&output).display_gfx_target())
 }
 
 #[cfg(not(windows))]
@@ -82,6 +79,15 @@ pub(super) struct WindowsExamineInventory {
     pub(super) cpu_model: Option<String>,
     pub(super) system_ram_gib: Option<f64>,
     pub(super) displays: Vec<WindowsDisplayAdapter>,
+}
+
+fn display_candidate(
+    display: &WindowsDisplayAdapter,
+) -> Option<(WindowsDisplayRank, &'static str)> {
+    windows_display_candidate(
+        &display.name,
+        display.pnp_device_id.as_deref().unwrap_or(""),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -229,40 +235,16 @@ impl WindowsExamineInventory {
             .map(str::to_owned)
     }
 
+    /// The adapter the host's GPU name, driver and gfx target are all read
+    /// from, ranked by [`windows_display_candidate`]; the first named adapter
+    /// when none is recognized.
     pub(super) fn preferred_amd_display(&self) -> Option<&WindowsDisplayAdapter> {
-        let pci_target = |display: &WindowsDisplayAdapter| {
-            display
-                .pnp_device_id
-                .as_deref()
-                .and_then(amd_pci_device_id_from_pnp_id)
-                .and_then(|device_id| gfx_target_from_amd_pci_device_id(&device_id))
-        };
         self.displays
             .iter()
-            .find(|display| pci_target(display).is_some_and(|t| !gfx_target_has_no_rocm_build(t)))
-            // An adapter its device id already identified is not looked up
-            // by name: `parse_windows_display_gfx_target` never reads the name
-            // of a row whose id resolved, so a gfx90c iGPU whose name happens
-            // to match a supported part must not be named here either.
-            .or_else(|| {
-                self.displays.iter().find(|display| {
-                    pci_target(display).is_none()
-                        && gfx_target_from_amd_marketing_name(&display.name)
-                            .is_some_and(|t| !gfx_target_has_no_rocm_build(t))
-                })
-            })
-            // A recognized-but-unsupported iGPU (gfx90c) ranks below every
-            // other recognized adapter, so it cannot hide a discrete card --
-            // but above an adapter nothing recognizes, whether the iGPU was
-            // recognized by its device id or by its name. That is the order
-            // `parse_windows_display_gfx_target` takes, so the adapter named
-            // here is the one whose target is reported.
-            .or_else(|| {
-                self.displays.iter().find(|display| {
-                    pci_target(display).is_some()
-                        || gfx_target_from_amd_marketing_name(&display.name).is_some()
-                })
-            })
+            .filter_map(|display| display_candidate(display).map(|(rank, _)| (rank, display)))
+            // The first of equal minima, so WMI's listing order breaks ties.
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, display)| display)
             .or_else(|| {
                 self.displays
                     .iter()
@@ -270,10 +252,16 @@ impl WindowsExamineInventory {
             })
     }
 
+    /// The preferred adapter's gfx target: taken from the same choice the name
+    /// and driver come from, rather than ranked a second time.
     fn display_gfx_target(&self) -> Option<String> {
-        parse_windows_display_gfx_target(&self.display_gfx_probe_text())
+        self.preferred_amd_display()
+            .and_then(display_candidate)
+            .map(|(_, target)| target.to_owned())
     }
 
+    /// The adapters as `name\tPNP id` lines, the text the WSL guest's
+    /// `parse_windows_display_gfx_target` and `parse_windows_display_name` read.
     pub(super) fn display_gfx_probe_text(&self) -> String {
         self.displays
             .iter()
@@ -733,6 +721,7 @@ fn push_windows_pnputil_display(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gfx_target::parse_windows_display_gfx_target;
     use crate::host_gpu::tests::{CountingSources, DGPU_CURRENT, PNPUTIL_ONLY, pnputil_host};
 
     #[test]
@@ -763,6 +752,78 @@ mod tests {
             Some("AMD Radeon RX 9070 XT driver 32.0.13031.9001")
         );
         assert_eq!(inventory.display_gfx_target(), Some("gfx1201".to_owned()));
+    }
+
+    /// A Ryzen 9000 desktop with an RX 9070 XT: the Granite Ridge iGPU
+    /// (`DEV_13C0`) is a recognized gfx1036 part, and it must not be what the
+    /// host reports whichever order Windows lists the two adapters in. Were it
+    /// picked, the install would resolve the gfx103X family for a gfx1201 card,
+    /// and the GPU name and driver would be the iGPU's.
+    #[test]
+    fn windows_examine_inventory_prefers_the_discrete_card_over_a_granite_ridge_igpu() {
+        const IGPU: &str = "GPU\tAMD Radeon(TM) Graphics\t32.0.21045.16010\tPCI\\VEN_1002&DEV_13C0&SUBSYS_88771043&REV_C1\n";
+        const DGPU: &str = "GPU\tAMD Radeon RX 9070 XT\t32.0.21045.16010\tPCI\\VEN_1002&DEV_7550&SUBSYS_2435148C&REV_C0\n";
+        for text in [format!("{IGPU}{DGPU}"), format!("{DGPU}{IGPU}")] {
+            let inventory = parse_windows_examine_inventory(&text);
+            assert_eq!(
+                inventory.display_gfx_target(),
+                Some("gfx1201".to_owned()),
+                "{text}"
+            );
+            assert_eq!(
+                inventory.amd_display_name().as_deref(),
+                Some("AMD Radeon RX 9070 XT"),
+                "{text}"
+            );
+        }
+
+        // Alone, the iGPU is what the host has, and is reported as such.
+        let inventory = parse_windows_examine_inventory(IGPU);
+        assert_eq!(inventory.display_gfx_target(), Some("gfx1036".to_owned()));
+        assert_eq!(
+            inventory.amd_display_name().as_deref(),
+            Some("AMD Radeon(TM) Graphics")
+        );
+    }
+
+    /// Between two adapters of the same rank, the one Windows lists first is
+    /// the host's, and its name, driver and target are read together.
+    #[test]
+    fn windows_examine_inventory_breaks_a_tie_by_listing_order() {
+        const RX_9070_XT: &str =
+            "GPU\tAMD Radeon RX 9070 XT\t32.0.21045.16010\tPCI\\VEN_1002&DEV_7550\n";
+        const RX_6600: &str = "GPU\tAMD Radeon RX 6600\t32.0.23033.1002\tPCI\\VEN_1002&DEV_73E0\n";
+        for (text, target, name, driver) in [
+            (
+                format!("{RX_9070_XT}{RX_6600}"),
+                "gfx1201",
+                "AMD Radeon RX 9070 XT",
+                "32.0.21045.16010",
+            ),
+            (
+                format!("{RX_6600}{RX_9070_XT}"),
+                "gfx1032",
+                "AMD Radeon RX 6600",
+                "32.0.23033.1002",
+            ),
+        ] {
+            let inventory = parse_windows_examine_inventory(&text);
+            assert_eq!(
+                inventory.display_gfx_target().as_deref(),
+                Some(target),
+                "{text}"
+            );
+            assert_eq!(
+                inventory.amd_display_name().as_deref(),
+                Some(name),
+                "{text}"
+            );
+            assert_eq!(
+                inventory.amd_display_driver_version().as_deref(),
+                Some(driver),
+                "{text}"
+            );
+        }
     }
 
     #[test]

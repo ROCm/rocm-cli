@@ -432,6 +432,14 @@ fallback paired an architecture line with the wrong GPU. On that machine
 `rocm diagnose` must **not** report `info-20-gpu-no-rocm-support` at all — the
 discrete card does have ROCm support, so the whole-machine claim is false.
 
+On a Windows desktop with a supported RDNA2 iGPU and a discrete card (a Ryzen
+7000 or 9000 CPU, which Windows lists as `AMD Radeon(TM) Graphics` with
+`DEV_164E` or `DEV_13C0`, beside a Radeon card), run `rocm examine --json`.
+Whichever adapter `Get-CimInstance Win32_VideoController` lists first, the
+summary's `detected_gfx_target`, GPU name and driver must be the discrete
+card's, while `gpus[]` lists the iGPU as `gfx1036` with `is_apu: true`.
+`rocm diagnose` must report `fix-9-igpu-dgpu`.
+
 On Linux, check that each GPU keeps its own identity when the ROCm runtime
 cannot see all of them. On a host with two or more AMD GPUs and ROCm installed,
 hide one card from the runtime and inspect:
