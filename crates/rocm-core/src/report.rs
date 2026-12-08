@@ -774,6 +774,7 @@ mod tests {
                 pci_id: "SENTINEL-PCI".to_owned(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         }
@@ -836,6 +837,7 @@ mod tests {
             pci_id: "SENTINEL-PCI".to_owned(),
             is_apu: Some(false),
             is_amd: true,
+            pci_device_id: None,
         });
         assert_eq!(
             prepare(&mixed, None, false),
@@ -1018,6 +1020,7 @@ mod tests {
                 pci_id: format!("pci-{nth}"),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         }

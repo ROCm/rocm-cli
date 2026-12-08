@@ -300,6 +300,7 @@ fn examination_for(base: &rocm_core::Examination, host: Host) -> rocm_core::Exam
                 pci_id: "0000:c3:00.0".to_owned(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }];
             if host == Host::ContainerSmallShm {
                 const DEFAULT_SHM_BYTES: u64 = 64 * 1024 * 1024;

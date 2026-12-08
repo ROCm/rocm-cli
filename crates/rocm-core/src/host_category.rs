@@ -186,7 +186,7 @@ impl HostCategoryInput {
             .filter(|gpu| gpu.is_amd)
             .map(|gpu| AmdGpuFacts {
                 gfx_target: (!gpu.gfx_target.is_empty()).then(|| gpu.gfx_target.clone()),
-                pci_device_id: None,
+                pci_device_id: gpu.pci_device_id.clone(),
             })
             .collect();
         if amd_gpus.is_empty() && e.has_amd_gpu {
@@ -301,6 +301,7 @@ mod tests {
             pci_id: "0000:03:00.0".to_owned(),
             is_apu: None,
             is_amd: true,
+            pci_device_id: None,
         }
     }
 
@@ -399,6 +400,7 @@ mod tests {
             pci_id: "0000:01:00.0".to_owned(),
             is_apu: None,
             is_amd: false,
+            pci_device_id: None,
         });
         e.has_nvidia_gpu = true;
         assert_eq!(category_of(&e), Some(HostCategory::NoGpu));
@@ -564,6 +566,20 @@ mod tests {
             HostCategory::UnrecognizedDevice
                 .notice(&supported)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn the_notice_for_an_examined_host_shows_the_device_id_the_probe_read() {
+        let mut e = linux_host(&["gfx9999"]);
+        e.gpus[0].pci_device_id = Some("1002:7fff".to_owned());
+        let input = HostCategoryInput::from_examination(&e);
+        let category = HostCategory::classify(&input).expect("category");
+        assert_eq!(category, HostCategory::UnrecognizedDevice);
+        let notice = category.notice(&input).expect("notice");
+        assert!(
+            notice.contains("device: gfx target gfx9999, PCI id 1002:7fff"),
+            "{notice}"
         );
     }
 

@@ -227,6 +227,7 @@ mod tests {
                 pci_id: "SENTINEL-PCI".to_owned(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         }

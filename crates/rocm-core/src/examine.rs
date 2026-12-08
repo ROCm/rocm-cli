@@ -74,6 +74,15 @@ pub struct Gpu {
     pub pci_id: String,
     pub is_apu: Option<bool>,
     pub is_amd: bool,
+    /// The PCI `vendor:device` id in lower-case hex (`1002:7fff`), the identity
+    /// a user can look a part up by when the CLI cannot name it. `None` when the
+    /// probe read none: the KFD topology and `rocminfo` carry no PCI id, and
+    /// `pci_id` above is the bus address on Linux and the PNP string on Windows.
+    ///
+    /// `#[serde(default)]`: `rocm remote doctor` deserializes examinations
+    /// written by other hosts, whose CLI may predate the field.
+    #[serde(default)]
+    pub pci_device_id: Option<String>,
 }
 
 /// Stat of a device node such as `/dev/kfd` or `/dev/dri/renderD*`.

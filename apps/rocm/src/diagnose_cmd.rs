@@ -409,6 +409,7 @@ mod tests {
                 pci_id: String::new(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..rocm_core::Examination::default()
         };
@@ -446,6 +447,7 @@ mod tests {
                 pci_id: String::new(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..rocm_core::Examination::default()
         };

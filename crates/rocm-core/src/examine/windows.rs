@@ -84,12 +84,17 @@ fn parse_gpus_windows_output(out: &str, e: &mut Examination) {
             Some(target) => (target.to_owned(), gfx_is_apu_family(target)),
             None => classify_amd_marketing_name(&name),
         };
+        // The vendor is AMD's `1002` whenever the helper answers at all; it
+        // returns the four-digit device half only.
+        let pci_device_id = crate::gfx_target::amd_pci_device_id_from_pnp_id(&pnp)
+            .map(|device| format!("1002:{device}"));
         e.gpus.push(Gpu {
             name,
             gfx_target,
             pci_id: pnp,
             is_apu: Some(is_apu),
             is_amd: true,
+            pci_device_id,
         });
     }
 }
@@ -331,6 +336,26 @@ mod tests {
         assert_eq!(gpu.gfx_target, "gfx90c", "{gpu:?}");
         assert!(gpu.is_amd);
         assert_eq!(gpu.is_apu, Some(true), "gfx90c is an APU family: {gpu:?}");
+    }
+
+    #[test]
+    fn windows_gpu_probe_records_the_vendor_device_id_from_the_pnp_string() {
+        let out = "AMD Radeon(TM) Graphics\t31.0.21004.7\tPCI\\VEN_1002&DEV_1636&SUBSYS_12341002&REV_C8\\4&1a2b3c4d&0&0008\n\
+                   AMD Radeon(TM) Graphics\t31.0.21004.7\tPCI\\VEN_1002&SUBSYS_12341002\\4&1a2b3c4d&0&0010\n\
+                   NVIDIA GeForce RTX 4090\t32.0.15.6094\tPCI\\VEN_10DE&DEV_2684&SUBSYS_16E810DE\\4&0&0&0008";
+        let mut e = Examination::default();
+        parse_gpus_windows_output(out, &mut e);
+        let ids: Vec<Option<&str>> = e
+            .gpus
+            .iter()
+            .map(|gpu| gpu.pci_device_id.as_deref())
+            .collect();
+        assert_eq!(
+            ids,
+            [Some("1002:1636"), None, None],
+            "an AMD id, an AMD string with no device half, and a vendor this probe does not read: {:?}",
+            e.gpus
+        );
     }
 
     #[test]

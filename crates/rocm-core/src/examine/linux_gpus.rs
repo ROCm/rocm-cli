@@ -156,6 +156,12 @@ pub(super) fn probe_gpus_lspci(e: &mut Examination) {
             .push("lspci returned non-zero; PCI enumeration incomplete".to_owned());
         return;
     }
+    apply_lspci_listing(e, &out);
+}
+
+/// The GPU rows of an `lspci -nn -D` listing, as entries on `e`. Split from the
+/// process launch so the parse can be driven with a planted listing.
+fn apply_lspci_listing(e: &mut Examination, out: &str) {
     for line in out.lines() {
         if !is_lspci_gpu_line(line) {
             continue;
@@ -170,6 +176,7 @@ pub(super) fn probe_gpus_lspci(e: &mut Examination) {
             || line.contains("AMD");
         let is_nvidia = line.contains("[10de") || line.contains("NVIDIA");
         let name = extract_lspci_name(line);
+        let pci_device_id = extract_lspci_device_id(line);
         if is_nvidia {
             e.has_nvidia_gpu = true;
             e.gpus.push(Gpu {
@@ -177,6 +184,7 @@ pub(super) fn probe_gpus_lspci(e: &mut Examination) {
                 pci_id,
                 is_amd: false,
                 is_apu: Some(false),
+                pci_device_id,
                 ..Gpu::default()
             });
             continue;
@@ -191,8 +199,24 @@ pub(super) fn probe_gpus_lspci(e: &mut Examination) {
             pci_id,
             is_apu: Some(is_apu_guess),
             is_amd: true,
+            pci_device_id,
         });
     }
+}
+
+/// The `vendor:device` id an `lspci -nn` line ends with, lower-cased
+/// (`1002:7fff`), for the user to look the part up by.
+///
+/// The last bracketed `xxxx:xxxx`, because the controller class (`[0300]`) and
+/// the marketing name (`[Radeon RX 7900 XTX]`) are bracketed too and a trailing
+/// `(rev c8)` follows the id. `None` for a line with no such token.
+fn extract_lspci_device_id(line: &str) -> Option<String> {
+    line.match_indices('[').rev().find_map(|(open, _)| {
+        let inner = line[open + 1..].split(']').next()?;
+        let (vendor, device) = inner.split_once(':')?;
+        let is_hex4 = |part: &str| part.len() == 4 && part.chars().all(|c| c.is_ascii_hexdigit());
+        (is_hex4(vendor) && is_hex4(device)).then(|| inner.to_ascii_lowercase())
+    })
 }
 
 /// Pull the marketing name out of an `lspci -nn` line: the text between the
@@ -886,6 +910,7 @@ fn apply_kernel_gpu_membership(e: &mut Examination, nodes: &[crate::KfdGpuNode])
                 pci_id: node.pci_id.clone(),
                 is_amd: true,
                 is_apu: apu_verdict_from_target(None, &node.gfx_target),
+                pci_device_id: None,
             });
             continue;
         };
@@ -1007,6 +1032,7 @@ mod tests {
                 pci_id: "1002:74a1".to_owned(),
                 is_amd: true,
                 is_apu: Some(false),
+                pci_device_id: None,
             }],
             ..Examination::default()
         };
@@ -1041,6 +1067,7 @@ mod tests {
             pci_id: pci_id.to_owned(),
             is_amd: true,
             is_apu: Some(false),
+            pci_device_id: None,
         })
         .collect()
     }
@@ -1145,6 +1172,7 @@ mod tests {
                     pci_id: "0000:03:00.0".to_owned(),
                     is_amd: true,
                     is_apu: Some(false),
+                    pci_device_id: None,
                 },
                 Gpu {
                     name: "NVIDIA Corporation Device".to_owned(),
@@ -1152,6 +1180,7 @@ mod tests {
                     pci_id: "0000:46:00.0".to_owned(),
                     is_amd: false,
                     is_apu: Some(false),
+                    pci_device_id: None,
                 },
                 Gpu {
                     name: "Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1".to_owned(),
@@ -1159,6 +1188,7 @@ mod tests {
                     pci_id: "0000:64:00.0".to_owned(),
                     is_amd: true,
                     is_apu: Some(true),
+                    pci_device_id: None,
                 },
             ],
             ..Examination::default()
@@ -1215,6 +1245,7 @@ mod tests {
             pci_id: pci_id.to_owned(),
             is_amd: true,
             is_apu: Some(is_apu),
+            pci_device_id: None,
         };
         let node = |pci_id: &str, gfx: &str| crate::KfdGpuNode {
             pci_id: pci_id.to_owned(),
@@ -1319,6 +1350,7 @@ mod tests {
                 pci_id: "0000:C3:00.0".to_owned(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         };
@@ -1347,6 +1379,7 @@ mod tests {
                 pci_id: String::new(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         };
@@ -2286,6 +2319,7 @@ mod tests {
                     pci_id: "0000:c4:00.0".to_owned(),
                     is_apu: Some(true),
                     is_amd: true,
+                    pci_device_id: None,
                 },
                 Gpu {
                     name: "Navi 31 [Radeon RX 7900 XT/7900 XTX]".to_owned(),
@@ -2293,6 +2327,7 @@ mod tests {
                     pci_id: "0000:03:00.0".to_owned(),
                     is_apu: Some(false),
                     is_amd: true,
+                    pci_device_id: None,
                 },
             ],
             ..Examination::default()
@@ -2368,6 +2403,7 @@ mod tests {
                 pci_id: String::new(),
                 is_apu: None,
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         };
@@ -2412,6 +2448,7 @@ mod tests {
                     pci_id: pci_id.to_owned(),
                     is_apu: Some(false),
                     is_amd: true,
+                    pci_device_id: None,
                 })
                 .collect(),
             ..Examination::default()
@@ -2478,6 +2515,7 @@ mod tests {
                 pci_id: "0000:c3:00.0".to_owned(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         };
@@ -2503,6 +2541,7 @@ mod tests {
                 pci_id: "0000:03:00.0".to_owned(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         };
@@ -2543,6 +2582,7 @@ mod tests {
                     pci_id: pci_id.to_owned(),
                     is_apu: None,
                     is_amd: true,
+                    pci_device_id: None,
                 })
                 .collect(),
             ..Examination::default()
@@ -2601,6 +2641,7 @@ mod tests {
                 pci_id: "0000:03:00.0".to_owned(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         };
@@ -2666,6 +2707,7 @@ mod tests {
                 pci_id: "0000:03:00.0".to_owned(),
                 is_apu: Some(true),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         };
@@ -2695,6 +2737,7 @@ mod tests {
             pci_id: pci_id.to_owned(),
             is_apu: None,
             is_amd: true,
+            pci_device_id: None,
         };
         let mut e = Examination {
             gpus: vec![entry("0000:C4:00.0")],
@@ -2731,6 +2774,7 @@ mod tests {
                 pci_id: "0000:03:00.0".to_owned(),
                 is_apu: Some(false),
                 is_amd: true,
+                pci_device_id: None,
             }],
             ..Examination::default()
         };
@@ -2760,6 +2804,120 @@ mod tests {
     }
 
     #[test]
+    fn the_vendor_device_id_is_read_from_the_end_of_an_lspci_line() {
+        assert_eq!(
+            extract_lspci_device_id(TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_NOTHING),
+            Some("1002:7fff".to_owned()),
+            "an unnamed part still has its id, which is all a user has to look it up by"
+        );
+        assert_eq!(
+            extract_lspci_device_id(TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_GFX1103),
+            Some("1002:15bf".to_owned())
+        );
+        let named = "0000:03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. \
+                     [AMD/ATI] Navi 31 [Radeon RX 7900 XTX] [1002:744C] (rev c8)";
+        assert_eq!(
+            extract_lspci_device_id(named),
+            Some("1002:744c".to_owned()),
+            "the name's own brackets and the class code are not the id; hex is lower-cased"
+        );
+        assert_eq!(
+            extract_lspci_device_id(
+                "0000:03:00.0 VGA compatible controller [0300]: Intel Corporation Device [8086:56a0]"
+            ),
+            Some("8086:56a0".to_owned()),
+            "the id is read as printed, whoever the vendor is"
+        );
+    }
+
+    #[test]
+    fn a_line_with_no_vendor_device_id_has_none() {
+        for line in [
+            "0000:00:02.0 VGA compatible controller: Some Vendor Device",
+            "0000:00:02.0 VGA compatible controller [0300]: Some Vendor [AMD/ATI] Device",
+            "0000:00:02.0 VGA compatible controller [0300]: Vendor [100:7fff]",
+            "0000:00:02.0 VGA compatible controller [0300]: Vendor [zzzz:7fff]",
+            "0000:00:02.0 VGA compatible controller [0300]: Vendor [1002:7ff",
+            "",
+        ] {
+            assert_eq!(extract_lspci_device_id(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_listed_gpu_carries_the_id_its_lspci_line_ends_with() {
+        let listing = format!(
+            "0000:00:00.0 Host bridge [0600]: Advanced Micro Devices, Inc. [AMD] Root Complex [1022:14d8]\n\
+             {TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_NOTHING}\n\
+             0000:81:00.0 VGA compatible controller [0300]: NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)\n"
+        );
+        let mut e = Examination::default();
+        apply_lspci_listing(&mut e, &listing);
+        let ids: Vec<(String, Option<String>, bool)> = e
+            .gpus
+            .iter()
+            .map(|gpu| (gpu.pci_id.clone(), gpu.pci_device_id.clone(), gpu.is_amd))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (
+                    "0000:c3:00.0".to_owned(),
+                    Some("1002:7fff".to_owned()),
+                    true
+                ),
+                (
+                    "0000:81:00.0".to_owned(),
+                    Some("10de:2684".to_owned()),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_id_survives_the_kernel_topology_naming_the_target() {
+        // examine-58's machine: lspci names a part no table knows, and the
+        // kernel supplies the target. Taking the node's target replaces the
+        // entry's fields one at a time, so the id read from lspci must not be
+        // lost on the way.
+        let mut e = Examination::default();
+        apply_lspci_listing(&mut e, TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_NOTHING);
+        apply_kernel_gpu_membership(
+            &mut e,
+            &[crate::host_gpu::KfdGpuNode {
+                pci_id: "0000:c3:00.0".to_owned(),
+                gfx_target: "gfx9999".to_owned(),
+            }],
+        );
+        assert_eq!(e.gpus.len(), 1, "{:?}", e.gpus);
+        assert_eq!(e.gpus[0].gfx_target, "gfx9999");
+        assert_eq!(e.gpus[0].pci_device_id.as_deref(), Some("1002:7fff"));
+    }
+
+    #[test]
+    fn a_gpu_only_the_kernel_knows_has_no_vendor_device_id() {
+        let mut e = Examination::default();
+        apply_kernel_gpu_membership(
+            &mut e,
+            &[crate::host_gpu::KfdGpuNode {
+                pci_id: "0000:c3:00.0".to_owned(),
+                gfx_target: "gfx1100".to_owned(),
+            }],
+        );
+        assert_eq!(e.gpus.len(), 1, "{:?}", e.gpus);
+        assert_eq!(e.gpus[0].pci_device_id, None);
+    }
+
+    #[test]
+    fn a_gpu_json_written_before_the_id_existed_still_reads() {
+        let old = r#"{"name":"AMD GPU","gfx_target":"gfx1100","pci_id":"0000:03:00.0","is_apu":false,"is_amd":true}"#;
+        let gpu: Gpu = serde_json::from_str(old).expect("an older host's GPU entry");
+        assert_eq!(gpu.pci_device_id, None);
+        assert_eq!(gpu.gfx_target, "gfx1100");
+    }
+
+    #[test]
     fn a_matched_agents_verdict_is_its_memory_properties_reading_or_else_the_target_rule() {
         // With a `Memory Properties:` line, the runtime's reading of the device
         // decides -- except that a flag without `APU` does not outrank an
@@ -2775,6 +2933,7 @@ mod tests {
             pci_id: pci_id.to_owned(),
             is_apu,
             is_amd: true,
+            pci_device_id: None,
         };
         let mut e = Examination {
             gpus: vec![
@@ -2855,6 +3014,7 @@ mod tests {
             pci_id: pci_id.to_owned(),
             is_apu: None,
             is_amd: true,
+            pci_device_id: None,
         };
         let mut e = Examination {
             gpus: vec![
@@ -2904,6 +3064,7 @@ mod tests {
             pci_id: pci_id.to_owned(),
             is_apu: Some(false),
             is_amd,
+            pci_device_id: None,
         };
         let mut e = Examination {
             gpus: vec![
