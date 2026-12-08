@@ -118,38 +118,34 @@ pub(crate) fn render_examine_text_with_paths(
     paths: &AppPaths,
     config: &RocmCliConfig,
 ) -> Result<String> {
-    Ok(examine_human_report(paths, config)?.0)
+    examine_human_report(paths, config)
 }
 
-/// Build the human examine report and return it alongside the `ExamineSummary`
-/// it was built from, so callers can derive scope/exit-code without re-probing.
-pub(crate) fn examine_human_report(
-    paths: &AppPaths,
-    config: &RocmCliConfig,
-) -> Result<(String, ExamineSummary)> {
+/// Build the human examine report from a summary gathered on its own: no
+/// examination, so no `host_category:` line.
+pub(crate) fn examine_human_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<String> {
     recover_setup_runtime_registration(paths, config)?;
     let summary = ExamineSummary::gather()?;
-    let output = render_examine_human_report(paths, config, &summary, None)?;
-    Ok((output, summary))
+    render_examine_human_report(paths, config, &summary, None)
 }
 
-/// [`examine_human_report`] for `rocm examine` itself, which also wants the
-/// `Examination` of the same host: it is probed once, as `--json` does, so the
-/// two documents are built from one inspection and the report cannot disagree
-/// with the examination about the machine.
+/// [`examine_human_report`] for `rocm examine` itself: the report and the
+/// `Examination` it was built with, which the caller prints the host notice
+/// from. Both come from one `Examination::probe_with_summary` call, as
+/// `--json` builds its two documents.
 ///
 /// The framework probe is skipped. It runs an interpreter, the report prints
 /// nothing from it, and `--json` is where a caller asks for it.
 pub(crate) fn examine_human_report_with_examination(
     paths: &AppPaths,
     config: &RocmCliConfig,
-) -> Result<(String, ExamineSummary, rocm_core::Examination)> {
+) -> Result<(String, rocm_core::Examination)> {
     recover_setup_runtime_registration(paths, config)?;
     let (examination, summary) =
         rocm_core::Examination::probe_with_summary(rocm_core::FrameworkProbe::Skip, None)?;
     let host_category = rocm_core::HostCategory::of_examination(&examination);
     let output = render_examine_human_report(paths, config, &summary, host_category)?;
-    Ok((output, summary, examination))
+    Ok((output, examination))
 }
 
 fn render_examine_human_report(

@@ -354,12 +354,13 @@ impl ExamineSummary {
         )
     }
 
+    #[cfg(test)]
     pub fn render_text(&self) -> String {
         self.render_text_with_host_category(None)
     }
 
-    /// [`render_text`](Self::render_text), with the `host_category:` line after
-    /// `rocm_support:` when a category is given.
+    /// The summary text, with the `host_category:` line after `rocm_support:`
+    /// when a category is given.
     ///
     /// The summary cannot compute the category itself: it needs the
     /// examination (container state, the GPU list), which only the caller

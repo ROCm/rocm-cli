@@ -159,7 +159,7 @@ pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Resul
         println!("{}", serde_json::to_string_pretty(&document)?);
         return Ok(());
     }
-    let (text, _summary, examination) = examine_human_report_with_examination(&paths, &config)?;
+    let (text, examination) = examine_human_report_with_examination(&paths, &config)?;
     print!("{text}");
     // The platform guidance a human gets (the verdict is also in the `status`
     // field for `--json` consumers), and the notice for a GPU the CLI cannot
