@@ -8,8 +8,8 @@
 //! `main.rs`, `remote/mod.rs`, and `serve_summary.rs` each used to format this
 //! string by hand, and it drifted: `serve_summary.rs`'s stop row printed the
 //! hint without `--yes`, even though the command it names refuses without it
-//! (#417). A caller that needs this text calls a function here instead of
-//! writing another `format!`.
+//! outside a terminal (#417). A caller that needs this text calls a function
+//! here instead of writing another `format!`.
 //!
 //! The module also holds the small helpers that turn a service tool name
 //! (`stop_server`, `restart_server`) into the words those hints and messages
