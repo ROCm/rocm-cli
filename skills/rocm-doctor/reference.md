@@ -72,7 +72,7 @@ that were ignored.
 - `out_of_scope` — set when the host's platform family has no catalog entries at all,
   and then `matched` is empty. Linux, Windows and WSL2 each have entries, so it does
   not fire on them.
-- `python_environment` — set only when the framework checks read a project
+- `python_environment` — JSON null unless the framework checks read a project
   environment (`--python` or `VIRTUAL_ENV`): `{ interpreter, source, torch_version,
   torch_build, directml, hip_library }`. `torch_build` is `hip=<version>`,
   `cuda=<version>`, or empty for a CPU-only torch, and `torch_version` and

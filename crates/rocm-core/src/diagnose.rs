@@ -248,9 +248,11 @@ pub struct DiagnoseReport {
     /// the diagnosis at one (`rocm diagnose --python`, or `VIRTUAL_ENV`).
     ///
     /// Attached by the caller, like `model`: only it knows which interpreter it
-    /// handed the probe. Absent otherwise, so a report about the managed
-    /// runtime or the `PATH` interpreter is unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// handed the probe. `null` otherwise, and serialized either way, as
+    /// `model` is: the rocm-doctor skill documents every top-level field it
+    /// tells an agent to read, and `rocm_doctor_skill.feature` (skill-04)
+    /// checks each documented field is present in `diagnose --json`.
+    #[serde(default)]
     pub python_environment: Option<PythonEnvironment>,
 }
 

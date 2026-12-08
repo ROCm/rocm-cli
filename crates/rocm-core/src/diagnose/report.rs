@@ -720,8 +720,8 @@ mod tests {
     }
 
     /// Only a torch read from a project environment is described this way: a
-    /// report on the managed runtime or the `PATH` interpreter is unchanged,
-    /// in JSON too.
+    /// report on the managed runtime or the `PATH` interpreter carries none,
+    /// and its JSON says so with `null`.
     #[test]
     fn no_environment_is_described_for_the_managed_runtime() {
         let mut e = linux_base();
@@ -731,8 +731,14 @@ mod tests {
             crate::diagnose::PythonEnvironment::from_examination(&runtime, &e),
             None
         );
-        let json = render_report_json(&diagnose(&linux_base(), "")).unwrap();
-        assert!(!json.contains("python_environment"), "{json}");
+        let json: serde_json::Value =
+            serde_json::from_str(&render_report_json(&diagnose(&linux_base(), "")).unwrap())
+                .unwrap();
+        assert_eq!(
+            json["python_environment"],
+            serde_json::Value::Null,
+            "{json}"
+        );
     }
 
     /// A named environment with no torch to read is still reported, as itself;
