@@ -12,6 +12,7 @@
 //! loopback HTTP/TCP client the readiness probes use lives in `net.rs`; this
 //! module uses `ureq`.
 
+use crate::crypto::hex_lower;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -346,7 +347,7 @@ fn download_attempt(
         // the bytes this attempt happened to fetch.
         let mut existing =
             fs::File::open(partial_path).map_err(|error| permanent(anyhow::Error::new(error)))?;
-        written = std::io::copy(&mut existing, &mut hasher)
+        written = crate::crypto::hash_reader(&mut existing, &mut hasher)
             .map_err(|error| permanent(anyhow::Error::new(error)))?;
         fs::OpenOptions::new()
             .append(true)
@@ -432,7 +433,7 @@ fn download_attempt(
             url = request.url
         )));
     }
-    let sha256 = format!("{:x}", hasher.finalize());
+    let sha256 = hex_lower(&hasher.finalize());
     if let Some(expected) = request.expected_sha256
         && !sha256.eq_ignore_ascii_case(expected)
     {
@@ -487,6 +488,7 @@ pub fn download_file_to_path_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::sha256_hex;
     use crate::test_support::TestRoot;
     use std::io::{Read, Write};
 
@@ -672,7 +674,7 @@ mod tests {
         ))?;
 
         let written = fs::read(&destination)?;
-        let expected_digest = format!("{:x}", Sha256::digest(&body));
+        let expected_digest = sha256_hex(&body);
         server.join().expect("server thread")?;
         let leftovers: Vec<_> = fs::read_dir(&dir)?
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
@@ -730,7 +732,7 @@ mod tests {
     }
     #[test]
     // This guards the resume path re-seeding `written` from the partial file
-    // already on disk (see `written = std::io::copy(...)` above), not the
+    // already on disk (the `hash_reader` call in `download_attempt`'s resume block), not the
     // high-water-mark clamp itself — it would pass unchanged with the clamp
     // removed entirely. `download_with_progress_stays_monotonic_after_a_discarded_restart`
     // below is the one that actually exercises the clamp.
@@ -907,7 +909,7 @@ mod tests {
         );
         assert_eq!(
             outcome.sha256,
-            format!("{:x}", Sha256::digest(&body)),
+            sha256_hex(&body),
             "the digest must cover the resumed prefix too, not just the second attempt"
         );
         assert_eq!(requests.len(), 2, "one retry, not a full restart");
@@ -956,7 +958,7 @@ mod tests {
         );
         assert_eq!(
             outcome.sha256,
-            format!("{:x}", Sha256::digest(&body)),
+            sha256_hex(&body),
             "the digest must cover the whole artifact from the clean restart"
         );
         assert_eq!(

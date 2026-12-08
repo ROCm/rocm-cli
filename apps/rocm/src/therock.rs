@@ -85,6 +85,7 @@ use crate::runtime_registry::{
 #[cfg(test)]
 use crate::shell_quote::shell_quote;
 use anyhow::{Context, Result, bail};
+use rocm_core::crypto::hex_lower;
 use rocm_core::{
     AppPaths, detect_host_gpu_diagnostics, detect_legacy_rocm_summary, ensure_uv_binary,
     interactive_terminal, runtime_is_windows, runtime_python_executable_in_env, unix_time_millis,
@@ -1081,7 +1082,7 @@ fn wheel_runtime_key(
         hasher.update([0]);
         hasher.update(target.as_bytes());
     }
-    let fingerprint = format!("{:x}", hasher.finalize());
+    let fingerprint = hex_lower(&hasher.finalize());
     slugify(&format!(
         "{}-wheel-multi-arch-{version}-{}",
         channel.as_str(),

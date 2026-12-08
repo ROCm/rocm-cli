@@ -547,6 +547,7 @@ mod tests {
     use super::*;
     use crate::install::{LemonadeInstallManifest, write_manifest};
     use crate::sdk_root::OfferedSdk;
+    use rocm_core::crypto::sha256_hex;
 
     fn paths_in(root: &Path) -> AppPaths {
         AppPaths {
@@ -1220,7 +1221,7 @@ mod tests {
         ));
 
         let archive = b"never parsed: the tree is current, so nothing is extracted";
-        let sha256 = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(archive));
+        let sha256 = sha256_hex(archive);
         let (manifest, _) = crate::install_and_record(
             &paths,
             None,
