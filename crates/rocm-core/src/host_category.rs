@@ -21,8 +21,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::examine::Gpu;
 use crate::examine::{Device, Examination, WSL_PLATFORM_NOTE};
-use crate::gfx_target::{gfx_target_has_no_rocm_build, normalize_therock_family};
+use crate::gfx_target::{
+    gfx_target_from_amd_marketing_name, gfx_target_from_amd_pci_device_id,
+    gfx_target_has_no_rocm_build, normalize_therock_family,
+};
 
 /// Where a user checks whether a GPU is on AMD's supported list.
 ///
@@ -200,7 +204,7 @@ impl HostCategoryInput {
             .iter()
             .filter(|gpu| gpu.is_amd)
             .map(|gpu| AmdGpuFacts {
-                gfx_target: (!gpu.gfx_target.is_empty()).then(|| gpu.gfx_target.clone()),
+                gfx_target: resolved_gfx_target(gpu),
                 pci_device_id: gpu.pci_device_id.clone(),
             })
             .collect();
@@ -221,6 +225,28 @@ impl HostCategoryInput {
             amd_gpus,
         }
     }
+}
+
+/// The gfx target the CLI can give an examined GPU: the one the examination
+/// recorded, else what the PCI-id table and then the marketing-name table say.
+///
+/// The same two tables, in the same order, that `rocm examine`'s summary reads
+/// for the GPU it reports (`host_gpu/diagnostics.rs`), so a card whose target the
+/// summary prints is not called unrecognised here because the examination's own
+/// probe, with no HIP SDK or no KFD node to ask, left `gfx_target` empty.
+fn resolved_gfx_target(gpu: &Gpu) -> Option<String> {
+    if !gpu.gfx_target.is_empty() {
+        return Some(gpu.gfx_target.clone());
+    }
+    let by_pci_id = gpu
+        .pci_device_id
+        .as_deref()
+        .and_then(|id| id.split_once(':'))
+        .filter(|(vendor, _)| vendor.eq_ignore_ascii_case("1002"))
+        .and_then(|(_, device)| gfx_target_from_amd_pci_device_id(device));
+    by_pci_id
+        .or_else(|| gfx_target_from_amd_marketing_name(&gpu.name))
+        .map(str::to_owned)
 }
 
 /// A GPU device node a container can be missing, or cannot use.
@@ -291,11 +317,17 @@ fn platform_limited_notice(input: &HostCategoryInput) -> String {
 fn unrecognized_device_notice(input: &HostCategoryInput) -> String {
     let mut lines = vec![
         format!("Host category: {}", HostCategory::UnrecognizedDevice),
-        "An AMD GPU was found, but this CLI does not recognise it, so it cannot say whether ROCm supports it.".to_owned(),
+        "An AMD GPU was found, but this CLI could not place it, so it cannot say whether ROCm supports it.".to_owned(),
     ];
     for gpu in input.amd_gpus.iter().filter(|gpu| gpu.is_unrecognized()) {
-        let gfx = gpu.gfx_target.as_deref().unwrap_or("not reported");
-        let pci = gpu.pci_device_id.as_deref().unwrap_or("not reported");
+        // Two different reasons, said apart: a target the tables have no entry
+        // for, and a card no target could be read for at all. Only the first is
+        // a card this CLI does not know.
+        let gfx = gpu.gfx_target.as_deref().map_or_else(
+            || "could not be read".to_owned(),
+            |target| format!("{target} (not in this CLI's tables)"),
+        );
+        let pci = gpu.pci_device_id.as_deref().unwrap_or("not read");
         lines.push(format!("  device: gfx target {gfx}, PCI id {pci}"));
     }
     lines.push(format!(
@@ -593,9 +625,66 @@ mod tests {
         assert_eq!(category, HostCategory::UnrecognizedDevice);
         let notice = category.notice(&input).expect("notice");
         assert!(
-            notice.contains("device: gfx target gfx9999, PCI id 1002:7fff"),
+            notice.contains(
+                "device: gfx target gfx9999 (not in this CLI's tables), PCI id 1002:7fff"
+            ),
             "{notice}"
         );
+    }
+
+    /// The examination's own probe leaves `gfx_target` empty where it had nothing
+    /// to ask (no HIP SDK, no KFD node), so the category reads the same PCI-id and
+    /// marketing-name tables `rocm examine`'s summary does.
+    #[test]
+    fn a_gpu_with_no_recorded_target_is_placed_by_the_tables_the_summary_reads() {
+        let placed = |name: &str, pci_device_id: Option<&str>| {
+            let mut e = linux_host(&[""]);
+            e.gpus[0].name = name.to_owned();
+            e.gpus[0].pci_device_id = pci_device_id.map(str::to_owned);
+            HostCategory::of_examination(&e)
+        };
+        assert_eq!(
+            placed("GPU", Some("1002:1636")),
+            Some(HostCategory::UnsupportedHardware),
+            "the PCI-id table: Renoir is gfx90c, which has no ROCm build"
+        );
+        assert_eq!(
+            placed("AMD Radeon RX 7900 XTX", Some("1002:744c")),
+            Some(HostCategory::Supported),
+            "the marketing-name table, when the id has no entry"
+        );
+        assert_eq!(
+            placed("AMD Radeon RX 7900 XTX", None),
+            Some(HostCategory::Supported),
+            "the name alone"
+        );
+        assert_eq!(
+            placed("GPU", Some("10de:1636")),
+            Some(HostCategory::UnrecognizedDevice),
+            "an id from another vendor is not looked up in AMD's table"
+        );
+        assert_eq!(
+            placed("GPU", Some("1002:7fff")),
+            Some(HostCategory::UnrecognizedDevice),
+            "an id and a name in no table leave the card unplaced"
+        );
+    }
+
+    #[test]
+    fn a_card_no_target_could_be_read_for_is_not_said_to_be_unknown_to_the_cli() {
+        let input = input_with(vec![AmdGpuFacts {
+            gfx_target: None,
+            pci_device_id: None,
+        }]);
+        let notice = HostCategory::UnrecognizedDevice
+            .notice(&input)
+            .expect("notice");
+        assert!(
+            notice.contains("device: gfx target could not be read, PCI id not read"),
+            "{notice}"
+        );
+        assert!(!notice.contains("not in this CLI's tables"), "{notice}");
+        assert!(!notice.contains("does not recognise"), "{notice}");
     }
 
     #[test]
@@ -622,11 +711,13 @@ mod tests {
             "{notice}"
         );
         assert!(
-            notice.contains("device: gfx target gfx9999, PCI id 1002:7fff"),
+            notice.contains(
+                "device: gfx target gfx9999 (not in this CLI's tables), PCI id 1002:7fff"
+            ),
             "{notice}"
         );
         assert!(
-            notice.contains("device: gfx target not reported, PCI id not reported"),
+            notice.contains("device: gfx target could not be read, PCI id not read"),
             "{notice}"
         );
         assert!(

@@ -338,6 +338,35 @@ mod tests {
         assert_eq!(gpu.is_apu, Some(true), "gfx90c is an APU family: {gpu:?}");
     }
 
+    /// A Windows host with no HIP SDK installed: the examination's only way to a
+    /// target is the PNP id and the marketing name. The id (`744c`, Navi 31) is in
+    /// no table, but the name is, and the summary reads that same name to report
+    /// gfx1100, so the host category must not call the card unrecognised.
+    #[test]
+    fn a_windows_gpu_the_name_table_knows_is_categorised_by_its_target() {
+        let out = "AMD Radeon RX 7900 XTX\t32.0.12033.1030\tPCI\\VEN_1002&DEV_744C&SUBSYS_0E391002&REV_C8\\4&1a2b3c4d&0&0008";
+        let mut e = Examination {
+            os_family: "windows".to_owned(),
+            ..Examination::default()
+        };
+        parse_gpus_windows_output(out, &mut e);
+        e.has_amd_gpu = true;
+        assert_eq!(
+            crate::host_gpu::gfx_target_from_pnp_device_id(&e.gpus[0].pci_id),
+            None,
+            "the premise: the PCI id table has no entry for this card"
+        );
+        assert_eq!(
+            crate::HostCategory::of_examination(&e),
+            Some(crate::HostCategory::Supported)
+        );
+        assert_eq!(
+            crate::HostCategory::notice_of_examination(&e),
+            None,
+            "a card the CLI can place gets no notice saying it cannot"
+        );
+    }
+
     #[test]
     fn windows_gpu_probe_records_the_vendor_device_id_from_the_pnp_string() {
         let out = "AMD Radeon(TM) Graphics\t31.0.21004.7\tPCI\\VEN_1002&DEV_1636&SUBSYS_12341002&REV_C8\\4&1a2b3c4d&0&0008\n\

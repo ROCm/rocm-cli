@@ -2844,6 +2844,46 @@ mod tests {
         }
     }
 
+    /// A Linux host with `lspci` and no KFD GPU node: the listing is all the
+    /// examination has. A discrete card has no marketing-name guess in this
+    /// module's own table, so its target comes from the shared tables, and the
+    /// host category follows the target.
+    #[test]
+    fn an_lspci_only_discrete_card_is_categorised_by_the_target_the_tables_give_it() {
+        let mut e = Examination {
+            os_family: "linux".to_owned(),
+            ..Examination::default()
+        };
+        apply_lspci_listing(
+            &mut e,
+            "0000:03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XT/7900 XTX/7900M] [1002:744c] (rev c8)\n",
+        );
+        e.has_amd_gpu = true;
+        assert_eq!(
+            crate::HostCategory::of_examination(&e),
+            Some(crate::HostCategory::Supported)
+        );
+    }
+
+    /// Renoir and Cezanne iGPUs have a PCI id in the table (gfx90c) and no marketing
+    /// name the name guess knows, so the id has to be what places them.
+    #[test]
+    fn an_lspci_only_renoir_class_apu_is_unsupported_hardware_not_unrecognised() {
+        let mut e = Examination {
+            os_family: "linux".to_owned(),
+            ..Examination::default()
+        };
+        apply_lspci_listing(
+            &mut e,
+            "0000:05:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Renoir [Radeon Vega Series / Radeon Vega Mobile Series] [1002:1636] (rev c8)\n",
+        );
+        e.has_amd_gpu = true;
+        assert_eq!(
+            crate::HostCategory::of_examination(&e),
+            Some(crate::HostCategory::UnsupportedHardware)
+        );
+    }
+
     #[test]
     fn a_listed_gpu_carries_the_id_its_lspci_line_ends_with() {
         let listing = format!(

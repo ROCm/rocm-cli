@@ -638,7 +638,9 @@ mod tests {
             "the notice is the first thing printed:\n{out}"
         );
         assert!(
-            notice.contains("device: gfx target gfx9999, PCI id 1002:7fff"),
+            notice.contains(
+                "device: gfx target gfx9999 (not in this CLI's tables), PCI id 1002:7fff"
+            ),
             "{notice}"
         );
         assert!(notice.contains(crate::HOST_COMPATIBILITY_URL), "{notice}");
