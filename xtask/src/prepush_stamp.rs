@@ -57,7 +57,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
+use rocm_core::crypto::sha256_hex;
 
 use crate::affected;
 
@@ -115,7 +115,7 @@ fn hex_digest(text: &str) -> String {
 }
 
 fn hex_digest_bytes(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    sha256_hex(bytes)
 }
 
 /// Whether `--rerun` or [`RERUN_VAR`] asks for recorded passes to be ignored.
