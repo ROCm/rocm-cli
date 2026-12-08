@@ -215,7 +215,16 @@ fn activate_shared_runtime_if_unset(world: &mut E2eWorld, runtimes: &str) {
             .unwrap_or_else(|| {
                 panic!("shared runtime tree has no canonical wheel runtime:\n{runtimes}")
             });
-    crate::run_rocm_ok(world, &["runtimes", "activate", &runtime_key]);
+    // Not `run_rocm_ok`: the CLI's line for a runtime it will not activate (its
+    // interpreter "missing") does not say what state the runtimes folder was in.
+    // The report adds that, and a `runtimes list` taken after the failure.
+    let args = ["runtimes", "activate", runtime_key.as_str()];
+    let (stdout, stderr, rc) = crate::run_rocm(world, &args);
+    assert!(
+        rc == 0,
+        "{}",
+        world.activation_failure_report(&runtime_key, rc, &stdout, &stderr)
+    );
 }
 
 /// Record the torch-alignment opt-out for this scenario's next `rocm` command.
