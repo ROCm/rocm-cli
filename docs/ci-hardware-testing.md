@@ -738,6 +738,38 @@ tree's own `active.json`, which lives inside the shared tree and is therefore
 visible through the symlink. Without that, a serve fails with `no active ROCm
 runtime is configured` while the precondition still passes.
 
+When the CLI refuses an activation in the tree (for example `runtime Python
+executable is missing`), the `a managed runtime is active` precondition fails with
+more than the CLI's line: a fresh `rocm runtimes list` and what the runtimes folder
+holds, because the next scenario and the next run reuse the tree and the state
+cannot be read afterwards. The best-effort activation that precedes a serve prints
+the same report on stderr without failing the step. What the report holds, and
+what it does not cover, is in `activation_failure_report` in
+[shared_runtime.rs](../tests/e2e-cucumber/src/shared_runtime.rs).
+
+On a Unix host a wheel runtime's virtual environment links its `bin/python` to the
+interpreter `uv` installed, and `validate_wheel_runtime_manifest` in
+[runtime_registry.rs](../apps/rocm/src/runtime_registry.rs) refuses to activate a
+runtime whose `bin/python` is not a file. The CLI keeps those interpreters in
+`<data dir>/python` (`managed_python_dir` in [uv.rs](../crates/rocm-core/src/uv.rs)),
+which for a scenario is deleted when the scenario ends, so a runtime a scenario adds to
+the shared tree would outlive its interpreter. A scenario that shares the tree
+therefore hands `uv` the pre-warm's own interpreter folder, `<prewarm>/data/python`,
+through `UV_PYTHON_INSTALL_DIR` (`python_install_dir_env` in
+[shared_runtime.rs](../tests/e2e-cucumber/src/shared_runtime.rs), applied in
+`E2eWorld::isolate_env`), unless the job environment already sets that variable to a
+non-blank value or the shared tree is not named `runtimes`. Without it the scenarios
+after the one that added the runtime fail with `runtime Python executable is missing`.
+It applies on every lane that exports `E2E_SHARED_RUNTIMES_DIR`; the failure was seen on Linux.
+
+The pre-warm's repair does not look for this: `assess` in
+[e2e_prewarm.rs](../xtask/src/e2e_prewarm.rs) evicts only a runtime whose install root
+left the tree, and `ensure_uv_venv` in
+[python.rs](../apps/rocm/src/therock/python.rs) leaves a dangling `bin/python` to
+`uv venv`, which stops because the environment already exists. A persistent pre-warm
+tree that already holds such a runtime keeps failing until its `<prewarm>` folder is
+removed and the next run installs afresh.
+
 It is a **cache with invalidation and repair**, not a one-shot install. Each
 self-hosted lane calls:
 

@@ -50,11 +50,13 @@ libc = "0.2"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 rand = "0.10"
 rpassword = "7.5"
-rsa = "0.9"
+# `pkcs1v15` is off by default in 0.10; the release-signing path in rocm-core uses
+# its `SigningKey`/`VerifyingKey`.
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.11", features = ["oid"] }
 # Test-only. The oracle the command-preview property tests check against: it
 # splits a rendered command line the way a POSIX shell word-splitter does, so
 # "the preview denotes the argv that runs" becomes a mechanically checkable

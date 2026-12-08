@@ -645,6 +645,8 @@ Apache License 2.0
 
 The following component(s) are licensed under Apache License 2.0:
   - as-any 0.3.2 <https://codeberg.org/fogti/as-any>
+  - cmov 0.5.4 <https://github.com/RustCrypto/utils>
+  - ctutils 0.4.9 <https://github.com/RustCrypto/utils>
   - encode_unicode 1.0.0 <https://github.com/tormol/encode_unicode>
   - encoding_rs 0.8.35 <https://github.com/hsivonen/encoding_rs>
   - static_assertions 1.1.0 <https://github.com/nvzqz/static-assertions-rs>
@@ -1936,6 +1938,7 @@ Apache License 2.0
 ================================================================================
 
 The following component(s) are licensed under Apache License 2.0:
+  - crypto-primes 0.7.2 <https://github.com/entropyxyz/crypto-primes>
   - rustls-platform-verifier 0.7.0 <https://github.com/rustls/rustls-platform-verifier>
   - unicode-linebreak 0.1.5 <https://github.com/axelf4/unicode-linebreak>
   - ureq 2.12.1 <https://github.com/algesten/ureq>
@@ -5745,7 +5748,7 @@ Apache License 2.0
 
 The following component(s) are licensed under Apache License 2.0:
   - async-recursion 1.1.1 <https://github.com/dcchut/async-recursion>
-  - rsa 0.9.10 <https://github.com/RustCrypto/RSA>
+  - rsa 0.10.0 <https://github.com/RustCrypto/RSA>
   - sealed 0.6.0 <https://github.com/jmg-duarte/sealed-rs>
 
                               Apache License
@@ -6020,7 +6023,6 @@ The following component(s) are licensed under Apache License 2.0:
   - lock_api 0.4.14 <https://github.com/Amanieu/parking_lot>
   - log 0.4.33 <https://github.com/rust-lang/log>
   - mime 0.3.17 <https://github.com/hyperium/mime>
-  - num-bigint-dig 0.8.6 <https://github.com/dignifiedquire/num-bigint>
   - num-bigint 0.4.6 <https://github.com/rust-num/num-bigint>
   - num-complex 0.4.6 <https://github.com/rust-num/num-complex>
   - num-integer 0.1.46 <https://github.com/rust-num/num-integer>
@@ -6929,24 +6931,32 @@ The following component(s) are licensed under Apache License 2.0:
   - aes 0.8.4 <https://github.com/RustCrypto/block-ciphers>
   - base64ct 1.8.3 <https://github.com/RustCrypto/formats>
   - block-buffer 0.10.4 <https://github.com/RustCrypto/utils>
+  - block-buffer 0.12.2 <https://github.com/RustCrypto/utils>
   - block-padding 0.3.3 <https://github.com/RustCrypto/utils>
   - cbc 0.1.2 <https://github.com/RustCrypto/block-modes>
   - chacha20 0.10.2 <https://github.com/RustCrypto/stream-ciphers>
   - cipher 0.4.4 <https://github.com/RustCrypto/traits>
-  - const-oid 0.9.6 <https://github.com/RustCrypto/formats/tree/master/const-oid>
+  - const-oid 0.10.3 <https://github.com/RustCrypto/formats>
+  - cpubits 0.1.1 <https://github.com/RustCrypto/utils>
   - cpufeatures 0.2.17 <https://github.com/RustCrypto/utils>
   - cpufeatures 0.3.1 <https://github.com/RustCrypto/utils>
+  - crypto-bigint 0.7.12 <https://github.com/RustCrypto/crypto-bigint>
   - crypto-common 0.1.7 <https://github.com/RustCrypto/traits>
-  - der 0.7.10 <https://github.com/RustCrypto/formats/tree/master/der>
+  - crypto-common 0.2.2 <https://github.com/RustCrypto/traits>
+  - der 0.8.3 <https://github.com/RustCrypto/formats>
   - digest 0.10.7 <https://github.com/RustCrypto/traits>
+  - digest 0.11.3 <https://github.com/RustCrypto/traits>
   - hmac 0.12.1 <https://github.com/RustCrypto/MACs>
+  - hmac 0.13.0 <https://github.com/RustCrypto/MACs>
+  - hybrid-array 0.4.15 <https://github.com/RustCrypto/hybrid-array>
   - inout 0.1.4 <https://github.com/RustCrypto/utils>
-  - pem-rfc7468 0.7.0 <https://github.com/RustCrypto/formats/tree/master/pem-rfc7468>
-  - pkcs1 0.7.5 <https://github.com/RustCrypto/formats/tree/master/pkcs1>
-  - pkcs8 0.10.2 <https://github.com/RustCrypto/formats/tree/master/pkcs8>
+  - pem-rfc7468 1.0.0 <https://github.com/RustCrypto/formats>
+  - pkcs1 0.8.0 <https://github.com/RustCrypto/formats>
+  - pkcs8 0.11.0 <https://github.com/RustCrypto/formats>
   - sha2 0.10.9 <https://github.com/RustCrypto/hashes>
-  - signature 2.2.0 <https://github.com/RustCrypto/traits/tree/master/signature>
-  - spki 0.7.3 <https://github.com/RustCrypto/formats/tree/master/spki>
+  - sha2 0.11.3 <https://github.com/RustCrypto/hashes>
+  - signature 3.0.0 <https://github.com/RustCrypto/traits>
+  - spki 0.8.1 <https://github.com/RustCrypto/formats>
 
                               Apache License
                         Version 2.0, January 2004
@@ -10794,7 +10804,6 @@ MIT License
 The following component(s) are licensed under MIT License:
   - async-stream-impl 0.3.6 <https://github.com/tokio-rs/async-stream>
   - async-stream 0.3.6 <https://github.com/tokio-rs/async-stream>
-  - libm 0.2.16 <https://github.com/rust-lang/compiler-builtins>
   - peg-macros 0.6.3 <https://github.com/kevinmehall/rust-peg>
   - peg-runtime 0.6.3 <https://github.com/kevinmehall/rust-peg>
 
@@ -11000,35 +11009,6 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-
-================================================================================
-MIT License
-================================================================================
-
-The following component(s) are licensed under MIT License:
-  - spin 0.9.8 <https://github.com/mvdnes/spin-rs.git>
-
-The MIT License (MIT)
-
-Copyright (c) 2014 Mathijs van de Nes
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 ================================================================================
 MIT License
