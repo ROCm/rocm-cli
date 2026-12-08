@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rocm_core::{AppPaths, RocmCliConfig, require_yes_or_interactive};
+use rocm_core::{AppPaths, RocmCliConfig, interactive_terminal, require_yes_or_interactive_with};
 use serde::Serialize;
 
 use crate::cli_report::{JsonOrText, print_json_or_text};
@@ -31,7 +31,9 @@ use crate::runtimes_cmd::{
     ActiveRuntimeMarker, InstallRootDecision, active_runtime_marker_path,
     should_remove_runtime_install_root,
 };
-use crate::uninstall_plan::{UninstallPlan, UninstallPlanEntry, confirm_uninstall, remove_path};
+use crate::uninstall_plan::{
+    UninstallPlan, UninstallPlanEntry, confirm_proceeding_with, remove_path,
+};
 use crate::{StorageCommand, format_bytes, therock};
 
 /// Recent installs kept per retention bucket by default (see
@@ -1111,10 +1113,22 @@ pub(crate) fn render_downloads_plan(plan: &UninstallPlan, dry_run: bool) -> Stri
 /// nobody to answer the prompt, so `--yes` is required (same rule as
 /// `rocm uninstall`).
 fn approved(action: &str, yes: bool) -> Result<bool> {
-    if require_yes_or_interactive(yes, action)? {
+    approved_with(action, yes, interactive_terminal, confirm_proceeding_with)
+}
+
+/// [`approved`] with the terminal probe and the way to ask passed in, so a test
+/// can take either side of the probe and either answer. `confirm` is given
+/// `action`, which is what the question names.
+fn approved_with(
+    action: &str,
+    yes: bool,
+    interactive: impl FnOnce() -> bool,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<bool> {
+    if require_yes_or_interactive_with(yes, action, interactive)? {
         return Ok(true);
     }
-    confirm_uninstall()
+    confirm(action)
 }
 
 pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
@@ -1251,7 +1265,6 @@ mod properties;
 mod tests {
     use super::*;
     use crate::test_support::{PROCESS_ENV_TEST_LOCK, TestRoot};
-    use rocm_core::interactive_terminal;
 
     /// [`super::build_report`] with the two caches it shares with other tools
     /// pinned to empty directories, through `UV_CACHE_DIR` and `HF_HOME`.
@@ -2638,11 +2651,50 @@ mod tests {
     /// deletion, so it is worth a test of its own.
     #[test]
     fn removal_requires_yes_when_there_is_no_terminal_to_prompt() {
-        assert!(approved("removing old ROCm installs", true).is_ok_and(|approved| approved));
-        if !interactive_terminal() {
-            let error = approved("removing old ROCm installs", false)
-                .expect_err("must refuse without --yes outside a terminal");
-            assert!(error.to_string().contains("requires --yes"));
+        let asked = |_: &str| -> Result<bool> { panic!("nobody is there to ask") };
+        assert!(
+            approved_with("removing old ROCm installs", true, || false, asked)
+                .is_ok_and(|approved| approved)
+        );
+        let error = approved_with("removing old ROCm installs", false, || false, asked)
+            .expect_err("must refuse without --yes outside a terminal");
+        assert!(
+            error
+                .to_string()
+                .contains("requires --yes outside an interactive terminal"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_terminal_asks_naming_what_is_removed_and_the_answer_decides() {
+        for (action, answer) in [
+            ("removing old ROCm installs", true),
+            ("removing downloaded files", false),
+        ] {
+            let mut asked_about = None;
+            let approved = approved_with(
+                action,
+                false,
+                || true,
+                |named| {
+                    asked_about = Some(named.to_owned());
+                    Ok(answer)
+                },
+            )
+            .unwrap();
+            assert_eq!(approved, answer);
+            assert_eq!(asked_about.as_deref(), Some(action));
         }
+        // `--yes` approves without probing for a terminal or asking.
+        assert!(
+            approved_with(
+                "removing downloaded files",
+                true,
+                || panic!("--yes must not probe for a terminal"),
+                |_| panic!("--yes must not ask"),
+            )
+            .unwrap()
+        );
     }
 }
