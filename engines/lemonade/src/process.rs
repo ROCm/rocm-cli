@@ -1528,7 +1528,11 @@ helper line
 
     #[test]
     fn a_gufo_install_names_the_gufo_recipe() {
+        // Only built, never run, so the real parent is safe off Linux.
+        #[cfg(target_os = "linux")]
         let parent = ParentRuntimeEnvironment::rooted_at(Path::new("/nonexistent"));
+        #[cfg(not(target_os = "linux"))]
+        let parent = ParentRuntimeEnvironment::current();
         let command = backend_install_command(
             &test_manifest(),
             "127.0.0.1",
