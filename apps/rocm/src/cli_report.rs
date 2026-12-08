@@ -126,6 +126,15 @@ pub(crate) fn print_json_or_text(json: bool, value: &impl JsonOrText) -> Result<
     write_json_or_text(&mut std::io::stdout().lock(), json, value)
 }
 
+/// What [`print_json_or_text`] would print, for a caller that hands the output
+/// on instead of printing it, such as the assistant's in-process read-only
+/// commands.
+pub(crate) fn json_or_text_string(json: bool, value: &impl JsonOrText) -> Result<String> {
+    let mut output = Vec::new();
+    write_json_or_text(&mut output, json, value)?;
+    String::from_utf8(output).context("the command output is not valid UTF-8")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +204,28 @@ mod tests {
             count: 2,
         };
         assert_eq!(written(false, &sample), "gpu x2\n");
+    }
+
+    #[test]
+    fn the_string_form_is_what_would_be_printed_and_fails_the_same_way() {
+        let sample = Sample {
+            name: "gpu",
+            count: 2,
+        };
+        assert_eq!(
+            json_or_text_string(true, &sample).expect("JSON form"),
+            "{\n  \"name\": \"gpu\",\n  \"count\": 2\n}\n"
+        );
+        assert_eq!(
+            json_or_text_string(false, &sample).expect("text form"),
+            "gpu x2\n"
+        );
+        let error =
+            json_or_text_string(true, &Unserializable).expect_err("an unserializable value fails");
+        assert!(
+            format!("{error:#}").contains("deliberately unserializable"),
+            "{error:#}"
+        );
     }
 
     #[test]

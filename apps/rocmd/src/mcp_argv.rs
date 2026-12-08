@@ -85,18 +85,19 @@ pub(crate) fn ensure_rocm_command_is_read_only(args: &[String]) -> Result<()> {
         // clears the completion/dismissal state and is mutating (it does not by
         // itself reopen onboarding). Mirrors the bin's rocm_command classifier so
         // the read-only allowlist is consistent across binaries; the bin's
-        // `every_rocm_command_path_has_an_agreed_assistant_disposition` test
-        // fails if the two stop agreeing on any command path, though not on a
-        // flag such as `--dry-run`.
+        // `every_rocm_command_path_has_an_agreed_assistant_disposition` test (in
+        // `apps/rocm/src/tool_policy.rs`) fails if the two stop agreeing on any
+        // command path, though not on a flag such as `--dry-run`.
         Some("setup") => second.as_deref().is_none_or(|value| value == "status"),
-        // `remote targets` reads the local tailnet, `doctor` fetches another
-        // machine's state and scores it here, `status` probes sessions that
-        // already exist. None of them change anything on either machine.
-        // `serve`, `attach` and `stop` start, publish or tear down, so they stay
-        // off the list and go through the approval UI like any other mutation.
+        // `remote targets` reads the local tailnet and `status` probes sessions
+        // that already exist; neither changes anything on either machine.
+        // `doctor` changes nothing either, but it opens an ssh session to a
+        // machine the caller names, so it stays off the list with `serve`,
+        // `attach` and `stop`, which start, publish or tear down. All of them go
+        // through the approval UI like any other mutation.
         Some("remote") => second
             .as_deref()
-            .is_some_and(|value| matches!(value, "targets" | "doctor" | "status")),
+            .is_some_and(|value| matches!(value, "targets" | "status")),
         _ => false,
     };
     if read_only {
@@ -331,20 +332,21 @@ mod tests {
             super::ensure_rocm_command_is_read_only(&owned)
         };
 
-        // These read: the local tailnet, another machine's state, sessions that
-        // already exist. Rejecting them made the whole family unusable here even
-        // though none of them change anything.
+        // These read: the local tailnet and sessions that already exist.
+        // Rejecting them made the family unusable here even though neither
+        // changes anything.
         for args in [
             &["remote", "targets"][..],
             &["remote", "targets", "--tag", "gpu"][..],
-            &["remote", "doctor", "gpu-box"][..],
             &["remote", "status"][..],
         ] {
             allow(args).unwrap_or_else(|error| panic!("{args:?} should be read-only: {error:#}"));
         }
 
-        // These start, publish or tear down, so they go through approval.
+        // These start, publish or tear down, or (`doctor`) open an ssh session to
+        // a machine the caller names, so they go through approval.
         for args in [
+            &["remote", "doctor", "gpu-box"][..],
             &["remote", "serve", "gpu-box", "a-model"][..],
             &["remote", "attach", "sess"][..],
             &["remote", "stop", "sess"][..],

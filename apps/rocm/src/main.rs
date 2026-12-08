@@ -1208,7 +1208,7 @@ fn treat_as_natural_language(args: &[String]) -> bool {
 /// clap tree, hidden ones and aliases included, or `help`. Read from the tree
 /// so a verb added to [`Command`] is structured without being listed anywhere
 /// else. `help` is the one name not in the tree: clap adds it when it builds
-/// the command, after the tree this reads.
+/// the command, after the tree this reads (the doc on `cli_command` says so).
 fn is_structured_verb(word: &str) -> bool {
     word == "help"
         || Cli::command().get_subcommands().any(|subcommand| {
@@ -2083,10 +2083,11 @@ pub(crate) mod tests {
 
     #[test]
     fn remote_is_structured_not_freeform() {
-        // `rocm remote …` reads like a plain-English request, so without an
-        // entry in the structured allowlist the natural-language planner
-        // swallows it and the real command becomes unreachable. This guards the
-        // allowlist against losing `remote`.
+        // `rocm remote …` reads like a plain-English request, so if `remote` were
+        // not a command of the clap tree (`is_structured_verb` reads it from
+        // there) the natural-language planner would swallow it and the real
+        // command would become unreachable. This pins that for `remote`, with a
+        // real invocation of it.
         let invocation = parse_freeform_invocation(&[
             "remote".to_owned(),
             "targets".to_owned(),
