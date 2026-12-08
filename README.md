@@ -650,6 +650,33 @@ for its ROCm build and compiled GPU architectures:
 
 `--framework` only affects the JSON report, not the human-readable one.
 
+Both forms also say what kind of machine this is for using ROCm, as a
+`host_category` value: `supported` (an AMD GPU in a family ROCm builds for),
+`unsupported-hardware` (every AMD GPU is one ROCm has no build for),
+`unrecognized-device` (an AMD GPU the CLI cannot place), `no-gpu`, or
+`platform-limited` (WSL2, or a container that cannot see the GPU device
+nodes). The human-readable summary prints it as a `host_category:` line after
+`rocm_support:`, and `--json` states it as `summary.host_category`. Two of the
+kinds, `platform-limited` and `unrecognized-device`, also get
+a notice that opens with a `Host category: <value>` line, printed after the
+report: for WSL2 it is the platform note (the GPU is reached through
+`/dev/dxg`, so the bare-metal driver checks do not apply), for a container it
+names the container as the limit, and for an unrecognized device it names the
+GPU's architecture and PCI id and links the ROCm system requirements.
+`rocm diagnose` prints the same notice ahead of its findings and states the same
+value as `host_category` in its `--json`.
+
+The category sits beside the other answers and replaces none of them. `status`
+in the `--json` document is still the verdict on the examination (`ok`,
+`no-amd-gpu`, `wsl`, `unsupported-os`, `degraded`), and `rocm_support` keeps the
+finer ROCm and Vulkan detail described under
+[GPUs with no ROCm build](#gpus-with-no-rocm-build). On a platform that is
+neither Linux, Windows nor WSL2 the category is `null` and the line is not
+printed, which is also when `rocm diagnose` reports `out_of_scope`. It describes
+the hardware and the environment, not the install: a broken install on a
+supported GPU is still `supported`, and shows as a finding in `rocm diagnose`.
+`docs/json-output.md` has the table of values.
+
 On Windows, the human-readable summary also shows the AMD display driver's
 `driver_version` and `driver_date`, and a `driver_age` line. `driver_age`
 compares the driver date with the release of the first HIP SDK for Windows
@@ -702,6 +729,14 @@ leaves the GPU unreachable (no device node, no kernel or host driver, no
 permission to open it, or on WSL2 no path from ROCm to the Windows driver) is
 listed before any other, whatever the scores; the rest follow by score. The
 closing line names the first cause listed.
+
+The report also says what kind of machine it is looking at, as `host_category`
+at the top level of `--json` (the same value `rocm examine --json` states under
+`summary.host_category`, `null` when the report is `out_of_scope`). For a
+`platform-limited` or `unrecognized-device` machine the text opens with the same
+`Host category:` notice `rocm examine` prints, before any finding and in no
+finding's form; every other category prints no notice. The category says nothing
+about whether the install works: that is what the findings are for.
 
 `rocm diagnose` takes these flags:
 
@@ -971,6 +1006,15 @@ case, at one of five levels:
 | Vulkan-unconfirmed | No ROCm build, and the probe could not reach an answer: nothing was found, and at least one of the two sources — the ICD/registry listing or `vulkaninfo` — never answered. Either one can be the source that went unread (on Windows the registry read is a separate PowerShell call that can fail on its own), and the `vulkan:` line names which. |
 | no GPU backend | No ROCm build, **and** the probe looked and found no Vulkan GPU driver. This takes `vulkaninfo`'s own answer: the ICD listing is not exhaustive on either platform, so it never denies a driver by itself. |
 | unknown | No GPU detected, or a target this build's catalog does not recognize. |
+
+The five levels are a finer view of the `host_category` described under
+[Examine](#examine): the first level is `supported`, the three Vulkan levels are
+all `unsupported-hardware`, and the last splits into `no-gpu` (no GPU detected)
+and `unrecognized-device` (a GPU whose target this build's catalog does not
+recognize, which is told apart from "no GPU" there and in `--json`, not only in
+the `rocm_support` prose). A GPU that has been detected but cannot be placed gets
+the `Host category: unrecognized-device` notice naming its architecture and PCI
+id.
 
 The last row is a detection gap rather than a verdict about the hardware, which
 is why it is not reported as "no ROCm build". Vulkan-unconfirmed is kept

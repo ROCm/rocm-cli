@@ -22,7 +22,11 @@ cargo build --workspace --release
 
 This writes `target/release/rocm.exe` on Windows and `target/release/rocm` on
 Linux/WSL. Run the binary directly on each platform. On WSL/Linux the examine
-output must report `os: linux` and `wsl: true`.
+output must report `os: linux` and `wsl: true`. On WSL2 it must also print
+`host_category: platform-limited` and, after the report, the WSL2 platform note
+under a `Host category: platform-limited` header; `rocm diagnose` prints the same
+block before its findings (see
+[2a-2](#2a-2-the-host-category-on-each-kind-of-machine)).
 
 On WSL with a managed wheel runtime, also check `rocm examine`: it prints no
 `wsl_runtime_librocdxg` line for a runtime installed by this build (the install
@@ -368,7 +372,12 @@ checks, which cannot be made anywhere else:
   **every** host, at one of five levels — ROCm/HIP-supported, Vulkan-only,
   Vulkan-unconfirmed, no-GPU-backend, or unknown — so on a supported card or a
   machine with no GPU it must still be there, saying the level that host's
-  hardware implies rather than being absent.
+  hardware implies rather than being absent. On this machine the
+  `host_category:` line after it must read `unsupported-hardware`, whichever of
+  the three middle levels it is, and `rocm examine --json` and
+  `rocm diagnose --json` must state the same value (`summary.host_category` and
+  `host_category`) with no `Host category:` notice printed, since that category
+  needs none.
 
   Which of the three middle levels this machine gets is **not** decided by the
   gfx table: `rocm examine` probes for a Vulkan driver, so the answer depends on
@@ -453,6 +462,39 @@ instead, `grep gfx_target_version /sys/class/kfd/kfd/topology/nodes/*/properties
 gives a decimal value per GPU node: major is `v / 10000`, minor is
 `(v / 100) % 100` and stepping is `v % 100`, with minor and stepping written as
 hex digits, so `110001` is gfx1101 and `90010` is gfx90a.
+
+### 2a-2. The host category on each kind of machine
+
+`rocm examine` and `rocm diagnose` state one `host_category` for the machine
+(values and meaning: `docs/json-output.md`). On any host, run these three and
+check that they agree and that the notice appears only where listed below:
+
+```bash
+rocm examine
+rocm examine --json | jq '.summary.host_category'
+rocm diagnose --json | jq '.host_category'
+```
+
+The text form prints `host_category: <value>` after `rocm_support:`. A notice is
+a block that opens with a `Host category: <value>` line: after the report for
+`rocm examine`, before the findings for `rocm diagnose`. A notice appearing for
+any other category, or in `--json`, is a regression.
+
+| Machine | Value | Notice | Can it be checked on a WSL host? |
+| --- | --- | --- | --- |
+| WSL2 (with or without a GPU) | `platform-limited` | yes: the WSL2 platform note, the same text `rocm examine` always printed, with its setup-guide link | Yes: this is the WSL host itself. A Docker container on a WSL2 host also reads as WSL2, so it shows this notice, not the container one |
+| A container that cannot see `/dev/kfd` and `/dev/dri/renderD*`, on a Linux host | `platform-limited` | yes: it names the container as the limit and gives the `--device` flags | No: needs a Linux host with Docker or Podman, for example with the release binary mounted into a plain `ubuntu:24.04` container and `rocm examine` run in it. Not run on a WSL host |
+| The same container started with `--device=/dev/kfd --device=/dev/dri --group-add render` on a host with a supported GPU | the hardware's value (for example `supported`), not `platform-limited` | none | No: needs a Linux host with a real AMD GPU |
+| A GPU ROCm supports | `supported` | none | No: needs the GPU. `rocm_support` should say full ROCm/HIP support |
+| A GPU with no ROCm build (gfx90c) | `unsupported-hardware` | none | No: needs a Ryzen 4000 or 5000 machine; the checks are in 2a above |
+| An AMD GPU the CLI cannot place (a part newer than this build's catalog, or one whose architecture was not reported) | `unrecognized-device` | yes: names the GPU's architecture and PCI id (`1002:xxxx`) when the probe read one, and links the ROCm system requirements. It must say it is an unrecognised device, not that no GPU was found | No: needs such a part. Without one, `examine-73` plants it |
+| No AMD GPU on a non-WSL Linux or Windows host | `no-gpu` | none | No: a WSL host reads as `platform-limited` first. `rocm_support` should say no AMD GPU was detected, and `unrecognized-device` must not appear |
+
+`examine-71` to `examine-79` plant each of these on the mock lane and hold both
+commands to the same value and notice, so what is left for a person is the real
+hardware: the supported and unsupported GPUs, an unrecognised part, and a
+container with the GPU passed through. Where a row says it needs hardware this
+WSL host does not have, mark it not run rather than passed.
 
 ## 2b. Bare-Metal Driver Install
 

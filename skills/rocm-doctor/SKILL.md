@@ -229,6 +229,11 @@ this check prevents.
      which entries are advice only.
    - `out_of_scope` — set only when the host's platform family has no catalog
      entries at all, and then `matched` is empty.
+   - `host_category` — what kind of machine this is (the values are in
+     [reference.md](reference.md)); `null` exactly when `out_of_scope` is set. It
+     describes the hardware and the environment, not the install, so it is no
+     cause and gives nothing to apply: a broken install on a `supported` machine
+     still shows only in `matched[]`. It does not replace `has_match`.
    - `route_when_no_match` — the upstream tracker for when `has_match` is false.
      The CLI picks it from the *host-detected* framework, not from the symptom
      text or from whose bug it is; step 2 says when that makes it the wrong

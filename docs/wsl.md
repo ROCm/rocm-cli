@@ -257,6 +257,17 @@ naming one would send you after a fault that cannot exist on this platform.
 
 Run `rocm diagnose`, or `rocm diagnose --json` for machine-readable output.
 
+On WSL2, `rocm examine` and `rocm diagnose` both say the environment is what
+limits ROCm here: each prints `host_category: platform-limited` (in `--json`,
+`summary.host_category` for `rocm examine` and `host_category` for
+`rocm diagnose`) and the same notice, a block that opens with
+`Host category: platform-limited` and carries this platform's note, the GPU being
+reached through `/dev/dxg` and the Windows host driver. `rocm examine` prints the
+notice after its report and `rocm diagnose` before its findings. It describes
+the platform and is not a finding: a missing `librocdxg` or an old host driver
+is still reported by the entries below. A container on a WSL2 host reads the same
+way, as WSL2.
+
 The WSL catalog does not check for build tools or Python `venv` support, so a
 distro missing only those reports clean here.
 

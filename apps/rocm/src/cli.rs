@@ -78,6 +78,16 @@ pub(crate) enum Command {
     /// catalog does not recognize: those are detection gaps, not a verdict on
     /// the hardware, which is why an empty `compatible_therock_family` does not
     /// read as a failed probe.
+    ///
+    /// A `host_category` is stated too, as a `host_category:` line after
+    /// `rocm_support` and as `summary.host_category` in --json: supported,
+    /// unsupported-hardware, unrecognized-device (a GPU this build cannot place,
+    /// told apart from no GPU), no-gpu, or platform-limited (WSL2, or a container
+    /// that cannot see the GPU). Two of them,
+    /// platform-limited and unrecognized-device, also get a notice that opens
+    /// with a `Host category:` line, printed after the report; `rocm diagnose`
+    /// prints the same notice. The category describes the hardware and the
+    /// environment, not the install, and does not replace the `status` field.
     Examine {
         /// Emit the machine-readable Examination JSON (for diagnosis tooling).
         #[arg(long)]
@@ -107,6 +117,11 @@ pub(crate) enum Command {
     /// leading `#1`, `#2` are ranking positions for reading order only; `rocm fix`
     /// takes the id, not the position. An established cause that leaves the GPU
     /// unreachable is listed first, and the closing line names the first cause.
+    ///
+    /// The report states the same `host_category` as `rocm examine` (the
+    /// `host_category` field of --json, null when the platform is out of scope).
+    /// For a platform-limited or unrecognized-device machine the text opens with
+    /// a `Host category:` notice, ahead of every cause and not one itself.
     Diagnose {
         /// Raw error text from the user; sharpens keyword scoring. A few failure
         /// modes show only in such text (a vLLM out-of-memory error, for one).
