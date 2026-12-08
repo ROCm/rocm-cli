@@ -7430,28 +7430,28 @@ async fn mixed_vendor_machine_with_apu_and_empty_hip_list(world: &mut E2eWorld) 
 
 #[when("the user asks the CLI to diagnose that simulated machine, in machine-readable form")]
 async fn user_diagnoses_mixed_vendor_machine_json(world: &mut E2eWorld) {
-    diagnose_mixed_vendor_machine(world, None);
+    diagnose_mixed_vendor_machine(world, None).await;
 }
 
 #[when(
     expr = "the user pastes {string} into a diagnosis of that simulated machine, in machine-readable form"
 )]
 async fn user_pastes_into_mixed_vendor_diagnosis(world: &mut E2eWorld, symptom: String) {
-    diagnose_mixed_vendor_machine(world, Some(&symptom));
+    diagnose_mixed_vendor_machine(world, Some(&symptom)).await;
     // Kept, as `user_diagnoses_json`'s symptom is, for a later text run.
     world.model_name = Some(symptom);
 }
 
 /// Diagnoses the planted machine, with `symptom` when given, and keeps the
 /// inspection for the premise checks.
-fn diagnose_mixed_vendor_machine(world: &mut E2eWorld, symptom: Option<&str>) {
+async fn diagnose_mixed_vendor_machine(world: &mut E2eWorld, symptom: Option<&str>) {
     let mut args = vec!["diagnose", "--json", "--top", "20"];
     let flag = symptom.map(|text| format!("--symptom={text}"));
     if let Some(flag) = &flag {
         args.push(flag);
     }
-    let (stdout, stderr, rc) = run_on_the_planted_machine(world, &args, &[]);
-    let (examined, _, _) = run_on_the_planted_machine(world, &["examine", "--json"], &[]);
+    let (stdout, stderr, rc) = run_on_the_planted_machine(world, &args, &[]).await;
+    let (examined, _, _) = run_on_the_planted_machine(world, &["examine", "--json"], &[]).await;
     world.cli_output = Some(stdout);
     world.cli_outputs = Some(vec![examined]);
     world.cli_stderr = Some(stderr);
@@ -7464,22 +7464,33 @@ fn diagnose_mixed_vendor_machine(world: &mut E2eWorld, symptom: Option<&str>) {
 /// one: the run starts without every GPU-visibility variable and then gets the
 /// planted ones. The planted environment is read, not drained, so a later step
 /// can run on the same machine.
-fn run_on_the_planted_machine(
-    world: &E2eWorld,
+///
+/// Waited for on a blocking thread, as `run_rocm_with_scenario_env_off_executor`
+/// is: `rocm diagnose` and `rocm examine` probe the host for seconds each, and a
+/// synchronous wait on the one executor the suite is polled on starves the
+/// dashboard scenarios running beside these, whose steps then time out unpolled.
+async fn run_on_the_planted_machine(
+    world: &mut E2eWorld,
     args: &[&str],
     drop: &[&str],
 ) -> (String, String, i32) {
-    let planted: Vec<(&'static str, String)> = world
-        .command_env
-        .iter()
-        .filter(|(name, _)| !drop.contains(name))
-        .map(|(name, value)| (*name, value.to_string_lossy().into_owned()))
-        .collect();
-    let envs: Vec<(&str, &str)> = planted
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .collect();
-    crate::run_rocm_with_env_and_unset(world, args, &envs, &GPU_VISIBILITY_VARIABLES)
+    let binary = crate::rocm_binary();
+    let mut cmd = std::process::Command::new(&binary);
+    cmd.args(args);
+    world.isolate_cmd(&mut cmd);
+    for name in GPU_VISIBILITY_VARIABLES {
+        cmd.env_remove(name);
+    }
+    for (name, value) in &world.command_env {
+        if !drop.contains(name) {
+            cmd.env(name, value);
+        }
+    }
+    let output = tokio::task::spawn_blocking(move || cmd.output())
+        .await
+        .unwrap_or_else(|e| panic!("the thread running {binary} failed: {e}"))
+        .unwrap_or_else(|e| panic!("failed to run {binary}: {e}"));
+    crate::scenario_command_result(world, args, &output)
 }
 
 /// The inspection taken beside the diagnosis, as JSON.
@@ -7603,7 +7614,7 @@ async fn assert_mixed_vendor_text_names_the_fix(world: &mut E2eWorld) {
         .expect("the When step keeps the pasted symptom");
     let flag = format!("--symptom={symptom}");
     let (text, stderr, rc) =
-        run_on_the_planted_machine(world, &["diagnose", "--top", "20", &flag], &[]);
+        run_on_the_planted_machine(world, &["diagnose", "--top", "20", &flag], &[]).await;
     assert_eq!(rc, 0, "diagnose should exit 0 (it is a query):\n{stderr}");
     assert!(
         text.contains(&format!("Next step: run `rocm fix {MIXED_VENDOR_FIX_ID}`")),
@@ -7618,7 +7629,8 @@ async fn assert_mixed_vendor_gone_once_unset(world: &mut E2eWorld) {
         world,
         &["diagnose", "--json", "--top", "20"],
         &["CUDA_VISIBLE_DEVICES"],
-    );
+    )
+    .await;
     assert_eq!(rc, 0, "diagnose should exit 0 (it is a query):\n{stderr}");
     let report: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|err| panic!("`rocm diagnose --json` is not JSON ({err}):\n{stdout}"));
@@ -7646,16 +7658,8 @@ async fn assert_mixed_vendor_fix_unsets_the_list(world: &mut E2eWorld) {
     // reads the host as WSL2, where this entry does not apply (diagnose-40 says
     // the same of its own entry), so `assert_fix_is_printable_here` cannot be
     // used as it stands.
-    let host_root = simulated_host_root(world);
-    let (fix_output, fix_stderr, rc) = crate::run_rocm_with_env_and_unset(
-        world,
-        &["fix", &fix_id],
-        &[(
-            "ROCM_CLI_TEST_HOST_ROOT",
-            host_root.to_string_lossy().as_ref(),
-        )],
-        &GPU_VISIBILITY_VARIABLES,
-    );
+    let (fix_output, fix_stderr, rc) =
+        run_on_the_planted_machine(world, &["fix", &fix_id], &[]).await;
     assert_eq!(
         rc,
         0,

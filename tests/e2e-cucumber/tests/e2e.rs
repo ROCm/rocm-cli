@@ -1338,10 +1338,9 @@ pub fn run_rocm_with_env(
 
 /// Like [`run_rocm_with_env`], but first removes each of `unset` from the env.
 ///
-/// For a scenario about what the CLI does when a variable is absent rather
-/// than set: one of the `ROCM_CLI_*_DIR` settings left out (everything the
-/// scenario keeps set still points inside its isolated root), or the runner's
-/// own GPU-visibility variables kept away from a simulated machine.
+/// For a scenario about what the CLI resolves when one of the
+/// `ROCM_CLI_*_DIR` settings is left out. Everything the scenario keeps set
+/// still points inside its isolated root.
 pub fn run_rocm_with_env_and_unset(
     world: &E2eWorld,
     args: &[&str],
