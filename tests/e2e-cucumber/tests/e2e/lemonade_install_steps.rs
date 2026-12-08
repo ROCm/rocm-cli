@@ -1362,24 +1362,39 @@ async fn lemonade_backend_stops_sending(world: &mut E2eWorld) {
         .push(("ROCM_E2E_LEMONADE_INSTALL_STALL_MS", STALL_LIMIT_MS.into()));
 }
 
-#[then("serving stops with an error saying Lemonade sent nothing")]
+/// The text `NOT_RETRIED_STREAM_LOST` in `engines/lemonade/src/backend_install.rs`
+/// ends an install whose stream failed before it finished with; a test there ties it
+/// to this file.
+const NOT_RETRIED_STREAM_LOST_TEXT: &str = "Lemonade's install stream failed before it finished, and a second request could overlap an install Lemonade is still running, so the request was not repeated";
+/// The text `NOT_RETRIED_AFTER_COMPLETE` in the same file ends an install that failed
+/// after Lemonade said it was complete with, tied to this file the same way.
+const NOT_RETRIED_AFTER_COMPLETE_TEXT: &str =
+    "the install failed after Lemonade said it was complete, so the request was not repeated";
+
+/// A stalled stream may leave Lemonade still running the install, so a second
+/// request, which could run beside it, is not sent: one request, and serving ends
+/// with what Lemonade did not send.
+#[then(
+    "serving stops with an error saying Lemonade sent nothing and does not ask it to install again"
+)]
 async fn assert_stalled_install_is_given_up_on(world: &mut E2eWorld) {
-    assert_ne!(
-        world.cli_rc,
-        Some(0),
-        "serving must not succeed:\n{}",
-        serve_stderr(world)
-    );
-    // Twice: once in the announcement of the retry, and once in the error the
-    // second attempt ends serving with. One would be satisfied by the retry line alone.
+    let stderr = serve_stderr(world);
+    assert_ne!(world.cli_rc, Some(0), "serving must not succeed:\n{stderr}");
     assert!(
-        serve_stderr(world)
-            .matches("Lemonade sent nothing for 2s while installing")
-            .count()
-            >= 2,
-        "expected the stalled install to be named by the retry and by the final error:\n{}",
-        serve_stderr(world)
+        stderr.contains("Lemonade sent nothing for 2s while installing")
+            && stderr.contains(NOT_RETRIED_STREAM_LOST_TEXT),
+        "expected the stalled install to be named, with the note that it was not repeated:\n{stderr}"
     );
+    assert!(
+        !stderr.contains("retrying once"),
+        "a stalled install must not be retried:\n{stderr}"
+    );
+    let requests = world
+        .fake_lemond
+        .as_ref()
+        .expect("the stand-in Lemonade was started")
+        .requests();
+    assert_eq!(requests.len(), 1, "install requests: {requests:?}");
 }
 
 #[given("Lemonade's backend install says it completed and then reports a failure")]
@@ -1396,17 +1411,13 @@ async fn lemonade_backend_fails_after_complete(world: &mut E2eWorld) {
 
 /// What the failure after `complete` ends serving with: Lemonade's reason and no
 /// second request, which would find the runtime in place and answer `complete`
-/// (`FailedAfterComplete` in `engines/lemonade/src/backend_install.rs`). The text is
-/// `BACKEND_INSTALL_FAILED_AFTER_COMPLETE` in `llamacpp_backend.rs`, which a test
-/// there ties to this file.
+/// (`NotRetried` in `engines/lemonade/src/backend_install.rs`).
 #[then("serving stops with the reason Lemonade gave and does not ask it to install again")]
 async fn assert_failure_after_complete_is_final(world: &mut E2eWorld) {
     let stderr = serve_stderr(world);
     assert!(
-        stderr.contains(
-            "Lemonade reported a failure after saying the install was complete, so it was not retried"
-        ) && stderr.contains("disk full"),
-        "expected Lemonade's reason with the note that the install was not retried:\n{stderr}"
+        stderr.contains(NOT_RETRIED_AFTER_COMPLETE_TEXT) && stderr.contains("disk full"),
+        "expected Lemonade's reason with the note that the request was not repeated:\n{stderr}"
     );
     assert!(
         !stderr.contains("retrying once"),

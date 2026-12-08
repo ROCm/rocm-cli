@@ -245,7 +245,7 @@ const SDK_VARS: [&str; 2] = ["ROCM_PATH", "PATH"];
 /// for this change failed on that, and the same job without it, where `lemond`
 /// started with the parent's environment, loaded the model. The start therefore
 /// stays as it was for the SDK until that limit is understood; the start without
-/// a log, and the install, still apply the whole environment.
+/// a log still applies the whole environment.
 #[cfg(any(windows, test))]
 fn without_sdk_vars(vars: EnvironmentVars) -> EnvironmentVars {
     vars.into_iter()

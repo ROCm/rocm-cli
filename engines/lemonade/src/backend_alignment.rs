@@ -367,6 +367,15 @@ fn install_pinned_backend_or_restore_packaged_pins(
     let Err(install_error) = fallback_install(manifest, false) else {
         return Ok(None);
     };
+    // The install client marked this one: a second request could run beside the
+    // install Lemonade is still running, or be answered as done for one that failed
+    // (`NotRetried` in `backend_install.rs`), and restoring the pins changes neither.
+    if install_error
+        .downcast_ref::<crate::backend_install::NotRetried>()
+        .is_some()
+    {
+        return Err(install_error);
+    }
     match restore_packaged_pins(manifest) {
         Ok(Some(backup)) => {
             // The root cause, not the whole chain: the chain carries the advice to
@@ -1975,6 +1984,27 @@ mod tests {
         assert!(warnings[0].contains("connection reset"), "{warnings:?}");
         assert!(warnings[1].contains("put the previous"), "{warnings:?}");
         assert_eq!(content, "KEPT", "the message says put back, so it is");
+    }
+
+    #[test]
+    fn a_failure_the_install_client_did_not_retry_is_not_repeated_by_the_pin_restore() {
+        let flow = restore_flow(
+            vec![Err(crate::backend_install::NotRetried::new(
+                "disk full",
+                "not repeated",
+            )
+            .into())],
+            restore_writing_packaged,
+        );
+
+        assert!(flow.result.is_err());
+        assert_eq!(
+            flow.attempts,
+            [false],
+            "one install request, and no forced second one"
+        );
+        assert!(flow.warnings.is_empty(), "{:?}", flow.warnings);
+        fs::remove_dir_all(&flow.dir).ok();
     }
 
     /// What `restore_flow` observed.

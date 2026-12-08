@@ -250,12 +250,13 @@ Feature: Lemonade installs on disk
     And the second attempt's progress starts from its own beginning
     And the backend install completes
 
+  # A stalled stream may leave `lemond` still running the install, which a second
+  # request could run beside (`NotRetried` in engines/lemonade/src/backend_install.rs).
   @id:lemonade-installs-stalled-backend-install-is-given-up-on @requires-no-gpu
   Scenario: lemonade-installs-17 - A Lemonade that stops answering does not hold serving forever
     Given Lemonade's backend install stops sending anything after it starts
     When the user serves a model and Lemonade installs its backend
-    Then serving stops with an error saying Lemonade sent nothing
-    And the user is told how to reinstall Lemonade and retry serving
+    Then serving stops with an error saying Lemonade sent nothing and does not ask it to install again
 
   # Lemonade says `complete` when the last runtime step is done and then checks
   # the install, which can still fail, so only the end of its stream finishes it

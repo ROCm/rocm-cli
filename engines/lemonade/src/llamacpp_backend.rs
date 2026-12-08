@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::Duration;
 
-use crate::backend_install::{resolve_install_api_key, run_lemonade_backend_install};
+use crate::backend_install::{NotRetried, resolve_install_api_key, run_lemonade_backend_install};
 use crate::install::{LemonadeInstallManifest, platform_binary_name};
 use crate::process::{
     LemonadeProcessEnvironment, apply_lemonade_process_environment_with_parent,
@@ -96,17 +96,11 @@ pub(crate) const BACKEND_INSTALL_RETRY_FAILED: &str = concat!(
     "` and then retry `rocm serve`"
 );
 
-/// The context [`install_llamacpp_backend_with_retry`] puts on a failure that came
-/// after Lemonade said the install was complete, which it does not retry. It names
-/// no command: the reason Lemonade gave is the error it is attached to.
-pub(crate) const BACKEND_INSTALL_FAILED_AFTER_COMPLETE: &str =
-    "Lemonade reported a failure after saying the install was complete, so it was not retried";
-
 /// Ask Lemonade which llama.cpp backends it supports on this GPU, choose the best
 /// one (`LLAMACPP_BACKEND_PRIORITY`), install it if necessary, and return its name.
-/// Retry the backend install itself once (but not a failure after Lemonade said the
-/// install was complete, see [`BACKEND_INSTALL_FAILED_AFTER_COMPLETE`]), rather than
-/// the whole Lemonade runtime
+/// Retry the backend install itself once (but not a failure the install client marked
+/// [`NotRetried`], which a second request would make worse), rather than the whole
+/// Lemonade runtime
 /// preparation. The embeddable download already has bounded transport retries;
 /// repeating that outer operation would redo deterministic failures and may
 /// re-extract a healthy runtime. A backend install can instead fail after a
@@ -117,17 +111,16 @@ pub(crate) fn install_llamacpp_backend_with_retry(
 ) -> Result<()> {
     match install() {
         Ok(()) => Ok(()),
-        // A second request would find the runtime Lemonade has already put in
-        // place and answer `complete`, reporting an install that failed as done;
-        // `FailedAfterComplete` in `backend_install.rs` says where Lemonade does that.
-        Err(first_error)
-            if first_error
-                .downcast_ref::<crate::backend_install::FailedAfterComplete>()
-                .is_some() =>
-        {
-            Err(first_error.context(BACKEND_INSTALL_FAILED_AFTER_COMPLETE))
-        }
         Err(first_error) => {
+            // The install client says when a second request would be wrong: it
+            // could run beside the first, or be answered `complete` for an install
+            // that failed (`NotRetried` in `backend_install.rs` says where).
+            let not_retried = first_error
+                .downcast_ref::<NotRetried>()
+                .map(NotRetried::context);
+            if let Some(context) = not_retried {
+                return Err(first_error.context(context));
+            }
             eprintln!("Lemonade backend installation failed; retrying once: {first_error:#}");
             install().context(BACKEND_INSTALL_RETRY_FAILED)
         }
@@ -507,32 +500,24 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_after_lemonade_said_complete_is_not_retried() {
-        let mut attempts = 0;
+    fn a_failure_the_install_client_marked_not_retried_is_not_retried() {
+        for context in [
+            crate::backend_install::NOT_RETRIED_AFTER_COMPLETE,
+            crate::backend_install::NOT_RETRIED_STREAM_LOST,
+        ] {
+            let mut attempts = 0;
 
-        let error = install_llamacpp_backend_with_retry(|| {
-            attempts += 1;
-            Err(crate::backend_install::FailedAfterComplete::new("disk full").into())
-        })
-        .unwrap_err();
-        let rendered = format!("{error:#}");
+            let error = install_llamacpp_backend_with_retry(|| {
+                attempts += 1;
+                Err(crate::backend_install::NotRetried::new("disk full", context).into())
+            })
+            .unwrap_err();
+            let rendered = format!("{error:#}");
 
-        assert_eq!(attempts, 1, "{rendered}");
-        assert!(rendered.contains("disk full"), "{rendered}");
-        assert!(
-            rendered.contains(BACKEND_INSTALL_FAILED_AFTER_COMPLETE),
-            "{rendered}"
-        );
-    }
-
-    /// The text the end-to-end step looks for in what serving prints.
-    #[test]
-    fn the_failed_after_complete_context_matches_the_one_the_e2e_steps_look_for() {
-        let steps = include_str!("../../../tests/e2e-cucumber/tests/e2e/lemonade_install_steps.rs");
-        assert!(
-            steps.contains(BACKEND_INSTALL_FAILED_AFTER_COMPLETE),
-            "lemonade_install_steps.rs no longer checks for `{BACKEND_INSTALL_FAILED_AFTER_COMPLETE}`"
-        );
+            assert_eq!(attempts, 1, "{rendered}");
+            assert!(rendered.contains("disk full"), "{rendered}");
+            assert!(rendered.contains(context), "{rendered}");
+        }
     }
 
     fn test_manifest(runtime_dir: PathBuf) -> LemonadeInstallManifest {

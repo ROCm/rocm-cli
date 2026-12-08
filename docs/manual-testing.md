@@ -726,8 +726,10 @@ Expected result:
   [1/2] ...`, with how much of each file has arrived) appears on the serving
   terminal instead of a silent wait, because this serve installs the engine and its
   backend inside `rocm` itself, and while Lemonade reports nothing a `still running`
-  line follows at least every ten seconds. Time the longest gap between lines; it
-  must stay under ten seconds. This is the check for ROCMAI-788 on a real download.
+  line follows at least every ten seconds. Time the longest gap between the first
+  `Installing Lemonade ...` line and the end of the install; it must stay under ten
+  seconds (the steps before that first line print nothing of their own). This is the
+  check for ROCMAI-788 on a real download.
   A backend that is only missing when an already-installed engine starts serving is
   installed inside the detached engine process instead, which writes the same lines
   to the server's log (`rocm services logs <service-id> --follow`), not to the

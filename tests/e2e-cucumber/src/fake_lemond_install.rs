@@ -43,7 +43,7 @@ pub enum Step {
 }
 
 /// A `progress` event for `file`, the `index`th of `files`. A `total` of zero is
-/// Lemonade not knowing the file's size, as it does for a split archive.
+/// Lemonade not knowing the file's size.
 pub fn progress(file: &str, index: u32, files: u32, bytes: u64, total: u64) -> Step {
     Step::Event {
         name: "progress",

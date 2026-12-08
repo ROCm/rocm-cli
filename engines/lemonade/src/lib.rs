@@ -84,7 +84,8 @@ const BACKEND_INSTALL_FAILURE_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTAL
 /// of the real one, so a scenario can script the event stream it answers with.
 /// The `ROCM_E2E_LEMONADE_*` names this seam uses (this one, and the stall limit and
 /// the progress period in `backend_install.rs`) are repeated as literals in the e2e
-/// steps, which cannot import them, and this one also in `serve_cmd.rs`.
+/// steps, which cannot import them, and this one also in `serve_cmd.rs`; a test in
+/// `backend_install.rs`, built with these hooks, fails when one drifts.
 #[cfg(feature = "e2e-test-hooks")]
 const BACKEND_INSTALL_ENDPOINT_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT";
 /// What a scripted install prints when it has finished, and ends the process with;

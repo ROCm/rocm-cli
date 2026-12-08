@@ -7,8 +7,8 @@
 //!
 //! The install used to run `lemonade backends install` and inherit its output.
 //! That command is only a client of this same endpoint, and it draws a bar only
-//! for a file whose first event carries a size, so a split archive (the 3.3 GB
-//! backend in ROCMAI-788) printed `Total:` and then nothing for half an hour.
+//! for a file whose first event carries a size, and the 3.3 GB backend in
+//! ROCMAI-788 printed `Total:` and then nothing for half an hour.
 //! Calling the endpoint here puts the stream's per-file bytes in front of
 //! [`StepProgress`], which writes them with a heartbeat for the quiet stretches
 //! (see `rocm_core::step_progress`).
@@ -73,15 +73,21 @@ pub(crate) fn run_lemonade_backend_install(
 /// attempt: a key that cannot be sent fails the same way every time, and a retry
 /// would only repeat it.
 pub(crate) fn resolve_install_api_key() -> Result<Option<String>> {
-    let inherited = match std::env::var(LEMONADE_API_KEY_ENV) {
-        Ok(key) => Some(key),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => bail!(
-            "{LEMONADE_API_KEY_ENV} is not valid Unicode, so it cannot be sent in an HTTP \
-             header; {KEY_ADVICE}"
-        ),
+    let managed = rocm_engine_protocol::resolve_endpoint_api_key();
+    // The managed key governs, so the environment is not even read when there is one.
+    let inherited = if managed.is_some() {
+        None
+    } else {
+        match std::env::var(LEMONADE_API_KEY_ENV) {
+            Ok(key) => Some(key),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => bail!(
+                "{LEMONADE_API_KEY_ENV} is not valid Unicode, so it cannot be sent in an HTTP \
+                 header; {KEY_ADVICE}"
+            ),
+        }
     };
-    install_api_key(rocm_engine_protocol::resolve_endpoint_api_key(), inherited)
+    install_api_key(managed, inherited)
 }
 
 const KEY_ADVICE: &str = "use a key made only of visible ASCII characters";
@@ -205,9 +211,12 @@ fn install_backend_at(
                 .find_map(|cause| cause.downcast_ref::<io::Error>())
                 && is_stall(io_error)
             {
-                return Err(stream_error(io_error, stall).context(format!(
-                    "Lemonade at {url} never answered the install request"
-                )));
+                return Err(lost_stream(
+                    stream_error(io_error, stall).context(format!(
+                        "Lemonade at {url} never answered the install request"
+                    )),
+                    false,
+                ));
             }
             return Err(error.context(format!("could not reach Lemonade at {url}")));
         }
@@ -224,42 +233,77 @@ fn refusal_reason(response: ureq::Response) -> String {
         .unwrap_or_else(|| body.trim().to_owned())
 }
 
-/// A failure after Lemonade had already said `complete`: an `error` event, or the
-/// stream breaking or going silent.
+/// Why the request was not repeated, after a failure on the stream that no `error`
+/// event reported.
+pub(crate) const NOT_RETRIED_AFTER_COMPLETE: &str =
+    "the install failed after Lemonade said it was complete, so the request was not repeated";
+pub(crate) const NOT_RETRIED_STREAM_LOST: &str = "Lemonade's install stream failed before it finished, and a second request could overlap an install Lemonade is still running, so the request was not repeated";
+
+/// A failure of an install request that must not be followed by a second one, which
+/// [`install_llamacpp_backend_with_retry`] honours. `context` says why.
 ///
-/// At the pinned Lemonade, `complete` comes from the last runtime step
-/// (`install_therock_wheels` and `install_therock` in
-/// `src/cpp/server/backends/backend_utils.cpp`), and what `install_rocm_runtime`
-/// does after it (`ensure_rocm_tensile_reachable`, the tarball fallback) can still
-/// fail. Lemonade writes the runtime's `version.txt` before it sends `complete`, and
-/// `BackendManager::install_backend` (`src/cpp/server/backend_manager.cpp`) adds a
-/// runtime step only while `is_therock_installed_for_current_arch` is false or the
-/// backend awaits an update. So a second request for the same backend finds the
-/// runtime in place and answers `complete`: a failed install reported as done. That
-/// is why [`install_llamacpp_backend_with_retry`] does not repeat it.
+/// - **After `complete`** (an `error` event, or the stream breaking or going
+///   silent). At the pinned Lemonade, `complete` comes from the last runtime step
+///   (`install_therock_wheels` and `install_therock` in
+///   `src/cpp/server/backends/backend_utils.cpp`), and what `install_rocm_runtime`
+///   does after it (`ensure_rocm_tensile_reachable`, the tarball fallback) can still
+///   fail. Lemonade writes the runtime's `version.txt` before it sends `complete`, and
+///   `BackendManager::install_backend` (`src/cpp/server/backend_manager.cpp`) adds a
+///   runtime step only while `is_therock_installed_for_current_arch` is false or the
+///   backend awaits an update. So a second request for the same backend finds the
+///   runtime in place and answers `complete`: a failed install reported as done.
+/// - **The stream failing before `complete`** (it broke, or went silent for the stall
+///   limit). `lemond` runs the install inside the request and notices a client that
+///   left only when its next write fails (`Server::stream_download_operation` in
+///   `src/cpp/server/server.cpp`); a request with `subscribe` true, as this one is,
+///   has no deduplication, and `install_backend` takes no lock of its own. So the
+///   install can still be running when a second request starts beside it.
+///
+/// An `error` event before `complete` is not this: the install has ended, and a
+/// second request is the retry it was written for.
 ///
 /// [`install_llamacpp_backend_with_retry`]: crate::llamacpp_backend::install_llamacpp_backend_with_retry
 #[derive(Debug)]
-pub(crate) struct FailedAfterComplete(String);
+pub(crate) struct NotRetried {
+    reason: String,
+    context: &'static str,
+}
 
-impl FailedAfterComplete {
-    pub(crate) fn new(reason: impl Into<String>) -> Self {
-        Self(reason.into())
+impl NotRetried {
+    pub(crate) fn new(reason: impl Into<String>, context: &'static str) -> Self {
+        Self {
+            reason: reason.into(),
+            context,
+        }
+    }
+
+    pub(crate) const fn context(&self) -> &'static str {
+        self.context
     }
 }
 
-impl std::fmt::Display for FailedAfterComplete {
+impl std::fmt::Display for NotRetried {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.reason)
     }
 }
 
-impl std::error::Error for FailedAfterComplete {}
+impl std::error::Error for NotRetried {}
 
-/// `error`, as a [`FailedAfterComplete`] where `complete` came first.
-fn after_complete(error: anyhow::Error, completed: bool) -> anyhow::Error {
+/// A failure of the stream itself (it broke or went silent), as a [`NotRetried`].
+fn lost_stream(error: anyhow::Error, completed: bool) -> anyhow::Error {
+    let context = if completed {
+        NOT_RETRIED_AFTER_COMPLETE
+    } else {
+        NOT_RETRIED_STREAM_LOST
+    };
+    anyhow::Error::new(NotRetried::new(format!("{error:#}"), context))
+}
+
+/// An `error` event, as a [`NotRetried`] where `complete` came first.
+fn error_event(error: anyhow::Error, completed: bool) -> anyhow::Error {
     if completed {
-        anyhow::Error::new(FailedAfterComplete::new(format!("{error:#}")))
+        lost_stream(error, true)
     } else {
         error
     }
@@ -285,10 +329,10 @@ fn follow_install_stream(
     let mut data = String::new();
     let mut completed = false;
     for line in reader.lines() {
-        let line = line.map_err(|error| after_complete(stream_error(&error, stall), completed))?;
+        let line = line.map_err(|error| lost_stream(stream_error(&error, stall), completed))?;
         if line.is_empty() {
             completed |= handle_event(&event, &data, progress)
-                .map_err(|error| after_complete(error, completed))?;
+                .map_err(|error| error_event(error, completed))?;
             event.clear();
             data.clear();
         } else if let Some(name) = line.strip_prefix("event:") {
@@ -304,7 +348,7 @@ fn follow_install_stream(
     }
     // A last event the server closed the connection on without the blank line.
     completed |=
-        handle_event(&event, &data, progress).map_err(|error| after_complete(error, completed))?;
+        handle_event(&event, &data, progress).map_err(|error| error_event(error, completed))?;
     if completed {
         return Ok(());
     }
@@ -360,7 +404,7 @@ fn report_progress(json: &Value, progress: &StepProgress) {
         .filter(|count| *count > 0);
     let index = number("file_index").and_then(|index| u32::try_from(index).ok());
     // A size of zero is Lemonade saying it does not know the file's size yet,
-    // which a split archive never resolves; `step_progress` reads zero as unknown.
+    // which `step_progress` reads as unknown.
     progress.report(&Sample {
         file: index.zip(count),
         name: json
@@ -563,6 +607,45 @@ mod tests {
         }
     }
 
+    /// The names the scripted install seam uses are spelled again in the end-to-end
+    /// steps and in `serve_cmd.rs`, which cannot import them: a drift would make a
+    /// scenario wait out the real stall limit, or pass without the install having
+    /// finished. Built with the hooks, as they are.
+    #[cfg(feature = "e2e-test-hooks")]
+    #[test]
+    fn the_scripted_install_names_match_the_ones_the_e2e_steps_and_serve_spell() {
+        let steps = include_str!("../../../tests/e2e-cucumber/tests/e2e/lemonade_install_steps.rs");
+        let serve = include_str!("../../../apps/rocm/src/serve_cmd.rs");
+        for name in [
+            STALL_TIMEOUT_TEST_ENV,
+            PROGRESS_PERIOD_TEST_ENV,
+            crate::BACKEND_INSTALL_ENDPOINT_TEST_ENV,
+            crate::SCRIPTED_BACKEND_INSTALL_FINISHED,
+        ] {
+            assert!(
+                steps.contains(&format!("\"{name}\"")),
+                "lemonade_install_steps.rs no longer spells `{name}`"
+            );
+        }
+        assert!(
+            serve.contains(&format!("\"{}\"", crate::BACKEND_INSTALL_ENDPOINT_TEST_ENV)),
+            "serve_cmd.rs no longer spells `{}`",
+            crate::BACKEND_INSTALL_ENDPOINT_TEST_ENV
+        );
+    }
+
+    /// What the end-to-end steps look for in what serving prints.
+    #[test]
+    fn the_not_retried_contexts_match_the_ones_the_e2e_steps_look_for() {
+        let steps = include_str!("../../../tests/e2e-cucumber/tests/e2e/lemonade_install_steps.rs");
+        for context in [NOT_RETRIED_AFTER_COMPLETE, NOT_RETRIED_STREAM_LOST] {
+            assert!(
+                steps.contains(context),
+                "lemonade_install_steps.rs no longer checks for `{context}`"
+            );
+        }
+    }
+
     /// `LEMONADE_API_KEY_ENV` is what the engine's own end-to-end steps set to
     /// give the install an inherited key.
     #[test]
@@ -669,8 +752,9 @@ mod tests {
             format!("{error}"),
             "ROCm cannot run from this cache directory"
         );
-        assert!(
-            error.downcast_ref::<FailedAfterComplete>().is_some(),
+        assert_eq!(
+            error.downcast_ref::<NotRetried>().map(NotRetried::context),
+            Some(NOT_RETRIED_AFTER_COMPLETE),
             "an error after `complete` must be told apart from one before it: {error:#}"
         );
     }
@@ -679,7 +763,7 @@ mod tests {
     fn an_error_before_complete_is_not_a_failure_after_it() {
         let stream = "event: error\ndata: {\"error\":\"disk full\"}\n\n";
         let error = follow(stream, &SharedBuf::default()).unwrap_err();
-        assert!(error.downcast_ref::<FailedAfterComplete>().is_none());
+        assert!(error.downcast_ref::<NotRetried>().is_none());
     }
 
     #[test]
@@ -717,8 +801,9 @@ mod tests {
             format!("{error:#}").contains("the Lemonade install stream broke"),
             "{error:#}"
         );
-        assert!(
-            error.downcast_ref::<FailedAfterComplete>().is_some(),
+        assert_eq!(
+            error.downcast_ref::<NotRetried>().map(NotRetried::context),
+            Some(NOT_RETRIED_AFTER_COMPLETE),
             "a stream cut after `complete` must not be retried: {error:#}"
         );
     }
@@ -744,8 +829,9 @@ mod tests {
             format!("{error:#}").contains("Lemonade sent nothing for"),
             "{error:#}"
         );
-        assert!(
-            error.downcast_ref::<FailedAfterComplete>().is_some(),
+        assert_eq!(
+            error.downcast_ref::<NotRetried>().map(NotRetried::context),
+            Some(NOT_RETRIED_AFTER_COMPLETE),
             "a stall after `complete` must not be retried: {error:#}"
         );
     }
@@ -861,6 +947,11 @@ mod tests {
                 .any(|line| line.starts_with("Installing still running, 1.0 KiB so far (")),
             "the quiet stretch must be covered by heartbeats: {text}"
         );
+        assert_eq!(
+            error.downcast_ref::<NotRetried>().map(NotRetried::context),
+            Some(NOT_RETRIED_STREAM_LOST),
+            "a stall may leave the install running, so it is not retried: {error:#}"
+        );
     }
 
     #[test]
@@ -888,6 +979,11 @@ mod tests {
             !rendered.contains("could not reach"),
             "a server that answered the connection is reachable: {rendered}"
         );
+        assert_eq!(
+            error.downcast_ref::<NotRetried>().map(NotRetried::context),
+            Some(NOT_RETRIED_STREAM_LOST),
+            "a server that took the request may be installing, so it is not retried: {rendered}"
+        );
     }
 
     #[test]
@@ -909,6 +1005,11 @@ mod tests {
         assert!(
             format!("{error:#}").contains("the Lemonade install stream broke"),
             "a connection cut mid-stream is a broken stream, not a clean end: {error:#}"
+        );
+        assert_eq!(
+            error.downcast_ref::<NotRetried>().map(NotRetried::context),
+            Some(NOT_RETRIED_STREAM_LOST),
+            "Lemonade may still be running the install, so it is not retried: {error:#}"
         );
     }
 }
