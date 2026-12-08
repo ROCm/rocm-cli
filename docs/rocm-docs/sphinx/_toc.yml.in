@@ -15,6 +15,8 @@ subtrees:
     entries:
       - file: commands
         title: Command reference
+      - file: environment-variables
+        title: Environment variables
       - file: engines/vllm
         title: vLLM adapter
   - caption: About

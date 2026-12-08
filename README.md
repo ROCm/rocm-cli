@@ -2686,7 +2686,9 @@ The helper is not tied to a service: while a watcher is enabled it outlives
 Show or change ROCm CLI's saved settings: the default engine and runtime,
 which runtime each engine prefers, local GPU telemetry opt-in, and the
 provider used for chat, automations, and ambiguous natural-language plans
-(including enabling providers and storing their API keys).
+(including enabling providers and storing their API keys). The settings you
+change with environment variables instead are listed, with their defaults, in
+[Environment variables](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/environment-variables.md).
 
 ```
 rocm config show
