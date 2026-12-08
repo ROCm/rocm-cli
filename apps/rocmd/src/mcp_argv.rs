@@ -84,7 +84,10 @@ pub(crate) fn ensure_rocm_command_is_read_only(args: &[String]) -> Result<()> {
         // `setup status` reports first-time setup state (read-only); `setup reset`
         // clears the completion/dismissal state and is mutating (it does not by
         // itself reopen onboarding). Mirrors the bin's rocm_command classifier so
-        // the read-only allowlist is consistent across binaries.
+        // the read-only allowlist is consistent across binaries; the bin's
+        // `every_rocm_command_path_has_an_agreed_assistant_disposition` test
+        // fails if the two stop agreeing on any command path, though not on a
+        // flag such as `--dry-run`.
         Some("setup") => second.as_deref().is_none_or(|value| value == "status"),
         // `remote targets` reads the local tailnet, `doctor` fetches another
         // machine's state and scores it here, `status` probes sessions that

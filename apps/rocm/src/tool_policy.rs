@@ -1141,9 +1141,9 @@ pub(crate) fn chat_rocm_command_action_from_args(
             })
         }
         // Mirrors the daemon's `ensure_rocm_command_is_read_only`, which admits
-        // the same three verbs. The daemon's arm carries the reasoning; the
-        // invariant is that the two agree, and this PR added the arm there
-        // first, so the two disagreed until this was written.
+        // the same three verbs. The daemon's arm carries the reasoning, and
+        // `every_rocm_command_path_has_an_agreed_assistant_disposition` fails
+        // if the two stop agreeing.
         Some("remote")
             if second
                 .as_deref()
@@ -2435,6 +2435,309 @@ mod tests {
         );
     }
 
+    /// What the assistant does with one `rocm` command path, as the two
+    /// classifiers must agree on it: [`chat_rocm_command_action_from_args`] here
+    /// and `rocmd`'s `rocm_command` tool.
+    #[derive(Clone, Copy, Debug)]
+    enum Disposition {
+        /// Both classifiers say no approval is needed. Whether the chat can then
+        /// execute it is the in-process executor's own list
+        /// (`run_rocm_read_only_in_process`), which this test does not read.
+        ReadOnly,
+        /// The chat offers it through the approval UI; the daemon's
+        /// `rocm_command` refuses it.
+        Approval,
+        /// `rocm install driver`: the chat runs it without approval only on a host
+        /// where installing a driver only reports
+        /// ([`crate::driver_plan::host_install_driver_only_reports`]) and asks for
+        /// approval elsewhere; the daemon never admits it.
+        InstallDriver,
+        /// Neither classifier offers it. The text says why, or says that it is
+        /// read-only and simply has no arm yet.
+        Unavailable(&'static str),
+    }
+    use Disposition::{Approval, InstallDriver, ReadOnly, Unavailable};
+
+    impl Disposition {
+        fn label(self) -> String {
+            match self {
+                ReadOnly => "read-only".to_owned(),
+                Approval => "approval".to_owned(),
+                InstallDriver => "install-driver".to_owned(),
+                Unavailable(why) => format!("unavailable ({why})"),
+            }
+        }
+    }
+
+    const NEEDS_A_SUBCOMMAND: &str = "needs a subcommand; the ones offered have their own row";
+    const NO_ARM_YET: &str = "read-only, but neither classifier has an arm that admits it yet";
+
+    /// Every command path of the `rocm` clap tree, space-joined, with what the
+    /// assistant does with it. A command added to the tree has no row, which
+    /// fails [`every_rocm_command_path_has_an_agreed_assistant_disposition`] until
+    /// someone decides: add the arm to both classifiers and a row here, or an
+    /// [`Unavailable`] row that says why. Commands hidden from `--help` are
+    /// plumbing and need no row; the test checks both classifiers refuse them.
+    const ASSISTANT_DISPOSITIONS: &[(&str, Disposition)] = &[
+        ("examine", ReadOnly),
+        ("diagnose", Unavailable(NO_ARM_YET)),
+        (
+            "fix",
+            Unavailable("applies repairs under its own consent flow"),
+        ),
+        ("version", ReadOnly),
+        ("completions", Unavailable("prints a shell script")),
+        ("setup", ReadOnly),
+        ("setup status", ReadOnly),
+        ("setup reset", Approval),
+        ("chat", Unavailable("starts the assistant itself")),
+        ("install", Unavailable(NEEDS_A_SUBCOMMAND)),
+        ("install sdk", Approval),
+        ("install driver", InstallDriver),
+        ("update", ReadOnly),
+        ("runtimes", ReadOnly),
+        ("runtimes list", ReadOnly),
+        ("runtimes activate", Approval),
+        ("runtimes rollback", Approval),
+        ("runtimes uninstall", Approval),
+        ("runtimes import", Approval),
+        ("runtimes adopt", Approval),
+        ("storage", ReadOnly),
+        ("storage report", ReadOnly),
+        ("storage remove-old-installs", Approval),
+        ("storage remove-downloads", Approval),
+        ("engines", Unavailable(NEEDS_A_SUBCOMMAND)),
+        ("engines list", ReadOnly),
+        ("engines install", Approval),
+        ("engines shell", Unavailable("opens an interactive shell")),
+        ("model", ReadOnly),
+        ("serve", Approval),
+        ("comfyui", ReadOnly),
+        ("comfyui status", ReadOnly),
+        ("comfyui models-path", Unavailable(NO_ARM_YET)),
+        ("comfyui logs", ReadOnly),
+        ("comfyui install", Approval),
+        ("comfyui start", Approval),
+        ("comfyui stop", Approval),
+        ("services", ReadOnly),
+        ("services list", ReadOnly),
+        ("services logs", ReadOnly),
+        ("services stop", Approval),
+        ("services restart", Approval),
+        (
+            "services remove",
+            Unavailable("deletes a service's record and log"),
+        ),
+        ("services prune", Unavailable("deletes service records")),
+        ("remote", Unavailable(NEEDS_A_SUBCOMMAND)),
+        ("remote targets", ReadOnly),
+        ("remote serve", Approval),
+        ("remote doctor", ReadOnly),
+        ("remote status", ReadOnly),
+        ("remote attach", Approval),
+        ("remote stop", Approval),
+        ("automations", ReadOnly),
+        ("automations list", ReadOnly),
+        ("automations enable", Approval),
+        ("automations disable", Approval),
+        ("config", Approval),
+        ("config show", ReadOnly),
+        ("config set-engine", Approval),
+        ("config set-default-engine", Approval),
+        ("config clear-default-engine", Approval),
+        ("config set-default-runtime", Approval),
+        ("config clear-default-runtime", Approval),
+        ("config set-telemetry", Approval),
+        ("config set-permissions", Approval),
+        ("config set-planner-provider", Approval),
+        ("config clear-planner-provider", Approval),
+        ("config enable-provider", Approval),
+        ("config disable-provider", Approval),
+        ("config set-provider-key", Approval),
+        ("config clear-provider-key", Approval),
+        ("logs", ReadOnly),
+        ("daemon", ReadOnly),
+        ("dash", Unavailable("opens the interactive dashboard")),
+        ("bench", Unavailable(NEEDS_A_SUBCOMMAND)),
+        ("bench load", Unavailable("saturates a server with load")),
+        ("uninstall", Approval),
+    ];
+
+    /// Every command path under `command`, as its names (`names[0]` the real
+    /// name, the rest aliases) at each level, and whether it is hidden from
+    /// `--help` or sits under something that is. clap's generated `help` is not
+    /// a command of the tree.
+    fn command_paths(
+        command: &clap::Command,
+        parents: &mut Vec<Vec<String>>,
+        hidden: bool,
+        out: &mut Vec<(Vec<Vec<String>>, bool)>,
+    ) {
+        for subcommand in command.get_subcommands() {
+            if subcommand.get_name() == "help" {
+                continue;
+            }
+            let names = std::iter::once(subcommand.get_name())
+                .chain(subcommand.get_all_aliases())
+                .map(str::to_owned)
+                .collect();
+            parents.push(names);
+            let hidden = hidden || subcommand.is_hide_set();
+            out.push((parents.clone(), hidden));
+            command_paths(subcommand, parents, hidden, out);
+            parents.pop();
+        }
+    }
+
+    /// Every spelling of a path: each combination of a name and its aliases.
+    fn spellings(names: &[Vec<String>]) -> Vec<Vec<String>> {
+        names.iter().fold(vec![Vec::new()], |spelled, level| {
+            spelled
+                .iter()
+                .flat_map(|prefix| {
+                    level.iter().map(|name| {
+                        let mut next = prefix.clone();
+                        next.push(name.clone());
+                        next
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// The argv a classifier is asked about for `path`. Two commands refuse the
+    /// bare path for a reason that has nothing to do with whether the assistant
+    /// offers them, so they are given what makes the request well formed.
+    fn argv_for(path: &[String]) -> Vec<String> {
+        let mut argv = path.to_vec();
+        match path.join(" ").as_str() {
+            "serve" => argv.extend(["a-model".to_owned(), "--managed".to_owned()]),
+            "install sdk" => argv.extend(["--prefix".to_owned(), "/tmp/therock".to_owned()]),
+            _ => {}
+        }
+        argv
+    }
+
+    /// Both classifiers' answers for `argv`: the chat's action, and whether the
+    /// daemon's `rocm_command` runs it without approval.
+    fn classifiers_on(argv: &[String]) -> (Result<ChatRocmCommandAction>, bool) {
+        (
+            chat_rocm_command_action_from_args(argv.to_vec()),
+            rocmd::rocm_command_is_read_only(argv),
+        )
+    }
+
+    /// The point of the table: a command added to `rocm` fails here until it is
+    /// classified, and a command the two classifiers treat differently fails
+    /// here too. Both lists are otherwise hand-written in two crates, and a miss
+    /// in either shows up only as a working read-only command being refused.
+    #[test]
+    fn every_rocm_command_path_has_an_agreed_assistant_disposition() {
+        let cli = <crate::Cli as clap::CommandFactory>::command();
+        let mut paths = Vec::new();
+        command_paths(&cli, &mut Vec::new(), false, &mut paths);
+
+        let mut problems = Vec::new();
+        let canonical = |names: &[Vec<String>]| {
+            names
+                .iter()
+                .map(|level| level[0].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let table_paths: Vec<&str> = ASSISTANT_DISPOSITIONS
+            .iter()
+            .map(|(path, _)| *path)
+            .collect();
+        let tree_paths: Vec<String> = paths
+            .iter()
+            .filter(|(_, hidden)| !hidden)
+            .map(|(names, _)| canonical(names))
+            .collect();
+        for path in &tree_paths {
+            if !table_paths.contains(&path.as_str()) {
+                problems.push(format!(
+                    "`rocm {path}` is a command with no row in ASSISTANT_DISPOSITIONS: decide \
+                     whether the assistant may run it, give both classifiers an arm for it \
+                     (`chat_rocm_command_action_from_args` and `rocmd`'s \
+                     `ensure_rocm_command_is_read_only`), and add the row"
+                ));
+            }
+        }
+        for path in &table_paths {
+            if !tree_paths.iter().any(|tree| tree == path) {
+                problems.push(format!(
+                    "ASSISTANT_DISPOSITIONS has a row for `rocm {path}`, which is not a visible command"
+                ));
+            }
+        }
+        for (index, path) in table_paths.iter().enumerate() {
+            if table_paths[..index].contains(path) {
+                problems.push(format!("ASSISTANT_DISPOSITIONS lists `rocm {path}` twice"));
+            }
+        }
+
+        for (names, hidden) in &paths {
+            for spelling in spellings(names) {
+                let argv = argv_for(&spelling);
+                let shown = format!("rocm {}", argv.join(" "));
+                let (chat, daemon_read_only) = classifiers_on(&argv);
+                if *hidden {
+                    if chat.is_ok() || daemon_read_only {
+                        problems.push(format!(
+                            "`{shown}` is hidden from --help but a classifier offers it to the assistant"
+                        ));
+                    }
+                    continue;
+                }
+                let Some((_, disposition)) = ASSISTANT_DISPOSITIONS
+                    .iter()
+                    .find(|(path, _)| *path == canonical(names))
+                else {
+                    continue;
+                };
+                let chat_says = match &chat {
+                    Ok(ChatRocmCommandAction::ReadOnly(_)) => "runs it without approval",
+                    Ok(ChatRocmCommandAction::Approval { .. }) => "offers it for approval",
+                    Err(_) => "refuses it",
+                };
+                let daemon_says = if daemon_read_only {
+                    "runs it without approval"
+                } else {
+                    "refuses it"
+                };
+                let agrees = match disposition {
+                    ReadOnly => {
+                        matches!(chat, Ok(ChatRocmCommandAction::ReadOnly(_))) && daemon_read_only
+                    }
+                    Approval => {
+                        matches!(chat, Ok(ChatRocmCommandAction::Approval { .. }))
+                            && !daemon_read_only
+                    }
+                    InstallDriver => {
+                        !daemon_read_only
+                            && if crate::driver_plan::host_install_driver_only_reports() {
+                                matches!(chat, Ok(ChatRocmCommandAction::ReadOnly(_)))
+                            } else {
+                                matches!(chat, Ok(ChatRocmCommandAction::Approval { .. }))
+                            }
+                    }
+                    Unavailable(_) => chat.is_err() && !daemon_read_only,
+                };
+                if !agrees {
+                    problems.push(format!(
+                        "`{shown}` is {} in ASSISTANT_DISPOSITIONS, but the chat \
+                         {chat_says} and the daemon {daemon_says}",
+                        disposition.label()
+                    ));
+                }
+            }
+        }
+
+        assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    }
+
     #[test]
     fn lifecycle_read_mutate_split_is_honest() {
         let read_only = [
@@ -2455,10 +2758,9 @@ mod tests {
                 "old-runtime".to_owned(),
                 "--dry-run".to_owned(),
             ],
-            // Must agree with the daemon's `ensure_rocm_command_is_read_only`.
-            // Its comment claims the two are mirrored, and nothing enforced
-            // that — the arm was added there and not here, and the classifiers
-            // disagreed until a reviewer noticed.
+            // Must agree with the daemon's `ensure_rocm_command_is_read_only`;
+            // `every_rocm_command_path_has_an_agreed_assistant_disposition`
+            // holds every command path to that, flags aside.
             vec!["remote".to_owned(), "targets".to_owned()],
             vec![
                 "remote".to_owned(),
