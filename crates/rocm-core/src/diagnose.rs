@@ -238,6 +238,17 @@ pub struct DiagnoseReport {
     /// description.
     #[serde(default)]
     pub host_category: Option<HostCategory>,
+    /// The notice [`HostCategory::notice`] gives for `host_category`, which
+    /// `render_report_text` prints ahead of the findings, or `None` when the
+    /// category has no notice or the report is out of scope.
+    ///
+    /// Held here, as text, because the notice for an unrecognized device names
+    /// the device (its gfx target and PCI id), which the report does not carry.
+    /// Not serialized: the JSON states the category, and the notice is a
+    /// rendering of it that a reader of the JSON does not need. A report read
+    /// back from JSON has none.
+    #[serde(skip)]
+    pub host_notice: Option<String>,
     /// The verdict on a model, when `--model` named one.
     ///
     /// Attached by the caller after the fact rather than produced by
@@ -425,6 +436,11 @@ pub fn diagnose_with_engine(
         route_when_no_match: route_when_no_match(e),
         host_category: if out_of_scope.is_none() {
             HostCategory::of_examination(e)
+        } else {
+            None
+        },
+        host_notice: if out_of_scope.is_none() {
+            HostCategory::notice_of_examination(e)
         } else {
             None
         },

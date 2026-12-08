@@ -159,12 +159,13 @@ pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Resul
         println!("{}", serde_json::to_string_pretty(&document)?);
         return Ok(());
     }
-    let (text, summary, _examination) = examine_human_report_with_examination(&paths, &config)?;
+    let (text, _summary, examination) = examine_human_report_with_examination(&paths, &config)?;
     print!("{text}");
-    if summary.wsl.as_ref().is_some_and(|w| w.is_wsl) {
-        // Informational platform guidance for humans (the verdict is also in
-        // the `status` field for `--json` consumers).
-        println!("\n{}", rocm_core::WSL_PLATFORM_NOTE);
+    // The platform guidance a human gets (the verdict is also in the `status`
+    // field for `--json` consumers), and the notice for a GPU the CLI cannot
+    // place: one source, which `rocm diagnose` prints too.
+    if let Some(notice) = rocm_core::HostCategory::notice_of_examination(&examination) {
+        println!("\n{notice}");
     }
     Ok(())
 }

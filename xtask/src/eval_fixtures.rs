@@ -306,6 +306,17 @@ fn examination_for(base: &rocm_core::Examination, host: Host) -> rocm_core::Exam
                 const DEFAULT_SHM_BYTES: u64 = 64 * 1024 * 1024;
                 examination.in_container = true;
                 examination.container_kind = "docker".to_owned();
+                // The GPU is passed through: the finding this host exists for is
+                // the shared-memory allowance, not a container that cannot see
+                // the card, which the report would otherwise say first.
+                let node = |path: &str| rocm_core::examine::Device {
+                    path: path.to_owned(),
+                    exists: true,
+                    user_can_write: Some(true),
+                    ..rocm_core::examine::Device::default()
+                };
+                examination.kfd = Some(node("/dev/kfd"));
+                examination.render_devices = vec![node("/dev/dri/renderD128")];
                 examination.shm_total_bytes = Some(DEFAULT_SHM_BYTES);
                 examination.shm_available_bytes = Some(DEFAULT_SHM_BYTES);
             }

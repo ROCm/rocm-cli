@@ -921,6 +921,7 @@ mod tests {
             },
             out_of_scope: None,
             host_category: None,
+            host_notice: None,
             model: None,
             provenance: None,
         };

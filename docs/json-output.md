@@ -62,8 +62,8 @@ commands that do not have it yet.
 
 | Command | Today | Decision | Proven by |
 |---|---|---|---|
-| `rocm examine` | supported; pretty JSON | supported, frozen | `examine-07`, `examine-08`; `examination_top_level_keys_match_examine_py_contract`; `the_category_is_stated_under_summary_for_each_kind_of_host` |
-| `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03`; `the_report_states_the_host_category_for_each_kind_of_host` |
+| `rocm examine` | supported; pretty JSON | supported, frozen | `examine-07`, `examine-08`; `examination_top_level_keys_match_examine_py_contract`; `the_category_is_stated_under_summary_for_each_kind_of_host`; `examine-71` to `examine-79` |
+| `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03`; `the_report_states_the_host_category_for_each_kind_of_host`; `examine-71` to `examine-79` |
 | `rocm fix` | the catalog only: `--json` is refused with a fix id; `contract_version` 1 | catalog supported, frozen; a JSON result for applying one fix waits for the envelope | `skill-07` |
 | `rocm update` | supported for the check; one compact JSON line, not pretty, and refused with `--apply` and `--dry-run` | supported; the compact form is a known difference from the others | `update-02`, `update-03` |
 | `rocm storage report` | supported; pretty JSON through `JsonOrText` | supported | `json_or_text_impl_renders_the_report_and_serializes_it` |
@@ -109,6 +109,16 @@ broken install on supported hardware is `supported`, and shows as a finding in
 `matched[]`. It sits beside, and does not replace, `Examination.status` (the
 environment verdict) and the `rocm_support` line (which keeps the finer Vulkan
 detail). One supported GPU makes the host `supported`, as `info-20` reasons.
+
+Two categories are explained in the readable reports, never in the JSON:
+`platform-limited` and `unrecognized-device` each get a notice that opens with a
+`Host category: <value>` line. `rocm examine` prints it after its report, and
+`rocm diagnose` before its findings, in no finding's form. The WSL2 notice is the
+platform note `rocm examine` has always printed for WSL2, under that header. The
+unrecognized-device notice names each such GPU by its gfx target and its PCI
+`vendor:device` id when the probe read one, and links the ROCm system
+requirements. `examine-71` to `examine-79` hold the two commands to the same
+category and the same notice.
 
 ## `rocm runtimes list --json`
 

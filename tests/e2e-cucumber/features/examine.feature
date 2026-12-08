@@ -1080,3 +1080,82 @@ Feature: GPU detection and system inspection
   Scenario: examine-70 - The help tells the two ways of opening a screen apart
     When the user asks for help
     Then running the CLI with no subcommand is not described as the dashboard command
+
+  # `rocm examine` and `rocm diagnose` describe one machine, so they say the same
+  # thing about what kind of machine it is. Each scenario below runs both on one
+  # planted machine and holds them to the same answer, and where the answer needs
+  # explaining (a limited environment, a GPU the CLI cannot place) to the same
+  # notice. The five kinds of machine are supported, unsupported hardware, an
+  # unrecognised device, no GPU, and a limited environment (WSL2, or a container
+  # that cannot see the GPU).
+  @id:examine-host-category-supported @requires-os:linux
+  Scenario: examine-71 - A machine with a supported GPU is reported as supported
+    Given a machine with a GPU that ROCm supports
+    When the user inspects that machine and asks for a diagnosis
+    Then both reports describe the machine as supported
+    And neither report shows an environment or hardware notice
+
+  @id:examine-host-category-unsupported-hardware @requires-os:linux
+  Scenario: examine-72 - A GPU known to have no ROCm build is reported as unsupported hardware
+    Given a machine whose GPU has no official support and no Vulkan driver
+    When the user inspects that machine and asks for a diagnosis
+    Then both reports describe the hardware as unsupported
+
+  # A GPU the CLI cannot place is not "no GPU": the card is there, and the user is
+  # told which one and where to check it, rather than that nothing was found.
+  @id:examine-host-category-unrecognized-device @requires-os:linux
+  Scenario: examine-73 - A GPU the tool does not recognise is not mistaken for no GPU
+    Given a machine with an AMD GPU the tool cannot identify
+    When the user inspects that machine and asks for a diagnosis
+    Then both reports describe the device as unrecognised, not as missing
+    And both reports show a notice naming the device, its architecture and its PCI id
+    And both notices say where to check hardware compatibility
+
+  @id:examine-host-category-no-gpu @requires-os:linux
+  Scenario: examine-74 - A machine with no AMD GPU says so
+    Given a machine with no AMD GPU
+    When the user inspects that machine and asks for a diagnosis
+    Then both reports describe the machine as having no GPU
+    And neither report calls any device unrecognised
+
+  # Planted as a WSL2 machine under the simulated root, so this runs on every
+  # Linux lane and is deliberately not `@requires-wsl`, which would run it only on
+  # a real WSL2 host.
+  @id:examine-host-category-wsl-is-limited @requires-os:linux
+  Scenario: examine-75 - A WSL2 user is told what the environment limits
+    Given a machine running Linux under WSL2
+    When the user inspects that machine and asks for a diagnosis
+    Then both reports describe the environment as limited
+    And both reports show a notice explaining what the environment limits and where to read more
+
+  @id:examine-host-category-container-without-gpu-is-limited @requires-os:linux
+  Scenario: examine-76 - A container that cannot see the GPU says the container is the limit
+    Given a container that cannot reach the machine's GPU
+    When the user inspects that machine and asks for a diagnosis
+    Then both reports describe the environment as limited
+    And both reports show a notice that names the container as the cause
+
+  # The pair of examine-76: the same container with the GPU passed through. Being
+  # in a container is not what limits a machine, so it keeps its hardware answer.
+  @id:examine-host-category-container-with-gpu-is-not-limited @requires-os:linux
+  Scenario: examine-77 - A container that can see the GPU is not called limited
+    Given a container that can reach a GPU that ROCm supports
+    When the user inspects that machine in readable and machine-readable form
+    Then the report describes the machine by its hardware, not as limited
+
+  # What kind of machine this is and whether its install works are separate
+  # questions. A problem with the install is a finding to fix, and it must not
+  # turn into an environment notice or change the hardware answer.
+  @id:examine-host-category-install-problem-is-a-finding @requires-os:linux
+  Scenario: examine-78 - A problem with the install is listed as a finding and does not change the machine's category
+    Given a machine with a GPU that ROCm supports
+    When the user asks for a diagnosis of that machine, saying that rocminfo cannot be found
+    Then the report still describes the hardware as supported
+    And the missing tools are listed as a finding
+    And the report shows no environment or hardware notice
+
+  @id:examine-host-category-machine-readable-matches-readable @requires-os:linux
+  Scenario: examine-79 - The machine-readable form of each command states the category its readable report describes
+    Given a machine with an AMD GPU the tool cannot identify
+    When the user inspects that machine and asks for a diagnosis
+    Then the machine-readable form of each command states the category its readable report describes

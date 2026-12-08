@@ -4642,3 +4642,417 @@ async fn assert_default_command_described_distinctly(world: &mut E2eWorld) {
          default: {sentence}\n  dash:    {dash}"
     );
 }
+
+// ── The host category both commands state, and the notice that explains it ──
+
+/// A GPU ROCm supports: an `lspci -nn -D` row for a Navi 31 at `03:00.0`, and a
+/// KFD node at that address reporting gfx1100 (`location_id` is `(bus << 8) |
+/// devfn`, so `03:00.0` is 768).
+const CATEGORY_SUPPORTED_GPU_LSPCI: &str = "0000:03:00.0 VGA compatible controller [0300]: \
+    Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX] [1002:744c] (rev c8)";
+const CATEGORY_SUPPORTED_GPU_NODE: (u32, u32) = (768, 110_000);
+
+/// A GPU no table knows: the unnamed row `examine-58` plants (`Device 7fff`,
+/// `1002:7fff`, at `c3:00.0`) with a kernel node reporting gfx1300, a target in
+/// neither the supported families nor the list of targets known to have no build.
+const CATEGORY_UNRECOGNIZED_GPU_NODE: (u32, u32) = (49_920, 130_000);
+const CATEGORY_UNRECOGNIZED_GPU_TARGET: &str = "gfx1300";
+const CATEGORY_UNRECOGNIZED_GPU_PCI_ID: &str = "1002:7fff";
+
+/// Where each report sits in `world.cli_outputs` after one of the steps below
+/// has run: the readable and machine-readable `examine`, then the same two for
+/// `diagnose`. A command a scenario did not run leaves its slots empty.
+const REPORT_EXAMINE_TEXT: usize = 0;
+const REPORT_EXAMINE_JSON: usize = 1;
+const REPORT_DIAGNOSE_TEXT: usize = 2;
+const REPORT_DIAGNOSE_JSON: usize = 3;
+
+#[given("a machine with a GPU that ROCm supports")]
+async fn machine_with_a_gpu_rocm_supports(world: &mut E2eWorld) {
+    plant_native_gpus_and_runtime(
+        world,
+        &[CATEGORY_SUPPORTED_GPU_LSPCI],
+        &[CATEGORY_SUPPORTED_GPU_NODE],
+        "",
+        &[],
+    );
+}
+
+#[given("a machine with an AMD GPU the tool cannot identify")]
+async fn machine_with_an_unidentifiable_gpu(world: &mut E2eWorld) {
+    plant_native_gpus_and_runtime(
+        world,
+        &[UNNAMED_GPU_LSPCI],
+        &[CATEGORY_UNRECOGNIZED_GPU_NODE],
+        "",
+        &[],
+    );
+}
+
+/// The empty bus and a topology with only the CPU node: nothing a GPU probe could
+/// find, and the planted `lspci` and `rocminfo` keep the runner's own out of it.
+#[given("a machine with no AMD GPU")]
+async fn machine_with_no_amd_gpu(world: &mut E2eWorld) {
+    plant_native_gpus_and_runtime(world, &[], &[], "", &[]);
+}
+
+#[given("a machine running Linux under WSL2")]
+async fn machine_running_linux_under_wsl2(world: &mut E2eWorld) {
+    plant_wsl_machine_with_unregistered_rocdxg(world, "");
+}
+
+/// A container's marker file under the simulated root, so the machine reads as
+/// one. `gpu_nodes` adds what passing the GPU through does: `/dev/kfd` and a
+/// render node.
+fn plant_container(world: &mut E2eWorld, gpu_nodes: bool) {
+    let host = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root");
+    std::fs::write(host.join(".dockerenv"), "").expect("failed to plant /.dockerenv");
+    if gpu_nodes {
+        std::fs::create_dir_all(host.join("dev/dri")).expect("failed to create planted /dev/dri");
+        std::fs::write(host.join("dev/kfd"), "").expect("failed to plant /dev/kfd");
+        std::fs::write(host.join("dev/dri/renderD128"), "").expect("failed to plant a render node");
+    }
+}
+
+/// The host's PCI bus still lists the card, as it does inside a container, but
+/// the kernel topology and the device nodes are not passed through.
+#[given("a container that cannot reach the machine's GPU")]
+async fn container_that_cannot_reach_the_gpu(world: &mut E2eWorld) {
+    plant_native_gpus_and_runtime(world, &[CATEGORY_SUPPORTED_GPU_LSPCI], &[], "", &[]);
+    plant_container(world, false);
+}
+
+#[given("a container that can reach a GPU that ROCm supports")]
+async fn container_that_can_reach_a_supported_gpu(world: &mut E2eWorld) {
+    plant_native_gpus_and_runtime(
+        world,
+        &[CATEGORY_SUPPORTED_GPU_LSPCI],
+        &[CATEGORY_SUPPORTED_GPU_NODE],
+        "",
+        &[],
+    );
+    plant_container(world, true);
+}
+
+/// One command on the planted machine. The scenario environment is consumed by
+/// each run, so it is put back for the next one.
+fn run_on_planted_machine(world: &mut E2eWorld, args: &[&str]) -> String {
+    let env = world.command_env.clone();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, args);
+    world.command_env = env;
+    assert_eq!(rc, 0, "`rocm {args:?}` is a query and exits 0:\n{stderr}");
+    stdout
+}
+
+fn examine_reports(world: &mut E2eWorld) -> [String; 2] {
+    [
+        run_on_planted_machine(world, &["examine", "--framework", "skip"]),
+        run_on_planted_machine(world, &["examine", "--framework", "skip", "--json"]),
+    ]
+}
+
+fn diagnose_reports(world: &mut E2eWorld, symptom: Option<&str>) -> [String; 2] {
+    let mut readable = vec!["diagnose", "--top", "20"];
+    let mut machine = vec!["diagnose", "--json"];
+    if let Some(symptom) = symptom {
+        for args in [&mut readable, &mut machine] {
+            args.extend(["--symptom", symptom]);
+        }
+    }
+    [
+        run_on_planted_machine(world, &readable),
+        run_on_planted_machine(world, &machine),
+    ]
+}
+
+#[when("the user inspects that machine and asks for a diagnosis")]
+async fn user_inspects_and_asks_for_a_diagnosis(world: &mut E2eWorld) {
+    let [examine_text, examine_json] = examine_reports(world);
+    let [diagnose_text, diagnose_json] = diagnose_reports(world, None);
+    world.cli_outputs = Some(vec![
+        examine_text,
+        examine_json,
+        diagnose_text,
+        diagnose_json,
+    ]);
+}
+
+#[when("the user inspects that machine in readable and machine-readable form")]
+async fn user_inspects_in_both_forms(world: &mut E2eWorld) {
+    let [examine_text, examine_json] = examine_reports(world);
+    world.cli_outputs = Some(vec![
+        examine_text,
+        examine_json,
+        String::new(),
+        String::new(),
+    ]);
+}
+
+#[when("the user asks for a diagnosis of that machine, saying that rocminfo cannot be found")]
+async fn user_asks_for_a_diagnosis_with_a_symptom(world: &mut E2eWorld) {
+    let [diagnose_text, diagnose_json] =
+        diagnose_reports(world, Some("rocminfo: command not found"));
+    world.cli_outputs = Some(vec![
+        String::new(),
+        String::new(),
+        diagnose_text,
+        diagnose_json,
+    ]);
+}
+
+fn host_report(world: &E2eWorld, slot: usize) -> &str {
+    let reports = world.cli_outputs.as_ref().expect("no command was run");
+    let report = &reports[slot];
+    assert!(!report.is_empty(), "the scenario did not run that command");
+    report
+}
+
+fn host_report_json(world: &E2eWorld, slot: usize) -> serde_json::Value {
+    let text = host_report(world, slot);
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("not JSON ({e}):\n{text}"))
+}
+
+/// Whether a report carries the notice block, which opens with a `Host category:`
+/// line. `examine`'s own `host_category:` key line is spelled differently and
+/// is not it.
+fn shows_a_category_notice(report: &str) -> bool {
+    report
+        .lines()
+        .any(|line| line.starts_with("Host category:"))
+}
+
+/// Both commands, in both forms, state `expected`. Each is asserted on its own
+/// rather than compared with the other, so two commands agreeing on a wrong
+/// answer fail.
+fn assert_both_commands_state(world: &E2eWorld, expected: &str) {
+    let examine = host_report_json(world, REPORT_EXAMINE_JSON);
+    assert_eq!(
+        examine.pointer("/summary/host_category"),
+        Some(&serde_json::json!(expected)),
+        "`rocm examine --json`:\n{examine:#}"
+    );
+    assert_eq!(
+        human_states(host_report(world, REPORT_EXAMINE_TEXT), "host_category").as_deref(),
+        Some(expected),
+        "`rocm examine`:\n{}",
+        host_report(world, REPORT_EXAMINE_TEXT)
+    );
+    let diagnose = host_report_json(world, REPORT_DIAGNOSE_JSON);
+    assert_eq!(
+        diagnose.get("host_category"),
+        Some(&serde_json::json!(expected)),
+        "`rocm diagnose --json`:\n{diagnose:#}"
+    );
+}
+
+/// Both readable reports contain `notice` as printed, which is the text the CLI
+/// itself builds for that machine, so the scenario holds the printed notice to
+/// the one source rather than to a copy of its wording.
+fn assert_both_readable_reports_show(world: &E2eWorld, notice: &str) {
+    for (command, slot) in [
+        ("rocm examine", REPORT_EXAMINE_TEXT),
+        ("rocm diagnose", REPORT_DIAGNOSE_TEXT),
+    ] {
+        let report = host_report(world, slot);
+        assert!(
+            report.contains(notice),
+            "`{command}` does not show the notice:\n{notice}\n\nIt printed:\n{report}"
+        );
+    }
+}
+
+#[then("both reports describe the machine as supported")]
+async fn both_reports_say_supported(world: &mut E2eWorld) {
+    assert_both_commands_state(world, "supported");
+}
+
+#[then("neither report shows an environment or hardware notice")]
+async fn neither_report_shows_a_notice(world: &mut E2eWorld) {
+    for slot in [REPORT_EXAMINE_TEXT, REPORT_DIAGNOSE_TEXT] {
+        let report = host_report(world, slot);
+        assert!(!shows_a_category_notice(report), "{report}");
+    }
+}
+
+#[then("both reports describe the hardware as unsupported")]
+async fn both_reports_say_unsupported(world: &mut E2eWorld) {
+    assert_both_commands_state(world, "unsupported-hardware");
+}
+
+#[then("both reports describe the device as unrecognised, not as missing")]
+async fn both_reports_say_unrecognised(world: &mut E2eWorld) {
+    assert_both_commands_state(world, "unrecognized-device");
+}
+
+/// What the CLI prints for the planted device: its architecture and PCI id, built
+/// from the same function the commands use.
+fn unrecognized_device_notice() -> String {
+    let input = rocm_core::HostCategoryInput {
+        os_supported: true,
+        amd_gpus: vec![rocm_core::AmdGpuFacts {
+            gfx_target: Some(CATEGORY_UNRECOGNIZED_GPU_TARGET.to_owned()),
+            pci_device_id: Some(CATEGORY_UNRECOGNIZED_GPU_PCI_ID.to_owned()),
+        }],
+        ..rocm_core::HostCategoryInput::default()
+    };
+    rocm_core::HostCategory::UnrecognizedDevice
+        .notice(&input)
+        .expect("an unrecognized device has a notice")
+}
+
+#[then("both reports show a notice naming the device, its architecture and its PCI id")]
+async fn both_reports_name_the_device(world: &mut E2eWorld) {
+    let notice = unrecognized_device_notice();
+    for identity in [
+        CATEGORY_UNRECOGNIZED_GPU_TARGET,
+        CATEGORY_UNRECOGNIZED_GPU_PCI_ID,
+    ] {
+        assert!(
+            notice.contains(identity),
+            "the notice this scenario expects does not carry {identity}:\n{notice}"
+        );
+    }
+    assert_both_readable_reports_show(world, &notice);
+}
+
+#[then("both notices say where to check hardware compatibility")]
+async fn both_notices_say_where_to_check(world: &mut E2eWorld) {
+    for slot in [REPORT_EXAMINE_TEXT, REPORT_DIAGNOSE_TEXT] {
+        let report = host_report(world, slot);
+        assert!(
+            report.contains(rocm_core::HOST_COMPATIBILITY_URL),
+            "no compatibility link in:\n{report}"
+        );
+    }
+}
+
+#[then("both reports describe the machine as having no GPU")]
+async fn both_reports_say_no_gpu(world: &mut E2eWorld) {
+    assert_both_commands_state(world, "no-gpu");
+}
+
+#[then("neither report calls any device unrecognised")]
+async fn neither_report_calls_a_device_unrecognised(world: &mut E2eWorld) {
+    for slot in [REPORT_EXAMINE_TEXT, REPORT_DIAGNOSE_TEXT] {
+        let report = host_report(world, slot);
+        assert!(!report.contains("unrecognized"), "{report}");
+    }
+}
+
+#[then("both reports describe the environment as limited")]
+async fn both_reports_say_limited(world: &mut E2eWorld) {
+    assert_both_commands_state(world, "platform-limited");
+}
+
+#[then("both reports show a notice explaining what the environment limits and where to read more")]
+async fn both_reports_explain_the_wsl_limits(world: &mut E2eWorld) {
+    let notice = format!(
+        "Host category: platform-limited\n{}",
+        rocm_core::WSL_PLATFORM_NOTE
+    );
+    assert!(
+        notice.contains("https://"),
+        "the WSL notice no longer says where to read more:\n{notice}"
+    );
+    assert_both_readable_reports_show(world, &notice);
+}
+
+#[then("both reports show a notice that names the container as the cause")]
+async fn both_reports_name_the_container(world: &mut E2eWorld) {
+    let input = rocm_core::HostCategoryInput {
+        os_supported: true,
+        container_kind: Some("docker".to_owned()),
+        gpu_devices_hidden: true,
+        ..rocm_core::HostCategoryInput::default()
+    };
+    let notice = rocm_core::HostCategory::PlatformLimited
+        .notice(&input)
+        .expect("a limited environment has a notice");
+    assert!(
+        notice.contains("the container is the limit"),
+        "the container notice this scenario expects no longer names the container:\n{notice}"
+    );
+    assert_both_readable_reports_show(world, &notice);
+}
+
+#[then("the report describes the machine by its hardware, not as limited")]
+async fn report_describes_the_hardware_not_a_limit(world: &mut E2eWorld) {
+    let examine = host_report_json(world, REPORT_EXAMINE_JSON);
+    assert_eq!(
+        examine.pointer("/summary/host_category"),
+        Some(&serde_json::json!("supported")),
+        "{examine:#}"
+    );
+    let text = host_report(world, REPORT_EXAMINE_TEXT);
+    assert_eq!(
+        human_states(text, "host_category").as_deref(),
+        Some("supported"),
+        "{text}"
+    );
+    assert!(!text.contains("platform-limited"), "{text}");
+    assert!(!shows_a_category_notice(text), "{text}");
+}
+
+#[then("the report still describes the hardware as supported")]
+async fn diagnosis_still_says_supported(world: &mut E2eWorld) {
+    let diagnose = host_report_json(world, REPORT_DIAGNOSE_JSON);
+    assert_eq!(
+        diagnose.get("host_category"),
+        Some(&serde_json::json!("supported")),
+        "{diagnose:#}"
+    );
+}
+
+#[then("the missing tools are listed as a finding")]
+async fn missing_tools_are_a_finding(world: &mut E2eWorld) {
+    let diagnose = host_report_json(world, REPORT_DIAGNOSE_JSON);
+    let found = diagnose["matched"]
+        .as_array()
+        .is_some_and(|matched| matched.iter().any(|entry| entry["id"] == "fix-6-path"));
+    assert!(
+        found,
+        "no finding for ROCm missing from PATH:\n{diagnose:#}"
+    );
+    let text = host_report(world, REPORT_DIAGNOSE_TEXT);
+    assert!(
+        text.contains("(fix-6-path)"),
+        "the readable report does not list it as a finding:\n{text}"
+    );
+}
+
+#[then("the report shows no environment or hardware notice")]
+async fn diagnosis_shows_no_notice(world: &mut E2eWorld) {
+    let text = host_report(world, REPORT_DIAGNOSE_TEXT);
+    assert!(!shows_a_category_notice(text), "{text}");
+}
+
+#[then(
+    "the machine-readable form of each command states the category its readable report describes"
+)]
+async fn json_states_what_the_readable_report_describes(world: &mut E2eWorld) {
+    let examine_text = host_report(world, REPORT_EXAMINE_TEXT);
+    let described_by_examine = human_states(examine_text, "host_category")
+        .unwrap_or_else(|| panic!("`rocm examine` describes no category:\n{examine_text}"));
+    let examine_json = host_report_json(world, REPORT_EXAMINE_JSON);
+    assert_eq!(
+        examine_json.pointer("/summary/host_category"),
+        Some(&serde_json::json!(described_by_examine)),
+        "`rocm examine --json` states another category than `rocm examine` describes"
+    );
+    let diagnose_text = host_report(world, REPORT_DIAGNOSE_TEXT);
+    let described_by_diagnose = diagnose_text
+        .lines()
+        .find_map(|line| line.strip_prefix("Host category: "))
+        .unwrap_or_else(|| panic!("`rocm diagnose` describes no category:\n{diagnose_text}"));
+    let diagnose_json = host_report_json(world, REPORT_DIAGNOSE_JSON);
+    assert_eq!(
+        diagnose_json.get("host_category"),
+        Some(&serde_json::json!(described_by_diagnose)),
+        "`rocm diagnose --json` states another category than `rocm diagnose` describes"
+    );
+}

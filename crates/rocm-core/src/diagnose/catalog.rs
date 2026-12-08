@@ -741,9 +741,16 @@ mod tests {
         );
 
         let text = render_report_text(&report, 20);
+        // The host category's notice opens the report, ahead of every finding, so
+        // the first finding is the first `#1 (` rather than the start of the text.
+        let findings = &text[text.find("#1 (").expect("a first finding")..];
         assert!(
-            text.starts_with("#1 (fix-wsl-1-gpu-not-exposed)"),
+            findings.starts_with("#1 (fix-wsl-1-gpu-not-exposed)"),
             "the text lists the same order:\n{text}"
+        );
+        assert!(
+            text.starts_with("Host category: platform-limited\n"),
+            "and the notice comes before them:\n{text}"
         );
         assert!(
             text.contains(

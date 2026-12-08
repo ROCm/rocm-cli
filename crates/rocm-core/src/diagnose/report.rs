@@ -167,6 +167,12 @@ pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
         out.push('\n');
         return out;
     }
+    // The host's category notice, ahead of every finding and not in the form of
+    // one: it says what kind of machine this is, which is no failure to fix.
+    if let Some(notice) = &report.host_notice {
+        out.push_str(notice);
+        out.push_str("\n\n");
+    }
     // An advice-only row says something true about the host whatever the user
     // reported, so it is never an answer to the symptom. When it is all there is,
     // the upstream escalation still applies: it is printed first and the advice
@@ -347,6 +353,7 @@ mod tests {
             },
             out_of_scope: None,
             host_category: None,
+            host_notice: None,
             model: None,
             provenance: None,
         };
@@ -580,6 +587,7 @@ mod tests {
             route_when_no_match: upstream_route("rocm-core"),
             out_of_scope: None,
             host_category: None,
+            host_notice: None,
             model: None,
             provenance: None,
         };
@@ -590,6 +598,93 @@ mod tests {
         );
         assert!(!out.contains("(fix-from-the-paste)"), "{out}");
         assert!(out.contains("Showing 1 of 2"), "{out}");
+    }
+
+    fn host_with_gpu(gfx: &str, pci_device_id: Option<&str>) -> crate::examine::Examination {
+        let mut e = linux_base();
+        e.has_amd_gpu = true;
+        e.gpus = vec![crate::examine::Gpu {
+            name: "GPU".to_owned(),
+            gfx_target: gfx.to_owned(),
+            pci_id: "0000:c3:00.0".to_owned(),
+            is_apu: None,
+            is_amd: true,
+            pci_device_id: pci_device_id.map(str::to_owned),
+        }];
+        e
+    }
+
+    #[test]
+    fn an_unrecognized_device_notice_comes_before_every_finding() {
+        let mut e = host_with_gpu("gfx9999", Some("1002:7fff"));
+        e.in_container = true;
+        e.container_kind = "docker".to_owned();
+        e.kfd = Some(crate::examine::Device {
+            path: "/dev/kfd".to_owned(),
+            exists: true,
+            user_can_write: Some(true),
+            ..crate::examine::Device::default()
+        });
+        e.render_devices = vec![crate::examine::Device::default()];
+        let report = diagnose(&e, "");
+        assert_eq!(
+            report.host_category,
+            Some(crate::HostCategory::UnrecognizedDevice)
+        );
+        let out = render_report_text(&report, 5);
+        let notice = crate::HostCategory::notice_of_examination(&e).expect("a notice");
+        assert!(
+            out.starts_with(&format!("{notice}\n\n")),
+            "the notice is the first thing printed:\n{out}"
+        );
+        assert!(
+            notice.contains("device: gfx target gfx9999, PCI id 1002:7fff"),
+            "{notice}"
+        );
+        assert!(notice.contains(crate::HOST_COMPATIBILITY_URL), "{notice}");
+        if let Some(first_finding) = out.find("#1 (") {
+            assert!(out.find("Host category:") < Some(first_finding), "{out}");
+        }
+        assert!(
+            !out.contains("   id: Host category"),
+            "the notice is not in the form of a finding"
+        );
+    }
+
+    #[test]
+    fn a_host_with_no_notice_to_give_prints_none() {
+        for e in [
+            host_with_gpu("gfx1100", None),
+            host_with_gpu("gfx90c", None),
+            linux_base(),
+        ] {
+            let out = render_report_text(&diagnose(&e, ""), 5);
+            assert!(!out.contains("Host category:"), "{out}");
+        }
+        let mut other_os = host_with_gpu("gfx9999", None);
+        other_os.os_family = "darwin".to_owned();
+        let report = diagnose(&other_os, "");
+        assert!(report.out_of_scope.is_some());
+        let out = render_report_text(&report, 5);
+        assert!(
+            !out.contains("Host category:"),
+            "out of scope has no category:\n{out}"
+        );
+    }
+
+    #[test]
+    fn the_notice_is_not_part_of_the_json_and_a_read_back_report_has_none() {
+        let report = diagnose(&host_with_gpu("gfx9999", Some("1002:7fff")), "");
+        assert!(report.host_notice.is_some());
+        let json = crate::diagnose::render_report_json(&report).expect("serializes");
+        assert!(!json.contains("host_notice"), "{json}");
+        assert!(!json.contains("Host category:"), "{json}");
+        let back: DiagnoseReport = serde_json::from_str(&json).expect("reads back");
+        assert_eq!(
+            back.host_category,
+            Some(crate::HostCategory::UnrecognizedDevice)
+        );
+        assert_eq!(back.host_notice, None);
     }
 
     #[test]

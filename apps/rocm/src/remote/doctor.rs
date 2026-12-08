@@ -418,6 +418,7 @@ mod tests {
             },
             out_of_scope: None,
             host_category: None,
+            host_notice: None,
             // These fixtures exercise the remote renderer, which prints the
             // environment half of a report. A model verdict rides on top of
             // that half rather than replacing it, so there is nothing for these

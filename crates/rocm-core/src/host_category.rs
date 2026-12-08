@@ -84,6 +84,14 @@ impl HostCategory {
         Self::classify(&HostCategoryInput::from_examination(e))
     }
 
+    /// The notice for the host an examination describes, or `None` when its
+    /// category has none to give: the one source both `rocm examine` and
+    /// `rocm diagnose` print from.
+    pub fn notice_of_examination(e: &Examination) -> Option<String> {
+        let input = HostCategoryInput::from_examination(e);
+        Self::classify(&input)?.notice(&input)
+    }
+
     /// The category of the host `input` describes.
     ///
     /// Precedence: platform-limited, no GPU, unrecognized device, unsupported
