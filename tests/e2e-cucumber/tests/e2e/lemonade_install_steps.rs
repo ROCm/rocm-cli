@@ -14,14 +14,16 @@
 //! Also the steps of `runtime_setup.feature`'s runtime-33: a Lemonade backend
 //! that could not be aligned to the active ROCm version is not tried again by
 //! the next install. That one is not planted: it runs real installs on a GPU
-//! lane, and only the ROCm version the alignment targets comes from an
-//! `e2e-test-hooks` override.
+//! lane, and only the ROCm version the alignment targets, and the engine's
+//! release lookup that would otherwise skip it, come from an `e2e-test-hooks`
+//! override.
 //!
 //! And the steps of lemonade-installs-14 to -20, what `rocm serve` shows and does
-//! while Lemonade's backend installs, and the key its request carries (ROCMAI-788). A stand-in `lemond`
-//! (`e2e_cucumber::fake_lemond_install`) plays a scripted event stream, and the
-//! same build's hooks send the install to it, shorten the notice period and the wait
-//! for a silent server, and end the process just after the install finishes.
+//! while Lemonade's backend installs, and the key its request carries (ROCMAI-788).
+//! A stand-in `lemond` (`e2e_cucumber::fake_lemond_install`) plays a scripted event
+//! stream, and the same build's hooks send the install to it, shorten the notice
+//! period and the wait for a silent server, and end the process just after the
+//! install finishes.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -892,7 +894,11 @@ async fn assert_lemonade_record_cleared(world: &mut E2eWorld) {
 /// tier fails the same way on every lane. It reaches the engine through the
 /// `rocm/e2e-test-hooks` override of the version the alignment targets, rather
 /// than a planted runtime record, because the runtime tree this scenario installs
-/// into is shared with every other scenario on the runner.
+/// into is shared with every other scenario on the runner. The same override
+/// stops the engine's release lookup (`llamacpp_builds_unless_hooked` in
+/// `backend_alignment.rs`) from reporting that no build ships the version: with
+/// that answer the alignment is skipped before any tier runs, and the Given's
+/// reinstall has no failure to leave behind.
 const UNPUBLISHED_ROCM_VERSION: &str = "7.99.0";
 
 /// The override applies to one command only (`run_rocm_with_scenario_env`

@@ -909,7 +909,7 @@ thread_local! {
 /// A record write that `update_supervised_record` skips (returning `Ok`
 /// without writing) is not a return, so the guard does not act on it. An
 /// external kill of the supervisor (a signal, the OOM killer) bypasses the
-/// guard: not covered; see ROCMAI-957.
+/// guard: not covered; see #1280.
 struct EngineChild<'a> {
     child: &'a mut std::process::Child,
     /// Captured right after the spawn, while the child is certainly alive.
