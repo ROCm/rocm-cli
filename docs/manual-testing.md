@@ -955,8 +955,8 @@ Confirm the following through the dashboard and the external server:
 - Setting `enable_lemonade` to `false` disables external discovery on the next
   embedded-daemon launch; managed service records remain visible.
 
-Native Windows has no live dashboard telemetry. These dashboard checks apply to
-Linux and WSL, not the native Windows CLI.
+Native Windows runs no embedded daemon, so it has no external discovery. These
+dashboard checks apply to Linux and WSL, not the native Windows CLI.
 
 ## 4. Local Server Records
 
