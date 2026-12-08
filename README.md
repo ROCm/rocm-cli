@@ -2546,7 +2546,8 @@ command yourself with that value. A folder the CLI takes from your own
 request, such as `install therock into <folder>`, is shown as you typed it; a
 folder that reaches the CLI through the assistant's request is held to the
 rule, even if you named it first.
-See the LLM tool-use design notes in the documentation for the exact set.
+See the [LLM tool-use design notes](https://github.com/ROCm/rocm-cli/blob/main/docs/llm-tool-use.md)
+for the exact set.
 
 With `--provider local` and no `--model`, `--prompt` uses only the built-in
 assistant (`Qwen3-4B-Instruct-2507-GGUF`). When it is not running but another
@@ -3012,3 +3013,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 - [Developer manual QA](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md)
 - [Engine plugin policy](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md)
 - [vLLM adapter](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md)
+- [JSON output](https://github.com/ROCm/rocm-cli/blob/main/docs/json-output.md)
+- [LLM tool use](https://github.com/ROCm/rocm-cli/blob/main/docs/llm-tool-use.md)
+- [Automations](https://github.com/ROCm/rocm-cli/blob/main/docs/automations.md)
