@@ -246,21 +246,39 @@ def find_leftovers(
 ) -> list[str]:
     """What on this machine a clean one would not have; empty when clean.
 
-    The folders are the ones rocm-cli and the tools it drives use by default:
-    rocm-cli keeps config, data and cache under ``~/.rocm`` on both platforms
-    (``default_config_dir``/``default_data_dir``/``default_cache_dir`` in
-    crates/rocm-core/src/runtime.rs); the installer puts the binaries in
-    ``~/.local/bin`` unless ``ROCM_CLI_INSTALL_DIR`` says otherwise (install.sh,
-    install.ps1); Hugging Face caches under ``HF_HOME`` or
-    ``~/.cache/huggingface``; uv under ``UV_CACHE_DIR`` or its platform default
-    (``~/.cache/uv`` on Linux, ``%LOCALAPPDATA%\\uv\\cache`` on Windows, where
-    ``rocm uninstall`` also looks at ``~/.cache/uv``). Setting
-    ``ROCM_CLI_CONFIG_DIR``, ``ROCM_CLI_DATA_DIR`` or ``ROCM_CLI_CACHE_DIR`` is
-    itself a finding (a machine following the Quickstart sets none of them),
-    and the folder each names is checked too. ``ROCM_CLI_INSTALL_DIR``,
-    ``HF_HOME``, ``HUGGINGFACE_HUB_CACHE``, ``UV_CACHE_DIR``,
-    ``ROCM_CLI_UV_CACHE_DIR`` and ``XDG_CACHE_HOME`` only change or add where a
-    folder is looked for: setting one is not a finding, a folder found there is.
+    The folders are the ones this run's commands read, given `env`:
+
+    * rocm-cli keeps config, data and cache under ``~/.rocm`` on both
+      platforms (``default_config_dir``/``default_data_dir``/
+      ``default_cache_dir`` in crates/rocm-core/src/runtime.rs). Setting
+      ``ROCM_CLI_CONFIG_DIR``, ``ROCM_CLI_DATA_DIR`` or ``ROCM_CLI_CACHE_DIR`` is
+      itself a finding (a machine following the Quickstart sets none of them),
+      and the folder each names is checked too.
+    * The installer puts the binaries in ``~/.local/bin`` unless
+      ``ROCM_CLI_INSTALL_DIR`` says otherwise (install.sh, install.ps1).
+    * Hugging Face: the Lemonade engine's model lookup
+      (``hf_cache_roots_from`` in engines/lemonade/src/direct_llama.rs) reads
+      the folders ``HUGGINGFACE_HUB_CACHE`` and ``HF_HOME`` name and
+      ``~/.cache/huggingface`` whatever they say. ``HF_HUB_CACHE`` is
+      huggingface_hub's own setting; nothing in this repository reads it, but
+      the downloader the Lemonade server uses may, so its folder is checked as
+      well (not verified against that downloader).
+    * uv: rocm-cli hands uv its cache and Python folders on every call
+      (``uv_command_env`` in crates/rocm-core/src/uv.rs): the cache is
+      ``ROCM_CLI_UV_CACHE_DIR``, else ``UV_CACHE_DIR``, else one in the data
+      folder, and the Python folder ``UV_PYTHON_INSTALL_DIR``, else one in the
+      data folder. The one it would use is checked. uv's own default folders
+      (``~/.cache/uv``, ``%LOCALAPPDATA%\\uv\\cache``) are never read on this
+      path, so a cache there is not a leftover. ``ROCM_CLI_UV_BINARY`` makes
+      rocm-cli use that uv instead of installing its own (``find_uv_binary``),
+      so setting it is a finding.
+
+    Setting any of these variables is not a finding by itself, except the three
+    ``ROCM_CLI_*_DIR`` ones and ``ROCM_CLI_UV_BINARY``; a folder found where one
+    points is. A blank or whitespace-only value counts as unset for every
+    variable checked here. rocm-cli reads the uv cache and Python variables the
+    same way (``meaningful_cache_dir`` in crates/rocm-core/src/uv.rs); for the
+    others this is the conservative side, not how every reader behaves.
     """
     found: list[str] = []
     path_value = env.get("PATH", "")
@@ -276,7 +294,12 @@ def find_leftovers(
         if exists(candidate):
             found.append(f"installed binary {_shown(candidate, home)}")
 
-    for name in ("ROCM_CLI_CONFIG_DIR", "ROCM_CLI_DATA_DIR", "ROCM_CLI_CACHE_DIR"):
+    for name in (
+        "ROCM_CLI_CONFIG_DIR",
+        "ROCM_CLI_DATA_DIR",
+        "ROCM_CLI_CACHE_DIR",
+        "ROCM_CLI_UV_BINARY",
+    ):
         if _env_path(env, name):
             found.append(f"{name} is set")
 
@@ -289,26 +312,17 @@ def find_leftovers(
         override = _env_path(env, name)
         if override:
             folders.append(("rocm-cli folder", override))
-    folders.append(
-        (
-            "Hugging Face cache",
-            _env_path(env, "HF_HOME") or home / ".cache" / "huggingface",
-        )
-    )
-    hub_cache = _env_path(env, "HUGGINGFACE_HUB_CACHE")
-    if hub_cache:
-        folders.append(("Hugging Face cache", hub_cache))
-    for name in ("UV_CACHE_DIR", "ROCM_CLI_UV_CACHE_DIR"):
+    for name in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
         override = _env_path(env, name)
         if override:
-            folders.append(("uv cache", override))
-    if windows:
-        local = _env_path(env, "LOCALAPPDATA") or home / "AppData" / "Local"
-        folders.append(("uv cache", local / "uv" / "cache"))
-        folders.append(("uv cache", home / ".cache" / "uv"))
-    else:
-        xdg = _env_path(env, "XDG_CACHE_HOME") or home / ".cache"
-        folders.append(("uv cache", xdg / "uv"))
+            folders.append(("Hugging Face cache", override))
+    folders.append(("Hugging Face cache", home / ".cache" / "huggingface"))
+    uv_cache = _env_path(env, "ROCM_CLI_UV_CACHE_DIR") or _env_path(env, "UV_CACHE_DIR")
+    if uv_cache:
+        folders.append(("uv cache", uv_cache))
+    uv_python = _env_path(env, "UV_PYTHON_INSTALL_DIR")
+    if uv_python:
+        folders.append(("uv Python folder", uv_python))
 
     seen: set[Path] = set()
     for kind, folder in folders:
@@ -1717,27 +1731,23 @@ def _self_test_clean_check() -> None:
     assert leftovers({Path("/data/hf")}, {"HF_HOME": "/data/hf"}) == [
         "Hugging Face cache /data/hf"
     ]
-    assert leftovers({home / ".cache" / "uv"}, {}) == ["uv cache ~/.cache/uv"]
-    assert leftovers({Path("/x/uv")}, {"XDG_CACHE_HOME": "/x"}) == ["uv cache /x/uv"]
     assert leftovers({home / ".local" / "bin" / "rocmd"}, {}) == [
         "installed binary ~/.local/bin/rocmd"
     ]
     assert leftovers(set(), {"ROCM_CLI_DATA_DIR": "/srv/r"}) == [
         "ROCM_CLI_DATA_DIR is set"
     ]
-    local = Path("/srv/local")
-    assert leftovers(
-        {local / "uv" / "cache"}, {"LOCALAPPDATA": str(local)}, windows=True
-    ) == ["uv cache /srv/local/uv/cache"]
-    assert leftovers(
-        {home / "AppData" / "Local" / "uv" / "cache"}, {}, windows=True
-    ) == ["uv cache ~/AppData/Local/uv/cache"]
     assert leftovers({home / ".local" / "bin" / "rocm.exe"}, {}, windows=True) == [
         "installed binary ~/.local/bin/rocm.exe"
     ]
-    assert leftovers({home / ".cache" / "uv"}, {}, windows=True) == [
-        "uv cache ~/.cache/uv"
-    ]
+    # uv's own default folders are never read: rocm-cli names uv's cache.
+    uv_defaults = {
+        home / ".cache" / "uv",
+        Path("/x/uv"),
+        home / "AppData" / "Local" / "uv" / "cache",
+    }
+    assert leftovers(uv_defaults, {"XDG_CACHE_HOME": "/x"}) == []
+    assert leftovers(uv_defaults, {}, windows=True) == []
 
     # One case per place the docstring and docs/ci-hardware-testing.md name.
     for name in ("rocm", "rocmd"):
@@ -1761,15 +1771,42 @@ def _self_test_clean_check() -> None:
         {Path("/opt/rc/rocm"), home / ".local" / "bin" / "rocm"},
         {"ROCM_CLI_INSTALL_DIR": "/opt/rc"},
     ) == ["installed binary /opt/rc/rocm"]
-    assert leftovers({Path("/hub")}, {"HUGGINGFACE_HUB_CACHE": "/hub"}) == [
-        "Hugging Face cache /hub"
-    ]
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        assert leftovers({Path("/hub")}, {name: "/hub"}) == [
+            "Hugging Face cache /hub"
+        ], name
     for name in ("UV_CACHE_DIR", "ROCM_CLI_UV_CACHE_DIR"):
         assert leftovers({Path("/uvc")}, {name: "/uvc"}) == ["uv cache /uvc"], name
+    assert leftovers({Path("/py")}, {"UV_PYTHON_INSTALL_DIR": "/py"}) == [
+        "uv Python folder /py"
+    ]
+    # Overrides pointing at fresh folders, as the measure jobs set them, while
+    # a pool host's caches sit where the overrides no longer point: the
+    # default Hugging Face folder is still read (Lemonade looks there), and an
+    # inherited UV_CACHE_DIR is not once ROCM_CLI_UV_CACHE_DIR is set.
+    hf_default = home / ".cache" / "huggingface"
+    fresh = {
+        "HF_HOME": "/tmp/run/hf",
+        "HF_HUB_CACHE": "/tmp/run/hf/hub",
+        "HUGGINGFACE_HUB_CACHE": "/tmp/run/hf/hub",
+        "ROCM_CLI_UV_CACHE_DIR": "/tmp/run/uv",
+        "UV_CACHE_DIR": "/shared/uv",
+    }
+    assert leftovers({Path("/shared/uv"), Path("/shared/hf")}, fresh) == []
+    assert leftovers({hf_default}, fresh) == ["Hugging Face cache ~/.cache/huggingface"]
+    # A blank or whitespace value counts as unset.
+    for name in ("UV_CACHE_DIR", "HF_HOME", "ROCM_CLI_UV_BINARY"):
+        assert leftovers({Path(" ")}, {name: " "}) == [], name
+    assert leftovers(set(), {"ROCM_CLI_UV_BINARY": "/opt/uv"}) == [
+        "ROCM_CLI_UV_BINARY is set"
+    ]
+    # A blank ROCM_CLI_UV_CACHE_DIR falls through to UV_CACHE_DIR, as in rocm-cli.
+    assert leftovers(
+        {Path("/old/uv")}, {"ROCM_CLI_UV_CACHE_DIR": " ", "UV_CACHE_DIR": "/old/uv"}
+    ) == ["uv cache /old/uv"]
     # The same folder named twice is reported once.
-    uv_default = home / ".cache" / "uv"
-    assert leftovers({uv_default}, {"UV_CACHE_DIR": str(uv_default)}) == [
-        "uv cache ~/.cache/uv"
+    assert leftovers({hf_default}, {"HF_HOME": str(hf_default)}) == [
+        "Hugging Face cache ~/.cache/huggingface"
     ]
 
 

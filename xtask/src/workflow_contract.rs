@@ -15573,4 +15573,145 @@ esac
             );
         }
     }
+
+    /// The pool's hosts come with shared Hugging Face and uv caches, so each
+    /// measure job blanks the uv overrides in its own `env:`, which leaves
+    /// rocm-cli on its own cache inside its data folder, and its measure step
+    /// points Hugging Face at a folder in the job's temp folder that does not
+    /// exist yet. That one is on the step because `runner.temp` does not exist
+    /// in a job's `env:` (`no_job_level_env_uses_a_context_unavailable_there`).
+    /// Without this every run is either refused by the clean check or timed
+    /// with a warm cache.
+    #[test]
+    fn install_to_first_token_measures_with_fresh_caches() {
+        let text = read_workflow(ITFT_WORKFLOW);
+        let hf = "${{ runner.temp }}/itft-cache/huggingface";
+        let hub = format!("{hf}/hub");
+        let job_env = BTreeMap::from([
+            ("ROCM_CLI_UV_CACHE_DIR".to_owned(), String::new()),
+            ("UV_CACHE_DIR".to_owned(), String::new()),
+            ("UV_PYTHON_INSTALL_DIR".to_owned(), String::new()),
+        ]);
+        let measure_env = BTreeMap::from([
+            ("HF_HOME".to_owned(), hf.to_owned()),
+            ("HF_HUB_CACHE".to_owned(), hub.clone()),
+            ("HUGGINGFACE_HUB_CACHE".to_owned(), hub),
+        ]);
+        let lanes = self_hosted_e2e_jobs(&text);
+        assert!(!lanes.is_empty(), "{ITFT_WORKFLOW} has measure jobs");
+        for (job, _) in lanes {
+            let block = job_block(&text, &job);
+            assert_eq!(
+                job_mapping(block, "env"),
+                job_env,
+                "`{job}` must blank the uv overrides in its own env:, and set nothing else there"
+            );
+            let steps = job_steps(block).expect("measure job has steps");
+            let mut measured = false;
+            for (name, step) in &steps {
+                let env = step_env(step);
+                if name == "Measure install to first token" {
+                    measured = true;
+                    assert_eq!(
+                        env, measure_env,
+                        "`{job}`'s measure step must point the Hugging Face caches at a \
+                         fresh folder in the job's temp folder"
+                    );
+                } else {
+                    assert!(
+                        job_env
+                            .keys()
+                            .chain(measure_env.keys())
+                            .all(|key| !env.contains_key(key)),
+                        "`{job}` step `{name}` sets a cache variable"
+                    );
+                }
+            }
+            assert!(measured, "`{job}` has its measure step");
+        }
+    }
+
+    /// The jobs of `text` that have a job-level `env:` block, and every line in
+    /// those blocks whose `${{ }}` expression uses a context that does not exist
+    /// there. A comment after `env:` or between its entries, at any indent, is
+    /// skipped. Not seen: a flow mapping (`env: { … }`), the index form
+    /// (`runner['temp']`), and an expression that spans lines or sits in a
+    /// block scalar; no workflow here uses any of them in a job's `env:`.
+    fn job_env_context_violations(text: &str) -> (Vec<String>, Vec<String>) {
+        let expression = regex::Regex::new(r"\$\{\{(.*?)\}\}").expect("valid regex");
+        let unavailable =
+            regex::Regex::new(r"(?:^|[^\w.])(runner|steps|job|env)\s*\.").expect("valid regex");
+        let mut with_env = Vec::new();
+        let mut violations = Vec::new();
+        for job in job_ids(text) {
+            let block = job_block(text, &job);
+            let mut lines = block
+                .lines()
+                .skip_while(|line| strip_comment(line).trim_end() != "    env:");
+            if lines.next().is_none() {
+                continue;
+            }
+            with_env.push(job.clone());
+            let body = lines.take_while(|l| {
+                l.trim().is_empty() || l.trim_start().starts_with('#') || indent_of(l) > 4
+            });
+            for line in body.filter(|l| !l.trim_start().starts_with('#')) {
+                for found in expression.captures_iter(strip_comment(line)) {
+                    if let Some(context) = unavailable.captures(&found[1]) {
+                        violations.push(format!(
+                            "job `{job}`: `{}` uses `{}`",
+                            line.trim(),
+                            &context[1]
+                        ));
+                    }
+                }
+            }
+        }
+        (with_env, violations)
+    }
+
+    #[test]
+    fn job_env_context_extractor_reads_past_comments() {
+        let fixture = "jobs:\n  a:\n    env: # why\n      A: x\n    # a comment at the job's indent\n      B: ${{ runner.temp }}/b\n    steps: []\n  b:\n    runs-on: x\n";
+        let (with_env, violations) = job_env_context_violations(fixture);
+        assert_eq!(with_env, ["a"]);
+        assert_eq!(
+            violations,
+            ["job `a`: `B: ${{ runner.temp }}/b` uses `runner`"]
+        );
+        let allowed = "jobs:\n  a:\n    env:\n      A: ${{ github.job }}-${{ secrets.X }}\n";
+        assert_eq!(job_env_context_violations(allowed).1, Vec::<String>::new());
+    }
+
+    /// GitHub evaluates a job's own `env:` before a runner is assigned, so only
+    /// the `github`, `inputs`, `matrix`, `needs`, `secrets`, `strategy` and
+    /// `vars` contexts exist there. An expression using `runner`, `steps`,
+    /// `job` or `env` makes the workflow invalid and none of its jobs start.
+    /// Every workflow, every job: such a value belongs in a step's `env:`. What
+    /// the extractor does not see is listed on `job_env_context_violations`.
+    #[test]
+    fn no_job_level_env_uses_a_context_unavailable_there() {
+        let mut found = Vec::new();
+        let mut violations = Vec::new();
+        for (workflow, text) in all_workflows() {
+            let (with_env, bad) = job_env_context_violations(&text);
+            found.extend(with_env.into_iter().map(|job| format!("{workflow} {job}")));
+            violations.extend(bad.into_iter().map(|v| format!("{workflow} {v}")));
+        }
+        for known in [
+            "ci.yml build-and-test",
+            "nightly.yml e2e-gpu-nightly-strix",
+            "install-to-first-token.yml measure-strix-ubuntu",
+        ] {
+            assert!(
+                found.iter().any(|job| job == known),
+                "the job-level env: of {known} was not found (extractor sanity check): {found:?}"
+            );
+        }
+        assert!(
+            violations.is_empty(),
+            "a job-level env: value uses a context that does not exist there; move it to \
+             the step's env: {violations:#?}"
+        );
+    }
 }

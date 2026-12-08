@@ -49,8 +49,10 @@ concurrency:
 
 jobs:
   # The DevLab Dispatch Strix Halo pool, the same labels as e2e-gpu-strix-ubuntu
-  # in e2e-selfhosted.yml. Hosts are fresh per job, which is what lets the clean
-  # check pass; a host that is not clean is reported, not timed.
+  # in e2e-selfhosted.yml. Hosts are fresh per job, but the pool sets up shared
+  # Hugging Face and uv caches on them (see `env:` below for how the run avoids
+  # them); a host where the folders this run reads are not empty is reported,
+  # not timed.
   measure-strix-ubuntu:
     name: Install to first token (Strix Halo, Ubuntu)
     # Above the sum of the script's step deadlines, its untimed cleanup and its
@@ -61,12 +63,31 @@ jobs:
     runs-on: [self-hosted, linux, devlab-dispatch, strix-halo]
     # Skips a pull request from a fork or from Dependabot (see the header).
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    # Fresh caches for every run. The pool's hosts are fresh per job but come
+    # with shared caches a new user does not have: a Hugging Face cache named
+    # by the environment on both platforms, and a uv cache. The uv variables
+    # are blanked here, so rocm-cli uses its own cache and Python folders
+    # inside its data folder (`uv_command_env` in crates/rocm-core/src/uv.rs),
+    # as for a new user; the clean check has made sure that folder does not
+    # exist. The Hugging Face ones are set on the measure step, because the
+    # `runner` context their path needs does not exist in a job's own `env:`.
+    # Pinned by `install_to_first_token_measures_with_fresh_caches`
+    # (workflow_contract.rs).
+    env:
+      UV_CACHE_DIR: ""
+      ROCM_CLI_UV_CACHE_DIR: ""
+      UV_PYTHON_INSTALL_DIR: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Measure install to first token
+        # A folder in this job's temp folder that does not exist yet.
+        env:
+          HF_HOME: ${{ runner.temp }}/itft-cache/huggingface
+          HF_HUB_CACHE: ${{ runner.temp }}/itft-cache/huggingface/hub
+          HUGGINGFACE_HUB_CACHE: ${{ runner.temp }}/itft-cache/huggingface/hub
         run: >-
           python3 scripts/install_to_first_token.py measure
           --platform strix-halo-ubuntu --out itft-record/record.json
@@ -89,6 +110,11 @@ jobs:
     runs-on: [self-hosted, windows, devlab-dispatch, strix-halo]
     # Skips a pull request from a fork or from Dependabot (see the header).
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    # See measure-strix-ubuntu.
+    env:
+      UV_CACHE_DIR: ""
+      ROCM_CLI_UV_CACHE_DIR: ""
+      UV_PYTHON_INSTALL_DIR: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,6 +123,11 @@ jobs:
       # The harness needs a Python on the host. Without one there is no record,
       # and the page says the job ended without leaving one.
       - name: Measure install to first token
+        # A folder in this job's temp folder that does not exist yet.
+        env:
+          HF_HOME: ${{ runner.temp }}/itft-cache/huggingface
+          HF_HUB_CACHE: ${{ runner.temp }}/itft-cache/huggingface/hub
+          HUGGINGFACE_HUB_CACHE: ${{ runner.temp }}/itft-cache/huggingface/hub
         shell: powershell
         run: |
           if (-not (Get-Command python -ErrorAction SilentlyContinue)) {

@@ -252,8 +252,8 @@ its record whenever a step starts or ends, and the job uploads it under
 A step that fails stops the run: only the waits in `serve` and `first-token`
 poll the endpoint until their deadline, and no command is retried.
 
-**Clean means** nothing from an earlier install, checked before the timer
-starts (`find_leftovers` in the script):
+**Clean means** nothing from an earlier install in the folders this run
+reads, checked before the timer starts (`find_leftovers` in the script):
 
 - no `rocm` or `rocmd` on `PATH`, and none in the installer's folder
   (`ROCM_CLI_INSTALL_DIR`, or by default `~/.local/bin`, which on Windows is
@@ -262,11 +262,55 @@ starts (`find_leftovers` in the script):
   `ROCM_CLI_CONFIG_DIR`, `ROCM_CLI_DATA_DIR` or `ROCM_CLI_CACHE_DIR` names.
   Setting any of those three is reported too, since a machine following the
   Quickstart sets none of them;
-- no Hugging Face cache: the folder `HF_HOME` names (or `~/.cache/huggingface`
-  without it), and the one `HUGGINGFACE_HUB_CACHE` names;
-- no uv cache: the folders `UV_CACHE_DIR` and `ROCM_CLI_UV_CACHE_DIR` name, and
-  uv's default, which is `$XDG_CACHE_HOME/uv` (or `~/.cache/uv`) on Linux, and
-  `%LOCALAPPDATA%\uv\cache` on Windows, where `~/.cache/uv` is checked as well.
+- no Hugging Face cache: the Lemonade engine's model lookup
+  (`hf_cache_roots_from` in
+  [`direct_llama.rs`](../engines/lemonade/src/direct_llama.rs)) reads the
+  folders `HUGGINGFACE_HUB_CACHE` and `HF_HOME` name and `~/.cache/huggingface`
+  whatever they say. `HF_HUB_CACHE` is huggingface_hub's own setting, which
+  nothing in this repository reads but the downloader the Lemonade server uses
+  may, so its folder is checked too (not verified against that downloader);
+- no uv cache or uv Python folder where rocm-cli would point uv: it names both
+  on every uv call (`uv_command_env` in
+  [`uv.rs`](../crates/rocm-core/src/uv.rs)), the cache as
+  `ROCM_CLI_UV_CACHE_DIR`, else `UV_CACHE_DIR`, else a folder in its data
+  folder, and the Python folder as `UV_PYTHON_INSTALL_DIR`, else a folder in its
+  data folder. uv's own default folders (`~/.cache/uv`,
+  `%LOCALAPPDATA%\uv\cache`) are never read on this path, so a cache there is
+  not a leftover. `ROCM_CLI_UV_BINARY` being set is reported: rocm-cli would use
+  that uv instead of installing its own (`find_uv_binary` in the same file).
+
+A blank or whitespace-only variable counts as unset in this check; rocm-cli
+reads the uv cache and Python variables that way too
+(`meaningful_cache_dir` in [`uv.rs`](../crates/rocm-core/src/uv.rs)), and the
+measure jobs blank only those. Not checked: caches nothing on this path is
+known to read, such as `$XDG_CACHE_HOME/huggingface` (huggingface_hub's default
+when `HF_HOME` is unset, which the measure jobs set), and other tools' caches
+under the home folder, such as Triton's or MIOpen's.
+By default the engines rocm-cli installs, Lemonade included, go in the data
+folder (`engine_dir` in [`paths.rs`](../crates/rocm-core/src/paths.rs)), which
+is `~/.rocm` unless `ROCM_CLI_DATA_DIR` moves it, and either is checked.
+
+**Fresh caches.** The pool's hosts are fresh per job but come with shared
+caches a new user does not have. The first runs of the measure jobs, before
+they pointed the caches elsewhere, stopped at the clean check naming a Hugging
+Face cache outside the home folder on both platforms (so one named by
+`HF_HOME` or `HUGGINGFACE_HUB_CACHE`), and a uv cache on both. So each
+measure job blanks `UV_CACHE_DIR`, `ROCM_CLI_UV_CACHE_DIR` and
+`UV_PYTHON_INSTALL_DIR` in its own `env:`, which leaves rocm-cli on its own uv
+folders inside `~/.rocm`, as for a new user (the clean check has made sure
+`~/.rocm` does not exist), and its measure step sets `HF_HOME`, `HF_HUB_CACHE`
+and `HUGGINGFACE_HUB_CACHE` to a folder in the job's temp folder that does not
+exist yet. Those three are on the step because a job's own `env:` cannot use
+the `runner` context the path needs.
+`install_to_first_token_measures_with_fresh_caches` in
+[`workflow_contract.rs`](../xtask/src/workflow_contract.rs) pins this. The uv
+folders are not moved to the temp folder as well, because rocm-cli keeps uv's
+cache beside the environments it fills so that uv can hardlink rather than copy
+(the `uv_command_env` docs say why), and a temp folder on another mount would
+time a slower install than a user gets. The check in those first runs looked
+at `~/.cache/huggingface` only when `HF_HOME` was unset, so they may not have
+looked there; it is checked now whatever `HF_HOME` says, so a pool host with a
+cache there is still refused, and the next run may stop there.
 
 A machine that is not clean is not timed; the page names what was found. On
 Windows the harness's own Python is kept off the commands' `PATH`, since a
@@ -277,7 +321,8 @@ per-PR Strix lanes use (`measure-strix-ubuntu`, `measure-strix-windows`; their
 `runs-on` is pinned to `e2e-gpu-strix-ubuntu`'s and `e2e-gpu-strix-windows`'s
 by `install_to_first_token_measures_on_the_per_pr_strix_pools` in
 [`workflow_contract.rs`](../xtask/src/workflow_contract.rs)), where each job
-gets a fresh host. The Windows job uses the host's `python`. MI300X on Ubuntu
+gets a fresh host, with the shared caches described under **Fresh caches**. The
+Windows job uses the host's `python`. MI300X on Ubuntu
 and Strix Halo on WSL2 are on the page as not measured, with the reason "no
 weekly run on this platform yet", until a job measures them (`TARGETS` in the
 script).
