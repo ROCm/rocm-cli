@@ -788,7 +788,7 @@ pub(super) fn check_24_vllm_gpu_memory_fault(
             "rocm serve <model> --engine vllm --gpu-memory-utilization <fraction below 0.3>".to_owned(),
         ],
         fix_id: ID.to_owned(),
-        verify: "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3   # re-run and watch for a clean startup".to_owned(),
+        verify: "rocm serve <model> --engine vllm <case-appropriate options above>   # re-run and watch for a clean startup".to_owned(),
         notes: vec![
             "This lowers how much memory vLLM asks for; it does not repair the fault. If it still fails at a small value, or you need the larger cache, the fault is in the GPU runtime or driver stack underneath vLLM (on WSL2, ROCDXG and the host driver), so report it with the runtime version and the full log.".to_owned(),
             "This entry is keyword-matched from the error text alone; it does not look at this machine's GPU or memory, so pass the failure with --symptom and include the lines around it that name vLLM.".to_owned(),

@@ -1009,8 +1009,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
 
             // Built from the transaction's own decision, made under the launch lock,
             // so it names a default only for a server that has one.
-            let shared_memory_default_note =
-                report.shared_memory_default.map(shared_memory_default_note);
+            let default_note = report.shared_memory_default.map(shared_memory_default_note);
             let mut notes = collect_serve_notes(
                 cpu_only,
                 &gpu_selection,
@@ -1019,7 +1018,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 gpu_vram.as_deref(),
                 gpu_memory_utilization_note
                     .as_deref()
-                    .or(shared_memory_default_note.as_deref()),
+                    .or(default_note.as_deref()),
                 host_gpu_summary.as_ref(),
                 engine_serves_vllm,
             );

@@ -970,7 +970,10 @@ pub(super) fn wait_on_existing_service(
 /// for the readiness budget.
 ///
 /// The server is one an earlier invocation launched, so a death is handed to
-/// [`died_during_wait`] as `reused: true` and names no cause from its log.
+/// [`died_during_wait`] as `reused: true` and names no cause from its log, so the
+/// report's `shared_memory_default` is passed along for completeness but is not
+/// read on this path (`launch_ended_cause` returns early for a server that was
+/// already running).
 fn finish_wait_on_existing_service(
     paths: &AppPaths,
     mut report: ManagedLaunchReport,
@@ -985,7 +988,7 @@ fn finish_wait_on_existing_service(
         readiness,
         true,
         pid_alive,
-        None,
+        report.shared_memory_default,
     ) {
         return Err(error);
     }

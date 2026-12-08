@@ -1069,7 +1069,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         needs_sudo: false,
         needs_reboot: false,
         needs_relogin: false,
-        verify: "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3   # re-run and watch for a clean startup",
+        verify: "rocm serve <model> --engine vllm <case-appropriate options above>   # re-run and watch for a clean startup",
         verify_linux: None,
         notes: &[
             "This lowers how much memory vLLM asks for; it does not repair the fault. If it still fails at a small value, or you need the larger cache, the fault is in the GPU runtime or driver stack underneath vLLM (on WSL2, ROCDXG and the host driver), so report it with the runtime version and the full log.",

@@ -1419,7 +1419,9 @@ Feature: Model serving
   # mask. The host's gfx target is read from the KFD topology without the mask and
   # names the lowest-numbered node, so it names a part, not the GPU the server will
   # use. A second usable GPU leaves the two apart, and so does any
-  # `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask: one GPU after the mask is not
+  # `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask (production declines on either,
+  # `rocm_core::gpu_visibility_mask_in_effect`; these scenarios plant
+  # `HIP_VISIBLE_DEVICES`): one GPU after the mask is not
   # the one the target names (on an APU beside a discrete card, a mask that keeps
   # only the discrete card also leaves one), and honouring the mask would mean
   # re-applying it to the KFD nodes in HIP order. So each of these is left on

@@ -6069,12 +6069,7 @@ fn carve_out_as_rendered() -> String {
 
 #[given("a machine whose only GPU shares system memory, with the pool it may use readable")]
 async fn machine_with_a_readable_shared_pool(world: &mut E2eWorld) {
-    plant_single_gpu_with_memory(
-        world,
-        GFX1151_TARGET_VERSION,
-        Some(CARVE_OUT_BYTES),
-        Some(APERTURE_BYTES),
-    );
+    plant_the_shared_pool_apu(world);
 }
 
 #[given("a machine whose only GPU shares system memory, with the pool it may use unreadable")]

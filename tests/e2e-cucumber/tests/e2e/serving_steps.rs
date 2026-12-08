@@ -5978,7 +5978,9 @@ fn parse_service_id_from_output(output: &str) -> Option<String> {
 /// Guard against a binary built without `rocm/e2e-test-hooks`: without that
 /// feature `ROCM_E2E_SCRIPTED_ENGINE` does not exist, so serving falls through
 /// to the ordinary no-GPU pre-flight refusal instead of reaching the scripted
-/// engine — the same failure mode (and the same guard shape)
+/// engine. The scenarios armed by `ROCM_E2E_SIMULATE_OOM_LAUNCH` use the same
+/// check for the same refusal, with `rocm/e2e-oom-fault-injection` as the
+/// feature that hook needs — the same failure mode (and the same guard shape)
 /// `assert_lemonade_preparation_retry_is_bounded` already checks for.
 fn assert_scripted_hook_was_reached(output: &str) {
     assert!(

@@ -493,6 +493,9 @@ When the usable set cannot be read at all (a platform without the topology, or t
 topology unreadable) and no mask is set, it counts as one GPU and the default is
 applied.
 
+The default is also not added when the model's catalog recipe already sets
+`--gpu-memory-utilization`: the recipe's value is kept, as an explicit flag's is.
+
 ### Shared or busy GPUs
 
 Because the reservation is a fraction of **total** VRAM, it ignores memory

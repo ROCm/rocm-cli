@@ -2163,7 +2163,8 @@ Expected result:
   still carries the `note:` about the 0.3 reservation. The exemption that lets a
   server started *without* the default be reused as it is needs one started by a
   build that predates the default, so it has no manual step on a current build;
-  serve-79 and the `launch_recipe` unit tests cover it.
+  serve-79 and the unit tests in
+  [`launch_recipe.rs`](../apps/rocm/src/service_launch/launch_recipe.rs) cover it.
 - Still with that server running, run `rocm serve <small model> --engine vllm
   --gpu-memory-utilization 0.8`: it is refused over "different serve options",
   because the running server's recipe carries 0.3 and this request's carries 0.8.
