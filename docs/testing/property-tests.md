@@ -85,8 +85,10 @@ for any changed Rust file (the `*.rs` entry of `CROSS_CRATE_READS`, see
 `apps/rocm` alone still runs this check on the pull request, whether or not its
 seed moved with it. The same `*.rs` entry runs the other source-scan contracts
 in `xtask` for any Rust change; a change confined to non-Rust files of a crate
-that `xtask` does not depend on meets them only in the merge queue, which runs
-the whole workspace. To prove a moved seed is read,
+that `xtask` does not depend on meets them in the Linux `coverage` job, which
+runs every crate's tests but `e2e-cucumber`'s whenever the `changes` job's
+`rust` category matches (as any file inside a crate does), and in the merge
+queue, which runs the whole workspace. To prove a moved seed is read,
 append a deliberately unparsable line to it, run the test with `--nocapture`
 (`cargo test -p <crate> <test name> -- --nocapture`), look for proptest's
 `unparsable line, ignoring` warning naming that path, and remove the line.
