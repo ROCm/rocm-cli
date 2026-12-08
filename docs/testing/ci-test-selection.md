@@ -69,8 +69,9 @@ skill), `skills/rocm-doctor/` also selects `e2e-cucumber` (its `skill_reference`
 skill's catalog table; CI runs that test in the `test` job's `cargo nextest` over the selection
 and in the `windows-debug` job's `cargo test --workspace --all-targets`, whose steps run when the
 `heavy` category matches, as every `skills/` change does, while the hook's `test`
-step never tests `e2e-cucumber`, so in the hook this entry only adds the two clippy steps), and the
-e2e PowerShell fixture also selects `rocm-core` (its tests `include_str!` it), and the e2e
+step never tests `e2e-cucumber`, so in the hook this entry only adds the two clippy steps),
+`apps/rocm/Cargo.toml` also selects `xtask` (its `e2e-test-hooks` contract reads `rocm`'s feature
+list), the e2e PowerShell fixture also selects `rocm-core` (its tests `include_str!` it), and the e2e
 Lemonade install steps and serving steps also select `rocm-engine-lemonade` (its
 `alignment_record` tests `include_str!` them to check that the record's file name and the reinstall
 command they hard-code still match the engine's). The table is `CROSS_CRATE_READS` in
@@ -112,6 +113,43 @@ and on `main`, where the Linux `test` job is forced to `--workspace`.
 Known limits, unchanged by the narrowing: the steps check the working tree rather than the pushed
 commit; under prek 0.4.5 a push of several refs, a tag or a deletion runs no hooks; and `-p`
 builds can resolve Cargo features differently from `--workspace` ones.
+
+## The `e2e-test-hooks` steps
+
+The hooks and the `test` job's `cargo nextest run` build with the `e2e-test-hooks`
+feature off, so they never compile a hook seam's feature-on side or the tests
+behind it. The `clippy` job lints both sides, and the Windows clippy steps only
+the feature-off one:
+
+```bash
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --features rocm/e2e-test-hooks -- -D warnings
+```
+
+Two `test` job steps run a crate's whole suite with the feature on, each when the
+crate is in the selection or the selection is the whole workspace:
+
+```bash
+cargo nextest run --locked -p rocm-core --lib --features e2e-test-hooks
+cargo nextest run --locked -p rocm --features rocm/e2e-test-hooks
+```
+
+They do not build the tests gated on the feature being off, such as
+`a_build_without_the_hook_ignores_the_variable` in
+[hardware_root.rs](../../crates/rocm-core/src/hardware_root.rs); the feature-off
+runs above do. When a change touches code or tests behind the feature, run these
+commands by hand.
+
+`ci_lints_and_tests_every_crate_with_e2e_test_hooks_gated_tests` in
+[workflow_contract.rs](../../xtask/src/workflow_contract.rs) fails while a crate
+whose library, binary, proc-macro or build-script module tree has test code the
+feature changes has no such step with its exact `run:` and `if:` and no
+`continue-on-error`, while the `clippy` job lacks either command above, or while
+a crate with code behind the feature is missing from `rocm`'s `e2e-test-hooks`
+feature list. It does not read a crate's `tests/` directory. A pull request's
+`test` job runs it whenever a Rust file or `apps/rocm/Cargo.toml` changes;
+run it alone with
+`cargo test -p xtask ci_lints_and_tests_every_crate_with_e2e_test_hooks_gated_tests`.
 
 ## Pass stamps
 
