@@ -18,8 +18,8 @@
 //! "force": false}` in, `progress`, `complete` and `error` server-sent events
 //! out, an HTTP error status for a request it refuses before streaming. They
 //! are read from Lemonade's source at that tag: `Server::handle_install` and
-//! `download_progress_to_json` in `src/cpp/server/server.cpp` for the request and
-//! the events, and `LemonadeClient::install_backend` and `parse_sse_progress` in
+//! `Server::stream_download_operation` in `src/cpp/server/server.cpp` for the request
+//! and the events, and `LemonadeClient::install_backend` and `parse_sse_progress` in
 //! `src/cpp/cli/lemonade_client.cpp` for what the CLI sent and drew. A newer pin
 //! means reading that contract again: `the_install_request_body_is_pinned` holds
 //! the request side only against the literal written here, so it cannot notice a
@@ -41,10 +41,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest the stream may send nothing before the install is given up on.
 ///
-/// Lemonade sends an event whenever its downloader reports bytes and nothing
-/// while it unpacks a finished file, and nothing in this repository bounds how long
-/// that takes, so the limit is a chosen margin over an unpack and not a derived
-/// figure. It is what ends an install whose server accepted the request and then
+/// Lemonade sends an event as its downloader reports progress and nothing while it
+/// unpacks a finished file. On the ROCm wheel path the downloader is `pip`, which
+/// gives one event as it starts each wheel (`parse_pip_download_line` in
+/// `src/cpp/server/backends/backend_utils.cpp`) and none while a large wheel
+/// downloads. Nothing in this repository bounds how long either takes, so the limit
+/// is a chosen margin and not a derived figure. It is what ends an install whose server accepted the request and then
 /// stopped answering (a hung downloader, a stalled host): the connection stays open,
 /// so nothing else would end it, and `rocm serve` would wait for good. A `lemond`
 /// that exits closes the socket, which ends the stream without this limit.

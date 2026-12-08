@@ -205,6 +205,10 @@ pub struct E2eWorld {
     /// records a behavioral precondition here; the When step remains a plain user
     /// action and consumes the fixture without exposing its mechanism in Gherkin.
     pub command_env: Vec<(&'static str, std::ffi::OsString)>,
+    /// Variables the next `rocm` invocation is run without, though the runner has
+    /// them. Consumed by [`run_rocm_with_scenario_env`] like `command_env`, and
+    /// applied before it, so a scenario can remove a variable and then set it.
+    pub command_env_remove: Vec<&'static str>,
     /// The working directory for this scenario's next `rocm` invocation, for a
     /// scenario whose subject is what the CLI finds in the directory it is run
     /// from. Consumed by [`run_rocm_with_scenario_env`] like `command_env`; `None`
@@ -481,6 +485,7 @@ impl Default for E2eWorld {
             expect_xfail: false,
             listing_gpu_memory_kind: None,
             command_env: Vec::new(),
+            command_env_remove: Vec::new(),
             command_dir: None,
             route_statuses: Vec::new(),
             tui: None,
@@ -1378,6 +1383,9 @@ fn scenario_command(world: &mut E2eWorld, args: &[&str]) -> (std::process::Comma
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
     world.isolate_cmd(&mut cmd);
+    for key in std::mem::take(&mut world.command_env_remove) {
+        cmd.env_remove(key);
+    }
     for (key, value) in std::mem::take(&mut world.command_env) {
         cmd.env(key, value);
     }

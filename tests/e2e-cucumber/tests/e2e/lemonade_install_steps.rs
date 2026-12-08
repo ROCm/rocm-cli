@@ -17,8 +17,8 @@
 //! lane, and only the ROCm version the alignment targets comes from an
 //! `e2e-test-hooks` override.
 //!
-//! And the steps of lemonade-installs-14 to -20, what `rocm serve` shows while
-//! Lemonade's backend installs (ROCMAI-788). A stand-in `lemond`
+//! And the steps of lemonade-installs-14 to -20, what `rocm serve` shows and does
+//! while Lemonade's backend installs, and the key its request carries (ROCMAI-788). A stand-in `lemond`
 //! (`e2e_cucumber::fake_lemond_install`) plays a scripted event stream, and the
 //! same build's hooks send the install to it, shorten the notice period and the wait
 //! for a silent server, and end the process just after the install finishes.
@@ -1105,7 +1105,15 @@ const MIB: u64 = 1024 * 1024;
 
 /// Point the backend install at a stand-in Lemonade that plays `attempts`, one
 /// per install request.
+///
+/// The two variables the install takes its key from are removed, so what the
+/// runner's own environment holds neither decides which key the request carries
+/// nor refuses it; a scenario that wants a key sets it after this (removals are
+/// applied before `command_env`).
 fn script_backend_install(world: &mut E2eWorld, attempts: Vec<Vec<Step>>) {
+    world
+        .command_env_remove
+        .extend(["ROCM_SERVE_API_KEY_FILE", "LEMONADE_API_KEY"]);
     let fake = FakeLemond::start(attempts);
     world.command_env.push((
         "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT",

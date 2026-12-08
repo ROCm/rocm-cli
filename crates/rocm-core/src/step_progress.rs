@@ -26,6 +26,14 @@
 //!   period, naming the step, the bytes last seen if any, and how long it has
 //!   been running.
 //!
+//! A line is written with SIGPIPE ignored ([`crate::with_sigpipe_ignored`]), so a
+//! reader that went away does not end the step the line only reports on. That
+//! disposition is process-wide: for as long as a write lasts, and a reader that
+//! stops draining a full pipe makes it last as long as it stays stopped, another
+//! thread's write to a closed pipe returns an error (a `println!` panics) instead of
+//! ending the process quietly. The engine stdio client accepts the same window for
+//! its stderr forwarding (the module doc of `rocm-engine-protocol`'s `stdio_client`).
+//!
 //! What this module adds to a line is ASCII, so redirected output is never
 //! misdecoded; a file name is written as its source gave it. Dropping a
 //! [`StepProgress`] stops its thread before returning, so a finished step
@@ -726,17 +734,22 @@ mod tests {
             .env(ARM, "1")
             .output()
             .expect("re-exec the test arm in a child process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "the child was ended by the write to a closed pipe: {:?}",
+            "the child failed (signal {:?}; SIGPIPE is {}): {:?}\nstdout: {stdout}\nstderr: {stderr}",
+            std::os::unix::process::ExitStatusExt::signal(&output.status),
+            libc::SIGPIPE,
             output.status
         );
         // A filter that matches no test also exits 0, so a renamed test would
         // pass here without the child having run.
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "the child did not run the test arm: {}",
-            String::from_utf8_lossy(&output.stdout)
+            stdout.contains(
+                "test step_progress::tests::a_progress_line_for_a_reader_that_has_gone_does_not_end_the_process ... ok"
+            ),
+            "the child did not run the test arm:\n{stdout}"
         );
     }
 }

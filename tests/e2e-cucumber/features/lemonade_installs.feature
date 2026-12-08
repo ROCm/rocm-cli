@@ -21,8 +21,8 @@ Feature: Lemonade installs on disk
   # -12 need it for the nearly full drive again, which stops them before
   # anything is downloaded, lemonade-installs-13 needs it to report a nearly
   # full drive for a reinstall, and lemonade-installs-14 to -20, about the
-  # backend install's progress, need it to send the install to a stand-in
-  # server (see the comment above them).
+  # backend install (what it shows, how it ends and the key its request carries),
+  # need it to send the install to a stand-in server (see the comment above them).
   #
   # Room for Lemonade but not for its multi-gigabyte ROCm backend only warns, and
   # has no scenario because one would have to start the download:
