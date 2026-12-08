@@ -15,8 +15,9 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # This scenario and comfyui-02/-03 below are hermetic and Windows-portable
   # (no `@requires-os:linux`), but nothing in required CI ran them on Windows
   # until the `windows-release` job of the required `windows-build-and-test` lane
-  # started selecting their ids explicitly via `E2E_ALSO_RUN_IDS` (see
-  # `docs/testing.md`'s "Install lifecycle" section) — before that, Windows
+  # started selecting their ids explicitly via `E2E_ALSO_RUN_IDS` (see the
+  # comment on that job's `Acceptance install lifecycle` step in `ci.yml`, and
+  # tests/e2e-cucumber/README.md to run it locally) — before that, Windows
   # coverage depended entirely on the optional, self-hosted
   # `e2e-selfhosted.yml` lane.
   @id:comfyui-uv-install-failure-names-log
@@ -330,6 +331,12 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # tracks lifting that gate. Separately, if Windows is ever admitted, note the
   # `nvidia-*` check has no teeth there (PyPI's Windows torch wheels are CPU
   # builds).
+  #
+  # Never select it with `-n`/`--name` or the self-hosted dispatch's
+  # `name_filter`: either bypasses every gate above, so on WSL2, Windows or a
+  # host with no GPU it would still run the real install. Run it through the
+  # nightly opt-in (`E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e`) on a bare-metal
+  # Linux AMD GPU host.
   @id:comfyui-install-preserves-the-rocm-runtime @requires-gpu @nightly @requires-os:linux @requires-bare-metal
   Scenario: comfyui-14 - Installing ComfyUI does not replace the ROCm runtime with a CUDA one
     Given a machine with a managed ROCm runtime

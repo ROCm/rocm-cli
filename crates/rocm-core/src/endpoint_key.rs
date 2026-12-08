@@ -189,10 +189,13 @@ fn relaunch_command_for_platform(
 }
 
 fn shell_word_for(value: &str, windows: bool) -> String {
+    // Match `crate::quoting::posix_shell_quote`'s inert character set so
+    // PowerShell metacharacters such as `@` (splatting) or `,` are never left
+    // unquoted on either platform.
     let plain = !value.is_empty()
         && value
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._/:@=+,-".contains(c));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '='));
     if plain {
         value.to_owned()
     } else if windows {
@@ -879,5 +882,20 @@ mod tests {
             ps,
             "rocm serve 'C:\\o''neil\\m; rm -rf /' --host 0.0.0.0 --port 8123 --allow-public-bind --require-api-key --engine vllm"
         );
+        // `@` (PowerShell splatting) and `,` must be quoted on both platforms.
+        for special in ["@splat", "a,b", "a+b"] {
+            let ps_special =
+                relaunch_command_for_platform(special, "vllm", "127.0.0.1", 8000, false, true);
+            assert!(
+                ps_special.contains(&format!("'{special}'")),
+                "expected {special:?} to be quoted on PowerShell: {ps_special}"
+            );
+            let posix_special =
+                relaunch_command_for_platform(special, "vllm", "127.0.0.1", 8000, false, false);
+            assert!(
+                posix_special.contains(&format!("'{special}'")),
+                "expected {special:?} to be quoted on POSIX: {posix_special}"
+            );
+        }
     }
 }

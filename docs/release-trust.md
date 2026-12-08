@@ -174,7 +174,7 @@ install. The Windows scenarios additionally run a full signed install over a
 loopback HTTP download, proving `install.ps1` verifies with native .NET crypto.
 All of those checks happen before activation. Run the current host's set with
 `E2E_INCLUDE_LIFECYCLE=1 E2E_ONLY_LIFECYCLE=1 cargo xtask e2e` (see
-`docs/testing.md`).
+[`tests/e2e-cucumber/features/install_lifecycle.feature`](../tests/e2e-cucumber/features/install_lifecycle.feature)).
 
 ### Pull request builds
 
@@ -336,7 +336,9 @@ without a public key, or if the sidecar signature is missing or invalid, the
 metadata fetch fails and does not use unsigned data.
 
 Developer tests cover this path with generated local RSA keys and tampered
-payload rejection; see `docs/testing.md`.
+payload rejection:
+`metadata_signature_verification_accepts_generated_key_and_rejects_tamper` in
+[`apps/rocm/src/therock/fetch.rs`](../apps/rocm/src/therock/fetch.rs).
 
 ## Model Recipe Index Verification
 
@@ -357,7 +359,9 @@ of using the built-in registry for a configured-but-invalid external index.
 Without an external index, rocm-cli uses the built-in offline recipe registry.
 
 Developer tests cover signed-index loading with generated local RSA keys and
-tampered payload rejection; see `docs/testing.md`.
+tampered payload rejection:
+`model_recipe_index_signature_accepts_generated_key_and_rejects_tamper` in
+[`crates/rocm-core/src/model_catalog.rs`](../crates/rocm-core/src/model_catalog.rs).
 
 Signed recipe artifact records may also declare an optional `source_policy`
 object. Supported policy names are:

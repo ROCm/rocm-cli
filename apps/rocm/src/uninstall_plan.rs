@@ -736,10 +736,10 @@ pub(crate) fn build_uninstall_plan_with(
 /// the data directory.
 ///
 /// The stop-before-remove gate exists only for that case. A `--keep-binaries
-/// --keep-data` run removes the cache alone: the binaries and every service
-/// record survive, so `rocm services stop` still works and force-stopping live
-/// GPU servers (or hard-aborting a cache cleanup because one will not stop)
-/// would be pure collateral damage.
+/// --keep-data` run removes only config and cache: the binaries and every
+/// service record survive, so `rocm services stop` still works and
+/// force-stopping live GPU servers (or hard-aborting a config/cache cleanup
+/// because one will not stop) would be pure collateral damage.
 pub(crate) fn plan_removes_recovery_tooling(plan: &UninstallPlan, paths: &AppPaths) -> bool {
     let services_dir = paths.services_dir();
     // The running executable is not an action on Windows (it is deleted as the
