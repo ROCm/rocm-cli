@@ -323,6 +323,10 @@ impl TuiSession {
         // Removed before the overlays below, so a scenario that sets its own
         // filter still can.
         cmd.env_remove("RUST_LOG");
+        // As `isolate_cmd` does for piped runs.
+        for key in crate::AMBIENT_ENV_TO_CLEAR {
+            cmd.env_remove(key);
+        }
         for (key, value) in world.isolate_env().into_iter().chain(world.pty_env()) {
             cmd.env(key, value);
         }

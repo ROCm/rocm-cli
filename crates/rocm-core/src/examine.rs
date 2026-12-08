@@ -413,16 +413,33 @@ pub struct Examination {
     pub framework_rocm_version: String,
     pub framework_arch_list: Vec<String>,
     pub framework_notes: Vec<String>,
-    /// Which interpreter answered: `"managed-runtime"`, `"path"`, or `""` when
-    /// no framework was probed.
+    /// Which interpreter answered: `"managed-runtime"`, `"path"`,
+    /// `"python-flag"` (`rocm diagnose --python`), `"virtual-env"` (the
+    /// environment `VIRTUAL_ENV` names), or `""` when no framework was probed.
+    /// All but `"path"` and `""` are [`crate::InterpreterOrigin::framework_source`].
     ///
     /// The versions themselves carry no provenance — `hip=7.2.53211` reads the
     /// same whether it came from a managed runtime or an ambient pip wheel — and
     /// the distinction decides whether comparing it against the *system* ROCm
     /// means anything. A managed runtime ships its own ROCm and never loads the
-    /// system's, so for it the comparison is meaningless. See
-    /// `check_8_wheel_rocm_mismatch` in `diagnose/host.rs`.
+    /// system's, so for it the comparison is meaningless; nor does a torch
+    /// whose `framework_hip_library` sits in its Python packages. See
+    /// `framework_loads_system_rocm` in `diagnose/scoring.rs`.
     pub framework_source: String,
+    /// The HIP runtime library (`libamdhip64.so*`, or `amdhip64*.dll` on
+    /// Windows) the probed torch had loaded, as the interpreter's own process
+    /// reported it. Empty when torch loaded none, the probe could not tell, or
+    /// no torch was probed.
+    ///
+    /// Measured, not searched for: `hip_selected` emulates the loader for this
+    /// process, while this is the copy torch actually loaded, from wherever its
+    /// own wheel or environment put it.
+    #[serde(default)]
+    pub framework_hip_library: String,
+    /// Whether `torch_directml` is importable beside the probed torch: an app
+    /// that uses it runs its models through DirectML rather than ROCm.
+    #[serde(default)]
+    pub framework_directml: bool,
 
     // environment
     pub env: BTreeMap<String, String>,
@@ -518,6 +535,8 @@ impl Default for Examination {
             framework_arch_list: Vec::new(),
             framework_notes: Vec::new(),
             framework_source: String::new(),
+            framework_hip_library: String::new(),
+            framework_directml: false,
             env: BTreeMap::new(),
             in_container: false,
             container_kind: String::new(),
@@ -605,6 +624,23 @@ impl Examination {
         framework: FrameworkProbe,
         interpreter: Option<&FrameworkInterpreter>,
     ) -> Self {
+        Self::probe_with_interpreters(framework, interpreter, interpreter)
+    }
+
+    /// As [`Self::probe_with_interpreter`], with the framework probe run under
+    /// `framework_interpreter` -- a project environment `rocm diagnose` was
+    /// pointed at -- while
+    /// the library search still emulates a launch from `runtime`, the active
+    /// managed runtime. The two answer different questions: which torch the
+    /// user's environment holds, and which libraries a process this CLI
+    /// launches would load.
+    #[must_use]
+    pub fn probe_with_interpreters(
+        framework: FrameworkProbe,
+        runtime: Option<&FrameworkInterpreter>,
+        framework_interpreter: Option<&FrameworkInterpreter>,
+    ) -> Self {
+        let interpreter = framework_interpreter;
         let mut e = Self::default();
         probe_os(&mut e);
         if e.is_wsl {
@@ -631,7 +667,7 @@ impl Examination {
             // A wheel copy and a system copy collide on WSL2 exactly as they do
             // on bare metal, so skipping the search here would leave a WSL user
             // unable to see a conflict that is really there.
-            probe_comgr(&mut e, interpreter);
+            probe_comgr(&mut e, runtime);
             e.status = e.compute_status();
             return e;
         }
@@ -650,7 +686,7 @@ impl Examination {
             probe_env(&mut e);
             // After both: the search consults `LD_LIBRARY_PATH` (read by
             // `probe_env`) and the resolved ROCm install (`probe_rocm_install`).
-            probe_comgr(&mut e, interpreter);
+            probe_comgr(&mut e, runtime);
             probe_container(&mut e);
             probe_shared_memory(&mut e);
             probe_dmesg_amdgpu(&mut e);
@@ -841,6 +877,13 @@ mod tests {
             "framework_arch_list",
             "framework_notes",
             "framework_source",
+            // CLI additions beyond examine.py, added deliberately: which HIP
+            // runtime library torch actually loaded, and whether DirectML sits
+            // beside it. The version strings cannot tell a torch that loads its
+            // own HIP from one that loads the system's, nor a CPU torch that an
+            // app drives through DirectML from one that is simply CPU-only.
+            "framework_hip_library",
+            "framework_directml",
             "env",
             "in_container",
             "container_kind",

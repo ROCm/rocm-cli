@@ -925,7 +925,7 @@ mod tests {
         let mut e = wsl_base();
         e.framework = "pytorch".to_owned();
         e.framework_version = "2.6.0".to_owned();
-        e.framework_rocm_version = "6.4".to_owned();
+        e.framework_rocm_version = "hip=6.4.43482".to_owned();
         e.rocm_version = "6.4.1".to_owned();
         e.framework_arch_list = vec!["gfx1100".to_owned(), "gfx1151".to_owned()];
         e.rocm_path = "/opt/rocm".to_owned();

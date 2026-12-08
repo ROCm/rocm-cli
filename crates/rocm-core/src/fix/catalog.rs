@@ -418,7 +418,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-8-wheel-rocm",
         title: "Reinstall the framework against the system ROCm/HIP X.Y release",
-        rationale: "The framework's bundled HIP version doesn't match the system ROCm (Linux) or HIP SDK (Windows). libamdhip64.so.X / amdhip64_X.dll load failures are the usual signal.",
+        rationale: "The framework's HIP version doesn't match the system ROCm (Linux) or HIP SDK (Windows), or the framework has no ROCm build at all (a CPU-only, DirectML or CUDA torch). libamdhip64.so.X / amdhip64_X.dll load failures are the usual signal.",
         commands: &[
             "pip uninstall -y torch torchvision torchaudio",
             "# Linux: install the index for the ROCm X.Y release `rocm examine` reports:",
@@ -433,7 +433,9 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         needs_relogin: false,
         verify: "python -c \"import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available())\"",
         verify_linux: None,
-        notes: &[],
+        notes: &[
+            "Run `pip` and `python` as the interpreter of the environment the diagnosis read (`<interpreter> -m pip ...`): a bare `pip` changes whichever environment is on PATH. When `--python` or `VIRTUAL_ENV` pointed the diagnosis at an environment, `rocm diagnose --json` names its interpreter under python_environment.",
+        ],
         doc_url: Some(
             "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html",
         ),

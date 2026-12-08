@@ -3356,3 +3356,58 @@ when you quit the chat with `/quit` and the terminal returns to it.
 Inside the chat, `/provider <name>` switches the provider. Repeat with
 `rocm chat` (no flag): no note. Repeat with `rocm chat --provider anthropic
 --prompt "Hello"` or with input piped in: no note, and the flag is honored.
+
+## 25. Diagnosing A Project's Own Python Environment
+
+The automated scenarios (`diagnose-98` to `diagnose-100`) answer the torch
+probe with a stand-in interpreter, so a real torch is checked here, on a
+machine with an AMD GPU ROCm supports and no NVIDIA GPU. Make two environments
+outside any managed runtime.
+
+Linux:
+
+```bash
+python3 -m venv cpu-env
+cpu-env/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+python3 -m venv rocm-env
+rocm-env/bin/pip install torch --index-url https://download.pytorch.org/whl/rocm7.14
+```
+
+Windows (PowerShell), with the ROCm wheel from TheRock's Windows index for
+your HIP SDK release in place of the second install line:
+
+```powershell
+py -m venv cpu-env
+cpu-env\Scripts\python.exe -m pip install torch torch-directml
+py -m venv rocm-env
+rocm-env\Scripts\python.exe -m pip install torch --index-url <TheRock Windows index>
+```
+
+Run `rocm diagnose --python cpu-env --top 30`, then
+`rocm diagnose --python rocm-env --top 30`, then activate `cpu-env`
+(`source cpu-env/bin/activate`, or `cpu-env\Scripts\Activate.ps1`) and run
+`rocm diagnose --top 30` with no flag, on a machine with no managed runtime.
+
+Expected result:
+
+- Each report opens with `Python environment:` and the interpreter it read
+  (`from --python`, or `from VIRTUAL_ENV` for the activated run), then the
+  torch version and its build.
+- For `cpu-env`, the build is `a CPU-only build` (on Windows, `a CPU-only
+  build, with torch-directml beside it`), `HIP runtime library loaded` is
+  `none found`, and `fix-8-wheel-rocm` is listed with `torch <version> is a
+  CPU-only build` and a note to run `pip` as that environment's interpreter.
+- For `rocm-env`, the build is `a ROCm build (HIP <version>)` and
+  `HIP runtime library loaded` names the `libamdhip64.so` (`amdhip64_*.dll` on
+  Windows) torch loaded, inside `rocm-env`'s packages. `fix-8-wheel-rocm` is
+  not listed for it whatever the system's release: a torch that loads its own
+  HIP from its Python packages is not compared with the system's.
+- On a machine with a managed runtime (`rocm install sdk`), the activated run
+  instead reads the runtime's torch and prints a note on stderr naming
+  `rocm diagnose --python <cpu-env>`; running that command reads `cpu-env`.
+- Inside `rocm engines shell <engine>`, `rocm diagnose` prints no
+  `Python environment:` line: that environment is the CLI's own.
+- `rocm diagnose --python no-such-dir` prints `--python: no Python interpreter
+  at ...` and exits non-zero. With `VIRTUAL_ENV` set to a folder that holds no
+  interpreter, `rocm diagnose` prints a note on stderr and reads the usual
+  interpreter.

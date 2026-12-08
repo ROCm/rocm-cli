@@ -1759,6 +1759,7 @@ mod tests {
             // would for the same diagnosis with no engine line.
             let without_line = DiagnoseReport {
                 provenance: None,
+                python_environment: None,
                 ..named.clone()
             };
             assert_eq!(

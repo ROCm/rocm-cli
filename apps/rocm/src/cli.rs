@@ -183,6 +183,25 @@ pub(crate) enum Command {
         /// name only when more than one is installed.
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         distro: Option<String>,
+        /// Examine the PyTorch of this Python environment: an interpreter, or
+        /// a folder holding one, as `bin/python` (`Scripts\python.exe` on
+        /// Windows) or directly.
+        ///
+        /// Without it, the active managed runtime's interpreter is examined,
+        /// with a note naming this flag when an environment of your own is
+        /// activated (`VIRTUAL_ENV`); with no managed runtime, the activated
+        /// environment, which is then the `python` on `PATH`, or else the
+        /// `python` on `PATH`. Use it for an app that brings its own Python,
+        /// such as a ComfyUI install. The report then opens with the
+        /// interpreter it examined, its torch build and the HIP runtime library
+        /// that torch loaded, and the framework checks read that torch: one
+        /// built for another ROCm release than the system's, or a CPU-only,
+        /// DirectML or CUDA torch beside an AMD GPU whose target ROCm builds
+        /// for (and no NVIDIA GPU). Nothing in the environment is changed.
+        /// Not combinable with `--distro` or `--report`: a report records which
+        /// cause was established, not which environment it was read from.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["distro", "report"])]
+        python: Option<PathBuf>,
         /// Also answer whether a model would run on this machine, before
         /// downloading it.
         ///
@@ -1528,6 +1547,30 @@ mod tests {
         let mut argv = vec!["rocm", "diagnose"];
         argv.extend_from_slice(args);
         Cli::try_parse_from(argv)
+    }
+
+    // `--python` points the framework checks at a project environment on this
+    // machine; `--distro` examines another machine, where it could not apply,
+    // and `--report` describes the torch the engines load.
+    #[test]
+    fn diagnose_python_takes_a_path_and_refuses_distro() {
+        match parse_diagnose(&["--python", "venv/bin/python"]) {
+            Ok(Cli {
+                command: Some(Command::Diagnose { python, .. }),
+                ..
+            }) => assert_eq!(python, Some(PathBuf::from("venv/bin/python"))),
+            other => panic!("expected diagnose, got {other:?}"),
+        }
+        for other in [&["--distro", "Ubuntu"][..], &["--report"][..]] {
+            let mut args = vec!["--python", "venv"];
+            args.extend_from_slice(other);
+            let error = parse_diagnose(&args).expect_err("--python takes neither");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{other:?}"
+            );
+        }
     }
 
     // `--symptom-file` exists because a pasted error does not survive the shell

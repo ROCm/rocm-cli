@@ -4776,11 +4776,15 @@ async fn assert_hip_sdk_advice_follows_the_inspection(world: &mut E2eWorld) {
     // inspection the same way `check_13_hip_sdk_missing` reads it with no
     // symptom: a managed runtime's HIP build brings its own HIP runtime, and
     // Lemonade's bundled llama.cpp is not on PATH as a HIP build.
+    // `framework_loads_system_rocm` in rocm-core's `diagnose/scoring.rs` also
+    // excludes a torch whose loaded HIP library sits in a Python environment's
+    // packages, by the same `hip_library_is_in_python_packages`.
     let has_amd_gpu = field("has_amd_gpu").as_bool() == Some(true);
     let framework = text("framework");
     let ambient_hip_torch = framework == "pytorch"
         && text("framework_rocm_version").starts_with("hip=")
-        && text("framework_source") != "managed-runtime";
+        && text("framework_source") != "managed-runtime"
+        && !rocm_core::hip_library_is_in_python_packages(&text("framework_hip_library"));
     let hip_llama_cpp = framework == "llama-cpp" && text("framework_rocm_version") == "GGML_HIP=ON";
     let ambient_hip_torch = has_amd_gpu && ambient_hip_torch;
     let hip_llama_cpp = has_amd_gpu && hip_llama_cpp;
@@ -6911,4 +6915,156 @@ async fn assert_named_groups_exist(world: &mut E2eWorld) {
         "the remedy tells the user to join {unknown:?}, which the planted group database \
          ({known:?}) does not hold:\n  {command}"
     );
+}
+
+// ── A project's own Python environment (ROCMAI-915) ────────────────
+
+/// The folder of the project environment diagnose-98 to diagnose-100 use,
+/// under the isolated root.
+fn project_python_env(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("project-env")
+}
+
+#[given("a machine with an AMD GPU planted in its kernel topology")]
+async fn machine_with_a_planted_amd_gpu(world: &mut E2eWorld) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    // One GPU node in the kernel topology, gfx1100 (`gfx_target_version
+    // 110000`), so the examination sees an AMD GPU on every runner: the CPU
+    // torch is only a finding beside one.
+    let node = root.join("host-root/sys/class/kfd/kfd/topology/nodes/1");
+    std::fs::create_dir_all(&node).expect("failed to create planted KFD node");
+    std::fs::write(
+        node.join("properties"),
+        "cpu_cores_count 0\nsimd_count 96\ngfx_target_version 110000\n",
+    )
+    .expect("failed to write planted KFD node properties");
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", root.join("host-root").into()));
+    // An empty PCI bus ahead of any real one, so the runner's own cards stay
+    // out of the examination.
+    let bin = root.join("project-env-gpu-bin");
+    std::fs::create_dir_all(&bin).expect("failed to create the fake PATH dir");
+    rocm_core::fake_executable::write_fake_executable(&bin.join("lspci"), "#!/bin/sh\nexit 0\n")
+        .expect("failed to write the fake lspci");
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("PATH entries cannot hold a separator");
+    world.command_env.push(("PATH", path));
+}
+
+#[given("a project Python environment whose torch is a CPU-only build")]
+async fn project_env_with_a_cpu_only_torch(world: &mut E2eWorld) {
+    // A stand-in interpreter that answers the CLI's torch probe as a CPU-only
+    // wheel does: no HIP and no CUDA version, no HIP library loaded. It sits
+    // where a venv keeps its interpreter, so `--python` is given the folder.
+    let python = rocm_core::runtime_python_executable_in_env(&project_python_env(world));
+    std::fs::create_dir_all(python.parent().expect("a bin dir"))
+        .expect("failed to create the project environment");
+    rocm_core::fake_executable::write_fake_executable(
+        &python,
+        "#!/bin/sh\nprintf '%s' '{\"ok\":true,\"version\":\"2.9.0+cpu\",\"hip\":null,\"cuda\":null,\
+         \"is_available\":false,\"device_count\":0,\"arch_list\":[],\"directml\":false,\
+         \"hip_library\":null}'\n",
+    )
+    .expect("failed to write the project interpreter");
+}
+
+#[when("the user diagnoses this machine for that Python environment")]
+async fn user_diagnoses_project_python_env(world: &mut E2eWorld) {
+    let env = project_python_env(world).display().to_string();
+    // `--top 30` so the cause is read wherever the planted machine's other
+    // findings rank it.
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["diagnose", "--python", &env, "--top", "30"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[given("the user has activated that Python environment")]
+async fn user_activated_project_python_env(world: &mut E2eWorld) {
+    // What `source <env>/bin/activate` exports for the CLI to read.
+    let env = project_python_env(world).into_os_string();
+    world.command_env.push(("VIRTUAL_ENV", env));
+}
+
+#[when("the user diagnoses this machine for a Python environment that does not exist")]
+async fn user_diagnoses_missing_python_env(world: &mut E2eWorld) {
+    let missing = project_python_env(world).display().to_string();
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["diagnose", "--python", &missing]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the CLI refuses, naming the path where it found no Python interpreter")]
+async fn assert_missing_python_env_refused(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.as_ref().expect("no diagnose stderr");
+    assert_ne!(world.cli_rc, Some(0), "{stderr}");
+    let missing = project_python_env(world).display().to_string();
+    assert!(
+        stderr.contains("--python: no Python interpreter at") && stderr.contains(&missing),
+        "{stderr}"
+    );
+    // Nothing was diagnosed in its place.
+    let stdout = world.cli_output.as_ref().expect("no diagnose output");
+    assert!(stdout.trim().is_empty(), "{stdout}");
+}
+
+#[then(
+    regex = r"^the report opens with that environment's interpreter, named by (--python|VIRTUAL_ENV), and its CPU-only torch$"
+)]
+async fn assert_report_opens_with_the_project_env(world: &mut E2eWorld, named_by: String) {
+    let output = world.cli_output.as_ref().expect("no diagnose output");
+    assert_eq!(world.cli_rc, Some(0), "{output}\n{:?}", world.cli_stderr);
+    let python = rocm_core::runtime_python_executable_in_env(&project_python_env(world));
+    let expected = format!(
+        "Python environment: {} (from {named_by})\n  torch: 2.9.0+cpu -- a CPU-only build\n  \
+         HIP runtime library loaded: none found\n",
+        python.display()
+    );
+    assert!(output.starts_with(&expected), "{output}");
+}
+
+#[then(
+    regex = r"^the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter (--python named|VIRTUAL_ENV names)$"
+)]
+async fn assert_wheel_cause_names_the_cpu_torch(world: &mut E2eWorld, named_by: String) {
+    let output = world.cli_output.as_ref().expect("no diagnose output");
+    let block = cause_block(output, "fix-8-wheel-rocm");
+    assert!(
+        !block.is_empty(),
+        "no `fix-8-wheel-rocm` cause was reported:\n{output}"
+    );
+    let text = block.join("\n");
+    assert!(
+        text.contains(
+            "torch 2.9.0+cpu is a CPU-only build: it runs on the CPU and never uses this AMD GPU"
+        ),
+        "{text}"
+    );
+    let source = if named_by == "--python named" {
+        "the interpreter --python named"
+    } else {
+        "the environment VIRTUAL_ENV names"
+    };
+    assert!(
+        text.contains(source) && text.contains("<interpreter> -m pip"),
+        "{text}"
+    );
+    // Established on the examination alone: no symptom was given.
+    assert!(!block[0].contains("WEAK"), "{text}");
 }

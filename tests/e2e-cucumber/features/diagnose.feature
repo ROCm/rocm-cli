@@ -1524,3 +1524,41 @@ Feature: Diagnosing failures and listing fixes
     Given a user who pasted a GPU memory fault that does not name vLLM
     When the user asks the CLI to diagnose that symptom, naming vLLM as the engine it came from
     Then the CLI reports the vLLM GPU memory fault as an established cause
+
+  # ROCMAI-915: an app that brings its own Python (ComfyUI, for one) can run a
+  # CPU-only torch while the GPU sits idle, and `rocm diagnose` read only the
+  # managed runtime's interpreter or the `python` on PATH. `--python` points
+  # the framework checks at the app's environment. The environment's
+  # interpreter is a stand-in that answers the torch probe as a CPU-only wheel
+  # does, and the GPU is planted in the kernel topology, so no lane needs a
+  # torch or a GPU. Linux only: the stand-in is a shell script. The planted
+  # root has no `/dev/dxg`, so a WSL2 lane examines the planted machine too.
+  @id:diagnose-python-flag-reads-a-project-envs-cpu-only-torch @requires-os:linux
+  Scenario: diagnose-98 - Diagnosing a project's own Python environment reports its CPU-only torch and which interpreter was read
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build
+    When the user diagnoses this machine for that Python environment
+    Then the report opens with that environment's interpreter, named by --python, and its CPU-only torch
+    And the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter --python named
+
+  # The same environment, activated rather than named, on a machine with no
+  # managed runtime: `rocm diagnose` with no flag reads the environment
+  # `VIRTUAL_ENV` names, under that name. (With a managed runtime active it
+  # reads the runtime's torch and names `--python` instead; a unit test,
+  # `an_activated_environment_beside_a_managed_runtime_is_named_not_read`,
+  # holds that.)
+  @id:diagnose-virtual-env-reads-the-activated-environment @requires-os:linux
+  Scenario: diagnose-99 - Diagnosing from an activated Python environment reads that environment's torch
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the report opens with that environment's interpreter, named by VIRTUAL_ENV, and its CPU-only torch
+    And the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter VIRTUAL_ENV names
+
+  # A path that holds no interpreter is refused rather than replaced by another
+  # one: the user asked about that environment by name.
+  @id:diagnose-python-flag-refuses-a-path-with-no-interpreter
+  Scenario: diagnose-100 - Naming a Python environment that holds no interpreter is refused
+    When the user diagnoses this machine for a Python environment that does not exist
+    Then the CLI refuses, naming the path where it found no Python interpreter

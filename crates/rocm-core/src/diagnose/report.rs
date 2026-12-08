@@ -8,7 +8,7 @@
 //! has to say "I don't recognise this" sends the user to the same tracker for the
 //! same target. [`render_report_text`] renders a [`DiagnoseReport`] for people.
 
-use super::{DiagnoseReport, HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH, Route};
+use super::{DiagnoseReport, HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH, PythonEnvironment, Route};
 use crate::examine::Examination;
 
 /// Upstream tracker for a routing target.
@@ -128,6 +128,42 @@ fn escape_non_ascii(json: &str) -> String {
     out
 }
 
+/// The lines that open a report about a Python environment the user named:
+/// which interpreter was read, its torch build, and the HIP library it loaded.
+fn python_environment_lines(environment: &PythonEnvironment) -> String {
+    use std::fmt::Write as _;
+    let named_by = match crate::InterpreterOrigin::from_framework_source(&environment.source) {
+        Some(crate::InterpreterOrigin::VirtualEnv) => "VIRTUAL_ENV",
+        Some(crate::InterpreterOrigin::PythonFlag) => "--python",
+        _ => environment.source.as_str(),
+    };
+    let mut out = format!(
+        "Python environment: {} (from {named_by})\n",
+        environment.interpreter
+    );
+    if environment.torch_version.is_empty() {
+        out.push_str("  torch: not read (it did not import, or the interpreter did not answer)\n");
+        return out;
+    }
+    let build = if let Some(hip) = environment.torch_build.strip_prefix("hip=") {
+        format!("a ROCm build (HIP {hip})")
+    } else if let Some(cuda) = environment.torch_build.strip_prefix("cuda=") {
+        format!("a CUDA build (CUDA {cuda}), not a ROCm build")
+    } else if environment.directml {
+        "a CPU-only build, with torch-directml beside it".to_owned()
+    } else {
+        "a CPU-only build".to_owned()
+    };
+    let _ = writeln!(out, "  torch: {} -- {build}", environment.torch_version);
+    let library = if environment.hip_library.is_empty() {
+        "none found"
+    } else {
+        environment.hip_library.as_str()
+    };
+    let _ = writeln!(out, "  HIP runtime library loaded: {library}");
+    out
+}
+
 /// The line the text report opens with when `--engine` named an engine.
 ///
 /// Computed from `read_here`, which `diagnose_with_engine` takes from the
@@ -157,6 +193,10 @@ fn named_engine_line(report: &DiagnoseReport) -> Option<String> {
 pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
+    if let Some(environment) = &report.python_environment {
+        out.push_str(&python_environment_lines(environment));
+        out.push('\n');
+    }
     if let Some(line) = named_engine_line(report) {
         out.push_str(&line);
         out.push_str("\n\n");
@@ -348,6 +388,7 @@ mod tests {
             out_of_scope: None,
             model: None,
             provenance: None,
+            python_environment: None,
         };
         let out = render_report_text(&report, 5);
         assert!(
@@ -580,6 +621,7 @@ mod tests {
             out_of_scope: None,
             model: None,
             provenance: None,
+            python_environment: None,
         };
         let out = render_report_text(&report, 1);
         assert!(
@@ -606,5 +648,114 @@ mod tests {
         let e = linux_base();
         let report = diagnose(&e, "");
         assert_eq!(report.route_when_no_match.target, "rocm-core");
+    }
+
+    /// A diagnosis pointed at a project environment opens with what it read
+    /// there, so a user whose app brings its own Python sees which torch the
+    /// framework entries describe and which HIP library that torch loaded.
+    #[test]
+    fn a_report_on_a_named_environment_opens_with_its_torch_and_hip_library() {
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_version = "2.7.1+rocm6.4".to_owned();
+        e.framework_rocm_version = "hip=6.4.43482".to_owned();
+        e.framework_source = "python-flag".to_owned();
+        e.framework_hip_library = "/opt/rocm-6.4.0/lib/libamdhip64.so.6".to_owned();
+        let mut report = diagnose(&e, "");
+        report.python_environment = crate::diagnose::PythonEnvironment::from_examination(
+            &interpreter(
+                "/srv/comfy/venv/bin/python",
+                crate::InterpreterOrigin::PythonFlag,
+            ),
+            &e,
+        );
+        let out = render_report_text(&report, 5);
+        assert!(
+            out.starts_with(
+                "Python environment: /srv/comfy/venv/bin/python (from --python)\n  \
+                 torch: 2.7.1+rocm6.4 -- a ROCm build (HIP 6.4.43482)\n  \
+                 HIP runtime library loaded: /opt/rocm-6.4.0/lib/libamdhip64.so.6\n\n"
+            ),
+            "{out}"
+        );
+        let json = render_report_json(&report).unwrap();
+        assert!(json.contains("\"python_environment\""), "{json}");
+        assert!(json.contains("libamdhip64.so.6"), "{json}");
+    }
+
+    #[test]
+    fn the_environment_lines_say_what_kind_of_torch_it_is() {
+        let lines = |torch_version: &str, torch_build: &str, directml: bool| {
+            python_environment_lines(&PythonEnvironment {
+                interpreter: "/env/bin/python".to_owned(),
+                source: "virtual-env".to_owned(),
+                torch_version: torch_version.to_owned(),
+                torch_build: torch_build.to_owned(),
+                directml,
+                hip_library: String::new(),
+            })
+        };
+        assert_eq!(
+            lines("2.9.0+cpu", "", false),
+            "Python environment: /env/bin/python (from VIRTUAL_ENV)\n  \
+             torch: 2.9.0+cpu -- a CPU-only build\n  HIP runtime library loaded: none found\n"
+        );
+        assert!(
+            lines("2.4.1", "", true).contains("a CPU-only build, with torch-directml beside it")
+        );
+        assert!(lines("2.5.0+cu121", "cuda=12.1", false).contains("a CUDA build (CUDA 12.1)"));
+        assert_eq!(
+            lines("", "", false),
+            "Python environment: /env/bin/python (from VIRTUAL_ENV)\n  \
+             torch: not read (it did not import, or the interpreter did not answer)\n"
+        );
+    }
+
+    fn interpreter(python: &str, origin: crate::InterpreterOrigin) -> crate::FrameworkInterpreter {
+        crate::FrameworkInterpreter {
+            python: python.into(),
+            library_paths: Vec::new(),
+            origin,
+        }
+    }
+
+    /// Only a torch read from a project environment is described this way: a
+    /// report on the managed runtime or the `PATH` interpreter is unchanged,
+    /// in JSON too.
+    #[test]
+    fn no_environment_is_described_for_the_managed_runtime() {
+        let mut e = linux_base();
+        e.framework_source = "managed-runtime".to_owned();
+        let runtime = interpreter("/rt/bin/python", crate::InterpreterOrigin::ManagedRuntime);
+        assert_eq!(
+            crate::diagnose::PythonEnvironment::from_examination(&runtime, &e),
+            None
+        );
+        let json = render_report_json(&diagnose(&linux_base(), "")).unwrap();
+        assert!(!json.contains("python_environment"), "{json}");
+    }
+
+    /// A named environment with no torch to read is still reported, as itself;
+    /// an activated one the probe set aside for that reason is not, since the
+    /// report then describes another interpreter's torch.
+    #[test]
+    fn a_named_environment_without_torch_is_still_described() {
+        let e = linux_base();
+        let environment = crate::diagnose::PythonEnvironment::from_examination(
+            &interpreter("/env/bin/python", crate::InterpreterOrigin::PythonFlag),
+            &e,
+        )
+        .expect("a project environment");
+        assert_eq!(environment.source, "python-flag");
+        assert!(environment.torch_version.is_empty());
+        let mut fell_back = linux_base();
+        fell_back.framework_source = "managed-runtime".to_owned();
+        assert_eq!(
+            crate::diagnose::PythonEnvironment::from_examination(
+                &interpreter("/env/bin/python", crate::InterpreterOrigin::VirtualEnv),
+                &fell_back,
+            ),
+            None
+        );
     }
 }

@@ -634,6 +634,9 @@ impl E2eWorld {
     }
 
     pub fn isolate_cmd(&self, cmd: &mut std::process::Command) {
+        for key in AMBIENT_ENV_TO_CLEAR {
+            cmd.env_remove(key);
+        }
         for (key, value) in self.isolate_env() {
             cmd.env(key, value);
         }
@@ -1197,6 +1200,9 @@ pub fn run_rocm_bounded_in(
     let err_path = dir.path().join("stderr");
     let mut cmd = std::process::Command::new(&binary);
     cmd.args(args);
+    for key in AMBIENT_ENV_TO_CLEAR {
+        cmd.env_remove(key);
+    }
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -1335,6 +1341,18 @@ pub fn run_rocm_with_env(
 ) -> (String, String, i32) {
     run_rocm_with_env_and_unset(world, args, envs, &[])
 }
+
+/// Shell variables cleared from every command a scenario runs.
+///
+/// An activated Python environment changes what `rocm diagnose` reads, and a
+/// `rocm engines shell` exports the others beside it. A scenario that wants
+/// one sets it through `command_env`.
+pub const AMBIENT_ENV_TO_CLEAR: [&str; 4] = [
+    "VIRTUAL_ENV",
+    "ROCM_CLI_ENV_ID",
+    "ROCM_CLI_PYTHON",
+    "ROCM_CLI_ENGINE_ENVS_ROOT",
+];
 
 /// Like [`run_rocm_with_env`], but first removes each of `unset` from the env.
 ///

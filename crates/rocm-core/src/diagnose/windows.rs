@@ -7,7 +7,8 @@
 
 use super::scoring::{
     KEYWORDS_HIP_SDK_MISSING, KEYWORDS_MSVC_REDIST, KEYWORDS_MSVC_REDIST_OUTDATED, finalize,
-    keyword_score, keyword_score_collapsing_overlaps, symptom_matches, zero,
+    framework_loads_system_rocm, keyword_score, keyword_score_collapsing_overlaps, symptom_matches,
+    zero,
 };
 use super::{Diagnosis, Fix};
 use crate::examine::Examination;
@@ -85,7 +86,7 @@ pub(super) fn check_13_hip_sdk_missing(e: &Examination, symptom: &str) -> Diagno
     let pytorch_is_ambient_hip_build = e.has_amd_gpu
         && e.framework == "pytorch"
         && e.framework_rocm_version.starts_with("hip=")
-        && e.framework_source != "managed-runtime";
+        && framework_loads_system_rocm(e);
     let llama_cpp_is_hip_build =
         e.has_amd_gpu && e.framework == "llama-cpp" && e.framework_rocm_version == "GGML_HIP=ON";
     let symptom_names_hip_loading = kw_score > 0;
@@ -378,6 +379,19 @@ mod tests {
             ambient.score, 60,
             "the ambient build needs both the base SDK-missing evidence (35) and \
              the HIP-build clause (25): {ambient:?}"
+        );
+
+        // A TheRock torch pip-installed into a project environment loads its
+        // own HIP the same way, which the library it loaded shows.
+        let own_hip = Examination {
+            framework_hip_library:
+                "C:\\app\\venv\\Lib\\site-packages\\_rocm_sdk_core\\bin\\amdhip64_7.dll".to_owned(),
+            ..windows("python-flag")
+        };
+        assert_eq!(
+            check_13_hip_sdk_missing(&own_hip, "").score,
+            0,
+            "{own_hip:?}"
         );
     }
 

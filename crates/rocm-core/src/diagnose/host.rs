@@ -9,10 +9,13 @@
 
 use super::scoring::{
     KEYWORDS_INVALID_ISA, KEYWORDS_LIB_MISMATCH, KEYWORDS_PAGE_FAULT, KEYWORDS_PATH_MISSING,
-    amd_gfx_targets, amd_gpu_count, finalize, keyword_score, symptom_matches, zero,
+    amd_gfx_targets, amd_gpu_count, finalize, framework_loads_system_rocm, keyword_score,
+    symptom_matches, zero,
 };
 use super::{Diagnosis, Fix};
+use crate::InterpreterOrigin;
 use crate::examine::Examination;
+use crate::gfx_target::normalize_therock_family;
 use regex::Regex;
 
 pub(super) fn check_1_arch_not_in_wheel(e: &Examination, symptom: &str) -> Diagnosis {
@@ -96,7 +99,23 @@ fn notes_1_arch(e: &Examination) -> Vec<String> {
                 .to_owned(),
         );
     }
+    notes.extend(project_env_notes(e));
     notes
+}
+
+/// The evidence may describe a project environment's torch (`--python` or
+/// `VIRTUAL_ENV`), which a bare `pip` or `python` in the commands and the
+/// verify line does not reach unless that environment is the one on `PATH`.
+/// Empty for any other source.
+fn project_env_notes(e: &Examination) -> Vec<String> {
+    let named_by = match InterpreterOrigin::from_framework_source(&e.framework_source) {
+        Some(InterpreterOrigin::PythonFlag) => "the interpreter --python named",
+        Some(InterpreterOrigin::VirtualEnv) => "the environment VIRTUAL_ENV names",
+        Some(InterpreterOrigin::ManagedRuntime) | None => return Vec::new(),
+    };
+    vec![format!(
+        "This torch was read from {named_by}. Run every `pip` and `python` line of this fix, its verify line included, as that interpreter (`<interpreter> -m pip ...`), or a bare `pip` can change a different environment and leave this unfixed."
+    )]
 }
 
 pub(super) fn check_2_hsa_override_unneeded(e: &Examination, symptom: &str) -> Diagnosis {
@@ -306,21 +325,58 @@ pub(super) fn check_8_wheel_rocm_mismatch(e: &Examination, symptom: &str) -> Dia
         &e.rocm_version
     };
 
-    let fw_release = release_line(fw_rocm);
+    // Only a ROCm build has a HIP release to compare: `release_line` would
+    // read a CUDA build's `cuda=12.1` as release 12.1.
+    let fw_release = fw_rocm.strip_prefix("hip=").and_then(release_line);
     let sys_release = release_line(sys_rocm);
-    // Only meaningful when the framework resolves its HIP from the system. A
-    // managed runtime's torch loads it from a sibling `_rocm_sdk_core` package
-    // inside the runtime, so its HIP release is free to differ from the system's
-    // on a completely healthy host — and "reinstall torch" would be wrong there.
-    let framework_uses_system_rocm = e.framework_source != "managed-runtime";
+    // Only meaningful when the framework resolves its HIP from the system: a
+    // torch that loads its own from its Python packages (`_rocm_sdk_core`, or a
+    // wheel's `torch/lib`) is free to differ from the system's on a completely
+    // healthy host, and "reinstall torch" would be wrong there.
     if let (Some(fw), Some(sys)) = (&fw_release, &sys_release)
         && fw != sys
-        && framework_uses_system_rocm
+        && framework_loads_system_rocm(e)
     {
         score += 50;
         let runtime = if windows { "HIP SDK" } else { "ROCm" };
         evidence.push(format!(
             "Framework links HIP {fw} but system {runtime} is {sys}"
+        ));
+    }
+    // A torch with no ROCm build at all, in a project environment the user
+    // pointed the diagnosis at: a CPU-only wheel (alone, or driven through
+    // DirectML) or a CUDA one. Replacing it with a ROCm build is the fix. Only
+    // for that environment: the user asked about its torch, where the `python`
+    // on PATH may hold a CPU torch for any reason. Only beside an AMD GPU whose
+    // detected gfx target has a TheRock build family (`normalize_therock_family`):
+    // an undetected or dropped target (gfx803, gfx90c) has no ROCm torch to
+    // install. And with no NVIDIA GPU that a CUDA or CPU torch may be meant for.
+    let project_env = InterpreterOrigin::from_framework_source(&e.framework_source)
+        .is_some_and(InterpreterOrigin::is_project_environment);
+    let rocm_target_detected = amd_gfx_targets(e)
+        .iter()
+        .any(|gfx| normalize_therock_family(gfx).is_some());
+    let no_rocm_build = e.framework == "pytorch"
+        && !fw_rocm.starts_with("hip=")
+        && project_env
+        && e.has_amd_gpu
+        && rocm_target_detected
+        && !e.has_nvidia_gpu;
+    if no_rocm_build {
+        score += 50;
+        let version = &e.framework_version;
+        evidence.push(if let Some(cuda) = fw_rocm.strip_prefix("cuda=") {
+            format!("torch {version} is a CUDA {cuda} build, not a ROCm build: it cannot use this AMD GPU")
+        } else if e.framework_directml {
+            format!("torch {version} is a CPU-only build with torch-directml beside it: it runs on DirectML, not ROCm")
+        } else {
+            format!("torch {version} is a CPU-only build: it runs on the CPU and never uses this AMD GPU")
+        });
+    }
+    if score > 0 && !e.framework_hip_library.is_empty() {
+        evidence.push(format!(
+            "torch loads the HIP runtime library {}",
+            e.framework_hip_library
         ));
     }
 
@@ -329,11 +385,16 @@ pub(super) fn check_8_wheel_rocm_mismatch(e: &Examination, symptom: &str) -> Dia
     evidence.extend(kw_ev);
 
     if score <= 0 {
-        return zero("fix-8-wheel-rocm", "Wheel/ROCm mismatch");
+        return zero("fix-8-wheel-rocm", FIX_8_TITLE);
     }
     let fix = if windows {
         Fix {
-            summary: "Reinstall the framework against the HIP SDK X.Y release you have installed (or install the HIP SDK X.Y release the wheel needs).".to_owned(),
+            summary: if no_rocm_build {
+                "Replace this torch with a ROCm build of torch: TheRock publishes Windows ROCm wheels, each for a HIP SDK X.Y release."
+            } else {
+                "Reinstall the framework from a wheel index for the HIP SDK X.Y release you have installed (or install the HIP SDK X.Y release the wheel needs)."
+            }
+            .to_owned(),
             commands: vec![
                 "pip uninstall -y torch torchvision torchaudio".to_owned(),
                 "# TheRock publishes Windows ROCm wheels per HIP SDK release:".to_owned(),
@@ -343,11 +404,17 @@ pub(super) fn check_8_wheel_rocm_mismatch(e: &Examination, symptom: &str) -> Dia
             ],
             fix_id: "fix-8-wheel-rocm".to_owned(),
             verify: "python -c \"import torch; print(torch.cuda.is_available(), torch.version.hip)\"".to_owned(),
+            notes: project_env_notes(e),
             ..Fix::default()
         }
     } else {
         Fix {
-            summary: "Reinstall the framework from the wheel index that matches the system ROCm X.Y release (or upgrade the system ROCm to match the wheel).".to_owned(),
+            summary: if no_rocm_build {
+                "Replace this torch with a ROCm build of torch, from the wheel index for the system ROCm X.Y release (or the newest index, if this host has no system ROCm)."
+            } else {
+                "Reinstall the framework from the wheel index that matches the system ROCm X.Y release (or upgrade the system ROCm to match the wheel)."
+            }
+            .to_owned(),
             commands: vec![
                 "pip uninstall -y torch torchvision torchaudio".to_owned(),
                 "# Install the index for the ROCm X.Y release `rocm examine` reports:".to_owned(),
@@ -359,17 +426,16 @@ pub(super) fn check_8_wheel_rocm_mismatch(e: &Examination, symptom: &str) -> Dia
             ],
             fix_id: "fix-8-wheel-rocm".to_owned(),
             verify: "python -c \"import torch; print(torch.cuda.is_available(), torch.version.hip)\"".to_owned(),
+            notes: project_env_notes(e),
             ..Fix::default()
         }
     };
-    finalize(
-        "fix-8-wheel-rocm",
-        "Framework wheel built for a different ROCm X.Y release than the system",
-        score,
-        evidence,
-        fix,
-    )
+    finalize("fix-8-wheel-rocm", FIX_8_TITLE, score, evidence, fix)
 }
+
+/// Covers both ways check_8 fires: a ROCm build for another release, and a
+/// torch with no ROCm build at all.
+const FIX_8_TITLE: &str = "Framework wheel not built for the system's ROCm X.Y release";
 
 /// Extract the `X.Y` release line from a version-ish string: `6.4` from
 /// `hip=6.4.43482` or `6.4.1`.
@@ -922,6 +988,7 @@ mod tests {
             out_of_scope: None,
             model: None,
             provenance: None,
+            python_environment: None,
         };
         let out = render_report_text(&report, 5);
         assert!(
@@ -1565,5 +1632,271 @@ mod tests {
         // The control: calling `python` on this PATH is what the reviewer saw.
         let (old_ok, _, old_err) = run_in_sh("python -c 'print(1)'", bin.path(), &[]);
         assert!(!old_ok && old_err.contains("python"), "{old_err}");
+    }
+
+    /// A machine with an AMD GPU whose torch was read from the project
+    /// environment `--python` named.
+    fn project_env_host(framework_rocm_version: &str) -> Examination {
+        Examination {
+            framework: "pytorch".to_owned(),
+            framework_version: "2.9.0+cpu".to_owned(),
+            framework_rocm_version: framework_rocm_version.to_owned(),
+            framework_source: "python-flag".to_owned(),
+            rocm_version: "7.14.60850".to_owned(),
+            has_amd_gpu: true,
+            gpus: vec![Gpu {
+                gfx_target: "gfx1100".to_owned(),
+                is_amd: true,
+                ..Gpu::default()
+            }],
+            ..linux_base()
+        }
+    }
+
+    /// The community reports behind this: an app such as ComfyUI runs its own
+    /// Python with a CPU-only torch, on a machine whose GPU then sits idle.
+    /// Nothing in the version comparison sees it, because a CPU build has no
+    /// HIP release to compare.
+    #[test]
+    fn a_cpu_only_torch_beside_an_amd_gpu_is_a_wheel_mismatch() {
+        let finding = check_8_wheel_rocm_mismatch(&project_env_host(""), "");
+        assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
+        assert_eq!(
+            finding.evidence,
+            vec![
+                "torch 2.9.0+cpu is a CPU-only build: it runs on the CPU and never uses this AMD GPU"
+                    .to_owned()
+            ]
+        );
+        // The reinstall lines run as whatever `pip` is on PATH, which is not
+        // the environment the user named; the note is what says so.
+        let notes = &finding.fix.as_ref().expect("a fix").notes;
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("the interpreter --python named")
+                    && n.contains("<interpreter> -m pip")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_directml_torch_is_named_as_directml() {
+        let host = Examination {
+            framework_directml: true,
+            ..project_env_host("")
+        };
+        let finding = check_8_wheel_rocm_mismatch(&host, "");
+        assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
+        assert!(
+            finding.evidence[0].contains("with torch-directml beside it: it runs on DirectML"),
+            "{:?}",
+            finding.evidence
+        );
+    }
+
+    /// A CUDA build has a version that looks like a release, and was once
+    /// compared as one: "Framework links HIP 12.1".
+    #[test]
+    fn a_cuda_torch_is_not_read_as_a_hip_release() {
+        let finding = check_8_wheel_rocm_mismatch(&project_env_host("cuda=12.1"), "");
+        assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
+        assert_eq!(
+            finding.evidence,
+            vec![
+                "torch 2.9.0+cpu is a CUDA 12.1 build, not a ROCm build: it cannot use this AMD GPU"
+                    .to_owned()
+            ]
+        );
+    }
+
+    /// A CPU or CUDA torch is reported only where the user asked about that
+    /// environment and ROCm is what it should be using: not for the `python`
+    /// on PATH or a managed runtime, not without an AMD GPU ROCm has a build
+    /// for, and not beside an NVIDIA GPU that torch may be meant for.
+    #[test]
+    fn a_cpu_only_torch_is_reported_only_for_a_named_environment_beside_a_rocm_gpu() {
+        let no_gpu = Examination {
+            has_amd_gpu: false,
+            ..project_env_host("")
+        };
+        assert_eq!(check_8_wheel_rocm_mismatch(&no_gpu, "").score, 0);
+        for source in ["managed-runtime", "path"] {
+            let other = Examination {
+                framework_source: source.to_owned(),
+                ..project_env_host("")
+            };
+            assert_eq!(check_8_wheel_rocm_mismatch(&other, "").score, 0, "{source}");
+        }
+        let nvidia = Examination {
+            has_nvidia_gpu: true,
+            ..project_env_host("cuda=12.1")
+        };
+        assert_eq!(check_8_wheel_rocm_mismatch(&nvidia, "").score, 0);
+        let only_unsupported = Examination {
+            gpus: vec![Gpu {
+                gfx_target: "gfx90c".to_owned(),
+                is_amd: true,
+                ..Gpu::default()
+            }],
+            ..project_env_host("")
+        };
+        assert_eq!(check_8_wheel_rocm_mismatch(&only_unsupported, "").score, 0);
+        let dropped = Examination {
+            gpus: vec![Gpu {
+                gfx_target: "gfx803".to_owned(),
+                is_amd: true,
+                ..Gpu::default()
+            }],
+            ..project_env_host("")
+        };
+        assert_eq!(check_8_wheel_rocm_mismatch(&dropped, "").score, 0);
+        // A GPU whose target was not detected is not taken as supported.
+        let undetected = Examination {
+            gpus: vec![Gpu {
+                is_amd: true,
+                ..Gpu::default()
+            }],
+            ..project_env_host("")
+        };
+        assert_eq!(check_8_wheel_rocm_mismatch(&undetected, "").score, 0);
+        // The control: the same CPU torch beside a GPU ROCm builds for.
+        assert!(
+            check_8_wheel_rocm_mismatch(&project_env_host(""), "").score >= MIN_SCORE_FOR_MATCH
+        );
+        // And a ROCm build on the same machine, at the system's release, is fine.
+        assert_eq!(
+            check_8_wheel_rocm_mismatch(&project_env_host("hip=7.14.60850"), "").score,
+            0
+        );
+    }
+
+    /// A project environment's torch built against a system ROCm 6.4 install
+    /// still on disk beside the ROCm 7.14 the system reports, as a
+    /// distribution's or a source-built torch links it: a second ROCm release
+    /// loaded under the user's app. The release check the `PATH` interpreter
+    /// gets runs on it, and the evidence names the library torch loaded.
+    #[test]
+    fn a_project_envs_torch_for_another_release_names_the_library_it_loads() {
+        let host = Examination {
+            framework_version: "2.7.1".to_owned(),
+            framework_hip_library: "/opt/rocm-6.4.0/lib/libamdhip64.so.6.4.43482".to_owned(),
+            framework_source: "virtual-env".to_owned(),
+            ..project_env_host("hip=6.4.43482")
+        };
+        let finding = check_8_wheel_rocm_mismatch(&host, "");
+        assert!(finding.score >= MIN_SCORE_FOR_MATCH, "{finding:?}");
+        assert_eq!(
+            finding.evidence,
+            vec![
+                "Framework links HIP 6.4 but system ROCm is 7.14".to_owned(),
+                "torch loads the HIP runtime library /opt/rocm-6.4.0/lib/libamdhip64.so.6.4.43482"
+                    .to_owned(),
+            ]
+        );
+        let notes = &finding.fix.as_ref().expect("a fix").notes;
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("the environment VIRTUAL_ENV names")),
+            "{notes:?}"
+        );
+    }
+
+    /// A TheRock torch pip-installed into a project environment loads HIP from
+    /// its own `_rocm_sdk_core` package, as a managed runtime's does, and a
+    /// PyTorch ROCm wheel from its own `torch/lib`: either way its release is
+    /// free to differ from the system's.
+    #[test]
+    fn a_torch_loading_its_own_hip_is_not_compared_with_the_system() {
+        for library in [
+            "/home/u/app/venv/lib/python3.12/site-packages/torch/lib/libamdhip64.so",
+            "/usr/lib/python3/dist-packages/torch/lib/libamdhip64.so",
+            "C:\\app\\python_embeded\\Lib\\site-packages\\torch\\lib\\amdhip64_7.dll",
+        ] {
+            let own = Examination {
+                framework_hip_library: library.to_owned(),
+                ..project_env_host("hip=7.13.60740")
+            };
+            assert_eq!(check_8_wheel_rocm_mismatch(&own, "").score, 0, "{library}");
+        }
+        let host = Examination {
+            framework_hip_library:
+                "/home/u/app/venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7"
+                    .to_owned(),
+            ..project_env_host("hip=7.13.60740")
+        };
+        assert_eq!(check_8_wheel_rocm_mismatch(&host, "").score, 0);
+        // The control: the same versions loading the system's HIP are compared.
+        let system = Examination {
+            framework_hip_library: "/opt/rocm/lib/libamdhip64.so.7".to_owned(),
+            ..host
+        };
+        assert!(check_8_wheel_rocm_mismatch(&system, "").score >= MIN_SCORE_FOR_MATCH);
+    }
+
+    /// `fix-1-arch`'s reinstall lines have the same blind spot as fix-8's: the
+    /// evidence can come from a project environment a bare `pip` does not
+    /// reach.
+    #[test]
+    fn the_arch_fix_says_which_interpreter_to_reinstall_with() {
+        assert!(
+            notes_1_arch(&project_env_host("hip=7.14.60850"))
+                .iter()
+                .any(|n| n.contains("the interpreter --python named")),
+        );
+        assert!(
+            !notes_1_arch(&Examination {
+                framework_source: "path".to_owned(),
+                ..project_env_host("hip=7.14.60850")
+            })
+            .iter()
+            .any(|n| n.contains("-m pip")),
+        );
+    }
+
+    /// A torch with no ROCm build is told to be replaced, never to match a
+    /// system ROCm or HIP SDK release the host may not have; a ROCm torch for
+    /// another release keeps the release advice.
+    #[test]
+    fn the_fix_summary_follows_which_case_fired() {
+        for os_family in ["linux", "windows"] {
+            let host = |framework_rocm_version: &str| Examination {
+                os_family: os_family.to_owned(),
+                hip_sdk_version: "7.14.60850".to_owned(),
+                ..project_env_host(framework_rocm_version)
+            };
+            let cpu = check_8_wheel_rocm_mismatch(&host(""), "");
+            let summary = &cpu.fix.as_ref().expect("a fix").summary;
+            assert!(
+                summary.starts_with("Replace this torch with a ROCm build of torch"),
+                "{os_family}: {summary}"
+            );
+            let release = check_8_wheel_rocm_mismatch(&host("hip=6.4.43482"), "");
+            let summary = &release.fix.as_ref().expect("a fix").summary;
+            assert!(
+                summary.starts_with("Reinstall the framework"),
+                "{os_family}: {summary}"
+            );
+        }
+    }
+
+    /// The rule that a torch carrying its own HIP is not compared applies to
+    /// the `python` on PATH as well: a PyTorch ROCm wheel there loads the copy
+    /// in its `torch/lib`, whatever release the system has.
+    #[test]
+    fn a_path_torch_carrying_its_own_hip_is_not_compared_either() {
+        let own = Examination {
+            framework_source: "path".to_owned(),
+            framework_hip_library:
+                "/home/u/.local/lib/python3.12/site-packages/torch/lib/libamdhip64.so".to_owned(),
+            ..hip_release_differs_from_system_rocm("path")
+        };
+        assert_eq!(check_8_wheel_rocm_mismatch(&own, "").score, 0);
+        let system = Examination {
+            framework_hip_library: "/opt/rocm-7.14.0/lib/libamdhip64.so.7".to_owned(),
+            ..own
+        };
+        assert!(check_8_wheel_rocm_mismatch(&system, "").score >= MIN_SCORE_FOR_MATCH);
     }
 }

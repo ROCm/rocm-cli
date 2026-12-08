@@ -672,7 +672,7 @@ shown.
 ### Diagnose and fix
 
 ```
-rocm diagnose [--symptom TEXT [--engine vllm] | --symptom-file PATH [--engine vllm]] [--top N] [--json] [--distro [NAME] | --report [--send]]
+rocm diagnose [--symptom TEXT [--engine vllm] | --symptom-file PATH [--engine vllm]] [--top N] [--json] [--python PATH | --distro [NAME] | --report [--send]]
 rocm diagnose --model <model> [--context-size N] [--kv-cache-type f16|q8_0|q4_0] [--json]
 rocm fix [<fix-id>] [--yes] [--dry-run] [--device-index N] [--json]
 ```
@@ -785,6 +785,25 @@ closing line names the first cause listed.
   plan, including a `winget install` line; it never runs the install.
 - `--top` caps how many matches are shown in the human-readable output
   (default 5). `--json` always emits the full, untruncated report.
+- `--python PATH` points the PyTorch checks at a Python environment of your
+  own, such as the one a ComfyUI install brings: pass its interpreter, or the
+  folder holding it (as `bin/python`, `Scripts\python.exe` on Windows, or
+  directly). Without it, the active managed runtime's interpreter is read, and
+  if an environment of your own is activated (`VIRTUAL_ENV`) a note on stderr
+  names the `--python` command for it. With no managed runtime, an activated
+  environment is read under its own name (it is then the `python` on `PATH`
+  anyway), and otherwise the `python` on `PATH`. An environment the CLI manages,
+  such as the one `rocm engines shell` activates, is never taken for yours. The
+  report then opens with the interpreter it read, that torch's build, and the
+  HIP runtime library torch loaded (`python_environment` in `--json`). `fix-8-wheel-rocm` reports a torch there built for another ROCm
+  release than the system's, as it does for the `python` on `PATH` (not one
+  that loads its own HIP from its Python packages), and also a CPU-only,
+  DirectML or CUDA torch beside an AMD GPU whose detected target ROCm builds
+  for, when no NVIDIA GPU is present. That second case needs the GPU to be
+  detected, which a diagnosis run inside WSL2 does not do. Its notes say to run the
+  reinstall with that environment's interpreter. Nothing in the environment is
+  changed. It cannot be combined with `--distro` or `--report`: a report records
+  which cause was established, not which environment it was read from.
 - `--distro` diagnoses a WSL distribution from the Windows host instead of
   this machine (nothing needs to be installed inside the distribution; name
   it only when more than one is installed). Inspecting remotely this way
