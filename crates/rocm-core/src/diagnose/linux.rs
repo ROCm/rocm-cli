@@ -6,6 +6,8 @@
 //! node access, the package repositories and the repo-native install, and the
 //! helpers that pick which package manager's commands to print.
 
+use crate::host_category::{ContainerDeviceGap, container_device_gaps};
+
 use super::scoring::{
     KEYWORDS_CONTAINER, KEYWORDS_DPKG_BROKEN, KEYWORDS_IOMMU_HANG, KEYWORDS_KFD_PERMISSION,
     KEYWORDS_MODULE_NOT_LOADED, KEYWORDS_REPO_BROKEN, amd_gpu_count, finalize, keyword_score, zero,
@@ -402,18 +404,24 @@ pub(super) fn check_10_container_devices(e: &Examination, symptom: &str) -> Diag
     // Mirror diagnose.py: a null kfd contributes 0 (the script reads
     // `kfd.get("exists") is False`, which is not True for a missing key). The
     // probe always populates kfd, so this only matters for hand-built exams.
-    if let Some(kfd) = &e.kfd {
-        if !kfd.exists {
-            score += 40;
-            evidence.push("/dev/kfd is not present in the container".to_owned());
-        } else if kfd.user_can_write == Some(false) {
-            score += 30;
-            evidence.push("/dev/kfd is present but not writable by the container user".to_owned());
+    // `container_device_gaps` is that rule, shared with the host category's
+    // "GPU not reachable from this container" test.
+    for gap in container_device_gaps(e.kfd.as_ref(), &e.render_devices) {
+        match gap {
+            ContainerDeviceGap::KfdMissing => {
+                score += 40;
+                evidence.push("/dev/kfd is not present in the container".to_owned());
+            }
+            ContainerDeviceGap::KfdNotWritable => {
+                score += 30;
+                evidence
+                    .push("/dev/kfd is present but not writable by the container user".to_owned());
+            }
+            ContainerDeviceGap::NoRenderDevices => {
+                score += 20;
+                evidence.push("no /dev/dri/renderD* visible in the container".to_owned());
+            }
         }
-    }
-    if e.render_devices.is_empty() {
-        score += 20;
-        evidence.push("no /dev/dri/renderD* visible in the container".to_owned());
     }
     let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_CONTAINER);
     score += kw_score;
