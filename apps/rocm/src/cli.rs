@@ -1284,6 +1284,86 @@ mod tests {
         }
     }
 
+    fn repo_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("apps/rocm sits two levels below the repo root")
+            .to_path_buf()
+    }
+
+    /// The command word and the description of each `rocm ...` row of the
+    /// README's Quick reference table. The bare launcher row (`rocm`) names no
+    /// command and is skipped.
+    fn quick_reference_rows(readme: &str) -> Vec<(String, String)> {
+        let (_, after) = readme
+            .split_once("\n## Quick reference\n")
+            .expect("README.md has a `## Quick reference` section");
+        let table = after.split_once("\n## ").map_or(after, |(table, _)| table);
+        table
+            .lines()
+            .filter_map(|line| {
+                let row = line.strip_prefix("| `rocm")?;
+                let (command, description) = row.split_once("` | ")?;
+                let name = command.split_whitespace().next()?;
+                Some((
+                    name.to_owned(),
+                    description.trim_end_matches(" |").to_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn readme_quick_reference_lists_every_visible_command_with_the_help_preview_marking() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let readme =
+            std::fs::read_to_string(repo_root().join("README.md")).expect("read README.md");
+        let rows = quick_reference_rows(&readme);
+
+        let root = Cli::command();
+        let visible: BTreeMap<String, bool> = root
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+            .map(|sub| {
+                let preview = sub
+                    .get_about()
+                    .is_some_and(|about| about.to_string().starts_with("[preview]"));
+                (sub.get_name().to_owned(), preview)
+            })
+            .collect();
+
+        let listed: BTreeSet<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        let missing: Vec<&str> = visible
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !listed.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "README.md's Quick reference must list every command `rocm --help` shows; missing: {missing:?}"
+        );
+        let unknown: Vec<&str> = listed
+            .iter()
+            .copied()
+            .filter(|name| !visible.contains_key(*name))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "README.md's Quick reference names commands `rocm --help` does not show: {unknown:?}"
+        );
+
+        for (name, description) in &rows {
+            let help_says_preview = visible[name.as_str()];
+            assert_eq!(
+                description.starts_with("[preview]"),
+                help_says_preview,
+                "the Quick reference row for `rocm {name}` must start with `[preview]` exactly when `rocm --help` marks the command [preview]: {description}"
+            );
+        }
+    }
+
     #[test]
     fn bench_load_rejects_zero_and_unbounded_numeric_arguments() {
         for args in [
