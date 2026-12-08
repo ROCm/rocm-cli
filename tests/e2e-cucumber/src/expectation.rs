@@ -26,7 +26,7 @@ const REQUIRES_ENGINE_PREFIX: &str = "requires-engine:";
 const REQUIRES_OS_PREFIX: &str = "requires-os:";
 const REQUIRES_DOCKER_TAG: &str = "requires-docker";
 const REQUIRES_GPU_TAG: &str = "requires-gpu";
-const REQUIRES_MULTI_GPU_TAG: &str = "requires-multi-gpu";
+const REQUIRES_REAL_GPU_TAG: &str = "requires-real-gpu";
 const REQUIRES_GFX_TARGET_TAG: &str = "requires-gfx-target";
 const REQUIRES_NO_GPU_TAG: &str = "requires-no-gpu";
 const REQUIRES_BARE_METAL_TAG: &str = "requires-bare-metal";
@@ -63,23 +63,100 @@ pub enum Expectation {
     Skip { reason: String },
 }
 
+/// Which hardware a run exercises — the `E2E_HARDWARE` switch.
+///
+/// `simulated` (the default) is the per-PR shape: a scenario that needs a GPU
+/// describes the host it wants itself, by planting a simulated one, and steps
+/// that would otherwise reach the runner's GPU (a real serve, a real SDK
+/// install) take their GPU-less path, so a GPU box runs what a GitHub-hosted
+/// runner runs. The hardware probes a simulated machine does not replace are
+/// listed under "Simulated and real GPU hardware" in
+/// `tests/e2e-cucumber/README.md`. Scenarios whose premise cannot be simulated
+/// — a model generating tokens on a device, a runtime really installed for it —
+/// are tagged `@requires-real-gpu` and only run when a lane on real hardware
+/// opts in with `E2E_HARDWARE=real`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HardwareMode {
+    #[default]
+    Simulated,
+    Real,
+}
+
+impl HardwareMode {
+    /// The environment variable a lane sets to choose the mode.
+    pub const ENV: &'static str = "E2E_HARDWARE";
+
+    /// Parse the variable's value; unset or empty means simulated.
+    ///
+    /// Anything else is an error rather than a fallback: a lane that misspells
+    /// `real` would otherwise skip every real-GPU scenario and still go green.
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("" | "simulated") => Ok(Self::Simulated),
+            Some("real") => Ok(Self::Real),
+            Some(other) => Err(format!(
+                "{}={other:?} is not a hardware mode; use `simulated` or `real`",
+                Self::ENV
+            )),
+        }
+    }
+
+    /// The mode this process runs in, read from [`HardwareMode::ENV`].
+    ///
+    /// # Panics
+    ///
+    /// On a value [`HardwareMode::parse`] rejects, including one that is not
+    /// valid Unicode: a lane must never fall back to a mode it did not ask for.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let value = std::env::var_os(Self::ENV).map(|value| {
+            value.into_string().unwrap_or_else(|raw| {
+                panic!(
+                    "{}={} is not a hardware mode; use `simulated` or `real`",
+                    Self::ENV,
+                    raw.display()
+                )
+            })
+        });
+        Self::parse(value.as_deref()).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Stable lowercase name, as accepted by [`HardwareMode::parse`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Simulated => "simulated",
+            Self::Real => "real",
+        }
+    }
+}
+
+/// Whether `a model is served in the background` is backed by the mock server
+/// rather than a real `rocm serve`.
+///
+/// It is in any run that is not on real hardware, and in a real one where
+/// [`HostCapability::backs_background_model_with_mock`] holds (no usable GPU,
+/// or the lane's engine not applicable). The step (`setup_background_model` in
+/// tests/e2e/serving_steps.rs) and
+/// [`Expectations::applicable_entries`] both ask this, so the xfail rows a
+/// mock-backed scenario exempts are exactly the ones whose engine never runs.
+#[must_use]
+pub const fn background_model_is_mock(cap: &HostCapability, hardware: HardwareMode) -> bool {
+    matches!(hardware, HardwareMode::Simulated) || cap.backs_background_model_with_mock()
+}
+
 /// Facts extracted from a scenario's tags.
 #[derive(Debug, Clone)]
 pub struct ScenarioDecl {
     pub id: Option<String>,
     pub requires_gpu: bool,
-    /// `@requires-multi-gpu`: the scenario's premise is a job that can reach MORE
-    /// THAN ONE AMD GPU, so a single-GPU host is not a weaker version of it — it
-    /// is a different situation in which the assertion does not hold. Skipped
-    /// wherever the probed device count is not known to exceed one.
-    ///
-    /// `@requires-gpu` cannot express this: it asks only whether *a* device is
-    /// usable, and Strix Halo answers yes with exactly one. The distinction is
-    /// load-bearing for the visibility-mask ordinal scenarios, where a mask token
-    /// that names a device the host does not have makes the product's ordinal
-    /// probe report "unknown" rather than a visible set, and `--gpu` validation
-    /// then takes its permissive fallback instead of refusing.
-    pub requires_multi_gpu: bool,
+    /// `@requires-real-gpu`: the scenario needs a physical AMD GPU, not a
+    /// simulated host — it serves a model on it, installs a runtime for it,
+    /// inspects the real machine, or checks the simulation against the real
+    /// kernel. Implies `@requires-gpu`, and additionally skips unless the
+    /// run opted into real hardware with `E2E_HARDWARE=real` (see
+    /// [`HardwareMode`]).
+    pub requires_real_gpu: bool,
     /// `@requires-gfx-target`: the scenario needs a detected chip name but does
     /// not access the GPU. This permits resolver dry-runs on WSL before GPU
     /// passthrough is ready without weakening `@requires-gpu` serve scenarios.
@@ -183,13 +260,23 @@ pub struct ScenarioDecl {
 }
 
 impl ScenarioDecl {
+    /// Whether the scenario needs a usable AMD GPU on this host:
+    /// `@requires-gpu`, or `@requires-real-gpu`, which implies it. `resolve`
+    /// asks this rather than reading `requires_gpu` alone, so a declaration
+    /// built by hand with only `requires_real_gpu` set still skips on a host
+    /// without a GPU instead of running there.
+    #[must_use]
+    pub const fn needs_gpu(&self) -> bool {
+        self.requires_gpu || self.requires_real_gpu
+    }
+
     /// Parse a scenario's declaration from its gherkin tags, accepting the
     /// leading `@` shape cucumber-rs supplies at runtime and bare unit fixtures.
     pub fn from_tags<S: AsRef<str>>(tags: &[S]) -> Self {
         let mut id = None;
         let mut requires_docker = false;
         let mut requires_gpu = false;
-        let mut requires_multi_gpu = false;
+        let mut requires_real_gpu = false;
         let mut requires_gfx_target = false;
         let mut requires_no_gpu = false;
         let mut requires_bare_metal = false;
@@ -220,8 +307,11 @@ impl ScenarioDecl {
                 requires_docker = true;
             } else if tag == REQUIRES_GPU_TAG {
                 requires_gpu = true;
-            } else if tag == REQUIRES_MULTI_GPU_TAG {
-                requires_multi_gpu = true;
+            } else if tag == REQUIRES_REAL_GPU_TAG {
+                // Implies `@requires-gpu`, so every gate that applies to a GPU
+                // scenario (usable device, startable engine) applies here too.
+                requires_gpu = true;
+                requires_real_gpu = true;
             } else if tag == REQUIRES_GFX_TARGET_TAG {
                 requires_gfx_target = true;
             } else if tag == REQUIRES_NO_GPU_TAG {
@@ -247,7 +337,7 @@ impl ScenarioDecl {
         Self {
             id,
             requires_gpu,
-            requires_multi_gpu,
+            requires_real_gpu,
             requires_gfx_target,
             requires_no_gpu,
             requires_bare_metal,
@@ -309,11 +399,28 @@ pub struct Condition {
     pub has_amd_gpu: Option<bool>,
     #[serde(default)]
     pub is_wsl: Option<bool>,
+    /// The run's [`HardwareMode`]. A scenario that reaches the runner's GPU only
+    /// in a `real` run — chat-06 and chat-07 serve a real model there and talk to
+    /// the mock server otherwise — can only hit a real-serve bug in that mode, so
+    /// its row says `hardware = "real"` and a simulated run on the same GPU box
+    /// expects it to pass.
+    #[serde(default)]
+    pub hardware: Option<HardwareMode>,
 }
 
 impl Condition {
     /// Does this condition hold for the given host + resolved engine?
-    fn matches(&self, cap: &HostCapability, effective_engine: &str) -> bool {
+    fn matches(
+        &self,
+        cap: &HostCapability,
+        effective_engine: &str,
+        hardware: HardwareMode,
+    ) -> bool {
+        if let Some(mode) = self.hardware
+            && mode != hardware
+        {
+            return false;
+        }
         if let Some(e) = &self.effective_engine
             && !e.eq_ignore_ascii_case(effective_engine)
         {
@@ -386,8 +493,13 @@ impl Expectations {
     /// manifests as a serve which never becomes ready should fail fast rather
     /// than burn the full cold-start window — so the harness applies this per
     /// scenario instead of the global default.
-    pub fn serve_timeout_for(&self, decl: &ScenarioDecl, cap: &HostCapability) -> Option<u64> {
-        self.applicable_entries(decl, cap)
+    pub fn serve_timeout_for(
+        &self,
+        decl: &ScenarioDecl,
+        cap: &HostCapability,
+        hardware: HardwareMode,
+    ) -> Option<u64> {
+        self.applicable_entries(decl, cap, hardware)
             .filter_map(|e| e.serve_timeout_secs)
             .min()
     }
@@ -401,9 +513,14 @@ impl Expectations {
     /// the hosts where it passes; the tag only lengthens an expected-pass serve.
     /// `None` for a scenario with no `@id:` tag or with neither, which keeps the
     /// step default.
-    pub fn serve_timeout_override(&self, decl: &ScenarioDecl, cap: &HostCapability) -> Option<u64> {
+    pub fn serve_timeout_override(
+        &self,
+        decl: &ScenarioDecl,
+        cap: &HostCapability,
+        hardware: HardwareMode,
+    ) -> Option<u64> {
         decl.id.as_deref()?;
-        self.serve_timeout_for(decl, cap)
+        self.serve_timeout_for(decl, cap, hardware)
             .or(decl.serve_timeout_secs)
     }
 
@@ -416,19 +533,25 @@ impl Expectations {
     /// re-deriving applicability. Steps use it to spend effort where it changes
     /// a result: a serve backing an expect-pass scenario is worth relaunching
     /// after a stall, one backing a known bug is not.
-    pub fn is_xfail(&self, decl: &ScenarioDecl, cap: &HostCapability) -> bool {
-        self.applicable_entries(decl, cap).next().is_some()
+    pub fn is_xfail(
+        &self,
+        decl: &ScenarioDecl,
+        cap: &HostCapability,
+        hardware: HardwareMode,
+    ) -> bool {
+        self.applicable_entries(decl, cap, hardware)
+            .next()
+            .is_some()
     }
 
     /// The xfail rows that apply to this scenario on this host, in file order:
-    /// the rows declared for its `@id:` whose condition matches `cap` and the
-    /// scenario's effective engine, minus the rows a mock-backed scenario
+    /// the rows declared for its `@id:` whose condition matches `cap`, the
+    /// scenario's effective engine and the run's hardware mode, minus the rows a mock-backed scenario
     /// exempts.
     ///
-    /// Where `HostCapability::backs_background_model_with_mock` holds, a
-    /// scenario that starts a model server without `requires-gpu` is served by
-    /// a mock instead of the real engine (see `setup_background_model` in
-    /// tests/e2e/serving_steps.rs), so a bug keyed on the real engine cannot
+    /// Where [`background_model_is_mock`] holds, a scenario that starts a model
+    /// server without `requires-gpu` is served by a mock instead of the real
+    /// engine (see `setup_background_model` in tests/e2e/serving_steps.rs), so a bug keyed on the real engine cannot
     /// manifest: the row would only turn into a stale XPASS. Only rows keyed on
     /// the engine (`effective_engine`) are dropped; a row on the host (`os`,
     /// `therock_family`, ...) still applies, and so does every row of a
@@ -444,17 +567,18 @@ impl Expectations {
         &'a self,
         decl: &'a ScenarioDecl,
         cap: &'a HostCapability,
+        hardware: HardwareMode,
     ) -> impl Iterator<Item = &'a XfailEntry> + 'a {
         let engine = decl.effective_engine(cap);
         let mock_backed = !decl.requires_gpu
             && decl.starts_a_model_server()
-            && cap.backs_background_model_with_mock();
+            && background_model_is_mock(cap, hardware);
         decl.id
             .as_deref()
             .into_iter()
             .flat_map(move |id| self.entries_for(id))
             .filter(move |e| !(mock_backed && e.when.effective_engine.is_some()))
-            .filter(move |e| e.when.matches(cap, engine))
+            .filter(move |e| e.when.matches(cap, engine, hardware))
     }
 }
 
@@ -568,22 +692,25 @@ pub struct PlatformManifest<'a> {
 /// - `merge_queue` — set only in the merge queue (via `E2E_MERGE_QUEUE`). Per-PR
 ///   runs leave it false so heavy `@merge-queue` serves stay off the PR path (a
 ///   cheaper per-engine canary covers them) and run once before the change lands.
+/// - `hardware` — [`HardwareMode::Real`] only on a lane running on a GPU host
+///   that opted in (via `E2E_HARDWARE=real`); otherwise `@requires-real-gpu`
+///   scenarios are skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Included {
     pub nightly: bool,
     pub lifecycle: bool,
     pub docker: bool,
     pub merge_queue: bool,
+    pub hardware: HardwareMode,
 }
 
 /// Resolve a scenario's expectation on this host.
 ///
 /// 1. Not-applicable → `Skip`: a `@nightly` scenario when nightly isn't included,
 ///    a `@merge-queue` scenario outside the merge queue, a `@requires-docker`
-///    scenario without a usable container runtime, a `@requires-gpu` scenario on
-///    a host with no AMD GPU, a `@requires-multi-gpu` scenario where the kernel
-///    exposes no more than one to this job, or the count could not be read, a
-///    `@requires-bare-metal` scenario on WSL2, a
+///    scenario without a usable container runtime, a `@requires-real-gpu`
+///    scenario outside `E2E_HARDWARE=real`, a `@requires-gpu` scenario on
+///    a host with no AMD GPU, a `@requires-bare-metal` scenario on WSL2, a
 ///    `@requires-os:<os>` scenario on a different OS, a
 ///    `@requires-case-sensitive-fs` scenario whose temp root folds letter case,
 ///    a scenario whose effective engine can't start, or a vLLM-serving scenario
@@ -606,6 +733,7 @@ pub fn resolve(
         lifecycle: include_lifecycle,
         docker: include_docker,
         merge_queue: include_merge_queue,
+        hardware,
     } = included;
     // (1) Applicability / skip.
     if decl.nightly && !include_nightly {
@@ -630,23 +758,17 @@ pub fn resolve(
                 .to_owned(),
         };
     }
-    if decl.requires_gpu && !cap.has_amd_gpu {
+    if decl.requires_real_gpu && hardware != HardwareMode::Real {
         return Expectation::Skip {
-            reason: "requires an AMD GPU; none detected on this host".to_owned(),
+            reason: format!(
+                "needs real GPU hardware; set {}=real on a GPU host to run",
+                HardwareMode::ENV
+            ),
         };
     }
-    if decl.requires_multi_gpu && cap.amd_gpu_count.is_none_or(|count| count <= 1) {
-        // An unknown count skips as well: the premise is "more than one device
-        // is exposed to this job", and a host that cannot be counted has not
-        // shown that.
-        // Running there is what turned a real multi-GPU assertion into a
-        // single-GPU failure in the first place.
-        let detected = cap.amd_gpu_count.map_or_else(
-            || "the count could not be probed".to_owned(),
-            |count| format!("{count} detected"),
-        );
+    if decl.needs_gpu() && !cap.has_amd_gpu {
         return Expectation::Skip {
-            reason: format!("requires more than one AMD GPU; {detected}"),
+            reason: "requires an AMD GPU; none detected on this host".to_owned(),
         };
     }
     if decl.requires_gfx_target && cap.gfx_target.is_none() {
@@ -703,7 +825,7 @@ pub fn resolve(
     // The pre-warm could not put the engine in the shared runtime for a reason
     // that is no failure of the lane (see `xtask e2e-prewarm`): the scenarios
     // that need it are not applicable here, not red.
-    if decl.requires_gpu
+    if decl.needs_gpu()
         && decl.starts_a_model_server()
         && engine.eq_ignore_ascii_case("vllm")
         && let Some(reason) = &cap.engine_not_applicable
@@ -715,7 +837,7 @@ pub fn resolve(
     // A scenario that pins or defaults to a real engine and would actually serve
     // needs that engine to be startable here. We treat any GPU scenario with a
     // resolved engine as engine-gated; non-GPU scenarios never gate on engine.
-    if decl.requires_gpu && !cap.engine_available(engine) {
+    if decl.needs_gpu() && !cap.engine_available(engine) {
         return Expectation::Skip {
             reason: format!(
                 "engine '{engine}' cannot start on this host ({})",
@@ -726,7 +848,7 @@ pub fn resolve(
 
     // (2) xfail override: the first row that applies, which is the one
     // `Expectations::is_xfail` and `serve_timeout_for` also see.
-    if let Some(entry) = matrix.applicable_entries(decl, cap).next() {
+    if let Some(entry) = matrix.applicable_entries(decl, cap, hardware).next() {
         return Expectation::ExpectXfail {
             bug: entry.bug.clone(),
             reason: entry.reason.clone(),
@@ -811,13 +933,6 @@ mod tests {
                 is_wsl: false,
                 gfx_target: Some("gfx942".into()),
                 has_amd_gpu: true,
-                // A job reaching all eight of an MI300X host's GPUs. This is
-                // not the (retired) self-hosted MI300X lane, whose job had seen one KFD GPU
-                // node (docs/ci-hardware-testing.md, "GPU visibility on the
-                // hardware pool"), so a test resolving `ExpectPass` for a
-                // `@requires-multi-gpu` scenario here does not mean that lane
-                // runs it.
-                amd_gpu_count: Some(8),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "vllm".into(),
                 platform_slug: "mi300x".into(),
@@ -833,7 +948,6 @@ mod tests {
                 is_wsl: false,
                 gfx_target: Some("gfx1151".into()),
                 has_amd_gpu: true,
-                amd_gpu_count: Some(1),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "lemonade".into(),
                 platform_slug: "strix-halo".into(),
@@ -854,7 +968,6 @@ mod tests {
                 is_wsl: false,
                 gfx_target: Some("gfx1100".into()),
                 has_amd_gpu: true,
-                amd_gpu_count: Some(1),
                 available_engines: vec!["lemonade".into(), "vllm".into(), "aim".into()],
                 effective_serve_engine: "lemonade".into(),
                 platform_slug: "gfx1100".into(),
@@ -870,7 +983,6 @@ mod tests {
                 is_wsl: false,
                 gfx_target: Some("gfx1151".into()),
                 has_amd_gpu: true,
-                amd_gpu_count: Some(1),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "lemonade".into(),
                 platform_slug: "strix-halo".into(),
@@ -885,18 +997,11 @@ mod tests {
             // `linux` and a GPU is usable, so nothing but `is_wsl` distinguishes
             // it from bare metal. That is precisely why `@requires-os:linux`
             // cannot stand in for `@requires-bare-metal`.
-            //
-            // The device COUNT is 0 on every WSL host: that platform reaches
-            // the GPU through `/dev/dxg`, exposing neither a KFD topology nor
-            // an amdgpu DRM card, and with no `/dev/kfd` the count probe reads
-            // that as an authoritative zero. So `@requires-multi-gpu` skips
-            // there whatever the hardware is.
             "wsl2" => HostCapability {
                 os_family: "linux".into(),
                 is_wsl: true,
                 gfx_target: Some("gfx1151".into()),
                 has_amd_gpu: true,
-                amd_gpu_count: Some(0),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "lemonade".into(),
                 platform_slug: "strix-halo-wsl".into(),
@@ -915,7 +1020,6 @@ mod tests {
                 is_wsl: true,
                 gfx_target: None,
                 has_amd_gpu: false,
-                amd_gpu_count: Some(0),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "lemonade".into(),
                 platform_slug: "wsl".into(),
@@ -933,7 +1037,6 @@ mod tests {
                 is_wsl: true,
                 gfx_target: Some("gfx1151".into()),
                 has_amd_gpu: false,
-                amd_gpu_count: Some(0),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "lemonade".into(),
                 platform_slug: "strix-halo-wsl".into(),
@@ -949,7 +1052,6 @@ mod tests {
                 is_wsl: false,
                 gfx_target: None,
                 has_amd_gpu: false,
-                amd_gpu_count: Some(0),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "lemonade".into(),
                 platform_slug: "mock".into(),
@@ -977,6 +1079,11 @@ mod tests {
     #[test]
     fn lemonade_linux_serve_scenarios_expect_pass_after_rocmai_898() {
         let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
+        // The lanes these scenarios serve on run on real hardware.
+        let real = Included {
+            hardware: HardwareMode::Real,
+            ..Included::default()
+        };
         // These tests count `wsl2` as the WSL2 guest with a usable GPU; pin
         // that, so the fixture cannot drift into another host unnoticed.
         let wsl2 = cap("wsl2");
@@ -1018,12 +1125,12 @@ mod tests {
             }
             for host in hosts {
                 assert_eq!(
-                    resolve(&scenario, &cap(host), &matrix, Included::default()),
+                    resolve(&scenario, &cap(host), &matrix, real),
                     Expectation::ExpectPass,
                     "{id} on {host}",
                 );
                 assert_eq!(
-                    matrix.serve_timeout_override(&scenario, &cap(host)),
+                    matrix.serve_timeout_override(&scenario, &cap(host), HardwareMode::Real),
                     None,
                     "{id} on {host} still gets a known-bug serve wait",
                 );
@@ -1033,13 +1140,18 @@ mod tests {
             // expected pass. For one that skips there, this checks only that
             // its tag still skips it; a row for it on that host would never be
             // consulted.
+            let gpu_tags: &[&str] = &["@requires-gpu", "@requires-real-gpu"];
             for (host, capability, skipped_by) in [
-                ("strix-windows", cap("strix-windows"), "@requires-os:linux"),
-                ("mock", cap("mock"), "@requires-gpu"),
-                ("linux mock", linux_mock.clone(), "@requires-gpu"),
+                (
+                    "strix-windows",
+                    cap("strix-windows"),
+                    &["@requires-os:linux"][..],
+                ),
+                ("mock", cap("mock"), gpu_tags),
+                ("linux mock", linux_mock.clone(), gpu_tags),
             ] {
-                let resolved = resolve(&scenario, &capability, &matrix, Included::default());
-                if tags.contains(&skipped_by) {
+                let resolved = resolve(&scenario, &capability, &matrix, real);
+                if skipped_by.iter().any(|tag| tags.contains(tag)) {
                     assert!(
                         matches!(resolved, Expectation::Skip { .. }),
                         "{id} on {host}: {resolved:?}",
@@ -1049,6 +1161,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// chat-06 serves a real model only in an `E2E_HARDWARE=real` run; in the
+    /// default simulated mode it talks to the mock server and passes on any
+    /// host. Its vLLM row must follow the mode, or a simulated run on a GPU box
+    /// reads that pass as a stale XPASS and fails the run.
+    #[test]
+    fn chat_rows_xfail_only_in_a_real_hardware_run() {
+        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
+        let real = Included {
+            hardware: HardwareMode::Real,
+            ..Included::default()
+        };
+        let (id, host) = ("chat-tool-definitions-accepted", "mi300x");
+        let scenario = decl(&[&format!("id:{id}")]);
+        assert!(
+            matches!(
+                resolve(&scenario, &cap(host), &matrix, real),
+                Expectation::ExpectXfail { .. }
+            ),
+            "{id} on {host} in a real run"
+        );
+        assert_eq!(
+            resolve(&scenario, &cap(host), &matrix, Included::default()),
+            Expectation::ExpectPass,
+            "{id} on {host} in a simulated run",
+        );
+        assert!(!matrix.is_xfail(&scenario, &cap(host), HardwareMode::Simulated));
+        assert_eq!(
+            matrix.serve_timeout_for(&scenario, &cap(host), HardwareMode::Simulated),
+            None,
+            "{id} on {host}: no fail-fast serve window for a serve that does not happen",
+        );
+        assert_eq!(
+            matrix.serve_timeout_override(&scenario, &cap(host), HardwareMode::Simulated),
+            None,
+            "{id} on {host}: the before hook's override follows the mode too",
+        );
+        assert_eq!(
+            matrix.serve_timeout_override(&scenario, &cap(host), HardwareMode::Real),
+            Some(90),
+            "{id} on {host} in a real run",
+        );
+        // The vLLM row also needs a usable GPU: a real run on a vLLM host
+        // without one never serves for real, so chat-06 passes there.
+        let vllm_without_gpu = HostCapability {
+            has_amd_gpu: false,
+            ..cap("mi300x")
+        };
+        assert_eq!(
+            resolve(&scenario, &vllm_without_gpu, &matrix, real),
+            Expectation::ExpectPass,
+            "chat-06 on a vLLM host with no usable GPU in a real run",
+        );
+    }
+
+    /// A row keyed only on the engine, with no `hardware` key, is still passed
+    /// over for a background-model scenario in a simulated run on a GPU host:
+    /// `setup_background_model` backs it with the mock there
+    /// ([`background_model_is_mock`]), so the real engine the row names never
+    /// runs. In a real run on the same host the row applies.
+    #[test]
+    fn an_engine_row_is_passed_over_where_a_simulated_run_mocks_the_background_model() {
+        let matrix = Expectations::parse(
+            r#"
+[["chat-end-to-end-local-model"]]
+when = { effective_engine = "vllm" }
+bug = "B"
+reason = "r"
+"#,
+        )
+        .unwrap();
+        let scenario = decl(&["id:chat-end-to-end-local-model"]);
+        let mi300x = cap("mi300x");
+        assert!(mi300x.has_amd_gpu && !mi300x.backs_background_model_with_mock());
+        assert!(!matrix.is_xfail(&scenario, &mi300x, HardwareMode::Simulated));
+        assert!(matrix.is_xfail(&scenario, &mi300x, HardwareMode::Real));
+    }
+
+    #[test]
+    fn a_condition_rejects_an_unknown_hardware_mode() {
+        let err = Expectations::parse(
+            r#"
+[["x"]]
+when = { hardware = "Real" }
+bug = "B"
+reason = "r"
+"#,
+        )
+        .unwrap_err();
+        // The message embeds the source line, so ask for serde's own words.
+        assert!(err.to_string().contains("unknown variant"), "{err}");
     }
 
     /// What is left of ROCMAI-898's rows, and the two re-attributed to
@@ -1067,6 +1271,7 @@ mod tests {
         let serving = include_str!("../features/model_serving.feature");
         let in_the_merge_queue = Included {
             merge_queue: true,
+            hardware: HardwareMode::Real,
             ..Included::default()
         };
         let rows = [
@@ -1093,7 +1298,7 @@ mod tests {
                     "{id} on {host}"
                 );
                 assert_eq!(
-                    matrix.serve_timeout_override(&scenario, &cap(host)),
+                    matrix.serve_timeout_override(&scenario, &cap(host), HardwareMode::Real),
                     wait,
                     "{id} on {host}",
                 );
@@ -1134,13 +1339,17 @@ reason = "Applies only when the scenario uses a real Lemonade GPU serve."
         )
         .unwrap();
         let linux_lemonade = cap("strix-ubuntu");
+        // A real-hardware run, so only the GPU and target guards decide.
+        let real = Included {
+            hardware: HardwareMode::Real,
+            ..Included::default()
+        };
         let hosts = [
             (
                 "linux, no GPU, no gfx target",
                 HostCapability {
                     gfx_target: None,
                     has_amd_gpu: false,
-                    amd_gpu_count: Some(0),
                     ..linux_lemonade.clone()
                 },
             ),
@@ -1148,7 +1357,6 @@ reason = "Applies only when the scenario uses a real Lemonade GPU serve."
                 "linux, gfx target reported but no usable GPU",
                 HostCapability {
                     has_amd_gpu: false,
-                    amd_gpu_count: Some(0),
                     ..linux_lemonade.clone()
                 },
             ),
@@ -1163,7 +1371,7 @@ reason = "Applies only when the scenario uses a real Lemonade GPU serve."
         let scenario = decl(&["id:chat-end-to-end-local-model"]);
         for (label, host) in &hosts {
             assert_eq!(
-                resolve(&scenario, host, &matrix, Included::default()),
+                resolve(&scenario, host, &matrix, real),
                 Expectation::ExpectPass,
                 "{label}",
             );
@@ -1273,7 +1481,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -1287,7 +1496,8 @@ serve_timeout_secs = 90
                     nightly: true,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -1303,7 +1513,8 @@ serve_timeout_secs = 90
                     nightly: true,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -1330,7 +1541,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -1344,7 +1556,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: true,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -1359,7 +1572,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: true,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -1462,8 +1676,11 @@ serve_timeout_secs = 90
             // sides of it: a host that lists aim runs the scenario exactly when
             // Docker is reachable, and one that does not list aim skips on the
             // engine, never on the nightly opt-in.
+            // Real hardware too: they serve on the device, and every lane
+            // that runs them sets E2E_HARDWARE=real.
             let opted_in = Included {
                 nightly: true,
+                hardware: HardwareMode::Real,
                 ..Included::default()
             };
             let mut with_aim = cap("strix-ubuntu");
@@ -1525,6 +1742,7 @@ serve_timeout_secs = 90
                     lifecycle: true,
                     merge_queue: true,
                     docker: false,
+                    hardware: HardwareMode::Simulated,
                 }
             ),
             Expectation::Skip { .. }
@@ -1551,7 +1769,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -1565,7 +1784,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: true
+                    merge_queue: true,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -1581,7 +1801,8 @@ serve_timeout_secs = 90
                     nightly: true,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -1596,7 +1817,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: true
+                    merge_queue: true,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -1631,7 +1853,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectXfail { .. }
@@ -1646,7 +1869,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -1661,7 +1885,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -1681,86 +1906,12 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
         ));
-    }
-
-    #[test]
-    fn multi_gpu_tag_parses_in_both_shapes() {
-        assert!(decl(&["id:x", "requires-multi-gpu"]).requires_multi_gpu);
-        assert!(decl(&["@id:x", "@requires-multi-gpu"]).requires_multi_gpu);
-        // Absent by default, and `@requires-gpu` does not imply it — otherwise
-        // every existing GPU scenario would silently stop running on Strix.
-        let gpu_only = decl(&["id:x", "requires-gpu"]);
-        assert!(!gpu_only.requires_multi_gpu);
-        assert!(gpu_only.requires_gpu);
-        // Nor the reverse: the tags are independent flags on the same scenario.
-        assert!(!decl(&["id:x", "requires-multi-gpu"]).requires_gpu);
-    }
-
-    /// Both directions of the gate. A scenario whose premise is a second device
-    /// must RUN where one exists and SKIP where it does not — a gate that only
-    /// ever skips would silently retire the assertion everywhere.
-    #[test]
-    fn requires_multi_gpu_runs_only_where_a_second_device_is_reachable() {
-        let m = Expectations::default();
-        let d = decl(&[
-            "id:serve-rocr-reindexed-gpu-index-rejected",
-            "requires-gpu",
-            "requires-multi-gpu",
-            "requires-os:linux",
-        ]);
-        // A job reaching eight devices holds the premise, so the scenario runs.
-        assert_eq!(
-            resolve(&d, &cap("mi300x"), &m, Included::default()),
-            Expectation::ExpectPass
-        );
-        // Exactly two is the boundary: the smallest count that holds the premise.
-        let two = HostCapability {
-            amd_gpu_count: Some(2),
-            ..cap("mi300x")
-        };
-        assert_eq!(
-            resolve(&d, &two, &m, Included::default()),
-            Expectation::ExpectPass
-        );
-        // Strix Halo has exactly one. `@requires-gpu` is satisfied there, which
-        // is why the scenario used to run and fail on its premise.
-        assert!(matches!(
-            resolve(&d, &cap("strix-ubuntu"), &m, Included::default()),
-            Expectation::Skip { .. }
-        ));
-        // No GPU at all skips too, on `@requires-gpu` before the count is read.
-        assert_eq!(
-            resolve(&d, &cap("mock"), &m, Included::default()),
-            Expectation::Skip {
-                reason: "requires an AMD GPU; none detected on this host".to_owned(),
-            }
-        );
-        // WSL passes `@requires-gpu` but exposes no KFD topology or amdgpu DRM
-        // card to count, so counts 0 and skips too: it has not SHOWN a second
-        // device. Its reason is not pinned: "0 detected" is the count the gate
-        // read, not a statement about the devices behind `/dev/dxg`.
-        assert!(matches!(
-            resolve(&d, &cap("wsl2"), &m, Included::default()),
-            Expectation::Skip { .. }
-        ));
-        // A host whose count could not be read (non-Linux, or a `/dev/kfd`
-        // whose topology and DRM class are both unreadable) skips as well,
-        // even on hardware that might have several devices.
-        let uncounted = HostCapability {
-            amd_gpu_count: None,
-            ..cap("mi300x")
-        };
-        assert_eq!(
-            resolve(&d, &uncounted, &m, Included::default()),
-            Expectation::Skip {
-                reason: "requires more than one AMD GPU; the count could not be probed".to_owned(),
-            }
-        );
     }
 
     /// The tag line of a scenario in a real `.feature` file, by `@id:` slug.
@@ -1781,68 +1932,83 @@ serve_timeout_secs = 90
             .collect()
     }
 
-    /// The gate is only worth anything if the scenario in the file actually
-    /// carries it, so resolve the REAL tag line rather than a hand-written copy:
-    /// dropping `@requires-multi-gpu` from the feature file has to fail a test,
-    /// not silently restore the single-GPU failure this was added to fix.
-    ///
-    /// The sibling `serve-19` is asserted in the same breath to stay UNGATED: its
-    /// `HIP_VISIBLE_DEVICES=0` mask names a device every GPU host has, so its
-    /// visible set resolves on one GPU and the refusal holds there. Gating it too
-    /// would retire live coverage on the Strix lanes for no reason.
-    #[test]
-    fn the_rocr_reindexed_scenario_is_gated_on_multi_gpu_and_its_sibling_is_not() {
-        let feature = include_str!("../features/model_serving.feature");
-        let m = Expectations::default();
-
-        let rocr = ScenarioDecl::from_tags(&feature_tags(
-            feature,
-            "serve-rocr-reindexed-gpu-index-rejected",
-        ));
-        assert!(rocr.requires_multi_gpu, "serve-20 must carry the gate");
-        assert!(matches!(
-            resolve(&rocr, &cap("strix-ubuntu"), &m, Included::default()),
-            Expectation::Skip { .. }
-        ));
-        assert_eq!(
-            resolve(&rocr, &cap("mi300x"), &m, Included::default()),
-            Expectation::ExpectPass
-        );
-
-        let masked =
-            ScenarioDecl::from_tags(&feature_tags(feature, "serve-masked-gpu-index-rejected"));
-        assert!(
-            !masked.requires_multi_gpu,
-            "serve-19 holds on a single GPU and must keep running there"
-        );
-        for host in ["strix-ubuntu", "mi300x"] {
-            assert_eq!(
-                resolve(&masked, &cap(host), &m, Included::default()),
-                Expectation::ExpectPass,
-                "{host} must still run serve-19"
-            );
-        }
+    /// The scenario body of a real `.feature` file, by `@id:` slug: the lines
+    /// after its tag line, up to the next tag line.
+    fn feature_body(feature_text: &'static str, id: &str) -> String {
+        let mut lines = feature_text.lines().map(str::trim);
+        lines
+            .by_ref()
+            .find(|line| {
+                line.starts_with('@')
+                    && line
+                        .split_whitespace()
+                        .any(|tag| tag == format!("@id:{id}").as_str())
+            })
+            .unwrap_or_else(|| panic!("no tag line for @id:{id}"));
+        // The scenario's own lines end where the next one's comment or tags
+        // begin, so its neighbour's commentary is never read as its steps.
+        lines
+            .take_while(|line| !line.starts_with('@') && !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
-    /// The single-GPU skip must name the count, not just repeat the `@requires-gpu`
-    /// reason: on Strix Halo a GPU *is* present, so "none detected" would send a
-    /// reader of the report looking for a missing device that is right there.
+    /// serve-19's single-GPU case: the same masked ordinal refused on a machine
+    /// with one GPU. Read from the real feature file, so a second GPU added to it
+    /// fails here instead of quietly turning it into a copy of serve-19.
     #[test]
-    fn multi_gpu_skip_reason_distinguishes_itself_from_the_no_gpu_one() {
+    fn the_single_gpu_masked_index_scenario_plants_one_gpu() {
+        let feature = include_str!("../features/model_serving.feature");
+        let id = "serve-masked-gpu-index-rejected-on-one-gpu";
+        let body = feature_body(feature, id);
+        assert!(
+            body.contains("Given a machine with an AMD Instinct GPU\n"),
+            "{id} must describe a one-GPU machine:\n{body}"
+        );
+        assert!(
+            body.contains("pinned to a GPU hidden by the visibility mask"),
+            "{id} must serve with serve-19's mask:\n{body}"
+        );
+    }
+
+    /// serve-20's premise is a host with MORE THAN ONE GPU: on one GPU its mask
+    /// names a device that is not there and the refusal stops following from the
+    /// mask (see the scenario's comment). It plants a simulated two-GPU machine,
+    /// so the premise holds on every Linux lane. Read from the REAL feature file,
+    /// so dropping the second simulated GPU fails here rather than quietly
+    /// reinstating that single-GPU failure. Its sibling serve-19 is held the same
+    /// way; serve-19's single-GPU case is serve-76, held to one GPU above.
+    #[test]
+    fn the_rocr_reindexed_scenarios_plant_their_own_second_gpu() {
+        let feature = include_str!("../features/model_serving.feature");
         let m = Expectations::default();
-        let d = decl(&["id:x", "requires-gpu", "requires-multi-gpu"]);
-        let Expectation::Skip { reason } =
-            resolve(&d, &cap("strix-ubuntu"), &m, Included::default())
-        else {
-            panic!("a single-GPU host must skip a multi-GPU scenario");
-        };
-        assert_eq!(reason, "requires more than one AMD GPU; 1 detected");
+        for id in [
+            "serve-rocr-reindexed-gpu-index-rejected",
+            "serve-masked-gpu-index-rejected",
+        ] {
+            assert!(
+                feature_body(feature, id).contains("Given a machine with two AMD Instinct GPUs"),
+                "{id} must describe a two-GPU machine"
+            );
+            let decl = ScenarioDecl::from_tags(&feature_tags(feature, id));
+            assert!(
+                !decl.requires_gpu,
+                "{id} brings its own GPUs, so it must not wait for a lane that has them"
+            );
+            for host in ["strix-ubuntu", "mi300x", "wsl2"] {
+                assert_eq!(
+                    resolve(&decl, &cap(host), &m, Included::default()),
+                    Expectation::ExpectPass,
+                    "{id} must run on {host}"
+                );
+            }
+        }
     }
 
     #[test]
     fn requires_no_gpu_runs_only_on_hosts_without_a_gpu() {
         let m = Expectations::default();
-        let d = decl(&["id:serve-no-gpu-fails-fast", "requires-no-gpu"]);
+        let d = decl(&["id:serve-no-gpu-fails-fast-on-this-host", "requires-no-gpu"]);
         // The mock host has no AMD GPU → the no-GPU premise applies → runs.
         assert_eq!(
             resolve(
@@ -1853,7 +2019,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -1868,7 +2035,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -1882,7 +2050,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -1903,7 +2072,8 @@ serve_timeout_secs = 90
                         nightly: false,
                         lifecycle: false,
                         docker: false,
-                        merge_queue: false
+                        merge_queue: false,
+                        ..Included::default()
                     }
                 ),
                 Expectation::Skip { .. }
@@ -1921,7 +2091,8 @@ serve_timeout_secs = 90
                         nightly: false,
                         lifecycle: false,
                         docker: false,
-                        merge_queue: false
+                        merge_queue: false,
+                        ..Included::default()
                     }
                 ),
                 Expectation::ExpectPass,
@@ -1932,12 +2103,14 @@ serve_timeout_secs = 90
 
     #[test]
     fn combining_requires_os_and_requires_bare_metal_narrows_to_native_linux() {
-        // diagnose-08's exact tag set. It needs a Linux host (the assertion reads
-        // back a shell rc file) that is ALSO not WSL (the only auto-applicable
-        // fix reaching the consent gate does not apply there). Neither tag says
-        // that alone, so the pair has to compose — and a `-n` filtered local run
-        // bypasses this resolution entirely, which makes it worth pinning here
-        // rather than trusting a hand-run of the suite.
+        // The tag set a premise like diagnose-08's needs on the real host: Linux
+        // (the assertion reads back a shell rc file) that is ALSO not WSL (the
+        // only auto-applicable fix reaching the consent gate does not apply
+        // there). diagnose-08 itself now plants a simulated bare-metal machine
+        // instead, but other diagnose, driver-install and examine scenarios still
+        // carry the pair. Neither tag says that alone, so the pair has to compose — and a
+        // `-n` filtered local run bypasses this resolution entirely, which makes
+        // it worth pinning here rather than trusting a hand-run of the suite.
         let m = Expectations::default();
         let d = decl(&[
             "id:diagnose-fix-requires-agreement-before-changing-anything",
@@ -1973,7 +2146,10 @@ serve_timeout_secs = 90
     #[test]
     fn requires_wsl_runs_only_on_wsl_hosts() {
         let m = Expectations::default();
-        let d = decl(&["id:examine-detects-wsl", "requires-wsl"]);
+        let d = decl(&[
+            "id:diagnose-real-wsl-never-reports-bare-metal-causes",
+            "requires-wsl",
+        ]);
         assert!(d.requires_wsl);
         for wsl in ["wsl", "wsl2"] {
             assert_eq!(
@@ -1985,7 +2161,8 @@ serve_timeout_secs = 90
                         nightly: false,
                         lifecycle: false,
                         docker: false,
-                        merge_queue: false
+                        merge_queue: false,
+                        ..Included::default()
                     }
                 ),
                 Expectation::ExpectPass
@@ -2001,7 +2178,8 @@ serve_timeout_secs = 90
                         nightly: false,
                         lifecycle: false,
                         docker: false,
-                        merge_queue: false
+                        merge_queue: false,
+                        ..Included::default()
                     }
                 ),
                 Expectation::Skip { .. }
@@ -2034,7 +2212,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    hardware: HardwareMode::Simulated,
                 }
             ),
             Expectation::Skip { .. }
@@ -2052,7 +2231,8 @@ serve_timeout_secs = 90
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    hardware: HardwareMode::Simulated,
                 }
             ),
             Expectation::ExpectPass
@@ -2257,7 +2437,8 @@ reason = "unrelated open bug"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -2288,7 +2469,8 @@ reason = "unrelated open bug"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -2314,7 +2496,8 @@ reason = "unrelated open bug"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -2329,7 +2512,8 @@ reason = "unrelated open bug"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -2353,7 +2537,8 @@ reason = "unrelated open bug"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -2367,7 +2552,8 @@ reason = "unrelated open bug"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -2381,7 +2567,8 @@ reason = "unrelated open bug"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::Skip { .. }
@@ -2401,6 +2588,7 @@ reason = "unrelated open bug"
             lifecycle: false,
             docker: false,
             merge_queue: false,
+            hardware: HardwareMode::Simulated,
         };
         let with_gpu = cap("strix-ubuntu");
         assert!(with_gpu.has_amd_gpu);
@@ -2431,7 +2619,8 @@ reason = "unrelated open bug"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -2445,7 +2634,8 @@ reason = "unrelated open bug"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -2474,7 +2664,8 @@ reason = "short-name not surfaced"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectXfail { .. }
@@ -2488,7 +2679,8 @@ reason = "short-name not surfaced"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectXfail { .. }
@@ -2521,7 +2713,8 @@ reason = "lemonade vulkan fallback"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectXfail { .. }
@@ -2536,7 +2729,8 @@ reason = "lemonade vulkan fallback"
                     nightly: false,
                     lifecycle: false,
                     docker: false,
-                    merge_queue: false
+                    merge_queue: false,
+                    ..Included::default()
                 }
             ),
             Expectation::ExpectPass
@@ -2559,7 +2753,8 @@ serve_timeout_secs = 90
         assert_eq!(
             m.serve_timeout_for(
                 &decl(&["id:serve-default-engine-inference"]),
-                &cap("mi300x")
+                &cap("mi300x"),
+                HardwareMode::Real
             ),
             Some(90)
         );
@@ -2568,13 +2763,14 @@ serve_timeout_secs = 90
         assert_eq!(
             m.serve_timeout_for(
                 &decl(&["id:serve-default-engine-inference"]),
-                &cap("strix-windows")
+                &cap("strix-windows"),
+                HardwareMode::Real
             ),
             None
         );
         // Unknown id → no override.
         assert_eq!(
-            m.serve_timeout_for(&decl(&["id:nope"]), &cap("mi300x")),
+            m.serve_timeout_for(&decl(&["id:nope"]), &cap("mi300x"), HardwareMode::Real),
             None
         );
     }
@@ -2591,13 +2787,13 @@ reason = "vLLM readiness gap"
         )
         .unwrap();
         let d = decl(&["id:serve-default-engine-inference"]);
-        assert!(m.is_xfail(&d, &cap("mi300x")));
+        assert!(m.is_xfail(&d, &cap("mi300x"), HardwareMode::Real));
         // A condition that doesn't match this host leaves the scenario expect-pass.
-        assert!(!m.is_xfail(&d, &cap("strix-windows")));
+        assert!(!m.is_xfail(&d, &cap("strix-windows"), HardwareMode::Real));
         // No entry at all → expect-pass.
-        assert!(!m.is_xfail(&decl(&["id:nope"]), &cap("mi300x")));
+        assert!(!m.is_xfail(&decl(&["id:nope"]), &cap("mi300x"), HardwareMode::Real));
         // No `@id:` tag, nothing to look up.
-        assert!(!m.is_xfail(&decl(&[]), &cap("mi300x")));
+        assert!(!m.is_xfail(&decl(&[]), &cap("mi300x"), HardwareMode::Real));
     }
 
     #[test]
@@ -2614,14 +2810,20 @@ flaky = true
         .unwrap();
 
         let d = decl(&["id:chat-end-to-end-local-model"]);
-        assert!(m.is_xfail(&d, &cap("strix-ubuntu")));
+        assert!(m.is_xfail(&d, &cap("strix-ubuntu"), HardwareMode::Real));
         // The condition itself, not the mock exemption `applicable_entries`
         // also applies on a host with no GPU: its `has_amd_gpu = true` key is
         // what fails to match here.
         let row = &m.entries_for("chat-end-to-end-local-model")[0];
-        assert!(row.when.matches(&cap("strix-ubuntu"), "lemonade"));
-        assert!(!row.when.matches(&cap("wsl-no-passthrough"), "lemonade"));
-        assert!(!m.is_xfail(&d, &cap("wsl-no-passthrough")));
+        assert!(
+            row.when
+                .matches(&cap("strix-ubuntu"), "lemonade", HardwareMode::Real)
+        );
+        assert!(
+            !row.when
+                .matches(&cap("wsl-no-passthrough"), "lemonade", HardwareMode::Real)
+        );
+        assert!(!m.is_xfail(&d, &cap("wsl-no-passthrough"), HardwareMode::Real));
     }
 
     /// EAI-7998's row (`examine --json` reporting `has_amd_gpu: false` on a WSL2
@@ -2635,7 +2837,11 @@ flaky = true
         let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
         for host in ["wsl-no-passthrough", "wsl"] {
             assert!(
-                !m.is_xfail(&decl(&["id:examine-both-forms-agree-on-gpu"]), &cap(host)),
+                !m.is_xfail(
+                    &decl(&["id:examine-both-forms-agree-on-gpu"]),
+                    &cap(host),
+                    HardwareMode::Real
+                ),
                 "examine-08 must run, not xfail, on the {host} host"
             );
         }
@@ -2653,7 +2859,8 @@ flaky = true
         let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
         assert!(!m.is_xfail(
             &decl(&["id:serve-hf-checkpoint-inference"]),
-            &cap("strix-windows")
+            &cap("strix-windows"),
+            HardwareMode::Real
         ));
     }
 
@@ -2673,13 +2880,22 @@ flaky = true
         ] {
             let tag = format!("id:{id}");
             let lemonade = decl(&[&tag, "requires-gpu", "requires-engine:lemonade"]);
-            assert!(m.is_xfail(&lemonade, &cap("strix-windows")), "{id}");
+            assert!(
+                m.is_xfail(&lemonade, &cap("strix-windows"), HardwareMode::Real),
+                "{id}"
+            );
             for linux in ["strix-ubuntu", "mi300x", "wsl2"] {
-                assert!(!m.is_xfail(&lemonade, &cap(linux)), "{id} on {linux}");
+                assert!(
+                    !m.is_xfail(&lemonade, &cap(linux), HardwareMode::Real),
+                    "{id} on {linux}"
+                );
             }
             // Same Windows host, other engine: the row is about lemonade.
             let vllm = decl(&[&tag, "requires-gpu", "requires-engine:vllm"]);
-            assert!(!m.is_xfail(&vllm, &cap("strix-windows")), "{id} vllm");
+            assert!(
+                !m.is_xfail(&vllm, &cap("strix-windows"), HardwareMode::Real),
+                "{id} vllm"
+            );
             let entries = m.entries_for(id);
             assert_eq!(entries.len(), 1, "{id}");
             assert!(!entries[0].flaky, "{id} is deterministic");
@@ -2697,11 +2913,11 @@ flaky = true
         );
         let decl = ScenarioDecl::from_tags(&tags);
         assert_eq!(
-            m.serve_timeout_override(&decl, &cap("strix-windows")),
+            m.serve_timeout_override(&decl, &cap("strix-windows"), HardwareMode::Real),
             Some(600)
         );
         assert_eq!(
-            m.serve_timeout_override(&decl, &cap("strix-ubuntu")),
+            m.serve_timeout_override(&decl, &cap("strix-ubuntu"), HardwareMode::Real),
             Some(2400)
         );
     }
@@ -2717,9 +2933,9 @@ flaky = true
         let tag = format!("id:{id}");
         let lemonade = decl(&[&tag, "requires-gpu", "requires-engine:lemonade"]);
         let vllm = decl(&[&tag, "requires-gpu", "requires-engine:vllm"]);
-        assert!(m.is_xfail(&lemonade, &cap("strix-ubuntu")));
-        assert!(!m.is_xfail(&lemonade, &cap("strix-windows")));
-        assert!(!m.is_xfail(&vllm, &cap("strix-ubuntu")));
+        assert!(m.is_xfail(&lemonade, &cap("strix-ubuntu"), HardwareMode::Real));
+        assert!(!m.is_xfail(&lemonade, &cap("strix-windows"), HardwareMode::Real));
+        assert!(!m.is_xfail(&vllm, &cap("strix-ubuntu"), HardwareMode::Real));
         let entries = m.entries_for(id);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].bug, "ROCMAI-1318");
@@ -2747,21 +2963,24 @@ flaky = true
             "serve-timeout:2400",
         ]);
         assert_eq!(
-            m.serve_timeout_override(&tagged, &cap("strix-ubuntu")),
+            m.serve_timeout_override(&tagged, &cap("strix-ubuntu"), HardwareMode::Real),
             Some(90)
         );
         // The engine pin decides which engine the row is matched against, so a
         // host whose default is vLLM (MI300X) still gets the lemonade row's wait.
-        assert_eq!(m.serve_timeout_override(&tagged, &cap("mi300x")), Some(90));
+        assert_eq!(
+            m.serve_timeout_override(&tagged, &cap("mi300x"), HardwareMode::Real),
+            Some(90)
+        );
         // Where no row matches the host, the tag is what lengthens the wait.
         assert_eq!(
-            m.serve_timeout_override(&tagged, &cap("strix-windows")),
+            m.serve_timeout_override(&tagged, &cap("strix-windows"), HardwareMode::Real),
             Some(2400)
         );
         // No `@id:` tag, nothing to look up: the step default stays.
         let anonymous = decl(&["requires-engine:lemonade"]);
         assert_eq!(
-            m.serve_timeout_override(&anonymous, &cap("strix-ubuntu")),
+            m.serve_timeout_override(&anonymous, &cap("strix-ubuntu"), HardwareMode::Real),
             None
         );
     }
@@ -3120,6 +3339,101 @@ flaky = true
         assert!(glob_match("gfx1151", "gfx1151"));
     }
 
+    #[test]
+    fn hardware_mode_defaults_to_simulated_and_rejects_typos() {
+        assert_eq!(HardwareMode::parse(None), Ok(HardwareMode::Simulated));
+        assert_eq!(HardwareMode::parse(Some("")), Ok(HardwareMode::Simulated));
+        assert_eq!(
+            HardwareMode::parse(Some("simulated")),
+            Ok(HardwareMode::Simulated)
+        );
+        assert_eq!(HardwareMode::parse(Some("real")), Ok(HardwareMode::Real));
+        // A misspelt `real` must not quietly fall back to simulated, which would
+        // skip every real-GPU scenario on that lane and still report green.
+        let err = HardwareMode::parse(Some("Real ")).unwrap_err();
+        assert!(err.contains("E2E_HARDWARE"), "{err}");
+        assert!(HardwareMode::parse(Some("gpu")).is_err());
+    }
+
+    #[test]
+    fn requires_real_gpu_implies_requires_gpu() {
+        let d = decl(&["@id:x", "@requires-real-gpu"]);
+        assert!(d.requires_real_gpu);
+        assert!(d.requires_gpu);
+        assert!(!decl(&["id:x", "requires-gpu"]).requires_real_gpu);
+    }
+
+    #[test]
+    fn requires_real_gpu_runs_only_on_real_hardware_with_a_gpu() {
+        let m = Expectations::default();
+        let d = decl(&["id:x", "requires-real-gpu"]);
+        let real = Included {
+            hardware: HardwareMode::Real,
+            ..Included::default()
+        };
+
+        // Simulated (the default) skips it even on a GPU host, naming the switch.
+        match resolve(&d, &cap("mi300x"), &m, Included::default()) {
+            Expectation::Skip { reason } => {
+                assert!(reason.contains("E2E_HARDWARE=real"), "{reason}");
+            }
+            other => panic!("expected skip, got {other:?}"),
+        }
+        // Real hardware with a GPU runs it.
+        assert_eq!(
+            resolve(&d, &cap("mi300x"), &m, real),
+            Expectation::ExpectPass
+        );
+        // Real mode does not conjure a GPU: the ordinary GPU gate still applies.
+        match resolve(&d, &cap("mock"), &m, real) {
+            Expectation::Skip { reason } => {
+                assert!(reason.contains("requires an AMD GPU"), "{reason}");
+            }
+            other => panic!("expected skip, got {other:?}"),
+        }
+    }
+
+    /// The GPU gate holds the implication itself, not only `from_tags`: a
+    /// declaration whose `requires_gpu` was left false still skips on a host
+    /// without a GPU, even with real hardware opted into.
+    #[test]
+    fn requires_real_gpu_alone_still_needs_a_gpu_on_the_host() {
+        let m = Expectations::default();
+        let mut d = decl(&["id:x", "requires-real-gpu"]);
+        d.requires_gpu = false;
+        let real = Included {
+            hardware: HardwareMode::Real,
+            ..Included::default()
+        };
+        match resolve(&d, &cap("mock"), &m, real) {
+            Expectation::Skip { reason } => {
+                assert!(reason.contains("requires an AMD GPU"), "{reason}");
+            }
+            other => panic!("expected skip, got {other:?}"),
+        }
+    }
+
+    /// The switch only gates `@requires-real-gpu`: an ordinary scenario, and a
+    /// `@requires-gpu` one, resolve the same in either mode.
+    #[test]
+    fn hardware_mode_leaves_other_scenarios_alone() {
+        let m = Expectations::default();
+        let real = Included {
+            hardware: HardwareMode::Real,
+            ..Included::default()
+        };
+        for tags in [&["id:plain"][..], &["id:gpu", "requires-gpu"][..]] {
+            let d = decl(tags);
+            for host in ["mock", "mi300x"] {
+                assert_eq!(
+                    resolve(&d, &cap(host), &m, Included::default()),
+                    resolve(&d, &cap(host), &m, real),
+                    "{tags:?} on {host}"
+                );
+            }
+        }
+    }
+
     /// The pre-warm recorded that vLLM cannot be installed into the runtime
     /// (the unpinned nightly SDK has no vLLM wheels yet): the scenarios that
     /// would serve with vLLM are not applicable, and nothing else changes.
@@ -3131,6 +3445,7 @@ flaky = true
             lifecycle: false,
             docker: false,
             merge_queue: false,
+            hardware: HardwareMode::Simulated,
         };
         let mut mi300x = cap("mi300x");
         let vllm_serve = decl(&["id:serve-default-engine-inference", "requires-gpu"]);
@@ -3203,6 +3518,7 @@ flaky = true
             lifecycle: false,
             docker: false,
             merge_queue: false,
+            hardware: HardwareMode::Simulated,
         };
         let mut mi300x = cap("mi300x");
         mi300x.engine_not_applicable = Some("vllm has no build for this SDK".to_owned());
@@ -3274,6 +3590,10 @@ serve_timeout_secs = 30
             lifecycle: false,
             docker: false,
             merge_queue: false,
+            // Real hardware, so the mock backs the background model only where
+            // the host itself calls for it; a simulated run always mocks it
+            // (`an_engine_row_is_passed_over_where_a_simulated_run_mocks_the_background_model`).
+            hardware: HardwareMode::Real,
         };
         let engine_keyed = decl(&["id:chat-tool-definitions-accepted"]);
         let host_keyed = decl(&["id:chat-host-keyed"]);
@@ -3291,13 +3611,13 @@ serve_timeout_secs = 30
         let is_xfail = |d: &ScenarioDecl, c: &HostCapability| {
             let resolved = matches!(resolve(d, c, &m, included), Expectation::ExpectXfail { .. });
             assert_eq!(
-                m.is_xfail(d, c),
+                m.is_xfail(d, c, included.hardware),
                 resolved,
                 "is_xfail vs resolve for {:?}",
                 d.id
             );
             assert_eq!(
-                m.serve_timeout_for(d, c),
+                m.serve_timeout_for(d, c, included.hardware),
                 resolved.then_some(30),
                 "serve_timeout_for vs resolve for {:?}",
                 d.id
@@ -3322,8 +3642,11 @@ serve_timeout_secs = 30
         );
         // The other two readers of the row agree: the steps give the scenario
         // the expect-pass retry budget and the full readiness window.
-        assert!(!m.is_xfail(&engine_keyed, &mi300x));
-        assert_eq!(m.serve_timeout_for(&engine_keyed, &mi300x), None);
+        assert!(!m.is_xfail(&engine_keyed, &mi300x, HardwareMode::Real));
+        assert_eq!(
+            m.serve_timeout_for(&engine_keyed, &mi300x, HardwareMode::Real),
+            None
+        );
         assert!(!is_xfail(&engine_keyed, &mi300x));
         // Not engine-keyed: `entry.when.effective_engine.is_some()`.
         assert!(is_xfail(&host_keyed, &mi300x));

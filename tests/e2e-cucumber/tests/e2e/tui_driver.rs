@@ -317,6 +317,9 @@ impl TuiSession {
         for (key, value) in std::env::vars_os() {
             cmd.env(key, value);
         }
+        for key in world.isolate_env_removals() {
+            cmd.env_remove(key);
+        }
         // Steps read the client log and count the info-level lines `rocm`
         // writes under its default filter, which a `RUST_LOG` in the shell
         // running the suite would replace (e.g. `warn` drops every such line).

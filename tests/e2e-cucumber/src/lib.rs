@@ -44,6 +44,7 @@ pub mod serve_log;
 pub mod serve_plan;
 pub mod shared_runtime;
 mod shell_quote;
+pub mod simulated_host;
 pub mod stand_in_stat;
 pub mod stand_in_uname;
 pub mod stray_process;

@@ -213,7 +213,7 @@ queue gate `e2e-gpu-queue` described earlier.
 The last column is the lane's declaration of whether it has a GPU. On a lane
 that declares `1`, the harness fails before any scenario runs if its capability
 probe finds no usable AMD GPU, and after the run if no `@requires-gpu` (or
-`@requires-multi-gpu`) scenario executed; on every lane it fails if the probe
+`@requires-real-gpu`) scenario executed; on every lane it fails if the probe
 could not read the binary under test or if no scenario executed at all. `nightly.yml`'s self-hosted lanes
 declare the same way (`0` only for `e2e-wsl-nightly`), as does every lane of
 [`run-e2e-lane.sh`](../scripts/run-e2e-lane.sh). `every_self_hosted_lane_declares_whether_it_has_a_gpu`
@@ -273,9 +273,13 @@ against mistakes, not evasion. The runner is registered to this repository
 alone, so no runner group reaches it. See
 [nightly-on-the-queue.md](nightly-on-the-queue.md).
 
-`e2e` is the blocking, GitHub-hosted mock job: `@requires-gpu` scenarios
+`e2e` is the blocking, GitHub-hosted mock job: `@requires-real-gpu` scenarios
 resolve to skip here, and known bugs resolve to xfail from
-`expectations.toml`. It is a required check and must stay green.
+`expectations.toml`. It is a required check and must stay green. It also runs
+every scenario that plants a simulated machine (a WSL2 distribution, a
+bare-metal host, several Instinct GPUs; see "Simulated and real GPU hardware" in the
+[e2e README](../tests/e2e-cucumber/README.md#simulated-and-real-gpu-hardware)), so those
+premises no longer need the lane whose hardware they describe.
 
 The self-hosted jobs (`e2e-gpu-strix-ubuntu`, `e2e-gpu-strix-windows`,
 and `e2e-wsl`) run on AMD GPU systems, so they
@@ -298,17 +302,19 @@ machine. The GPU preflight is advisory here precisely because GPU-on-WSL is
 what the lane is proving out. The lane declares `E2E_EXPECT_GPU=0` (forwarded
 into the guest through `WSLENV`), because its distro is deliberately left
 without the driver bridge (see "What the WSL distro needs"): the capability
-probe resolves `@requires-gpu` scenarios to not-applicable, the harness prints
+probe resolves `@requires-real-gpu` scenarios to not-applicable, the harness prints
 a note saying so rather than failing, and the rest of the suite still runs. If
 the probe finds a usable GPU anyway, the harness notes that the declaration is
 stale and runs the GPU scenarios. Scenarios the product deliberately routes around on WSL carry
 `@requires-bare-metal`;
-scenarios whose premise *is* a WSL host carry `@requires-wsl`.
+scenarios whose premise *is* the real WSL2 machine carry `@requires-wsl`; one
+that only needs the CLI to *see* WSL2 plants a simulated WSL machine instead and
+runs on every Linux lane.
 
-`rocm diagnose` is no longer one of the things routed around: it carries a WSL
-catalog of its own, which the `@requires-wsl` diagnose scenarios prove — that a
+`rocm diagnose` carries a WSL catalog of its own. Its WSL scenarios — that a
 WSL host is never given a bare-metal cause, and that a WSL remedy is explained
-rather than carried out.
+rather than carried out — run on a simulated WSL machine, so every Linux lane
+proves them, the mock lane included.
 
 ### What the WSL distro needs
 
@@ -320,12 +326,12 @@ anyway, because `rocm install driver` emits a hard `command -v sudo`
 precondition into its WSL plan even for a root caller.
 
 What the lane deliberately does *not* provision is ROCm's WSL driver bridge.
-Installing ROCDXG is `rocm install driver`'s own job, and the `@requires-wsl`
-driver scenarios assert on the plan that command produces — a lane that
-pre-installed it would hand those scenarios a host already in the state the
-command under test exists to reach. This is why
-the lane declares `E2E_EXPECT_GPU=0`; a lane that provisions the bridge
-declares `1` instead.
+Installing ROCDXG is `rocm install driver`'s own job. The driver-install
+scenarios assert on the plan that command produces for a simulated WSL
+machine, so they no longer read this distro, but a lane that pre-installed it
+would still put the real-WSL scenarios on a host already in the state that
+command exists to reach. This is why the lane declares `E2E_EXPECT_GPU=0`; a
+lane that provisions the bridge declares `1` instead.
 
 GPU coverage additionally needs ROCm's WSL passthrough to be complete —
 `/dev/dxg` and dxcore alone are not enough, `librocdxg.so` must be present and
@@ -491,12 +497,11 @@ the bus:
   `gpus[]`, and a partitioned Instinct shows
   several GPU nodes for one PCI address;
 - derive the expected number from the host at run time rather than
-  hard-coding it, and gate a premise of more than one GPU with
-  `@requires-multi-gpu`, which counts those same KFD GPU nodes. It falls
-  back to the amdgpu DRM cards where KFD lists no GPU node or `/dev/kfd`
-  exists but its topology cannot be read, a hedge rather than a description
-  of known hardware; on that fallback the count can describe the whole host
-  rather than this job.
+  hard-coding it. A scenario whose premise is more than one GPU does not wait
+  for a lane whose job reaches several: it plants a simulated machine with the
+  GPUs it needs (see "Simulated and real GPU hardware" in
+  [testing.md](testing.md)), so it runs on every Linux lane whatever the job
+  can reach.
 
 examine-17 (`@id:examine-lists-every-gpu-with-its-address-and-target` in
 [examine.feature](../tests/e2e-cucumber/features/examine.feature), step
@@ -864,7 +869,7 @@ queue lane is decided by `gfx942-gate.sh`, see above); on a
 The nightly report job applies the same check to every nightly lane.
 
 A lane the harness failed after its run (no scenario executed, or no GPU
-scenario, `@requires-gpu` or `@requires-multi-gpu`, on an `E2E_EXPECT_GPU=1`
+scenario, `@requires-gpu` or `@requires-real-gpu`, on an `E2E_EXPECT_GPU=1`
 lane) records the reason in its `platform.json`, and its row reads FAIL with the reason under "Needs
 attention: platforms" (step summary and HTML report alike), even when every
 scenario it resolved was a skip.

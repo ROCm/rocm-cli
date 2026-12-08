@@ -97,6 +97,14 @@ Run only the matching lifecycle set for the current host through the harness:
 E2E_INCLUDE_LIFECYCLE=1 E2E_ONLY_LIFECYCLE=1 cargo xtask e2e
 ```
 
+On a machine with an AMD GPU, a plain run still skips every
+`@requires-real-gpu` scenario: the default hardware mode is `simulated`. Opt in
+to the real-hardware scenarios the way the self-hosted GPU lanes do:
+
+```bash
+E2E_HARDWARE=real cargo xtask e2e
+```
+
 To run roughly what [ci.yml](../../.github/workflows/ci.yml)'s `windows-release` job runs, which also folds in
 the non-`@lifecycle` scenarios its `E2E_ALSO_RUN_IDS` names (the step's comment
 says why, and the job's steps are the exact reference), run the following. Like
@@ -123,6 +131,7 @@ A green run does not show that every scenario ran: a scenario that resolves to s
 | `ROCM_CLI_CONFIG_DIR` | (temp dir) | Isolated config directory per scenario |
 | `ROCM_CLI_DATA_DIR` | (temp dir) | Isolated data directory per scenario |
 | `ROCM_CLI_CACHE_DIR` | (temp dir) | Isolated cache directory per scenario |
+| `E2E_HARDWARE` | `simulated` | `simulated` or `real`. `real` also runs the `@requires-real-gpu` scenarios (on a host with a usable AMD GPU); any other value aborts the run. See ["Simulated and real GPU hardware"](#simulated-and-real-gpu-hardware) |
 | `E2E_PROBE_TIMEOUT_SECS` | 120 | How long each capability-probe command (`rocm examine`, `rocm engines list`) may run before it is killed and the run is refused: whole seconds ≥ 1; anything else uses 120. The post-run version probe (`collect_versions`) uses the same deadline but fails quietly, only blanking the version columns, and does not refuse the run |
 | `E2E_EXPECT_GPU` | unset (undeclared) | Whether the lane has a GPU: `1` = GPU expected, `0` = deliberately none, unset or empty = no claim; any other value fails the run. Set on every self-hosted CI lane; see "Lane verdict" below |
 
@@ -151,7 +160,7 @@ scenarios:
   consolidated report shows the lane as EMPTY.
 - **After the run**, it fails when no scenario executed (for example a `-n`
   filter that matches nothing), and on an `E2E_EXPECT_GPU=1` lane when no
-  `@requires-gpu` (or `@requires-multi-gpu`) scenario executed. GPU scenarios
+  `@requires-gpu` (or `@requires-real-gpu`) scenario executed. GPU scenarios
   the run's own configuration leaves out (`@nightly`, `@merge-queue`, or
   anything outside an `E2E_ONLY_LIFECYCLE` selection) still count as resolved
   but never as executed, so `E2E_EXPECT_GPU=1` with `E2E_ONLY_LIFECYCLE=1` and
@@ -162,7 +171,7 @@ scenarios:
   report) and in the lane's section of the HTML report.
 
 `E2E_EXPECT_GPU=0` is for a lane that deliberately has no usable GPU, such as
-the WSL lanes: the harness prints a note that `@requires-gpu` scenarios are not
+the WSL lanes: the harness prints a note that `@requires-real-gpu` scenarios are not
 applicable, and a note that the declaration is stale if the probe finds a GPU
 anyway; neither fails the run. Both checks are in
 [`src/lane_verdict.rs`](src/lane_verdict.rs).
@@ -173,6 +182,119 @@ capability gating, the opt-in sets and the expectation matrix described below,
 and the after-run GPU check does not apply. Use it to run a known scenario on a
 host that can satisfy it; use `E2E_ONLY_LIFECYCLE` with `E2E_ALSO_RUN_IDS` to
 select scenarios with the gating kept.
+
+## Simulated and real GPU hardware
+
+The cucumber suite runs in one of two hardware modes, chosen by
+`E2E_HARDWARE`:
+
+- `simulated` (the default, and what every GitHub-hosted run uses) — a scenario
+  that needs a GPU describes the host it wants itself, by planting a simulated
+  one. Steps that would otherwise use the runner's own GPU — `a model is served
+  in the background` and `a managed runtime is active` off a simulated machine —
+  take the GPU-less path a GitHub-hosted runner takes (a mock server, no SDK
+  install), so a GPU box runs the same checks. The host probes a simulated
+  machine does not replace are listed below.
+- `real` — set by the self-hosted GPU lanes and by the shared-GPU-queue lanes'
+  [run-e2e-lane.sh](../../scripts/run-e2e-lane.sh). Scenarios tagged
+  `@requires-real-gpu`, whose premise a simulated host cannot provide (a model
+  generating tokens on a device, a runtime really installed for it, the real
+  machine's own detection), run only here, and still only on a host with a
+  usable AMD GPU.
+
+Any other value aborts the run, so a misspelt `real` cannot silently skip the
+real-GPU scenarios. A missing one would skip them just as quietly, so
+`every_self_hosted_lane_runs_the_real_gpu_scenarios` in
+[workflow_contract.rs](../../xtask/src/workflow_contract.rs) fails when a
+self-hosted lane does not set `E2E_HARDWARE: real`, when a WSL lane does not
+forward it through `WSLENV`, when anything else in a workflow sets it (a
+GitHub-hosted job, the workflow-level `env:`, a `run:` script), or when
+[run-e2e-lane.sh](../../scripts/run-e2e-lane.sh), which the shared-GPU-queue
+lanes run, stops exporting it, exports it only after running the suite, or
+names it on any other line. To run them locally on a GPU host:
+
+```bash
+E2E_HARDWARE=real cargo xtask e2e
+```
+
+A scenario describes its machine with a Given step — `a machine with an AMD
+Instinct GPU`, `a machine with two AMD Instinct GPUs`, `a machine with eight AMD
+Instinct GPUs`, `a bare-metal Linux
+machine with an AMD GPU`, `a WSL machine with an AMD GPU passed through`, `a
+Linux machine with no AMD GPU` (see
+[simulated_host_steps.rs](tests/e2e/simulated_host_steps.rs)).
+The step writes a directory laid out as the kernel lays out `/dev`, `/sys` and
+`/proc` ([simulated_host.rs](src/simulated_host.rs)) and
+hands it to the binary in `ROCM_CLI_TEST_HOST_ROOT`, which the hardware probes
+read in place of `/`. Only an `e2e-test-hooks` build (which `cargo xtask e2e`
+produces) honours it — see [release-trust.md](../../docs/release-trust.md).
+
+The programs the CLI asks about the machine — `uname`, `lsmod`, `modinfo`,
+`ldconfig`, `lspci`, `rocminfo`, `rocm_agent_enumerator`, `amd-smi`, `mpirun`,
+`mokutil`, the kernel log (`journalctl`, `dmesg`), and the WSL interop shells
+(`powershell.exe`, `powershell`, `pwsh.exe`, `cmd.exe`) — are taken off the
+real `PATH` (`HOST_TOOLS` in the same file).
+The ones the simulated machine has come back as the `fake-host-tool` stand-in,
+answering from canned output stored in the same directory; the ones it lacks
+are simply absent. The runner's own GPU scoping (`HIP_VISIBLE_DEVICES`,
+`ROCR_VISIBLE_DEVICES`, `ROCM_PATH`, ...) is unset and `HOME` points into the
+scenario, so a GPU runner's GPUs, hardware tools and installs cannot answer
+for the simulated machine. Every command on it also runs with
+`ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK=1`, so the planted runtime is never
+looked up online for a newer build (serve-11 asserts this). A `serve` on it
+reaches the `fake-vllm` stand-in planted as the managed runtime's `vllm`. Container detection reads its markers
+(`/.dockerenv`, `/run/.containerenv`, `/proc/1/cgroup`) under the same root, so a
+simulated machine is never in a container.
+
+What is not simulated: package-manager state (the ROCm repositories,
+`dpkg`/`rpm`) and discovered ROCm installs, which the CLI prints and acts on;
+and the identity of the user running the suite. The CLI still reads `$USER`, runs
+the real `id -Gn` for the user's groups, and runs the real `stat` on the planted
+device nodes, which are plain files owned by that user, so group membership
+(`render`, `video`) and device access describe the runner, not the simulated
+machine. The per-GPU VRAM fallback `serve` uses to pick a device when `amd-smi`
+is missing reads the real `/sys/class/drm` (`gpu_vram_usage_sysfs` in
+[gpu_policy.rs](../../apps/rocm/src/gpu_policy.rs)), so on a GPU box it sees the
+runner's cards. No simulated scenario asserts on any of these. Simulated scenarios
+carry `@requires-os:linux`: the Windows lane probes the registry, not a
+filesystem.
+
+A scenario on a simulated machine proves the CLI reads that machine correctly,
+not that the real kernel still looks like it. Detection on the machine the
+suite runs on is kept by twins that repeat a simulated scenario's assertions
+on the real machine:
+
+- `@id:examine-detects-this-machines-gpu-and-driver` repeats
+  `@id:examine-detects-gpu-and-driver` on every GPU lane, the Windows one
+  included (`@requires-real-gpu`).
+- `@id:serve-masked-devices-fail-on-this-host` repeats
+  `@id:serve-masked-devices-fail` on every Linux GPU lane
+  (`@requires-real-gpu`).
+- `@id:diagnose-real-wsl-never-reports-bare-metal-causes` repeats
+  `@id:diagnose-wsl-never-reports-bare-metal-causes` on the WSL lane
+  (`@requires-wsl`).
+- `@id:serve-no-gpu-fails-fast-on-this-host` repeats
+  `@id:serve-no-gpu-fails-fast` on any Linux host with no AMD GPU
+  (`@requires-no-gpu @requires-os:linux`), such as the GitHub-hosted Linux
+  runner. It is Linux only because off Linux there is no usable-GPU probe: a
+  GPU-less Windows host is not refused today, so the GPU-required refusal has no
+  Windows coverage.
+
+The other moved scenarios have no twin: their premise (several GPUs, a WSL
+remedy, a driver install plan) runs on the real machine only where a lane has
+that hardware.
+
+A simulated machine is only worth trusting while it is laid out the way the
+kernel lays out a real one, so two `@nightly` scenarios
+(`@id:examine-simulated-machine-matches-the-kernel`,
+`@id:examine-simulated-wsl-machine-matches-wsl`) hold the planted layout
+against a real GPU host and a real WSL2 distribution: on bare metal the device
+nodes, the KFD properties each GPU node states, its `gpu_id` and render node,
+the DRM cards and the shape of the `lspci` lines; on WSL2 `/dev/dxg`, DXCore and
+the kernel string in `/proc/version`. They do not compare property values,
+other `/proc` files or the stand-ins' canned output. When a kernel or driver update moves something,
+they fail with the exact difference; update
+[simulated_host.rs](src/simulated_host.rs) to match.
 
 ## Tags and per-scenario expectations
 
@@ -219,9 +341,9 @@ Scenarios carry stable-id and capability tags:
 | Tag | Meaning |
 |---|---|
 | `@id:<key>-<slug>` | Stable scenario id, prefixed with its feature's key. Keys the expectation matrix and the report grid; every scenario has one. |
-| `@requires-gpu` | Needs a usable AMD GPU. Resolves to **skip** (n/a) on a host with none — the mock job, or a WSL host whose ROCm passthrough is incomplete (`driver_status` other than `wsl_rocdxg_ready`), where the gfx target is reported but unreachable. On a lane that sets `E2E_EXPECT_GPU=1` a host with none fails the run instead; see "Lane verdict" above. |
-| `@requires-multi-gpu` | Premise is a job that can reach **more than one** AMD GPU. The gate counts the GPUs the kernel exposes to this job (its KFD GPU nodes; the amdgpu DRM cards only as a hedge where KFD lists no GPU node or its topology cannot be read, and on that fallback the count can describe the whole host), not the cards on the PCI bus, which on a shared runner can list more than the job may use. Resolves to **skip** wherever the probed device count is not known to exceed one: a single-GPU host such as Strix Halo, a host whose kernel exposes no KFD GPU node or amdgpu DRM card (WSL, which reaches its GPU through the `/dev/dxg` passthrough instead, so counts 0 even where `@requires-gpu` passes), and any host whose count could not be read (non-Linux, or a Linux host where `/dev/kfd` exists but neither its KFD topology nor the DRM class can be read). `@requires-gpu` cannot express this — it asks only whether *a* device is usable — so scenarios carry both. The count comes from the capability probe's `amd_gpu_count`, which off WSL mirrors the product's KFD+DRM rule (on WSL the product instead counts one device when the ROCm passthrough is ready, where the probe counts 0) rather than counting `amd-smi list` — the gate must ask the same "how many devices does the kernel expose" question `--gpu` validation is built on, and `amd-smi` is only a best-effort fallback that may be absent or disagree. |
-| `@requires-bare-metal` | Premise is a host running the in-tree amdgpu driver, so it does not hold under WSL2. Resolves to **skip** there. `@requires-os:linux` cannot express this: WSL2 reports an `os_family` of `linux`. |
+| `@requires-gpu` | Needs a usable AMD GPU on the machine the suite runs on. No scenario carries it directly any more: a scenario that only needs the CLI to *see* a GPU plants a simulated machine (see ["Simulated and real GPU hardware"](#simulated-and-real-gpu-hardware) below), and one that needs to *use* the device takes `@requires-real-gpu`, which implies this gate. Resolves to **skip** (n/a) on a host with none — the mock job, or a WSL host whose ROCm passthrough is incomplete (`driver_status` other than `wsl_rocdxg_ready`), where the gfx target is reported but unreachable. On a lane that sets `E2E_EXPECT_GPU=1` a host with none fails the run instead; see "Lane verdict" above. |
+| `@requires-real-gpu` | Needs a **physical** AMD GPU, not a simulated host — it serves a model on it, installs a runtime for it, or inspects the real machine. Implies `@requires-gpu`, and additionally resolves to **skip** unless the run sets `E2E_HARDWARE=real`, which only the GPU lanes do (the self-hosted ones and the shared-GPU-queue ones). Everywhere else (`E2E_HARDWARE` unset or `simulated`) GPU behaviour is exercised against a simulated host; see ["Simulated and real GPU hardware"](#simulated-and-real-gpu-hardware) below. |
+| `@requires-bare-metal` | Premise is a **real** host running the in-tree amdgpu driver, so it does not hold under WSL2. Resolves to **skip** there. `@requires-os:linux` cannot express this: WSL2 reports an `os_family` of `linux`. A scenario that only needs the CLI to *see* a bare-metal machine plants one instead (`Given a bare-metal Linux machine with an AMD GPU`) and runs on every Linux lane. |
 | `@requires-wsl` | The inverse: premise **is** a WSL2 host. Resolves to **skip** on native Linux, native Windows, and everything else. |
 | `@requires-no-gpu` | Premise is a host with no usable AMD GPU (e.g. a GPU-required serve that must fail fast). The inverse of `@requires-gpu`: resolves to **skip** on a host that has one, so it runs on the GitHub-hosted mock job. To run one on a GPU host, mask the GPU so the CLI sees no usable GPU: `HIP_VISIBLE_DEVICES="" cargo xtask e2e -- -n "serve-(67\|68)"`. |
 | `@requires-gfx-target` | Needs a detected chip name but not the GPU itself (e.g. a resolver dry-run). Resolves to **skip** where the probe found no gfx target; unlike `@requires-gpu` it can run on a WSL host whose GPU passthrough is not ready. |
@@ -292,8 +414,10 @@ no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow
 consolidates its own platforms: `ci.yml`'s `e2e-report` the mock platform,
 `e2e-selfhosted.yml`'s `e2e-report` the self-hosted platforms, and
 `nightly.yml`'s `e2e-report-nightly` the nightly lanes below. `e2e-wsl` runs the suite in an
-Ubuntu distro under WSL2 on the Strix Halo box, so `@requires-wsl` scenarios are
-eligible there and `@requires-bare-metal` scenarios resolve to skip.
+Ubuntu distro under WSL2 on the Strix Halo box, so `@requires-wsl` scenarios
+(those about the real WSL2 machine; a scenario that only needs the CLI to *see*
+WSL2 plants a simulated one and runs on every Linux lane) are eligible there,
+and `@requires-bare-metal` scenarios resolve to skip.
 
 The nightly workflow runs the Strix Halo hardware from the
 table above as non-blocking lanes (`e2e-gpu-nightly-strix`,
