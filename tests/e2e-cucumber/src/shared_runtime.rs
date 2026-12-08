@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Pick which runtime a scenario should activate out of a shared pre-warm tree.
+//! Pick which runtime a scenario should activate out of a shared pre-warm tree, and where
+//! a scenario sharing it keeps `uv`'s interpreters.
 //!
 //! Scenarios that only need *a* runtime present point their `data/runtimes` at a
 //! shared, install-once tree (see `E2eWorld::use_shared_runtimes`). Serving out of
@@ -26,8 +27,18 @@
 //! half of this. A registry entry can outlive the folder it points at, and a name
 //! the CLI rejects fails the scenario just as surely as no name at all — so what
 //! gets named is filtered down to the entries `activate` can accept.
+//!
+//! Sharing the tree also means sharing what its environments link to. On a Unix host a
+//! wheel runtime's `bin/python` is a link to the interpreter `uv` provisioned, and
+//! `validate_wheel_runtime_manifest` in `apps/rocm/src/runtime_registry.rs` refuses to
+//! activate a runtime whose `bin/python` is not a file. The CLI keeps `uv`'s interpreters
+//! in `<data dir>/python` (`managed_python_dir` in `crates/rocm-core/src/uv.rs`), and a
+//! scenario's data dir is deleted with the scenario, so a runtime a scenario installs into
+//! the shared tree would outlive the interpreter it links to. [`python_install_dir_env`]
+//! names the interpreter folder that lives as long as the tree does.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 /// The runtime key a scenario should activate for a shared tree at `runtimes_dir`.
 ///
@@ -194,6 +205,74 @@ pub fn registry_runtime_keys(runtimes_dir: &Path) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// The `uv` interpreter-folder variable to set for a scenario whose `data/runtimes` is
+/// the shared tree at `shared_runtimes`, or `None` when the scenario should keep the
+/// CLI's own choice.
+///
+/// `Some((name, dir))` is `UV_PYTHON_INSTALL_DIR` and `<shared tree's data dir>/python`,
+/// the folder the pre-warm's own `uv` installed into: `xtask e2e-prewarm` runs the CLI
+/// with its `--prewarm-dir`'s `data` as `ROCM_CLI_DATA_DIR`, and `E2E_SHARED_RUNTIMES_DIR`
+/// is that dir's `runtimes`. An interpreter there lives as long as the tree, and one the
+/// pre-warm already fetched is found rather than downloaded again.
+///
+/// The CLI's default does not serve a scenario that shares the tree. `uv_command_env` in
+/// `crates/rocm-core/src/uv.rs` points `UV_PYTHON_INSTALL_DIR` at `<data dir>/python`,
+/// which for a scenario is deleted with the scenario. A scenario that installs a runtime
+/// new to the tree (a release runtime in a tree the pre-warm installed from the nightly
+/// channel, which is what `rocm install sdk --yes` without `--channel` adds there)
+/// creates its `bin/python` as a link into that folder. Once the scenario ends,
+/// activating that runtime fails in `validate_wheel_runtime_manifest` in
+/// `apps/rocm/src/runtime_registry.rs` with "runtime Python executable is missing". A
+/// reinstall of a runtime the tree already holds does not create a link, because
+/// `ensure_uv_venv` in `apps/rocm/src/therock/python.rs` keeps an environment whose
+/// Python still runs.
+///
+/// `None` when:
+/// - `ambient` names a non-blank interpreter folder: the CLI honours that as it is
+///   (`resolve_uv_python_install_dir` in `uv.rs`), and the pre-warm used it too.
+/// - there is no shared tree, or it is not named `runtimes`: the folder is derived from
+///   the pre-warm's `<prewarm>/data/runtimes` layout, which every lane exports (the
+///   `E2E_SHARED_RUNTIMES_DIR` lines in `.github/workflows/nightly.yml`,
+///   `.github/workflows/e2e-selfhosted.yml` and `scripts/run-e2e-lane.sh`), and a tree laid
+///   out otherwise would put the folder beside an unrelated parent.
+/// - the scenario's `data/runtimes` is not the shared tree (the scenario has not opted in,
+///   see `E2eWorld::use_shared_runtimes`, or its link failed), or either path cannot be
+///   resolved: its interpreters can live and die with its own data dir.
+///
+/// Both sides are resolved before they are compared, because the scenario reaches the
+/// tree through a link and `E2E_SHARED_RUNTIMES_DIR` reaches us verbatim. The returned
+/// folder is built from `shared_runtimes` as given, not the resolved spelling, so it is
+/// the spelling the lanes export and carries no Windows `\\?\` prefix. The CLI's
+/// `managed_python_dir` also normalises its path for the host (`normalize_runtime_path_for_host`
+/// in `crates/rocm-core/src/runtime.rs`); the folder here is not normalised, so on Windows
+/// the two can differ in spelling, never in the directory they name.
+///
+/// The folder is the parent of the shared tree with `python` appended, which is how
+/// `managed_python_dir` in `uv.rs` names it for the pre-warm's data dir; the unit tests
+/// tie the name and the folder to what the CLI's `uv_command_env` yields.
+#[must_use]
+pub fn python_install_dir_env(
+    scenario_data_dir: &Path,
+    shared_runtimes: Option<&Path>,
+    ambient: Option<&OsStr>,
+) -> Option<(&'static str, PathBuf)> {
+    if ambient.is_some_and(|dir| !dir.to_string_lossy().trim().is_empty()) {
+        return None;
+    }
+    let shared_runtimes = shared_runtimes?;
+    if shared_runtimes.file_name() != Some(OsStr::new("runtimes")) {
+        return None;
+    }
+    let linked = scenario_data_dir.join("runtimes").canonicalize().ok()?;
+    if linked != shared_runtimes.canonicalize().ok()? {
+        return None;
+    }
+    Some((
+        crate::fake_uv_python::INSTALL_DIR_ENV,
+        shared_runtimes.parent()?.join("python"),
+    ))
 }
 
 #[cfg(test)]
@@ -587,6 +666,222 @@ mod tests {
         assert_eq!(
             runtime_key_when_unset(Some(dir), "release-wheel-gfx94x-dcgpu-7-13-0 x\n"),
             None
+        );
+    }
+
+    /// A prewarm dir shaped as `xtask e2e-prewarm` lays it out (`<prewarm>/data/
+    /// runtimes`) and a scenario whose own `data/runtimes` links to it, as
+    /// `E2eWorld::use_shared_runtimes` leaves it. `None` when this host will not
+    /// create the link.
+    fn scenario_sharing_the_tree(tmp: &Path) -> Option<(PathBuf, PathBuf)> {
+        let shared = tmp.join("prewarm").join("data").join("runtimes");
+        let scenario_data = tmp.join("rocm-e2e-abc").join("data");
+        std::fs::create_dir_all(&shared).expect("create shared tree");
+        std::fs::create_dir_all(&scenario_data).expect("create scenario data dir");
+        try_dir_symlink(&shared, &scenario_data.join("runtimes")).then_some((scenario_data, shared))
+    }
+
+    /// A scenario data dir whose `runtimes` *is* the shared tree rather than a link to
+    /// it, which every platform can build without the symlink privilege Windows runners
+    /// often lack. Returns `(scenario data dir, shared tree)`.
+    fn scenario_whose_runtimes_is_the_tree(tmp: &Path) -> (PathBuf, PathBuf) {
+        let data = tmp.join("data");
+        let shared = data.join("runtimes");
+        std::fs::create_dir_all(&shared).expect("create runtimes");
+        (data, shared)
+    }
+
+    /// The regression this function exists for (rocm-cli#1260). A scenario that
+    /// shares the tree must hand `uv` an interpreter folder that outlives the
+    /// scenario's data dir, or the runtime it installs links to an interpreter
+    /// that is deleted with the scenario, and the next scenario cannot activate it.
+    #[test]
+    fn a_scenario_sharing_the_tree_installs_interpreters_beside_the_tree() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let Some((scenario_data, shared)) = scenario_sharing_the_tree(tmp.path()) else {
+            return;
+        };
+
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            Some((
+                "UV_PYTHON_INSTALL_DIR",
+                tmp.path().join("prewarm").join("data").join("python")
+            )),
+            "the pre-warm's own `<data>/python`, which a scenario cannot delete"
+        );
+    }
+
+    /// The same decision where the scenario's `data/runtimes` is the shared tree
+    /// itself, so it runs wherever symlinks cannot be made.
+    #[test]
+    fn a_runtimes_folder_that_is_the_shared_tree_counts_as_sharing_it() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let (data, shared) = scenario_whose_runtimes_is_the_tree(tmp.path());
+
+        assert_eq!(
+            python_install_dir_env(&data, Some(&shared), None),
+            Some(("UV_PYTHON_INSTALL_DIR", data.join("python")))
+        );
+    }
+
+    /// The folder is built from the shared tree as it was given, which is the spelling
+    /// the lanes export and the pre-warm's `ROCM_CLI_DATA_DIR` had, and the tree is
+    /// recognised however it was spelled: a runner's workspace can sit behind a symlinked
+    /// parent (rocm-cli#322), so the job's spelling and the scenario's link can differ.
+    #[test]
+    fn a_shared_tree_reached_through_a_symlinked_parent_is_recognised_as_given() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let real = tmp.path().join("real");
+        let via = tmp.path().join("via");
+        let real_runtimes = real.join("data").join("runtimes");
+        let scenario_data = tmp.path().join("rocm-e2e-abc").join("data");
+        std::fs::create_dir_all(&real_runtimes).expect("create real tree");
+        std::fs::create_dir_all(&scenario_data).expect("create scenario data dir");
+        if !try_dir_symlink(&real, &via) {
+            return;
+        }
+        // The scenario links the resolved tree, the job names it through `via`.
+        if !try_dir_symlink(&real_runtimes, &scenario_data.join("runtimes")) {
+            return;
+        }
+        let shared_as_given = via.join("data").join("runtimes");
+
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared_as_given), None),
+            Some(("UV_PYTHON_INSTALL_DIR", via.join("data").join("python")))
+        );
+    }
+
+    /// A scenario that did not opt in keeps its own, empty `data/runtimes` and the
+    /// CLI's own interpreter folder: the clean-slate scenarios assert on exactly
+    /// that, and nothing they install outlives them.
+    #[test]
+    fn a_scenario_with_its_own_runtimes_folder_keeps_the_cli_default() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let shared = tmp.path().join("prewarm").join("data").join("runtimes");
+        let scenario_data = tmp.path().join("rocm-e2e-abc").join("data");
+        std::fs::create_dir_all(&shared).expect("create shared tree");
+        std::fs::create_dir_all(scenario_data.join("runtimes")).expect("create own runtimes");
+
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            None
+        );
+    }
+
+    /// No shared tree configured (a local run), a scenario data dir with no
+    /// `runtimes` at all, and a shared tree that is gone, each leave the default in
+    /// place rather than naming a folder.
+    #[test]
+    fn no_shared_tree_or_a_missing_folder_keeps_the_cli_default() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let shared = tmp.path().join("prewarm").join("data").join("runtimes");
+        let scenario_data = tmp.path().join("rocm-e2e-abc").join("data");
+        std::fs::create_dir_all(&scenario_data).expect("create scenario data dir");
+        std::fs::create_dir_all(&shared).expect("create shared tree");
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            None,
+            "no runtimes folder in the scenario, though the shared tree exists"
+        );
+
+        std::fs::remove_dir_all(&shared).expect("remove shared tree");
+        std::fs::create_dir_all(scenario_data.join("runtimes")).expect("create own runtimes");
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            None,
+            "the shared tree does not exist"
+        );
+        assert_eq!(
+            python_install_dir_env(&scenario_data, None, None),
+            None,
+            "no shared tree is configured"
+        );
+    }
+
+    /// The folder is derived from the `<prewarm>/data/runtimes` layout the lanes export,
+    /// so a shared tree named otherwise gets no folder rather than one beside an
+    /// unrelated parent.
+    #[test]
+    fn a_shared_tree_not_named_runtimes_keeps_the_cli_default() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let data = tmp.path().join("data");
+        let shared = data.join("tree");
+        std::fs::create_dir_all(&shared).expect("create tree");
+        // The scenario's `runtimes` is this very folder, so only the name can decide.
+        let scenario_data = tmp.path().join("scenario");
+        std::fs::create_dir_all(&scenario_data).expect("create scenario data dir");
+        if !try_dir_symlink(&shared, &scenario_data.join("runtimes")) {
+            return;
+        }
+
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            None
+        );
+    }
+
+    /// The CLI honours an interpreter folder the job environment already names
+    /// (`resolve_uv_python_install_dir` in `crates/rocm-core/src/uv.rs`), and the
+    /// pre-warm used it too, so the interpreters are already where that names.
+    /// A blank value counts as unset there, so it does here. Built on the shape that
+    /// needs no symlink, so it runs wherever the tests run.
+    #[test]
+    fn an_interpreter_folder_the_environment_names_is_left_alone() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let (data, shared) = scenario_whose_runtimes_is_the_tree(tmp.path());
+
+        assert_eq!(
+            python_install_dir_env(&data, Some(&shared), Some(OsStr::new("/opt/py"))),
+            None
+        );
+        for blank in ["", "   "] {
+            assert_eq!(
+                python_install_dir_env(&data, Some(&shared), Some(OsStr::new(blank))),
+                Some(("UV_PYTHON_INSTALL_DIR", data.join("python"))),
+                "blank {blank:?} should count as unset"
+            );
+        }
+    }
+
+    /// The variable and the folder are the CLI's own, not a copy that can drift: what
+    /// this returns for the pre-warm's data dir is what `uv_command_env` hands `uv`
+    /// for it. Skipped when the process environment already names an interpreter
+    /// folder, because the CLI then yields none.
+    #[test]
+    fn the_name_and_folder_are_the_ones_the_cli_gives_uv_for_the_prewarm_data_dir() {
+        if std::env::var_os(rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV)
+            .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+        {
+            eprintln!("SKIPPED: UV_PYTHON_INSTALL_DIR is set in this environment");
+            return;
+        }
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let (data, shared) = scenario_whose_runtimes_is_the_tree(tmp.path());
+        let (name, dir) = python_install_dir_env(&data, Some(&shared), None)
+            .expect("a scenario sharing the tree names a folder");
+        let paths = rocm_core::AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: data,
+            cache_dir: tmp.path().join("cache"),
+        };
+
+        let cli = rocm_core::uv::uv_command_env(&paths)
+            .into_iter()
+            .find(|(key, _)| key == rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV)
+            .expect("the CLI sets the interpreter folder for uv");
+
+        // The CLI normalises its path for the host (a Windows drive letter, separators);
+        // the harness does not, so compare after the same normalisation.
+        assert_eq!(
+            (
+                name,
+                rocm_core::normalize_runtime_path_for_host(&dir)
+                    .to_string_lossy()
+                    .into_owned()
+            ),
+            (cli.0.as_str(), cli.1)
         );
     }
 }
