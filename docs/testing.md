@@ -2052,7 +2052,19 @@ All three scenarios skip on a host without Docker; the `e2e-gpu-nightly-strix` j
 logs whether Docker is reachable ("Report whether Docker is reachable").
 `serve-27` failed to confirm the AIM stop on the Strix Halo pool (rocm-cli#1058)
 and passed on the 2026-11-15 and 2026-11-16 nightlies, so it runs expect-pass
-there with no row in `expectations.toml`.
+there with no row in `expectations.toml`, and it stays that way. The stop can
+race: after a deliberate stop, `stop_service` and the supervisor's
+`finish_after_exit` (both in [process.rs](../engines/aim/src/process.rs)) each
+remove the container, and Docker refuses the second `docker rm -f` with
+`removal of container ... is already in progress`. `remove` in
+[docker.rs](../engines/aim/src/docker.rs) retries on that reply until
+`REMOVAL_IN_PROGRESS_WAIT`. The unit tests
+`remove_waits_out_a_removal_that_is_already_in_progress` and
+`remove_fails_when_a_removal_in_progress_never_finishes` hold the retry and its
+bound, and `a_forced_stop_survives_a_removal_already_in_progress` holds the stop
+that `rocm services stop` sends. A stop that still fails with it has the text
+`still in progress after` at the end of its `not confirmed: the engine's own
+stop failed:` evidence line, meaning the removal outlasted the wait.
 
 ### Lemonade managed-serve failure evidence
 
