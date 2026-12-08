@@ -106,6 +106,38 @@ The draft is published only after both platform jobs pass their readiness
 checks, so a failed Windows package does not publish a Linux-only stable
 release by accident.
 
+Every archive ships `THIRD_PARTY_NOTICES.txt`. The `third-party-notices` job
+in [ci.yml](../.github/workflows/ci.yml) regenerates and compares it on pull
+requests against any branch, but only when the classify-changes action's
+`tpn` path filter matches, and on every push to `main` and merge-queue run; it
+is a required check on `main` only. A commit pushed or cherry-picked straight
+onto a release branch never runs it, because ci.yml's `push` trigger is
+`main`-only, and a release-branch pull request that the filter skips, or
+several that merge without a queue, leave the branch head unchecked.
+[release.yml](../.github/workflows/release.yml) therefore runs the same
+`cargo xtask tpn --check` in its own `third-party-notices` job, on the commit
+the run checked out. That is the commit it builds: on a tag push, the tagged
+commit; under `workflow_dispatch`, the ref the run was dispatched from, not
+the commit the `tag` input names, since no job checks out the input.
+
+The check is serial: the `release` job needs it, and every later job needs
+`release`, so a notice that does not match the commit's `Cargo.lock` stops the
+run before anything is built, signed or uploaded, and no signed draft is left
+behind to be published by hand. That adds the job's run time to every release:
+installing cargo-about from source and running the check, which took 338 s
+and 87 s on a 32-core workstation and has not yet been timed on a hosted
+runner. The test `release_notices_gate_holds_publication` in
+[workflow_contract.rs](../xtask/src/workflow_contract.rs) fails unless exactly
+one job runs the check (a commented-out command does not count), every job
+with `contents: write` or `id-token: write` depends on that job directly or
+through other jobs, no job downstream of it has an `if:` with `always()`,
+`failure()` or `cancelled()`, neither the job nor its check step sets
+`continue-on-error`, and the job is not named like ci.yml's required
+`Third-party notices current` check;
+`release_notices_gate_check_fails_on_each_broken_input` breaks each of those in
+`release.yml` and expects a failure. Run both with
+`cargo test -p xtask release_notices_gate`.
+
 Nightly builds use the same readiness checks for both the timestamped nightly
 archives and the generic installer-facing nightly aliases. Linux creates a
 temporary staging release, Windows uploads to that staging release, and the
