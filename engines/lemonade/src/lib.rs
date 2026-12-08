@@ -85,12 +85,13 @@ const BACKEND_INSTALL_FAILURE_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTAL
 /// The `ROCM_E2E_LEMONADE_*` names this seam uses (this one, and the stall limit and
 /// the progress period in `backend_install.rs`) are repeated as literals in the e2e
 /// steps, which cannot import them, and this one also in `serve_cmd.rs`; a test in
-/// `backend_install.rs`, built with these hooks, fails when one drifts.
-#[cfg(feature = "e2e-test-hooks")]
+/// `backend_install.rs` fails when one drifts. Declared in every build so that test
+/// can read it; only the hook build uses it.
+#[cfg_attr(not(feature = "e2e-test-hooks"), allow(dead_code))]
 const BACKEND_INSTALL_ENDPOINT_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT";
 /// What a scripted install prints when it has finished, and ends the process with;
 /// `lemonade_install_steps.rs` looks for it.
-#[cfg(feature = "e2e-test-hooks")]
+#[cfg_attr(not(feature = "e2e-test-hooks"), allow(dead_code))]
 const SCRIPTED_BACKEND_INSTALL_FINISHED: &str = "scripted Lemonade backend install finished";
 const DEFAULT_LOG_TAIL_LINES: usize = 200;
 /// How long a stop waits for the server to actually exit after each signal

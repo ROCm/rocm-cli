@@ -52,9 +52,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// that exits closes the socket, which ends the stream without this limit.
 const INSTALL_STALL_TIMEOUT: Duration = Duration::from_mins(15);
 
-#[cfg(feature = "e2e-test-hooks")]
+// Declared in every build so a test can tie them to the end-to-end steps; only the
+// hook build reads them.
+#[cfg_attr(not(feature = "e2e-test-hooks"), allow(dead_code))]
 const STALL_TIMEOUT_TEST_ENV: &str = "ROCM_E2E_LEMONADE_INSTALL_STALL_MS";
-#[cfg(feature = "e2e-test-hooks")]
+#[cfg_attr(not(feature = "e2e-test-hooks"), allow(dead_code))]
 const PROGRESS_PERIOD_TEST_ENV: &str = "ROCM_E2E_LEMONADE_PROGRESS_PERIOD_MS";
 
 /// Install the `backend` of the llama.cpp recipe through the `lemond` listening
@@ -610,8 +612,7 @@ mod tests {
     /// The names the scripted install seam uses are spelled again in the end-to-end
     /// steps and in `serve_cmd.rs`, which cannot import them: a drift would make a
     /// scenario wait out the real stall limit, or pass without the install having
-    /// finished. Built with the hooks, as they are.
-    #[cfg(feature = "e2e-test-hooks")]
+    /// finished.
     #[test]
     fn the_scripted_install_names_match_the_ones_the_e2e_steps_and_serve_spell() {
         let steps = include_str!("../../../tests/e2e-cucumber/tests/e2e/lemonade_install_steps.rs");
