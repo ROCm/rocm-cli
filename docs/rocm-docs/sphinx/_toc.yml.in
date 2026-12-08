@@ -17,6 +17,8 @@ subtrees:
         title: Command reference
       - file: commands/comfyui
         title: ComfyUI
+      - file: agent-interfaces
+        title: Plain-language requests, MCP, and telemetry
       - file: engines/vllm
         title: vLLM adapter
   - caption: About

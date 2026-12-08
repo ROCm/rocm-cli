@@ -293,7 +293,7 @@ This produces the two binaries under `target/release/`:
 
 - `rocm`: the CLI and interactive interfaces
 - `rocmd`: the background daemon: it runs the watchers and the managed-service
-  supervisor, and serves the MCP tools (the dashboard's telemetry daemon runs
+  supervisor, and serves the [MCP tools](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/agent-interfaces.md#connect-an-mcp-client) (the dashboard's telemetry daemon runs
   inside `rocm dash` itself, not in `rocmd`)
 
 Run without installing:
@@ -2588,6 +2588,8 @@ Chat with an AI provider from the terminal. In an interactive terminal,
 providers with `/provider <name>`. With `--prompt`, or with input piped to
 standard input, it sends one prompt and prints the reply.
 
+A request in plain words, such as `rocm "what is the comfyui status"`, is [answered or planned](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/agent-interfaces.md#plain-language-requests) without starting a chat.
+
 - `--provider` selects `local` (a model that `rocm serve` runs on this machine,
   the default), `openai`, or `anthropic`. A cloud provider needs setup
   first: run `rocm config enable-provider <provider>` and
@@ -2693,7 +2695,7 @@ The helper is not tied to a service: while a watcher is enabled it outlives
 ### Configuration
 
 Show or change ROCm CLI's saved settings: the default engine and runtime,
-which runtime each engine prefers, local GPU telemetry opt-in, and the
+which runtime each engine prefers, [the local GPU telemetry mode](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/agent-interfaces.md#telemetry), and the
 provider used for chat, automations, and ambiguous natural-language plans
 (including enabling providers and storing their API keys).
 
