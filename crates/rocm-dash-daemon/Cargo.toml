@@ -38,6 +38,7 @@ libc.workspace = true
 tempfile = "3"
 # Test-only: pins the cross-crate `startup_phase` serde contract by
 # round-tripping the producer's real `ManagedServiceRecord` into this crate's
-# read-only `ServiceRecord`. Workspace-local path crate; adds no third-party
-# dependency to the tree.
-rocm-core = { path = "../rocm-core" }
+# read-only `ServiceRecord`, and gives the tests their scratch directories
+# (`test_scratch::TestRoot`, under `test-support`). Workspace-local path crate;
+# adds no third-party dependency to the tree.
+rocm-core = { path = "../rocm-core", features = ["test-support"] }

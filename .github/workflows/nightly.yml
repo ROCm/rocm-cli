@@ -5,6 +5,8 @@ on:
     - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
+      # `publish-e2e-wiki` and `publish-release-readiness-wiki` do not check this
+      # input: a skip_build run from main can still overwrite both wiki pages.
       skip_build:
         description: >-
           Skip building and publishing the nightly release and run only the E2E
@@ -1285,6 +1287,7 @@ jobs:
   # HARD_DEADLINE_MINUTES. Legs that started are waited for, so a slow lane
   # still lands in the report. The report then covers whatever
   # finished, and the lanes given up on show as gaps (see lane_results).
+  # An abandoned lane fails the missing-report check, so readiness is NO-GO.
   # .github/scripts/settle-e2e-lanes.sh holds the logic; the lanes are listed
   # here by display name, and a contract test checks the list against the jobs.
   e2e-lanes-settled:
@@ -1601,9 +1604,6 @@ jobs:
             [ -n "$job" ] || continue
             result=$(jq -r --arg job "$job" '.[$job].result // "absent"' <<<"$NEEDS")
             [ "$result" = skipped ] && continue
-            # A lane that said it skipped itself on purpose (the queue's nightly
-            # window) uploads nothing and is not missing.
-            [ "$(jq -r --arg job "$job" '.[$job].outputs.skipped // ""' <<<"$NEEDS")" = true ] && continue
             IFS=',' read -ra wanted <<<"$artifacts"
             for artifact in "${wanted[@]}"; do
               if ! grep -qxF "$artifact" <<<"$uploaded"; then

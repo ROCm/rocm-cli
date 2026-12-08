@@ -1252,7 +1252,7 @@ mod tests {
     /// What is wrong with the `logs_contain` pins of the replayed cases. A pin
     /// must be text the replay prints (or it fails every real run), and must not
     /// be in the skill's own text (or it passes whenever the skill loads, and
-    /// stops proving the replay ran). skillscope matches a pin as a
+    /// stops proving the replay ran). skillgauge matches a pin as a
     /// case-insensitive substring of the whole transcript, so that is how it is
     /// compared here.
     fn pin_problems(root: &Path) -> Vec<String> {

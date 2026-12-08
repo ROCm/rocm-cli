@@ -1104,7 +1104,7 @@ mod tests {
         supervisor_ticks: Option<u64>,
         engine: Option<u32>,
         engine_ticks: Option<u64>,
-    ) -> Result<(std::path::PathBuf, AppPaths, &'static str)> {
+    ) -> Result<(crate::test_support::TestRoot, AppPaths, &'static str)> {
         let (root, paths) = temp_app_paths(name);
         paths.ensure()?;
         let service_id = "svc-stop-through-the-shared-routine";

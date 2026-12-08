@@ -440,27 +440,15 @@ pub(super) fn extract_tarball_and_discard_archive(
 mod tests {
     use super::*;
     use crate::test_support::PROCESS_ENV_TEST_LOCK;
-    use std::path::PathBuf;
 
-    fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("therock")
-            .join(format!(
-                "rocm-cli-process-test-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-process-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]

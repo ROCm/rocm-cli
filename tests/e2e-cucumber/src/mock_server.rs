@@ -115,9 +115,9 @@ vllm:num_requests_running{{model=\"mock\"}} {running}
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{{model=\"mock\"}} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{{model=\"mock\"}} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{model=\"mock\"}} 0.25
 # HELP vllm:generation_tokens_total Number of generation tokens processed.
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
@@ -125,10 +125,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
                 ))
             }
@@ -149,10 +149,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {n}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
                 ))
             }
@@ -168,9 +168,9 @@ vllm:num_requests_running{model=\"mock\"} 1
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{model=\"mock\"} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{model=\"mock\"} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{model=\"mock\"} 0.25
 "
                     .to_string(),
                 )
@@ -200,10 +200,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {n}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tick}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tick}
 "
                 ))
             }
@@ -388,6 +388,11 @@ struct ServerState {
     /// after the request has been recorded, so the history still holds what the
     /// client sent.
     chat_refusal: Option<Arc<Value>>,
+    /// `true` only when started via [`MockServer::start_reporting_no_model`]:
+    /// `/v1/models` lists zero entries while every other route answers
+    /// normally, simulating an endpoint that is reachable and can serve chat
+    /// but never says which model it is running.
+    models_hidden: bool,
 }
 
 /// A tool call the mock model makes in reply to a user turn containing
@@ -496,9 +501,9 @@ vllm:num_requests_running{{model=\"mock\"}} 1
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{{model=\"mock\"}} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{{model=\"mock\"}} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{model=\"mock\"}} 0.25
 # HELP vllm:generation_tokens_total Number of generation tokens processed.
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
@@ -506,10 +511,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {ttft_count}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
         )
     }
@@ -553,6 +558,7 @@ impl MockServer {
             chat_script: None,
             tool_call: None,
             chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -600,6 +606,7 @@ impl MockServer {
             chat_script: None,
             tool_call: None,
             chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -718,6 +725,7 @@ impl MockServer {
             chat_script: None,
             tool_call,
             chat_refusal: None,
+            models_hidden: false,
         };
 
         let mut app = Router::new()
@@ -768,6 +776,7 @@ impl MockServer {
             chat_script: Some(Arc::new(script)),
             tool_call: None,
             chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -858,6 +867,7 @@ impl MockServer {
                     "n_ctx": context_tokens,
                 }
             }))),
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -896,6 +906,48 @@ impl MockServer {
             chat_paths: Arc::new(Mutex::new(Vec::new())),
             completion_requests: Arc::new(Mutex::new(Vec::new())),
             scripted: None,
+        }
+    }
+
+    /// Like [`Self::start`], but `/v1/models` lists zero entries while chat
+    /// completions still answer normally — an endpoint that is reachable and
+    /// can serve, but never says which model it is running (distinct from
+    /// [`Self::start_rejecting`], where nothing answers at all). `model_name`
+    /// only labels the fixture for the caller; it never reaches a client over
+    /// HTTP through this constructor. `/v1/models` stays an empty list
+    /// unconditionally (`models_hidden`, `handle_models`), so the one place
+    /// `model_name` would otherwise appear in that listing is unreachable
+    /// here, and `/v1/chat/completions`'s reply echoes back whatever `model`
+    /// the client's own request body named (`handle_chat`), never this field.
+    pub async fn start_reporting_no_model(model_name: &str) -> Self {
+        let last_chat_request = Arc::new(Mutex::new(None));
+        let chat_paths = Arc::new(Mutex::new(Vec::new()));
+        let completion_requests = Arc::new(Mutex::new(Vec::new()));
+        let state = ServerState {
+            model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
+            metrics: None,
+            scripted_metrics: None,
+            last_chat_request: Arc::clone(&last_chat_request),
+            chat_paths: Arc::clone(&chat_paths),
+            completion_requests: Arc::clone(&completion_requests),
+            chat_script: None,
+            tool_call: None,
+            chat_refusal: None,
+            models_hidden: true,
+        };
+        let app = Router::new()
+            .route("/v1/models", get(handle_models))
+            .route("/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat))
+            .route("/chat/completions", post(handle_chat))
+            .with_state(state);
+        Self {
+            server: http_server::spawn(app).await,
+            scripted: None,
+            last_chat_request,
+            chat_paths,
+            completion_requests,
         }
     }
 
@@ -1121,6 +1173,12 @@ pub fn write_service_record_with(
 }
 
 async fn handle_models(State(state): State<ServerState>) -> Json<Value> {
+    // An endpoint started via `start_reporting_no_model` is reachable and can
+    // still serve chat completions, but never says which model it is running —
+    // the listing itself is the thing being withheld, not a failure response.
+    if state.models_hidden {
+        return Json(json!({"object": "list", "data": []}));
+    }
     let data = state
         .models_listed_before
         .iter()

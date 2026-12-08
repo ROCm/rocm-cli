@@ -623,14 +623,12 @@ mod tests {
              two sequential probes ~24s, `--model` readiness ~12s); \
              `apps/rocmd/src/host_snapshot.rs::AMD_SMI_PROBE_TIMEOUT` (2+2=4s); \
              `crates/rocm-dash-collectors/src/amd_smi.rs`'s \
-             `the_device_preflight_does_not_run_on_the_async_worker` doc; and \
-             the `amd-smi KFD pre-flight` section of `docs/testing.md`. \
+             `the_device_preflight_does_not_run_on_the_async_worker` doc. \
              Update every one of them, then update this assertion."
         );
         assert_eq!(
             MAX_INFLIGHT_KFD_PROBES, 8,
-            "the in-flight probe budget changed; it is restated in this module's own docs and \
-             in the `amd-smi KFD pre-flight` section of `docs/testing.md`"
+            "the in-flight probe budget changed; it is restated in this module's own docs"
         );
     }
 

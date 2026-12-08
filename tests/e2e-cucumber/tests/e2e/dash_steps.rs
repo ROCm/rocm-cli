@@ -592,6 +592,110 @@ async fn managed_model_with_two_argument_sets(world: &mut E2eWorld) {
     world.register_mock_service_with(ServiceRecordOptions::default());
 }
 
+/// Model id the second local engine in chat-33 reports — distinct from
+/// `setup_managed_model`'s `"TestModel/E2E-1B"` so a renamed tab is
+/// unambiguous evidence of the switch, not a coincidence.
+const SWITCHED_LOCAL_ENGINE_MODEL: &str = "OtherEngine/E2E-2B";
+
+#[given("a different local engine is now available")]
+async fn different_local_engine_available(world: &mut E2eWorld) {
+    // Same shape as `setup_managed_model`'s plain path (`running_managed_model`):
+    // a mock on an OS-assigned port, registered as a managed service.
+    // `write_service_record_with` always writes the one file `e2e-mock.json`,
+    // so this *replaces* the first engine's record rather than adding a
+    // second one — which is exactly what makes `/detect`'s registry-first
+    // lookup (`detect_managed_chat` in `crates/rocm-dash-tui/src/app/chat.rs`)
+    // find THIS engine. Deliberately not a `MockServer::start_on_port` bind to
+    // a well-known port: that would make `/detect` reach its TCP-probe
+    // fallback instead, which risks colliding with whatever a real host
+    // already has listening on one of those (Lemonade's :13305, vLLM's
+    // :8000) — a registry-only switch exercises the same
+    // detect-and-rename behavior without that hazard.
+    let mock = MockServer::start(SWITCHED_LOCAL_ENGINE_MODEL).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(SWITCHED_LOCAL_ENGINE_MODEL.to_string());
+    world.mock = Some(mock);
+    world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Long enough that, even at the pty's ordinary 80-column geometry
+/// (`tui_driver.rs`'s default `COLS`), `transcript_title`'s width budget
+/// (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`) already cannot fit it, forcing
+/// the ellipsis branch instead of the full id — so no resize is needed for
+/// this scenario.
+const OVERLONG_MODEL_NAME: &str =
+    "TestOrg/an-extremely-long-model-identifier-that-will-not-fit-the-chat-panel-title-row";
+
+#[given("a running managed model whose name is longer than the chat panel is wide")]
+async fn running_managed_model_with_long_name(world: &mut E2eWorld) {
+    // Same shape as `setup_managed_model`'s plain (no-metrics) path — see
+    // `running_managed_model` — with a model id chosen for its length.
+    let mock = MockServer::start(OVERLONG_MODEL_NAME).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(OVERLONG_MODEL_NAME.to_string());
+    world.mock = Some(mock);
+    world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Merge `{"dashboard": {"tui": {...}}}` into the scenario's isolated
+/// `config.json`, preserving whatever an earlier step (or
+/// `disable_lemonade_discovery_by_default`, called by `open_chat` itself)
+/// already wrote under `dashboard.daemon`. Mirrors `write_dashboard_config`'s
+/// read-merge-write shape, but for the `tui` subtree that helper does not
+/// touch (it asserts its update carries `dashboard.daemon` keys).
+fn write_dashboard_tui_config(world: &E2eWorld, chat_url: &str) {
+    let root = world.isolated_root.as_ref().expect("isolated root").path();
+    let dir = root.join("config");
+    std::fs::create_dir_all(&dir).expect("create config dir");
+    let path = dir.join("config.json");
+    let mut doc: serde_json::Map<String, serde_json::Value> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let dashboard = doc
+        .entry("dashboard".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !dashboard.is_object() {
+        *dashboard = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let tui = dashboard
+        .as_object_mut()
+        .expect("dashboard is an object")
+        .entry("tui".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !tui.is_object() {
+        *tui = serde_json::Value::Object(serde_json::Map::new());
+    }
+    tui.as_object_mut().expect("tui is an object").insert(
+        "chat_url".to_string(),
+        serde_json::Value::String(chat_url.to_string()),
+    );
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::Value::Object(doc)).expect("serialize config"),
+    )
+    .expect("write config");
+}
+
+#[given("a local endpoint that never reports which model it is serving")]
+async fn endpoint_with_hidden_model(world: &mut E2eWorld) {
+    let model = "Silent/E2E-Engine";
+    let mock = MockServer::start_reporting_no_model(model).await;
+    // Wired in through the configured `chat_url`, not `OPENAI_BASE_URL`: the
+    // pty driver (`tui_driver.rs`) deliberately strips that and every other
+    // provider-credential env var on every spawn, so these interactive
+    // journeys can never pick up a cloud backend by accident. No
+    // managed-service record is registered either, so startup resolves
+    // through the *configured*-endpoint path
+    // (`chat_runtime.rs`'s `StartupChatOutcome::Configured`), not local
+    // managed-service discovery — which is the precondition this scenario is
+    // actually about.
+    write_dashboard_tui_config(world, &mock.base_url());
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+}
+
 /// Re-point "e2e-mock"'s `supervisor_pid`/`engine_pid` at a disposable `sleep`
 /// child instead of this harness's own PID. `register_mock_service_with`
 /// always points those fields at the harness process, which is fine for a
@@ -1011,16 +1115,28 @@ async fn open_dashboard_in_whitespace_named_folder(world: &mut E2eWorld) {
 
 #[when("the user opens interactive chat")]
 async fn open_chat(world: &mut E2eWorld) {
-    let args: &[&str] = if world.chat_use_mock {
-        &["chat", "--chat-mock"]
-    } else {
-        &["chat"]
-    };
+    open_chat_with_flags(world, &[]);
+}
+
+#[when("the user opens interactive chat naming the Anthropic provider")]
+async fn open_chat_naming_a_provider(world: &mut E2eWorld) {
+    // The flag the interactive chat does not apply.
+    open_chat_with_flags(world, &["--provider", "anthropic"]);
+}
+
+/// `rocm chat`, with `--chat-mock` when the scenario asked for the offline
+/// assistant, then `flags`, under a pseudo-terminal.
+fn open_chat_with_flags(world: &mut E2eWorld, flags: &[&str]) {
+    let mut args = vec!["chat"];
+    if world.chat_use_mock {
+        args.push("--chat-mock");
+    }
+    args.extend_from_slice(flags);
     // `rocm chat` starts the embedded daemon too, and discovery is on by default.
     if world.isolated_root.is_some() {
         disable_lemonade_discovery_by_default(world);
     }
-    let session = TuiSession::spawn(world, args)
+    let session = TuiSession::spawn(world, &args)
         .unwrap_or_else(|e| panic!("failed to open interactive chat: {e}"));
     world.tui = Some(session);
 }
@@ -1193,6 +1309,8 @@ async fn external_lifecycle_keys_do_nothing(world: &mut E2eWorld) {
     // One Escape closes the list only if neither key staged an approval or a
     // lifecycle console. In either modal, it dismisses that modal instead and
     // leaves the Services overlay open, which the next step then catches.
+    // Ends on a bare ESC without waiting, so `tests/escape_steps.rs` holds the
+    // step after it to the same rule as after `press_escape`.
     tui.send("\u{1b}").expect("close Services list");
 }
 
@@ -1401,6 +1519,13 @@ async fn open_services_manager_caps_lock(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to open the services manager: {e}"));
 }
 
+/// Sends one bare ESC and does not wait. The step after it must wait for the
+/// screen to show the Escape took effect before any further key is sent: an
+/// ESC that reaches the dashboard in the same read as the next key is decoded
+/// together with it (ESC ESC as one Esc, ESC `q` as Alt+`q`), so a key sent
+/// straight after this one can swallow it. `tests/escape_steps.rs` names the
+/// crossterm code that does this, and fails unless the next step in a feature
+/// file is one of the `Then` steps in its `WAITING_THENS` list.
 #[when("the user presses Escape")]
 async fn press_escape(world: &mut E2eWorld) {
     session(world)
@@ -1541,17 +1666,26 @@ async fn type_into_serve_wizard(world: &mut E2eWorld, text: String) {
 
 #[then("the serve wizard is still open with the host unchanged")]
 async fn serve_wizard_still_open_host_unchanged(world: &mut E2eWorld) {
-    let tui = session(world);
-    tui.wait_until_gone("editing host", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("Host edit was not cancelled by Escape: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Serve a model")
-            && screen.contains("[127.0.0.1]")
-            && !screen.contains("editing host"),
-        "Escape did not cleanly cancel the Host edit:\n{screen}"
-    );
+    // Every part is read from the one frame that ended the wait rather than
+    // from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its Host edit cancelled",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("editing host") {
+                missing.push("the Host edit cancelled".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            if !screen.contains("[127.0.0.1]") {
+                missing.push("\"[127.0.0.1]\" (the host unchanged)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
 }
 
 #[when(expr = "the user presses Down {int} times in the serve wizard")]
@@ -1663,19 +1797,23 @@ async fn serve_wizard_stages_launch_on(world: &mut E2eWorld, engine: String) {
 async fn serve_wizard_approval_closes_wizard_stays(world: &mut E2eWorld) {
     // Waiting for the approval to clear between two Escapes keeps them from
     // coalescing into one in the same PTY read, and shows the first one closed
-    // only the approval.
-    let tui = session(world);
-    tui.wait_until_gone(
-        "Port: automatic; endpoint shown after launch",
-        default_timeout(),
+    // only the approval. Both halves are read from the one frame that ended
+    // the wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its approval closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Port: automatic; endpoint shown after launch") {
+                missing.push("the serve approval closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
     )
-    .await
-    .unwrap_or_else(|e| panic!("the serve approval did not close: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Serve a model"),
-        "Escape on the approval closed the whole wizard:\n{screen}"
-    );
+    .await;
 }
 
 #[then(expr = "the serve wizard refuses to launch and says {string}")]
@@ -1689,6 +1827,29 @@ async fn serve_wizard_refuses_to_launch(world: &mut E2eWorld, message: String) {
         screen.contains("Serve a model") && !screen.contains("Port: automatic;"),
         "a refused launch must leave the form open and stage nothing:\n{screen}"
     );
+}
+
+#[then("the model list closes and the serve wizard stays open")]
+async fn model_list_closes_wizard_stays(world: &mut E2eWorld) {
+    // Waiting for the list to clear between two Escapes keeps them from
+    // coalescing into one in the same PTY read, and shows the first one closed
+    // only the list. Both halves are read from the one frame that ended the
+    // wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its model list closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Pick a model recipe") {
+                missing.push("the model list closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
 }
 
 #[then("the serve wizard is closed")]
@@ -1860,6 +2021,27 @@ async fn accept_local_endpoint(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("local endpoint consent did not appear: {e}"));
     tui.send("y")
         .unwrap_or_else(|e| panic!("failed to accept local endpoint: {e}"));
+}
+
+/// Mid-session re-detect-and-accept, through the `/detect` slash command
+/// (`crates/rocm-dash-tui/src/app/slash.rs`) — the only way to swap the local
+/// engine once chat is already accepted (the pre-accept gate's `d`/`y` keys no
+/// longer apply). Accepting consent already focused the input (see
+/// `send_managed_model_message`), so this types straight into it.
+#[when("the user detects and accepts a local engine")]
+async fn detect_and_accept_local_engine(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("/detect")
+        .unwrap_or_else(|e| panic!("failed to type /detect: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit /detect: {e}"));
+    tui.wait_for_screen("Detected a local engine:", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the local-engine detection offer never appeared: {e}"));
+    tui.send("/detect accept")
+        .unwrap_or_else(|e| panic!("failed to type /detect accept: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit /detect accept: {e}"));
 }
 
 #[when("the user sends a message to the managed model")]
@@ -3259,6 +3441,108 @@ async fn chat_names_the_answering_model(world: &mut E2eWorld) {
         });
 }
 
+#[then("the chat names the newly connected model")]
+async fn chat_names_the_newly_connected_model(world: &mut E2eWorld) {
+    let model = world
+        .model_name
+        .clone()
+        .expect("the scenario's Given must record the newly detected model");
+    let tui = session(world);
+    // No gate to wait out here (chat was already accepted before the
+    // mid-session `/detect accept`), so the rendered title is the only place
+    // this model id appears — unlike `chat_names_the_answering_model`'s first
+    // accept, which also has the pre-accept gate's bare echo to get past.
+    let title = format!("{CHAT_TITLE_NAMING}{model}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never renamed itself to the newly connected model ({title:?}): {e}")
+        });
+}
+
+/// Copied from `crate::llm::DEFAULT_CHAT_MODEL` in
+/// `crates/rocm-dash-tui/src/llm.rs` because this crate does not depend on the
+/// TUI. Change them together.
+const UNRESOLVED_MODEL_PLACEHOLDER: &str = "local-model";
+
+/// Copied from `UNRESOLVED_MODEL_SUFFIX` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs`. Change them together.
+const UNRESOLVED_MODEL_SUFFIX: &str = " (endpoint reported no model)";
+
+/// Copied from `UNRESOLVED_MODEL_SHORT` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs`. Change them together.
+const UNRESOLVED_MODEL_SHORT: &str = "(model unknown)";
+
+#[then("the chat captions the connection as a model the endpoint never named")]
+async fn chat_captions_unresolved_model(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Same hazard as `chat_names_the_answering_model`: the pre-accept gate
+    // echoes the endpoint's own bare config first, so wait it out before
+    // reading the rendered title.
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    let title =
+        format!("{CHAT_TITLE_NAMING}{UNRESOLVED_MODEL_PLACEHOLDER}{UNRESOLVED_MODEL_SUFFIX}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never captioned the connection as unresolved ({title:?}): {e}")
+        });
+}
+
+#[when("the user shrinks the terminal until the chat title narrows")]
+async fn shrink_until_chat_title_narrows(world: &mut E2eWorld) {
+    // Only resizes; the `Then` step after this gates on a post-resize frame,
+    // for the reason `shrink_until_detail_overflows` spells out.
+    session(world)
+        .use_narrow_chat_size()
+        .unwrap_or_else(|e| panic!("failed to narrow the chat panel: {e}"));
+}
+
+#[then("the chat's caption narrows but still never names a model")]
+async fn chat_narrows_caption_to_unresolved_stand_in(world: &mut E2eWorld) {
+    let tui = session(world);
+    // The exact stand-in string is itself the proof the placeholder id was
+    // dropped: `transcript_title` draws this title as one literal
+    // replacement for the full caption, never alongside it, so a frame
+    // containing this exact string cannot also carry the stranded
+    // placeholder id — a separate "frame excludes the placeholder" assertion
+    // on top of this wait could never fail.
+    let title = format!("{CHAT_TITLE_NAMING}{UNRESOLVED_MODEL_SHORT}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the chat never narrowed the caption to the unresolved stand-in ({title:?}): {e}"
+            )
+        });
+}
+
+#[then("the chat names a shortened form of the model, not its full name")]
+async fn chat_names_a_shortened_model(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    // Comfortably inside the cut `transcript_title`'s ellipsis branch keeps —
+    // see `OVERLONG_MODEL_NAME`'s own doc comment — so this does not depend on
+    // the exact column the cut lands on, only that it lands past this prefix.
+    let prefix = format!("{CHAT_TITLE_NAMING}{}", &OVERLONG_MODEL_NAME[..30]);
+    let frame = wait_for_frame(tui, "a shortened model title", move |screen| {
+        if screen.contains(&prefix) {
+            Vec::new()
+        } else {
+            vec![format!("{prefix:?}")]
+        }
+    })
+    .await;
+    assert!(
+        !frame.contains(OVERLONG_MODEL_NAME),
+        "the full model name must not reach the screen once the title shortens it: {frame:?}"
+    );
+}
+
 /// The sentence the Chat tab shows in place of a provider's context-overflow
 /// body, copied from `context_overflow_message` in
 /// `crates/rocm-dash-tui/src/app/chat_runtime.rs` because this crate does not
@@ -4080,6 +4364,32 @@ async fn launcher_exited(world: &mut E2eWorld) {
 #[then("interactive chat exits successfully")]
 async fn interactive_chat_exited(world: &mut E2eWorld) {
     assert_tui_opened(world);
+}
+
+/// The note is written to standard error before the chat takes over the
+/// terminal, so the user reads it once the chat has closed and the terminal is
+/// back on its normal screen; this reads that screen after the exit. Whitespace
+/// is normalised because the 80-column terminal wraps the line. This pins the
+/// wording as the user sees it; that the interactive route is the one that
+/// drops `--provider` is proven by
+/// `chat_route_notes_the_provider_flag_only_where_the_dashboard_drops_it`, and
+/// that `/provider <name>` switches the provider by
+/// `slash_provider_switches_backend` in `rocm-dash-tui`'s `app/slash.rs`.
+#[then("the terminal shows that --provider was not applied and how to switch")]
+async fn terminal_shows_provider_note(world: &mut E2eWorld) {
+    let screen = session(world).drain_final_screen().await;
+    let seen = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        seen.contains(
+            "note: --provider is not applied in the interactive chat, which chooses its own \
+             provider; switch with /provider <name>"
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .as_str()
+        ),
+        "the note was not on the terminal after the chat closed:\n{screen}"
+    );
 }
 
 // ── Then: chat privacy consent gate (real endpoint) ──

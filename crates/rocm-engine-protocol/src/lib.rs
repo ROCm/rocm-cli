@@ -1038,26 +1038,22 @@ mod tests {
     #[test]
     fn endpoint_api_key_from_file_reads_and_trims() {
         let dir = unique_temp_dir("endpoint-key");
-        std::fs::create_dir_all(&dir).unwrap();
         let key_file = dir.join("endpoint-api-key");
         std::fs::write(&key_file, "  secret-key-value\n").unwrap();
         assert_eq!(
             endpoint_api_key_from_file(&key_file),
             Some("secret-key-value".to_owned())
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn endpoint_api_key_from_file_none_for_missing_or_empty() {
         let dir = unique_temp_dir("endpoint-key-empty");
-        std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("does-not-exist");
         assert_eq!(endpoint_api_key_from_file(&missing), None);
         let empty = dir.join("empty");
         std::fs::write(&empty, "   \n").unwrap();
         assert_eq!(endpoint_api_key_from_file(&empty), None);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1066,17 +1062,14 @@ mod tests {
         // through, inject extra lines into the raw `Authorization: Bearer` header.
         // Trimming only strips the ends, so the reader must reject it outright.
         let dir = unique_temp_dir("endpoint-key-crlf");
-        std::fs::create_dir_all(&dir).unwrap();
         let key_file = dir.join("endpoint-key");
         std::fs::write(&key_file, "good-key\r\nX-Injected: value\n").unwrap();
         assert_eq!(endpoint_api_key_from_file(&key_file), None);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn endpoint_api_key_file_if_valid_returns_path_only_when_key_present() {
         let dir = unique_temp_dir("endpoint-key-file-if-valid");
-        std::fs::create_dir_all(&dir).unwrap();
         // A file holding a key resolves to that same path — the packaged
         // llama-server fallback hands this to `--api-key-file` instead of writing a
         // copy, so cleanup stays owned by the caller's key file.
@@ -1092,22 +1085,22 @@ mod tests {
         let empty = dir.join("empty");
         std::fs::write(&empty, "\n").unwrap();
         assert_eq!(endpoint_api_key_file_if_valid(&empty), None);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn test_app_paths(label: &str) -> rocm_core::AppPaths {
+    fn test_app_paths(label: &str) -> (rocm_core::test_scratch::TestRoot, rocm_core::AppPaths) {
         let root = unique_temp_dir(label);
         std::fs::create_dir_all(root.join("data").join("services")).unwrap();
-        rocm_core::AppPaths {
+        let paths = rocm_core::AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
-        }
+        };
+        (root, paths)
     }
 
     #[test]
     fn endpoint_key_file_path_is_deterministic_per_service_under_services_dir() {
-        let paths = test_app_paths("key-file-path");
+        let (_root, paths) = test_app_paths("key-file-path");
         let path = endpoint_key_file_path(&paths, "svc-1");
         assert_eq!(path, paths.services_dir().join("svc-1.endpoint-key"));
         // Same inputs, same path: callers on both sides of a spawn (writer and
@@ -1115,7 +1108,6 @@ mod tests {
         assert_eq!(path, endpoint_key_file_path(&paths, "svc-1"));
         // Different service ids never collide.
         assert_ne!(path, endpoint_key_file_path(&paths, "svc-2"));
-        std::fs::remove_dir_all(&paths.data_dir).ok();
     }
 
     /// A store killed between staging and publishing leaves a staged copy of
@@ -1123,7 +1115,7 @@ mod tests {
     /// another service's key and staged copy alone.
     #[test]
     fn remove_endpoint_key_files_takes_the_key_and_its_leftover_staged_copies() {
-        let paths = test_app_paths("key-file-remove");
+        let (_root, paths) = test_app_paths("key-file-remove");
         let key = endpoint_key_file_path(&paths, "svc-a");
         std::fs::create_dir_all(key.parent().unwrap()).unwrap();
         std::fs::write(&key, "published").unwrap();
@@ -1138,14 +1130,13 @@ mod tests {
         let left = (key.exists(), staged.exists(), other_staged.exists());
         // A second removal finds nothing and is a no-op.
         remove_endpoint_key_files(&paths, "svc-a");
-        std::fs::remove_dir_all(&paths.data_dir).ok();
 
         assert_eq!(left, (false, false, true));
     }
 
     #[test]
     fn endpoint_key_file_if_present_reflects_existence_only() {
-        let paths = test_app_paths("key-file-if-present");
+        let (_root, paths) = test_app_paths("key-file-if-present");
         let service_id = "svc-present";
         // No file written yet: not present, regardless of what a future key
         // would contain.
@@ -1164,7 +1155,6 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert_eq!(endpoint_key_file_if_present(&paths, service_id), None);
-        std::fs::remove_dir_all(&paths.data_dir).ok();
     }
 
     #[test]
@@ -1526,8 +1516,6 @@ mod tests {
                 .executable_path,
             first_lemonade
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1555,14 +1543,7 @@ mod tests {
         );
     }
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "rocm-engine-protocol-{label}-{}-{unique}",
-            std::process::id()
-        ))
+    fn unique_temp_dir(label: &str) -> rocm_core::test_scratch::TestRoot {
+        rocm_core::test_scratch::TestRoot::new(&format!("rocm-engine-protocol-{label}"))
     }
 }

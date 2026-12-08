@@ -726,7 +726,6 @@ pub(crate) mod tests {
     use rocm_core::{AppPaths, ManagedServiceRecord, RocmCliConfig};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
-    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
 
@@ -909,6 +908,11 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    // A cloud provider stays off until `rocm config enable-provider`, and a
+    // prompt to it fails before any API-key lookup or network access. Once on,
+    // its requests go through ureq in this process (`post_json_with_headers` and
+    // its streaming sibling), never through `curl`, so a key never appears in a
+    // child's command line; no test pins that.
     #[test]
     fn remote_provider_chat_requires_config_opt_in_before_env_or_network() {
         let (_root, paths) = temp_app_paths("remote-provider-chat-disabled");
@@ -2028,7 +2032,11 @@ pub(crate) mod tests {
     /// leaves behind.
     fn ready_service_that_dies_mid_chunked_stream(
         name: &str,
-    ) -> Result<(PathBuf, AppPaths, thread::JoinHandle<Result<String>>)> {
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        thread::JoinHandle<Result<String>>,
+    )> {
         ready_service_answering_chat_with(name, answer_then_die_on_a_chunk_boundary)
     }
 
@@ -2055,7 +2063,11 @@ pub(crate) mod tests {
     fn ready_service_answering_chat_with(
         name: &str,
         mut respond: impl FnMut(&mut TcpStream) -> Result<()> + Send + 'static,
-    ) -> Result<(PathBuf, AppPaths, thread::JoinHandle<Result<String>>)> {
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        thread::JoinHandle<Result<String>>,
+    )> {
         let (root, paths) = temp_app_paths(name);
         paths.ensure()?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -2180,6 +2192,14 @@ pub(crate) mod tests {
         );
         Ok(())
     }
+
+    // The `serve_smoke_test` tests below run the real smoke test against a
+    // local mock engine over a socket;
+    // `serve_smoke_test_fails_and_summary_says_so_when_engine_dies_mid_chunked_stream`
+    // also renders the summary from the outcome. What the smoke test detects
+    // and what it does not is stated in the docs of `run_smoke_test` and
+    // `SmokeOutcome` in serve_summary.rs, including the false pass that routing
+    // by model name allows.
 
     /// `rocm serve`'s post-launch smoke test is the CLI's streaming consumer. An
     /// engine that dies mid-answer must make the smoke test fail, and the
@@ -2791,26 +2811,14 @@ pub(crate) mod tests {
         body.len() >= content_length
     }
 
-    fn temp_app_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("providers")
-            .join(format!(
-                "rocm-provider-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        let _ = fs::remove_dir_all(&root);
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn temp_app_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-provider-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]

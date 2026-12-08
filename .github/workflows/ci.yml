@@ -479,7 +479,7 @@ jobs:
 
       - name: Install cargo-nextest
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest
 
@@ -509,12 +509,14 @@ jobs:
 
       - name: Test rocm-core with e2e-test-hooks
         # The simulated-host-root tests (`hardware_root.rs`, and the planted-root
-        # probe tests in `examine.rs`) only exist with this feature, which no
-        # other unit-test, nextest or clippy invocation enables. Without this
-        # step they are not even compiled in CI, so a probe reverted to a raw
-        # path would pass everything automated. Runs only when rocm-core is in
-        # the affected selection (or the whole workspace is), since nothing
-        # outside the crate can change these results.
+        # probe tests in `examine.rs`) only exist with this feature, which the
+        # plain nextest step above does not enable. The `rocm` step below
+        # turns it on in rocm-core too but runs only rocm's own tests, and the
+        # feature-on clippy step compiles these tests without running them, so
+        # without this step a probe reverted to a raw path would pass
+        # everything automated. Runs only when rocm-core is in the affected
+        # selection (or the whole workspace is), since nothing outside the
+        # crate can change these results.
         #
         # This is a sample, not full coverage of the routed reads. The probe
         # tests assert only the KFD topology (GPU node count and gfx target),
@@ -543,6 +545,26 @@ jobs:
           && (steps.sel.outputs.sel == '--workspace'
               || contains(format('{0} ', steps.sel.outputs.sel), '-p rocm-core '))
         run: cargo nextest run --locked -p rocm-core --lib --features e2e-test-hooks
+
+      - name: Test rocm with e2e-test-hooks
+        # Runs the whole rocm suite with the feature on, not only the tests
+        # that exist only with it (the low-VRAM hook in `gpu_policy.rs`, and
+        # the `system_packages.rs` tests that plant a simulated host root),
+        # which the feature-on clippy step compiles but only this step runs.
+        # Tests gated on the feature being off (`cfg(not(..))`, as in
+        # `dash.rs`) are not built here; the plain nextest step runs them.
+        # The selection gate is the rocm-core step's: the trailing space stops
+        # `-p rocm-core` from satisfying a check for `-p rocm `. The step uses
+        # nextest so that each test is its own process: the feature-only tests
+        # set process-wide variables the hooks read (`ROCM_E2E_FORCE_LOW_VRAM`,
+        # and the simulated host root) while holding `ScopedTestEnv`'s lock,
+        # but the hooks read them without it, so under a threaded `cargo test`
+        # another test reaching a hook in that window could see them.
+        if: >-
+          needs.changes.outputs.rust == 'true'
+          && (steps.sel.outputs.sel == '--workspace'
+              || contains(format('{0} ', steps.sel.outputs.sel), '-p rocm '))
+        run: cargo nextest run --locked -p rocm --features rocm/e2e-test-hooks
 
   # The Windows lane is two parallel jobs (`windows-debug`, `windows-release`)
   # joined by `windows-build-and-test` below. One serial job was the longest pole
@@ -663,9 +685,12 @@ jobs:
       # of every platform conditional and never sees the `cfg(windows)` side.
       # Windows-gated code was therefore outside the warnings-as-errors gate
       # entirely — not merely under-linted — so a lint could land there and no
-      # check in the set could fail. This mirrors the two invocations the Linux
-      # `clippy` job runs; the second is separate because the `e2e` target sets
-      # `test = false`, so `--all-targets` does not build it.
+      # check in the set could fail. This mirrors the Linux `clippy` job's
+      # plain workspace pass and its e2e-harness pass. The e2e-harness pass is
+      # separate because the `e2e` target sets `test = false`, so
+      # `--all-targets` does not build it. The `e2e-test-hooks` feature-on
+      # pass runs on Linux only, so the feature's code as compiled for Windows
+      # is not linted by any CI clippy step.
       #
       # Runs before the build so a lint failure costs seconds rather than the
       # full build and test cycle.
@@ -692,6 +717,16 @@ jobs:
       - name: Test
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
+        # Test scratch directories (rocm_core::test_scratch::TestRoot) go in the
+        # system temp dir unless ROCM_TEST_WORK_DIR says otherwise. On this
+        # runner that is %TEMP% on the system drive; with the scratch there, the
+        # rocm binary's tests took 221 s in one run against 143-175 s on main,
+        # and the wall-clock bound in service_control.rs's
+        # restart_gives_up_on_a_stuck_launch_lock_and_says_the_service_is_stopped
+        # tipped over. runner.temp is on the work drive, where the scratch was
+        # before it moved out of the checkout.
+        env:
+          ROCM_TEST_WORK_DIR: ${{ runner.temp }}
         run: cargo test --workspace --all-targets
 
       # Surface the cache hit rate for the workspace build/test so the effect is
@@ -1200,7 +1235,7 @@ jobs:
       # commit whose checksum map already has an entry for the prek version below
       # — an earlier commit lacking that entry would make the action skip the
       # check instead of failing closed.
-      - uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+      - uses: j178/prek-action@7b101f8338a08d2bd6fdb3625e4e7692428763a3 # v3.1.1
         with:
           prek-version: 0.4.5
           extra-args: --all-files --no-group local-tools
@@ -1362,6 +1397,17 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # A second pass, not a replacement: each `e2e-test-hooks` seam has a
+      # feature-off half (the `cfg(not(..))` fallbacks in, e.g., comfyui.rs,
+      # service_control.rs, amd_smi.rs and hardware_root.rs) that only the run
+      # above compiles, and a feature-on half, including the tests that exist
+      # only with the feature, that only this one does. Enabling it on `rocm`
+      # turns it on in rocm-core and the engine crates as well, so the
+      # rocm-core and Lemonade seams are linted here too.
+      - name: Clippy (e2e-test-hooks)
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy --locked --workspace --all-targets --features rocm/e2e-test-hooks -- -D warnings
+
       # The e2e-cucumber `e2e` target sets `test = false` (so nextest/`cargo test
       # --all-targets` skip the custom harness), which also excludes it from
       # `clippy --all-targets` above — leaving the ~1.6k lines of harness + step
@@ -1486,7 +1532,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-llvm-cov
 
@@ -1557,11 +1603,11 @@ jobs:
         if: needs.changes.outputs.lint == 'true'
         run: cargo xtask powershell-lint --shell powershell
 
-  # Grades the published Agent Skills under skills/ with AMD's skillscope
+  # Grades the published Agent Skills under skills/ with AMD's skillgauge
   # harness. Only the `structural` command runs: it needs no agent, no API key
   # and no network beyond the install, so a red run is never wrong for a
   # reason of its own. It is advisory today, not blocking: `Skill checks
-  # (skillscope)` (this job's `name:`, not the `skill-evals` job id) is not a
+  # (skillgauge)` (this job's `name:`, not the `skill-evals` job id) is not a
   # required status check in branch protection, so a failing run does not
   # stop a merge. An admin must add that exact context to make it blocking.
   # It checks the frontmatter an agent runtime
@@ -1582,7 +1628,7 @@ jobs:
   # frontmatter this check requires would inject that frontmatter into a live
   # prompt.
   skill-evals:
-    name: Skill checks (skillscope)
+    name: Skill checks (skillgauge)
     runs-on: ubuntu-24.04 # one LTS: lint/hygiene only, nothing here depends on the image
     timeout-minutes: 10
     needs: changes
@@ -1593,7 +1639,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The `skillscope` step below names skills/rocm-doctor explicitly, so a
+      # The `skillgauge` step below names skills/rocm-doctor explicitly, so a
       # third skills/<name>/ folder added later would pass this job green
       # while never being graded -- the same silent-non-grading failure this
       # job exists to catch, just one level deeper. Fail loudly instead: any
@@ -1616,7 +1662,7 @@ jobs:
             case " $known " in
               *" $name "*) ;;
               *)
-                echo "::error::skills/$name is neither graded by skill-evals nor excluded by design ($known). Add it to the skillscope step's 'skills:' input, or add it to this guard's exclusion list with the reason, before merging." >&2
+                echo "::error::skills/$name is neither graded by skill-evals nor excluded by design ($known). Add it to the skillgauge step's 'skills:' input, or add it to this guard's exclusion list with the reason, before merging." >&2
                 exit 1
                 ;;
             esac
@@ -1624,16 +1670,16 @@ jobs:
 
       # The action is only a launcher: it sets up Python and uv, resolves which
       # build of the harness to run, and execs it. It imports nothing from
-      # skillscope, so pinning it to a release SHA cannot break on a payload
+      # skillgauge, so pinning it to a release SHA cannot break on a payload
       # version it predates. What the pin does NOT cover: the composite's own
       # steps (setup-python, setup-uv, setup-node) are on their own moving
       # tags, and the harness itself is resolved at runtime via
-      # `uvx --from git+.../skillscope@<ref>` with no lockfile. Unlike this
+      # `uvx --from git+.../skillgauge@<ref>` with no lockfile. Unlike this
       # repo's usual SHA pin (AGENTS.md #6), this one does not reach the code
       # that actually runs. install-claude stays off; structural needs no
       # agent.
       - name: Check skill structure, dataset, and references
-        uses: amd/skillscope@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
+        uses: amd/skillgauge@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
         with:
           command: structural
           skills: skills/rocm-doctor
