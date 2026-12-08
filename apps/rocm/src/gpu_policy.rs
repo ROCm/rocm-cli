@@ -30,7 +30,7 @@
 //! count (`detect_gpu_count`), and whether the GPU a serve launches on shares
 //! system memory (`host_gpu_shares_system_memory`, with
 //! `host_gpu_shares_system_memory_with`, `apu_target_shares_system_memory` and
-//! `usable_gpus_leave_target_attributable` beneath it; added after the
+//! `gpu_selection_leaves_target_attributable` beneath it; added after the
 //! relocation, so not part of it).
 //!
 //! One item physically interleaved in this span in `main.rs` stayed there
@@ -59,7 +59,7 @@
 //! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
 //! `drm_device_is_amd`, `parse_gpu_vram_usage`, `gpu_low_memory_warning`,
 //! `busy_gpu_indices`, `host_gpu_shares_system_memory_with`,
-//! `apu_target_shares_system_memory`, and `usable_gpus_leave_target_attributable`
+//! `apu_target_shares_system_memory`, and `gpu_selection_leaves_target_attributable`
 //! have no callers outside this module and stay private;
 //! `GpuVramUsage` and its fields are `pub(crate)` for the same reason —
 //! `model_fit.rs`'s `classify_accelerator_memory`, `serve_cmd.rs`'s
@@ -1027,31 +1027,47 @@ pub(crate) fn vram_capacity_is_meaningful(gfx_target: Option<&str>, gpu_count: u
 /// than of a card's own.
 ///
 /// True for an APU part ([`rocm_core::gfx_is_apu_family`]) on a host where at most
-/// one GPU is usable. The target names a *part* and detection yields one target for
-/// the whole machine, so when two or more GPUs are usable it cannot be attributed
-/// to the GPU the server will use, and the answer is false (the same condition
-/// [`vram_capacity_is_meaningful`] applies, there by `amd-smi`'s count). That
-/// includes a launch pinned to the APU with `--gpu <index>` on a host that also
-/// has a discrete card: nothing here says which of the usable GPUs the target
-/// names, and pairing them by ordinal would be a guess on exactly the hosts that
-/// make it. A `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask that leaves one GPU
-/// does make the answer true, because `visible_gpu_indices` is already after the
-/// mask.
+/// one GPU is usable and no GPU visibility mask is set. The target is a host-wide
+/// fact: [`rocm_core::detect_host_gfx_target`] reads the KFD topology without the
+/// mask and names the lowest-numbered node (`detect_kfd_gfx_target_in` in
+/// `rocm-core`'s `host_gpu/linux.rs`), so it names a *part*, not the GPU the
+/// server will use. Two things can leave the two apart, and in both the answer is
+/// false:
+///
+/// - two or more GPUs are usable (the same condition [`vram_capacity_is_meaningful`]
+///   applies, there by `amd-smi`'s count). That includes a launch pinned to the
+///   APU with `--gpu <index>` on a host that also has a discrete card: nothing
+///   here says which of the usable GPUs the target names, and pairing them by
+///   ordinal would be a guess on exactly the hosts that make it;
+/// - a `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask is set
+///   ([`rocm_core::gpu_visibility_mask_in_effect`]). A mask that leaves one GPU
+///   does not make it the APU: on an APU beside a discrete card, a mask isolating
+///   the discrete card also leaves one usable GPU, while the target above still
+///   names the APU, so the one-GPU count cannot stand in for attribution. Honouring
+///   a mask would mean re-applying it to the KFD nodes in HIP order, which no lane
+///   here can verify, so a mask in effect is treated as unattributable, as
+///   [`rocm_core::pinned_gpu_name`] treats it. This costs an APU-only host that
+///   sets a mask the default; `--gpu-memory-utilization` is still the way to choose
+///   a reservation there.
 ///
 /// `visible_gpu_indices` is [`rocm_core::usable_amd_gpu_indices`], which `serve`
 /// computes anyway, so this spawns no `amd-smi`. `None` is an availability the
-/// probe could not read (a non-Linux target, KFD and DRM both unreadable, or a mask
-/// it cannot interpret such as one naming UUIDs); it is treated as one GPU, since
-/// the APU target is then the only evidence. A wrong "true" caps the whole
-/// reservation (weights plus KV cache) at that share, so a model that does not fit
-/// in it fails to start rather than getting a smaller cache; the serve output names
-/// the value and `--gpu-memory-utilization` overrides it.
+/// probe could not read (a non-Linux target, or KFD and DRM both unreadable); with
+/// no mask it is treated as one GPU, since the APU target is then the only
+/// evidence. (A mask it cannot interpret, such as one naming UUIDs, is a mask, and
+/// is declined above.) A wrong "true" caps the whole reservation (weights plus KV
+/// cache) at that share, so a model that does not fit in it fails to start rather
+/// than getting a smaller cache; the serve output names the value and
+/// `--gpu-memory-utilization` overrides it.
 pub(crate) fn host_gpu_shares_system_memory(
     host_gpu_summary: Option<&rocm_core::HostGpuSummary>,
     visible_gpu_indices: Option<&[u32]>,
 ) -> bool {
     host_gpu_shares_system_memory_with(host_gpu_summary, rocm_core::detect_host_gfx_target, || {
-        usable_gpus_leave_target_attributable(visible_gpu_indices)
+        gpu_selection_leaves_target_attributable(
+            visible_gpu_indices,
+            rocm_core::gpu_visibility_mask_in_effect(),
+        )
     })
 }
 
@@ -1080,11 +1096,15 @@ fn apu_target_shares_system_memory(
     gfx_target.is_some_and(rocm_core::gfx_is_apu_family) && count_leaves_target_attributable()
 }
 
-/// The count half of [`host_gpu_shares_system_memory`]: one usable GPU, or a set
-/// that could not be read, leaves the host's single gfx target attributable to the
-/// GPU the server uses; two or more do not.
-fn usable_gpus_leave_target_attributable(visible_gpu_indices: Option<&[u32]>) -> bool {
-    visible_gpu_indices.is_none_or(|indices| indices.len() <= 1)
+/// The GPU-selection half of [`host_gpu_shares_system_memory`]: no visibility
+/// mask, and one usable GPU or a set that could not be read, leave the host's
+/// single gfx target attributable to the GPU the server uses; a mask, or two or
+/// more usable GPUs, do not.
+fn gpu_selection_leaves_target_attributable(
+    visible_gpu_indices: Option<&[u32]>,
+    mask_in_effect: bool,
+) -> bool {
+    !mask_in_effect && visible_gpu_indices.is_none_or(|indices| indices.len() <= 1)
 }
 
 /// The serve plan's low-VRAM warning, withheld on hosts where the VRAM figures
@@ -1234,17 +1254,67 @@ mod tests {
 
     #[test]
     fn a_second_usable_gpu_makes_the_apu_target_unattributable() {
-        use super::usable_gpus_leave_target_attributable as attributable;
-        assert!(attributable(Some(&[0])));
+        use super::gpu_selection_leaves_target_attributable as attributable;
+        assert!(attributable(Some(&[0]), false));
         // An authoritative "no usable GPU" is not more than one either. It never
         // reaches a vLLM spawn (`serve()` refuses a GPU-required launch first), so
         // the answer is only stated here, not relied on.
-        assert!(attributable(Some(&[])));
-        // A set that could not be read counts as one GPU; see the caller.
-        assert!(attributable(None));
-        assert!(!attributable(Some(&[0, 1])));
-        // After the visibility mask: two present, one visible is one usable.
-        assert!(attributable(Some(&[1])));
+        assert!(attributable(Some(&[]), false));
+        // A set that could not be read, with no mask to blame, counts as one GPU;
+        // see the caller.
+        assert!(attributable(None, false));
+        assert!(!attributable(Some(&[0, 1]), false));
+    }
+
+    #[test]
+    fn a_visibility_mask_makes_the_apu_target_unattributable() {
+        use super::gpu_selection_leaves_target_attributable as attributable;
+        // The mask is declined whatever it leaves usable, because the gfx target
+        // is read without it: one GPU after the mask is not the GPU the target
+        // names. Dropping the mask term turns each of these red.
+        assert!(!attributable(Some(&[0]), true));
+        assert!(!attributable(Some(&[]), true));
+        // A mask the probe could not interpret (UUIDs) is still a mask.
+        assert!(!attributable(None, true));
+        assert!(!attributable(Some(&[0, 1]), true));
+    }
+
+    #[test]
+    fn a_mask_isolating_a_non_apu_gpu_does_not_get_the_apu_default() {
+        use super::gpu_selection_leaves_target_attributable as attributable;
+        use super::host_gpu_shares_system_memory_with as shares;
+        // An APU beside a discrete card: the host-wide target names the APU
+        // (lowest KFD node), and a mask that keeps only the discrete card leaves
+        // exactly one usable GPU. Without the mask term this host would be given
+        // the 0.3 cap for a GPU that does not share system memory.
+        let apu = host_gpu("gfx1151");
+        assert!(!shares(
+            Some(&apu),
+            || None,
+            || attributable(Some(&[0]), true)
+        ));
+        // The same target and the same single usable GPU, with no mask, is the
+        // APU-only host: it does get the default, so the mask is what differs.
+        assert!(shares(
+            Some(&apu),
+            || None,
+            || attributable(Some(&[0]), false)
+        ));
+    }
+
+    #[test]
+    fn a_mask_on_an_apu_only_host_does_not_get_the_apu_default() {
+        use super::gpu_selection_leaves_target_attributable as attributable;
+        use super::host_gpu_shares_system_memory_with as shares;
+        // One GPU, the APU, and a mask naming it: still declined, since the code
+        // cannot tell this host from the APU-plus-discrete one above without
+        // re-applying the mask to the KFD nodes. The documented cost of declining.
+        let apu = host_gpu("gfx1151");
+        assert!(!shares(
+            Some(&apu),
+            || None,
+            || attributable(Some(&[0]), true)
+        ));
     }
 
     #[test]

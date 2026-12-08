@@ -2144,7 +2144,8 @@ same as without `--engine`.
 ### 6f. The APU memory default
 
 Needs an APU host (for example Strix Halo, native or WSL2) with no discrete GPU
-beside it. Run without `--gpu-memory-utilization`:
+beside it and neither `HIP_VISIBLE_DEVICES` nor `ROCR_VISIBLE_DEVICES` set. Run
+without `--gpu-memory-utilization`:
 
 ```bash
 rocm serve <small model> --engine vllm
@@ -2169,14 +2170,25 @@ Expected result:
 - Stop that server (`rocm services stop <service id> --yes`) and run the 0.8
   command again: it launches a new server, whose recipe carries 0.8, and no
   default note is printed.
-- On a host with more than one usable GPU (a discrete one beside the APU, after
-  `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES`), no default is applied. With
-  `HIP_VISIBLE_DEVICES` set to the APU's ordinal only, the default is applied. If
-  the usable set cannot be read it counts as one GPU and the default is applied.
-  Scenarios serve-81, serve-82 and serve-80 (respectively) cover these against a
-  planted kernel topology (see the comment above serve-80 in
-  [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature));
-  this step is for a real host.
+- The same note is printed on the other outputs. Piped (`rocm serve ... | cat`) it
+  is a `note:` line in the plain output; with `--verbose` (or `--foreground`) it
+  is printed before the engine log starts streaming; and `rocm serve <small model>
+  --engine vllm --verbose` against the server still running from above says the
+  model is already being served and notes the reservation it runs with.
+  Scenarios serve-84, serve-85 and serve-86 (respectively) cover these; this step
+  is for a real host.
+- On a host with more than one usable GPU (a discrete one beside the APU), no
+  default is applied and no note is printed. Neither is it when
+  `HIP_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` is set, whatever the mask leaves:
+  the APU's ordinal alone, the discrete card's alone, a UUID. An APU-only host
+  that sets a mask keeps vLLM's own default too; that is the cost of not guessing
+  which GPU a mask leaves. If the usable set cannot be read and no mask is set it
+  counts as one GPU and the default is applied. Scenarios serve-81 (two usable
+  GPUs), serve-82 (a mask keeping the APU), serve-87 (a mask keeping the discrete
+  card) and serve-80 (a UUID mask on an APU-only host) cover these against a
+  planted kernel topology (they are in
+  [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature),
+  where the comment above serve-80 says why); this step is for a real host.
 - A model whose catalog recipe already sets `--gpu-memory-utilization` keeps
   that value and prints no default note. No recipe in
   [model_catalog.json](../crates/rocm-core/src/model_catalog.json) sets one today,

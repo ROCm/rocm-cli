@@ -6161,12 +6161,13 @@ fn plant_the_shared_pool_apu(world: &mut E2eWorld) {
 #[given(
     "a machine whose only GPU shares system memory, and whose GPU visibility mask names a GPU by UUID"
 )]
-async fn machine_whose_usable_gpus_cannot_be_read(world: &mut E2eWorld) {
-    // The set of usable GPUs is read from the KFD topology under the visibility
-    // mask (`rocm_core::usable_amd_gpu_indices`), and a mask that names a GPU by
-    // UUID is one that ordinal-only probe cannot interpret: it answers "unknown",
-    // not "none". That is the shape of an unreadable count this scenario is
-    // about; unknown is taken as one GPU, so the APU is still given the default.
+async fn machine_whose_gpu_mask_names_a_uuid(world: &mut E2eWorld) {
+    // Any visibility mask is declined (the host's gfx target is read without it,
+    // so one GPU after the mask is not necessarily the one the target names), and
+    // one naming a GPU by UUID is also one the ordinal-only usable-GPU probe
+    // cannot interpret (`rocm_core::usable_amd_gpu_indices` answers "unknown").
+    // The host has a single GPU, so this is the APU-only host that pays for the
+    // rule, as the module comment above serve-80 says.
     plant_the_shared_pool_apu(world);
     world.command_env.push((
         "HIP_VISIBLE_DEVICES",
@@ -6184,15 +6185,27 @@ async fn machine_with_a_second_usable_gpu(world: &mut E2eWorld) {
 }
 
 #[given(
-    "a machine whose integrated GPU shares system memory, beside a second GPU it is told not to use"
+    "a machine whose integrated GPU shares system memory, beside a second GPU, with a visibility mask keeping only the integrated one"
 )]
-async fn machine_with_a_second_gpu_masked_away(world: &mut E2eWorld) {
+async fn machine_with_a_mask_keeping_only_the_apu(world: &mut E2eWorld) {
     // The same two GPUs, with `HIP_VISIBLE_DEVICES` leaving the APU (ordinal 0,
     // the first KFD node) as the only one this launch can use, which is the one
     // way a user pins a launch to the APU on such a host.
     plant_the_shared_pool_apu(world);
     plant_second_kfd_gpu(world);
     world.command_env.push(("HIP_VISIBLE_DEVICES", "0".into()));
+}
+
+#[given(
+    "a machine whose integrated GPU shares system memory, beside a second GPU, with a visibility mask keeping only the second one"
+)]
+async fn machine_with_a_mask_keeping_only_the_second_gpu(world: &mut E2eWorld) {
+    // The same two GPUs, with `HIP_VISIBLE_DEVICES` leaving the discrete card
+    // (ordinal 1, the second KFD node) as the only usable GPU. The host-wide gfx
+    // target still names the APU, which is the mismatch a one-GPU count cannot see.
+    plant_the_shared_pool_apu(world);
+    plant_second_kfd_gpu(world);
+    world.command_env.push(("HIP_VISIBLE_DEVICES", "1".into()));
 }
 
 /// Put an `amd-smi` on PATH that reports exactly one GPU of `total_vram_bytes`,

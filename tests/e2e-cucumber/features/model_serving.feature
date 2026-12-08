@@ -1414,27 +1414,35 @@ Feature: Model serving
     When the user opens its interactive serve summary
     Then the summary reflects the reused already-running service
 
-  # The usable-GPU set decides the default as well, which serve-76 to serve-79 do not
-  # reach: their planted host has exactly one GPU and no visibility mask. The set is
-  # read from the KFD topology under `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES`
-  # (`rocm_core::usable_amd_gpu_indices`), with no `amd-smi` involved. A set that
-  # cannot be read is taken as one GPU, so the APU default is still applied; a
-  # second usable GPU makes the host's single gfx target unattributable to the GPU
-  # the server will use, so it is not; and a mask that leaves only the APU makes it
-  # attributable again. Each reads the engine recipe recorded for the launch (what
-  # the engine is started with) beside the summary, so the scenario fails on the
-  # decision itself and not on a probe having run.
+  # The usable-GPU set and the visibility mask decide the default as well, which
+  # serve-76 to serve-79 do not reach: their planted host has exactly one GPU and no
+  # mask. The host's gfx target is read from the KFD topology without the mask and
+  # names the lowest-numbered node, so it names a part, not the GPU the server will
+  # use. A second usable GPU leaves the two apart, and so does any
+  # `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask: one GPU after the mask is not
+  # the one the target names (on an APU beside a discrete card, a mask that keeps
+  # only the discrete card also leaves one), and honouring the mask would mean
+  # re-applying it to the KFD nodes in HIP order. So each of these is left on
+  # vLLM's own reservation, with no note: two usable GPUs (serve-81), a mask that
+  # keeps only the APU (serve-82), a mask that keeps only the discrete card
+  # (serve-87, the case a one-GPU count would get wrong: it would cap a discrete
+  # card at the APU's share), and a mask that names a GPU by UUID, which the usable-
+  # GPU probe cannot read by ordinal (serve-80). Each reads the engine recipe
+  # recorded for the launch (what the engine is started with) beside the summary, so
+  # the scenario fails on the decision itself and not on a probe having run. No
+  # `amd-smi` is involved in any of them.
   #
-  # serve-82 is also what keeps serve-81 from passing for the wrong reason: it plants
-  # the same two KFD nodes, so the host's gfx target is still read as the APU there,
-  # and only the mask differs.
-  @id:serve-apu-vllm-reserves-a-smaller-share-when-the-gpu-count-is-unreadable @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
-  Scenario: serve-80 - An APU whose usable GPUs cannot be read is still given the smaller reservation
+  # serve-82 and serve-87 plant the same two KFD nodes as serve-81, so the host's
+  # gfx target still reads as the APU in all three, and only the mask differs. The
+  # APU-only host that sets a mask pays for this (serve-80 is that host): it keeps
+  # vLLM's own default, and `--gpu-memory-utilization` is how it chooses a value.
+  @id:serve-apu-vllm-keeps-its-own-default-under-a-gpu-mask-it-cannot-read @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-80 - An APU launched under a GPU visibility mask naming a UUID is left on vLLM's own memory reservation
     Given a machine whose only GPU shares system memory, and whose GPU visibility mask names a GPU by UUID
     And a managed vLLM launch that becomes ready and whose engine answers
     When the user opens the interactive serve summary against that engine
-    Then the deployment summary says vLLM was given a smaller memory reservation
-    And the launched vLLM server was started with a 0.3 memory reservation
+    Then the launched vLLM server was left on vLLM's own memory reservation
+    And the deployment summary does not mention a default memory reservation
 
   @id:serve-apu-vllm-keeps-its-own-default-beside-a-second-gpu @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-81 - An APU beside a second GPU is left on vLLM's own memory reservation
@@ -1444,13 +1452,13 @@ Feature: Model serving
     Then the launched vLLM server was left on vLLM's own memory reservation
     And the deployment summary does not mention a default memory reservation
 
-  @id:serve-apu-vllm-reserves-a-smaller-share-when-a-mask-leaves-only-the-apu @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
-  Scenario: serve-82 - An APU beside a second GPU the launch is told not to use is given the smaller reservation
-    Given a machine whose integrated GPU shares system memory, beside a second GPU it is told not to use
+  @id:serve-apu-vllm-keeps-its-own-default-when-a-mask-leaves-only-the-apu @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-82 - An APU beside a second GPU, with a visibility mask keeping only the APU, is left on vLLM's own memory reservation
+    Given a machine whose integrated GPU shares system memory, beside a second GPU, with a visibility mask keeping only the integrated one
     And a managed vLLM launch that becomes ready and whose engine answers
     When the user opens the interactive serve summary against that engine
-    Then the deployment summary says vLLM was given a smaller memory reservation
-    And the launched vLLM server was started with a 0.3 memory reservation
+    Then the launched vLLM server was left on vLLM's own memory reservation
+    And the deployment summary does not mention a default memory reservation
 
   # The out-of-memory advice follows what the launch ran with. "vLLM reserves ~90%
   # by default ... lower the reservation (e.g. 0.5)" is true of a launch on vLLM's
@@ -1503,3 +1511,15 @@ Feature: Model serving
     And a live managed vLLM serve that was started with the APU memory default is already running
     When the user attaches to that running serve with --verbose
     Then the serve reports the model is already being served and notes the reservation it runs with
+
+  # The case that made the mask a reason to decline: an APU beside a discrete card,
+  # with a mask that keeps only the discrete card. One GPU is usable, so a count of
+  # one would call it attributable, and the host-wide gfx target still names the
+  # APU, so the discrete card would be capped at the APU's share of memory.
+  @id:serve-discrete-gpu-isolated-by-a-mask-keeps-its-own-default @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-87 - A discrete GPU isolated by a visibility mask beside an APU is left on vLLM's own memory reservation
+    Given a machine whose integrated GPU shares system memory, beside a second GPU, with a visibility mask keeping only the second one
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then the launched vLLM server was left on vLLM's own memory reservation
+    And the deployment summary does not mention a default memory reservation

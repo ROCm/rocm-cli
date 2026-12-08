@@ -468,18 +468,30 @@ lock, in the same step that decides between reusing a server and spawning one
 exits after `rocm serve` starts but before the lock is taken does not cost the
 new launch its default.
 
-It applies only when `rocm serve` can attribute the APU to the server's GPU: a
-host with more than one usable GPU (a discrete GPU beside the APU) keeps vLLM's
-default, because the one detected target cannot say which GPU the server uses.
-"Usable" is `rocm_core::usable_amd_gpu_indices`: the GPUs in the kernel's
-compute topology after `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` are
-applied, so `HIP_VISIBLE_DEVICES=<the APU's ordinal>` on such a host leaves one
-usable GPU and the default is applied. A set that cannot be read (the topology is
-unreadable, or the mask names GPUs by UUID) counts as one GPU, so the default is
-applied then. Pinning the launch with `--gpu <index>` does not change the count:
-on a host with an APU and a discrete card and no mask, that launch keeps vLLM's
-default even when the index is the APU's, because nothing here says which of the
-usable GPUs the detected target names.
+It applies only when `rocm serve` can attribute the APU to the server's GPU. The
+host's one detected target names a part (the lowest-numbered GPU in the kernel's
+compute topology, read without any GPU visibility mask), not necessarily the GPU
+the server will use, so the default is not applied, and vLLM keeps its own, in
+either of these cases:
+
+- More than one GPU is usable (a discrete GPU beside the APU). "Usable" is
+  `rocm_core::usable_amd_gpu_indices`: the GPUs in the kernel's compute topology
+  after the visibility mask. Pinning the launch with `--gpu <index>` does not
+  change the count: on a host with an APU and a discrete card and no mask, that
+  launch keeps vLLM's default even when the index is the APU's, because nothing
+  here says which of the usable GPUs the detected target names.
+- `HIP_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` is set, whatever it leaves.
+  On an APU beside a discrete card, a mask keeping only the discrete card also
+  leaves one usable GPU while the target still names the APU, so one GPU after the
+  mask does not say which GPU it is, and applying the default would cap a discrete
+  card at the APU's share. Telling the two apart would mean re-applying the mask to
+  the topology in HIP order, which `rocm serve` does not do. The cost is that an
+  APU-only host that sets a mask keeps vLLM's default too; pass
+  `--gpu-memory-utilization` there to choose a value.
+
+When the usable set cannot be read at all (a platform without the topology, or the
+topology unreadable) and no mask is set, it counts as one GPU and the default is
+applied.
 
 ### Shared or busy GPUs
 
