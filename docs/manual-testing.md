@@ -2396,6 +2396,37 @@ Expected result:
   `HOME=$(mktemp -d) rocm uninstall --keep-binaries --dry-run`, then `ls -A`
   on that folder. It adds no line about how to remove anything (scenario
   `uninstall-09`).
+- On Linux or WSL, with the config folder a link to another folder that also
+  holds the cache (the layout of a config folder moved to a bigger disk,
+  scenario `uninstall-29`), the cache is left in place, and neither the review
+  nor the run calls it removed. Use a scratch home, so every folder is inside it:
+
+  ```bash
+  scratch=$(mktemp -d)
+  mkdir -p "$scratch/bigdisk/rocm/cache"
+  echo cached > "$scratch/bigdisk/rocm/cache/keep.txt"
+  ln -s "$scratch/bigdisk/rocm" "$scratch/.rocm"
+  env HOME="$scratch" ROCM_CLI_CONFIG_DIR="$scratch/.rocm" \
+    ROCM_CLI_DATA_DIR="$scratch/data" ROCM_CLI_CACHE_DIR="$scratch/.rocm/cache" \
+    rocm uninstall --keep-binaries --keep-data --yes
+  ls "$scratch/bigdisk/rocm/cache"   # expect keep.txt
+  ```
+
+  The review lists the config link for removal and says under `Left alone:`
+  that the cache is `behind the link` and `really at` the other folder; the run
+  prints `removed config` and no `removed cache` line. For the case where a
+  data folder holds the cache (scenario `uninstall-30`), make a fresh scratch
+  home as above and run the same command with the data folder set to where the
+  link points and `--keep-data` left out:
+
+  ```bash
+  env HOME="$scratch" ROCM_CLI_CONFIG_DIR="$scratch/.rocm" \
+    ROCM_CLI_DATA_DIR="$scratch/bigdisk/rocm" ROCM_CLI_CACHE_DIR="$scratch/.rocm/cache" \
+    rocm uninstall --keep-binaries --yes
+  ```
+
+  The review says under `Please review:` that the cache goes with the data
+  folder, and `"$scratch/bigdisk/rocm"` is gone afterwards.
 - With a `rocm remote` session record that is refused (see *Remote session
   records* in section 4), the dry run warns that it `could not be used and may
   still name models running on remote machines`, names the file, and says

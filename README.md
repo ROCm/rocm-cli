@@ -2849,6 +2849,24 @@ because the completions are only a convenience; delete it yourself then.
 On Linux, if a config, data, or cache folder is a link to somewhere else (for
 example a cache moved to a bigger disk), `rocm uninstall` removes the link and
 leaves the folder it points to alone, whether or not the setting ends in a `/`.
+When that link is itself being removed, a folder spelled through it, like the
+default cache at `~/.rocm/cache` when `~/.rocm` is the link, cannot be reached by
+that path once the link is gone (the link is removed first, because removals run
+in the order of the paths as written), so `rocm uninstall` does not remove it by
+that path: the review lists it under `Left alone:` with where it really is, and
+the run does not report it as removed. It stays there unless another folder
+being removed holds it, for example a config or data folder set to the link's
+target, and then the review says under `Please review:` that it goes with that
+folder. This follows how the settings are written: the same cache written as its
+real location is removed, and so is a cache spelled through the link when no
+setting names the link (by default that takes `--keep-config` and `--keep-data`
+together). A spelling the review does not match to the link, such as one with a
+`..` before the link in the path (`x/../.rocm/cache`) or another link that points
+at the config link itself, is not set aside: if it sorts after the link, the run
+says it left that folder in place, and if it sorts before the link, it is
+removed through the link. Another link that points straight at the folder the
+config link points to is a different path that stays reachable, so what is
+spelled through it is removed.
 
 If `rocm uninstall` cannot check whether one of those folders is there (for
 example, a link on the way loops back on itself), it stops with an error naming
