@@ -96,7 +96,7 @@ and only when there is a category.
 
 | Value | Means |
 |---|---|
-| `platform-limited` | WSL2, or a container that cannot see the GPU device nodes (`/dev/kfd`, `/dev/dri/renderD*`). The environment limits ROCm here, whatever the hardware is |
+| `platform-limited` | WSL (either version), or a container that cannot see `/dev/kfd`. A container that lacks only the render nodes keeps its hardware category, because `fix-10-container` scores that alone below its match threshold. The environment limits ROCm here, whatever the hardware is |
 | `no-gpu` | no AMD GPU was found |
 | `unrecognized-device` | an AMD GPU is present but the CLI cannot place it: no gfx target was reported, or the target is in neither the supported families nor the known-unsupported list. A gap in what the CLI knows, not a verdict on the card |
 | `unsupported-hardware` | every AMD GPU is a target ROCm has no build for (gfx90c, for one) |

@@ -37,13 +37,13 @@ pub const HOST_COMPATIBILITY_URL: &str = "https://rocm.docs.amd.com/projects/ins
 
 /// The `docker run` flags that hand the AMD devices to a container, as the
 /// `fix-10-container` diagnosis prints them (`check_10_container_devices` in
-/// `diagnose/linux.rs`; `the_container_notice_advises_the_flags_fix_10_prints`
+/// `diagnose/linux.rs`; `the_container_notice_advises_the_flags_fix_10_prints_for_the_same_container`
 /// keeps the two in step).
-const CONTAINER_DEVICE_FLAGS: [&str; 3] = [
-    "--device=/dev/kfd",
-    "--device=/dev/dri",
-    "--group-add render",
-];
+const FLAG_KFD: &str = "--device=/dev/kfd";
+const FLAG_DRI: &str = "--device=/dev/dri";
+const FLAG_RENDER_GROUP: &str = "--group-add render";
+#[cfg(test)]
+const CONTAINER_DEVICE_FLAGS: [&str; 3] = [FLAG_KFD, FLAG_DRI, FLAG_RENDER_GROUP];
 
 /// What kind of machine this is, for the purposes of "can ROCm be used here".
 ///
@@ -115,7 +115,12 @@ impl HostCategory {
         if !input.os_supported {
             return None;
         }
-        if input.container_kind.is_some() && input.gpu_devices_hidden {
+        if input.container_kind.is_some()
+            && input
+                .container_device_gaps
+                .iter()
+                .any(|gap| gap.hides_gpu())
+        {
             return Some(Self::PlatformLimited);
         }
         if input.amd_gpus.is_empty() {
@@ -185,9 +190,13 @@ pub struct HostCategoryInput {
     /// The container's kind (`docker`, `podman`, or `container` when only the
     /// cgroup said so); `None` outside a container.
     pub container_kind: Option<String>,
-    /// [`container_device_gaps`] found a missing device node, so the GPU is not
-    /// reachable from here. Only read together with `container_kind`.
-    pub gpu_devices_hidden: bool,
+    /// What [`container_device_gaps`] found missing or unusable. Read together
+    /// with `container_kind`: only the gaps that hide the GPU make the
+    /// environment the limit, and the notice names the ones found.
+    pub container_device_gaps: Vec<ContainerDeviceGap>,
+    /// The WSL version (`1` or `2`) the examination read, when it ran the WSL
+    /// probe; `None` off WSL.
+    pub wsl_version: Option<u8>,
     /// Every AMD GPU the probe found.
     pub amd_gpus: Vec<AmdGpuFacts>,
 }
@@ -221,7 +230,8 @@ impl HostCategoryInput {
                     e.container_kind.clone()
                 }
             }),
-            gpu_devices_hidden: gpu_devices_hidden(e.kfd.as_ref(), &e.render_devices),
+            container_device_gaps: container_device_gaps(e.kfd.as_ref(), &e.render_devices),
+            wsl_version: e.wsl.as_ref().map(|wsl| wsl.version),
             amd_gpus,
         }
     }
@@ -251,7 +261,7 @@ fn resolved_gfx_target(gpu: &Gpu) -> Option<String> {
 
 /// A GPU device node a container can be missing, or cannot use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContainerDeviceGap {
+pub enum ContainerDeviceGap {
     /// `/dev/kfd` is absent.
     KfdMissing,
     /// `/dev/kfd` is there but the user cannot write it.
@@ -261,11 +271,19 @@ pub(crate) enum ContainerDeviceGap {
 }
 
 impl ContainerDeviceGap {
-    /// Whether the gap hides the GPU, as opposed to only denying this user.
-    /// A permissions problem is a broken install for `rocm diagnose` to explain,
-    /// not a limit of the platform.
+    /// Whether the gap makes the environment the limit: only a missing
+    /// `/dev/kfd`, the node ROCm opens.
+    ///
+    /// Not a missing render node: `check_10_container_devices` (in
+    /// `diagnose/linux.rs`) scores that gap at 20 over its base of 25, below
+    /// `MIN_SCORE_FOR_MATCH`, so the report beside the category calls it a weak
+    /// signal and does not rank it first. A missing `/dev/kfd` clears the
+    /// threshold on its own (40 over the base). Not an unwritable node either,
+    /// which is a permissions problem for `rocm diagnose` to explain.
+    /// `a_container_is_limited_exactly_where_fix_10_is_established` holds the
+    /// category to that threshold.
     const fn hides_gpu(self) -> bool {
-        matches!(self, Self::KfdMissing | Self::NoRenderDevices)
+        matches!(self, Self::KfdMissing)
     }
 }
 
@@ -293,23 +311,42 @@ pub(crate) fn container_device_gaps(
     gaps
 }
 
-/// Whether the GPU device nodes are not there to be used.
-pub(crate) fn gpu_devices_hidden(kfd: Option<&Device>, render_devices: &[Device]) -> bool {
-    container_device_gaps(kfd, render_devices)
-        .into_iter()
-        .any(ContainerDeviceGap::hides_gpu)
-}
+/// The conversion `fix-wsl-7-wsl1` prints, which the WSL 1 notice gives too
+/// (`a_wsl1_host_is_not_told_it_reaches_the_gpu_through_dxg` keeps them equal).
+const WSL1_CONVERSION: &str = "wsl --set-version <distro> 2";
 
 fn platform_limited_notice(input: &HostCategoryInput) -> String {
     let header = format!("Host category: {}", HostCategory::PlatformLimited);
     if input.is_wsl {
+        // WSL 1 has no GPU path at all (`fix-wsl-7-wsl1` in `diagnose/wsl.rs`),
+        // which the WSL 2 note, about reaching it through `/dev/dxg`, would
+        // contradict.
+        if input.wsl_version == Some(1) {
+            return format!(
+                "{header}\n\
+                 Detected WSL 1. WSL 1 exposes no GPU device at all, so ROCm cannot use a GPU from this distro. \
+                 Convert it to WSL 2 from Windows PowerShell: `{WSL1_CONVERSION}`."
+            );
+        }
         return format!("{header}\n{WSL_PLATFORM_NOTE}");
     }
     let kind = input.container_kind.as_deref().unwrap_or("container");
-    let flags = CONTAINER_DEVICE_FLAGS.join(" ");
+    // Only what was found missing, and only the flags that put it back. The
+    // notice is printed for a hidden `/dev/kfd`, so it is always named.
+    let render_missing = input
+        .container_device_gaps
+        .contains(&ContainerDeviceGap::NoRenderDevices);
+    let (missing, flags) = if render_missing {
+        (
+            "/dev/kfd or any /dev/dri/renderD* node",
+            format!("{FLAG_KFD} {FLAG_DRI} {FLAG_RENDER_GROUP}"),
+        )
+    } else {
+        ("/dev/kfd", format!("{FLAG_KFD} {FLAG_RENDER_GROUP}"))
+    };
     format!(
         "{header}\n\
-         This {kind} cannot see the GPU device nodes (/dev/kfd and /dev/dri/renderD*), so ROCm cannot use a GPU from here.\n\
+         This {kind} cannot see {missing}, so ROCm cannot use a GPU from here.\n\
          If the host has an AMD GPU, the container is the limit: start it with {flags}."
     )
 }
@@ -738,10 +775,15 @@ mod tests {
             "{notice}"
         );
         assert!(
-            notice.contains("This docker cannot see the GPU"),
+            notice.contains(
+                "This docker cannot see /dev/kfd or any /dev/dri/renderD* node, so ROCm cannot use a GPU from here."
+            ),
             "{notice}"
         );
-        assert!(notice.contains("the container is the limit"), "{notice}");
+        assert!(
+            notice.contains("the container is the limit: start it with --device=/dev/kfd"),
+            "the remediation the notice prints is part of what it says: {notice}"
+        );
     }
 
     #[test]
@@ -791,22 +833,6 @@ mod tests {
     }
 
     #[test]
-    fn the_container_notice_advises_the_flags_fix_10_prints() {
-        let report = crate::diagnose::diagnose(&container_host(&[], false), "");
-        let commands = report
-            .matched
-            .iter()
-            .find(|diagnosis| diagnosis.id == "fix-10-container")
-            .and_then(|diagnosis| diagnosis.fix.as_ref())
-            .expect("a container without the device nodes gets the fix-10 finding and its fix")
-            .commands
-            .join("\n");
-        for flag in CONTAINER_DEVICE_FLAGS {
-            assert!(commands.contains(flag), "fix-10 does not print {flag}");
-        }
-    }
-
-    #[test]
     fn device_gaps_are_reported_in_evidence_order() {
         let present = device(true, Some(true));
         let missing = device(false, None);
@@ -842,18 +868,151 @@ mod tests {
         let present = device(true, Some(true));
         let read_only = device(true, Some(false));
         let missing = device(false, None);
-        assert!(!gpu_devices_hidden(
-            Some(&present),
-            std::slice::from_ref(&present)
-        ));
-        assert!(!gpu_devices_hidden(
-            Some(&read_only),
-            std::slice::from_ref(&present)
-        ));
-        assert!(gpu_devices_hidden(
-            Some(&missing),
-            std::slice::from_ref(&present)
-        ));
-        assert!(gpu_devices_hidden(Some(&present), &[]));
+        let hides = |kfd: &Device, render: &[Device]| {
+            container_device_gaps(Some(kfd), render)
+                .into_iter()
+                .any(ContainerDeviceGap::hides_gpu)
+        };
+        assert!(!hides(&present, std::slice::from_ref(&present)));
+        assert!(!hides(&read_only, std::slice::from_ref(&present)));
+        assert!(hides(&missing, std::slice::from_ref(&present)));
+        assert!(
+            !hides(&present, &[]),
+            "a missing render node alone is the weak signal fix-10 scores below its threshold"
+        );
+    }
+
+    /// A container with exactly the given GPU nodes: `/dev/kfd` present or not,
+    /// and one render node or none.
+    fn container_with_nodes(kfd_present: bool, render_node: bool) -> Examination {
+        let mut e = linux_host(&["gfx1100"]);
+        e.in_container = true;
+        e.container_kind = "docker".to_owned();
+        e.kfd = Some(device(kfd_present, Some(true)));
+        e.render_devices = if render_node {
+            vec![device(true, Some(true))]
+        } else {
+            Vec::new()
+        };
+        e
+    }
+
+    fn notice_text(e: &Examination) -> String {
+        HostCategory::notice_of_examination(e).expect("the host has a notice")
+    }
+
+    /// `diagnose`'s own judgement of the same container: whether `fix-10-container`
+    /// clears the match threshold. The category must not call a container limited
+    /// where the report beside it calls the device path merely weak, or the report
+    /// opens by asserting what its own findings do not establish.
+    #[test]
+    fn a_container_is_limited_exactly_where_fix_10_is_established() {
+        use crate::diagnose::{MIN_SCORE_FOR_MATCH, diagnose};
+        for (kfd_present, render_node) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let e = container_with_nodes(kfd_present, render_node);
+            let established = diagnose(&e, "")
+                .matched
+                .iter()
+                .any(|d| d.id == "fix-10-container" && d.score >= MIN_SCORE_FOR_MATCH);
+            assert_eq!(
+                category_of(&e) == Some(HostCategory::PlatformLimited),
+                established,
+                "kfd present: {kfd_present}, render node: {render_node}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_container_with_the_kfd_node_and_no_render_node_keeps_its_hardware_category() {
+        let e = container_with_nodes(true, false);
+        assert_eq!(category_of(&e), Some(HostCategory::Supported));
+        assert_eq!(HostCategory::notice_of_examination(&e), None);
+    }
+
+    #[test]
+    fn the_container_notice_names_and_advises_only_what_is_missing() {
+        let kfd_only = notice_text(&container_with_nodes(false, true));
+        assert!(kfd_only.contains("/dev/kfd"), "{kfd_only}");
+        assert!(!kfd_only.contains("renderD"), "{kfd_only}");
+        assert!(kfd_only.contains("--device=/dev/kfd"), "{kfd_only}");
+        assert!(!kfd_only.contains("--device=/dev/dri"), "{kfd_only}");
+
+        let both = notice_text(&container_with_nodes(false, false));
+        assert!(both.contains("/dev/kfd"), "{both}");
+        assert!(both.contains("renderD"), "{both}");
+        assert!(both.contains("--device=/dev/kfd"), "{both}");
+        assert!(both.contains("--device=/dev/dri"), "{both}");
+    }
+
+    /// The flags a container notice advises are the ones `fix-10-container`
+    /// prints for the same container, each of them, from the rendered notice.
+    #[test]
+    fn the_container_notice_advises_the_flags_fix_10_prints_for_the_same_container() {
+        let e = container_with_nodes(false, false);
+        let notice = notice_text(&e);
+        let fix_10 = crate::diagnose::diagnose(&e, "")
+            .matched
+            .into_iter()
+            .find(|d| d.id == "fix-10-container")
+            .and_then(|d| d.fix)
+            .expect("fix-10 offers a fix")
+            .commands
+            .join("\n");
+        for flag in CONTAINER_DEVICE_FLAGS {
+            assert!(
+                notice.contains(flag),
+                "the notice does not advise {flag}:\n{notice}"
+            );
+            assert!(fix_10.contains(flag), "fix-10 does not print {flag}");
+        }
+    }
+
+    /// WSL 1 has no GPU path at all, which is what `fix-wsl-7-wsl1` says; the
+    /// notice must not say the GPU is reached through `/dev/dxg`.
+    #[test]
+    fn a_wsl1_host_is_not_told_it_reaches_the_gpu_through_dxg() {
+        let mut e = linux_host(&["gfx1100"]);
+        e.is_wsl = true;
+        e.wsl = Some(crate::examine::WslFacts {
+            version: 1,
+            ..crate::examine::WslFacts::default()
+        });
+        assert_eq!(category_of(&e), Some(HostCategory::PlatformLimited));
+        let notice = notice_text(&e);
+        assert!(notice.contains("WSL 1"), "{notice}");
+        assert!(!notice.contains("Detected WSL2"), "{notice}");
+        assert!(!notice.contains("/dev/dxg"), "{notice}");
+        let fix_wsl_7 = crate::diagnose::diagnose(&e, "")
+            .matched
+            .into_iter()
+            .find(|d| d.id == "fix-wsl-7-wsl1")
+            .and_then(|d| d.fix)
+            .expect("fix-wsl-7 offers the conversion")
+            .commands
+            .join("\n");
+        assert!(
+            fix_wsl_7.contains("wsl --set-version <distro> 2")
+                && notice.contains("wsl --set-version <distro> 2"),
+            "the notice and fix-wsl-7 give the same conversion:\n{notice}\n{fix_wsl_7}"
+        );
+    }
+
+    #[test]
+    fn a_wsl2_host_gets_the_wsl2_note_and_a_host_that_stated_no_version_does_too() {
+        for version in [2, 0] {
+            let mut e = linux_host(&[]);
+            e.is_wsl = true;
+            e.wsl = Some(crate::examine::WslFacts {
+                version,
+                ..crate::examine::WslFacts::default()
+            });
+            assert_eq!(
+                notice_text(&e),
+                format!("Host category: platform-limited\n{WSL_PLATFORM_NOTE}"),
+                "version {version}"
+            );
+        }
     }
 }

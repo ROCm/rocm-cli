@@ -483,7 +483,7 @@ any other category, or in `--json`, is a regression.
 | Machine | Value | Notice | Can it be checked on a WSL host? |
 | --- | --- | --- | --- |
 | WSL2 (with or without a GPU) | `platform-limited` | yes: the WSL2 platform note, the same text `rocm examine` always printed, with its setup-guide link | Yes: this is the WSL host itself. A Docker container on a WSL2 host also reads as WSL2, so it shows this notice, not the container one |
-| A container that cannot see `/dev/kfd` and `/dev/dri/renderD*`, on a Linux host | `platform-limited` | yes: it names the container as the limit and gives the `--device` flags | No: needs a Linux host with Docker or Podman, for example with the release binary mounted into a plain `ubuntu:24.04` container and `rocm examine` run in it. Not run on a WSL host |
+| A container that cannot see `/dev/kfd`, on a Linux host | `platform-limited` | yes: it names the container and `/dev/kfd` as the limit, adds the render nodes to what it names when they are missing too, and gives the matching `--device` flags | No: needs a Linux host with Docker or Podman, for example with the release binary mounted into a plain `ubuntu:24.04` container and `rocm examine` run in it. Not run on a WSL host |
 | The same container started with `--device=/dev/kfd --device=/dev/dri --group-add render` on a host with a supported GPU | the hardware's value (for example `supported`), not `platform-limited` | none | No: needs a Linux host with a real AMD GPU |
 | A GPU ROCm supports | `supported` | none | No: needs the GPU. `rocm_support` should say full ROCm/HIP support |
 | A GPU with no ROCm build (gfx90c) | `unsupported-hardware` | none | No: needs a Ryzen 4000 or 5000 machine; the checks are in 2a above |

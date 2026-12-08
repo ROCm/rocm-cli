@@ -827,6 +827,57 @@ mod tests {
             text.contains("run `rocm fix fix-19-shm-too-small` (the top-ranked cause)"),
             "{text}"
         );
+        // The same weak signal is no established limit of the environment, so
+        // the report does not open by asserting one.
+        assert_eq!(report.host_category, Some(crate::HostCategory::NoGpu));
+        assert!(report.host_notice.is_none(), "{:?}", report.host_notice);
+        assert!(!text.contains("Host category:"), "{text}");
+    }
+
+    /// Where a missing `/dev/kfd` does clear the threshold, the notice that opens
+    /// the report and the finding under it say the same thing about the same node.
+    #[test]
+    fn an_established_missing_kfd_is_said_the_same_way_by_the_notice_and_fix_10() {
+        let mut e = linux_base();
+        e.has_amd_gpu = true;
+        e.gpus = vec![crate::examine::Gpu {
+            gfx_target: "gfx1100".to_owned(),
+            is_amd: true,
+            ..crate::examine::Gpu::default()
+        }];
+        e.in_container = true;
+        e.container_kind = "docker".to_owned();
+        e.kfd = Some(crate::examine::Device {
+            path: "/dev/kfd".to_owned(),
+            exists: false,
+            ..crate::examine::Device::default()
+        });
+        e.render_devices = vec![crate::examine::Device::default()];
+        let report = diagnose(&e, "");
+        let text = render_report_text(&report, 20);
+        assert!(
+            text.starts_with("Host category: platform-limited\nThis docker cannot see /dev/kfd, "),
+            "{text}"
+        );
+        let fix_10 = report
+            .matched
+            .iter()
+            .find(|d| d.id == "fix-10-container")
+            .expect("fix-10 fires");
+        assert!(fix_10.score >= MIN_SCORE_FOR_MATCH, "{}", fix_10.score);
+        assert!(
+            fix_10
+                .evidence
+                .iter()
+                .any(|line| line == "/dev/kfd is not present in the container"),
+            "{:?}",
+            fix_10.evidence
+        );
+        let notice = report.host_notice.as_deref().expect("a notice is set");
+        assert!(
+            !notice.contains("renderD*"),
+            "the render node is there, so the notice does not claim it is missing:\n{notice}"
+        );
     }
 
     /// The threshold itself counts as established: a [`Precedence::GpuPath`]

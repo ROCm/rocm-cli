@@ -66,7 +66,7 @@ that were ignored.
   and then `matched` is empty. Linux, Windows and WSL2 each have entries, so it does
   not fire on them.
 - `host_category` — what kind of machine this is for using ROCm: `platform-limited`
-  (WSL2, or a container that cannot see the GPU device nodes), `no-gpu`,
+  (WSL, or a container that cannot see `/dev/kfd`), `no-gpu`,
   `unrecognized-device` (an AMD GPU the CLI cannot place), `unsupported-hardware`
   (every AMD GPU is one ROCm has no build for) or `supported`. It is `null` exactly
   when `out_of_scope` is set. It describes the hardware and the environment, not the

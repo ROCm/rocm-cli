@@ -654,8 +654,7 @@ Both forms also say what kind of machine this is for using ROCm, as a
 `host_category` value: `supported` (an AMD GPU in a family ROCm builds for),
 `unsupported-hardware` (every AMD GPU is one ROCm has no build for),
 `unrecognized-device` (an AMD GPU the CLI cannot place), `no-gpu`, or
-`platform-limited` (WSL2, or a container that cannot see the GPU device
-nodes). The human-readable summary prints it as a `host_category:` line after
+`platform-limited` (WSL, or a container that cannot see `/dev/kfd`). The human-readable summary prints it as a `host_category:` line after
 `rocm_support:`, and `--json` states it as `summary.host_category`. Two of the
 kinds, `platform-limited` and `unrecognized-device`, also get
 a notice that opens with a `Host category: <value>` line, printed after the

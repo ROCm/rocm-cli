@@ -4967,7 +4967,10 @@ async fn both_reports_name_the_container(world: &mut E2eWorld) {
     let input = rocm_core::HostCategoryInput {
         os_supported: true,
         container_kind: Some("docker".to_owned()),
-        gpu_devices_hidden: true,
+        container_device_gaps: vec![
+            rocm_core::ContainerDeviceGap::KfdMissing,
+            rocm_core::ContainerDeviceGap::NoRenderDevices,
+        ],
         ..rocm_core::HostCategoryInput::default()
     };
     let notice = rocm_core::HostCategory::PlatformLimited

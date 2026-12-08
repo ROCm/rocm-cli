@@ -162,7 +162,9 @@ pub use gfx_target::{
     normalize_therock_family,
 };
 pub use hardware_root::host_path;
-pub use host_category::{AmdGpuFacts, HOST_COMPATIBILITY_URL, HostCategory, HostCategoryInput};
+pub use host_category::{
+    AmdGpuFacts, ContainerDeviceGap, HOST_COMPATIBILITY_URL, HostCategory, HostCategoryInput,
+};
 pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
     DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice, VulkanEvidence, VulkanStatus,

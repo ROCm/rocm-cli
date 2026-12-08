@@ -221,7 +221,23 @@ mod tests {
         let mut container = linux_with(&["gfx1100"]);
         container.in_container = true;
         container.container_kind = "docker".to_owned();
+        container.kfd = Some(rocm_core::examine::Device {
+            path: "/dev/kfd".to_owned(),
+            exists: false,
+            ..rocm_core::examine::Device::default()
+        });
+        // A render node alone missing is not an established limit (fix-10 scores
+        // it below its match threshold), so the GPU keeps its hardware category.
+        let mut render_only = linux_with(&["gfx1100"]);
+        render_only.in_container = true;
+        render_only.container_kind = "docker".to_owned();
+        render_only.kfd = Some(rocm_core::examine::Device {
+            path: "/dev/kfd".to_owned(),
+            exists: true,
+            ..rocm_core::examine::Device::default()
+        });
         let cases = [
+            (render_only, "supported"),
             (linux_with(&["gfx1100"]), "supported"),
             (linux_with(&["gfx90c"]), "unsupported-hardware"),
             (linux_with(&["gfx9999"]), "unrecognized-device"),
