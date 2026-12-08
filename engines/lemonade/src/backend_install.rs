@@ -57,17 +57,32 @@ const PROGRESS_PERIOD_TEST_ENV: &str = "ROCM_E2E_LEMONADE_PROGRESS_PERIOD_MS";
 
 /// Install the `backend` of the llama.cpp recipe through the `lemond` listening
 /// on `host:port`, reporting on stderr.
-pub(crate) fn run_lemonade_backend_install(host: &str, port: u16, backend: &str) -> Result<()> {
-    let api_key = install_api_key(
-        rocm_engine_protocol::resolve_endpoint_api_key(),
-        std::env::var(LEMONADE_API_KEY_ENV).ok(),
-    )?;
-    install_over_endpoint(
-        &format_http_base_url(host, port),
-        backend,
-        api_key.as_deref(),
-    )
+pub(crate) fn run_lemonade_backend_install(
+    host: &str,
+    port: u16,
+    backend: &str,
+    api_key: Option<&str>,
+) -> Result<()> {
+    install_over_endpoint(&format_http_base_url(host, port), backend, api_key)
 }
+
+/// The key the install request presents ([`install_api_key`]), read from the
+/// environment once. A caller that retries the install resolves it before the first
+/// attempt: a key that cannot be sent fails the same way every time, and a retry
+/// would only repeat it.
+pub(crate) fn resolve_install_api_key() -> Result<Option<String>> {
+    let inherited = match std::env::var(LEMONADE_API_KEY_ENV) {
+        Ok(key) => Some(key),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => bail!(
+            "{LEMONADE_API_KEY_ENV} is not valid Unicode, so it cannot be sent in an HTTP \
+             header; {KEY_ADVICE}"
+        ),
+    };
+    install_api_key(rocm_engine_protocol::resolve_endpoint_api_key(), inherited)
+}
+
+const KEY_ADVICE: &str = "use a key made only of visible ASCII characters";
 
 /// The key the install request presents: the one `rocm serve` manages for its
 /// endpoint, else the `LEMONADE_API_KEY` this process inherited.
@@ -76,28 +91,31 @@ pub(crate) fn run_lemonade_backend_install(host: &str, port: u16, backend: &str)
 /// `LEMONADE_API_KEY` replaced by the managed key where there is one
 /// (`lemonade_process_environment_vars` in `process.rs`), so it requires whichever
 /// of the two this picks. `lemonade backends install`, which this request replaces,
-/// presented that variable itself (`--api-key` is bound to it in Lemonade's
-/// `src/cpp/cli/main.cpp`).
+/// binds its `--api-key` option to that variable (`src/cpp/cli/main.cpp`).
 ///
-/// An inherited value that cannot go in a header is an error and not "no key": the
-/// `lemond` started from this environment requires exactly that value, so a request
-/// without it is a 401 that names nothing. (A managed key that fails the same check
-/// never reaches `lemond`, which is why [`resolve_endpoint_api_key`] may drop it.)
-///
-/// [`resolve_endpoint_api_key`]: rocm_engine_protocol::resolve_endpoint_api_key
+/// A key the HTTP client cannot send is an error that names where the key came
+/// from, never the key, and not "no key": a `lemond` started with that key requires
+/// it, so a request without it is a 401 that names nothing, and sending it makes the
+/// client fail with the header line, secret included, in its message. What the
+/// client accepts is visible ASCII, space and tab ([`key_fits_a_header`]).
 fn install_api_key(managed: Option<String>, inherited: Option<String>) -> Result<Option<String>> {
-    if managed.is_some() {
-        return Ok(managed);
+    let (key, source) = match (managed, inherited) {
+        (Some(key), _) => (key, "the endpoint API key"),
+        (None, Some(key)) if !key.is_empty() => (key, LEMONADE_API_KEY_ENV),
+        _ => return Ok(None),
+    };
+    if !key_fits_a_header(&key) {
+        bail!("{source} holds a character that cannot be sent in an HTTP header; {KEY_ADVICE}");
     }
-    match inherited {
-        Some(key) if rocm_core::endpoint_api_key_has_forbidden_chars(&key) => bail!(
-            "{LEMONADE_API_KEY_ENV} holds a control character, which cannot be sent in an HTTP \
-             header, and the Lemonade server started from this environment requires that exact \
-             value; unset it or use a key without one"
-        ),
-        Some(key) if key.is_empty() => Ok(None),
-        other => Ok(other),
-    }
+    Ok(Some(key))
+}
+
+/// Whether `key` can follow `Bearer ` in a header value as `ureq` 2.12 writes it,
+/// which takes only space, tab and the visible ASCII range
+/// (`ureq::Error::BadHeader` is what it raises otherwise).
+fn key_fits_a_header(key: &str) -> bool {
+    key.bytes()
+        .all(|byte| byte == b' ' || byte == b'\t' || (0x21..=0x7e).contains(&byte))
 }
 
 /// [`run_lemonade_backend_install`] against a whole endpoint URL.
@@ -204,12 +222,19 @@ fn refusal_reason(response: ureq::Response) -> String {
         .unwrap_or_else(|| body.trim().to_owned())
 }
 
-/// An `error` Lemonade sent after it had already said `complete`: its check of the
-/// finished install failed. It is a failure of the install as it stands rather than
-/// of a transfer, so a second request would find the runtime in place and answer
-/// `complete` (Lemonade writes the runtime's `version.txt` before it sends
-/// `complete`, and a request for a runtime already installed has no runtime step),
-/// which is why [`install_llamacpp_backend_with_retry`] does not repeat it.
+/// A failure after Lemonade had already said `complete`: an `error` event, or the
+/// stream breaking or going silent.
+///
+/// At the pinned Lemonade, `complete` comes from the last runtime step
+/// (`install_therock_wheels` and `install_therock` in
+/// `src/cpp/server/backends/backend_utils.cpp`), and what `install_rocm_runtime`
+/// does after it (`ensure_rocm_tensile_reachable`, the tarball fallback) can still
+/// fail. Lemonade writes the runtime's `version.txt` before it sends `complete`, and
+/// `BackendManager::install_backend` (`src/cpp/server/backend_manager.cpp`) adds a
+/// runtime step only while `is_therock_installed_for_current_arch` is false or the
+/// backend awaits an update. So a second request for the same backend finds the
+/// runtime in place and answers `complete`: a failed install reported as done. That
+/// is why [`install_llamacpp_backend_with_retry`] does not repeat it.
 ///
 /// [`install_llamacpp_backend_with_retry`]: crate::llamacpp_backend::install_llamacpp_backend_with_retry
 #[derive(Debug)]
@@ -229,7 +254,7 @@ impl std::fmt::Display for FailedAfterComplete {
 
 impl std::error::Error for FailedAfterComplete {}
 
-/// `error`'s failure, as a [`FailedAfterComplete`] where `complete` came first.
+/// `error`, as a [`FailedAfterComplete`] where `complete` came first.
 fn after_complete(error: anyhow::Error, completed: bool) -> anyhow::Error {
     if completed {
         anyhow::Error::new(FailedAfterComplete::new(format!("{error:#}")))
@@ -258,7 +283,7 @@ fn follow_install_stream(
     let mut data = String::new();
     let mut completed = false;
     for line in reader.lines() {
-        let line = line.map_err(|error| stream_error(&error, stall))?;
+        let line = line.map_err(|error| after_complete(stream_error(&error, stall), completed))?;
         if line.is_empty() {
             completed |= handle_event(&event, &data, progress)
                 .map_err(|error| after_complete(error, completed))?;
@@ -486,15 +511,65 @@ mod tests {
 
     #[test]
     fn an_inherited_key_that_cannot_go_in_a_header_is_refused_by_name() {
-        for bad in ["key\r\ninject", "tab\there"] {
+        for bad in ["key\r\ninject", "pässword", "nul\0byte"] {
             let error = install_api_key(None, Some(bad.to_owned())).unwrap_err();
+            let message = format!("{error}");
             assert!(
-                format!("{error}").starts_with("LEMONADE_API_KEY holds a control character"),
-                "{bad:?}: {error}"
+                message.starts_with("LEMONADE_API_KEY holds a character that cannot be sent"),
+                "{bad:?}: {message}"
+            );
+            assert!(
+                !message.contains(bad),
+                "the message must not carry the key: {message}"
             );
         }
-        // A managed key wins before the inherited one is looked at.
-        assert!(install_api_key(Some("managed".to_owned()), Some("a\tb".to_owned())).is_ok());
+        // What the client sends is what is accepted: a tab and a space are. The
+        // managed key is held to the same rule.
+        assert_eq!(
+            install_api_key(None, Some("a\tb c".to_owned())).unwrap(),
+            Some("a\tb c".to_owned())
+        );
+        let error = install_api_key(Some("pässword".to_owned()), None).unwrap_err();
+        assert!(
+            format!("{error}").starts_with("the endpoint API key holds a character"),
+            "{error}"
+        );
+        // A managed key is the only one looked at.
+        assert!(install_api_key(Some("managed".to_owned()), Some("pässword".to_owned())).is_ok());
+    }
+
+    /// The key a request carries is what `ureq` accepts: the refusal's rule is
+    /// the client's, so a key it lets through is one the client sends.
+    #[test]
+    fn a_key_the_check_accepts_is_one_the_client_sends() {
+        for key in ["plain", "with space", "tab\tbed", "~!#$%&'*+-.^_`|"] {
+            assert!(key_fits_a_header(key), "{key:?}");
+            let (endpoint, server) = serve(|stream| {
+                start_stream(stream);
+                send(stream, COMPLETE);
+                finish(stream);
+            });
+            install_backend_at(
+                &endpoint,
+                "rocm",
+                Some(key),
+                Duration::from_secs(5),
+                &reporting(&SharedBuf::default()),
+            )
+            .unwrap_or_else(|error| panic!("{key:?}: {error:#}"));
+            server.join().unwrap();
+        }
+    }
+
+    /// `LEMONADE_API_KEY_ENV` is what the engine's own end-to-end steps set to
+    /// give the install an inherited key.
+    #[test]
+    fn the_key_variable_matches_the_one_the_e2e_steps_set() {
+        let steps = include_str!("../../../tests/e2e-cucumber/tests/e2e/lemonade_install_steps.rs");
+        assert!(
+            steps.contains(&format!("(\"{LEMONADE_API_KEY_ENV}\", ")),
+            "lemonade_install_steps.rs no longer sets `{LEMONADE_API_KEY_ENV}`"
+        );
     }
 
     #[test]
@@ -639,6 +714,37 @@ mod tests {
         assert!(
             format!("{error:#}").contains("the Lemonade install stream broke"),
             "{error:#}"
+        );
+        assert!(
+            error.downcast_ref::<FailedAfterComplete>().is_some(),
+            "a stream cut after `complete` must not be retried: {error:#}"
+        );
+    }
+
+    #[test]
+    fn a_stall_after_complete_is_a_failure_that_is_not_retried() {
+        let (endpoint, server) = serve(|stream| {
+            start_stream(stream);
+            send(stream, COMPLETE);
+            // Says nothing more: the stall limit below ends the install.
+            thread::sleep(Duration::from_millis(900));
+        });
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            None,
+            Duration::from_millis(300),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            format!("{error:#}").contains("Lemonade sent nothing for"),
+            "{error:#}"
+        );
+        assert!(
+            error.downcast_ref::<FailedAfterComplete>().is_some(),
+            "a stall after `complete` must not be retried: {error:#}"
         );
     }
 

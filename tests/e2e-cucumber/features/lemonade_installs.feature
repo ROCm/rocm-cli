@@ -20,7 +20,7 @@ Feature: Lemonade installs on disk
   # libraries on a host whose libraries are new; lemonade-installs-10, -11 and
   # -12 need it for the nearly full drive again, which stops them before
   # anything is downloaded, lemonade-installs-13 needs it to report a nearly
-  # full drive for a reinstall, and lemonade-installs-14 to -19, about the
+  # full drive for a reinstall, and lemonade-installs-14 to -20, about the
   # backend install's progress, need it to send the install to a stand-in
   # server (see the comment above them).
   #
@@ -32,8 +32,8 @@ Feature: Lemonade installs on disk
   # runtime becomes active: `a_copy_inside_another_registered_runtime_is_not_offered_for_deletion`
   # in apps/rocm/src/storage.rs. A name filter skips the OS gates, so run them
   # alone with the host's own set: on Linux
-  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-9]|1[013-9]) "`, on Windows
-  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-6]|12|1[4-9]) "`.
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-9]|1[013-9]|20) "`, on Windows
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-6]|12|1[4-9]|20) "`.
 
   @id:lemonade-installs-refused-without-space
   Scenario: lemonade-installs-01 - A Lemonade install the drive cannot hold is refused before downloading
@@ -278,3 +278,14 @@ Feature: Lemonade installs on disk
     When the user serves a model and Lemonade installs its backend
     Then Lemonade was asked to install the backend with that key
     And the backend install completes
+
+  # A key the install request cannot carry (a header takes visible ASCII, space and
+  # tab) is refused once, before a request is sent, and never printed
+  # (`install_api_key` in engines/lemonade/src/backend_install.rs).
+  @id:lemonade-installs-unsendable-environment-key-is-refused @requires-no-gpu
+  Scenario: lemonade-installs-20 - A Lemonade API key the install cannot send is refused without being shown or retried
+    Given Lemonade's backend install succeeds
+    And the user's environment holds a Lemonade API key with a character an HTTP header cannot carry
+    When the user serves a model and Lemonade installs its backend
+    Then serving stops saying the Lemonade API key cannot be sent
+    And Lemonade was not asked to install the backend
