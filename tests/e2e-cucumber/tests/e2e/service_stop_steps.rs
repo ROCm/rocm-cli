@@ -25,7 +25,7 @@ use cucumber::{given, then, when};
 use rocm_engine_protocol::ENGINE_PROTOCOL_VERSION;
 
 use crate::E2eWorld;
-use crate::e2e::tui_driver::{TuiSession, default_timeout};
+use crate::e2e::tui_driver::TuiSession;
 
 /// Id of the record this scenario plants.
 const SERVICE_ID: &str = "vllm-e2e-stop";
@@ -626,17 +626,10 @@ async fn restart_with_yes(world: &mut E2eWorld) {
 async fn answer_service_question(world: &mut E2eWorld, action: &str, question: &str, keys: &str) {
     let mut session = TuiSession::spawn(world, &["services", action, SERVICE_ID])
         .unwrap_or_else(|e| panic!("failed to run `services {action}` at a terminal: {e}"));
-    session
-        .wait_for_screen(question, default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the question never appeared: {e}"));
-    session
-        .send(keys)
-        .unwrap_or_else(|e| panic!("failed to answer the question: {e}"));
     let rc = session
-        .wait_for_exit_code(default_timeout())
+        .answer(question, keys)
         .await
-        .unwrap_or_else(|e| panic!("the CLI never exited after the answer: {e}"));
+        .unwrap_or_else(|e| panic!("`services {action}`: {e}"));
     world.cli_output = Some(session.screen_text());
     world.cli_stderr = None;
     world.cli_rc = Some(rc);
