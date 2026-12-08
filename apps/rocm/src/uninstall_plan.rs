@@ -596,20 +596,49 @@ mod tests {
         }
     }
 
-    /// A `rocm` run from a cargo build folder keeps that folder's binaries
-    /// unless `--allow-dev-binaries` is given, and says which flag removes
-    /// them; given, it plans the ROCm CLI binaries there and nothing else in
-    /// the folder; `--keep-binaries` still wins over it. The scenario
+    /// A `rocm` run from a cargo `target/debug` or `target/release` folder
+    /// keeps that folder's binaries unless `--allow-dev-binaries` is given,
+    /// and says which flag removes them. Given, it plans for removal the ROCm
+    /// CLI programs there: `rocm`, `rocmd`, `rocm-codex`, and anything starting
+    /// `rocm-engine-`, which in a build folder includes cargo's
+    /// `rocm-engine-*.d` dependency files, but not `rocm.d` or `rocmd.d`. (The
+    /// matcher also names `.rocm-cli-manifest` and the installer's PATH-edit
+    /// record, which a build folder does not hold; the record is handled by
+    /// the PATH-change plan, not as a binary.)
+    /// `--keep-binaries` still wins over it. The scenario
     /// `uninstall-development-build-keeps-its-binaries-unless-allowed` runs the
     /// real binary from such a folder.
     #[test]
     fn a_development_build_keeps_its_binaries_unless_allowed() -> Result<()> {
+        for profile in ["debug", "release"] {
+            development_build_keeps_its_binaries_unless_allowed(profile)?;
+        }
+        Ok(())
+    }
+
+    fn development_build_keeps_its_binaries_unless_allowed(profile: &str) -> Result<()> {
         let root = tempfile::tempdir()?;
-        let build = root.path().join("target").join("debug");
+        let build = root.path().join("target").join(profile);
         fs::create_dir_all(build.join("deps"))?;
-        let exe = build.join(if cfg!(windows) { "rocm.exe" } else { "rocm" });
-        let daemon = build.join(if cfg!(windows) { "rocmd.exe" } else { "rocmd" });
-        for file in [&exe, &daemon, &build.join("rocm.d")] {
+        let exe_name = |name: &str| {
+            if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_owned()
+            }
+        };
+        let exe = build.join(exe_name("rocm"));
+        let daemon = build.join(exe_name("rocmd"));
+        let codex = build.join(exe_name("rocm-codex"));
+        let engine = build.join(exe_name("rocm-engine-x"));
+        // What cargo writes beside each binary: only the engine's one has a
+        // name the matcher catches.
+        let engine_deps = build.join("rocm-engine-x.d");
+        let kept_files = [build.join("rocm.d"), build.join("rocmd.d")];
+        for file in [&exe, &daemon, &codex, &engine, &engine_deps]
+            .into_iter()
+            .chain(&kept_files)
+        {
             fs::write(file, "built")?;
         }
         let plan_with = |allow_dev_binaries, keep_binaries| -> Result<UninstallPlan> {
@@ -637,10 +666,10 @@ mod tests {
         };
 
         let kept = plan_with(false, false)?;
-        assert!(planned(&kept).is_empty(), "{kept:?}");
+        assert!(planned(&kept).is_empty(), "{profile}: {kept:?}");
         assert!(
             kept.actions.is_empty() && kept.path_edits.is_empty(),
-            "{kept:?}"
+            "{profile}: {kept:?}"
         );
         assert_eq!(
             kept.skipped,
@@ -648,23 +677,31 @@ mod tests {
                 "binary removal skipped because {} looks like a cargo target build; pass \
                  --allow-dev-binaries to remove the ROCm CLI binaries in that folder",
                 exe.display()
-            )]
+            )],
+            "{profile}"
         );
 
         let allowed = plan_with(true, false)?;
-        let mut expected = vec![exe.clone(), daemon];
+        let mut expected = vec![exe.clone(), daemon, codex, engine, engine_deps];
         expected.sort();
-        assert_eq!(planned(&allowed), expected, "{allowed:?}");
-        assert!(allowed.skipped.is_empty(), "{allowed:?}");
+        assert_eq!(planned(&allowed), expected, "{profile}: {allowed:?}");
+        assert!(allowed.skipped.is_empty(), "{profile}: {allowed:?}");
+        for file in &kept_files {
+            assert!(
+                !allowed.actions.iter().any(|entry| &entry.path == file),
+                "{profile}: {} must stay: {allowed:?}",
+                file.display()
+            );
+        }
 
         let still_kept = plan_with(true, true)?;
-        assert!(planned(&still_kept).is_empty(), "{still_kept:?}");
+        assert!(planned(&still_kept).is_empty(), "{profile}: {still_kept:?}");
         assert!(
             still_kept
                 .skipped
                 .iter()
                 .any(|note| note.starts_with("binary removal disabled by --keep-binaries")),
-            "{still_kept:?}"
+            "{profile}: {still_kept:?}"
         );
         Ok(())
     }

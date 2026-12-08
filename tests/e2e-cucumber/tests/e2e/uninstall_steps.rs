@@ -8,8 +8,10 @@
 //! isolated root: `--keep-binaries` so the binary under test survives, and HOME,
 //! `UV_CACHE_DIR` and `HF_HOME` pointed inside the root so no uninstall can reach
 //! a shared cache the runner keeps between scenarios. The one run that removes
-//! binaries (`uninstall-16`) runs a copy of the binary under test placed in the
-//! root, and removes only that copy; see `run_dev_build_uninstall`.
+//! binaries (`uninstall-16`) runs a copy of the binary under test placed in a
+//! build folder inside the root beside stand-in build output, keeps the config,
+//! data and cache, and so removes only that copy and the stand-ins; see
+//! `run_dev_build_uninstall`.
 
 use std::path::{Path, PathBuf};
 
@@ -948,11 +950,25 @@ fn dev_build_dir(world: &E2eWorld) -> PathBuf {
         .join("debug")
 }
 
-/// The ROCm CLI binaries in that folder: the copy of `rocm` under test and a
-/// stand-in `rocmd` beside it.
-fn dev_build_binaries(world: &E2eWorld) -> [PathBuf; 2] {
+/// The entries in that folder that `--allow-dev-binaries` removes: the copy of
+/// `rocm` under test (always first), a stand-in `rocmd`, a stand-in engine
+/// program, and the dependency file cargo writes beside that engine, whose
+/// name the ROCm CLI binary matcher also catches.
+fn dev_build_binaries(world: &E2eWorld) -> [PathBuf; 4] {
     let dir = dev_build_dir(world);
-    [dir.join("rocm"), dir.join("rocmd")]
+    [
+        dir.join("rocm"),
+        dir.join("rocmd"),
+        dir.join("rocm-engine-e2e"),
+        dir.join("rocm-engine-e2e.d"),
+    ]
+}
+
+/// The dependency files cargo writes beside `rocm` and `rocmd`, which are part
+/// of the build but not ROCm CLI binaries, so no uninstall removes them.
+fn dev_build_other_files(world: &E2eWorld) -> [PathBuf; 2] {
+    let dir = dev_build_dir(world);
+    [dir.join("rocm.d"), dir.join("rocmd.d")]
 }
 
 /// The binary under test as a file: `ROCM_CLI_BINARY` when it names a path,
@@ -974,13 +990,16 @@ fn binary_under_test() -> PathBuf {
 
 #[given("ROCm CLI is run from a development build folder")]
 async fn run_from_dev_build(world: &mut E2eWorld) {
-    let [rocm, rocmd] = dev_build_binaries(world);
+    let [rocm, stand_ins @ ..] = dev_build_binaries(world);
     let contents =
         std::fs::read(binary_under_test()).expect("failed to read the binary under test");
     std::fs::create_dir_all(dev_build_dir(world)).expect("failed to create the build folder");
     rocm_core::fake_executable::write_fake_executable(&rocm, contents)
         .expect("failed to copy the binary under test into the build folder");
-    std::fs::write(&rocmd, "stand-in daemon").expect("failed to write the stand-in rocmd");
+    for file in stand_ins.iter().chain(&dev_build_other_files(world)) {
+        std::fs::write(file, "stand-in build output")
+            .unwrap_or_else(|error| panic!("failed to write {}: {error}", file.display()));
+    }
 }
 
 /// Run the copy in the scenario's build folder as `rocm uninstall`, keeping the
@@ -1088,6 +1107,13 @@ async fn dry_run_lists_dev_binaries(world: &mut E2eWorld) {
             "expected a `{line}` line:\n{stdout}"
         );
     }
+    for file in dev_build_other_files(world) {
+        assert!(
+            !stdout.contains(&file.display().to_string()),
+            "{} is not a ROCm CLI binary and must not be listed:\n{stdout}",
+            file.display()
+        );
+    }
 }
 
 #[then(
@@ -1133,6 +1159,18 @@ async fn dev_binaries_gone(world: &mut E2eWorld) {
         assert!(
             output(world).lines().any(|l| l == line),
             "expected a `{line}` line:\n{}",
+            output(world)
+        );
+    }
+}
+
+#[then("the rest of the development build is still there")]
+async fn rest_of_dev_build_still_there(world: &mut E2eWorld) {
+    for file in dev_build_other_files(world) {
+        assert!(
+            file.is_file(),
+            "{} is not a ROCm CLI binary and must stay:\n{}",
+            file.display(),
             output(world)
         );
     }

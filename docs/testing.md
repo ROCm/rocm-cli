@@ -1821,9 +1821,13 @@ the SDK-overwrite prompt) share it and are covered by its unit tests in
 the scenario's own folder: a dry run keeps that folder's binaries and names
 `--allow-dev-binaries`, the older spelling `--force-dev-binaries` lists them,
 allowing them without `--yes` outside a terminal is still refused and removes
-nothing, and with `--yes` they are removed. It is Linux-only because Windows
+nothing, and with `--yes` they are removed. The folder also holds stand-ins
+for an engine program and the dependency files cargo writes: the engine and its
+`rocm-engine-*.d` file are listed and removed with the binaries, while `rocm.d`
+and `rocmd.d` are never listed and stay. It is Linux-only because Windows
 deletes the running `rocm.exe` only after the command exits. The plan behind it
-is unit-tested by `a_development_build_keeps_its_binaries_unless_allowed` in
+is unit-tested for both `target/debug` and `target/release` by
+`a_development_build_keeps_its_binaries_unless_allowed` in
 [uninstall_plan.rs](../apps/rocm/src/uninstall_plan.rs), including
 `--keep-binaries` winning over the flag.
 The `uninstall` command does not start the file logger, which would otherwise

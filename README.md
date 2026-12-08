@@ -1803,8 +1803,11 @@ the folder before anything is removed.
 
 When you run `rocm` from a cargo `target/debug` or `target/release` folder,
 `uninstall` keeps the binaries and says so under `Left alone:`. Pass
-`--allow-dev-binaries` to remove the ROCm CLI binaries in that folder (`rocm`,
-`rocmd`, `rocm-codex` and `rocm-engine-*`; the rest of the build is left alone).
+`--allow-dev-binaries` to remove the ROCm CLI binaries in that folder: `rocm`,
+`rocmd`, `rocm-codex` (when present), and every file whose name starts with
+`rocm-engine-`, which in a build folder includes cargo's `rocm-engine-*.d`
+dependency files.
+Everything else in the folder stays, including `rocm.d`, `rocmd.d` and `deps/`.
 It overrides nothing else: `--keep-binaries` still keeps them, `--dry-run` still
 removes nothing, and the run still needs confirming. `--force-dev-binaries`, the
 older spelling, still works.

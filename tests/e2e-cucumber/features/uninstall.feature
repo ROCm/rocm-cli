@@ -197,11 +197,14 @@ Feature: Uninstall
   # does not delete the developer's build, and says which flag removes them.
   # `--allow-dev-binaries` removes them and overrides nothing else: it still
   # needs confirming. `--force-dev-binaries`, its older spelling, still works.
+  # The ROCm CLI binaries include an engine program's cargo dependency file
+  # (`rocm-engine-*.d`), whose name the binary matcher also catches; the rest of
+  # the build, such as `rocm.d` and `rocmd.d`, stays.
   #
   # The development build here is a copy of the binary under test, placed in a
-  # build folder inside the scenario's own folder beside a stand-in daemon, and
-  # every run keeps the config, data and cache, so the copy and the stand-in are
-  # all a run can remove. Linux-only: Windows cannot delete the running
+  # build folder inside the scenario's own folder beside stand-ins for `rocmd`,
+  # an engine program and the dependency files cargo writes, and every run keeps
+  # the config, data and cache, so those files are all a run can remove. Linux-only: Windows cannot delete the running
   # `rocm.exe`, so it is removed only after the command exits, and whether it is
   # gone when the next step looks would be a race.
   @id:uninstall-development-build-keeps-its-binaries-unless-allowed @requires-os:linux
@@ -219,3 +222,4 @@ Feature: Uninstall
     When the user allows removing the development build's binaries and confirms
     Then the uninstall succeeds
     And the development build's binaries are gone
+    And the rest of the development build is still there
