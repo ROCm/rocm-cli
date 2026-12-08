@@ -10,7 +10,8 @@
 //! serialized) and `DiagnoseReport::out_of_scope` (a platform gap). This module
 //! derives one coarse answer from those facts without replacing any of them:
 //! [`HostCategory`], computed by [`HostCategory::classify`] from a
-//! [`HostCategoryInput`] that either probe stack can fill.
+//! [`HostCategoryInput`], which [`HostCategoryInput::from_examination`] builds
+//! from an `Examination`, the one place the facts are read.
 //!
 //! The gfx tables stay in [`crate::gfx_target`]; this module only asks them
 //! ([`normalize_therock_family`], [`gfx_target_has_no_rocm_build`]).
@@ -98,10 +99,12 @@ impl HostCategory {
 
     /// The category of the host `input` describes.
     ///
-    /// Precedence: platform-limited, no GPU, unrecognized device, unsupported
-    /// hardware, supported. On WSL2 the category is platform-limited whatever
-    /// the Windows-side GPU is; the hardware detail stays in the `rocm_support`
-    /// line. `None` when the platform is neither Linux, Windows nor WSL2: those
+    /// Precedence: WSL (platform-limited), then an unsupported platform
+    /// (`None`), then a container missing `/dev/kfd` (platform-limited), then no
+    /// GPU, then supported if any GPU is, then unrecognized if any is, and
+    /// otherwise unsupported hardware. On WSL the category is platform-limited
+    /// whatever the Windows-side GPU is; the hardware detail stays in the
+    /// `rocm_support` line. `None` when the platform is neither Linux, Windows nor WSL2: those
     /// are out of scope, and a made-up category would read as a verdict.
     ///
     /// The per-GPU rule is host-wide, as in `check_20_gpu_unsupported_by_rocm`:
@@ -180,12 +183,15 @@ impl AmdGpuFacts {
     }
 }
 
-/// The facts [`HostCategory::classify`] reads, small enough for either probe
-/// stack to fill.
+/// The facts [`HostCategory::classify`] reads. Built only by
+/// [`HostCategoryInput::from_examination`]; the fields are public so a test can
+/// state a host without probing one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostCategoryInput {
     pub is_wsl: bool,
-    /// Linux, Windows or WSL2. False for any other platform.
+    /// Linux, Windows or WSL2: a platform the diagnose catalog has entries for
+    /// (`diagnose::platform_is_covered`), the rule behind `out_of_scope`. False
+    /// for any other platform.
     pub os_supported: bool,
     /// The container's kind (`docker`, `podman`, or `container` when only the
     /// cgroup said so); `None` outside a container.
@@ -202,7 +208,8 @@ pub struct HostCategoryInput {
 }
 
 impl HostCategoryInput {
-    /// The input for diagnose's probe: everything comes from the examination.
+    /// The input for an `Examination`, which both `rocm diagnose` and
+    /// `rocm examine` hold: every fact is read from it.
     ///
     /// An examination that says an AMD GPU is present but lists none (the
     /// device is known, the list was not populated) contributes one device with
@@ -222,7 +229,7 @@ impl HostCategoryInput {
         }
         Self {
             is_wsl: e.is_wsl,
-            os_supported: matches!(e.os_family.as_str(), "linux" | "windows"),
+            os_supported: crate::diagnose::platform_is_covered(e),
             container_kind: e.in_container.then(|| {
                 if e.container_kind.is_empty() {
                     "container".to_owned()

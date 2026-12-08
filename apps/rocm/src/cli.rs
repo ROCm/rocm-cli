@@ -120,8 +120,8 @@ pub(crate) enum Command {
     ///
     /// The report states the same `host_category` as `rocm examine` (the
     /// `host_category` field of --json, null when the platform is out of scope).
-    /// For a platform-limited or unrecognized-device machine the text opens with
-    /// a `Host category:` notice, ahead of every cause and not one itself.
+    /// For a platform-limited or unrecognized-device machine the text carries a
+    /// `Host category:` notice, ahead of every cause and not one itself.
     Diagnose {
         /// Raw error text from the user; sharpens keyword scoring. A few failure
         /// modes show only in such text (a vLLM out-of-memory error, for one).

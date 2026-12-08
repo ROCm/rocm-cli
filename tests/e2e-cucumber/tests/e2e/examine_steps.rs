@@ -4826,9 +4826,11 @@ fn shows_a_category_notice(report: &str) -> bool {
         .any(|line| line.starts_with("Host category:"))
 }
 
-/// Both commands, in both forms, state `expected`. Each is asserted on its own
-/// rather than compared with the other, so two commands agreeing on a wrong
-/// answer fail.
+/// `rocm examine` (its text and its `--json`) and `rocm diagnose --json` state
+/// `expected`. Each is asserted on its own rather than compared with the other,
+/// so two commands agreeing on a wrong answer fail. `rocm diagnose`'s text
+/// states no category line, only the notice, which
+/// `assert_both_readable_reports_show` checks.
 fn assert_both_commands_state(world: &E2eWorld, expected: &str) {
     let examine = host_report_json(world, REPORT_EXAMINE_JSON);
     assert_eq!(

@@ -76,8 +76,11 @@ pub struct Gpu {
     pub is_amd: bool,
     /// The PCI `vendor:device` id in lower-case hex (`1002:7fff`), the identity
     /// a user can look a part up by when the CLI cannot name it. `None` when the
-    /// probe read none: the KFD topology and `rocminfo` carry no PCI id, and
-    /// `pci_id` above is the bus address on Linux and the PNP string on Windows.
+    /// probe read none. It is read from the `lspci` listing on Linux
+    /// (`extract_lspci_device_id` in `examine/linux_gpus.rs`) and from the PNP id
+    /// on Windows (`examine/windows.rs`); `rocminfo`'s `Chip ID` is a device id
+    /// too, which the probe does not read. `pci_id` above is the bus address on
+    /// Linux and the PNP string on Windows.
     ///
     /// `#[serde(default)]`: `rocm remote doctor` deserializes examinations
     /// written by other hosts, whose CLI may predate the field.

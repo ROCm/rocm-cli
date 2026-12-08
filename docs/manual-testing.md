@@ -466,7 +466,7 @@ hex digits, so `110001` is gfx1101 and `90010` is gfx90a.
 ### 2a-2. The host category on each kind of machine
 
 `rocm examine` and `rocm diagnose` state one `host_category` for the machine
-(values and meaning: `docs/json-output.md`). On any host, run these three and
+(values and meaning: [json-output.md](json-output.md)). On any host, run these three and
 check that they agree and that the notice appears only where listed below:
 
 ```bash
@@ -482,7 +482,8 @@ any other category, or in `--json`, is a regression.
 
 | Machine | Value | Notice | Can it be checked on a WSL host? |
 | --- | --- | --- | --- |
-| WSL2 (with or without a GPU) | `platform-limited` | yes: the WSL2 platform note, the same text `rocm examine` always printed, with its setup-guide link | Yes: this is the WSL host itself. A Docker container on a WSL2 host also reads as WSL2, so it shows this notice, not the container one |
+| WSL2 (with or without a GPU) | `platform-limited` | yes: the WSL2 platform note (the GPU is reached through `/dev/dxg`), with its setup-guide link | Yes: this is the WSL host itself. A Docker container on a WSL2 host also reads as WSL2, so it shows this notice, not the container one |
+| WSL 1 | `platform-limited` | yes: it says WSL 1 exposes no GPU device at all and gives the `wsl --set-version <distro> 2` conversion, not the WSL2 text about `/dev/dxg` | No: needs a WSL 1 distro (`wsl --set-version <distro> 1`). Not run on a WSL2 host |
 | A container that cannot see `/dev/kfd`, on a Linux host | `platform-limited` | yes: it names the container and `/dev/kfd` as the limit, adds the render nodes to what it names when they are missing too, and gives the matching `--device` flags | No: needs a Linux host with Docker or Podman, for example with the release binary mounted into a plain `ubuntu:24.04` container and `rocm examine` run in it. Not run on a WSL host |
 | The same container started with `--device=/dev/kfd --device=/dev/dri --group-add render` on a host with a supported GPU | the hardware's value (for example `supported`), not `platform-limited` | none | No: needs a Linux host with a real AMD GPU |
 | A GPU ROCm supports | `supported` | none | No: needs the GPU. `rocm_support` should say full ROCm/HIP support |

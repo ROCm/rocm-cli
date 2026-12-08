@@ -6,15 +6,15 @@
 //! its JSON-adjacent text path and its plain-language human report) and the
 //! `rocm engines`/`examine` engine-inventory listing.
 //!
-//! Relocated from `main.rs` with no behavior change (see
-//! `docs/architecture.md`). The `rocm model` catalog renderer used to live
-//! here too; it moved to `model_catalog_text.rs`, which this module does not
-//! call into.
+//! Relocated from `main.rs` (see `docs/architecture.md`); the human report has
+//! since gained the `host_category:` line. The `rocm model` catalog renderer
+//! used to live here too; it moved to `model_catalog_text.rs`, which this
+//! module does not call into.
 //!
 //! This module owns: the launch-summary/examine text surfaces
 //! (`render_launch_summary`, `render_examine_text`,
 //! `render_examine_text_with_paths`, `examine_human_report`,
-//! `render_examine_plain_header`, `plain_status_label`) and the
+//! `examine_human_report_with_examination`, `render_examine_plain_header`, `plain_status_label`) and the
 //! engine-inventory listing shared by `rocm engines` and `rocm examine`
 //! (`write_default_engine_legend`, the `DEFAULT_ENGINE_MARKER` constant,
 //! `render_engine_inventory_text_with_paths`, `append_examine_runtime_state`,
@@ -26,7 +26,9 @@
 //! engine-inventory renderers so the two copies cannot drift apart.
 //!
 //! Callers: `examine_cmd.rs`'s `examine()`, which the `Command::Examine` arm
-//! calls, imports and calls `examine_human_report`; `main.rs`'s own
+//! calls, imports and calls `examine_human_report_with_examination`
+//! (`examine_human_report` is read by `render_examine_text_with_paths`, which
+//! `chat/mcp_bridge.rs` calls); `main.rs`'s own
 //! `launch_default` calls `render_launch_summary`, re-imported there.
 //! `render_examine_text`, `render_examine_text_with_paths` and
 //! `render_engine_inventory_text_with_paths` are `pub(crate)`, read from

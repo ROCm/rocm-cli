@@ -732,9 +732,10 @@ closing line names the first cause listed.
 The report also says what kind of machine it is looking at, as `host_category`
 at the top level of `--json` (the same value `rocm examine --json` states under
 `summary.host_category`, `null` when the report is `out_of_scope`). For a
-`platform-limited` or `unrecognized-device` machine the text opens with the same
-`Host category:` notice `rocm examine` prints, before any finding and in no
-finding's form; every other category prints no notice. The category says nothing
+`platform-limited` or `unrecognized-device` machine the text carries the same
+`Host category:` notice `rocm examine` prints, ahead of every finding and in no
+finding's form (a line naming `--engine`, when given, comes before it); every
+other category prints no notice. The category says nothing
 about whether the install works: that is what the findings are for.
 
 `rocm diagnose` takes these flags:
@@ -1006,14 +1007,21 @@ case, at one of five levels:
 | no GPU backend | No ROCm build, **and** the probe looked and found no Vulkan GPU driver. This takes `vulkaninfo`'s own answer: the ICD listing is not exhaustive on either platform, so it never denies a driver by itself. |
 | unknown | No GPU detected, or a target this build's catalog does not recognize. |
 
-The five levels are a finer view of the `host_category` described under
-[Examine](#examine): the first level is `supported`, the three Vulkan levels are
-all `unsupported-hardware`, and the last splits into `no-gpu` (no GPU detected)
-and `unrecognized-device` (a GPU whose target this build's catalog does not
-recognize, which is told apart from "no GPU" there and in `--json`, not only in
-the `rocm_support` prose). A GPU that has been detected but cannot be placed gets
-the `Host category: unrecognized-device` notice naming its architecture and PCI
-id.
+The five levels and the `host_category` described under [Examine](#examine)
+come from two probes of the same host, so they usually line up: the first level
+is `supported`, the three Vulkan levels are all `unsupported-hardware`, and the
+last splits into `no-gpu` (no GPU detected) and `unrecognized-device` (a GPU
+whose target this build's catalog does not recognize, which is told apart from
+"no GPU" there and in `--json`, not only in the `rocm_support` prose). They are
+not the same answer, though. On WSL, and in a container that cannot see
+`/dev/kfd`, the category is `platform-limited` whatever the level says. The
+category weighs every AMD GPU on the host (one supported GPU makes it
+`supported`), where the level follows the one target the summary detects. And
+where one probe resolves a GPU's target and the other does not, for example on a
+Linux host whose only evidence of the GPU is the PCI listing, the level can say
+`unknown` while the category names the hardware. A GPU that has been detected
+but cannot be placed gets the `Host category: unrecognized-device` notice naming
+its architecture and PCI id.
 
 The last row is a detection gap rather than a verdict about the hardware, which
 is why it is not reported as "no ROCm build". Vulkan-unconfirmed is kept

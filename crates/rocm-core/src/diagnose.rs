@@ -24,8 +24,8 @@
 use crate::examine::Examination;
 use crate::host_category::HostCategory;
 use catalog::{
-    platform_family, reads_engine_here, run_all_checks, take_applicability_from_the_catalog,
-    uncovered_platform_message,
+    catalog_covers, platform_family, reads_engine_here, run_all_checks,
+    take_applicability_from_the_catalog, uncovered_platform_message,
 };
 use engine::scores_on_every_engine_host;
 use report::route_when_no_match;
@@ -234,8 +234,8 @@ pub struct DiagnoseReport {
     /// has no category, and the test `the_category_is_absent_exactly_when_the_report_is_out_of_scope`
     /// keeps the two in step. `#[serde(default)]` so a payload written before the
     /// field existed still deserializes (`a_report_written_before_the_category_existed_still_reads`).
-    /// Not part of the shared report envelope, which carries no host
-    /// description.
+    /// Not copied into the `--report` document (`report::Report`), which has its
+    /// own host fields (`os_family`, `architecture`, `distro`) and no category.
     #[serde(default)]
     pub host_category: Option<HostCategory>,
     /// The notice [`HostCategory::notice`] gives for `host_category`, which
@@ -377,6 +377,14 @@ fn contributed(d: &Diagnosis, host_only: &[Diagnosis]) -> bool {
         .is_none_or(|h| h.score != d.score || h.evidence != d.evidence)
 }
 
+/// Whether the catalog has any entry for the examined platform: the one rule
+/// behind `out_of_scope` here and the platform gate of the host category, so an
+/// empty `os_family` (the catalog reads it as Linux, `platform_family`) is in
+/// scope for both.
+pub(crate) fn platform_is_covered(e: &Examination) -> bool {
+    catalog_covers(e)
+}
+
 /// Diagnose an examination against the closed catalog.
 #[must_use]
 pub fn diagnose(e: &Examination, symptom: &str) -> DiagnoseReport {
@@ -513,7 +521,9 @@ mod tests {
 
     #[test]
     fn the_category_is_absent_exactly_when_the_report_is_out_of_scope() {
-        for os_family in ["linux", "windows", "darwin", "freebsd", "unknown"] {
+        // The empty family is the one the two rules could disagree on: the
+        // catalog reads it as Linux (`platform_family`), so it is in scope.
+        for os_family in ["linux", "windows", "", "darwin", "freebsd", "unknown"] {
             let mut e = linux_with_gpus(&["gfx1100"]);
             e.os_family = os_family.to_owned();
             let report = diagnose(&e, "");

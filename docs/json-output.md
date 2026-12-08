@@ -113,8 +113,11 @@ detail). One supported GPU makes the host `supported`, as `info-20` reasons.
 Two categories are explained in the readable reports, never in the JSON:
 `platform-limited` and `unrecognized-device` each get a notice that opens with a
 `Host category: <value>` line. `rocm examine` prints it after its report, and
-`rocm diagnose` before its findings, in no finding's form. The WSL2 notice is the
-platform note `rocm examine` has always printed for WSL2, under that header. The
+`rocm diagnose` before its findings, in no finding's form. The WSL2 notice carries
+the WSL platform note (`WSL_PLATFORM_NOTE`: the GPU is reached through `/dev/dxg`
+and the Windows host driver) under that header; a WSL 1 distro gets its own
+wording, that WSL 1 exposes no GPU, with the conversion `fix-wsl-7-wsl1` prints.
+A container notice names what the container cannot see and the flags that supply it. The
 unrecognized-device notice names each such GPU by its gfx target and its PCI
 `vendor:device` id when the probe read one, and links the ROCm system
 requirements. `examine-71` to `examine-79` hold the two commands to the same

@@ -333,7 +333,7 @@ const fn rank_key(precedence: Precedence, score: i32) -> (Precedence, std::cmp::
 }
 
 /// Whether any catalog entry at all applies to this platform.
-fn catalog_covers(e: &Examination) -> bool {
+pub(super) fn catalog_covers(e: &Examination) -> bool {
     let family = platform_family(e);
     CHECKERS
         .iter()

@@ -10,8 +10,10 @@
 //! verbatim plus an `ExamineJsonSummary` of what the CLI knows but the probe
 //! cannot (`ExamineJson`, `ExamineJsonSummary`).
 //!
-//! Mechanically relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. `examine` is `pub(crate)`: `dispatch()` calls it
+//! The handler was relocated from `main.rs` (see `docs/architecture.md`) and
+//! has since gained the host category: `ExamineJsonSummary::new` states it under
+//! `summary`, and `examine` prints the notice after the human report. `examine`
+//! is `pub(crate)`: `dispatch()` calls it
 //! through the re-import `use crate::examine_cmd::examine;`. The two document
 //! types have no user outside this module and stay private. No test calls
 //! `examine` itself; the tests below build the document through
