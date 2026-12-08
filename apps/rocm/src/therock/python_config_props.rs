@@ -11,7 +11,8 @@
 //! every `AppPaths` is built by hand under the system temp dir. The recovery
 //! advice in the errors does read it (`ROCM_CLI_DATA_DIR` and the home
 //! folder, through `AppPaths::config_aside_advice`), which is why the tests
-//! compare against that method's output rather than a fixed string.
+//! compare against that method's output rather than a fixed string. Run them
+//! alone with `cargo test -p rocm --bin rocm therock::python::config_props -- --nocapture`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

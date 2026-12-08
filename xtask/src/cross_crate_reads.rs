@@ -66,6 +66,9 @@ use crate::affected::{self, Graph, Selection};
 ///   `alignment_record` tests `include_str!` them to check that the record's
 ///   file name and the reinstall command the steps hard-code still match the
 ///   engine's.
+/// - `apps/rocm/Cargo.toml`: xtask's `e2e-test-hooks` contract in
+///   `workflow_contract` reads `rocm`'s `e2e-test-hooks` feature list, which
+///   must turn the feature on in every other crate with code behind it.
 pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
     ("*.rs", &["xtask"]),
     ("README.md", &["rocm", "xtask"]),
@@ -81,6 +84,7 @@ pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
         "tests/e2e-cucumber/tests/e2e/serving_steps.rs",
         &["rocm-engine-lemonade"],
     ),
+    ("apps/rocm/Cargo.toml", &["xtask"]),
 ];
 
 fn read_pattern_matches(pattern: &str, file: &str) -> bool {
@@ -1080,7 +1084,7 @@ mod tests {
         assert!(
             scratch_problems.is_empty(),
             "test scratch paths under the checkout (tests make their scratch directories \
-             with rocm_core::test_scratch::TestRoot, outside it; see docs/testing.md, \
+             with rocm_core::test_scratch::TestRoot, outside it; see docs/testing/rust-tests.md, \
              \"Test scratch directories\"):\n{}",
             scratch_problems.join("\n")
         );

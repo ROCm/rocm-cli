@@ -12,6 +12,14 @@ console-script shims. The native binaries are placed in the wheel's
 executable (the CLI re-execs itself and locates `rocmd` as a sibling file).
 
 Only prebuilt binaries are packaged here; this script never invokes cargo.
+
+`--self-test` is offline and builds from a synthetic workspace; a real wheel is
+built, installed and run through `auditwheel` only by the release workflow. To
+try a real one locally, build the binaries, then run
+`python scripts/build_wheel.py --bin-dir target/release --platform <linux-amd64|windows-amd64> --version <workspace version>`,
+install the wheel with `pip install --no-index` into a scratch virtual
+environment, and run `rocm uninstall --dry-run --keep-config --keep-data --keep-cache`
+from it: it must leave the pip-owned binaries alone.
 """
 
 from __future__ import annotations

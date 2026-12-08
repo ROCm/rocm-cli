@@ -559,7 +559,7 @@ fn rocm_release(examination: &Examination) -> String {
 /// engine was found, so it maps to [`NONE`] rather than [`UNKNOWN`]: the
 /// ordinary "no engine installed" case is an absence, not a case where this
 /// build looked and could not tell (the vocabulary [`UNKNOWN`] and [`NONE`]
-/// document, which `docs/testing.md`'s report-fields section also states).
+/// document).
 /// This mapping presumes the caller always ran a probe before building a
 /// report -- an `Examination` built some other way, whose `framework` was
 /// simply never touched, would be indistinguishable from that ordinary case
