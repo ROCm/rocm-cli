@@ -247,15 +247,17 @@ pub(crate) enum EntrySize {
     /// The total below the entry; a floor when part of it could not be read.
     Measured(Measurement),
     /// The entry is a link. Removal unlinks it and never follows it
-    /// (`remove_path`), so what it points to is not measured here. Whether the
-    /// target survives is for the other entries to say: one inside another
-    /// planned folder goes with that folder, so the line promises neither.
+    /// (`remove_path`), so what it points to is not measured here, and the line
+    /// says nothing about whether the target survives: one inside another
+    /// planned folder goes with that folder, because `execute_plan` in
+    /// `uninstall.rs` removes that folder whole with `remove_path` (scenario
+    /// `uninstall-33`).
     LinkOnly,
     /// The entry is a folder inside another planned folder whose figure was read
     /// in full, so it already holds this one: on the default layout the cache
-    /// folder sits inside the config and data folder. It is not walked again. An
-    /// outer folder that could not be read in full does not hold it, and the
-    /// inner folder is measured on its own then.
+    /// folder sits inside the config and data folder. It is not walked again, and
+    /// its line names the outermost such folder. Only when no planned folder
+    /// that holds it was read in full is it measured on its own.
     InsideAnother { kind: &'static str },
     /// The entry could not be looked at, for instance because it vanished.
     Unknown,
@@ -341,9 +343,11 @@ pub(crate) fn measure_plan_sizes<G>(
             }
         }
         // Nested folders by how deep each really is (`PlannedAs::Dir`), not in
-        // the order the plan lists them: an entry spelled through a link can
-        // be listed before the folder that holds it, and every folder that holds
-        // an entry is shallower than it, so is settled before it is looked at.
+        // the order the plan lists them: `build_uninstall_plan_with` sorts
+        // `plan.actions` by the path as spelled, so an entry spelled through a
+        // link can be listed before the folder that really holds it. Every
+        // folder that holds an entry is shallower than it, so is settled before
+        // it is looked at.
         let mut nested: Vec<&UninstallPlanEntry> = plan
             .actions
             .iter()
