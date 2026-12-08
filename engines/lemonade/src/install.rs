@@ -820,8 +820,8 @@ fn collect_embeddable_roots(
 mod tests {
     use super::*;
     use crate::test_support::{SharedBuf, TestRoot, retired_pin_temp_path, scratch_dir};
+    use rocm_core::crypto::sha256_hex;
     use rocm_core::foreign_temp_probe::assert_write_spares_foreign_temp_files;
-    use sha2::{Digest, Sha256};
     use std::io::Write;
     #[cfg(windows)]
     use std::process::{Command as ProcessCommand, Stdio};
@@ -1173,7 +1173,7 @@ mod tests {
         fs::write(&sentinel, b"a backend a prior scenario installed").unwrap();
 
         let archive_bytes = b"never parsed unless extraction wrongly triggers";
-        let expected_sha256 = format!("{:x}", Sha256::digest(archive_bytes));
+        let expected_sha256 = sha256_hex(archive_bytes);
 
         let manifest = prepare_embeddable_with(
             &paths,
@@ -1256,7 +1256,7 @@ mod tests {
         // exercises the extraction branch, so `extract_archive` must succeed.
         let archive_dir = tempfile::tempdir().unwrap();
         let archive = write_minimal_embeddable_archive(archive_dir.path());
-        let expected_sha256 = format!("{:x}", Sha256::digest(fs::read(&archive).unwrap()));
+        let expected_sha256 = sha256_hex(fs::read(&archive).unwrap());
 
         let root = lemonade_root(&paths, Some(env_root.path()));
         let runtime_dir = runtime_dir_in(&root);
@@ -1309,7 +1309,7 @@ mod tests {
         };
         let archive_dir = tempfile::tempdir().unwrap();
         let archive = write_minimal_embeddable_archive(archive_dir.path());
-        let expected_sha256 = format!("{:x}", Sha256::digest(fs::read(&archive).unwrap()));
+        let expected_sha256 = sha256_hex(fs::read(&archive).unwrap());
         let runtime_dir = runtime_dir_in(&lemonade_root(&paths, Some(env_root.path())));
         let log = std::cell::RefCell::new(Vec::new());
 
@@ -1361,7 +1361,7 @@ mod tests {
         fs::write(lemonade_path_in(&runtime_dir), b"fake lemonade").unwrap();
         record_runtime_version(&runtime_dir, version).unwrap();
         let archive_bytes = b"never parsed unless extraction wrongly triggers";
-        let expected_sha256 = format!("{:x}", Sha256::digest(archive_bytes));
+        let expected_sha256 = sha256_hex(archive_bytes);
         let log = std::cell::RefCell::new(Vec::new());
 
         prepare_embeddable_with_progress(
@@ -1412,7 +1412,7 @@ mod tests {
             &archive,
             r#"{"therock":{"version":"7.13.0"},"llamacpp":{"rocm-stable":"b9752"}}"#,
         );
-        let sha256 = format!("{:x}", Sha256::digest(fs::read(&archive).unwrap()));
+        let sha256 = sha256_hex(fs::read(&archive).unwrap());
         let install = |reinstall: bool| {
             prepare_embeddable_with(
                 &paths,
@@ -1478,7 +1478,7 @@ mod tests {
         fs::write(lemonade_path_in(&runtime_dir), b"old lemonade").unwrap();
         fs::write(runtime_dir.join("stale.txt"), b"only in 1.0.0").unwrap();
         record_runtime_version(&runtime_dir, "1.0.0").unwrap();
-        let sha256 = format!("{:x}", Sha256::digest(fs::read(archive).unwrap()));
+        let sha256 = sha256_hex(fs::read(archive).unwrap());
         let result = prepare_embeddable_with(
             &paths,
             Some(&env_root),
@@ -1662,7 +1662,7 @@ mod tests {
         let stale = staging_dir_for(&runtime_dir_in(&root));
         fs::create_dir_all(&stale).unwrap();
         fs::write(stale.join("stray.txt"), b"half-copied").unwrap();
-        let sha256 = format!("{:x}", Sha256::digest(fs::read(&archive).unwrap()));
+        let sha256 = sha256_hex(fs::read(&archive).unwrap());
 
         let manifest = prepare_embeddable_with(
             &paths,
@@ -2013,7 +2013,7 @@ mod tests {
         let packaged = r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580"}}"#;
         let source = dir.join("source-archive");
         write_embeddable_with_pins(&source, packaged);
-        let sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
+        let sha256 = sha256_hex(fs::read(&source).unwrap());
         let manifest = LemonadeInstallManifest {
             env_id: "test".to_owned(),
             version: TEST_LEMONADE_VERSION.to_owned(),
@@ -2141,7 +2141,7 @@ mod tests {
             fs::write(&pins, current).unwrap();
             let source = dir.join("source-archive");
             write_embeddable_with_pins(&source, packaged);
-            let sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
+            let sha256 = sha256_hex(fs::read(&source).unwrap());
             let manifest = LemonadeInstallManifest {
                 env_id: "test".to_owned(),
                 version: TEST_LEMONADE_VERSION.to_owned(),
@@ -2342,7 +2342,7 @@ mod tests {
             &source,
             r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580"}}"#,
         );
-        let sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
+        let sha256 = sha256_hex(fs::read(&source).unwrap());
         cache_archive(&root, &source);
         // Another process writes the pin file after this one started but
         // before it has finished with the archive.
@@ -2388,7 +2388,7 @@ mod tests {
             &source,
             r#"{"therock":{"version":"10.1.0"},"llamacpp":{"rocm-stable":"b11580"}}"#,
         );
-        let sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
+        let sha256 = sha256_hex(fs::read(&source).unwrap());
         cache_archive(&root, &source);
 
         let error = restore_packaged_backend_versions_with(
@@ -2563,7 +2563,7 @@ mod tests {
 #[cfg(all(test, unix))]
 mod archive_properties {
     use proptest::prelude::*;
-    use sha2::{Digest as _, Sha256};
+    use rocm_core::crypto::sha256_hex;
 
     use super::{
         AppPaths, installed_runtime_version, lemonade_path_in, lemonade_root, lemond_path_in,
@@ -2641,7 +2641,7 @@ mod archive_properties {
             |layout, entries| {
                 cases.fetch_add(1, Ordering::Relaxed);
                 let bytes = tar_gz_bytes(entries);
-                let digest = format!("{:x}", Sha256::digest(&bytes));
+                let digest = sha256_hex(&bytes);
                 let paths = AppPaths {
                     config_dir: layout.dest.join("config"),
                     data_dir: layout.dest.join("data"),
