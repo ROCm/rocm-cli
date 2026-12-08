@@ -54,8 +54,9 @@ lanes, `mi300x` among them (see [nightly-on-the-queue.md](nightly-on-the-queue.m
 The decommissioning of the runners themselves is separate.
 
 A pull request runs on one Linux GPU target (gfx942) and one Windows GPU pool.
-The Linux target is `e2e-gpu-queue`, which dispatches `queue-pr-run.yml` on the
-shared GPU queue, where the run is on an MI325X, and publishes the queue run's
+The Linux target is `e2e-gpu-queue`, which follows a run on the shared GPU queue,
+on an MI325X, in short steps of
+[`queue-pr-step.yml`](../.github/workflows/queue-pr-step.yml), and publishes the queue run's
 release report as the `e2e-gpu-report` cell. The report labels that cell MI300X:
 an MI325X lane probes as `mi300x`.
 
@@ -259,8 +260,9 @@ the lane simply passes on the wrong GPU and reports under the label it was
 named for.
 
 No workflow other than [`queue-run.yml`](../.github/workflows/queue-run.yml),
-[`nightly-queue.yml`](../.github/workflows/nightly-queue.yml) and
-[`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml) may name the
+[`nightly-queue.yml`](../.github/workflows/nightly-queue.yml),
+[`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml) and
+[`queue-pr-step.yml`](../.github/workflows/queue-pr-step.yml) may name the
 `queue-report` label.
 The shared-queue publishing runner carries that label alone, without GitHub's
 default `self-hosted`, OS and architecture labels, so a job reaches it only by
@@ -414,7 +416,8 @@ a lemonade lane (the Strix Halo, R9700 and W7900 rows serve on lemonade). `-n` i
 over the scenario name, not a prefix, and not the `@id:` slug the report
 anchors show. It skips the host capability checks, so pick a scenario whose
 `@requires-*` tags (such as `@requires-engine:vllm`) your host meets; see
-[testing.md](testing.md) for how to select a scenario.
+[Running tests](../tests/e2e-cucumber/README.md#running-tests) in the e2e README
+for how to select a scenario.
 
 `nightly.yml` also computes a mechanical GO/NO-GO release-readiness verdict
 via `cargo xtask release-readiness`: it gates on the nightly Linux/Windows
@@ -564,7 +567,9 @@ through the [classify-changes](../.github/actions/classify-changes/action.yml)
 action that `ci.yml`'s `changes` job uses too, so both workflows read one
 definition of each category. A new push to a pull request
 cancels that PR's older run; push, `merge_group` and manual runs each get a
-group of their own, so none is cancelled or replaced by another. The heavy
+group of their own, so none is cancelled or replaced by another. Within a push
+run, the gfx942 queue gate waits for the previous push's gate on the same
+branch, in a job group that keeps every waiting gate rather than replacing it. The heavy
 `@merge-queue` serves therefore no longer run on gfx942, the only per-PR vLLM
 target (`e2e-gpu-queue`): they run only on the Windows Strix Halo and WSL2 lanes (both set
 `E2E_MERGE_QUEUE` for `merge_group`), and the only vLLM serve
@@ -732,6 +737,29 @@ once two are installed. Each scenario keeps its own config dir, so the pre-warm'
 tree's own `active.json`, which lives inside the shared tree and is therefore
 visible through the symlink. Without that, a serve fails with `no active ROCm
 runtime is configured` while the precondition still passes.
+
+On a Unix host a wheel runtime's virtual environment links its `bin/python` to the
+interpreter `uv` installed, and `validate_wheel_runtime_manifest` in
+[runtime_registry.rs](../apps/rocm/src/runtime_registry.rs) refuses to activate a
+runtime whose `bin/python` is not a file. The CLI keeps those interpreters in
+`<data dir>/python` (`managed_python_dir` in [uv.rs](../crates/rocm-core/src/uv.rs)),
+which for a scenario is deleted when the scenario ends, so a runtime a scenario adds to
+the shared tree would outlive its interpreter. A scenario that shares the tree
+therefore hands `uv` the pre-warm's own interpreter folder, `<prewarm>/data/python`,
+through `UV_PYTHON_INSTALL_DIR` (`python_install_dir_env` in
+[shared_runtime.rs](../tests/e2e-cucumber/src/shared_runtime.rs), applied in
+`E2eWorld::isolate_env`), unless the job environment already sets that variable to a
+non-blank value or the shared tree is not named `runtimes`. Without it the scenarios
+after the one that added the runtime fail with `runtime Python executable is missing`.
+It applies on every lane that exports `E2E_SHARED_RUNTIMES_DIR`; the failure was seen on Linux.
+
+The pre-warm's repair does not look for this: `assess` in
+[e2e_prewarm.rs](../xtask/src/e2e_prewarm.rs) evicts only a runtime whose install root
+left the tree, and `ensure_uv_venv` in
+[python.rs](../apps/rocm/src/therock/python.rs) leaves a dangling `bin/python` to
+`uv venv`, which stops because the environment already exists. A persistent pre-warm
+tree that already holds such a runtime keeps failing until its `<prewarm>` folder is
+removed and the next run installs afresh.
 
 It is a **cache with invalidation and repair**, not a one-shot install. Each
 self-hosted lane calls:
@@ -908,7 +936,7 @@ against branches and PRs within the repository (and on `workflow_dispatch`,
 which requires write access to trigger), unless a maintainer approves a fork
 run (see below). A same-repo PR's token can be granted write scopes, and only the
 GitHub-hosted queue lane `e2e-gpu-queue` holds one (`actions: write`, to dispatch
-the queue run) in `e2e-selfhosted.yml`; the self-hosted jobs, which run PR code,
+the queue run's steps) in `e2e-selfhosted.yml`; the self-hosted jobs, which run PR code,
 hold read scopes only. Whether GitHub requires approval for every fork run or only a first-time
 contributor's is a repository setting, not something these workflows control.
 

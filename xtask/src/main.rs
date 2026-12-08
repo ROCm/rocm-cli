@@ -47,6 +47,7 @@ mod rust_source;
 mod signing;
 mod smoke;
 mod test_work_dir;
+mod testing_guide_size;
 mod tpn;
 mod verify_commits;
 mod verify_pinned_keys;

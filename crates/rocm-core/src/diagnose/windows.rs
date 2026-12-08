@@ -334,6 +334,13 @@ pub(super) fn check_22_display_driver_old(e: &Examination, _symptom: &str) -> Di
     finalize(id, TITLE, DISPLAY_DRIVER_OLD_SCORE, vec![evidence], fix)
 }
 
+// On Linux `check_13_hip_sdk_missing` returns early, so a Linux scenario
+// asserting "no cause tells this user to install the HIP SDK" would pass with
+// the gate deleted: `diagnose-48` runs the gate, on the self-hosted Windows
+// Strix Halo lanes (on pull requests that touch the serve paths, and
+// nightly), none of which blocks a merge. `fix-21-msvc-redist-outdated` on a real old runtime needs a Windows
+// host with one installed (section 3 of docs/manual-testing.md), and the
+// gfx90c shape is checked by hand in section 2a.
 #[cfg(test)]
 mod tests {
     use super::*;

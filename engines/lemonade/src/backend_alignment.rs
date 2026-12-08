@@ -1835,6 +1835,10 @@ mod tests {
     /// `prepare_llamacpp_backend_for_active_rocm_impl` with scripted install and
     /// restore steps, returning the result and the `force_reinstall` flag of every
     /// install attempt in order.
+    ///
+    /// No scenario does the restore: it needs a runtime tree that already holds
+    /// a stale pin and a live backend download that fails, and no scenario sets
+    /// that up, so a green lane does not show that the restore works.
     fn prepare_with_equal_pin(
         mut installs: Vec<Result<()>>,
         restore: Result<bool>,

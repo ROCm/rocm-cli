@@ -43,6 +43,9 @@
 //!   A route that never writes that path is not seen: an alias (`use crate as
 //!   root; root::chat::f()`), a glob (`use crate::*;` then `chat::f()`) or a
 //!   `#[path = ".."] mod` that points at `chat.rs`. None is used in these files.
+//!
+//! When the planner needs something that lives in `chat.rs`, move it into a
+//! leaf module and import it from there.
 
 #[cfg(test)]
 mod tests {
