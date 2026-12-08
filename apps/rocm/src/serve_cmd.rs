@@ -741,7 +741,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     // The scripted free-space override opens the same waiver: it exists to refuse a
     // Lemonade install on a drive that cannot hold it, which `rocm serve` only
     // reaches past this bail. So does the scripted backend install against a
-    // stand-in `lemond` (`lemonade-installs-14` to `-17`), which stands in for the
+    // stand-in `lemond` (`lemonade-installs-14` to `-18`), which stands in for the
     // GPU the lane does not have so serve reaches the backend install.
     let scripted_backend_install = cfg!(feature = "e2e-test-hooks")
         && [

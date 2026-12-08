@@ -20,7 +20,7 @@ Feature: Lemonade installs on disk
   # libraries on a host whose libraries are new; lemonade-installs-10, -11 and
   # -12 need it for the nearly full drive again, which stops them before
   # anything is downloaded, lemonade-installs-13 needs it to report a nearly
-  # full drive for a reinstall, and lemonade-installs-14 to -17, about the
+  # full drive for a reinstall, and lemonade-installs-14 to -18, about the
   # backend install's progress, need it to send the install to a stand-in
   # server (see the comment above them).
   #
@@ -32,8 +32,8 @@ Feature: Lemonade installs on disk
   # runtime becomes active: `a_copy_inside_another_registered_runtime_is_not_offered_for_deletion`
   # in apps/rocm/src/storage.rs. A name filter skips the OS gates, so run them
   # alone with the host's own set: on Linux
-  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-9]|1[013-7]) "`, on Windows
-  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-6]|12|1[4-7]) "`.
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-9]|1[013-8]) "`, on Windows
+  # `cargo xtask e2e -- -n "lemonade-installs-(0[1-6]|12|1[4-8]) "`.
 
   @id:lemonade-installs-refused-without-space
   Scenario: lemonade-installs-01 - A Lemonade install the drive cannot hold is refused before downloading
@@ -256,3 +256,13 @@ Feature: Lemonade installs on disk
     When the user serves a model and Lemonade installs its backend
     Then serving stops with an error saying Lemonade sent nothing
     And the user is told how to reinstall Lemonade and retry serving
+
+  # Lemonade says `complete` when the last runtime step is done and then checks
+  # the install, which can still fail, so only the end of its stream finishes it
+  # (`follow_install_stream` in engines/lemonade/src/backend_install.rs).
+  @id:lemonade-installs-failure-after-complete-still-fails @requires-no-gpu
+  Scenario: lemonade-installs-18 - A failure Lemonade reports after saying the install completed still fails it
+    Given Lemonade's backend install says it completed and then reports a failure
+    When the user serves a model and Lemonade installs its backend
+    Then the user is told the reason Lemonade gave for the failure
+    And the backend install does not complete

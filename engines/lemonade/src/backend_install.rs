@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use crate::LLAMACPP_RECIPE;
 
 const INSTALL_PATH: &str = "/api/v1/install";
+const LEMONADE_API_KEY_ENV: &str = "LEMONADE_API_KEY";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest the stream may send nothing before the install is given up on.
@@ -57,12 +58,32 @@ const PROGRESS_PERIOD_TEST_ENV: &str = "ROCM_E2E_LEMONADE_PROGRESS_PERIOD_MS";
 /// Install the `backend` of the llama.cpp recipe through the `lemond` listening
 /// on `host:port`, reporting on stderr.
 pub(crate) fn run_lemonade_backend_install(host: &str, port: u16, backend: &str) -> Result<()> {
-    let api_key = rocm_engine_protocol::resolve_endpoint_api_key();
+    let api_key = install_api_key(
+        rocm_engine_protocol::resolve_endpoint_api_key(),
+        std::env::var(LEMONADE_API_KEY_ENV).ok(),
+    );
     install_over_endpoint(
         &format_http_base_url(host, port),
         backend,
         api_key.as_deref(),
     )
+}
+
+/// The key the install request presents: the one `rocm serve` manages for its
+/// endpoint, else the `LEMONADE_API_KEY` this process inherited.
+///
+/// The `lemond` this talks to was started from this process's environment, with
+/// `LEMONADE_API_KEY` replaced by the managed key where there is one
+/// (`lemonade_process_environment_vars` in `process.rs`), so it requires whichever
+/// of the two this picks. `lemonade backends install`, which this request replaces,
+/// presented that variable itself (`--api-key` is bound to it in Lemonade's
+/// `src/cpp/cli/main.cpp`). A value that could not be sent in a header is treated
+/// as no key, as the managed key's own check does.
+fn install_api_key(managed: Option<String>, inherited: Option<String>) -> Option<String> {
+    managed.or_else(|| {
+        inherited
+            .filter(|key| !key.is_empty() && !rocm_core::endpoint_api_key_has_forbidden_chars(key))
+    })
 }
 
 /// [`run_lemonade_backend_install`] against a whole endpoint URL.
@@ -117,8 +138,8 @@ fn install_request_body(backend: &str) -> Value {
     })
 }
 
-/// Send the install request to `endpoint` and follow its event stream until
-/// the server says it finished.
+/// Send the install request to `endpoint` and follow its event stream to the
+/// end, which is where the install is finished ([`follow_install_stream`]).
 fn install_backend_at(
     endpoint: &str,
     backend: &str,
@@ -169,8 +190,17 @@ fn refusal_reason(response: ureq::Response) -> String {
         .unwrap_or_else(|| body.trim().to_owned())
 }
 
-/// Read server-sent events from `reader` until `complete`, failing on `error`
-/// and on a stream that ends without either, which is a server that died.
+/// Read server-sent events from `reader` until the server ends the stream,
+/// failing on `error` at any point and on a stream that ends without `complete`,
+/// which is a server that died.
+///
+/// `complete` does not end the read. Lemonade sends it as soon as the last
+/// runtime step reports it is done, and that step goes on to check the install
+/// (`install_rocm_runtime` in `backends/backend_utils.cpp`, and the tarball
+/// fallback it may take), either of which can still send `error`. The server
+/// closes the stream when the whole install is over (`stream_download_operation`
+/// in `server.cpp`), so the install is finished only once `complete` was seen
+/// and the stream ended cleanly. [`INSTALL_STALL_TIMEOUT`] still bounds each wait.
 fn follow_install_stream(
     reader: impl BufRead,
     progress: &StepProgress,
@@ -178,12 +208,11 @@ fn follow_install_stream(
 ) -> Result<()> {
     let mut event = String::new();
     let mut data = String::new();
+    let mut completed = false;
     for line in reader.lines() {
         let line = line.map_err(|error| stream_error(&error, stall))?;
         if line.is_empty() {
-            if handle_event(&event, &data, progress)? {
-                return Ok(());
-            }
+            completed |= handle_event(&event, &data, progress)?;
             event.clear();
             data.clear();
         } else if let Some(name) = line.strip_prefix("event:") {
@@ -198,7 +227,8 @@ fn follow_install_stream(
         // does not use, and carries nothing to act on.
     }
     // A last event the server closed the connection on without the blank line.
-    if handle_event(&event, &data, progress)? {
+    completed |= handle_event(&event, &data, progress)?;
+    if completed {
         return Ok(());
     }
     bail!("Lemonade closed the install stream without saying the install finished")
@@ -222,7 +252,7 @@ fn stream_error(error: &io::Error, stall: Duration) -> anyhow::Error {
     }
 }
 
-/// Act on one event. `Ok(true)` means the install finished.
+/// Act on one event. `Ok(true)` means the server said the install is complete.
 fn handle_event(event: &str, data: &str, progress: &StepProgress) -> Result<bool> {
     match event {
         "progress" => {
@@ -390,6 +420,24 @@ mod tests {
     }
 
     #[test]
+    fn the_managed_key_wins_over_the_inherited_one_and_the_inherited_one_is_the_fallback() {
+        let key = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            install_api_key(key("managed"), key("inherited")),
+            key("managed")
+        );
+        assert_eq!(install_api_key(None, key("inherited")), key("inherited"));
+        assert_eq!(install_api_key(None, None), None);
+    }
+
+    #[test]
+    fn an_inherited_key_that_cannot_go_in_a_header_is_no_key() {
+        for bad in ["", "key\r\ninject", "tab\there"] {
+            assert_eq!(install_api_key(None, Some(bad.to_owned())), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_request_without_a_key_sends_no_authorization() {
         let (endpoint, server) = serve(|stream| {
             start_stream(stream);
@@ -469,6 +517,52 @@ mod tests {
             &SharedBuf::default(),
         )
         .unwrap();
+    }
+
+    /// Lemonade sends `complete` when the last runtime step is done and then
+    /// checks the install, which can still fail (see [`follow_install_stream`]).
+    #[test]
+    fn an_error_after_complete_still_fails_the_install() {
+        let stream = format!(
+            "{}{COMPLETE}event: error\ndata: {{\"error\":\"ROCm cannot run from this cache directory\"}}\n\n",
+            progress_event("a.zip", 1, 10, 100)
+        );
+        let error = follow(&stream, &SharedBuf::default()).unwrap_err();
+        assert_eq!(
+            format!("{error}"),
+            "ROCm cannot run from this cache directory"
+        );
+    }
+
+    #[test]
+    fn a_second_complete_after_a_fallback_still_finishes() {
+        let stream = format!(
+            "{COMPLETE}{}{COMPLETE}",
+            progress_event("tarball.zip", 2, 10, 100)
+        );
+        follow(&stream, &SharedBuf::default()).unwrap();
+    }
+
+    #[test]
+    fn a_connection_cut_after_complete_is_a_failure() {
+        let (endpoint, server) = serve(|stream| {
+            start_stream(stream);
+            send(stream, COMPLETE);
+            // Dropped without the terminating chunk: the install was cut short.
+        });
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            None,
+            Duration::from_secs(5),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            format!("{error:#}").contains("the Lemonade install stream broke"),
+            "{error:#}"
+        );
     }
 
     #[test]

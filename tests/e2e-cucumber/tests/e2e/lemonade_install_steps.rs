@@ -17,7 +17,7 @@
 //! lane, and only the ROCm version the alignment targets comes from an
 //! `e2e-test-hooks` override.
 //!
-//! And the steps of lemonade-installs-14 to -17, what `rocm serve` shows while
+//! And the steps of lemonade-installs-14 to -18, what `rocm serve` shows while
 //! Lemonade's backend installs (ROCMAI-788). A stand-in `lemond`
 //! (`e2e_cucumber::fake_lemond_install`) plays a scripted event stream, and the
 //! same build's hooks send the install to it, shorten the notice period and the wait
@@ -1370,6 +1370,36 @@ async fn assert_stalled_install_is_given_up_on(world: &mut E2eWorld) {
             .count()
             >= 2,
         "expected the stalled install to be named by the retry and by the final error:\n{}",
+        serve_stderr(world)
+    );
+}
+
+#[given("Lemonade's backend install says it completed and then reports a failure")]
+async fn lemonade_backend_fails_after_complete(world: &mut E2eWorld) {
+    script_backend_install(
+        world,
+        vec![vec![
+            progress("llama.zip", 1, 2, 100, 0),
+            complete(),
+            // Long enough that a client which stopped reading at `complete`
+            // would already have finished the install.
+            Step::Wait(Duration::from_millis(300)),
+            failure("disk full"),
+        ]],
+    );
+}
+
+#[then("the backend install does not complete")]
+async fn assert_backend_install_did_not_complete(world: &mut E2eWorld) {
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "serving must not succeed:\n{}",
+        serve_stderr(world)
+    );
+    assert!(
+        !serve_stderr(world).contains(SCRIPTED_INSTALL_FINISHED),
+        "the install was reported finished although Lemonade failed it:\n{}",
         serve_stderr(world)
     );
 }
