@@ -717,18 +717,26 @@ mod tests {
             return;
         }
 
-        let status = Command::new(std::env::current_exe().expect("current test executable"))
+        let output = Command::new(std::env::current_exe().expect("current test executable"))
             .args([
                 "step_progress::tests::a_progress_line_for_a_reader_that_has_gone_does_not_end_the_process",
                 "--exact",
                 "--nocapture",
             ])
             .env(ARM, "1")
-            .status()
+            .output()
             .expect("re-exec the test arm in a child process");
         assert!(
-            status.success(),
-            "the child was ended by the write to a closed pipe: {status:?}"
+            output.status.success(),
+            "the child was ended by the write to a closed pipe: {:?}",
+            output.status
+        );
+        // A filter that matches no test also exits 0, so a renamed test would
+        // pass here without the child having run.
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the child did not run the test arm: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 }
