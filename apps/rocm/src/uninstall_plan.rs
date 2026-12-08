@@ -247,7 +247,9 @@ pub(crate) enum EntrySize {
     /// The total below the entry; a floor when part of it could not be read.
     Measured(Measurement),
     /// The entry is a link. Removal unlinks it and never follows it
-    /// (`remove_path`), so what it points to is not what goes.
+    /// (`remove_path`), so what it points to is not measured here. Whether the
+    /// target survives is for the other entries to say: one inside another
+    /// planned folder goes with that folder, so the line promises neither.
     LinkOnly,
     /// The entry is a folder inside another planned folder whose figure was read
     /// in full, so it already holds this one: on the default layout the cache
@@ -285,7 +287,7 @@ impl PlanSizes {
                 )
             }
             Some(EntrySize::LinkOnly) => {
-                " (a link: only the link is removed, what it points to is kept)".to_owned()
+                " (a link: this entry unlinks it and does not follow it)".to_owned()
             }
             Some(EntrySize::InsideAnother { kind }) => {
                 format!(" (inside the {kind} entry, already counted there)")
@@ -334,23 +336,33 @@ pub(crate) fn measure_plan_sizes<G>(
         // Outer folders first, so that whether one holds a folder inside it is
         // known from what was read, not assumed from where the folder is.
         for entry in &plan.actions {
-            if enclosing_entry(plan, entry).is_none() {
+            if enclosing_entries(plan, entry).next().is_none() {
                 sizes.insert(entry.path.clone(), measure_entry(entry));
             }
         }
-        for entry in &plan.actions {
-            let Some(outer) = enclosing_entry(plan, entry) else {
-                continue;
-            };
-            let counted_there = match sizes.get(&outer.path) {
-                Some(EntrySize::Measured(size)) => size.complete,
-                Some(EntrySize::InsideAnother { .. }) => true,
-                _ => false,
-            };
-            let size = if counted_there {
-                EntrySize::InsideAnother { kind: outer.kind }
-            } else {
-                measure_entry(entry)
+        // Nested folders by how deep each really is (`PlannedAs::Dir`), not in
+        // the order the plan lists them: an entry spelled through a link can
+        // be listed before the folder that holds it, and every folder that holds
+        // an entry is shallower than it, so is settled before it is looked at.
+        let mut nested: Vec<&UninstallPlanEntry> = plan
+            .actions
+            .iter()
+            .filter(|entry| enclosing_entries(plan, entry).next().is_some())
+            .collect();
+        nested.sort_by_key(|entry| real_depth(entry));
+        for entry in nested {
+            // The outermost folder that holds this one in full is where its
+            // bytes appear on a line; it was measured, never counted elsewhere.
+            let counted_in = enclosing_entries(plan, entry)
+                .filter(|outer| match sizes.get(&outer.path) {
+                    Some(EntrySize::Measured(size)) => size.complete,
+                    Some(EntrySize::InsideAnother { .. }) => true,
+                    _ => false,
+                })
+                .min_by_key(|outer| real_depth(outer));
+            let size = match counted_in {
+                Some(outer) => EntrySize::InsideAnother { kind: outer.kind },
+                None => measure_entry(entry),
             };
             sizes.insert(entry.path.clone(), size);
         }
@@ -359,18 +371,29 @@ pub(crate) fn measure_plan_sizes<G>(
     PlanSizes(sizes)
 }
 
-/// The other planned folder that `entry` lies inside, judged on where each
+/// How many components the folder `entry` really is at (`PlannedAs::Dir`); a
+/// folder that holds another is always shallower than it.
+fn real_depth(entry: &UninstallPlanEntry) -> usize {
+    match &entry.planned {
+        PlannedAs::Dir(real) => real.components().count(),
+        _ => 0,
+    }
+}
+
+/// Every other planned folder that `entry` lies inside, judged on where each
 /// really is (`PlannedAs::Dir`), so a folder reached through a link is
 /// recognised as inside too.
-fn enclosing_entry<'a>(
+fn enclosing_entries<'a>(
     plan: &'a UninstallPlan,
-    entry: &UninstallPlanEntry,
-) -> Option<&'a UninstallPlanEntry> {
-    let PlannedAs::Dir(inner) = &entry.planned else {
-        return None;
+    entry: &'a UninstallPlanEntry,
+) -> impl Iterator<Item = &'a UninstallPlanEntry> {
+    let inner = match &entry.planned {
+        PlannedAs::Dir(inner) => Some(inner),
+        _ => None,
     };
-    plan.actions.iter().find(|other| {
-        matches!(&other.planned, PlannedAs::Dir(outer) if outer != inner && inner.starts_with(outer))
+    plan.actions.iter().filter(move |other| {
+        matches!((&other.planned, inner), (PlannedAs::Dir(outer), Some(inner))
+            if outer != inner && inner.starts_with(outer))
     })
 }
 
@@ -3468,7 +3491,9 @@ mod tests {
 
     /// Removal unlinks a link and never follows it (`remove_path`), so the review
     /// must not credit it with the size of what it points to, and must not walk
-    /// there at all.
+    /// there at all. The line pins the wording only: that a target inside another
+    /// planned folder goes with it, which is why the line does not say the target
+    /// is kept, is proved by scenario `uninstall-33` in `uninstall.feature`.
     #[test]
     fn a_link_is_not_credited_with_its_targets_size_and_is_never_walked() {
         let dir = scratch("link");
@@ -3486,7 +3511,7 @@ mod tests {
 
         assert!(
             text.contains(&format!(
-                "  - config: {} (a link: only the link is removed, what it points to is kept)\n",
+                "  - config: {} (a link: this entry unlinks it and does not follow it)\n",
                 dir.display()
             )),
             "{text}"
@@ -3735,6 +3760,123 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    /// Three planned folders nested in one another, listed innermost first and
+    /// spelled through an alias (the lexical path is a real folder, the
+    /// `PlannedAs::Dir` is where it resolves to). Whichever outer folder is
+    /// listed first must not decide: the outermost one holds both, so neither
+    /// inner folder is walked again and each says where it is counted.
+    #[test]
+    fn nested_folders_listed_innermost_first_are_counted_once() {
+        let root = scratch("nested-depth");
+        let (cfg, data, cache) = (root.join("cfg"), root.join("data"), root.join("cache"));
+        for dir in [&cfg, &data, &cache] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let canonical = Path::new("/resolves/to/config");
+        let plan = UninstallPlan {
+            actions: vec![
+                entry_as(
+                    "cache",
+                    &cache,
+                    PlannedAs::Dir(canonical.join("data").join("cache")),
+                ),
+                entry_as("data", &data, PlannedAs::Dir(canonical.join("data"))),
+                entry_as("config", &cfg, PlannedAs::Dir(canonical.to_path_buf())),
+            ],
+            ..UninstallPlan::default()
+        };
+        let walks = std::cell::RefCell::new(Vec::new());
+        let sizes = measure_plan_sizes(
+            &plan,
+            |path| {
+                walks.borrow_mut().push(path.to_path_buf());
+                Measurement {
+                    bytes: 1024,
+                    complete: true,
+                }
+            },
+            || (),
+        );
+        let text = real_run(&UninstallPlan { sizes, ..plan });
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(*walks.borrow(), std::slice::from_ref(&cfg));
+        for (kind, inner) in [("data", &data), ("cache", &cache)] {
+            assert!(
+                text.contains(&format!(
+                    "  - {kind}: {} (inside the config entry, already counted there)\n",
+                    inner.display()
+                )),
+                "{text}"
+            );
+        }
+    }
+
+    /// The same nesting when the outermost folder could not be read in full: the
+    /// middle one was, so it holds the innermost, and the innermost is not walked
+    /// again just because an outer folder that holds nothing is listed before or
+    /// after it. Both listing orders are checked, since each is the one a different
+    /// shortcut gets wrong.
+    #[test]
+    fn a_folder_is_counted_by_a_nearer_outer_folder_when_the_outermost_was_not_read_in_full() {
+        let root = scratch("nested-depth-partial");
+        let (cfg, data, cache) = (root.join("cfg"), root.join("data"), root.join("cache"));
+        for dir in [&cfg, &data, &cache] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let canonical = Path::new("/resolves/to/config");
+        let config = || entry_as("config", &cfg, PlannedAs::Dir(canonical.to_path_buf()));
+        let data_entry = || entry_as("data", &data, PlannedAs::Dir(canonical.join("data")));
+        let cache_entry = || {
+            entry_as(
+                "cache",
+                &cache,
+                PlannedAs::Dir(canonical.join("data").join("cache")),
+            )
+        };
+        for (listed, actions) in [
+            (
+                "outermost first",
+                vec![config(), data_entry(), cache_entry()],
+            ),
+            (
+                "innermost first",
+                vec![cache_entry(), data_entry(), config()],
+            ),
+        ] {
+            let plan = UninstallPlan {
+                actions,
+                ..UninstallPlan::default()
+            };
+            let walks = std::cell::RefCell::new(Vec::new());
+            let outermost = cfg.clone();
+            let sizes = measure_plan_sizes(
+                &plan,
+                |path| {
+                    walks.borrow_mut().push(path.to_path_buf());
+                    Measurement {
+                        bytes: 1024,
+                        complete: path != outermost,
+                    }
+                },
+                || (),
+            );
+            let text = real_run(&UninstallPlan { sizes, ..plan });
+
+            let mut walked = walks.borrow().clone();
+            walked.sort();
+            assert_eq!(walked, [cfg.clone(), data.clone()], "{listed}:\n{text}");
+            assert!(
+                text.contains(&format!(
+                    "  - cache: {} (inside the data entry, already counted there)\n",
+                    cache.display()
+                )),
+                "{listed}:\n{text}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Whatever `progress` draws is held for the whole walk, started once, and

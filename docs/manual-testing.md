@@ -2460,8 +2460,12 @@ Expected result:
   must still show on the terminal and be gone when the command ends; and
   `rocm uninstall --dry-run 2>/dev/null` and `rocm uninstall --dry-run 2>&1 |
   cat` must show none, because stderr is then not a terminal. A folder you made
-  a link to another place (`ln -s`) shows as `a link: only the link is removed,
-  what it points to is kept`, and answering `y` leaves the target in place.
+  a link to another place (`ln -s`) shows as `a link: this entry unlinks it and
+  does not follow it`, and answering `y` leaves the target in place. Make the
+  link point inside the config folder instead (the cache setting a link to a
+  folder under the config folder) and the line reads the same, but answering
+  `y` removes the target with the config folder, because that entry removes
+  the whole folder.
 
 ## 12. AIM (Docker) Engine Verification
 

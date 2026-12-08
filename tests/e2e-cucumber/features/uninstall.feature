@@ -428,9 +428,28 @@ Feature: Uninstall
     And the config folder still holds the user's files
 
   # Removal unlinks a link and never follows it (uninstall-01 proves that), so
-  # crediting the link with its target's size would overstate what goes.
+  # crediting the link with its target's size would overstate what goes. The line
+  # says what this entry does and promises nothing about the target, because
+  # whether the target survives depends on the other entries (uninstall-33).
   @id:uninstall-review-shows-a-link-as-a-link @requires-os:linux
-  Scenario: uninstall-31 - A linked cache folder is shown as a link whose target is kept, not as its target's size
+  Scenario: uninstall-31 - A linked cache folder is shown as a link that is unlinked, not as its target's size
     Given the cache folder is a link to another folder holding the user's files
     When the user previews an uninstall of only the cache
-    Then the review says only the cache link is removed and what it points to is kept
+    Then the review shows the cache as a link that is unlinked and not followed
+
+  # The same line when the link points into the config folder, which the
+  # uninstall removes whole: the review must not tell the user the target is
+  # kept, and uninstall-33 shows it is not.
+  @id:uninstall-review-does-not-promise-a-link-target-inside-the-config @requires-os:linux
+  Scenario: uninstall-32 - A cache link into the config folder is not said to keep its target
+    Given the cache folder is a link to a folder inside the config folder
+    When the user previews an uninstall of the config and the linked cache
+    Then the review shows the linked cache as a link that is unlinked and not followed
+    And the review does not say what the link points to is kept
+
+  @id:uninstall-link-target-inside-the-config-goes-with-it @requires-os:linux
+  Scenario: uninstall-33 - A folder a cache link points to inside the config folder is removed with the config folder
+    Given the cache folder is a link to a folder inside the config folder
+    When the user uninstalls the config and the linked cache
+    Then the uninstall succeeds
+    And the folder inside the config folder that the link pointed to is gone

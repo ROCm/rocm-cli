@@ -2792,7 +2792,9 @@ on stderr shows while it does. A size followed by `or more` means part of the
 folder could not be read, and `size unknown` means none of it could. A folder
 inside another listed folder, such as the cache folder inside `~/.rocm`, says so
 instead of repeating a size that is already counted there. A folder that is a
-link is shown as one: only the link is removed, and what it points to is kept.
+link is shown as one: that entry unlinks it and does not follow it, so what it
+points to is removed only if it is, or lies inside, another folder in the listing (a
+cache link into the config folder, say), and then with that folder.
 A run with `--yes`, or one outside a terminal without it (which is refused), is not
 measured, since nobody is deciding on the sizes; a `--dry-run` always is. On every run
 that will remove something, with or without the question, the review says that
