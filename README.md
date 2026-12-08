@@ -314,10 +314,37 @@ commands, and commit-signing requirements.
 ## Quickstart
 
 This quickstart takes you from installing ROCm CLI to getting a chat reply from
-a model served on your GPU. You need a computer with a supported AMD GPU running
-Linux, WSL2, or Windows. The first run involves large downloads:
-`rocm install sdk` fetches a ROCm runtime and a PyTorch stack, and `rocm serve`
-fetches a model of a few GB. Allow extra time and disk space.
+a model served on your GPU.
+
+Before you start, you need:
+
+- **A supported AMD GPU with its driver in place.** `rocm examine` (step 2)
+  tells you whether ROCm CLI can see the GPU, and its `rocm_support` line says
+  whether ROCm supports it. AMD publishes the hardware and
+  operating systems it supports in its
+  [ROCm system requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html).
+  - Linux: Ubuntu 24.04 or newer (see [Installation](#installation) for other
+    distributions), with the `amdgpu` kernel driver loaded. `rocm install driver`
+    prints a plan for installing it and changes nothing until you add
+    `--dkms --yes`. Applying the plan needs `sudo`.
+  - WSL2: Windows 11 with the AMD Adrenalin driver that supports WSL, Ubuntu
+    24.04 or newer inside WSL, and ROCDXG installed in WSL. `rocm install driver`
+    plans the ROCDXG install and applies it with `--yes`. See the
+    [WSL guide](https://github.com/ROCm/rocm-cli/blob/main/docs/wsl.md).
+  - Windows: the AMD display driver. `rocm install driver` reports its version
+    and age and installs nothing.
+- **A network connection.** The ROCm runtime, the serving engine, and the model
+  are all downloaded.
+- **Disk space and time for large downloads.** `rocm install sdk` fetches a ROCm
+  runtime and a PyTorch stack, and each runtime keeps its own multi-gigabyte
+  folder. The Lemonade engine, used on Ryzen AI and Radeon GPUs, installs on the
+  first `rocm serve` and prints its size first: up to about 4.4 GiB to download
+  and 25 GiB on disk when it brings its own ROCm runtime, and much less when it
+  can use the SDK from step 3 (one measured install was 1.4 GB; see
+  [Inference engines](https://github.com/ROCm/rocm-cli/blob/main/README.md#inference-engines)).
+  `rocm serve` then fetches the model, a few GB for the models in this
+  quickstart. The compiler toolchain (`--devel`) is not needed here and roughly doubles the SDK
+  download.
 
 Follow these steps:
 
@@ -348,6 +375,27 @@ Follow these steps:
      installed yet, so continue with step 3.
    - `effective_default_engine`: `lemonade` or `vllm`. The engine decides which
      model you serve in step 4.
+
+   If the first line of the output says `AMD GPU not detected yet`, ROCm CLI
+   cannot see a GPU, and `rocm serve` in step 4 refuses to run without a usable
+   one. Fix that first by running:
+
+   ```
+   rocm diagnose
+   ```
+
+   `rocm diagnose` checks this machine against known failures, such as no
+   device node, no kernel or host driver, no permission to open the GPU, or on
+   WSL2 no path to the Windows driver. For each match it prints an `id:` and an
+   `apply with:` command. `rocm fix <fix-id>` makes the change when it can be
+   automated, after asking, and otherwise prints the steps to run yourself. Run
+   `rocm examine` again once the GPU shows up. If nothing matches, the report
+   says where to file the problem.
+
+   If the GPU is detected but the `rocm_support` line says it is not supported
+   by ROCm, step 3 stops with a message that no ROCm SDK build exists for it.
+   See
+   [GPUs with no ROCm build](https://github.com/ROCm/rocm-cli/blob/main/README.md#gpus-with-no-rocm-build).
 
 3. Install a managed ROCm runtime:
 
@@ -406,6 +454,21 @@ Follow these steps:
    ```
    rocm services stop <service-id> --yes
    ```
+
+If a step fails, run `rocm diagnose`. It changes nothing, and `rocm fix` is the
+step that does. To report a problem, open an
+[issue](https://github.com/ROCm/rocm-cli/issues). Report a vulnerability
+privately as described in
+[SECURITY.md](https://github.com/ROCm/rocm-cli/blob/main/SECURITY.md).
+Third-party license notices are in
+[THIRD_PARTY_NOTICES.txt](https://github.com/ROCm/rocm-cli/blob/main/THIRD_PARTY_NOTICES.txt).
+
+ROCm CLI keeps its settings, runtimes, engines, logs, and caches under `~/.rocm`
+(`%USERPROFILE%\.rocm` on Windows). The config and data folders are both
+`~/.rocm`, and the cache folder is `~/.rocm/cache`. `rocm examine` prints the
+three folders as `config_dir`, `data_dir`, and `cache_dir`, and
+`ROCM_CLI_CONFIG_DIR`, `ROCM_CLI_DATA_DIR`, and `ROCM_CLI_CACHE_DIR` move them.
+`rocm uninstall` lists what it will remove and asks first.
 
 For other models and engine options, see
 [Configure ROCm and serve a model](#configure-rocm-and-serve-a-model) and

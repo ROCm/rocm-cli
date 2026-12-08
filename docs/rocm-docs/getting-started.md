@@ -8,15 +8,44 @@ SPDX-License-Identifier: MIT
 
 ## Quickstart
 
-<!-- Step 1 and the closing paragraph are deliberate copies of the README text,
-     with the cross-references retargeted to this site. The include between
-     them uses the end of README step 1 and the start of its closing paragraph
-     as anchors; edit both together. -->
+<!-- The introduction with its prerequisites, step 1 and the closing paragraph
+     are deliberate copies of the README text, with the cross-references
+     retargeted to this site. The include between them uses the end of README
+     step 1 and the start of its closing paragraph as anchors; edit both
+     together. -->
 This quickstart takes you from installing ROCm CLI to getting a chat reply from
-a model served on your GPU. You need a computer with a supported AMD GPU running
-Linux, WSL2, or Windows. The first run involves large downloads:
-`rocm install sdk` fetches a ROCm runtime and a PyTorch stack, and `rocm serve`
-fetches a model of a few GB. Allow extra time and disk space.
+a model served on your GPU.
+
+Before you start, you need:
+
+- **A supported AMD GPU with its driver in place.** `rocm examine` (step 2)
+  tells you whether ROCm CLI can see the GPU, and its `rocm_support` line says
+  whether ROCm supports it. AMD publishes the hardware and operating systems it
+  supports in its
+  [ROCm system requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html).
+  - Linux: Ubuntu 24.04 or newer (see
+    [Installing ROCm CLI](install/installation.md) for other distributions),
+    with the `amdgpu` kernel driver loaded. `rocm install driver` prints a plan
+    for installing it and changes nothing until you add `--dkms --yes`.
+    Applying the plan needs `sudo`.
+  - WSL2: Windows 11 with the AMD Adrenalin driver that supports WSL, Ubuntu
+    24.04 or newer inside WSL, and ROCDXG installed in WSL. `rocm install driver`
+    plans the ROCDXG install and applies it with `--yes`. See
+    [ROCm CLI on WSL2](install/wsl.md).
+  - Windows: the AMD display driver. `rocm install driver` reports its version
+    and age and installs nothing.
+- **A network connection.** The ROCm runtime, the serving engine, and the model
+  are all downloaded.
+- **Disk space and time for large downloads.** `rocm install sdk` fetches a ROCm
+  runtime and a PyTorch stack, and each runtime keeps its own multi-gigabyte
+  folder. The Lemonade engine, used on Ryzen AI and Radeon GPUs, installs on the
+  first `rocm serve` and prints its size first: up to about 4.4 GiB to download
+  and 25 GiB on disk when it brings its own ROCm runtime, and much less when it
+  can use the SDK from step 3 (one measured install was 1.4 GB; see
+  [Inference engines](commands.md#inference-engines)). `rocm serve` then
+  fetches the model, a few GB for the models in this quickstart. The compiler
+  toolchain (`--devel`) is not needed here and roughly doubles the SDK
+  download.
 
 Follow these steps:
 
