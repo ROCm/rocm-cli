@@ -21,7 +21,11 @@ const PYTORCH_PROBE: &str = concat!(
     "  out['version']=torch.__version__\n",
     "  out['hip']=getattr(torch.version,'hip',None)\n",
     "  out['cuda']=getattr(torch.version,'cuda',None)\n",
-    "  out['is_available']=bool(torch.cuda.is_available())\n",
+    // A torch that raises here has still said what it is, and may have
+    // loaded the HIP library it would use: the error is kept beside what is
+    // read below, not in place of it.
+    "  try: out['is_available']=bool(torch.cuda.is_available())\n",
+    "  except Exception as ex: out['error']=type(ex).__name__+': '+str(ex)\n",
     "  try: out['device_count']=int(torch.cuda.device_count())\n",
     "  except Exception: out['device_count']=0\n",
     "  try: out['arch_list']=list(torch.cuda.get_arch_list())\n",
@@ -310,6 +314,15 @@ fn record_pytorch_probe(e: &mut Examination, rc: i32, out: &str, err: &str) {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    if let Some(err) = data.get("error").and_then(serde_json::Value::as_str) {
+        // The first line, as long as the other notes carrying interpreter
+        // output: a HIP error goes on with advice over several more.
+        let snippet: String = err.lines().next().unwrap_or("").chars().take(200).collect();
+        e.framework_notes.push(format!(
+            "torch {} imported, then failed: {snippet}",
+            e.framework_version
+        ));
+    }
     let hip = data.get("hip").and_then(serde_json::Value::as_str);
     let cuda = data.get("cuda").and_then(serde_json::Value::as_str);
     e.framework_directml = data.get("directml").and_then(serde_json::Value::as_bool) == Some(true);
@@ -1052,6 +1065,65 @@ mod tests {
 
         assert_eq!(e.framework, "pytorch");
         assert_eq!(e.framework_rocm_version, "hip=6.4.43482");
+        assert!(
+            e.framework_notes.iter().any(|note| note
+                == "torch 2.7.1+rocm6.4 imported, then failed: RuntimeError: HIP error: invalid device ordinal"),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+
+    /// The probe script itself, run by a real Python against a stand-in
+    /// `torch` whose `is_available()` maps a `libamdhip64` from inside its own
+    /// package and then raises: the HIP library is still read, so check 8 sees
+    /// a torch that brings its own HIP rather than one assumed to load the
+    /// system's, and the error is kept.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_probe_reads_the_hip_library_of_a_torch_whose_is_available_raises() {
+        assert!(
+            which("python3"),
+            "this test runs the probe script with the real python3"
+        );
+        let site = std::env::temp_dir()
+            .join(format!(
+                "rocm-core-examine-raising-torch-{}",
+                crate::test_support::unique_suffix()
+            ))
+            .join("site-packages");
+        std::fs::create_dir_all(site.join("torch").join("lib")).unwrap();
+        let hip = site.join("torch").join("lib").join("libamdhip64.so");
+        std::fs::write(&hip, [0_u8; 4096]).unwrap();
+        // Maps the library the way loading it would, then fails as a HIP
+        // runtime that cannot reach the GPU does.
+        std::fs::write(
+            site.join("torch").join("__init__.py"),
+            "import mmap, os\n\
+             __version__ = '2.7.1+rocm6.4'\n\
+             class version:\n    hip = '6.4.43482'\n    cuda = None\n\
+             class cuda:\n    held = []\n    @staticmethod\n    def is_available():\n        \
+             f = open(os.path.join(os.path.dirname(__file__), 'lib', 'libamdhip64.so'), 'rb')\n        \
+             cuda.held.append(mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ))\n        \
+             raise RuntimeError('HIP error: invalid device ordinal')\n",
+        )
+        .unwrap();
+        let interpreter = project_interpreter_running_python3_with(&site);
+
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+        std::fs::remove_dir_all(site.parent().unwrap()).ok();
+
+        assert_eq!(e.framework, "pytorch", "{:?}", e.framework_notes);
+        assert_eq!(e.framework_hip_library, hip.display().to_string());
+        assert!(crate::hip_library_is_in_python_packages(
+            &e.framework_hip_library
+        ));
+        assert!(
+            e.framework_notes.iter().any(|note| note
+                .ends_with("then failed: RuntimeError: HIP error: invalid device ordinal")),
+            "{:?}",
+            e.framework_notes
+        );
     }
 
     /// An activated environment is ambient, as the `python` on PATH is, so
