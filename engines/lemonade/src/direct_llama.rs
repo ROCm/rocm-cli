@@ -701,13 +701,22 @@ fn wait_for_openai_models_ready(
             Ok(false) => "model was not reported by /v1/models".to_owned(),
             Err(error) => error.to_string(),
         };
+        // No fix id here, deliberately. This server is the binary
+        // `record_backend_test_run` ran `--version` and `--list-devices`
+        // against moments ago, so it is not the backend the crash entry
+        // describes: a server that answered both and then exited while loading
+        // a model died of something that entry cannot explain -- running out of
+        // memory on the model being the case the test below pins. What this
+        // failure has to carry is the exit status and the server's own log,
+        // which say what actually happened. The router-route wait
+        // (`wait_for_lemonade_cli_status_with_parent`) leaves it out for the
+        // same reason.
         if let ServerProcess::Exited(status) = server() {
             bail!(
                 "Lemonade packaged llama-server did not become ready: the server exited \
                  ({status}) before it listed the model (last readiness check: \
-                 {last_check})\n{}\napply with: rocm fix {}",
-                quoted_log_tail(log_path),
-                rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID
+                 {last_check})\n{}",
+                quoted_log_tail(log_path)
             );
         }
         let now = std::time::Instant::now();
@@ -3269,11 +3278,18 @@ mod tests {
             error.contains("exited (exit code 3 (0x00000003))"),
             "{error}"
         );
-        assert!(
-            error.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
-            "a server that exited before it served has a fix to point at: {error}"
-        );
         assert!(error.contains("error: out of memory"), "{error}");
+        // And no crash fix id. This server answered `--version` and
+        // `--list-devices` for the backend test run before it was ever started
+        // with a model, so it is not a backend that will not run -- it ran out
+        // of memory loading this one, which is what its log says and what the
+        // fix-25 recipe (reinstall the backend, update the Visual C++ runtime)
+        // cannot do anything about.
+        assert!(
+            !error.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "a backend the probe already proved runnable must not be sent to the \
+             crashing-backend entry: {error}"
+        );
         let state = fs::read_to_string(&state_path).unwrap();
         assert!(state.contains("failed"), "{state}");
         fs::remove_dir_all(dir).unwrap();

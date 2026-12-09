@@ -237,14 +237,34 @@ impl RouterSteps for LemondRouterSteps<'_> {
     }
 
     fn select_backend(&mut self) -> Result<String> {
-        crate::llamacpp_backend::ensure_best_llamacpp_backend_with_parent(
+        let backend = crate::llamacpp_backend::ensure_best_llamacpp_backend_with_parent(
             &mut self.runtime.manifest,
             &self.request.host,
             self.request.port,
             self.process_env,
             false,
             &self.parent,
-        )
+        )?;
+        // Here rather than before the router serve started, because here is
+        // where the answer exists. `ensure_best_llamacpp_backend_with_parent`
+        // asks `lemond` which backends this host supports, installs the best
+        // one if it is not there, and writes its name over
+        // `manifest.backend_name` -- so the backend `load_model` is about to
+        // use is not necessarily the one the manifest arrived with. Test-running
+        // the arriving one would have proved a binary nothing is going to start
+        // and left the one that is unchecked (ROCMAI-545).
+        //
+        // `lemond` is up at this point, unlike at the install's own test run,
+        // which stops it first. That is not a conflict: neither `--version` nor
+        // `--list-devices` loads a model or takes the GPU, and no model has
+        // been loaded yet -- `load_model` is the next step.
+        crate::record_backend_test_run(
+            self.request,
+            &self.runtime.manifest,
+            self.process_env,
+            &self.parent,
+        )?;
+        Ok(backend)
     }
 
     fn load_model(&mut self, router_model_ref: &str, backend: &str) -> Result<()> {
@@ -1003,6 +1023,88 @@ llamacpp  vulkan  installed  ok  none
         );
         // The listing said `installed`, so nothing was installed.
         assert_eq!(steps.runtime.manifest.backend_name, "vulkan");
+    }
+
+    /// The backend test run on this route has to follow the selection, not the
+    /// manifest it started from. `select_backend` asks `lemond` live and
+    /// rewrites `manifest.backend_name`, so a serve that arrives holding `rocm`
+    /// can go on to load `vulkan` -- and a probe taken before the selection
+    /// would have run the `rocm` binary, passed, and left the crashing `vulkan`
+    /// one that is actually loaded unchecked (ROCMAI-545).
+    ///
+    /// Staged so that only the right answer can produce it: the stale backend's
+    /// server works and records that it ran, the selected one crashes. A probe
+    /// of the stale backend returns `Ok` and leaves a marker; a probe of the
+    /// selected one fails naming its own binary.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_router_test_runs_the_backend_it_selected_rather_than_the_one_it_arrived_with() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let request = request(dir);
+        let env = LemonadeProcessEnvironment::default();
+        let mut manifest = crate::test_http::fake_runtime::manifest(dir, 0, None);
+        manifest.backend_name = crate::ROCM_BACKEND_NAME.to_owned();
+        manifest.lemonade = dir.join("lemonade-backends");
+        rocm_core::fake_executable::write_fake_executable(
+            &manifest.lemonade,
+            "#!/bin/sh\nprintf 'Recipe  Backend  Status  Message  Action\n\
+             llamacpp  vulkan  installed  ok  none\n'\n",
+        )
+        .unwrap();
+
+        let stale_marker = dir.join("stale-backend-ran");
+        let stale = manifest.runtime_dir.join("bin/llamacpp/rocm/llama-server");
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        rocm_core::fake_executable::write_fake_executable(
+            &stale,
+            format!(
+                "#!/bin/sh\ntouch '{}'\n\
+                 case \"$1\" in\n\
+                 --version) echo 'version: 0 (stale)'; exit 0 ;;\n\
+                 --list-devices) echo 'Available devices:'; \
+                 echo '  ROCm0: Stale GPU (16384 MiB, 16384 MiB free)'; exit 0 ;;\n\
+                 esac\nexit 0\n",
+                stale_marker.display()
+            ),
+        )
+        .unwrap();
+        let selected = manifest
+            .runtime_dir
+            .join("bin/llamacpp/vulkan/llama-server");
+        std::fs::create_dir_all(selected.parent().unwrap()).unwrap();
+        rocm_core::fake_executable::write_fake_executable(&selected, "#!/bin/sh\nexit 134\n")
+            .unwrap();
+
+        let mut steps = LemondRouterSteps {
+            runtime: LemonadeRuntime { manifest },
+            request: &request,
+            process_env: &env,
+            log_path: None,
+            parent: ParentRuntimeEnvironment::rooted_at(dir),
+            child: None,
+        };
+        let error = format!(
+            "{:#}",
+            steps
+                .select_backend()
+                .expect_err("the selected backend will not run, so the serve cannot go on")
+        );
+
+        assert_eq!(steps.runtime.manifest.backend_name, "vulkan");
+        assert!(error.contains("will not run"), "{error}");
+        assert!(
+            error.contains(&selected.display().to_string()),
+            "the refusal must name the backend that was selected: {error}"
+        );
+        assert!(
+            error.contains("exit code 134 (0x00000086)"),
+            "the selected backend's own exit code, not the stale one's: {error}"
+        );
+        assert!(
+            !stale_marker.exists(),
+            "the backend the manifest arrived with was test-run instead of the selected one"
+        );
     }
 
     #[cfg(target_os = "linux")]

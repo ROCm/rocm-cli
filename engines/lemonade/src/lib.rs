@@ -728,21 +728,30 @@ fn serve_with_context(request: &ServeHttpRequest, context: ServeContext) -> Resu
     let log_path = request.log_path.as_deref();
     crate::state::write_running_state(request, &runtime, std::process::id(), None, "starting")?;
     let route = crate::direct_llama::serving_route(&runtime.manifest, request, is_linux)?;
-    // After routing, not before: `serving_route` can refuse a request from its
-    // shape alone before anything is downloaded or installed, and that refusal
-    // must stay exactly as fast and as silent about the backend as it was -- a
-    // request that was never going to reach an engine must not pay for a
-    // backend probe on its way to being refused.
+    // Each route test-runs its backend before it launches anything with it. A
+    // backend that crashes on launch used to surface only as a readiness wait
+    // running out minutes later, with no exit code anywhere (ROCMAI-545), and
+    // one that sees no GPU used to serve on the CPU without saying so.
     //
-    // Once a route is chosen, test the backend briefly before either one
-    // launches anything with it. A backend that crashes on launch used to
-    // surface only as a readiness wait running out minutes later, with no exit
-    // code anywhere (ROCMAI-545), and one that sees no GPU used to serve on the
-    // CPU without saying so. Both routes start the same binaries, so this
-    // belongs here rather than in either of them.
-    record_backend_test_run(request, &runtime.manifest, &process_env, &parent)?;
+    // Never before `serving_route`: it can refuse a request from its shape
+    // alone before anything is downloaded or installed, and that refusal must
+    // stay exactly as fast and as silent about the backend as it was -- a
+    // request that was never going to reach an engine must not pay for a probe
+    // on its way to being refused.
+    //
+    // And per route rather than once here, because the two learn which backend
+    // they are using at different moments. The direct route is already
+    // committed to one: `serving_route` resolved its server out of
+    // `manifest.backend_name`, so the manifest in hand names the binary that is
+    // about to be started. The router route has not chosen yet -- its
+    // `select_backend` step queries `lemond` live and can install and record a
+    // different backend than the manifest came in with, and that is the one
+    // `lemond` loads. Probing here would have test-run the backend the manifest
+    // held *before* the selection, leaving the one actually served unchecked;
+    // so the router does it in `select_backend`, once the answer is known.
     let router_model_ref = match route {
         crate::direct_llama::ServeRoute::Direct { model, server } => {
+            record_backend_test_run(request, &runtime.manifest, &process_env, &parent)?;
             let model_path = crate::direct_llama::ensure_model_in(
                 &paths,
                 request,
@@ -804,7 +813,12 @@ fn serve_with_context(request: &ServeHttpRequest, context: ServeContext) -> Resu
 /// A state write that fails does not stop a serve that is otherwise fine: the
 /// record is for a reader after the fact, and the engine has already said the
 /// same thing on stderr. A test run that fails does stop it -- that is the point.
-fn record_backend_test_run(
+///
+/// `manifest` has to be the one that names the backend this serve will actually
+/// load, which is why this takes it rather than reading one for itself: on the
+/// router route that is only true after `select_backend` has run, and the
+/// router calls this from there (see [`crate::router_serve::LemondRouterSteps`]).
+pub(crate) fn record_backend_test_run(
     request: &ServeHttpRequest,
     manifest: &crate::install::LemonadeInstallManifest,
     process_env: &crate::process::LemonadeProcessEnvironment,
