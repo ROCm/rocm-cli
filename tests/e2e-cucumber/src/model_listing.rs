@@ -96,6 +96,20 @@ mod tests {
     }
 
     #[test]
+    fn a_null_backend_is_not_loaded() {
+        let body = listing(&json!([
+            { "id": "Qwen3-0.6B-GGUF", "recipe_options": { "llamacpp_backend": null } },
+        ]));
+        assert!(!listing_has_loaded_model(&body, "Qwen3-0.6B"));
+    }
+
+    #[test]
+    fn the_model_field_alone_names_the_model() {
+        let body = listing(&json!([{ "model": "Qwen3-0.6B-GGUF" }]));
+        assert!(listing_has_loaded_model(&body, "Qwen3-0.6B"));
+    }
+
+    #[test]
     fn a_model_the_listing_does_not_name_is_not_ready() {
         let body = listing(&json!([{ "id": "Gemma-4-E4B-it-GGUF" }]));
         assert!(!listing_has_loaded_model(&body, "Qwen3-0.6B"));
