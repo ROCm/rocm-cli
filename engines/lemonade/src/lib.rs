@@ -723,14 +723,20 @@ fn serve_with_context(request: &ServeHttpRequest, context: ServeContext) -> Resu
     } = context;
     let log_path = request.log_path.as_deref();
     crate::state::write_running_state(request, &runtime, std::process::id(), None, "starting")?;
-    // Before either route: run the backend briefly and find out whether it
-    // works at all. A backend that crashes on launch used to surface only as a
-    // readiness wait running out minutes later, with no exit code anywhere
-    // (ROCMAI-545), and one that sees no GPU used to serve on the CPU without
-    // saying so. Both routes start the same binaries, so this belongs here
-    // rather than in either of them.
-    record_backend_test_run(request, &runtime.manifest, &process_env, &parent)?;
     let route = crate::direct_llama::serving_route(&runtime.manifest, request, is_linux)?;
+    // After routing, not before: `serving_route` can refuse a request from its
+    // shape alone before anything is downloaded or installed, and that refusal
+    // must stay exactly as fast and as silent about the backend as it was -- a
+    // request that was never going to reach an engine must not pay for a
+    // backend probe on its way to being refused.
+    //
+    // Once a route is chosen, test the backend briefly before either one
+    // launches anything with it. A backend that crashes on launch used to
+    // surface only as a readiness wait running out minutes later, with no exit
+    // code anywhere (ROCMAI-545), and one that sees no GPU used to serve on the
+    // CPU without saying so. Both routes start the same binaries, so this
+    // belongs here rather than in either of them.
+    record_backend_test_run(request, &runtime.manifest, &process_env, &parent)?;
     let router_model_ref = match route {
         crate::direct_llama::ServeRoute::Direct { model, server } => {
             let model_path = crate::direct_llama::ensure_model_in(
@@ -1214,8 +1220,8 @@ mod tests {
     /// Plant a stand-in `llama-server` that answers the backend test run like a
     /// working GPU backend, and does what `script` says for everything else.
     ///
-    /// Every serve now runs the selected backend briefly before either route
-    /// starts ([`record_backend_test_run`]), so a stand-in that answers neither
+    /// Every serve now runs the selected backend briefly once a route is chosen
+    /// ([`record_backend_test_run`]), so a stand-in that answers neither
     /// `--version` nor `--list-devices` is refused before the behaviour under
     /// test is reached. These fixtures all stand for a backend that works, so
     /// they answer as one; the ones that stand for a backend that does not are
@@ -1597,6 +1603,48 @@ mod tests {
                 .as_str()
                 .is_some_and(|detail| detail.contains("exit code 134")),
             "the reason has to survive into the record, not only the terminal: {state}"
+        );
+    }
+
+    /// The ordering this guards: the backend probe must run only after
+    /// `serving_route` has already decided whether this request can be served
+    /// at all, so a request refused by its own shape never pays for a probe it
+    /// was never going to need. A recipe mismatch is the case to pin, rather
+    /// than a missing binary: `serving_route`'s missing-binary bail and the
+    /// probe's own no-op both key off the same "binary absent" condition, so a
+    /// probe running ahead of that particular bail would still look like a
+    /// no-op. A recipe mismatch fires independently of whether a binary
+    /// exists, so if the probe ran before routing here, it would reach and
+    /// invoke the real binary this test plants, not silently skip it
+    /// (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_request_serving_route_refuses_by_shape_never_reaches_the_backend_probe() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let mut manifest = crate::test_http::fake_runtime::manifest(dir, 0, None);
+        manifest.backend_recipe = "oga".to_owned();
+        let probed_marker = dir.join("probed.marker");
+        crate::test_http::fake_runtime::write_executable(
+            &manifest
+                .runtime_dir
+                .join("bin/llamacpp/vulkan/llama-server"),
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", probed_marker.display()),
+        );
+        let request = fake_request(dir, "owner/serve-test-repo:Q4_0");
+        let context = fake_context(dir, manifest);
+
+        let error = serve_http_resolving(request, |_| Ok(context))
+            .expect_err("a recipe that cannot serve this checkpoint directly refuses it")
+            .to_string();
+
+        assert!(
+            error.contains("does not support direct HF checkpoint serving"),
+            "{error}"
+        );
+        assert!(
+            !probed_marker.exists(),
+            "the backend probe ran even though serving_route had already refused the request"
         );
     }
 
