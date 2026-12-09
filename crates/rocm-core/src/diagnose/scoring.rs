@@ -245,6 +245,20 @@ pub(super) const KEYWORDS_IOMMU_HANG: KeywordTable = &[
 /// `drivers/gpu/drm/amd/amdkfd/kfd_svm.c`'s `svm_range_new`, on the one path
 /// where a host-memory reservation was refused.
 ///
+/// `crate::examine::SVM_RESIDENT_LIMIT_EXCEEDED` is the *second half of that
+/// same `pr_info`*, which a user quoting an error often pastes on its own. It
+/// scores 45 rather than 50 because it is the weaker way to name the same
+/// line: the first half says what failed, while this half says only what the
+/// failure was measured against, and the words are ordinary enough English to
+/// turn up in a user's own prose about a host that ran out of room. One notch
+/// under [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH) is exactly what
+/// that buys -- the half-quote cannot reach a verdict by itself and must be
+/// joined by something else, a parameter name at 20 or the structural score,
+/// while the first half still carries the entry alone. It anchors either way
+/// (`apu_unified_memory_anchor_pattern`), because both halves name the same
+/// refused reservation; `the_anchor_gate_admits_the_refusal_and_refuses_the_collision`
+/// pins that.
+///
 /// The `already allocated by svm` entry is a different line from a different
 /// file, which is why it scores lower rather than sharing that reasoning: it
 /// is `pr_err` in `kfd_ioctl_alloc_memory_of_gpu`, in

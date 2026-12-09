@@ -149,6 +149,22 @@ fn parse_u64_kernel_param(cmdline: &str, keys: &[&str]) -> Option<u64> {
 
 /// `amdgpu.gttsize=<MiB>`: the cap the amdgpu driver puts on the GTT aperture,
 /// in **MiB**.
+///
+/// **A negative value is the kernel's own spelling for "no cap", and reading it
+/// as unset is deliberate rather than the generic unparseable case above.**
+/// Unlike `ttm.pages_limit`, which is genuinely `ulong`, this one is signed:
+/// `int amdgpu_gtt_size = -1; /* auto */` with
+/// `module_param_named(gttsize, amdgpu_gtt_size, int, 0600)` in
+/// `drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c`, described as
+/// `Size of the GTT userspace domain in megabytes (-1 = auto)`. So a host that
+/// writes `amdgpu.gttsize=-1` to make the default explicit has asked for
+/// exactly what a host that writes nothing gets, and every conclusion this
+/// crate draws from the parameter -- the aperture size, the consistency check
+/// against `ttm.pages_limit`, and the advice -- is the same on both. Returning
+/// `None` is therefore the right answer and not a parse failure in disguise;
+/// `an_explicit_auto_gttsize_reads_the_same_as_an_unset_one` pins it, and the
+/// evidence text the check prints for that case says the host *caps* nothing
+/// rather than that it *sets* nothing, which stays true of both.
 pub(super) fn parse_gttsize_mib(cmdline: &str) -> Option<u64> {
     parse_u64_kernel_param(cmdline, &["amdgpu.gttsize"])
 }
@@ -722,6 +738,34 @@ mod tests {
         // A parameter that merely ends with the key's name is a different
         // parameter.
         assert_eq!(parse_gttsize_mib("notamdgpu.gttsize=4096"), None);
+    }
+
+    /// `amdgpu.gttsize=-1` is the kernel's own "auto" and must read as no cap.
+    ///
+    /// `amdgpu.gttsize` is the one signed parameter of the two (`int`, default
+    /// `-1`; see `parse_gttsize_mib`), so a host making the default explicit
+    /// writes a token the unsigned parse rejects. `None` is the right answer
+    /// and this pins it against the two wrong ones a well-meaning fix would
+    /// reach for.
+    ///
+    /// The expectations are literals rather than anything derived from the
+    /// parser, so the test still discriminates if the parser changes: a widening
+    /// to `i64 as u64` would hand back `18446744073709551615` for `-1`, and a
+    /// sign-stripping `trim_start_matches('-')` would hand back `1` -- a
+    /// one-MiB aperture, which the check would report as a catastrophic cap on
+    /// a host that set nothing at all.
+    #[test]
+    fn an_explicit_auto_gttsize_reads_the_same_as_an_unset_one() {
+        for auto in [
+            "BOOT_IMAGE=/vmlinuz amdgpu.gttsize=-1 quiet",
+            "amdgpu.gttsize=-1",
+            "amdgpu.gttsize=-4096",
+        ] {
+            assert_eq!(parse_gttsize_mib(auto), None, "{auto:?}");
+        }
+        // And the sign is the whole of the difference: the same digits without
+        // it are a real cap.
+        assert_eq!(parse_gttsize_mib("amdgpu.gttsize=4096"), Some(4096));
     }
 
     /// The kernel-log read has three outcomes, and only the unreadable one

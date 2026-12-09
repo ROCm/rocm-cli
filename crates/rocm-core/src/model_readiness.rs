@@ -3404,6 +3404,53 @@ mod tests {
         }
     }
 
+    /// One caveat, two storage places, and they must still read alike.
+    ///
+    /// `note_unverified_mask` puts the mask caveat on `estimate.notes` for one
+    /// file and on `readiness.warnings` for a repository, and
+    /// `render_model_readiness_text` walks those through two separate loops:
+    /// the notes loop writes `note:` unconditionally, while the warnings loop
+    /// picks its label from a predicate. The two agree today only because that
+    /// predicate happens to cover the repository case as well, and nothing in
+    /// the suite tied them together -- so an edit to either loop alone could
+    /// leave one sentence rendered two ways for the same reason.
+    ///
+    /// The expected prefix is a **literal**, not one case's rendering compared
+    /// against the other's. Two outputs both read off the code under test agree
+    /// for every value of it, including a wrong one, so a mirror assertion here
+    /// would pass with both loops saying `recipe note:`.
+    #[test]
+    fn the_mask_caveat_reads_the_same_whichever_answer_carries_it() {
+        const EXPECTED: &str = "   note: a device-visibility variable";
+        assert!(
+            MASK_UNVERIFIED_NOTE.starts_with("a device-visibility variable"),
+            "the literal above quotes the caveat's opening: {MASK_UNVERIFIED_NOTE}"
+        );
+        let mut one_file = compared_estimate();
+        note_unverified_mask(&mut one_file, true, &[24_576, 8192]);
+        let mut a_repository = repository_answer(AcceleratorMemory::Dedicated(24.0));
+        note_unverified_mask(&mut a_repository, true, &[24_576, 8192]);
+        assert!(
+            one_file.estimate.is_some() && one_file.quantizations.is_none(),
+            "premise: the single-file answer carries the caveat on its estimate"
+        );
+        assert!(
+            a_repository.estimate.is_none() && a_repository.quantizations.is_some(),
+            "premise: the repository answer carries it on the warnings"
+        );
+        for (what, readiness) in [("one file", &one_file), ("a repository", &a_repository)] {
+            let rendered = render_model_readiness_text(readiness);
+            assert!(
+                rendered.contains(EXPECTED),
+                "{what} must render the caveat under the same label: {rendered}"
+            );
+            assert!(
+                !rendered.contains("recipe note:"),
+                "{what} read no recipe: {rendered}"
+            );
+        }
+    }
+
     /// `owner/repo:dir/file.gguf` selects an exact file for the estimate; `rocm
     /// serve` reads only `owner/repo:QUANT`, so a verify line naming it would fail.
     /// Shown on a file that was read but could not be sized (one shard of a

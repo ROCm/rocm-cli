@@ -1243,9 +1243,9 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
         (None, None) => {
             score += 15;
             evidence.push(
-                "this machine has an integrated GPU and sets neither amdgpu.gttsize nor \
-                 ttm.pages_limit, so the memory it may be given is whatever the driver defaults \
-                 and the BIOS carve-out leave it"
+                "this machine has an integrated GPU and caps its aperture with neither \
+                 amdgpu.gttsize nor ttm.pages_limit, so the memory it may be given is whatever \
+                 the driver defaults and the BIOS carve-out leave it"
                     .to_owned(),
             );
         }
@@ -3239,7 +3239,7 @@ mod tests {
             ("a disagreeing pair", inconsistent),
             ("the page limit alone", pages_only),
             ("gttsize alone", gttsize_only),
-            // The arm that reports "sets neither": a modprobe.d option is
+            // The arm that reports neither parameter capping: a modprobe.d option is
             // invisible here, so this is the host the caveat matters most on,
             // and it is the arm an earlier gate left without one.
             ("neither parameter", apu_host()),
