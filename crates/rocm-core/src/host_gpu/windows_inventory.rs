@@ -242,7 +242,8 @@ impl WindowsExamineInventory {
         self.displays
             .iter()
             .filter_map(|display| display_candidate(display).map(|(rank, _)| (rank, display)))
-            // The first of equal minima, so WMI's listing order breaks ties.
+            // The first of equal minima, so the inventory's own order (pnputil's,
+            // or WMI's when pnputil listed no adapter) breaks ties.
             .min_by_key(|(rank, _)| *rank)
             .map(|(_, display)| display)
             .or_else(|| {
@@ -761,7 +762,9 @@ mod tests {
     /// and the GPU name and driver would be the iGPU's.
     #[test]
     fn windows_examine_inventory_prefers_the_discrete_card_over_a_granite_ridge_igpu() {
-        const IGPU: &str = "GPU\tAMD Radeon(TM) Graphics\t32.0.21045.16010\tPCI\\VEN_1002&DEV_13C0&SUBSYS_88771043&REV_C1\n";
+        // The two driver versions differ so the driver is seen to follow the
+        // chosen adapter too.
+        const IGPU: &str = "GPU\tAMD Radeon(TM) Graphics\t31.0.24033.1003\tPCI\\VEN_1002&DEV_13C0&SUBSYS_88771043&REV_C1\n";
         const DGPU: &str = "GPU\tAMD Radeon RX 9070 XT\t32.0.21045.16010\tPCI\\VEN_1002&DEV_7550&SUBSYS_2435148C&REV_C0\n";
         for text in [format!("{IGPU}{DGPU}"), format!("{DGPU}{IGPU}")] {
             let inventory = parse_windows_examine_inventory(&text);
@@ -773,6 +776,11 @@ mod tests {
             assert_eq!(
                 inventory.amd_display_name().as_deref(),
                 Some("AMD Radeon RX 9070 XT"),
+                "{text}"
+            );
+            assert_eq!(
+                inventory.amd_display_driver_version().as_deref(),
+                Some("32.0.21045.16010"),
                 "{text}"
             );
         }
@@ -1086,12 +1094,10 @@ Class Name:                Display
     /// adapter `preferred_amd_display` names must be the iGPU the target came
     /// from, not whichever unrecognised adapter happens to be listed first.
     ///
-    /// This guards the ranking's last recognised tier, not the change that
-    /// moved name-recognised gfx90c down to it: main's ranking, whose name tier
-    /// took any name match, picks the same adapter here. What fails it is that
-    /// tier losing its name clause, which would leave a name-recognised gfx90c
-    /// ranked with the adapters nothing recognises. The demotion itself is
-    /// covered by `windows_display_parser_does_not_let_a_named_vega_igpu_hide_a_discrete_card`
+    /// This guards the ranking's last recognised tier: what fails it is a
+    /// name-recognised gfx90c going unranked, which would leave it with the
+    /// adapters nothing recognises. That gfx90c ranks below every supported
+    /// adapter is covered by `windows_display_parser_does_not_let_a_named_vega_igpu_hide_a_discrete_card`
     /// and `an_adapter_identified_by_its_device_id_is_not_ranked_by_its_name`.
     #[test]
     fn a_named_vega_igpu_outranks_an_unrecognised_adapter_in_both_install_probes() {

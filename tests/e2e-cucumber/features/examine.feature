@@ -1093,16 +1093,18 @@ Feature: GPU detection and system inspection
   # so a GPU `pci.ids` cannot name ("Device") got no architecture; `examine`
   # kept its own name table, which called Krackan Point gfx1150 (it is gfx1152)
   # and knew the Renoir codename only as "some APU" and Mendocino not at all;
-  # and gfx1037 was not classified as integrated.
+  # gfx1037 was not classified as integrated; and the Ryzen 9000 desktop's
+  # Granite Ridge iGPU (`13c0`) was in neither table, so it read as a
+  # discrete card with no architecture.
   #
   # The host is simulated, so this runs on every Linux lane, GPU or not. A
-  # stand-in `lspci` on PATH lists the five GPUs as `lspci -nn -D` prints them,
+  # stand-in `lspci` on PATH lists the six GPUs as `lspci -nn -D` prints them,
   # a stand-in `rocminfo` lists no agents, and the simulated host root has no
   # kernel topology, so the PCI scan alone names every card. (What `rocminfo`
   # adds is covered by `examine-55` to `examine-59`.)
   @id:examine-tells-integrated-gpus-from-discrete-ones @requires-os:linux
   Scenario: examine-71 - The inspection tells integrated GPUs from discrete ones by the part they are
-    Given a machine whose PCI bus lists a Radeon RX 7900 XTX and four integrated AMD GPUs
+    Given a machine whose PCI bus lists a Radeon RX 7900 XTX and five integrated AMD GPUs
     When the user inspects that machine in machine-readable form
     Then the inspection names each GPU's architecture and reports only the RX 7900 XTX as discrete
     And the inspection reports the machine as having both an integrated and a discrete AMD GPU

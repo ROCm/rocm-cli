@@ -61,18 +61,18 @@ pub(super) fn classify_amd_marketing_name(name: &str) -> (String, bool) {
 /// product per LLVM AMDGPUUsage; `pnp_device_id_table_agrees_about_apus` holds
 /// this list against `gfx_target`'s PCI-id table, part by part.)
 ///
-/// Three consumers rely on this, for different reasons:
+/// Every caller of this relies on the list being exact. Among them:
 ///
 /// - the doctor, to tell an integrated GPU from a discrete one when diagnosing
 ///   iGPU+dGPU device-visibility collisions;
 /// - serve's VRAM reporting, because an APU has no private VRAM — see
 ///   `vram_capacity_is_meaningful` in the `rocm` binary;
 /// - the Windows adapter choice (`windows_display_candidate` in `gfx_target`),
-///   which ranks a discrete card above an iGPU, so the GPU name, driver and
-///   gfx target the host reports, and the TheRock family install resolves from
-///   that target, are the discrete card's.
+///   which ranks a recognized discrete card above an iGPU, so the GPU name,
+///   driver and gfx target the host reports, and the TheRock family install
+///   resolves from that target, are that card's.
 ///
-/// The second consumer is on **every** platform, not just Windows where the
+/// The serve consumer is on **every** platform, not just Windows where the
 /// gfx103x arm was added for: a Linux gfx1035 host now skips serve's VRAM
 /// warning. That is the intended reading of the change and not a side effect to
 /// be narrowed away — Rembrandt has no private VRAM on Linux either, so warning

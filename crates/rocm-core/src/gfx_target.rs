@@ -138,11 +138,13 @@ pub const fn known_therock_families() -> &'static [&'static str] {
 /// How strongly a Windows display adapter answers "which GPU is this host's",
 /// best first. Ordered, so the pickers take the minimum.
 ///
-/// A discrete card outranks an integrated one, whatever order Windows lists
-/// them in: an iGPU listed ahead of the discrete card must not hide it. Within
-/// a tier, a PCI device id outranks a marketing name, because it names the
-/// ASIC rather than the brand. A target with no ROCm build at all (gfx90c)
-/// ranks last, so it is reported only when nothing else is recognized.
+/// A recognized discrete card outranks an integrated one, whatever order
+/// Windows lists them in: an iGPU listed ahead of the discrete card must not
+/// hide it. Within a tier, a PCI device id outranks a marketing name, because
+/// it names the ASIC rather than the brand. A target with no ROCm build at all
+/// (gfx90c) ranks last, so it is reported only when nothing else is recognized.
+/// An adapter neither table recognizes gets no rank, so a discrete card the
+/// tables do not name still loses to a recognized iGPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum WindowsDisplayRank {
     DiscreteById,
@@ -224,8 +226,8 @@ pub(crate) fn parse_windows_display_name(text: &str) -> Option<String> {
 /// `PCI\VEN_1002&DEV_1636&SUBSYS_...`, or `None` when the id is not an AMD
 /// device or its PCI device id is not in the table.
 ///
-/// The pair of private helpers this wraps is what `host_gpu`'s own Windows
-/// display probe already uses. It is public so `examine`'s Windows GPU probe
+/// Every Windows adapter choice asks the table through this, via
+/// [`windows_display_candidate`]. It is public so `examine`'s Windows GPU probe
 /// can answer from the same table rather than from marketing-name matching
 /// alone: `Win32_VideoController` hands that probe the PNP id in the same
 /// query that gives it the name, and without this it dropped the id on the
@@ -1160,9 +1162,8 @@ mod tests {
     //
     // 1. Delete the gfx90c arm from `normalize_therock_family`: `runtime-19`
     //    goes red (the dry run resolves `gfx90X-dcgpu`), as do about 30
-    //    rocm-core tests, among them this test,
-    //    `normalize_therock_family_has_no_family_for_gfx90c` and
-    //    `windows_display_parser_prefers_a_supported_gpu_over_a_vega_igpu`, and
+    //    rocm-core tests, among them this test and
+    //    `normalize_therock_family_has_no_family_for_gfx90c`, and
     //    the `therock::` tests `gfx90c_resolves_to_no_family_instead_of_the_datacenter_one`
     //    and `requesting_gfx90c_by_name_fails_instead_of_installing_another_family`.
     //    `no_rocm_build_implies_no_therock_family` holds vacuously here.
@@ -1432,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_display_name_parser_uses_first_nonempty_adapter_name() {
+    fn windows_display_name_parser_skips_a_blank_line() {
         assert_eq!(
             parse_windows_display_name("\nAMD Radeon RX 9070 XT\tPCI\\VEN_1002&DEV_7550\n"),
             Some("AMD Radeon RX 9070 XT".to_owned())
