@@ -1752,7 +1752,7 @@ async fn assert_no_amdgpu_fault_evidence(world: &mut E2eWorld) {
     }
 }
 
-/// The five AMD GPUs `examine-71` puts on the PCI bus, as `lspci -nn -D`
+/// The six AMD GPUs `examine-71` puts on the PCI bus, as `lspci -nn -D`
 /// prints them: `(PCI address, gfx target, integrated, lspci line)`.
 ///
 /// Which door answers each row: the RX 7900 XTX its marketing name (its device
