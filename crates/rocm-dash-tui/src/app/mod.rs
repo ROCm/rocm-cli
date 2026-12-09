@@ -79,7 +79,9 @@ pub use types::{
     MENU_ITEMS, MenuItem, Modal, OPTIONS_TABS, PALETTE_DESTS, PaneFocus, PlannedAction,
     ReplayState, ResolvedArgs, ScrollTarget, UpdateStatus, format_mmss,
 };
-pub(crate) use types::{ChatProbe, ChatProvider, PendingApproval, SlashOutcome, SlashToolRequest};
+pub(crate) use types::{
+    ChatEndpointRebuild, ChatProbe, ChatProvider, PendingApproval, SlashOutcome, SlashToolRequest,
+};
 
 /// How many snapshots to keep for sparklines.
 ///
@@ -298,14 +300,17 @@ pub struct AppState {
     /// I/O-free.
     pub chat_persist_dispatch: bool,
     /// Edge: raised by `accept_detect_offer` (and thus `save_detect_offer`),
-    /// consumed once by `event_loop`. `Some(previous)` carries the provider that
-    /// was active before the optimistic switch to `Local`.
+    /// consumed once by `event_loop`. `Some(..)` carries everything the
+    /// optimistic switch to the accepted endpoint replaced — see
+    /// [`ChatEndpointRebuild`].
     ///
     /// Rebuilds the live chat `agent` from the newly-accepted `chat_llm` so
     /// submits stop routing to the stale startup backend (e.g. a cloud gateway).
-    /// On rebuild failure the drain reverts `active_provider` to `previous` so
-    /// the displayed provider stays honest. Keeps `apply_action` I/O-free.
-    pub(crate) chat_endpoint_rebuild: Option<ChatProvider>,
+    /// On rebuild failure the drain restores the whole payload, so neither the
+    /// displayed provider nor the endpoint every liveness question is asked
+    /// about can drift from the backend the live agent is still on. Keeps
+    /// `apply_action` I/O-free.
+    pub(crate) chat_endpoint_rebuild: Option<ChatEndpointRebuild>,
     /// Replay scrubber state. `None` when running against a live daemon.
     pub replay: Option<ReplayState>,
     /// Data-honesty flag: `true` when the displayed telemetry is NOT from a live

@@ -19,7 +19,8 @@
 use rocm_dash_core::metrics::InstanceStatus;
 
 use super::{
-    AppState, ChatConsent, ChatEndpointHealth, ChatProbe, ChatProvider, ChatTurn, SlashOutcome,
+    AppState, ChatConsent, ChatEndpointHealth, ChatEndpointRebuild, ChatProbe, ChatProvider,
+    ChatTurn, SlashOutcome,
 };
 
 /// Shown instead of dispatching a message the backing endpoint cannot answer.
@@ -362,22 +363,61 @@ impl AppState {
     /// Accept the detected endpoint and enable chat. No-op when no endpoint is
     /// available. Focuses the input so the user can type immediately.
     ///
-    /// Deliberately does *not* ask the endpoint whether it serves, even though
-    /// accepting is the moment the chat becomes usable and the user is already
-    /// on the Chat tab, so [`on_chat_tab_entered`](Self::on_chat_tab_entered)
-    /// is waiting on an arrival they have no reason to make. It was tried, and
-    /// it is too early: at consent `chat_llm` can still be the pre-discovery
-    /// endpoint, so the question goes to an address the model is not on, comes
-    /// back silent, and starts a local-engine search the user watches fail —
-    /// and the registry's real `endpoint_url` landing afterwards discards the
-    /// verdict anyway ([`forget_chat_probe`](Self::forget_chat_probe) on every
-    /// `set_chat_config`). `chat-36`..`chat-38` all fail on that. Asking has to
-    /// follow the endpoint settling, which is what the tab arrival, the
-    /// registry edge and the recheck cadence each already key off.
-    pub const fn accept_chat_consent(&mut self) {
+    /// Asks the endpoint whether it serves, because on this path nothing else
+    /// ever will. Each of the three things that normally ask is already spent
+    /// or unreachable by the time `y` is pressed:
+    ///
+    /// - **The tab arrival.** The dashboard opens on a tab, so
+    ///   [`enter_tab`](AppState::enter_tab) ran once at startup — before
+    ///   consent, which is exactly what
+    ///   [`ask_whether_endpoint_serves`](Self::ask_whether_endpoint_serves)
+    ///   gates on, so it was a no-op. Nothing re-enters a tab the user is
+    ///   already sitting on, and accepting is a Chat-tab gesture.
+    /// - **The registry edge.**
+    ///   [`refresh_chat_endpoint_health`](Self::refresh_chat_endpoint_health)
+    ///   returns before its re-ask whenever no instance holds the chat port —
+    ///   permanently true for an endpoint the registry never tracked, which is
+    ///   the kind this whole feature exists for.
+    /// - **The recheck cadence.**
+    ///   [`recheck_stopped_chat_endpoint`](Self::recheck_stopped_chat_endpoint)
+    ///   only fires while the verdict is already `Down`, and the verdict can
+    ///   only get there by being asked.
+    ///
+    /// Left unasked the verdict stays `Unknown`,
+    /// [`chat_endpoint_health`](Self::chat_endpoint_health) falls through to a
+    /// registry that answers `Serving` for anything it never tracked, and the
+    /// first message is dispatched into the raw transport error the liveness
+    /// check exists to replace.
+    ///
+    /// Narrowly, though — **only** when no managed instance holds the chat
+    /// port. That is the whole of the gap: an endpoint the registry can
+    /// account for is one the registry edge already watches, so asking early
+    /// buys nothing there, while an early question has two ways to go wrong.
+    ///
+    /// A detect may be in flight or an offer waiting, in which case `chat_llm`
+    /// is still the pre-discovery address: the question goes where the model
+    /// is not, comes back silent, and sets a local-engine search off that the
+    /// user watches fail. Both flows ask for themselves once the endpoint is
+    /// settled — see [`accept_detect_offer`](Self::accept_detect_offer).
+    ///
+    /// And the answer lands a long way before the tab arrival that would
+    /// otherwise have asked, so a model still coming up is heard as silent
+    /// that much sooner. For an unregistered endpoint that changes nothing —
+    /// it is reported silent either way, there being no second opinion — but
+    /// for a registered one it would contradict a `Starting` the registry can
+    /// already explain. `chat-36`..`chat-38` hold that line: a
+    /// registry-tracked model accepted at this gate must behave exactly as it
+    /// did before this question was ever asked here.
+    pub fn accept_chat_consent(&mut self) {
         if self.chat_llm.is_some() {
             self.chat_consent = ChatConsent::Accepted;
             self.chat_focused = true;
+            if self.instance_health_on_chat_port().is_none()
+                && !self.chat_detecting
+                && self.chat_detect_offer.is_none()
+            {
+                self.ask_whether_endpoint_serves();
+            }
         }
     }
 
@@ -471,10 +511,12 @@ impl AppState {
     /// the tab usable on nothing but optimism for the rest of the session: the
     /// headline case of the whole feature, entered the most direct way.
     ///
-    /// Unlike [`accept_chat_consent`](Self::accept_chat_consent) this is not too
-    /// early. The endpoint is settled here — it *is* the offer, discovered by a
-    /// request that succeeded — where at consent `chat_llm` can still be the
-    /// pre-discovery address.
+    /// This is the settled end of the case
+    /// [`accept_chat_consent`](Self::accept_chat_consent) steps around: the
+    /// endpoint here *is* the offer, discovered by a request that succeeded,
+    /// where consent given mid-detect would be asking about the pre-discovery
+    /// address. Which is why that one holds off while a detect is in flight
+    /// and this one asks.
     ///
     /// The rebuild drain needs nothing further on its success arm: `event_loop`
     /// drains `chat_endpoint_rebuild` before `chat_probe_dispatch`, so the edge
@@ -483,6 +525,17 @@ impl AppState {
     /// which is the arm that has to re-ask.
     pub fn accept_detect_offer(&mut self) {
         if let Some(cfg) = self.chat_detect_offer.take() {
+            // Capture what the optimistic switch is about to replace, *before*
+            // replacing any of it, so the drain can put it all back if the
+            // rebuild fails. The endpoint belongs in that snapshot as much as
+            // the provider does: a failed build leaves the live `agent` on the
+            // endpoint it was built from, and `chat_llm` is what the liveness
+            // question and the registry port correlation are both read off.
+            let replaced = ChatEndpointRebuild {
+                provider: self.active_provider,
+                llm: self.chat_llm.clone(),
+                endpoint_managed: self.chat_endpoint_managed,
+            };
             self.chat_llm = Some(cfg);
             self.chat_consent = ChatConsent::Accepted;
             self.chat_focused = true;
@@ -493,11 +546,9 @@ impl AppState {
             // The accepted endpoint is local; align the displayed provider and
             // raise the rebuild edge so `event_loop` swaps the live agent to it
             // (the startup agent may be a cloud gateway — see
-            // `chat_endpoint_rebuild`). Capture the previous provider first so
-            // the drain can revert the optimistic switch if the rebuild fails.
-            let previous = self.active_provider;
+            // `chat_endpoint_rebuild`).
             self.active_provider = ChatProvider::Local;
-            self.chat_endpoint_rebuild = Some(previous);
+            self.chat_endpoint_rebuild = Some(replaced);
             // After the provider is aligned, not before: the gate below checks
             // it.
             self.ask_whether_endpoint_serves();
@@ -877,6 +928,24 @@ mod tests {
             .clone();
         let epoch = s.chat_probe_epoch;
         s.set_chat_probe_result(&url, epoch, alive);
+    }
+
+    /// Answer the question the reducer actually raised, the way `event_loop`
+    /// does: it sends a request only while `chat_probe_dispatch` is standing,
+    /// so no verdict can be recorded for a question nobody asked.
+    ///
+    /// [`answer_probe`] writes the verdict unconditionally, which is right for
+    /// a test whose subject is what the verdict then does. It is wrong for one
+    /// whose subject is that the question gets raised at all: such a test
+    /// passes with the thing that raises it deleted, because the verdict was
+    /// handed to it rather than earned.
+    fn answer_the_question_asked(s: &mut AppState, alive: bool) {
+        assert!(
+            std::mem::take(&mut s.chat_probe_dispatch),
+            "no liveness question was raised, so `event_loop` would send nothing \
+             and there is no answer to record"
+        );
+        answer_probe(s, alive);
     }
 
     /// A chat accepted against an endpoint the dashboard never registered —
@@ -1400,6 +1469,133 @@ mod tests {
 
         assert!(s.chat_probe_dispatch, "arriving at Chat must ask");
         assert!(s.chat_probing, "and mark the question in flight");
+    }
+
+    /// An endpoint waiting at the consent gate, the registry having never
+    /// heard of it. The startup tab arrival has already happened, which is
+    /// what makes the gate the last chance to ask.
+    fn waiting_at_the_consent_gate() -> AppState {
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            false,
+        );
+        s.enter_tab(crate::app::ActiveTab::Chat);
+        assert_eq!(
+            s.chat_consent,
+            ChatConsent::Pending,
+            "precondition: consent has not been given"
+        );
+        assert!(
+            !s.chat_probe_dispatch,
+            "precondition: the startup arrival asked nothing, consent being pending"
+        );
+        s
+    }
+
+    /// Accepting is the other way in, and on this route it is the only one
+    /// left: the tab arrival is spent, the registry edge never fires for an
+    /// endpoint no instance holds, and the recheck cadence needs a `Down` the
+    /// endpoint can only earn by being asked.
+    #[test]
+    fn accepting_at_the_consent_gate_asks_whether_the_endpoint_serves() {
+        let mut s = waiting_at_the_consent_gate();
+
+        s.accept_chat_consent();
+
+        assert!(s.chat_probe_dispatch, "accepting must ask");
+        assert!(s.chat_probing, "and mark the question in flight");
+    }
+
+    /// The sequence the whole feature exists for, taken the most direct way:
+    /// accept an endpoint that is already dead and the registry never tracked,
+    /// then send straight away without ever leaving the tab. Unasked, the
+    /// verdict stays `Unknown`, the registry answers `Serving` for an endpoint
+    /// it never saw, and the message goes out for real.
+    #[test]
+    fn a_message_sent_straight_after_accepting_a_dead_endpoint_is_refused() {
+        let mut s = waiting_at_the_consent_gate();
+        s.accept_chat_consent();
+        answer_the_question_asked(&mut s, false);
+
+        s.chat_input = "are you there?".into();
+        s.submit_chat();
+
+        assert!(!s.chat_dispatch, "no request may reach a silent endpoint");
+        let last = s.chat.last().expect("a turn explaining the refusal");
+        assert_eq!(last.role, ChatRole::Error);
+        assert_eq!(last.content, ENDPOINT_DOWN_MSG);
+    }
+
+    /// The case that made an earlier attempt at the above too early. With a
+    /// detect in flight, `chat_llm` is still the pre-discovery address: asking
+    /// it would report an endpoint the model was never on as silent, and a
+    /// first silent answer sets a local-engine hunt off that the user watches
+    /// fail. The detect's own accept asks once the endpoint is settled.
+    #[test]
+    fn accepting_while_a_detect_is_in_flight_asks_nothing_yet() {
+        let mut s = waiting_at_the_consent_gate();
+        s.request_detect();
+
+        s.accept_chat_consent();
+
+        assert_eq!(s.chat_consent, ChatConsent::Accepted, "consent still lands");
+        assert!(
+            !s.chat_probe_dispatch,
+            "but the pre-discovery address must not be asked"
+        );
+    }
+
+    /// An endpoint the registry *does* account for is left to the registry
+    /// edge, which already watches it. Accepting one must behave exactly as it
+    /// did before the gate asked anything — the question would otherwise land
+    /// a long way ahead of the arrival that used to raise it, and hear a model
+    /// still coming up as silent while the registry was about to say
+    /// `Starting`. `chat-36`..`chat-38` are the end-to-end form of this.
+    #[test]
+    fn accepting_a_registry_tracked_endpoint_leaves_the_asking_to_the_registry() {
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: format!("http://127.0.0.1:{SERVED_PORT}/v1"),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            false,
+        );
+        s.apply_event(Event::InstanceDiscovered(served_instance()));
+        s.enter_tab(crate::app::ActiveTab::Chat);
+
+        s.accept_chat_consent();
+
+        assert_eq!(s.chat_consent, ChatConsent::Accepted, "consent still lands");
+        assert!(
+            !s.chat_probe_dispatch,
+            "a registered endpoint is the registry's to report on"
+        );
+    }
+
+    /// And with an offer already on screen, for the same reason: `chat_llm` is
+    /// about to be replaced by the thing the user is being asked about.
+    #[test]
+    fn accepting_while_an_offer_is_waiting_asks_nothing_yet() {
+        let mut s = waiting_at_the_consent_gate();
+        s.set_detect_result(Some(crate::llm::detected_llm_config(
+            "http://127.0.0.1:13305/v1",
+            Some("Llama-3.2-3B"),
+        )));
+
+        s.accept_chat_consent();
+
+        assert!(!s.chat_probe_dispatch);
     }
 
     /// Arriving anywhere else must not.

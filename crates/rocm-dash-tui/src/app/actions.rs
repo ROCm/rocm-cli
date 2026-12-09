@@ -2046,9 +2046,18 @@ mod tests {
         assert_eq!(s.chat_llm.as_ref(), Some(&local));
         assert!(s.chat_detect_offer.is_none());
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "accept raises the rebuild edge carrying the previous provider"
+        );
+        assert_eq!(
+            s.chat_endpoint_rebuild
+                .as_ref()
+                .and_then(|r| r.llm.as_ref())
+                .map(|c| c.base_url.as_str()),
+            Some("https://gw/OpenAI"),
+            "and the endpoint it replaced, so a failed rebuild can put back \
+             the one the live agent is still built from"
         );
         assert_eq!(s.active_provider, ChatProvider::Local);
     }
@@ -2089,7 +2098,7 @@ mod tests {
         assert_eq!(s.chat_consent, ChatConsent::Accepted);
         assert!(s.chat_persist_dispatch, "save raises the persist edge");
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "save also raises the rebuild edge carrying the previous provider"
         );

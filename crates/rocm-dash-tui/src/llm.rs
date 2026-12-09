@@ -182,7 +182,24 @@ pub fn parse_host_port(base_url: &str) -> Option<(String, u16)> {
 /// Expects a bare host as returned by [`parse_host_port`], which strips the
 /// brackets from a bracketed IPv6 authority. Matches `localhost`
 /// (case-insensitive) and anything that parses as an IP address which
-/// [`std::net::IpAddr::is_loopback`] accepts — `127.0.0.0/8` and `::1`.
+/// [`std::net::IpAddr::is_loopback`] accepts — `127.0.0.0/8` and `::1` — plus
+/// the IPv4-mapped spelling of a v4 loopback, `::ffff:127.0.0.1`.
+///
+/// That last one has to be spelled out because `Ipv6Addr::is_loopback` matches
+/// only the literal `::1`: the mapped form parses as a valid, *distinct* v6
+/// address, while its traffic reaches 127.0.0.1 like every other spelling of
+/// it. Both consumers would otherwise answer the wrong way about a host that
+/// genuinely is this machine — the probe would skip an endpoint it could have
+/// asked, and [`resolve_llm_config`] would leave a cloud credential pointed at
+/// the user's own loopback service.
+///
+/// Not the same question as
+/// [`is_loopback_host`](crate::ui::serve_wizard::is_loopback_host), and so
+/// deliberately not the same answer: that one is an exact-string allowlist
+/// pinned to the CLI's `--allow-public-bind` spellings, deciding what the
+/// serve form may bind without confirmation, where this one parses the address
+/// because it gates outbound traffic. `127.0.0.2` is loopback here and not
+/// there.
 ///
 /// **The parse is what makes this safe to gate outbound traffic on.** A
 /// `starts_with("127.")` test also matches `127.0.0.1.evil.com`: an ordinary
@@ -197,9 +214,12 @@ pub fn parse_host_port(base_url: &str) -> Option<(String, u16)> {
 /// [`may_be_loopback_host`] instead — see there.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        })
 }
 
 /// True when `host` *could* be a loopback address: the gate for **withholding
@@ -654,6 +674,46 @@ mod tests {
                 "a name is not an address, however it is spelled ({url})"
             );
         }
+    }
+
+    /// `::ffff:127.0.0.1` is 127.0.0.1 written as an IPv6 address, and traffic
+    /// to it goes to the same place — but `Ipv6Addr::is_loopback` matches only
+    /// the literal `::1`, so it was missed by both gates: the probe skipped an
+    /// endpoint on this very machine, and a cloud credential configured
+    /// alongside it stayed attached to a request going to loopback. Both gates
+    /// are asserted, since the mapped form has to be loopback for each of the
+    /// two opposite reasons they exist. Addresses are literal, not derived
+    /// from the predicates.
+    #[test]
+    fn an_ipv4_mapped_loopback_address_is_loopback_to_both_gates() {
+        assert!(is_loopback_host("::ffff:127.0.0.1"));
+        assert!(may_be_loopback_host("::ffff:127.0.0.1"));
+        assert!(is_local_http_endpoint("http://[::ffff:127.0.0.1]:8000/v1"));
+        // The same mapping of an address that is not loopback stays remote,
+        // so this is a loopback test and not a "v6 is local" test.
+        assert!(!is_loopback_host("::ffff:10.0.0.7"));
+        assert!(!may_be_loopback_host("::ffff:10.0.0.7"));
+        assert!(!is_local_http_endpoint("http://[::ffff:10.0.0.7]:8000/v1"));
+    }
+
+    /// And the credential comes off it, which is the half with something to
+    /// lose: a key configured for a gateway must not travel to the user's own
+    /// machine just because the host was spelled the long way.
+    #[test]
+    fn an_ipv4_mapped_loopback_url_loses_its_credential() {
+        let r = resolve_llm_config(
+            Some("http://[::ffff:127.0.0.1]:8000/v1"),
+            Some("m"),
+            None,
+            None,
+            Some("k"),
+            None,
+            Some("Ocp-Apim-Subscription-Key"),
+            true,
+        )
+        .expect("a configured endpoint resolves");
+        assert_eq!(r.api_key, None);
+        assert_eq!(r.auth_header, None);
     }
 
     /// The two gates stay different functions. A shorthand is a credential's

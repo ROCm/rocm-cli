@@ -390,12 +390,14 @@ impl ChatRuntime {
     /// `accept_detect_offer` swaps `chat_llm` to the auth-free local config
     /// but stays I/O-free, so without this the stale startup agent keeps
     /// routing chat to the cloud gateway (wrong-backend 401 bug). The edge
-    /// carries the provider active BEFORE the optimistic switch to `Local`;
-    /// on failure we revert `active_provider` to it (mirrors the
-    /// `provider_switch` drain, including its re-arm of the liveness question
-    /// when the revert lands back on `Local`) so the tab never shows `Local`
-    /// while `agent` still points elsewhere. Construction only — no network
-    /// until submit.
+    /// carries everything the optimistic switch replaced — the provider, the
+    /// endpoint, and the registry latch
+    /// ([`ChatEndpointRebuild`](super::types::ChatEndpointRebuild)); on failure
+    /// we put all three back (mirrors the `provider_switch` drain, including
+    /// its re-arm of the liveness question when the revert lands back on
+    /// `Local`) so the tab never shows `Local` while `agent` still points
+    /// elsewhere, and no liveness question is ever asked about an endpoint the
+    /// chat does not use. Construction only — no network until submit.
     ///
     /// Only the failure arm re-arms the liveness question, and that is
     /// deliberate rather than the same gap left half-closed.
@@ -412,14 +414,25 @@ impl ChatRuntime {
         args: &ResolvedArgs,
         chat_tx: &mpsc::UnboundedSender<ClientMsg>,
     ) {
-        if let Some(previous) = state.chat_endpoint_rebuild.take() {
+        if let Some(replaced) = state.chat_endpoint_rebuild.take() {
             // `revert` restores the optimistic switch and surfaces an actionable
             // error turn so the tab does not sit on `Local` with the old agent.
             let revert = |state: &mut AppState, msg: String| {
-                state.active_provider = previous;
+                state.active_provider = replaced.provider;
+                // The endpoint goes back with the provider. The build failed,
+                // so `agent`/`local_agent` are still the ones built from the
+                // endpoint `accept_detect_offer` replaced; leaving `chat_llm`
+                // on the failed candidate would aim every later liveness
+                // question — the probe's `base_url` and the registry's port
+                // correlation alike — at an address the chat does not use, so
+                // a healthy chat could be reported stopped and its messages
+                // refused. Restored *before* `on_local_provider_restored`
+                // below, which asks about whatever `chat_llm` then holds.
+                state.chat_llm.clone_from(&replaced.llm);
+                state.chat_endpoint_managed = replaced.endpoint_managed;
                 state.forget_chat_probe();
-                if previous == ChatProvider::Local {
-                    // `accept_detect_offer` captures `previous` *before* forcing
+                if replaced.provider == ChatProvider::Local {
+                    // `accept_detect_offer` captures the provider *before* forcing
                     // `Local`, so `Local` is reachable here: `/detect` run from a
                     // chat already on the local provider, then accepted. The
                     // revert then lands back on `Local` with the verdict
@@ -508,7 +521,7 @@ mod tests {
     use std::time::Duration;
 
     use super::super::test_support::{args_with_anthropic_key, st};
-    use super::super::types::Focus;
+    use super::super::types::{ChatEndpointRebuild, Focus};
     use super::*;
     use crate::agent::MockAgentClient;
     use crate::app::{ChatConsent, ChatProbe, ChatRole};
@@ -530,6 +543,31 @@ mod tests {
 
     fn last_turn(state: &AppState) -> &ChatTurn {
         state.chat.last().expect("a transcript turn was pushed")
+    }
+
+    /// An endpoint at `base_url`, optionally carrying an auth header. A header
+    /// name `http::HeaderName` rejects is how a build is made to fail on
+    /// demand — a stand-in, since a detected endpoint is auth-free in
+    /// practice, but it is the only deterministic way into the `Err` arm.
+    fn endpoint(base_url: &str, auth_header: Option<&str>) -> crate::llm::LlmConfig {
+        crate::llm::LlmConfig {
+            base_url: base_url.to_string(),
+            model: "m".to_string(),
+            model_named: true,
+            api_key: auth_header.map(|_| "k".to_string()),
+            auth_header: auth_header.map(ToString::to_string),
+        }
+    }
+
+    /// The rebuild edge for a test that cares only about the provider half of
+    /// what the optimistic switch replaced. Tests about the endpoint half
+    /// build the payload themselves.
+    fn rebuild_from(provider: ChatProvider) -> ChatEndpointRebuild {
+        ChatEndpointRebuild {
+            provider,
+            llm: None,
+            endpoint_managed: false,
+        }
     }
 
     async fn next_msg(rx: &mut mpsc::UnboundedReceiver<ClientMsg>) -> ClientMsg {
@@ -901,7 +939,7 @@ mod tests {
         };
         let mut s = st();
         s.chat_llm = None;
-        s.chat_endpoint_rebuild = Some(ChatProvider::Anthropic);
+        s.chat_endpoint_rebuild = Some(rebuild_from(ChatProvider::Anthropic));
         s.active_provider = ChatProvider::Local; // the optimistic switch
         s.chat_probe = ChatProbe::Down;
         s.chat_probing = true;
@@ -974,7 +1012,7 @@ mod tests {
             api_key: None,
             auth_header: None,
         });
-        s.chat_endpoint_rebuild = Some(ChatProvider::Openai);
+        s.chat_endpoint_rebuild = Some(rebuild_from(ChatProvider::Openai));
         s.active_provider = ChatProvider::Local;
         let args = args_with_anthropic_key(None);
 
@@ -1015,7 +1053,7 @@ mod tests {
             api_key: None,
             auth_header: None,
         });
-        s.chat_endpoint_rebuild = Some(ChatProvider::Openai);
+        s.chat_endpoint_rebuild = Some(rebuild_from(ChatProvider::Openai));
         s.active_provider = ChatProvider::Local;
 
         rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
@@ -1034,12 +1072,19 @@ mod tests {
     /// `drain_provider_switch` already re-arms for, and the one
     /// `drain_endpoint_rebuild`'s own doc comment claimed parity on.
     ///
-    /// The build is made to fail with a header name `http::HeaderName` rejects.
-    /// That is a stand-in — a detected endpoint is auth-free in practice — but
-    /// it is the only deterministic way into the `Err` arm, and the arm is what
-    /// is under test, not the reason it was taken.
+    /// The build is made to fail with a header name `http::HeaderName` rejects
+    /// (see [`endpoint`]). That is a stand-in — a detected endpoint is
+    /// auth-free in practice — but it is the only deterministic way into the
+    /// `Err` arm, and the arm is what is under test, not the reason it was
+    /// taken.
+    ///
+    /// The candidate and the endpoint it replaced are given **different**
+    /// addresses on purpose. Sharing one would let this pass while the revert
+    /// left `chat_llm` on the failed candidate, since the question would then
+    /// be raised about an address that happened to be the right one anyway —
+    /// which is exactly how that gap went unnoticed.
     #[test]
-    fn a_failed_rebuild_back_onto_local_asks_the_endpoint_again() {
+    fn a_failed_rebuild_back_onto_local_asks_the_endpoint_it_kept_using() {
         let (tx, _rx) = channel();
         let stale = mock("cloud");
         let mut rt = ChatRuntime {
@@ -1048,14 +1093,15 @@ mod tests {
         };
         let mut s = st();
         s.chat_consent = crate::app::ChatConsent::Accepted;
-        s.chat_llm = Some(crate::llm::LlmConfig {
-            base_url: "http://127.0.0.1:8000/v1".to_string(),
-            model: "m".to_string(),
-            model_named: true,
-            api_key: Some("k".to_string()),
-            auth_header: Some("not a header name".to_string()),
+        s.chat_llm = Some(endpoint(
+            "http://127.0.0.1:8001/v1",
+            Some("not a header name"),
+        ));
+        s.chat_endpoint_rebuild = Some(ChatEndpointRebuild {
+            provider: ChatProvider::Local,
+            llm: Some(endpoint("http://127.0.0.1:8000/v1", None)),
+            endpoint_managed: true,
         });
-        s.chat_endpoint_rebuild = Some(ChatProvider::Local);
         s.active_provider = ChatProvider::Local;
 
         rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
@@ -1072,6 +1118,69 @@ mod tests {
              nothing else will while the user stays on the tab"
         );
         assert!(s.chat_probing);
+        assert_eq!(
+            s.chat_llm.as_ref().map(|c| c.base_url.as_str()),
+            Some("http://127.0.0.1:8000/v1"),
+            "and it must ask about the endpoint the live agent is still on, \
+             not the candidate that failed to build"
+        );
+        assert!(
+            s.chat_endpoint_managed,
+            "the old endpoint's registry history comes back with it; cleared, \
+             a later disappearance of its port reads as never-watched"
+        );
+    }
+
+    /// The same rule driven the way a user reaches it, rather than from a
+    /// hand-built edge: `/detect accept` swaps `chat_llm` to the candidate
+    /// optimistically, and the rebuild that follows fails. The live `agent` is
+    /// then still the one built from the endpoint the accept replaced, so the
+    /// endpoint has to go back with it — `chat_llm` is what
+    /// `ask_whether_endpoint_serves` asks about and what
+    /// `chat_endpoint_port` correlates the registry against, and left on the
+    /// failed candidate both would be judging an address the chat never uses.
+    #[test]
+    fn a_failed_accept_leaves_the_endpoint_the_agent_is_built_from() {
+        let (tx, _rx) = channel();
+        let live = mock("local");
+        let mut rt = ChatRuntime {
+            agent: Some(live.clone()),
+            local_agent: Some(live.clone()),
+        };
+        let mut s = st();
+        s.chat_consent = crate::app::ChatConsent::Accepted;
+        s.active_provider = ChatProvider::Local;
+        s.chat_llm = Some(endpoint("http://127.0.0.1:8000/v1", None));
+        s.chat_endpoint_managed = true;
+        s.chat_detect_offer = Some(endpoint(
+            "http://127.0.0.1:13305/v1",
+            Some("not a header name"),
+        ));
+
+        s.accept_detect_offer();
+        assert_eq!(
+            s.chat_llm.as_ref().map(|c| c.base_url.as_str()),
+            Some("http://127.0.0.1:13305/v1"),
+            "precondition: the accept swapped the endpoint optimistically"
+        );
+
+        rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            last_turn(&s).role,
+            ChatRole::Error,
+            "precondition: the rebuild failed"
+        );
+        assert!(
+            is(rt.agent.as_ref(), &live) && is(rt.local_agent.as_ref(), &live),
+            "precondition: the live agent was never repointed"
+        );
+        assert_eq!(
+            s.chat_llm.as_ref().map(|c| c.base_url.as_str()),
+            Some("http://127.0.0.1:8000/v1"),
+            "so the endpoint every liveness question reads must be that agent's"
+        );
+        assert!(s.chat_endpoint_managed, "with its registry history intact");
     }
 
     #[test]
@@ -1084,7 +1193,7 @@ mod tests {
         };
         let mut s = st();
         s.chat_llm = None;
-        s.chat_endpoint_rebuild = Some(ChatProvider::Anthropic);
+        s.chat_endpoint_rebuild = Some(rebuild_from(ChatProvider::Anthropic));
         s.active_provider = ChatProvider::Local; // the optimistic switch
         let args = args_with_anthropic_key(None);
 

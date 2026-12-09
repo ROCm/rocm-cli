@@ -454,6 +454,28 @@ pub(crate) enum ChatProvider {
     Anthropic,
 }
 
+/// What accepting a detected endpoint optimistically replaced, carried on the
+/// `chat_endpoint_rebuild` edge so a failed rebuild can put all of it back.
+///
+/// One payload rather than a provider on the edge and the rest in fields of
+/// their own: the three are captured together and restored together, and the
+/// endpoint half was the piece that went missing while only the provider was
+/// carried — the live agent stayed on the old backend while `chat_llm`, which
+/// every liveness question is asked about, kept pointing at the candidate that
+/// failed to build.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ChatEndpointRebuild {
+    /// The provider active before the optimistic switch to `Local`.
+    pub(crate) provider: ChatProvider,
+    /// The endpoint `chat_llm` held before the offer replaced it — the one the
+    /// live `agent` is built from, and so the one a revert has to restore.
+    pub(crate) llm: Option<crate::llm::LlmConfig>,
+    /// Whether the registry had been seen holding that endpoint's port. The
+    /// accept clears the latch so the new endpoint starts with its own
+    /// history; a revert hands the old endpoint its history back.
+    pub(crate) endpoint_managed: bool,
+}
+
 impl ChatProvider {
     /// Parse the `/provider <name>` argument (case-insensitive). `None` for an
     /// unrecognized name so the handler can hint instead of switching silently.

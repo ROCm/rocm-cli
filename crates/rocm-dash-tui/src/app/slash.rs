@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(s.chat_llm.as_ref(), Some(&local));
         assert_eq!(s.active_provider, ChatProvider::Local);
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "re-detect accept raises the rebuild edge exactly like the initial accept"
         );
