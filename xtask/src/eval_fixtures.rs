@@ -478,6 +478,19 @@ fn load_evaluations(root: &Path) -> Result<Vec<Eval>> {
             .with_context(|| format!("failed to read {}", optional.display()))?;
         evaluations.extend(parse_dataset(&optional, &text, EXTENDED_EVALS_FILE)?);
     }
+    // A case declared in both files would resolve to whichever was read first,
+    // and silently: the two copies could drift apart with the graded one
+    // winning here and the parked one winning wherever the extended dataset is
+    // run. `load_cases` guards the sibling id list the same way.
+    let mut seen = std::collections::BTreeSet::new();
+    for eval in &evaluations {
+        if !seen.insert(eval.id.as_str()) {
+            bail!(
+                "{EVALS_FILE} and {EXTENDED_EVALS_FILE} both declare the case id {:?}",
+                eval.id
+            );
+        }
+    }
     Ok(evaluations)
 }
 
@@ -802,6 +815,38 @@ mod tests {
             problems.iter().all(|problem| problem.contains("neither")),
             "{problems:?}"
         );
+    }
+
+    #[test]
+    fn a_case_both_datasets_declare_is_refused() {
+        // Two copies of one id resolve to whichever file was read first, and
+        // nothing says so: the graded copy would win here while the parked one
+        // wins wherever the extended dataset is run, and the two could drift
+        // apart unnoticed.
+        let (_tmp, root) = scratch();
+        let graded = fs::read_to_string(root.join(EVALS_FILE)).expect("graded dataset");
+        let parsed: Evals = serde_json::from_str(&graded).expect("parse");
+        let duplicated = parsed.evaluations[0].id.clone();
+        let text = fs::read_to_string(root.join(EXTENDED_EVALS_FILE)).expect("extended dataset");
+        let mut extended: serde_json::Value = serde_json::from_str(&text).expect("parse");
+        extended["evaluations"]
+            .as_array_mut()
+            .expect("an array of evaluations")
+            .push(serde_json::json!({
+                "id": duplicated,
+                "prompt": "a second declaration of a case the graded dataset already has",
+            }));
+        fs::write(
+            root.join(EXTENDED_EVALS_FILE),
+            serde_json::to_string_pretty(&extended).expect("serialise"),
+        )
+        .expect("write the extended dataset");
+        let message = format!(
+            "{:#}",
+            dataset_problems(&root, &cases(&root)).expect_err("a duplicate id must fail")
+        );
+        assert!(message.contains(&duplicated), "{message}");
+        assert!(message.contains(EXTENDED_EVALS_FILE), "{message}");
     }
 
     #[test]
