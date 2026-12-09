@@ -13,8 +13,10 @@ variable does.
 
 A variable whose name starts with `ROCM_` and that is not listed here is internal
 plumbing, a build stamp, a ROCm runtime variable that ROCm CLI sets for the engines
-it starts (such as `ROCM_SDK_ROOT`) or a switch for tests (`ROCM_E2E_*`,
-`ROCM_TEST_*` and any name containing `TEST`). Do not rely on it: it can change or
+it starts (such as `ROCM_SDK_ROOT`) or a switch for tests. That covers `ROCM_E2E_*`,
+`ROCM_TEST_*`, any name containing `TEST`, and any other name that only a build
+made for end-to-end tests reads (such as `ROCM_CLI_COMFYUI_SOURCE_ARCHIVE_URL_OVERRIDE`).
+Do not rely on it: it can change or
 disappear without notice. The list is kept by hand and is not yet checked against
 the source by a test.
 
@@ -30,7 +32,11 @@ the source by a test.
   accept each word in lower case or all upper case only (`TRUE`, but not `True`).
 - **Number of seconds:** a whole number greater than zero. A value that is blank,
   zero or not a number is ignored and the default applies.
-- **Paths:** an empty value counts as unset.
+- **Paths:** an empty value counts as unset, with two exceptions. An empty
+  `ROCM_CLI_PYTHON` is not searched past: the install stops with an error that
+  names the variable. An empty `ROCM_CLI_VLLM_COMMAND` does not fall back to
+  `VLLM_COMMAND` or the other ways of finding vLLM: it is an error. Unset these
+  two, rather than setting them to nothing, to get the default.
 
 Where a command-line flag sets the same thing as a variable, the entry says which
 one wins.
@@ -76,7 +82,7 @@ See [ROCm installation](commands.md#rocm-installation) and
 |---|---|---|
 | `ROCM_CLI_THEROCK_FAMILY` | not set | The GPU architecture or family that `rocm install sdk` installs for. `--family` wins over it. After both, ROCm CLI uses the family of the active managed runtime, then the one it detects on this machine. A value it does not recognise is ignored. A target that has no ROCm build, such as `gfx90c`, is refused with an error. |
 | `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK` | off | With any value, ROCm CLI does not check for a newer ROCm package for the active runtime when it starts, and the dashboard skips its own update check. Without it the startup check runs at most every 12 hours and waits at most 2 seconds for the network. |
-| `ROCM_CLI_DISABLE_TORCH_ALIGNMENT` | off | With any value, ROCm CLI does not choose or replace the torch build in a runtime. `torch`, `torchvision`, `torchaudio` and `triton` are left as they are, both when a runtime is installed and by `rocm engines install vllm`. The runtime is still checked and problems are still reported. |
+| `ROCM_CLI_DISABLE_TORCH_ALIGNMENT` | off | With any value, ROCm CLI does not choose or replace the torch build in a runtime. When `rocm install sdk` runs over an environment that already holds a torch it can read, `torch`, `torchvision` and `torchaudio` are left out of the install, and `triton` stays with them. An environment with no readable torch still gets the full stack. The step that aligns torch after the install is skipped, and a torch that differs from the one vLLM pins is not treated as damage for `rocm engines install vllm` to repair. This does not stop `rocm engines install vllm` from installing the torch build that vLLM pins when it installs or reinstalls vLLM. The runtime is still checked and problems are still reported. |
 | `ROCM_PATH` | not set | Names an existing ROCm install. When `rocm examine` looks for ROCm installs that ROCm CLI does not manage, the one named here ranks first. |
 
 ## Inference engines
@@ -99,8 +105,8 @@ See [Model serving](commands.md#model-serving).
 
 | Variable | Default | What it does |
 |---|---|---|
-| `ROCM_SERVE_API_KEY` | not set | The endpoint API key for `rocm serve`, used when `--api-key` is not given. `--api-key` wins. A blank value is ignored. Set it instead of passing `--api-key` so the key stays out of your shell history and the process table. |
-| `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` | not set | ROCm's own GPU masks. `rocm serve` finds the usable GPUs after applying `HIP_VISIBLE_DEVICES`, then `ROCR_VISIBLE_DEVICES`, and checks `--gpu` against them. It exports the selected GPU to the engine through `HIP_VISIBLE_DEVICES`, and warns when `ROCR_VISIBLE_DEVICES` is set because the two numberings can differ. On native Windows only `HIP_VISIBLE_DEVICES` is a mask. |
+| `ROCM_SERVE_API_KEY` | not set | The endpoint API key for `rocm serve`, used when `--api-key` is not given. `--api-key` wins. A blank value is ignored. Set it instead of passing `--api-key` so the key stays out of your shell history and the process table. The key, from either source, is enforced only on a public bind or when `--require-api-key` is also passed. On the default loopback bind it is ignored and the endpoint stays open, so pass `--require-api-key` when something republishes the local port. |
+| `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` | not set | ROCm's own GPU masks. `rocm serve` finds the usable GPUs by applying `ROCR_VISIBLE_DEVICES` first, which hides physical GPUs and numbers the rest from 0, and then `HIP_VISIBLE_DEVICES`, which selects within that renumbered set. It checks `--gpu` against the result, so with four GPUs, `ROCR_VISIBLE_DEVICES=2,3` and `HIP_VISIBLE_DEVICES=1`, `--gpu 1` names physical GPU 3. It exports the selected GPU to the engine through `HIP_VISIBLE_DEVICES`, and warns when `ROCR_VISIBLE_DEVICES` is set because the two numberings can differ. On native Windows only `HIP_VISIBLE_DEVICES` is a mask. |
 | `CUDA_VISIBLE_DEVICES` | not set | When this or either variable above is set, `rocm diagnose --model` says that the GPU memory it compared with may be for a different card on a host whose GPUs differ in memory. |
 | `HF_TOKEN` | not set | A Hugging Face token. A gated AIM image needs it forwarded with `rocm serve --engine aim --engine-env HF_TOKEN`; without it `rocm serve` refuses before pulling the image. `rocmd sandbox-run` also reads it; see the last row of this table. |
 | `HF_ENDPOINT` | `https://huggingface.co` | The Hugging Face base URL, for example a mirror. `rocm diagnose --model` and the context-window sizing that `rocm serve` does for Lemonade use it to read a GGUF file's header. A trailing `/` is dropped and a blank value is ignored. |
@@ -111,12 +117,17 @@ See [Model serving](commands.md#model-serving).
 
 See [Chat](commands.md#chat) and [Interactive interfaces](getting-started.md#interactive-interfaces).
 
+`rocm chat` has two forms. In a terminal, without `--prompt`, it opens the
+interactive dashboard chat, which chooses its own provider and ignores `--provider`
+and `--model`. With `--prompt`, a piped prompt or no terminal, it sends one
+request, which this page calls one-shot chat. The entries below say which form
+reads each variable.
+
 | Variable | Default | What it does |
 |---|---|---|
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | not set | The API key for `rocm chat --provider openai` or `anthropic`. A value that is not blank wins over a key saved with `rocm config set-provider-key`. With neither, the command stops and says to save a key. |
-| `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` | `https://api.openai.com/v1/chat/completions`, `https://api.anthropic.com/v1/messages` | The endpoint `rocm chat` sends requests to for that provider. A trailing `/` is dropped and a blank value is ignored. The dashboard chat also reads `OPENAI_BASE_URL`. |
-| `ROCM_CLI_OPENAI_MODEL`, `ROCM_CLI_ANTHROPIC_MODEL` | not set | The model `rocm chat` uses for that provider when `--model` is not given. `--model` wins. With neither, the command stops and asks for a model. |
-| `ROCMDASH_CHAT_API_KEY` | not set | The API key for the dashboard chat's OpenAI-compatible endpoint. It is tried before `OPENAI_API_KEY`. |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | not set | The API key for `rocm chat --provider openai` or `anthropic` in one-shot chat. A value that is not blank wins over a key saved with `rocm config set-provider-key`. With neither, the command stops and says to save a key. The dashboard chat reads them too, with differences: its Anthropic provider also falls back to a saved key, but its OpenAI-compatible provider reads only the environment (`ROCMDASH_CHAT_API_KEY`, then `OPENAI_API_KEY`) and never a saved key. When a key is missing, it shows an error in the chat instead of stopping the command. |
+| `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` | `https://api.openai.com/v1/chat/completions`, `https://api.anthropic.com/v1/messages` | The endpoint one-shot chat sends requests to for that provider. A trailing `/` is dropped and a blank value is ignored. The dashboard chat also reads `OPENAI_BASE_URL`. |
+| `ROCM_CLI_OPENAI_MODEL`, `ROCM_CLI_ANTHROPIC_MODEL` | not set | The model one-shot chat uses for that provider when `--model` is not given. `--model` wins. With neither, the command stops and asks for a model. The dashboard chat does not read these variables. |
 | `ROCM_DASH_CHAT_TIMEOUT_SECS` | `120` | How long one dashboard chat message waits for the whole reply, including tool calls. A whole number of seconds from 1 to 3600. |
 
 ## Remote machines and reports
@@ -151,8 +162,10 @@ These are read by `install.sh` and `install.ps1`, not by `rocm`. See
 |---|---|---|
 | `ROCM_CLI_CHANNEL` | `release` | The release channel, `nightly`, or `pr-<number>`. Read by `install.ps1` only; `install.sh` takes the channel as its first argument. |
 | `ROCM_CLI_INSTALL_DIR` | `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) | Where the `rocm` and `rocmd` binaries are installed. |
-| `ROCM_CLI_UPDATE_SHELL_PATH` | `1` | `install.sh` adds the install folder to your shell's `PATH` only when this is `1`; any other value skips every shell profile. `install.ps1` skips the user `PATH` change when it is `0`. |
+| `ROCM_CLI_UPDATE_SHELL_PATH` | `1` | `install.sh` adds the install folder to your shell's `PATH` when this is `1`, unset or empty; any other value skips every shell profile. `install.ps1` skips the user `PATH` change when it is `0`. |
 | `ROCM_CLI_UPDATE_USER_PATH` | not set | Read by `install.ps1` only: `0` skips the user `PATH` change. |
+| `ROCM_CLI_SHELL_NAME` | the name of the shell in `SHELL`, or `sh` when it is not set | Read by `install.sh`: the shell whose profile receives the `PATH` change, for a run where `SHELL` does not name your shell, such as a container. A blank value counts as unset. |
+| `ROCM_CLI_SHELL_PROFILE` | the profile of that shell: `~/.bashrc` for bash, `~/.zshrc` for zsh, `~/.kshrc` for ksh, fish's `config.fish`, and `~/.profile` for any other | Read by `install.sh`: the profile file that receives the `PATH` change. A blank value counts as unset. It replaces only the login shell's profile; fish's configuration is still updated when fish is installed. |
 | `ROCM_CLI_GITHUB_REPO` | `ROCm/rocm-cli` | The GitHub repository the installer reads releases from, for example a fork. |
 | `XDG_CONFIG_HOME` | `~/.config` | Read by `install.sh`: when it is an absolute path, fish's configuration folder is `$XDG_CONFIG_HOME/fish`. |
 | `GH_TOKEN` | not set | Not read by the installers themselves. A `pr-<number>` channel downloads a CI artifact through the GitHub CLI, which uses `GH_TOKEN` when it is set. The GitHub CLI can instead be signed in with `gh auth login`. |
@@ -208,10 +221,10 @@ A blank value for one of the eight means its default applies.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `ROCM_CLI_AMDGPU_DRIVER_VERSION` | `latest` | The amdgpu driver release that the bare-metal Linux plan of `rocm install driver` uses. A blank value counts as unset. Only letters, digits and `.`, `_` and `-` are accepted; any other value makes the plan unsupported. |
+| `ROCM_CLI_AMDGPU_DRIVER_VERSION` | `latest` | The amdgpu driver release that the bare-metal Linux plan of `rocm install driver` uses. An empty value counts as unset, but a value of only spaces does not and makes the plan unsupported. Only letters, digits and `.`, `_` and `-` are accepted; any other value makes the plan unsupported. |
 | `ROCM_CLI_AMDGPU_VERSION`, `ROCM_CLI_AMDGPU_PACKAGE_RELEASE` | not set | No longer read. While either is set to a value that is not empty, the driver plan is refused, so an old pin is not silently replaced by `latest`. Unset them and use `ROCM_CLI_AMDGPU_DRIVER_VERSION`. |
-| `ROCM_CLI_ROCDXG_VERSION` | `1.2.2` | The ROCDXG release that the WSL2 plan of `rocm install driver` installs. Only letters, digits and `.`, `+`, `-` and `~` are accepted; any other value refuses the plan. |
-| `ROCM_CLI_ROCDXG_SHA256` | the digest pinned for that release | The SHA-256 digest, as 64 hexadecimal characters, that the downloaded ROCDXG package must match. It wins over the pinned digest and lets you install a release newer than the pinned list. A value in any other form refuses the plan. |
+| `ROCM_CLI_ROCDXG_VERSION` | `1.2.2` | The ROCDXG release that the WSL2 plan of `rocm install driver` installs. An empty value counts as unset. The value must start with a letter or digit and may otherwise hold only letters, digits and `.`, `+`, `-` and `~`; any other value refuses the plan. |
+| `ROCM_CLI_ROCDXG_SHA256` | the digest pinned for that release | The SHA-256 digest, as 64 hexadecimal characters, that the downloaded ROCDXG package must match. It wins over the pinned digest and lets you install a release newer than the pinned list. A blank value is ignored, and capital letters are accepted. A value in any other form refuses the plan. |
 | `ROCM_CLI_ROCDXG_ALLOW_UNVERIFIED` | off | With an affirmative value, a ROCDXG release with no known digest is installed without verifying it. The package is installed as root, so use this only when you accept that. |
 
 ## Set by ROCm CLI
