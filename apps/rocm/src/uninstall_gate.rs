@@ -169,8 +169,10 @@ impl StopFailureRemedy {
 /// The processes a stop of `record` would signal, each paired with the start
 /// time recorded for it, de-duplicated on pid and preferring a known token.
 ///
-/// Shared by the stop itself and by this gate's pre-check, so the two cannot
-/// disagree about which pid still needs a start time.
+/// Used by [`unprovable_live_pids`] to check which recorded pids still need a
+/// start time before stopping. Mirrors the supervisor/engine pid collection in
+/// `rocm_core::terminate_recorded_service_pids` (excluding `0` and the current
+/// process pid).
 pub(crate) fn recorded_pid_identities(record: &ManagedServiceRecord) -> Vec<(u32, Option<u64>)> {
     let mut entries: Vec<(u32, Option<u64>)> = Vec::new();
     for (pid, ticks) in [
