@@ -84,10 +84,43 @@ pub(crate) enum ProbeRun {
         status: String,
         output: String,
     },
-    /// It was still running at the timeout and was stopped.
-    TimedOut { output: String },
-    /// It could not be started, or could not be watched once started.
+    /// It was still running after `after` and was stopped.
+    TimedOut { output: String, after: Duration },
+    /// It could not be started: the binary is not there, is not executable, or
+    /// is not a program this machine can run. That is the backend's problem
+    /// like any other way of not running.
     Unstartable(String),
+    /// The probe could not be carried out -- not because of the backend, but
+    /// because something this function needs did not work: nowhere to capture
+    /// output, a capture that could not be shared with the child, a child that
+    /// could not be asked how it was doing. A full or read-only `TMPDIR` is the
+    /// case to picture. Nothing was learned about the backend either way, so
+    /// this is kept apart from every variant above, which are all observations
+    /// of it (see [`check_unavailable_message`]).
+    CheckUnavailable(String),
+}
+
+/// Marks a failure as the probe's own rather than the backend's, so a caller
+/// recording the outcome does not write down a backend as unusable on the
+/// strength of a temporary file that could not be made.
+///
+/// Carried as the cause of the error rather than as its text, in the shape
+/// [`crate::router_serve::is_router_load_failure`] uses for the same job.
+#[derive(Debug)]
+pub(crate) struct BackendCheckUnavailable;
+
+impl std::fmt::Display for BackendCheckUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the backend test run could not be carried out")
+    }
+}
+
+impl std::error::Error for BackendCheckUnavailable {}
+
+/// Whether `error` is a failure of the test run itself rather than of the
+/// backend it was testing.
+pub(crate) fn is_check_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<BackendCheckUnavailable>().is_some()
 }
 
 /// What a completed test run found.
@@ -110,7 +143,17 @@ impl BackendTestRun {
 
 /// Whether the opt-out is present in the environment, whatever it is set to.
 fn backend_test_run_disabled() -> bool {
-    std::env::var_os(BACKEND_TEST_RUN_DISABLED_ENV).is_some()
+    opt_out_is_set(std::env::var_os(BACKEND_TEST_RUN_DISABLED_ENV).as_deref())
+}
+
+/// Whether `value`, as the environment holds it, turns the test run off.
+///
+/// Split from the read so a test runs the rule without planting a variable in
+/// the process: this one is read by production code that several other tests
+/// drive, so a test that set it for the length of a call would fail whichever
+/// of those happened to run beside it.
+const fn opt_out_is_set(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some()
 }
 
 /// Run `binary` briefly and report whether the `backend_name` backend can be
@@ -139,7 +182,19 @@ pub(crate) fn verify_backend_runs_with(
     binary: &Path,
     run: &mut dyn FnMut(&[&str]) -> ProbeRun,
 ) -> Result<BackendTestRun> {
-    if backend_test_run_disabled() {
+    verify_backend_runs_unless_disabled(backend_test_run_disabled(), backend_name, binary, run)
+}
+
+/// [`verify_backend_runs_with`] with the opt-out's answer supplied, so the
+/// branch that turns the whole check off is a test rather than a thing only a
+/// planted environment variable reaches (see [`opt_out_is_set`]).
+fn verify_backend_runs_unless_disabled(
+    disabled: bool,
+    backend_name: &str,
+    binary: &Path,
+    run: &mut dyn FnMut(&[&str]) -> ProbeRun,
+) -> Result<BackendTestRun> {
+    if disabled {
         eprintln!(
             "Skipping the Lemonade {backend_name} backend test run: \
              {BACKEND_TEST_RUN_DISABLED_ENV} is set."
@@ -150,22 +205,18 @@ pub(crate) fn verify_backend_runs_with(
         });
     }
     let version = run(VERSION_ARGS);
-    if let Some(failure) = unusable_reason(&version) {
-        bail!(wont_run_message(
-            backend_name,
-            binary,
-            VERSION_ARGS,
-            &failure
-        ));
-    }
+    refuse_if_unusable(backend_name, binary, VERSION_ARGS, &version)?;
     let listing = run(DEVICE_ARGS);
+    refuse_if_unusable(backend_name, binary, DEVICE_ARGS, &listing)?;
     let ProbeRun::Ok(listing) = listing else {
-        let failure = unusable_reason(&listing).unwrap_or_else(|| "it did not answer".to_owned());
+        // `refuse_if_unusable` returns for every variant but `Ok`, so this is
+        // unreachable; it is written as a refusal rather than an `unwrap` so a
+        // variant added later fails the serve rather than panicking it.
         bail!(wont_run_message(
             backend_name,
             binary,
             DEVICE_ARGS,
-            &failure
+            "it did not answer"
         ));
     };
     let devices = parse_listed_gpu_devices(&listing);
@@ -183,24 +234,37 @@ pub(crate) fn verify_backend_runs_with(
     })
 }
 
-/// Why `run` means the backend cannot be served with, or `None` when it ran.
+/// Stop the caller when `run` says the backend cannot be served with, naming
+/// whichever failure it is.
 ///
-/// Every non-success is one reason in the user's terms: the program did not
-/// run. What separates them is only the detail line, which is why they share a
-/// fix id.
-fn unusable_reason(run: &ProbeRun) -> Option<String> {
-    match run {
-        ProbeRun::Ok(_) => None,
+/// Two kinds of refusal come out of here, and they are not the same claim. A
+/// backend that failed, hung or would not start did not run, and every one of
+/// those is the crash entry's business, which is why they share its fix id and
+/// its wording. A probe that could not be carried out says nothing about the
+/// backend at all, and gets a message that says so and no fix id.
+fn refuse_if_unusable(
+    backend_name: &str,
+    binary: &Path,
+    args: &[&str],
+    run: &ProbeRun,
+) -> Result<()> {
+    let failure = match run {
+        ProbeRun::Ok(_) => return Ok(()),
         ProbeRun::Failed { status, output } => {
-            Some(format!("it ended with {status}{}", quoted_output(output)))
+            format!("it ended with {status}{}", quoted_output(output))
         }
-        ProbeRun::TimedOut { output } => Some(format!(
+        ProbeRun::TimedOut { output, after } => format!(
             "it did not answer within {} seconds and was stopped{}",
-            PROBE_TIMEOUT.as_secs(),
+            after.as_secs(),
             quoted_output(output)
-        )),
-        ProbeRun::Unstartable(error) => Some(format!("it could not be started: {error}")),
-    }
+        ),
+        ProbeRun::Unstartable(error) => format!("it could not be started: {error}"),
+        ProbeRun::CheckUnavailable(error) => {
+            return Err(anyhow::Error::new(BackendCheckUnavailable)
+                .context(check_unavailable_message(backend_name, binary, args, error)));
+        }
+    };
+    bail!(wont_run_message(backend_name, binary, args, &failure))
 }
 
 /// The failure for a backend that would not run. It names the backend, the
@@ -216,6 +280,31 @@ fn wont_run_message(backend_name: &str, binary: &Path, args: &[&str], failure: &
         binary.display(),
         args.join(" "),
         rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID
+    )
+}
+
+/// The refusal for a test run that could not be carried out.
+///
+/// No fix id, and no claim that the backend will not run: it was never run.
+/// The crash entry's remedies -- reinstall the backend, update the Visual C++
+/// runtime -- answer a question this failure never got to ask, and a `TMPDIR`
+/// that is full or read-only is not repaired by either. So this names the
+/// condition, says plainly that nothing was learned about the backend, and
+/// offers the opt-out for a host where the check cannot be made to work.
+fn check_unavailable_message(
+    backend_name: &str,
+    binary: &Path,
+    args: &[&str],
+    failure: &str,
+) -> String {
+    format!(
+        "Lemonade's {backend_name} llama.cpp backend could not be test-run: {failure} (running \
+         `{} {}`)\nThis is the check failing, not the backend: nothing was learned about whether \
+         the backend works. Clear the condition above and try again, or set {} to serve without \
+         the check.",
+        binary.display(),
+        args.join(" "),
+        BACKEND_TEST_RUN_DISABLED_ENV
     )
 }
 
@@ -307,12 +396,33 @@ pub(crate) fn parse_listed_gpu_devices(output: &str) -> Vec<String> {
 /// forever -- which would turn the timeout this function exists for into the
 /// hang it is meant to catch.
 fn run_probe(binary: &Path, args: &[&str], env_vars: &[(&'static str, OsString)]) -> ProbeRun {
+    run_probe_within(binary, args, env_vars, PROBE_TIMEOUT)
+}
+
+/// [`run_probe`] with the deadline supplied by the caller, so a test drives the
+/// timeout in milliseconds rather than waiting out [`PROBE_TIMEOUT`].
+///
+/// Production has exactly one caller and it passes [`PROBE_TIMEOUT`]; the
+/// parameter exists because the alternative is a branch that only a real
+/// hanging backend reaches, and so one no lane ever runs.
+fn run_probe_within(
+    binary: &Path,
+    args: &[&str],
+    env_vars: &[(&'static str, OsString)],
+    timeout: Duration,
+) -> ProbeRun {
     let sink = match tempfile::tempfile() {
         Ok(file) => file,
-        Err(error) => return ProbeRun::Unstartable(format!("no place to capture output: {error}")),
+        Err(error) => {
+            return ProbeRun::CheckUnavailable(format!(
+                "there was nowhere to capture its output: {error}"
+            ));
+        }
     };
     let (Ok(out), Ok(err)) = (sink.try_clone(), sink.try_clone()) else {
-        return ProbeRun::Unstartable("the output capture could not be shared".to_owned());
+        return ProbeRun::CheckUnavailable(
+            "the output capture could not be shared with it".to_owned(),
+        );
     };
     let mut command = ProcessCommand::new(binary);
     command
@@ -326,7 +436,7 @@ fn run_probe(binary: &Path, args: &[&str], env_vars: &[(&'static str, OsString)]
         Ok(child) => child,
         Err(error) => return ProbeRun::Unstartable(error.to_string()),
     };
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -341,13 +451,13 @@ fn run_probe(binary: &Path, args: &[&str], env_vars: &[(&'static str, OsString)]
                 };
             }
             Ok(None) => {}
-            // The child is running and cannot be asked about. Stop it like any
-            // other probe that will not answer, rather than reporting an exit
-            // that was never observed.
+            // The child started and cannot be asked about. Stop it, since
+            // nothing else will, and report the watching as the thing that
+            // failed: an exit was never observed, and neither was a hang.
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return ProbeRun::Unstartable(format!("it could not be watched: {error}"));
+                return ProbeRun::CheckUnavailable(format!("it could not be watched: {error}"));
             }
         }
         if Instant::now() >= deadline {
@@ -355,6 +465,7 @@ fn run_probe(binary: &Path, args: &[&str], env_vars: &[(&'static str, OsString)]
             let _ = child.wait();
             return ProbeRun::TimedOut {
                 output: captured_output(&sink),
+                after: timeout,
             };
         }
         std::thread::sleep(PROBE_POLL_INTERVAL);
@@ -507,6 +618,7 @@ note: something: else
     fn a_backend_that_hangs_is_stopped_and_reported_rather_than_waited_out() {
         let error = verify_backend_runs_with("rocm", &binary(), &mut |_| ProbeRun::TimedOut {
             output: String::new(),
+            after: PROBE_TIMEOUT,
         })
         .expect_err("a backend that never answers must not be accepted");
         let rendered = format!("{error:#}");
@@ -644,5 +756,180 @@ note: something: else
     fn a_binary_that_is_not_there_is_unstartable_rather_than_a_panic() {
         let run = run_probe(Path::new("/nonexistent/llama-server"), &["--version"], &[]);
         assert!(matches!(run, ProbeRun::Unstartable(_)), "{run:?}");
+    }
+
+    /// The timeout, against a real child that never ends. This is the branch
+    /// the whole capture-to-a-file arrangement exists for -- a backend that
+    /// hangs instead of crashing -- and until this ran, deleting it broke
+    /// nothing: every other test of a hang handed the decision a `TimedOut`
+    /// that no `run_probe` had produced.
+    ///
+    /// The child has to be killed, not merely abandoned: a `kill` that did not
+    /// land would leave the following `wait` blocking on a `sleep 30`, so the
+    /// elapsed time is the assertion that it died.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_child_that_never_ends_is_stopped_at_the_deadline_and_reported() {
+        let started = Instant::now();
+        let run = run_probe_within(
+            Path::new("/bin/sh"),
+            &["-c", "echo still here; sleep 30"],
+            &[],
+            Duration::from_millis(300),
+        );
+        let elapsed = started.elapsed();
+
+        match &run {
+            ProbeRun::TimedOut { output, after } => {
+                assert_eq!(*after, Duration::from_millis(300));
+                assert!(
+                    output.contains("still here"),
+                    "what it printed before it hung is part of the finding: {output}"
+                );
+            }
+            other => panic!("expected a timed-out run, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the probe did not stop and reap the child it timed out on: took {elapsed:?}"
+        );
+    }
+
+    /// And the timeout a user is told about is the one that actually elapsed,
+    /// rather than a constant the message names regardless.
+    #[cfg(unix)]
+    #[test]
+    fn the_hang_the_user_is_told_about_is_the_one_that_was_waited_out() {
+        let error = verify_backend_runs_with("vulkan", &binary(), &mut |_| {
+            run_probe_within(
+                Path::new("/bin/sh"),
+                &["-c", "sleep 30"],
+                &[],
+                Duration::from_secs(1),
+            )
+        })
+        .expect_err("a backend that never answers must not be accepted");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("did not answer within 1 seconds"),
+            "{rendered}"
+        );
+    }
+
+    /// The probe's own failures are not the backend's. A `TMPDIR` that is full
+    /// or read-only stops the check before the backend is ever started, and
+    /// reporting that as "this backend will not run" sends the user to
+    /// reinstall a backend that was never asked a question -- with a fix whose
+    /// remedies (fetch the backend again, update the Visual C++ runtime) cannot
+    /// touch the condition that actually stopped it.
+    #[test]
+    fn a_check_that_could_not_be_carried_out_does_not_call_the_backend_broken() {
+        let error = verify_backend_runs_with("vulkan", &binary(), &mut |_| {
+            ProbeRun::CheckUnavailable(
+                "there was nowhere to capture its output: No space left on device (os error 28)"
+                    .to_owned(),
+            )
+        })
+        .expect_err("a check that could not run cannot clear the backend either");
+        let rendered = format!("{error:#}");
+
+        assert!(
+            is_check_unavailable(&error),
+            "the caller has to be able to tell this from a broken backend: {rendered}"
+        );
+        assert!(rendered.contains("could not be test-run"), "{rendered}");
+        assert!(rendered.contains("No space left on device"), "{rendered}");
+        assert!(
+            rendered.contains(BACKEND_TEST_RUN_DISABLED_ENV),
+            "a check that cannot be made to work needs its way out named: {rendered}"
+        );
+        assert!(
+            !rendered.contains("will not run"),
+            "the backend was never run, so nothing may claim it will not: {rendered}"
+        );
+        assert!(
+            !rendered.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "the crashing-backend entry cannot explain a failure of the check: {rendered}"
+        );
+    }
+
+    /// A backend that *was* run and failed still is the crash entry's business,
+    /// so the distinction above is a distinction and not a blanket removal.
+    #[test]
+    fn a_backend_that_was_run_and_failed_still_carries_the_fix_id() {
+        let error = verify_backend_runs_with("vulkan", &binary(), &mut |_| {
+            ProbeRun::Unstartable("Exec format error (os error 8)".to_owned())
+        })
+        .expect_err("a backend that cannot be started is refused");
+        assert!(!is_check_unavailable(&error));
+        assert!(
+            format!("{error:#}").contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "{error:#}"
+        );
+    }
+
+    /// Presence is the signal, as it is for the two sibling opt-outs this one
+    /// is documented as matching. `VAR=` is the spelling that told them apart
+    /// while this one asked for a non-empty value: it disabled the siblings and
+    /// not this.
+    #[test]
+    fn the_opt_out_is_presence_only_like_its_siblings() {
+        use std::ffi::OsStr;
+        assert!(!opt_out_is_set(None), "unset leaves the check on");
+        assert!(
+            opt_out_is_set(Some(OsStr::new(""))),
+            "an empty value is still the variable being set"
+        );
+        assert!(opt_out_is_set(Some(OsStr::new("1"))));
+        assert!(
+            opt_out_is_set(Some(OsStr::new("0"))),
+            "the value is not read, so `0` does not mean `on`"
+        );
+    }
+
+    /// The opt-out's outcome. Nothing exercised `skipped` before this, so the
+    /// branch that turns the whole check off -- and the `BackendTestRun` that
+    /// records a verification as not having happened -- could have been deleted
+    /// or inverted without a test noticing.
+    ///
+    /// The stand-in crashes, so a backend that was run could not produce this
+    /// result: the only way to `Ok` here is not to have run it.
+    #[test]
+    fn the_opt_out_turns_the_check_off_rather_than_passing_it() {
+        let mut runs = 0;
+        let run = verify_backend_runs_unless_disabled(true, "vulkan", &binary(), &mut |_| {
+            runs += 1;
+            ProbeRun::Failed {
+                status: "exit code 134 (0x00000086)".to_owned(),
+                output: String::new(),
+            }
+        })
+        .expect("the opt-out must not fail the serve");
+
+        assert_eq!(runs, 0, "the backend was run despite the opt-out");
+        assert!(run.skipped);
+        assert_eq!(
+            run.status(),
+            "skipped",
+            "a run that did not happen must not be recorded as one that passed"
+        );
+        assert!(
+            run.devices.is_empty(),
+            "nothing enumerated any device, so none may be claimed"
+        );
+    }
+
+    /// And the same backend, with the opt-out off, is refused -- so the seam
+    /// above is the opt-out and not a second way of passing.
+    #[test]
+    fn without_the_opt_out_the_same_backend_is_refused() {
+        let error = verify_backend_runs_unless_disabled(false, "vulkan", &binary(), &mut |_| {
+            ProbeRun::Failed {
+                status: "exit code 134 (0x00000086)".to_owned(),
+                output: String::new(),
+            }
+        })
+        .expect_err("with the check on, a crashing backend cannot serve");
+        assert!(format!("{error:#}").contains("will not run"), "{error:#}");
     }
 }

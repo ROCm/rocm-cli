@@ -809,6 +809,10 @@ fn serve_with_context(request: &ServeHttpRequest, context: ServeContext) -> Resu
 /// - `unusable` — it would not run, or it saw no GPU. The serve stops here, and
 ///   this is the state a reader finds beside the `failed` status, with the
 ///   reason in `backend_test_run.detail`.
+/// - `uncheckable` — the test run itself could not be carried out (a full
+///   `TMPDIR` being the case to picture), so nothing is known about the backend
+///   one way or the other. Not `unusable`: that would record a backend as
+///   broken on the strength of a temporary file that could not be made.
 ///
 /// A state write that fails does not stop a serve that is otherwise fine: the
 /// record is for a reader after the fact, and the engine has already said the
@@ -835,7 +839,22 @@ pub(crate) fn record_backend_test_run(
     };
     let env_vars = crate::process::lemonade_process_environment_vars(process_env, parent)?;
     let outcome = crate::backend_probe::verify_backend_runs(&backend, &binary, &env_vars);
-    let patch = match &outcome {
+    let patch = backend_test_run_patch(&backend, &binary, &outcome);
+    let _ = crate::state::merge_json_state(&request.state_path, &patch);
+    outcome.map(|_| ())
+}
+
+/// The state [`record_backend_test_run`] writes for `outcome`.
+///
+/// Apart from the probe so that each of the four states it can write is a test
+/// rather than a host nobody has: `skipped` needs the opt-out set in the
+/// process, and `uncheckable` needs a `TMPDIR` that cannot hold a file.
+fn backend_test_run_patch(
+    backend: &str,
+    binary: &Path,
+    outcome: &Result<crate::backend_probe::BackendTestRun>,
+) -> serde_json::Value {
+    match outcome {
         Ok(run) => json!({
             "backend_state": if run.skipped { "skipped" } else { "verified" },
             "backend_requested": backend,
@@ -845,18 +864,27 @@ pub(crate) fn record_backend_test_run(
                 "devices": run.devices,
             },
         }),
-        Err(error) => json!({
-            "backend_state": "unusable",
-            "backend_requested": backend,
-            "backend_test_run": {
-                "status": "unusable",
-                "binary": binary,
-                "detail": format!("{error:#}"),
-            },
-        }),
-    };
-    let _ = crate::state::merge_json_state(&request.state_path, &patch);
-    outcome.map(|_| ())
+        Err(error) => {
+            // A check that could not be carried out says nothing about the
+            // backend, so it must not be written down as one that was found
+            // broken: a reader (and `rocm serve`'s own failure advice) would
+            // otherwise go looking at a backend that was never run.
+            let state = if crate::backend_probe::is_check_unavailable(error) {
+                "uncheckable"
+            } else {
+                "unusable"
+            };
+            json!({
+                "backend_state": state,
+                "backend_requested": backend,
+                "backend_test_run": {
+                    "status": state,
+                    "binary": binary,
+                    "detail": format!("{error:#}"),
+                },
+            })
+        }
+    }
 }
 
 /// Route a router serve's outcome. The router already stopped its server and,
@@ -1525,6 +1553,55 @@ mod tests {
             json!(["Vulkan0"]),
             "the devices the backend listed are what make `verified` mean anything: {state}"
         );
+    }
+
+    /// Each of the four things the test run can have found reaches the service
+    /// state as a different word, because a reader has to be able to tell them
+    /// apart: a backend that passed, one nobody checked, one that was checked
+    /// and found broken, and one where the check itself could not be carried
+    /// out. `skipped` read as `verified` would claim a verification that never
+    /// happened; `uncheckable` read as `unusable` would blame a backend for a
+    /// `TMPDIR` that was full.
+    #[test]
+    fn what_the_test_run_found_reaches_the_state_as_four_distinguishable_words() {
+        let binary = Path::new("/opt/lemonade/bin/llamacpp/vulkan/llama-server");
+        let patch = |outcome| backend_test_run_patch("vulkan", binary, &outcome);
+
+        let verified = patch(Ok(crate::backend_probe::BackendTestRun {
+            devices: vec!["Vulkan0".to_owned()],
+            skipped: false,
+        }));
+        assert_eq!(verified["backend_state"], "verified");
+        assert_eq!(verified["backend_test_run"]["devices"], json!(["Vulkan0"]));
+
+        let skipped = patch(Ok(crate::backend_probe::BackendTestRun {
+            devices: Vec::new(),
+            skipped: true,
+        }));
+        assert_eq!(skipped["backend_state"], "skipped", "{skipped}");
+        assert_eq!(skipped["backend_test_run"]["status"], "skipped");
+        assert_eq!(skipped["backend_test_run"]["devices"], json!([]));
+
+        let unusable = patch(Err(anyhow::anyhow!("it ended with exit code 134")));
+        assert_eq!(unusable["backend_state"], "unusable", "{unusable}");
+        assert!(
+            unusable["backend_test_run"]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("exit code 134")),
+            "{unusable}"
+        );
+
+        let uncheckable = patch(crate::backend_probe::verify_backend_runs_with(
+            "vulkan",
+            binary,
+            &mut |_| {
+                crate::backend_probe::ProbeRun::CheckUnavailable(
+                    "No space left on device".to_owned(),
+                )
+            },
+        ));
+        assert_eq!(uncheckable["backend_state"], "uncheckable", "{uncheckable}");
+        assert_eq!(uncheckable["backend_test_run"]["status"], "uncheckable");
     }
 
     /// The serve path runs the backend once a route has been chosen and before
