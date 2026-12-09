@@ -30,12 +30,13 @@ unnoticed.
 ## The three-stage validation ladder
 
 Three self-hosted GPU gates run at different points in a change's life. None
-are required-status checks (see "Blocking vs. non-blocking" below); what
+of the lane jobs is a required-status check, though two Strix Halo lanes have
+a settle job that can be (see "Blocking vs. non-blocking" below); what
 differs is when each runs and what hardware it covers.
 
 | Rung | Workflow | Trigger | Lanes | Blocks a merge/tag? |
 |---|---|---|---|---|
-| Per-PR smoke gate | `e2e-selfhosted.yml` | `push`/`pull_request`/`merge_group` (see "Triggers") | The gfx942 queue lane `e2e-gpu-queue` (pull requests, pushes and dispatches; not `merge_group`) and the self-hosted jobs in the Platforms table below, except `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` (see below) | No — absent from the required-status-check list |
+| Per-PR smoke gate | `e2e-selfhosted.yml` | `push`/`pull_request`/`merge_group` (see "Triggers") | The gfx942 queue lane `e2e-gpu-queue` (pull requests, pushes and dispatches; not `merge_group`) and the self-hosted jobs in the Platforms table below, except `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` (see below) | Not the lane jobs, which are absent from the required-status-check list; the WSL2 and Strix Halo Windows lanes through their settle jobs, if the repository requires them (see "Blocking vs. non-blocking") |
 | Nightly coverage gate | `nightly.yml` | `schedule` (06:00 UTC daily) + `workflow_dispatch` | Strix Halo Ubuntu (`e2e-gpu-nightly-strix`), Windows (`e2e-gpu-nightly-strix-windows`) and WSL2 (`e2e-wsl-nightly`), each run against both the `release` and `nightly` package channel (`strategy.matrix.channel: [release, nightly]`, ROCMAI-429) | No — not part of any PR or push-to-main event |
 | Release-candidate regression gate | `e2e-selfhosted.yml` | `push` to a `release/**` branch (ROCMAI-120/EAI-8761), ahead of cutting the `v*` tag `release.yml` publishes from | The full matrix: the gfx942 queue lane (one `current` leg) and every platform in the table below, including `e2e-gpu-strix-ubuntu`, which skips `pull_request` and `merge_group` but runs on a `release/**` push | No — same non-required status as the per-PR gate; a hardware signal for whoever cuts the tag, not an automated block |
 
@@ -714,8 +715,10 @@ from `main`, so a `skip_build` dispatch from `main` still updates the wiki.
 A lane added to `nightly.yml` must be added to the `LANES` list of
 `e2e-lanes-settled`;
 `nightly_report_reads_lanes_through_the_queue_deadline_job` fails until it is,
-and also fails if a job waits on a lane directly. The per-PR workflow does not
-use the settle script: its lanes stay in the report's `needs`.
+and also fails if a job waits on a lane directly. The per-PR workflow uses
+the same settle script only for one job per Strix Halo lane that runs on a
+pull request (`e2e-wsl-settled`, `e2e-windows-strix-settled`, see "Blocking vs.
+non-blocking"); the report still lists those lanes in its own `needs`.
 
 ## The shared pre-warmed runtime
 
@@ -885,8 +888,9 @@ Two failures of the pre-warm's installs are not the lane's failure:
 The self-hosted jobs — `e2e-gpu-strix-ubuntu`,
 `e2e-gpu-strix-windows`, and `e2e-wsl` — all run with
 check names that are absent from branch protection's required-status-check
-list (see below), so a hardware failure never gates a PR merge no matter how
-it reports. They run with `continue-on-error: false`, so a real
+list (see below), so a hardware failure in a lane never gates a PR merge no
+matter how it reports (a repository that requires a Strix settle job gates on
+that job instead, see below). They run with `continue-on-error: false`, so a real
 regression shows red instead of always green. Their results also surface in
 the self-hosted consolidated report for visibility. A lane that ran but uploaded
 no report (it died before writing its results) fails the consolidated report
@@ -894,6 +898,36 @@ job, naming the lane, rather than silently dropping out of the grid (the gfx942
 queue lane is decided by `gfx942-gate.sh`, see above); on a
 `continue-on-error: true` lane that is the only red signal for such a failure.
 The nightly report job applies the same check to every nightly lane.
+
+**Requiring a Strix Halo lane.** `e2e-wsl` and `e2e-gpu-strix-windows` cannot
+themselves be required: each is skipped on a change that does not touch
+`serve`, and a skipped matrix job reports under the unresolved name
+`E2E tests (…, ${{ matrix.sdk_version }})`, so a required context named after the
+`current` leg would stay pending on that pull request. `e2e-wsl-settled`
+(`E2E WSL2 lane settled`) and `e2e-windows-strix-settled`
+(`E2E Strix Halo Windows lane settled`) are the contexts to require instead.
+Each runs on a GitHub-hosted runner under a fixed name, waits for its lane with
+[settle-e2e-lanes.sh](../.github/scripts/settle-e2e-lanes.sh) (which reports a
+lane that no runner took within the queue deadline, 120 minutes, as abandoned,
+rather than waiting a day for it), and
+[strix-lane-gate.sh](../.github/scripts/strix-lane-gate.sh) then decides: a lane
+that was due (`serve`) must have succeeded, so a failed, cancelled or
+never-started lane fails the check, while a change that does not touch `serve`
+passes. The two lanes share one runner pool, so a leg can wait behind the other
+lane and other pull requests' runs. A pool that is offline therefore turns the
+settle job red after the deadline, which blocks the merge only where the
+repository requires it, and nothing else changes: the lanes' own checks stay
+non-required. The settle check is bounded, the lane is not: an abandoned leg is
+not cancelled, so it can stay queued, and `e2e-report` (which lists the lane in
+its `needs`) with it, until a runner takes it. The settle jobs also run on
+`push` and `merge_group`, where `changes` forces `serve` to true, so a required
+settle job makes a merge-queue entry wait for its lane (up to the queue deadline
+plus the lane's own timeout). Whether either settle job is required is a
+repository setting, not set in this repository, and the queue's own check
+timeout should be read before requiring one; the check names are in
+`e2e-selfhosted.yml`. Only the
+`current` leg is read, because the `n-1` and `n-2` legs exist only on a
+`release/**` push.
 
 A lane the harness failed after its run (no scenario executed, or no GPU
 scenario, `@requires-gpu` or `@requires-multi-gpu`, on an `E2E_EXPECT_GPU=1`
@@ -921,7 +955,8 @@ consolidated report, are in the required list anymore (`ci.yml`'s own mock
 `E2E tests` / `E2E consolidated report` are the required checks — similarly
 prefixed but distinct from the self-hosted names above, so no name string
 actually collides). An offline or unclaimed self-hosted runner can no longer
-block a merge.
+block a merge through those names; it can through a settle job the repository
+requires (see "Requiring a Strix Halo lane" above).
 
 **Hosted Ubuntu images.** `build-and-test`, `test`, `e2e` and `remote-ssh`
 each run on both `ubuntu-24.04` and `ubuntu-26.04`. The 24.04 legs keep the
