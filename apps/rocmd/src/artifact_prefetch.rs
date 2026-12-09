@@ -389,16 +389,10 @@ fn artifact_bytes_path_for_marker(marker_path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::test_support::temp_app_paths;
-    use sha2::Digest;
+    use rocm_core::crypto::sha256_hex;
     use std::fs;
     use std::io::{Read, Write};
     use std::thread;
-
-    /// Hex digest of a buffer. Production hashing happens incrementally inside the
-    /// streaming download; this exists only so tests can state an expected digest.
-    fn sha256_hex(bytes: &[u8]) -> String {
-        format!("{:x}", sha2::Sha256::digest(bytes))
-    }
 
     fn serve_one_http_response(bytes: Vec<u8>) -> Result<String> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
