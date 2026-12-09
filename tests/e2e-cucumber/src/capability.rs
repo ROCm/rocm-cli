@@ -211,6 +211,10 @@ impl HostCapability {
     /// ([`Self::engine_not_applicable`]), where a real serve can only fail on
     /// the missing engine. Scenarios that assert on real generation are
     /// `@requires-gpu` and skipped there by `expectation::resolve`.
+    ///
+    /// Only the `engine_not_applicable` clause is temporary: it goes with the
+    /// pre-warm marker (`engine_is_not_applicable` in xtask/src/e2e_prewarm.rs).
+    /// The `!has_amd_gpu` clause stays, so do not delete the function with it.
     pub const fn backs_background_model_with_mock(&self) -> bool {
         !self.has_amd_gpu || self.engine_not_applicable.is_some()
     }

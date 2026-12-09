@@ -227,7 +227,7 @@ Scenarios carry stable-id and capability tags:
 | `@requires-gfx-target` | Needs a detected chip name but not the GPU itself (e.g. a resolver dry-run). Resolves to **skip** where the probe found no gfx target; unlike `@requires-gpu` it can run on a WSL host whose GPU passthrough is not ready. |
 | `@requires-dir-permissions` | Premise is a directory that refuses new files once its write bits are cleared. Resolves to **skip** for a user those bits do not bind: root, which is what the self-hosted WSL2 guest runs the suite as. The capability probe's `dir_permissions_bind` clears the write bits on a directory under the temp root and tries to create a file in it. `@requires-os:linux` cannot express this: root on Linux is still `linux`, and the scenario would pass without testing anything. Always **skip** on Windows, which has no such bits. |
 | `@requires-case-sensitive-fs` | Premise is two files whose names differ only in letter case. Resolves to **skip** where the scenarios' temp root folds case. The capability probe's `case_sensitive_fs` writes two such names in its own temp dir, which follows `$TMPDIR` like every scenario's isolated root, and checks they stayed two files. `@requires-os:linux` cannot express this: `$TMPDIR` on Linux, WSL2 included, can sit on a casefolded directory or a mounted Windows drive. |
-| `@requires-engine:<vllm\|lemonade>` | Pins the serve engine. Resolves to skip where that engine can't start (e.g. vLLM on a lemonade-only Strix host). |
+| `@requires-engine:<vllm\|lemonade\|aim>` | Names the engine the scenario needs on the host, which its steps may serve with, install or align; the tag does not make them use it. A `@requires-gpu` scenario resolves to **skip** where that engine can't start (`engine_available` in [capability.rs](src/capability.rs)), e.g. vLLM on a lemonade-only Strix host. |
 | `@requires-os:<linux\|windows>` | Premise is OS-specific; skip on other OSes. |
 | `@requires-oom-fault-injection` | Needs the `rocm` binary under test to carry the test-only `e2e-oom-fault-injection` hook, which fabricates a managed launch so `rocm serve`'s summary can be verified without a GPU: one that runs out of GPU memory (the OOM guidance), or, in its `ready` mode, one that becomes ready and then fails its smoke test, or one that dies on a vLLM compiled extension that failed to load, or whose engine core died on a GPU fault - and whatever modes are added next (`e2e_simulate_oom_launch` in [readiness.rs](../../apps/rocm/src/service_launch/readiness.rs) is the list). On Linux the same feature also carries a stand-in engine (`ROCM_E2E_SIMULATE_STARTUP_EXIT=1`) that logs a line and exits during startup, so the interactive startup wait's failure path runs for real; with `ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` its log ends in a GPU fault and the engine core giving up, so a `--wait` whose server died of one runs for real (`serve-73`). Unlike every other capability this one **cannot be probed** — no product command exposes it — so `xtask e2e` reports it via `ROCM_E2E_OOM_FAULT_INJECTION=1`, set only when xtask compiled the binary itself with the feature. A prebuilt `ROCM_CLI_BINARY` (the self-hosted lanes' shipping release build) has the hook compiled out, so these scenarios resolve to **skip** there and run on the mock lane. A `-n` or `name_filter` selection bypasses that skip, so never select one of them by name against a prebuilt binary: it fails for the wrong reason instead of being skipped. `cargo xtask e2e -- -n "serve-41"` without `ROCM_CLI_BINARY` is safe, because xtask then builds the binary with the hook. `-n` matches the scenario name (`serve-41 - ...`), not its `@id:`. |
 | `@serve-timeout:<secs>` | Lengthen the serve-readiness wait for a genuinely slow serve (e.g. a large model). A matching xfail row's `serve_timeout_secs` overrides it, even with a shorter value, which also lowers the CLI's own readiness caps. |
@@ -261,8 +261,8 @@ the service log tail plus the device's free-VRAM state, which is where the
 engine's own reason for the stall is recorded.
 
 The jobs in the table below run `cargo xtask e2e` over the whole suite. A
-self-hosted dispatch can narrow that with `name_filter`; "Triggers" in
-[ci-hardware-testing.md](../../docs/ci-hardware-testing.md#triggers) covers that
+self-hosted dispatch can narrow that with `name_filter`;
+[`e2e-selfhosted.yml`](../../.github/workflows/e2e-selfhosted.yml) declares that
 input and when each self-hosted job runs. Two `ci.yml` jobs outside the table
 run a narrower selection: `build-and-test` only the `@lifecycle` scenarios, and
 `windows-release` those plus the ones its `E2E_ALSO_RUN_IDS` names (the
@@ -284,7 +284,7 @@ report labels that cell MI300X) and is the only gfx942 check on a pull request
 from this repository, since the self-hosted MI300X runners are retired. It
 dispatches the queue's own run and publishes that run's release report, so it is
 non-blocking like the lanes above, and `name_filter` and `include_nightly` do not
-reach it ([ci-hardware-testing.md](../../docs/ci-hardware-testing.md) and
+reach it (the comment above the job and
 [nightly-on-the-queue.md](../../docs/nightly-on-the-queue.md) cover its triggers).
 
 The blocking mock job passes when every applicable scenario is pass-or-xfail with
@@ -355,9 +355,12 @@ The `.feature` file is both the spec and the test input — cucumber reads it at
    [`fake-uv`](src/bin/fake-uv.rs), [`fake-python`](src/bin/fake-python.rs),
    [`fake-tailscale`](src/bin/fake-tailscale.rs), and
    [`fake-gh`](src/bin/fake-gh.rs) for the pattern.
-7. If a step asserts a GPU count, compare it against the GPUs the job can
-   reach, not the cards on the PCI bus: see
-   [GPU visibility on the hardware pool](../../docs/ci-hardware-testing.md#gpu-visibility-on-the-hardware-pool).
+7. If a step asserts a GPU count, derive it at run time, as
+   `probe_amd_gpu_count` in [`src/capability.rs`](src/capability.rs) does. Do
+   not assert that this count and the PCI bus count are equal or that either
+   bounds the other: `apply_kernel_gpu_membership` in
+   [`linux_gpus.rs`](../../crates/rocm-core/src/examine/linux_gpus.rs) handles
+   both ways they differ.
 8. In a dashboard scenario, follow a step that ends on a bare Escape (such as
    `the user presses Escape`) with a `Then` that waits for the screen to show
    the Escape took effect. crossterm decodes an ESC that arrives in the same

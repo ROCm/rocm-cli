@@ -13,22 +13,36 @@ canary cannot drift from them, and no build version is hard-coded. Nothing is in
 
 What it fails on:
 
-* the dry run itself failing (unknown layout, redirect, no complete build);
-* a channel, source layout generation or source URL other than the current
-  nightly ones, which covers the earlier multi-arch endpoint or the stable
-  stream taking part in nightly resolution;
+* the dry run itself failing or timing out (unknown layout, redirect, no
+  complete build);
+* a channel or source layout generation other than the current nightly ones, or
+  a ``canonical_source`` or ``index_url`` that does not start with the current
+  nightly base (``check_plan`` tests the prefix only), which covers the earlier
+  multi-arch endpoint or the stable stream taking part in nightly resolution,
+  or a plan with no ``canonical_source`` or ``index_url`` line;
 * a selected version that is not a dated nightly (``X.Y.ZaYYYYMMDD``);
 * a selected build older than ``--max-age-days``, which is how a resolver that
-  quietly keeps choosing a stale train shows up.
+  quietly keeps choosing a stale train shows up;
+* a ``package_specs`` entry that pins ``rocm`` or a ``+rocm<build>`` framework
+  package to a build other than the selected one, which would mix builds in
+  one install. This rule is judged only when the dry run resolves the package
+  specs. A next-layout dry run does that only with a ``uv`` already present:
+  ``plan_version_resolution`` in ``apps/rocm/src/therock/resolve/uv_access.rs``
+  answers ``Skip`` for a preview that finds none, and ``find_uv_binary`` in
+  ``crates/rocm-core/src/uv.rs`` looks only at ``ROCM_CLI_UV_BINARY`` and at the
+  managed copy an earlier install left in the CLI's data folder. The hosted
+  runners of ``.github/workflows/nightly-canary.yml``, scheduled or dispatched,
+  have neither, so there the dry run prints ``package_specs:`` followed by
+  ``NOT_RESOLVED`` (``apps/rocm/src/therock/wheel_plan.rs``, the text
+  ``not resolved by this preview``) and the rule is not judged. The self-test
+  holds that this line is not judged.
 
 It also lists the ``rocm`` wheel versions the index publishes and reports, as a
 warning rather than a failure, when a newer one exists than the one selected:
 the resolver skips a build that is not yet complete, so a newer listing alone
 is not a fault.
 
-What it does not cover: the hardware install lane (a real GPU operation), and
-whether a newer listed build is complete. See docs/ci-hardware-testing.md
-("Nightly stream canary").
+What it does not cover: whether a newer listed build is complete.
 """
 
 from __future__ import annotations
@@ -134,8 +148,9 @@ def mixed_build_ids(plan: dict[str, str]) -> list[str]:
 
     The plan's ``package_specs`` line pins ``rocm`` and each framework package's
     ``+rocm<build>`` label; all of them must be the one selected build, or the
-    install would mix builds. A plan without the line (a layout that does not
-    pin the stack in the preview) is not judged here.
+    install would mix builds. A dry run that did not resolve the specs prints
+    ``not resolved by this preview`` there, which names no build, so nothing in
+    it is judged; the module docstring says where the CLI decides that.
     """
     selected = plan.get("selected_rocm_version")
     specs = plan.get("package_specs", "").split()
@@ -272,6 +287,9 @@ def self_test() -> None:
     )
     assert any("names ROCm build" in f for f in mixed_failures), mixed_failures
     assert failures(package_specs=None) == [], "no package_specs line: not judged"
+    assert failures(package_specs="not resolved by this preview") == [], (
+        "the line a dry run without uv prints names no build: not judged"
+    )
     try:
         read_constants('const OTHER: &str = "x";')
     except CanaryError:

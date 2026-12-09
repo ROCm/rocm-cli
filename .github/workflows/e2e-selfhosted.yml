@@ -94,6 +94,10 @@ concurrency:
   # Supersede only pull_request runs; every other run has a group of its own.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Every job without a `permissions:` block of its own gets these scopes, and the
+# self-hosted lanes, some of which run pull-request code, are such jobs: keep
+# this read-only. A job that needs a write scope asks for it in its own block,
+# as `e2e-gpu-queue` does.
 permissions:
   contents: read
 
@@ -1298,12 +1302,14 @@ jobs:
           # "the file cannot be accessed by the system" against a VM that is
           # still mid-startup (observed on run 34829015535).
           #
-          # `--shutdown` tears down every WSL VM on the host, not just this
-          # job's -- safe only because the pool hands out one fresh, exclusive
-          # host per job (see "a fresh runner is registered per job" in
-          # docs/ci-hardware-testing.md). If the pool ever starts packing
-          # concurrent jobs onto a shared host, this needs to scope down to
-          # `wsl --terminate Ubuntu-24.04` instead.
+          # `--shutdown` stops every running WSL distribution on the host, not
+          # just this job's, and `--unregister` deletes `Ubuntu-24.04`, which
+          # this step and its copy in nightly.yml's `e2e-wsl-nightly` both
+          # install. The step therefore assumes that nothing else on the host
+          # runs a WSL distribution while this lane does, another matrix leg
+          # included. That is an assumption about the runner pool, which is
+          # configured outside this repository; nothing in this repository
+          # checks it.
           wsl --shutdown
           wsl --unregister Ubuntu-24.04 2>$null | Out-Null
           wsl --install Ubuntu-24.04 --web-download --no-launch
@@ -1442,10 +1448,7 @@ jobs:
 
       # A freshly installed distro has none of this; install unconditionally
       # (idempotent) rather than gating on passwordless sudo like the old
-      # static-host step did — this guest always runs as root. `sudo` itself
-      # is included because `rocm install driver` emits a hard `command -v
-      # sudo` precondition into its WSL plan even when the caller is already
-      # root, and the @requires-wsl driver scenarios render that plan.
+      # static-host step did — this guest always runs as root.
       #
       # `apt-get update` is retried: every job starts a fresh guest against the
       # public Ubuntu archive, and while a mirror is mid-sync it serves index

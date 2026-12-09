@@ -17,10 +17,10 @@ a run that has already finished.
 
 The queue's lanes cover the Linux GPU nightly: one lane per GPU model, each
 running the full suite on both the `release` and the `nightly` channel, as the
-GPU jobs of [`nightly.yml`](../.github/workflows/nightly.yml) do (see
-[ci-hardware-testing.md](ci-hardware-testing.md)). Their results are trusted the
-way those jobs' results are: the queue runs on the same infrastructure and under
-the same access as the self-hosted runners, and neither signs what it reports.
+GPU jobs of [`nightly.yml`](../.github/workflows/nightly.yml) do. Their results
+are trusted the way those jobs' results are: the queue runs on the same
+infrastructure and under the same access as the self-hosted runners, and
+neither signs what it reports.
 
 The lane set is whatever GPU models the queue has. The 11-13 run
 ([43351651832](https://github.com/ROCm/rocm-cli/actions/runs/43351651832)) discovered `mi300x`, `mi325x`, `mi350p`, `mi350x`,
@@ -343,11 +343,10 @@ rather than at a regression.
 
 `nightly.yml`'s `e2e-report-nightly` job builds the consolidated support
 matrix, which `publish-e2e-wiki` publishes as the `E2E-Support-Matrix` wiki page
-and `release-readiness-nightly` reads its GO/NO-GO verdict from (see
-[ci-hardware-testing.md](ci-hardware-testing.md)). It also reads the queue's
-lanes, from the queue's own results, so retiring a self-hosted nightly lane
-that the queue covers drops no GPU from either page, and a GPU that only the
-queue has (MI325X, MI350X, MI355X) is on them.
+and `release-readiness-nightly` reads its GO/NO-GO verdict from. It also reads
+the queue's lanes, from the queue's own results, so retiring a self-hosted
+nightly lane that the queue covers drops no GPU from either page, and a GPU
+that only the queue has (MI325X, MI350X, MI355X) is on them.
 
 - **Which run.** The newest `queue-run-results` artifact of a run on this
   repository's `main` that finished, and started, in the last 24 hours,
