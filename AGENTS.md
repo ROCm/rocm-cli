@@ -324,6 +324,7 @@ Guardrails:
 - respect platform gates (for example, native Windows handling for vLLM)
 - pin third-party GitHub Actions to a full commit SHA with a trailing `# vX.Y.Z` comment, never a moving tag (`@v2`, `@main`); a retagged or compromised action otherwise enters CI silently. Bump the SHA and comment together when upgrading
 - before hand-rolling CLI output (completion reports, progress/spinner indicators, confirmation/approval prompts), check for and reuse the existing shared components (e.g. `apps/rocm/src/cli_report.rs::ActionReport`) instead of duplicating the pattern inline; extend the shared component if it doesn't yet cover the needed case
+- before adding any other helper function (formatting, parsing, endpoint or path handling, a file or HTTP utility), look for one that already does the job: search the crate you are in, `crates/rocm-core` and `crates/rocm-engine-protocol` by name and by purpose, and read the shared components above. Use it, or extend it where it nearly fits. A helper that a second module or crate needs goes to the lowest crate both callers may depend on, normally `crates/rocm-core`, and is not copied: a copy keeps the old behavior when the original is fixed, so the callers of the copy do not get the fix. A copy that has to stay, such as the dash-TUI's `quote_display_arg` (the dash-TUI may not depend on `rocm-core`, see `xtask/src/crate_edges.rs`), says why in a comment and is held equal to its original by a test, as the property test in [`shell_quote.rs`](apps/rocm/src/shell_quote.rs) holds that one
 - supported host platforms are Windows and Linux only (including WSL where documented)
 - platforms outside Windows/Linux are unsupported; do not implement, debug, or "fix" unsupported-platform behavior
   - if a test fails only on unsupported platforms (e.g., macOS), skip or mark as out of scope; do not alter logic to make it pass
@@ -473,6 +474,7 @@ If a vendored upstream tree is introduced in the future, apply the following rul
 - when reviewing a revision that answers review feedback, diff it whole against the revision you last reviewed, the same way the author does (**Review-fix commits** below), not only the lines your finding named: a remediation is written in a narrow window, gets the least scrutiny, and is where new defects arrive
 - when reviewing, treat a comment or doc line in the diff that states how the code behaves as a claim to check against that code (§3), not as context; one that is the reason for a decision (§3 says which) is checked before you approve, including that it names where the code makes it true
 - when reviewing, ask for the search and what became of each site when a PR fixes, guards or hardens one place (§3)
+- when reviewing, look for an existing equivalent of every helper the diff adds, in the places §6 names, before accepting it; one that exists is a finding whether the new helper is a verbatim copy or a near-copy
 - when reviewing, before marking an objection blocking because it rests on a timing, ordering, concurrency or "this cannot happen" argument, name the mechanism it assumes and where that is defined (file and symbol); an objection whose mechanism you cannot locate is posted as a question, not a blocking finding
 - when reviewing, read the commit messages as well as the diff: each lands in public history on `main`, in the squash commit's body or, under rebase-merge, as a commit of its own (§5)
 
@@ -529,6 +531,7 @@ Run this checklist before any upstream push, PR update, issue update, or public 
 19. Any existing scenario moved out of an e2e run that gates a merge justified as a deletion — *§8*
 20. Every commit message describes its own commit in words still true at the branch head — *§5*
 21. A fix, guard or hardening applied at one place checked against the other sites that share its defect — *§3*
+22. Every helper this change adds checked against existing ones before it was written, and none is a copy — *§6*
 
 ## 14) Related Internal Workflows
 
