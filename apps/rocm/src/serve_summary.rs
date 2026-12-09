@@ -599,13 +599,15 @@ pub(crate) fn launch_ended_cause(
     {
         return None;
     }
-    // Whether the pre-launch low-VRAM warning already printed the shared hint.
-    // This de-duplicates that one fragment at composition time; it is not a
-    // reason to skip the note, which carries the OOM confirmation and the
-    // diagnose command the pre-launch warning has no way to know about.
+    // Whether a note already printed the advice this launch's hint would give: the
+    // pre-launch low-VRAM warning for vLLM's own default, or the note naming the
+    // reservation `rocm serve` applied. This de-duplicates that one fragment at
+    // composition time; it is not a reason to skip the note, which carries the OOM
+    // confirmation and the diagnose command the pre-launch note has no way to know
+    // about.
     let already_hinted = notes
         .iter()
-        .any(|note| note.contains(reservation.oom_hint().as_ref()));
+        .any(|note| note_covers_reservation_hint(note, reservation));
     let log_path = log_path?;
     // The same tail *budget* the engine's own OOM surfaces use
     // (`rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES`), so the two surfaces do
@@ -630,6 +632,23 @@ pub(crate) fn launch_ended_cause(
     )
     .join("\n");
     ended_launch_cause(status, &log_tail, already_hinted, reservation)
+}
+
+/// Whether `note` already gives the advice `reservation.oom_hint()` would.
+///
+/// Verbatim for the hint itself. A default `rocm serve` applied is also covered
+/// by the note that announced it before the launch
+/// ([`crate::serve_recipe::shared_memory_default_note`]): it names the same
+/// reservation and the flag that changes it, in different words, so matching the
+/// hint's text alone printed both for a launch that got the default and then ran
+/// out of memory.
+fn note_covers_reservation_hint(note: &str, reservation: rocm_core::VllmMemoryReservation) -> bool {
+    note.contains(reservation.oom_hint().as_ref())
+        || matches!(
+            reservation,
+            rocm_core::VllmMemoryReservation::SharedMemoryDefault(value)
+                if note.contains(&crate::serve_recipe::shared_memory_default_note(value))
+        )
 }
 
 /// What a managed vLLM serve that never became ready died of, as far as its log
@@ -1166,6 +1185,64 @@ mod tests {
         assert!(!note.contains("reserves ~90%"), "{note}");
         assert!(!note.contains("rocm-cli already limited"), "{note}");
         assert!(note.contains("ran out of GPU memory"), "{note}");
+    }
+
+    #[test]
+    fn a_default_that_was_announced_before_the_launch_is_not_advised_again_after_it_runs_out() {
+        // The serve-83 shape: `rocm serve` applied the shared-memory default, said so
+        // before the launch, and the launch then ran out of memory. The note that
+        // announced the default already names the reservation and the flag that
+        // changes it, so the out-of-memory note must not repeat it as its own hint.
+        let log_path = std::env::temp_dir().join(format!(
+            "rocm-oom-note-{}-announced-default.log",
+            std::process::id()
+        ));
+        fs::write(&log_path, "torch.OutOfMemoryError: HIP out of memory\n").expect("write log");
+        let reservation = rocm_core::VllmMemoryReservation::SharedMemoryDefault(0.3);
+        let announced = crate::serve_recipe::shared_memory_default_note(0.3);
+        let cause = |notes: &[String]| {
+            launch_ended_cause(
+                notes,
+                "vllm",
+                false,
+                "starting",
+                Some(&log_path),
+                reservation,
+            )
+            .expect("an OOM failure must produce a cause")
+        };
+
+        let with_announcement = cause(std::slice::from_ref(&announced));
+        assert!(
+            with_announcement.note().contains("ran out of GPU memory"),
+            "the note keeps what the announcement could not know: {}",
+            with_announcement.note()
+        );
+        assert!(
+            !with_announcement
+                .note()
+                .contains(reservation.oom_hint().as_ref()),
+            "the hint is not repeated after the note that announced the default: {}",
+            with_announcement.note()
+        );
+
+        // Control: with no announcement in the notes the hint is the note's own, so
+        // the assertion above is the de-duplication and not a hint that never came.
+        let without_announcement = cause(&[]);
+        assert!(
+            without_announcement
+                .note()
+                .contains(reservation.oom_hint().as_ref()),
+            "{}",
+            without_announcement.note()
+        );
+        // An announcement of another fraction does not cover this launch's hint.
+        let other = cause(&[crate::serve_recipe::shared_memory_default_note(0.2)]);
+        assert!(
+            other.note().contains(reservation.oom_hint().as_ref()),
+            "{}",
+            other.note()
+        );
     }
 
     #[test]

@@ -2203,8 +2203,10 @@ Expected result:
   `the_default_never_overrides_a_value_the_user_or_recipe_chose` covers it.
 - A model larger than 0.3 of the machine's memory fails to start under the
   default; the `note:` printed with the default says a larger value is needed.
-  The out-of-memory note that follows says `rocm-cli` already limited the
-  reservation to 0.3 and suggests a value below it, not that vLLM reserves ~90%.
+  The out-of-memory note that follows does not repeat that announcement as advice,
+  and does not say that vLLM reserves ~90%: the `note:` is the one place the
+  summary says `rocm-cli` limited the reservation to 0.3. The engine's own failure
+  message in the service log states the 0.3 and suggests a value below it.
 
 ## 7. vLLM Endpoint Key Coverage
 

@@ -536,8 +536,10 @@ a tiny model. ROCm CLI helps in three ways:
   reservation, such as `--gpu-memory-utilization 0.5`, or targeting a less busy
   GPU with `--gpu <index>`. That wording is for a launch on vLLM's own default
   reservation. A launch that carried a reservation is told the fraction it had
-  and to go below it. The summary `rocm serve` prints also says that `rocm-cli`
-  applied the fraction when it did so itself on a GPU that shares system memory;
+  and to go below it. The summary `rocm serve` prints says that `rocm-cli`
+  applied the fraction when it did so itself on a GPU that shares system memory,
+  once, in the note announcing the default, which its out-of-memory note then
+  does not repeat;
   the vLLM engine's own failure message reads only its argv and cannot tell a
   default from a chosen value, so it states that the launch ran with the fraction
   and not who chose it. `rocm diagnose`, which reads a

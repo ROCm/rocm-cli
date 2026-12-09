@@ -1468,14 +1468,21 @@ Feature: Model serving
   # limited to 0.3 on a GPU that shares system memory: it would point the user at a
   # value above the one the launch had. Same fabricated launch as serve-41, planted
   # on the APU of serve-76; the recorded recipe is read beside the screen so the
-  # advice cannot name a reservation the launch did not have.
+  # advice cannot name a reservation the launch did not have. The summary announces
+  # that default once, before the launch, and the out-of-memory note does not say
+  # it again (`launch_ended_cause` counts that announcement as the advice already
+  # given); the wording for a launch with no such announcement is the unit tests'
+  # (`oom_note_for_a_launch_that_carried_a_reservation_states_it_and_points_below_it`
+  # and `a_default_that_was_announced_before_the_launch_is_not_advised_again_after_it_runs_out`
+  # in serve_summary.rs).
   @id:serve-oom-on-the-apu-default-says-it-was-already-limited @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-83 - A launch that ran out of memory under the APU default says it was already limited
     Given a machine whose only GPU shares system memory, with the pool it may use readable
     And a managed vLLM launch will run out of GPU memory
     When the user opens the interactive serve summary for that launch
     Then the deployment summary blames this launch for GPU memory
-    And the out-of-memory advice says rocm-cli had already limited the reservation to 0.3
+    And the deployment summary says vLLM was given a smaller memory reservation
+    And the out-of-memory advice does not repeat the reservation the summary announced
     And the out-of-memory advice does not describe vLLM's own default reservation
     And the launched vLLM server was started with a 0.3 memory reservation
 

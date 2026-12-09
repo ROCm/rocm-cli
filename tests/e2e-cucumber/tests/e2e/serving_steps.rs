@@ -4624,26 +4624,23 @@ async fn assert_oom_advice_describes_the_vllm_default(world: &mut E2eWorld) {
     );
 }
 
-#[then(
-    regex = r"^the out-of-memory advice says rocm-cli had already limited the reservation to (\d\.\d)$"
-)]
-async fn assert_oom_advice_says_the_reservation_was_limited(
-    world: &mut E2eWorld,
-    fraction: String,
-) {
+#[then("the out-of-memory advice does not repeat the reservation the summary announced")]
+async fn assert_oom_advice_does_not_repeat_the_announced_reservation(world: &mut E2eWorld) {
     let screen = world
         .tui
         .as_ref()
         .expect("no interactive serve summary")
         .screen_text();
     let flattened = screen_without_whitespace(&screen);
+    // The announcement is on the screen (the step before this one asserts it), and
+    // the post-failure hint that would say the same thing again is not.
     assert!(
-        flattened.contains(&format!("rocm-clialreadylimitedvLLMto{fraction}")),
-        "the advice must say what rocm-cli had already done:\n{screen}"
+        flattened.contains("ranoutofGPUmemory"),
+        "the summary must still say this attempt ran out of GPU memory:\n{screen}"
     );
     assert!(
-        flattened.contains(&format!("and below {fraction}").replace(' ', "")),
-        "and point below that reservation, not above it:\n{screen}"
+        !flattened.contains("rocm-clialreadylimitedvLLM"),
+        "the out-of-memory note repeated what the summary announced before the launch:\n{screen}"
     );
 }
 
