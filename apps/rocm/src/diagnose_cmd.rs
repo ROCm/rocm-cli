@@ -1094,7 +1094,7 @@ mod tests {
         .expect("the user is told how to ask about the environment");
         let command = format!(
             "rocm diagnose --python {}",
-            crate::shell_quote::shell_quote(&root.path().to_string_lossy())
+            quote_path_to_paste(&root.path().to_string_lossy(), cfg!(windows))
         );
         assert!(hint.contains(&format!("`{command}`")), "{hint}");
         // The command the hint names reads that environment.
