@@ -73,6 +73,15 @@ const TALL_ROWS: u16 = 100;
 /// `COLS` because only the height is what ROCMAI-1042 is about.
 const SHORT_ROWS: u16 = 12;
 const SHORT_COLS: u16 = COLS;
+/// Narrow enough that the chat tab's transcript panel (`NARROW_CHAT_COLS - 4`
+/// once the outlined tab frame takes its border — see
+/// `ui::tabs::draw_tab_panel`) lands at panel width 30, the exact width
+/// `a_narrowed_placeholder_title_never_strands_the_bare_placeholder`
+/// (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`) uses for the narrowed
+/// "(model unknown)" stand-in. Rows are left at the default: only the width
+/// budget `transcript_title` reasons about is under test here.
+const NARROW_CHAT_COLS: u16 = 34;
+const NARROW_CHAT_ROWS: u16 = ROWS;
 
 /// The initial geometry as `vt100` wants it (`NonZeroU16`); the constants above
 /// stay `u16` because `PtySize` takes that. A zero here fails the build.
@@ -714,6 +723,13 @@ impl TuiSession {
     /// at.
     pub fn use_short_size(&mut self) -> Result<(), String> {
         self.resize_to(SHORT_ROWS, SHORT_COLS)
+    }
+
+    /// Shrink to [`NARROW_CHAT_ROWS`]x[`NARROW_CHAT_COLS`] — narrow enough
+    /// that the chat tab's transcript title can no longer carry the
+    /// unresolved-model suffix and has to fall back to its short stand-in.
+    pub fn use_narrow_chat_size(&mut self) -> Result<(), String> {
+        self.resize_to(NARROW_CHAT_ROWS, NARROW_CHAT_COLS)
     }
 
     /// Write raw bytes to the terminal (keystrokes/text). `Enter` is `"\r"`.
