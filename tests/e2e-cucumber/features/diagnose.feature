@@ -942,9 +942,15 @@ Feature: Diagnosing failures and listing fixes
   # however weak, so it is not a verdict that the entry explains the error. The
   # misconfiguration is an unneeded GPU override in the environment the CLI
   # examines, which every lane reads the same way, so this holds on Linux,
-  # Windows and WSL alike. The paste is an ISA error, which no host state scores
-  # on its own and which names nothing the override entry reads, so the two
-  # answers cannot depend on the runner.
+  # Windows and WSL alike. The paste is an ISA error, whose keyword weight
+  # outlasts what the runner's own torch can subtract from the cause it raises
+  # and which names nothing the override entry reads, so the two answers cannot
+  # depend on the runner. One
+  # runner would differ, and none in CI is known to: a desktop with an AMD APU
+  # beside a discrete AMD GPU, no device mask, and a torch that covers the
+  # discrete GPU only. There the architecture cause steps back for the
+  # integrated-GPU cause, which the paste is credited to instead (the unit test
+  # an_isa_error_beside_a_set_aside_igpu_ranks_fix_9_not_fix_1).
   @id:diagnose-json-says-which-causes-the-paste-contributed-to
   Scenario: diagnose-62 - A tool can tell which causes the pasted error contributed to
     Given a machine with a known misconfiguration in its environment
@@ -1524,3 +1530,103 @@ Feature: Diagnosing failures and listing fixes
     Given a user who pasted a GPU memory fault that does not name vLLM
     When the user asks the CLI to diagnose that symptom, naming vLLM as the engine it came from
     Then the CLI reports the vLLM GPU memory fault as an established cause
+
+  # A framework build that lacks this GPU's kernels also shows up as HIP
+  # refusing the kernel file it was given, and as rocBLAS or hipBLASLt not
+  # finding the TensileLibrary file for the GPU's target. The assertion is that
+  # the paste contributed to the architecture cause, not that the cause ranks
+  # or matches: on a lane whose own torch covers its GPU, check_1_arch_not_in_wheel
+  # subtracts 30, and each paste's keyword weight is above that, so the cause
+  # stays listed and credited to the paste on every lane. One
+  # runner would differ, and none in CI is known to: a desktop with an AMD APU
+  # beside a discrete AMD GPU, no device mask, and a torch that covers the
+  # discrete GPU only. There the architecture cause steps back for the
+  # integrated-GPU cause, which the paste is credited to instead (the unit test
+  # an_isa_error_beside_a_set_aside_igpu_ranks_fix_9_not_fix_1).
+  @id:diagnose-invalid-kernel-file-is-traced-to-the-build-arch-list
+  Scenario: diagnose-98 - An invalid kernel file error contributes to the framework-architecture cause
+    Given a pasted error saying the GPU's kernel file is invalid
+    When the user asks for a diagnosis with that paste, in machine-readable form
+    Then the paste is reported as contributing to the cause it describes
+
+  @id:diagnose-missing-tensile-library-is-traced-to-the-build-arch-list
+  Scenario: diagnose-99 - A missing math-library kernel file contributes to the framework-architecture cause
+    Given a pasted error saying the math library has no kernel file for the GPU
+    When the user asks for a diagnosis with that paste, in machine-readable form
+    Then the paste is reported as contributing to the cause it describes
+
+  # The architecture cause names a PyTorch build for the GPU's own target, as
+  # the alternative to reinstalling the torch that failed: a torch the CLI
+  # cannot import may be one of the user's own, which only a reinstall where it
+  # is fixes. The host is simulated as in diagnose-58, with a Strix Halo
+  # (gfx1151) as its only GPU, a Python with no torch and llama.cpp binaries
+  # that answer nothing ahead of the runner's, so neither the runner's card nor
+  # its frameworks decide the remedy. The named command is then held to
+  # existing and accepting the flag it is named with. A managed runtime's torch
+  # gets the install as the line to run, which diagnose-104 covers.
+  @id:diagnose-arch-remedy-installs-for-the-gpus-own-target @requires-os:linux
+  Scenario: diagnose-100 - With no PyTorch the CLI can read, the remedy for an ISA error names a build for the GPU's own target
+    Given a simulated Linux machine whose only GPU is a Strix Halo, with no PyTorch the CLI can import
+    When the user diagnoses that machine with an error saying the GPU code does not match the GPU
+    Then the architecture cause names the SDK install for that GPU's own target beside a reinstall of torch
+    And the named SDK install command accepts the flag it is named with
+
+  # On a desktop with an APU beside a discrete GPU, the integrated GPU is the
+  # one the integrated-GPU cause advises hiding, and upstream PyTorch wheels do
+  # not cover it. A torch that covers the discrete GPU is then not at fault,
+  # and the architecture cause must not rank "reinstall torch" first with
+  # nothing pasted. The desktop is simulated: a native Linux root whose kernel
+  # topology has a gfx1103 and a gfx1100, a `rocminfo` stand-in that reports
+  # the first as an APU, and a `python` stand-in whose torch lists gfx1100
+  # alone. Every device mask is cleared, so a runner's own mask cannot decide
+  # the answer.
+  @id:diagnose-arch-cause-sets-aside-the-integrated-gpu @requires-os:linux
+  Scenario: diagnose-101 - A PyTorch build that covers the discrete GPU is not blamed for the integrated one beside it
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with no GPU hidden from the runtime
+    Then the architecture cause is not reported, and the integrated-GPU cause is
+
+  # Once a device mask is set the user has chosen which GPU the runtime uses,
+  # and which one an index names is not read, so the integrated GPU is judged
+  # too. Its target is missing from the build, so the cause is reported, but
+  # every line of its remedy is a comment: an install keyed on the integrated
+  # GPU would leave a discrete GPU the user chose without kernels.
+  @id:diagnose-arch-cause-judges-every-gpu-behind-a-device-mask @requires-os:linux
+  Scenario: diagnose-102 - Behind a device mask, the architecture cause names the integrated GPU and runs nothing
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with a device mask set
+    Then the architecture cause names the integrated GPU's target and gives no command to run
+
+  # The HIP runtime honours CUDA_VISIBLE_DEVICES as well as its own masks, so a
+  # GPU picked through it may already leave the integrated GPU hidden, and the
+  # integrated-GPU cause cannot say the runtime sees both. It is still listed,
+  # since the pairing itself is still there.
+  @id:diagnose-igpu-cause-reads-cuda-visible-devices-as-a-mask @requires-os:linux
+  Scenario: diagnose-103 - With a GPU picked through CUDA_VISIBLE_DEVICES, the integrated-GPU cause does not claim the runtime sees both GPUs
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with the GPU picked through CUDA_VISIBLE_DEVICES
+    Then the integrated-GPU cause does not claim the runtime sees both GPUs
+
+  # Where the torch judged is a managed runtime's, the architecture cause's
+  # remedy installs PyTorch built for the GPU's own target as the line to run,
+  # and its verify line reads the managed runtime that install makes. The host
+  # is the simulated Strix Halo of diagnose-100, with a runtime record whose
+  # interpreter answers the torch probe with an arch list that lacks gfx1151.
+  # The advised command is then held to existing and accepting the flag it is
+  # advised with.
+  @id:diagnose-arch-remedy-installs-for-a-managed-runtime @requires-os:linux
+  Scenario: diagnose-104 - For a managed runtime's PyTorch, the remedy installs a build for the GPU's own target
+    Given a simulated Linux machine whose only GPU is a Strix Halo, with a managed runtime whose PyTorch lacks it
+    When the user diagnoses that machine with an error saying the GPU code does not match the GPU
+    Then the architecture cause tells the user to install the SDK for that GPU's own target
+    And the advised SDK install command accepts the flag it is advised with
+
+  # On the desktop of diagnose-101, an ISA error from the integrated GPU is
+  # that GPU's to answer, by hiding it. rocBLAS follows its failure with the
+  # list of library files it has, which names the discrete GPU's target too;
+  # the paste is still the integrated GPU's.
+  @id:diagnose-igpu-isa-error-goes-to-the-igpu-cause @requires-os:linux
+  Scenario: diagnose-105 - An ISA error from the integrated GPU is credited to the integrated-GPU cause
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with rocBLAS's error for the integrated GPU pasted
+    Then the paste is credited to the integrated-GPU cause, not the architecture cause

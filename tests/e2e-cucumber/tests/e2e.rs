@@ -1411,7 +1411,31 @@ pub fn run_rocm_without_data_dir_override(
 /// Run `rocm` with the behavioral fixture established by a Given step, then
 /// consume it so it cannot leak into a later action in the same scenario.
 pub fn run_rocm_with_scenario_env(world: &mut E2eWorld, args: &[&str]) -> (String, String, i32) {
+    run_rocm_with_scenario_env_unsetting(world, args, &[])
+}
+
+/// [`run_rocm_with_scenario_env`] with each of `unset` removed from the
+/// child's environment.
+///
+/// For a scenario whose answer a variable the runner may carry would change
+/// (a device mask on a GPU runner, say). A variable the scenario sets itself
+/// must not be in `unset`: removing runs last, so it would drop the
+/// scenario's own value.
+pub fn run_rocm_with_scenario_env_unsetting(
+    world: &mut E2eWorld,
+    args: &[&str],
+    unset: &[&str],
+) -> (String, String, i32) {
+    for (key, _) in &world.command_env {
+        assert!(
+            !unset.contains(key),
+            "{key} is both set by the scenario and in `unset`"
+        );
+    }
     let (mut cmd, binary) = scenario_command(world, args);
+    for key in unset {
+        cmd.env_remove(key);
+    }
     let output = cmd
         .output()
         .unwrap_or_else(|e| panic!("failed to run {binary}: {e}"));

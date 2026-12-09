@@ -70,7 +70,8 @@ pub use engine_default::{
 };
 
 pub use gpu_visibility::{
-    WindowsGpuListing, has_usable_amd_gpu, usable_amd_gpu_indices, windows_amd_gpu_listing,
+    DEVICE_VISIBILITY_VARIABLES, WindowsGpuListing, has_usable_amd_gpu, usable_amd_gpu_indices,
+    windows_amd_gpu_listing,
 };
 use linux::detect_linux_amdgpu_driver_version;
 #[cfg(target_os = "linux")]
