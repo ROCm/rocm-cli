@@ -414,8 +414,8 @@ pub struct Examination {
     pub framework_arch_list: Vec<String>,
     pub framework_notes: Vec<String>,
     /// Which interpreter answered: `"managed-runtime"`, `"path"`,
-    /// `"python-flag"` (`rocm diagnose --python`), `"virtual-env"` (the
-    /// environment `VIRTUAL_ENV` names), or `""` when no framework was probed.
+    /// `"python-flag"` (`rocm diagnose --python`), or `""` when no framework
+    /// was probed.
     /// All but `"path"` and `""` are [`crate::InterpreterOrigin::framework_source`].
     ///
     /// The versions themselves carry no provenance — `hip=7.2.53211` reads the

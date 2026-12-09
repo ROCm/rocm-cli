@@ -41,11 +41,9 @@ adds the `model` object below.
 `--top N` limits the text report to N matches; the JSON is not limited by it.
 `--python PATH` (an interpreter, or the environment folder holding one) points
 the framework checks at a Python environment an app brings with it rather than
-the managed runtime's or the one on `PATH`. With no managed runtime, an
-activated environment (`VIRTUAL_ENV`) the CLI does not manage is read the same
-way; with one, the runtime's torch is read and a note on stderr names the
-`--python` command for the activated environment. `--python` cannot be
-combined with `--distro` or `--report`.
+the managed runtime's or the one on `PATH`. An activated environment
+(`VIRTUAL_ENV`) is never read that way: a note on stderr names the `--python`
+command for it. `--python` cannot be combined with `--distro` or `--report`.
 `--distro [NAME]` diagnoses a WSL distribution from the Windows host: its result
 describes the distribution, and its fixes are not run from the host
 ([SKILL.md](SKILL.md), step 3). It examines the distribution's WSL facts only:
@@ -73,7 +71,7 @@ that were ignored.
   and then `matched` is empty. Linux, Windows and WSL2 each have entries, so it does
   not fire on them.
 - `python_environment` — JSON null unless the framework checks read a project
-  environment (`--python` or `VIRTUAL_ENV`): `{ interpreter, source, torch_version,
+  environment (`--python`): `{ interpreter, source, torch_version,
   torch_build, directml, hip_library }`. `torch_build` is `hip=<version>`,
   `cuda=<version>`, or empty for a CPU-only torch, and `torch_version` and
   `torch_build` are both empty when no torch could be read there; `hip_library`
@@ -181,7 +179,7 @@ when it fires: the CLI's score and the entry's `evidence` decide, so read
 | `fix-5-amdgpu-load` | linux | `amdgpu` module not loaded (or blacklisted) | "ROCk module is NOT loaded", blacklist entry, Secure Boot | print-only |
 | `fix-6-path` | linux/windows/wsl | ROCm/HIP binaries not on PATH after install | `rocminfo: command not found`, `hipInfo` missing from PATH | auto |
 | `fix-7-stale-repos` | linux | Stale/conflicting APT/DNF/zypper repos from prior installer runs | apt 404 `repo.radeon.com`, unmet deps, ≥2 ROCm repo files | print-only |
-| `fix-8-wheel-rocm` | linux/windows/wsl | Framework wheel not built for the system's ROCm X.Y release | `libamdhip64.so.X` / `amdhip64_X.dll` load failure; with `--python` or `VIRTUAL_ENV`, a CPU-only, DirectML or CUDA torch beside an AMD GPU | print-only |
+| `fix-8-wheel-rocm` | linux/windows/wsl | Framework wheel not built for the system's ROCm X.Y release | `libamdhip64.so.X` / `amdhip64_X.dll` load failure; with `--python`, a CPU-only, DirectML or CUDA torch beside an AMD GPU | print-only |
 | `fix-9-igpu-dgpu` | linux/windows | iGPU enumerated alongside dGPU, destabilising the runtime | APU + discrete AMD present, `HIP_VISIBLE_DEVICES` unset, crash/segfault | needs-arg |
 | `fix-10-container` | linux | Container can't see `/dev/kfd` or `/dev/dri/renderD*` | running in docker/podman, kfd/render devices missing | print-only |
 | `fix-11-iommu` | linux | Multi-GPU hang with IOMMU enabled | ≥2 AMD GPUs, `iommu=` not `pt`, hang/deadlock/timeout | print-only |

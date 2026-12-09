@@ -3386,13 +3386,12 @@ rocm-env\Scripts\python.exe -m pip install torch --index-url <TheRock Windows in
 Run `rocm diagnose --python cpu-env --top 30`, then
 `rocm diagnose --python rocm-env --top 30`, then activate `cpu-env`
 (`source cpu-env/bin/activate`, or `cpu-env\Scripts\Activate.ps1`) and run
-`rocm diagnose --top 30` with no flag, on a machine with no managed runtime.
+`rocm diagnose --top 30` with no flag.
 
 Expected result:
 
-- Each report opens with `Python environment:` and the interpreter it read
-  (`from --python`, or `from VIRTUAL_ENV` for the activated run), then the
-  torch version and its build.
+- Each `--python` report opens with `Python environment:` and the
+  interpreter it read (`from --python`), then the torch version and its build.
 - For `cpu-env`, the build is `a CPU-only build` (on Windows, `a CPU-only
   build, with torch-directml beside it`), `HIP runtime library loaded` is
   `none found`, and `fix-8-wheel-rocm` is listed with `torch <version> is a
@@ -3402,12 +3401,12 @@ Expected result:
   Windows) torch loaded, inside `rocm-env`'s packages. `fix-8-wheel-rocm` is
   not listed for it whatever the system's release: a torch that loads its own
   HIP from its Python packages is not compared with the system's.
-- On a machine with a managed runtime (`rocm install sdk`), the activated run
-  instead reads the runtime's torch and prints a note on stderr naming
-  `rocm diagnose --python <cpu-env>`; running that command reads `cpu-env`.
+- The activated run prints no `Python environment:` line and reads the
+  managed runtime's torch, or the `python` on `PATH` with no runtime. A note
+  on stderr names `rocm diagnose --python <cpu-env>`, the path quoted for the
+  shell; pasting that command reads `cpu-env`.
 - Inside `rocm engines shell <engine>`, `rocm diagnose` prints no
   `Python environment:` line: that environment is the CLI's own.
 - `rocm diagnose --python no-such-dir` prints `--python: no Python interpreter
   at ...` and exits non-zero. With `VIRTUAL_ENV` set to a folder that holds no
-  interpreter, `rocm diagnose` prints a note on stderr and reads the usual
-  interpreter.
+  interpreter, `rocm diagnose` prints no note.

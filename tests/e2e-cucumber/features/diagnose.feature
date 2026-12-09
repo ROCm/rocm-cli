@@ -1537,24 +1537,27 @@ Feature: Diagnosing failures and listing fixes
   Scenario: diagnose-98 - Diagnosing a project's own Python environment reports its CPU-only torch and which interpreter was read
     Given a machine with an AMD GPU planted in its kernel topology
     And a project Python environment whose torch is a CPU-only build
+    And the user has activated that Python environment
     When the user diagnoses this machine for that Python environment
     Then the report opens with that environment's interpreter, named by --python, and its CPU-only torch
     And the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter --python named
+    And the CLI does not suggest diagnosing the activated environment with --python
 
-  # The same environment, activated rather than named, on a machine with no
-  # managed runtime: `rocm diagnose` with no flag reads the environment
-  # `VIRTUAL_ENV` names, under that name. (With a managed runtime active it
-  # reads the runtime's torch and names `--python` instead; a unit test,
-  # `an_activated_environment_beside_a_managed_runtime_is_named_not_read`,
-  # holds that.)
-  @id:diagnose-virtual-env-reads-the-activated-environment @requires-os:linux
-  Scenario: diagnose-99 - Diagnosing from an activated Python environment reads that environment's torch
+  # The same environment, activated rather than named: `rocm diagnose` with no
+  # flag does not read it as a project environment. With no managed runtime its
+  # interpreter is first on PATH, so its torch is read as the PATH one: no
+  # report header for it, and none of the checks kept for a project
+  # environment, such as a CPU-only torch beside the AMD GPU. A note names the
+  # `--python` command that does. The environment's folder has a space in its
+  # path, so the command must be quoted to paste.
+  @id:diagnose-virtual-env-is-named-not-read @requires-os:linux
+  Scenario: diagnose-99 - Diagnosing from an activated Python environment names the command that checks it
     Given a machine with an AMD GPU planted in its kernel topology
     And a project Python environment whose torch is a CPU-only build
     And the user has activated that Python environment
     When the user asks the CLI to diagnose that machine's state
-    Then the report opens with that environment's interpreter, named by VIRTUAL_ENV, and its CPU-only torch
-    And the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter VIRTUAL_ENV names
+    Then the report does not describe the activated environment as a project environment
+    And the CLI names the command that diagnoses the activated environment, ready to paste
 
   # A path that holds no interpreter is refused rather than replaced by another
   # one: the user asked about that environment by name.

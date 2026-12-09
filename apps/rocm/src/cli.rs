@@ -188,16 +188,16 @@ pub(crate) enum Command {
         /// Windows) or directly.
         ///
         /// Without it, the active managed runtime's interpreter is examined,
-        /// with a note naming this flag when an environment of your own is
-        /// activated (`VIRTUAL_ENV`); with no managed runtime, the activated
-        /// environment, which is then the `python` on `PATH`, or else the
-        /// `python` on `PATH`. Use it for an app that brings its own Python,
-        /// such as a ComfyUI install. The report then opens with the
-        /// interpreter it examined, its torch build and the HIP runtime library
-        /// that torch loaded, and the framework checks read that torch: one
-        /// built for another ROCm release than the system's, or a CPU-only,
-        /// DirectML or CUDA torch beside an AMD GPU whose target ROCm builds
-        /// for (and no NVIDIA GPU). Nothing in the environment is changed.
+        /// or else the `python` on `PATH`; an activated environment of your
+        /// own (`VIRTUAL_ENV`) is never read as a project environment, only
+        /// named in a note with the command that checks it. Use it for an app
+        /// that brings its own Python, such as a ComfyUI install. The report
+        /// then opens with the interpreter it examined, its torch build and the
+        /// HIP runtime library that torch loaded, and the framework checks read
+        /// that torch: one built for another ROCm release than the system's, or
+        /// a CPU-only, DirectML or CUDA torch beside an AMD GPU whose target
+        /// ROCm builds for (and no NVIDIA GPU). Nothing in the environment is
+        /// changed.
         /// Not combinable with `--distro` or `--report`: a report records which
         /// cause was established, not which environment it was read from.
         #[arg(long, value_name = "PATH", conflicts_with_all = ["distro", "report"])]

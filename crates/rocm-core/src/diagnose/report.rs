@@ -133,7 +133,6 @@ fn escape_non_ascii(json: &str) -> String {
 fn python_environment_lines(environment: &PythonEnvironment) -> String {
     use std::fmt::Write as _;
     let named_by = match crate::InterpreterOrigin::from_framework_source(&environment.source) {
-        Some(crate::InterpreterOrigin::VirtualEnv) => "VIRTUAL_ENV",
         Some(crate::InterpreterOrigin::PythonFlag) => "--python",
         _ => environment.source.as_str(),
     };
@@ -688,7 +687,7 @@ mod tests {
         let lines = |torch_version: &str, torch_build: &str, directml: bool| {
             python_environment_lines(&PythonEnvironment {
                 interpreter: "/env/bin/python".to_owned(),
-                source: "virtual-env".to_owned(),
+                source: "python-flag".to_owned(),
                 torch_version: torch_version.to_owned(),
                 torch_build: torch_build.to_owned(),
                 directml,
@@ -697,7 +696,7 @@ mod tests {
         };
         assert_eq!(
             lines("2.9.0+cpu", "", false),
-            "Python environment: /env/bin/python (from VIRTUAL_ENV)\n  \
+            "Python environment: /env/bin/python (from --python)\n  \
              torch: 2.9.0+cpu -- a CPU-only build\n  HIP runtime library loaded: none found\n"
         );
         assert!(
@@ -706,7 +705,7 @@ mod tests {
         assert!(lines("2.5.0+cu121", "cuda=12.1", false).contains("a CUDA build (CUDA 12.1)"));
         assert_eq!(
             lines("", "", false),
-            "Python environment: /env/bin/python (from VIRTUAL_ENV)\n  \
+            "Python environment: /env/bin/python (from --python)\n  \
              torch: not read (it did not import, or the interpreter did not answer)\n"
         );
     }
@@ -741,9 +740,7 @@ mod tests {
         );
     }
 
-    /// A named environment with no torch to read is still reported, as itself;
-    /// an activated one the probe set aside for that reason is not, since the
-    /// report then describes another interpreter's torch.
+    /// A named environment with no torch to read is still reported, as itself.
     #[test]
     fn a_named_environment_without_torch_is_still_described() {
         let e = linux_base();
@@ -754,14 +751,5 @@ mod tests {
         .expect("a project environment");
         assert_eq!(environment.source, "python-flag");
         assert!(environment.torch_version.is_empty());
-        let mut fell_back = linux_base();
-        fell_back.framework_source = "managed-runtime".to_owned();
-        assert_eq!(
-            crate::diagnose::PythonEnvironment::from_examination(
-                &interpreter("/env/bin/python", crate::InterpreterOrigin::VirtualEnv),
-                &fell_back,
-            ),
-            None
-        );
     }
 }

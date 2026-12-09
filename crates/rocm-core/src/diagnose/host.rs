@@ -103,14 +103,13 @@ fn notes_1_arch(e: &Examination) -> Vec<String> {
     notes
 }
 
-/// The evidence may describe a project environment's torch (`--python` or
-/// `VIRTUAL_ENV`), which a bare `pip` or `python` in the commands and the
+/// The evidence may describe a project environment's torch (`--python`),
+/// which a bare `pip` or `python` in the commands and the
 /// verify line does not reach unless that environment is the one on `PATH`.
 /// Empty for any other source.
 fn project_env_notes(e: &Examination) -> Vec<String> {
     let named_by = match InterpreterOrigin::from_framework_source(&e.framework_source) {
         Some(InterpreterOrigin::PythonFlag) => "the interpreter --python named",
-        Some(InterpreterOrigin::VirtualEnv) => "the environment VIRTUAL_ENV names",
         Some(InterpreterOrigin::ManagedRuntime) | None => return Vec::new(),
     };
     vec![format!(
@@ -1781,7 +1780,6 @@ mod tests {
         let host = Examination {
             framework_version: "2.7.1".to_owned(),
             framework_hip_library: "/opt/rocm-6.4.0/lib/libamdhip64.so.6.4.43482".to_owned(),
-            framework_source: "virtual-env".to_owned(),
             ..project_env_host("hip=6.4.43482")
         };
         let finding = check_8_wheel_rocm_mismatch(&host, "");
@@ -1798,7 +1796,7 @@ mod tests {
         assert!(
             notes
                 .iter()
-                .any(|n| n.contains("the environment VIRTUAL_ENV names")),
+                .any(|n| n.contains("the interpreter --python named")),
             "{notes:?}"
         );
     }

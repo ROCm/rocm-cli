@@ -245,7 +245,7 @@ pub struct DiagnoseReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<SymptomProvenance>,
     /// The Python environment the framework checks read, when the user pointed
-    /// the diagnosis at one (`rocm diagnose --python`, or `VIRTUAL_ENV`).
+    /// the diagnosis at one (`rocm diagnose --python`).
     ///
     /// Attached by the caller, like `model`: only it knows which interpreter it
     /// handed the probe. `null` otherwise, and serialized either way, as
@@ -266,7 +266,7 @@ pub struct DiagnoseReport {
 pub struct PythonEnvironment {
     pub interpreter: String,
     /// Who named it: [`crate::InterpreterOrigin::framework_source`] of the
-    /// interpreter, `python-flag` or `virtual-env`.
+    /// interpreter, `python-flag`.
     pub source: String,
     /// `torch.__version__`. Empty when torch could not be imported there.
     pub torch_version: String,
@@ -283,18 +283,15 @@ pub struct PythonEnvironment {
 
 impl PythonEnvironment {
     /// What `e` found in the project environment `interpreter` names, or `None`
-    /// when `interpreter` is the managed runtime's, or an activated environment
-    /// the probe set aside because its torch did not import. Keyed on the
-    /// interpreter handed to the probe, so an environment named with
-    /// `--python` is reported even when no torch could be read from it.
+    /// when `interpreter` is the managed runtime's. Keyed on the interpreter
+    /// handed to the probe, so an environment named with `--python` is
+    /// reported even when no torch could be read from it.
     #[must_use]
     pub fn from_examination(
         interpreter: &crate::FrameworkInterpreter,
         e: &Examination,
     ) -> Option<Self> {
-        let set_aside = interpreter.origin == crate::InterpreterOrigin::VirtualEnv
-            && e.framework_source != interpreter.origin.framework_source();
-        if !interpreter.origin.is_project_environment() || set_aside {
+        if !interpreter.origin.is_project_environment() {
             return None;
         }
         let torch_found = e.framework == "pytorch";

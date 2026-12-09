@@ -434,7 +434,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         verify: "python -c \"import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available())\"",
         verify_linux: None,
         notes: &[
-            "Run `pip` and `python` as the interpreter of the environment the diagnosis read (`<interpreter> -m pip ...`): a bare `pip` changes whichever environment is on PATH. When `--python` or `VIRTUAL_ENV` pointed the diagnosis at an environment, `rocm diagnose --json` names its interpreter under python_environment.",
+            "Run `pip` and `python` as the interpreter of the environment the diagnosis read (`<interpreter> -m pip ...`): a bare `pip` changes whichever environment is on PATH. When `--python` pointed the diagnosis at an environment, `rocm diagnose --json` names its interpreter under python_environment.",
         ],
         doc_url: Some(
             "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html",

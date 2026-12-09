@@ -106,33 +106,38 @@ pub(crate) fn diagnose(
             let config = RocmCliConfig::load(paths).unwrap_or_default();
             rocm_core::active_managed_framework_interpreter(paths, &config)
         });
-        let env_root_of = |python: &Path| rocm_core::runtime_python_env_root_for_executable(python);
-        let managed = ManagedEnvironments {
-            roots: paths
-                .as_ref()
-                .map(|paths| vec![paths.data_dir.clone(), paths.engine_envs_root()])
-                .unwrap_or_default(),
-            envs: [
-                runtime
+        let interpreter = project_environment_interpreter(python.as_deref())?;
+        // An activated environment is only named, never read as a project
+        // environment: the project-environment checks and the report's
+        // `python_environment` come from `--python` alone. (With no managed
+        // runtime, activation still puts its interpreter first on PATH, so the
+        // PATH probe reads that torch, as it did before `--python` existed.)
+        if interpreter.is_none() {
+            let env_root_of =
+                |python: &Path| rocm_core::runtime_python_env_root_for_executable(python);
+            let managed = ManagedEnvironments {
+                roots: paths
                     .as_ref()
-                    .and_then(|runtime| env_root_of(&runtime.python)),
-                // `rocm engines shell` names its interpreter here, beside the
-                // `VIRTUAL_ENV` it exports.
-                std::env::var_os("ROCM_CLI_PYTHON")
-                    .and_then(|python| env_root_of(Path::new(&python))),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        };
-        let (interpreter, note) = project_environment_interpreter(
-            python.as_deref(),
-            std::env::var_os("VIRTUAL_ENV"),
-            runtime.is_some(),
-            &managed,
-        )?;
-        if let Some(note) = note {
-            eprintln!("{note}");
+                    .map(|paths| vec![paths.data_dir.clone(), paths.engine_envs_root()])
+                    .unwrap_or_default(),
+                envs: [
+                    runtime
+                        .as_ref()
+                        .and_then(|runtime| env_root_of(&runtime.python)),
+                    // `rocm engines shell` names its interpreter here, beside the
+                    // `VIRTUAL_ENV` it exports.
+                    std::env::var_os("ROCM_CLI_PYTHON")
+                        .and_then(|python| env_root_of(Path::new(&python))),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            };
+            if let Some(hint) =
+                activated_environment_hint(std::env::var_os("VIRTUAL_ENV"), &managed)
+            {
+                eprintln!("{hint}");
+            }
         }
         project_interpreter = interpreter;
         rocm_core::Examination::probe_with_interpreters(
@@ -199,104 +204,93 @@ impl ManagedEnvironments {
     }
 }
 
-/// The project Python environment `rocm diagnose` reads torch from instead of
-/// the managed runtime or `PATH`, and a note for stderr when there is one.
+/// The project Python environment `rocm diagnose --python` names, which the
+/// diagnosis reads torch from instead of the managed runtime or `PATH`.
 ///
 /// `--python` takes an interpreter, or a folder holding one, either in its
 /// `bin`/`Scripts` folder (a venv) or directly (an embedded or conda Python on
 /// Windows). One that names no runnable interpreter is refused, since the user
 /// asked about it by name.
-///
-/// An activated environment (`VIRTUAL_ENV`) is only ambient. One this CLI
-/// manages is the managed runtime's business and is passed over silently. Any
-/// other is read when no managed runtime is active: activating it put its
-/// interpreter first on `PATH`, so that is the torch the diagnosis would read
-/// anyway, now under its own name. With a runtime active, the diagnosis keeps
-/// to the runtime's torch, which the engines load, and the note says how to
-/// ask about the activated environment instead; one whose interpreter is
-/// missing is passed over with a note too.
 fn project_environment_interpreter(
     python: Option<&Path>,
-    virtual_env: Option<OsString>,
-    runtime_active: bool,
-    managed: &ManagedEnvironments,
-) -> Result<(Option<rocm_core::FrameworkInterpreter>, Option<String>)> {
-    let interpreter = |python: PathBuf, origin| rocm_core::FrameworkInterpreter {
-        python,
-        library_paths: Vec::new(),
-        origin,
+) -> Result<Option<rocm_core::FrameworkInterpreter>> {
+    let Some(python) = python else {
+        return Ok(None);
     };
-    if let Some(python) = python {
-        // Absolute, so a bare `python` names the file in this folder rather
-        // than whatever `python` the spawn finds on PATH.
-        let python = std::path::absolute(python).unwrap_or_else(|_| python.to_path_buf());
-        let resolved = if python.is_dir() {
-            let in_bin = rocm_core::runtime_python_executable_in_env(&python);
-            if is_runnable_file(&in_bin) {
-                in_bin
-            } else {
-                python.join(rocm_core::runtime_python_executable_name())
-            }
+    // Absolute, so a bare `python` names the file in this folder rather
+    // than whatever `python` the spawn finds on PATH.
+    let python = std::path::absolute(python).unwrap_or_else(|_| python.to_path_buf());
+    let resolved = if python.is_dir() {
+        let in_bin = rocm_core::runtime_python_executable_in_env(&python);
+        if is_runnable_file(&in_bin) {
+            in_bin
         } else {
-            python
-        };
-        if !is_runnable_file(&resolved) {
-            bail!(
-                "--python: no Python interpreter at {}. Pass the interpreter itself, or an \
-                 environment folder that holds {} or {}.",
-                resolved.display(),
-                Path::new(rocm_core::runtime_python_bin_dir_name())
-                    .join(rocm_core::runtime_python_executable_name())
-                    .display(),
-                rocm_core::runtime_python_executable_name()
-            );
+            python.join(rocm_core::runtime_python_executable_name())
         }
-        return Ok((
-            Some(interpreter(
-                resolved,
-                rocm_core::InterpreterOrigin::PythonFlag,
-            )),
-            None,
-        ));
-    }
-    let Some(env_root) = virtual_env.filter(|root| !root.is_empty()) else {
-        return Ok((None, None));
+    } else {
+        python
     };
-    let env_root = PathBuf::from(env_root);
-    if managed.contains(&env_root) {
-        return Ok((None, None));
+    if !is_runnable_file(&resolved) {
+        bail!(
+            "--python: no Python interpreter at {}. Pass the interpreter itself, or an \
+             environment folder that holds {} or {}.",
+            resolved.display(),
+            Path::new(rocm_core::runtime_python_bin_dir_name())
+                .join(rocm_core::runtime_python_executable_name())
+                .display(),
+            rocm_core::runtime_python_executable_name()
+        );
     }
-    let python = rocm_core::runtime_python_executable_in_env(&env_root);
-    if !is_runnable_file(&python) {
-        return Ok((
-            None,
-            Some(format!(
-                "Note: VIRTUAL_ENV names {}, which has no interpreter at {}; examining the \
-                 usual one instead.",
-                env_root.display(),
-                python.display()
-            )),
-        ));
+    Ok(Some(rocm_core::FrameworkInterpreter {
+        python: resolved,
+        library_paths: Vec::new(),
+        origin: rocm_core::InterpreterOrigin::PythonFlag,
+    }))
+}
+
+/// A note for stderr naming the `--python` command that diagnoses the
+/// environment `VIRTUAL_ENV` names, when that is one of the user's own.
+///
+/// Only a hint: the diagnosis does not read an activated environment as a
+/// project environment, though with no managed runtime its interpreter is the
+/// `python` on PATH the diagnosis reads anyway. None for an environment this
+/// CLI manages (the managed runtime's business) and for one with no
+/// interpreter, which `--python` would refuse.
+fn activated_environment_hint(
+    virtual_env: Option<OsString>,
+    managed: &ManagedEnvironments,
+) -> Option<String> {
+    let env_root = PathBuf::from(virtual_env.filter(|root| !root.is_empty())?);
+    if managed.contains(&env_root)
+        || !is_runnable_file(&rocm_core::runtime_python_executable_in_env(&env_root))
+    {
+        return None;
     }
-    if runtime_active {
-        return Ok((
-            None,
-            Some(format!(
-                "Note: this diagnosis reads the managed runtime's torch, which the engines load, \
-                 not the activated environment at {}. To diagnose that environment's torch, run \
-                 `rocm diagnose --python {}`.",
-                env_root.display(),
-                env_root.display()
-            )),
-        ));
-    }
-    Ok((
-        Some(interpreter(
-            python,
-            rocm_core::InterpreterOrigin::VirtualEnv,
-        )),
-        None,
+    Some(format!(
+        "Note: an environment is activated ({}). It is not read as a project \
+         environment; to check its torch as one, run `rocm diagnose --python {}`.",
+        env_root.display(),
+        quote_path_to_paste(&env_root.to_string_lossy(), cfg!(windows))
     ))
+}
+
+/// `path` as one word of a command line to paste.
+///
+/// POSIX quoting off Windows. On Windows a venv is activated from `cmd.exe`
+/// (`activate.bat`) as often as from PowerShell (`Activate.ps1`), and `cmd.exe`
+/// keeps single quotes as part of the word, so a path is left bare when every
+/// character in it is inert to both, and is otherwise wrapped in double
+/// quotes, which both read as one word. A Windows path cannot hold a `"`.
+fn quote_path_to_paste(path: &str, windows: bool) -> String {
+    if !windows {
+        return crate::shell_quote::shell_quote(path);
+    }
+    let inert = |c: char| c.is_ascii_alphanumeric() || "\\/:._-".contains(c);
+    if !path.is_empty() && path.chars().all(inert) {
+        path.to_owned()
+    } else {
+        format!("\"{path}\"")
+    }
 }
 
 /// A file this process could start: on Unix, one with an execute bit set.
@@ -986,16 +980,6 @@ mod tests {
         );
     }
 
-    /// [`project_environment_interpreter`]'s interpreter, without the note, on
-    /// a host with no managed runtime active.
-    fn resolve(
-        python: Option<&Path>,
-        virtual_env: Option<OsString>,
-        managed: &ManagedEnvironments,
-    ) -> Result<Option<rocm_core::FrameworkInterpreter>> {
-        project_environment_interpreter(python, virtual_env, false, managed).map(|(found, _)| found)
-    }
-
     /// The interpreter a project environment folder holds, created runnable.
     fn plant_env_interpreter(root: &Path) -> PathBuf {
         let python = rocm_core::runtime_python_executable_in_env(root);
@@ -1009,7 +993,7 @@ mod tests {
         let root = crate::test_support::TestRoot::new("rocm-cli-diagnose-python-flag");
         let python = plant_env_interpreter(&root);
         for named in [python.as_path(), root.path()] {
-            let interpreter = resolve(Some(named), None, &ManagedEnvironments::default())
+            let interpreter = project_environment_interpreter(Some(named))
                 .unwrap()
                 .expect("--python names an environment");
             assert_eq!(interpreter.python, python, "{}", named.display());
@@ -1025,7 +1009,7 @@ mod tests {
         let root = crate::test_support::TestRoot::new("rocm-cli-diagnose-python-embedded");
         let python = root.join(rocm_core::runtime_python_executable_name());
         rocm_core::fake_executable::write_fake_executable(&python, "#!/bin/sh\n").unwrap();
-        let interpreter = resolve(Some(root.path()), None, &ManagedEnvironments::default())
+        let interpreter = project_environment_interpreter(Some(root.path()))
             .unwrap()
             .expect("--python names an environment");
         assert_eq!(interpreter.python, python);
@@ -1043,8 +1027,8 @@ mod tests {
             refused.push(root.join("pyvenv.cfg"));
         }
         for named in refused {
-            let error = resolve(Some(&named), None, &ManagedEnvironments::default())
-                .expect_err("no interpreter there");
+            let error =
+                project_environment_interpreter(Some(&named)).expect_err("no interpreter there");
             assert!(
                 error
                     .to_string()
@@ -1064,7 +1048,7 @@ mod tests {
         rocm_core::fake_executable::write_fake_executable(&python, "#!/bin/sh\n").unwrap();
         let cwd = std::env::current_dir().unwrap();
         let relative = pathdiff_from(&cwd, &python);
-        let interpreter = resolve(Some(&relative), None, &ManagedEnvironments::default())
+        let interpreter = project_environment_interpreter(Some(&relative))
             .unwrap()
             .expect("--python names an environment");
         assert!(
@@ -1097,39 +1081,85 @@ mod tests {
         relative
     }
 
+    /// An activated environment is not read as a project environment: the
+    /// hint names the command that asks about it -- which then reads it.
     #[test]
-    fn an_activated_environment_is_read_unless_python_names_another() {
-        let activated = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv");
-        let activated_python = plant_env_interpreter(&activated);
-        let named = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv-named");
-        let named_python = plant_env_interpreter(&named);
-
-        let from_env = resolve(
-            None,
-            Some(activated.as_os_str().to_owned()),
+    fn an_activated_environment_is_named_not_read() {
+        let root = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv");
+        plant_env_interpreter(&root);
+        let hint = activated_environment_hint(
+            Some(root.as_os_str().to_owned()),
             &ManagedEnvironments::default(),
         )
-        .unwrap()
-        .expect("VIRTUAL_ENV names an environment");
-        assert_eq!(from_env.python, activated_python);
-        assert_eq!(from_env.origin, rocm_core::InterpreterOrigin::VirtualEnv);
+        .expect("the user is told how to ask about the environment");
+        let command = format!(
+            "rocm diagnose --python {}",
+            crate::shell_quote::shell_quote(&root.path().to_string_lossy())
+        );
+        assert!(hint.contains(&format!("`{command}`")), "{hint}");
+        // The command the hint names reads that environment.
+        let named = project_environment_interpreter(Some(root.path()))
+            .unwrap()
+            .expect("--python reads it");
+        assert_eq!(named.origin, rocm_core::InterpreterOrigin::PythonFlag);
+    }
 
-        let flag_wins = resolve(
-            Some(&named),
-            Some(activated.as_os_str().to_owned()),
+    /// The hint is a line to paste: a path with a space in it stays one word.
+    #[test]
+    fn the_hint_quotes_an_environment_path_for_the_shell() {
+        let parent = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv-spaced");
+        let root = parent.join("my project").join(".venv");
+        plant_env_interpreter(&root);
+        let hint = activated_environment_hint(
+            Some(root.clone().into_os_string()),
             &ManagedEnvironments::default(),
         )
-        .unwrap()
-        .expect("--python names an environment");
-        assert_eq!(flag_wins.python, named_python);
-        assert_eq!(flag_wins.origin, rocm_core::InterpreterOrigin::PythonFlag);
+        .expect("a hint");
+        let command = hint
+            .split('`')
+            .nth(1)
+            .expect("the hint names a command in backticks");
+        assert_eq!(
+            shlex::split(command),
+            Some(vec![
+                "rocm".to_owned(),
+                "diagnose".to_owned(),
+                "--python".to_owned(),
+                root.display().to_string(),
+            ]),
+            "{hint}"
+        );
+    }
+
+    /// On Windows the pasted path has to survive `cmd.exe`, which keeps single
+    /// quotes as part of the word: bare when nothing in it needs quoting,
+    /// double-quoted otherwise.
+    #[test]
+    fn a_windows_path_is_quoted_for_cmd_and_powershell_alike() {
+        assert_eq!(
+            quote_path_to_paste("C:\\Users\\me\\proj\\.venv", true),
+            "C:\\Users\\me\\proj\\.venv"
+        );
+        assert_eq!(
+            quote_path_to_paste("C:\\Users\\me\\My Projects\\.venv", true),
+            "\"C:\\Users\\me\\My Projects\\.venv\""
+        );
+        assert_eq!(
+            quote_path_to_paste("C:\\apps\\a&b\\.venv", true),
+            "\"C:\\apps\\a&b\\.venv\""
+        );
+        assert_eq!(
+            quote_path_to_paste("/home/me/My Projects/.venv", false),
+            "'/home/me/My Projects/.venv'"
+        );
     }
 
     /// `rocm engines shell` and a ComfyUI launch export their own environment,
     /// under the CLI's data folder, as `VIRTUAL_ENV`: that is the managed
-    /// runtime's torch, not a project of the user's.
+    /// runtime's torch, not a project of the user's, so there is nothing to
+    /// hint.
     #[test]
-    fn an_activated_environment_the_cli_manages_is_left_to_the_managed_runtime() {
+    fn an_activated_environment_the_cli_manages_gets_no_hint() {
         let data = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv-managed");
         let env = data.join("venv");
         plant_env_interpreter(&env);
@@ -1146,79 +1176,36 @@ mod tests {
             ),
         ] {
             assert!(
-                resolve(None, activated(), &environments).unwrap().is_none(),
+                activated_environment_hint(activated(), &environments).is_none(),
                 "{why}"
             );
         }
-        // The control: the same environment, managed by nothing, is read.
+        // The control: the same environment, managed by nothing, is named.
         let elsewhere = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv-elsewhere");
         assert!(
-            resolve(
-                None,
+            activated_environment_hint(
                 activated(),
                 &managed(vec![elsewhere.to_path_buf()], Vec::new())
             )
-            .unwrap()
             .is_some()
         );
     }
 
-    /// An activated environment is ambient, so one that is empty, or whose
-    /// interpreter is gone, leaves the usual interpreter to be read -- saying
-    /// so for the one whose interpreter is gone.
+    /// An activated environment that is empty, unset, or whose interpreter is
+    /// gone gets no hint: `--python` would refuse it.
     #[test]
-    fn an_activated_environment_without_an_interpreter_is_passed_over() {
+    fn an_activated_environment_without_an_interpreter_gets_no_hint() {
         let root = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv-gone");
-        let (interpreter, note) = project_environment_interpreter(
-            None,
+        for virtual_env in [
             Some(root.as_os_str().to_owned()),
-            false,
-            &ManagedEnvironments::default(),
-        )
-        .unwrap();
-        assert!(interpreter.is_none());
-        let note = note.expect("the user is told the environment was passed over");
-        assert!(
-            note.starts_with(&format!(
-                "Note: VIRTUAL_ENV names {}, which has no interpreter",
-                root.display()
-            )) && note.ends_with("examining the usual one instead."),
-            "{note}"
-        );
-        assert!(
-            resolve(None, Some(OsString::new()), &ManagedEnvironments::default())
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            resolve(None, None, &ManagedEnvironments::default())
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    /// With a managed runtime active, the diagnosis keeps to the torch the
-    /// engines load, and the note names the command that asks about the
-    /// activated environment instead -- which then reads it.
-    #[test]
-    fn an_activated_environment_beside_a_managed_runtime_is_named_not_read() {
-        let root = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv-beside-runtime");
-        plant_env_interpreter(&root);
-        let (interpreter, note) = project_environment_interpreter(
+            Some(OsString::new()),
             None,
-            Some(root.as_os_str().to_owned()),
-            true,
-            &ManagedEnvironments::default(),
-        )
-        .unwrap();
-        assert!(interpreter.is_none());
-        let note = note.expect("the user is told how to ask about the environment");
-        let command = format!("rocm diagnose --python {}", root.display());
-        assert!(note.contains(&format!("`{command}`")), "{note}");
-        // The command the note names reads that environment.
-        let named = resolve(Some(root.path()), None, &ManagedEnvironments::default())
-            .unwrap()
-            .expect("--python reads it");
-        assert_eq!(named.origin, rocm_core::InterpreterOrigin::PythonFlag);
+        ] {
+            assert_eq!(
+                activated_environment_hint(virtual_env.clone(), &ManagedEnvironments::default()),
+                None,
+                "{virtual_env:?}"
+            );
+        }
     }
 }

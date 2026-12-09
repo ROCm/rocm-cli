@@ -788,12 +788,13 @@ closing line names the first cause listed.
 - `--python PATH` points the PyTorch checks at a Python environment of your
   own, such as the one a ComfyUI install brings: pass its interpreter, or the
   folder holding it (as `bin/python`, `Scripts\python.exe` on Windows, or
-  directly). Without it, the active managed runtime's interpreter is read, and
-  if an environment of your own is activated (`VIRTUAL_ENV`) a note on stderr
-  names the `--python` command for it. With no managed runtime, an activated
-  environment is read under its own name (it is then the `python` on `PATH`
-  anyway), and otherwise the `python` on `PATH`. An environment the CLI manages,
-  such as the one `rocm engines shell` activates, is never taken for yours. The
+  directly). Without it, the active managed runtime's interpreter is read, or
+  else the `python` on `PATH`. An activated environment of your own
+  (`VIRTUAL_ENV`) is never read as a project environment: a note on stderr
+  names the `--python` command for it. (With no managed runtime its
+  interpreter is still the `python` on `PATH`, which is read as such.) An
+  environment the CLI manages, such as the
+  one `rocm engines shell` activates, gets no note. The
   report then opens with the interpreter it read, that torch's build, and the
   HIP runtime library torch loaded (`python_environment` in `--json`). `fix-8-wheel-rocm` reports a torch there built for another ROCm
   release than the system's, as it does for the `python` on `PATH` (not one

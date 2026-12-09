@@ -130,8 +130,6 @@ pub enum InterpreterOrigin {
     ManagedRuntime,
     /// The interpreter `rocm diagnose --python` named.
     PythonFlag,
-    /// The interpreter of the environment `VIRTUAL_ENV` names.
-    VirtualEnv,
 }
 
 impl InterpreterOrigin {
@@ -142,7 +140,6 @@ impl InterpreterOrigin {
         match self {
             Self::ManagedRuntime => "managed-runtime",
             Self::PythonFlag => "python-flag",
-            Self::VirtualEnv => "virtual-env",
         }
     }
 
@@ -150,7 +147,7 @@ impl InterpreterOrigin {
     /// no interpreter was handed over for (`"path"`, `""`).
     #[must_use]
     pub fn from_framework_source(source: &str) -> Option<Self> {
-        [Self::ManagedRuntime, Self::PythonFlag, Self::VirtualEnv]
+        [Self::ManagedRuntime, Self::PythonFlag]
             .into_iter()
             .find(|origin| origin.framework_source() == source)
     }
@@ -159,7 +156,7 @@ impl InterpreterOrigin {
     /// managed runtime.
     #[must_use]
     pub const fn is_project_environment(self) -> bool {
-        matches!(self, Self::PythonFlag | Self::VirtualEnv)
+        matches!(self, Self::PythonFlag)
     }
 }
 

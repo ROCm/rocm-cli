@@ -1344,8 +1344,8 @@ pub fn run_rocm_with_env(
 
 /// Shell variables cleared from every command a scenario runs.
 ///
-/// An activated Python environment changes what `rocm diagnose` reads, and a
-/// `rocm engines shell` exports the others beside it. A scenario that wants
+/// An activated Python environment adds a note to what `rocm diagnose` prints,
+/// and a `rocm engines shell` exports the others beside it. A scenario that wants
 /// one sets it through `command_env`.
 pub const AMBIENT_ENV_TO_CLEAR: [&str; 4] = [
     "VIRTUAL_ENV",

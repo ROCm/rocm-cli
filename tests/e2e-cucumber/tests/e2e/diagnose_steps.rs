@@ -6927,7 +6927,10 @@ fn project_python_env(world: &E2eWorld) -> std::path::PathBuf {
         .as_ref()
         .expect("no isolated root")
         .path()
-        .join("project-env")
+        // A space, as in a user's "My Projects" folder: a command naming this
+        // path must quote it.
+        .join("my project")
+        .join(".venv")
 }
 
 #[given("a machine with an AMD GPU planted in its kernel topology")]
@@ -6995,9 +6998,27 @@ async fn user_diagnoses_project_python_env(world: &mut E2eWorld) {
 
 #[given("the user has activated that Python environment")]
 async fn user_activated_project_python_env(world: &mut E2eWorld) {
-    // What `source <env>/bin/activate` exports for the CLI to read.
-    let env = project_python_env(world).into_os_string();
-    world.command_env.push(("VIRTUAL_ENV", env));
+    // What `source <env>/bin/activate` exports for the CLI to read: the
+    // environment's folder, and its interpreters first on PATH, ahead of any
+    // PATH an earlier step set.
+    let env = project_python_env(world);
+    let bin = rocm_core::runtime_python_executable_in_env(&env)
+        .parent()
+        .expect("a bin dir")
+        .to_path_buf();
+    let earlier = world
+        .command_env
+        .iter()
+        .rposition(|(key, _)| *key == "PATH")
+        .map(|at| world.command_env.remove(at).1)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&earlier)))
+        .expect("PATH entries cannot hold a separator");
+    world.command_env.push(("PATH", path));
+    world
+        .command_env
+        .push(("VIRTUAL_ENV", env.into_os_string()));
 }
 
 #[when("the user diagnoses this machine for a Python environment that does not exist")]
@@ -7025,24 +7046,63 @@ async fn assert_missing_python_env_refused(world: &mut E2eWorld) {
 }
 
 #[then(
-    regex = r"^the report opens with that environment's interpreter, named by (--python|VIRTUAL_ENV), and its CPU-only torch$"
+    "the report opens with that environment's interpreter, named by --python, and its CPU-only torch"
 )]
-async fn assert_report_opens_with_the_project_env(world: &mut E2eWorld, named_by: String) {
+async fn assert_report_opens_with_the_project_env(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no diagnose output");
     assert_eq!(world.cli_rc, Some(0), "{output}\n{:?}", world.cli_stderr);
     let python = rocm_core::runtime_python_executable_in_env(&project_python_env(world));
     let expected = format!(
-        "Python environment: {} (from {named_by})\n  torch: 2.9.0+cpu -- a CPU-only build\n  \
+        "Python environment: {} (from --python)\n  torch: 2.9.0+cpu -- a CPU-only build\n  \
          HIP runtime library loaded: none found\n",
         python.display()
     );
     assert!(output.starts_with(&expected), "{output}");
 }
 
+#[then("the report does not describe the activated environment as a project environment")]
+async fn assert_report_ignores_the_activated_env(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no diagnose output");
+    assert_eq!(world.cli_rc, Some(0), "{output}\n{:?}", world.cli_stderr);
+    assert!(!output.starts_with("Python environment:"), "{output}");
+    // The check kept for a project environment's torch does not fire, though
+    // the PATH probe read this CPU-only one beside the planted AMD GPU.
+    assert!(
+        !output.contains("is a CPU-only build: it runs on the CPU"),
+        "{output}"
+    );
+}
+
+#[then("the CLI does not suggest diagnosing the activated environment with --python")]
+async fn assert_no_activated_env_hint(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.as_ref().expect("no diagnose stderr");
+    assert!(!stderr.contains("rocm diagnose --python"), "{stderr}");
+}
+
+#[then("the CLI names the command that diagnoses the activated environment, ready to paste")]
+async fn assert_activated_env_hint(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.as_ref().expect("no diagnose stderr");
+    let env = project_python_env(world).display().to_string();
+    let command = stderr
+        .lines()
+        .find(|line| line.contains("rocm diagnose --python"))
+        .and_then(|line| line.split('`').nth(1))
+        .unwrap_or_else(|| panic!("no `rocm diagnose --python` command on stderr:\n{stderr}"));
+    assert_eq!(
+        shlex::split(command),
+        Some(
+            ["rocm", "diagnose", "--python", env.as_str()]
+                .map(str::to_owned)
+                .to_vec()
+        ),
+        "{stderr}"
+    );
+}
+
 #[then(
-    regex = r"^the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter (--python named|VIRTUAL_ENV names)$"
+    "the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter --python named"
 )]
-async fn assert_wheel_cause_names_the_cpu_torch(world: &mut E2eWorld, named_by: String) {
+async fn assert_wheel_cause_names_the_cpu_torch(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no diagnose output");
     let block = cause_block(output, "fix-8-wheel-rocm");
     assert!(
@@ -7056,13 +7116,8 @@ async fn assert_wheel_cause_names_the_cpu_torch(world: &mut E2eWorld, named_by: 
         ),
         "{text}"
     );
-    let source = if named_by == "--python named" {
-        "the interpreter --python named"
-    } else {
-        "the environment VIRTUAL_ENV names"
-    };
     assert!(
-        text.contains(source) && text.contains("<interpreter> -m pip"),
+        text.contains("the interpreter --python named") && text.contains("<interpreter> -m pip"),
         "{text}"
     );
     // Established on the examination alone: no symptom was given.

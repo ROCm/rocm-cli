@@ -84,8 +84,7 @@ pub(super) fn probe_framework(
                 probe_pytorch(e, interpreter);
                 // An environment named with `--python` is the answer, torch or
                 // not: a llama.cpp on PATH would replace it with a framework
-                // from somewhere else. An activated one is only ambient, as
-                // the `python` on PATH is, so llama.cpp is still asked.
+                // from somewhere else.
                 if e.framework == "pytorch"
                     || interpreter.is_some_and(|i| i.origin == InterpreterOrigin::PythonFlag)
                 {
@@ -107,23 +106,17 @@ fn probe_pytorch(e: &mut Examination, interpreter: Option<&FrameworkInterpreter>
     }
 }
 
-/// Probe the torch of a Python environment the user named, with `rocm diagnose
-/// --python` or by `VIRTUAL_ENV`.
+/// Probe the torch of a Python environment the user named with `rocm diagnose
+/// --python`.
 ///
 /// Like the runtime probe, it never falls back to the `PATH` interpreter: the
 /// user asked about this environment, and an answer about another one would be
-/// reported under its name. (`probe_framework`'s `Auto` still asks llama.cpp
-/// after an activated environment, as it does after the `PATH` interpreter.)
-/// Its loader path is left as the user's own, since a project environment is
-/// started by the user's shell, not by this CLI.
+/// reported under its name. Its loader path is left as the user's own, since a
+/// project environment is started by the user's shell, not by this CLI.
 fn probe_pytorch_in_project_env(e: &mut Examination, interpreter: &FrameworkInterpreter) {
     e.framework_source = interpreter.origin.framework_source().to_owned();
-    let named_by = match interpreter.origin {
-        InterpreterOrigin::VirtualEnv => "the environment VIRTUAL_ENV names",
-        _ => "--python",
-    };
     e.framework_notes.push(format!(
-        "Probed torch with the interpreter of {named_by}: {}",
+        "Probed torch with the interpreter of --python: {}",
         interpreter.python.display()
     ));
     let (rc, out, err) = run(
@@ -905,14 +898,14 @@ mod tests {
         let interpreter = FrameworkInterpreter {
             python,
             library_paths: Vec::new(),
-            origin: InterpreterOrigin::VirtualEnv,
+            origin: InterpreterOrigin::PythonFlag,
         };
         let mut e = Examination::default();
         probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
         std::fs::remove_dir_all(&root).ok();
 
         assert_eq!(e.framework, "pytorch");
-        assert_eq!(e.framework_source, "virtual-env");
+        assert_eq!(e.framework_source, "python-flag");
         assert_eq!(e.framework_rocm_version, "");
         assert_eq!(e.framework_hip_library, "");
         assert!(!e.framework_directml);
@@ -1123,30 +1116,6 @@ mod tests {
                 .ends_with("then failed: RuntimeError: HIP error: invalid device ordinal")),
             "{:?}",
             e.framework_notes
-        );
-    }
-
-    /// An activated environment is ambient, as the `python` on PATH is, so
-    /// with no torch in it llama.cpp is still asked: its note, or its answer,
-    /// is in the examination.
-    #[test]
-    #[cfg(unix)]
-    fn an_activated_environment_without_torch_still_asks_llama_cpp() {
-        let (root, interpreter) = plant_replying_interpreter(
-            "activated-no-torch",
-            r#"{"ok":false,"error":"ModuleNotFoundError: No module named 'torch'"}"#,
-            InterpreterOrigin::VirtualEnv,
-        );
-        let mut e = Examination::default();
-        probe_framework(&mut e, FrameworkProbe::Auto, Some(&interpreter));
-        std::fs::remove_dir_all(&root).ok();
-
-        assert!(
-            e.framework == "llama-cpp"
-                || e.framework_notes
-                    .iter()
-                    .any(|note| note.contains("llama.cpp")),
-            "{e:?}"
         );
     }
 }
