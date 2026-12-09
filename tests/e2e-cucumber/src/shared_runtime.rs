@@ -508,6 +508,13 @@ fn list_folder(folder: &Path) -> String {
 /// `ensure_uv_venv` in `apps/rocm/src/therock/python.rs` keeps an environment whose
 /// Python still runs.
 ///
+/// The pre-warm does not repair a runtime that lost its interpreter this way: `assess`
+/// in `xtask/src/e2e_prewarm.rs` evicts only a runtime whose install root left the tree,
+/// and `ensure_uv_venv` hands an environment whose `bin/python` no longer resolves to
+/// `uv venv`, which refuses the existing folder. A persistent pre-warm tree that already
+/// holds such a runtime keeps failing until its `<prewarm>` folder is removed and the
+/// next run installs afresh.
+///
 /// `None` when:
 /// - `ambient` names a non-blank interpreter folder: the CLI honours that as it is
 ///   (`resolve_uv_python_install_dir` in `uv.rs`), and the pre-warm used it too.

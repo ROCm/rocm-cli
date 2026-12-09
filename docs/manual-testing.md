@@ -989,8 +989,8 @@ Confirm the following through the dashboard and the external server:
 - Setting `enable_lemonade` to `false` disables external discovery on the next
   embedded-daemon launch; managed service records remain visible.
 
-Native Windows has no live dashboard telemetry. These dashboard checks apply to
-Linux and WSL, not the native Windows CLI.
+Native Windows runs no embedded daemon, so it has no external discovery. These
+dashboard checks apply to Linux and WSL, not the native Windows CLI.
 
 ## 4. Local Server Records
 
@@ -2824,7 +2824,9 @@ HSA_OVERRIDE_GFX_VERSION=11.0.0 rocm diagnose --json
   `source:` line.
 
 The e2e scenarios `diagnose-62`, `diagnose-63` and `diagnose-64` run these three
-checks on every lane.
+checks on every lane. On a desktop with an AMD APU beside a discrete AMD GPU
+whose torch covers only the discrete one, `fix-9-igpu-dgpu` is credited with
+the paste instead of `fix-1-arch` (see 15b).
 
 ### 15a. A GPU the container cannot reach ranks first
 
@@ -2846,6 +2848,39 @@ docker run --rm -v "$(command -v rocm)":/usr/local/bin/rocm:ro ubuntu:24.04 rocm
 The e2e scenario `diagnose-90` runs the ranking on a planted host on every
 Linux lane, with a pasted out-of-memory error as the higher-scoring finding,
 because a planted host cannot shrink `/dev/shm`.
+
+### 15b. The architecture cause on an APU plus discrete GPU desktop
+
+On Linux with an AMD APU beside an AMD discrete GPU (a Ryzen 7000 desktop with a
+Radeon RX 7000 card, say), no managed runtime active for these three commands
+(`rocm examine --json` shows `framework_source` as `path`), and a PyTorch ROCm wheel on `PATH` whose
+`torch.cuda.get_arch_list()` names the discrete GPU's target and not the
+integrated one's, with no `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` or
+`CUDA_VISIBLE_DEVICES` in the environment:
+
+```bash
+rocm diagnose --json
+rocm diagnose --symptom 'HSA_STATUS_ERROR_INVALID_ISA' --json
+HIP_VISIBLE_DEVICES=0 rocm diagnose --symptom 'HSA_STATUS_ERROR_INVALID_ISA' --json
+```
+
+- In the first two, `fix-1-arch` is not in `matched` and `fix-9-igpu-dgpu` is:
+  the integrated GPU is the one `fix-9-igpu-dgpu` advises hiding, so a wheel
+  without it is not a fault, and an ISA error on this host is that GPU's.
+- In the third, with a device mask set, `fix-1-arch` names the integrated
+  GPU's target as missing from the arch list. Which GPU the mask leaves visible
+  is not read, so its commands are comments only.
+
+On a simulated desktop on every Linux lane, `diagnose-101` runs the first,
+`diagnose-105` runs the second with a rocBLAS paste, `diagnose-102` runs the
+third with `HIP_VISIBLE_DEVICES=1` and nothing pasted, and `diagnose-103`
+checks that `CUDA_VISIBLE_DEVICES` counts as a mask. `diagnose-104` checks the
+remedy for a managed runtime's torch, and the fix-1 unit tests in
+[host.rs](../crates/rocm-core/src/diagnose/host.rs) cover its other routes on
+fixtures. What a fixture cannot show is the install on real hardware: where
+`fix-1-arch` advises `rocm install sdk --family <target>` as the line to run
+(the torch it judged is a managed runtime's), run it, then check that `rocm
+examine --json`'s `framework_arch_list` names the target.
 
 ## 16. Dashboard Chat With A Small-Context Local Model
 

@@ -40,6 +40,16 @@ pub(crate) const COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED: &str = "Neither opti
 /// for the user to read. The `\$` keeps the anchor literal in sh, bash and fish.
 pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "^($(stat -c %G /dev/kfd 2>/dev/null)|render|video)\$" && ls -l /dev/kfd && rocminfo | head -n 5"#;
 
+/// fix-1's verify line where the torch to check is the one `python` runs.
+pub(crate) const ARCH_TORCH_VERIFY: &str =
+    "python -c \"import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())\"";
+/// fix-1's verify line where the torch to check is a managed runtime's:
+/// `rocm examine` probes the active runtime's interpreter, not `PATH`'s.
+pub(crate) const ARCH_SDK_VERIFY: &str = "rocm examine --json";
+/// What `rocm install sdk` does to the torch fix-1 judged, shared by this
+/// recipe and the `Fix` `diagnose/host.rs`'s `check_1_arch_not_in_wheel` builds.
+pub(crate) const ARCH_SDK_INSTALL_NOTE: &str = "`rocm install sdk` installs into a new managed runtime, which becomes the active default. When another runtime already is, it asks first in a terminal, and outside one it needs --approve-replacing-active-default. It does not change a Python environment of your own, such as a venv, a conda environment or the torch on `PATH`, which keeps the build it has. `rocm examine --json` reads the managed runtime's torch: its framework_arch_list should name the GPU.";
+
 /// The placeholder fix-9's lines carry for the discrete GPU's index, which only
 /// the user can name (`--device-index`).
 pub(crate) const DGPU_INDEX: &str = "<dGPU-index>";
@@ -226,7 +236,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-1-arch",
         title: "GPU gfx target not in framework arch list",
-        rationale: "Your GPU's gfx target is not in the framework wheel's compiled kernel list. Re-install the framework from an index that includes this gfx, OR rebuild llama.cpp with AMDGPU_TARGETS=<gfx>.",
+        rationale: "Your GPU's gfx target is not in the framework wheel's compiled kernel list. Re-install the framework from an index that includes this gfx, or install PyTorch built for it into a managed runtime (`rocm install sdk --family <gfx_target>`), OR rebuild llama.cpp with AMDGPU_TARGETS=<gfx_target>.",
         commands: &[
             "# PyTorch (Linux): a nightly often carries kernels a release has not shipped yet.",
             "# Pick the nightly for the ROCm X.Y release you have, not an older one.",
@@ -234,17 +244,21 @@ pub(super) const RECIPES: &[FixRecipe] = &[
             "pip install --pre torch torchvision torchaudio \\",
             "  --index-url https://download.pytorch.org/whl/nightly/rocm7.14",
             "# PyTorch (Windows): use TheRock's per-gfx wheels (https://github.com/ROCm/TheRock).",
+            "# Or PyTorch built for the GPU, in a managed runtime, with the gfx target `rocm examine` reports for it:",
+            "#   rocm install sdk --family <gfx_target>",
+            "# Where `rocm diagnose` says no ROCm build exists for the GPU, no install adds its kernels.",
             "# llama.cpp:",
-            "# cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=<your_gfx_target>",
+            "# cmake -B build -DGGML_HIP=ON \"-DAMDGPU_TARGETS=<gfx_target>\"",
             "# cmake --build build -j",
         ],
         needs_sudo: false,
         needs_reboot: false,
         needs_relogin: false,
-        verify: "python -c \"import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())\"",
+        verify: ARCH_TORCH_VERIFY,
         verify_linux: None,
         notes: &[
             "TheRock per-gfx wheels are the recommended fallback when the official pytorch index does not yet cover your gfx (and the only first-party option on Windows AMD).",
+            ARCH_SDK_INSTALL_NOTE,
             "HSA_OVERRIDE_GFX_VERSION is NOT the right fix here -- it papers over the mismatch and risks page faults at runtime.",
         ],
         doc_url: Some(
@@ -1249,6 +1263,12 @@ pub(crate) fn recipe_verify_notes_and_run_commands(
             .collect::<Vec<_>>();
         (recipe.verify, recipe.notes, run_commands)
     })
+}
+
+/// Test-only: every command line of `fix_id`'s recipe, comments included.
+#[cfg(test)]
+pub(crate) fn recipe_commands(fix_id: &str) -> Option<&'static [&'static str]> {
+    find_recipe(fix_id).map(|recipe| recipe.commands)
 }
 
 /// Test-only: the ids of the recipes that act on the machine somewhere, that

@@ -48,6 +48,32 @@ pub(super) const KEYWORDS_INVALID_ISA: KeywordTable = &[
         35,
         "error names a missing gfx in arch list",
     ),
+    // The error's name and its message are one signal, so they are one entry:
+    // a line printing both counts once.
+    (
+        "hiperrorinvalidkernelfile|invalid kernel file",
+        45,
+        "error mentions hipErrorInvalidKernelFile ('invalid kernel file')",
+    ),
+    (
+        "device kernel image is invalid",
+        35,
+        "error mentions 'device kernel image is invalid'",
+    ),
+    // rocBLAS and hipBLASLt load their kernels from one TensileLibrary file per
+    // gfx target, so a build that does not cover the GPU fails on that file.
+    // Weighted to match on its own, as `HSA_STATUS_ERROR_INVALID_ISA` is: it
+    // names the per-target library that is absent. The read or load must be of
+    // the file itself -- its bare name, a path with no space that runs to it,
+    // or a quoted path, which may hold one -- or the failure words must follow
+    // its name directly, so a line that names a library that loaded beside
+    // some other failure does not count. "could not find" is left out:
+    // rocBLAS says it of a GEMM size the library has no solution for.
+    (
+        r#"(?:cannot read|could not (?:load|open)) (?:"(?:[a-z]:\\|/)[^\n"]*?|(?:[a-z]:\\|/)\S*?)?tensilelibrary|tensilelibrary\S*[:\s(-]+(?:no such file|not found|illegal seek)"#,
+        50,
+        "error names a missing TensileLibrary kernel file",
+    ),
 ];
 
 pub(super) const KEYWORDS_KFD_PERMISSION: KeywordTable = &[
@@ -604,6 +630,80 @@ pub fn hip_library_is_in_python_packages(library: &str) -> bool {
     ["/site-packages/", "/dist-packages/", "/_rocm_sdk_core/"]
         .iter()
         .any(|segment| library.contains(segment))
+}
+
+/// The device-mask variables that count on `e`'s OS: every one of
+/// [`DEVICE_VISIBILITY_VARIABLES`](crate::DEVICE_VISIBILITY_VARIABLES) but
+/// `ROCR_VISIBLE_DEVICES` on native Windows, where HIP has no ROCr layer (see
+/// `windows_gpu_listing_from` in `host_gpu/gpu_visibility.rs`).
+pub(super) fn device_mask_variables(e: &Examination) -> Vec<&'static str> {
+    crate::DEVICE_VISIBILITY_VARIABLES
+        .into_iter()
+        .filter(|name| !(e.os_family == "windows" && *name == "ROCR_VISIBLE_DEVICES"))
+        .collect()
+}
+
+/// Whether any of [`device_mask_variables`] is set. Set to nothing counts on
+/// Linux and WSL, where it hides every GPU; on native Windows an empty value is
+/// one `windows_gpu_listing_from` leaves unresolved, as nothing verifies what
+/// Windows HIP does with it, so it does not count. The value is not read:
+/// which GPU an index names is not known here. Read by `fix-9-igpu-dgpu`, which
+/// advises setting one, by [`serving_gfx_targets`], which stops guessing which
+/// GPU is used once one is, and by fix-1's remedy, which keys no install on a
+/// GPU a mask may hide.
+pub(super) fn device_mask_is_set(e: &Examination) -> bool {
+    device_mask_variables(e).into_iter().any(|name| {
+        e.env
+            .get(name)
+            .is_some_and(|v| !v.is_empty() || e.os_family != "windows")
+    })
+}
+
+/// The device-mask variable set to nothing, where that hides every GPU (not on
+/// native Windows; see [`device_mask_is_set`]).
+pub(super) fn empty_device_mask(e: &Examination) -> Option<&'static str> {
+    if e.os_family == "windows" {
+        return None;
+    }
+    // HIP reads CUDA_VISIBLE_DEVICES only where HIP_VISIBLE_DEVICES is unset,
+    // so an empty CUDA one beside a HIP one hides nothing.
+    let hip_set = e.env.contains_key("HIP_VISIBLE_DEVICES");
+    device_mask_variables(e)
+        .into_iter()
+        .filter(|name| !(hip_set && *name == "CUDA_VISIBLE_DEVICES"))
+        .find(|name| e.env.get(*name).is_some_and(String::is_empty))
+}
+
+/// The device-mask variables [`device_mask_is_set`] reads on `e`'s OS, joined
+/// with `joiner` for a sentence (`"HIP_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES or
+/// CUDA_VISIBLE_DEVICES"`).
+pub(super) fn device_mask_names(e: &Examination, joiner: &str) -> String {
+    let names = device_mask_variables(e);
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} {joiner} {last}", rest.join(", ")),
+        _ => names.join(""),
+    }
+}
+
+/// The gfx targets a framework on this host is meant to run on: every AMD
+/// target, less the integrated GPUs when a discrete AMD GPU with a known target
+/// sits beside them and no device mask ([`device_mask_is_set`]) is set. That is
+/// the pairing `fix-9-igpu-dgpu` advises hiding the integrated GPU on, so a
+/// framework build that leaves it out is not a fault. Once a mask is set the
+/// user has chosen, and which GPU it leaves visible cannot be read here, so
+/// every target is judged; a host whose discrete target is unknown keeps every
+/// target too, because there is nothing to judge in its place.
+pub(super) fn serving_gfx_targets(e: &Examination) -> Vec<String> {
+    let drop_integrated = !device_mask_is_set(e)
+        && e.gpus
+            .iter()
+            .any(|g| g.is_amd && g.is_apu == Some(false) && !g.gfx_target.is_empty());
+    e.gpus
+        .iter()
+        .filter(|g| g.is_amd && !g.gfx_target.is_empty())
+        .filter(|g| !(drop_integrated && g.is_apu == Some(true)))
+        .map(|g| g.gfx_target.clone())
+        .collect()
 }
 
 pub(super) fn amd_gpu_count(e: &Examination) -> usize {
