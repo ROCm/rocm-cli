@@ -1483,6 +1483,19 @@ record, so it tries the alignment again sooner. See
 [Lemonade backend alignment](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install) for the details and for
 `ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT`, which turns all of this off.
 
+Once the backend is installed, ROCm CLI runs it briefly — `--version` and
+`--list-devices` — before trusting it, and does the same again when `rocm serve`
+picks a route. A backend that is installed and whose libraries all resolve can
+still die the instant it starts, and that used to surface only as a readiness
+wait running out minutes later with no exit code in it. So an install that
+would previously have succeeded now fails when the backend will not run,
+naming the binary, the exit code in decimal and hexadecimal, and a fix to
+apply; a backend that runs but lists no GPU device is refused too, rather than
+served on the CPU. Set `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` (any value,
+an empty one included) to skip both runs on a host where they are wrong about a
+backend that does work. See
+[Lemonade backend test run](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-test-run).
+
 Lemonade's ROCm backend also needs a ROCm runtime, and unless it is given one
 it downloads its own: several gigabytes, separate from the managed SDK. ROCm
 CLI offers it the active SDK instead, through `ROCM_PATH`, and Lemonade uses

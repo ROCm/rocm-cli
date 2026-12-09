@@ -84,7 +84,11 @@ const BACKEND_INSTALL_FAILURE_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTAL
 /// real check -- its two runs, its messages and its fix id -- is exercised from
 /// outside the CLI on a lane with no GPU, no Lemonade download and no `lemond`.
 /// Only the binary's location is injected; everything the user sees is
-/// production code. See `lemonade_installs.feature`.
+/// production code. It is read here, in the install, because that is the run a
+/// mock lane can reach: the serve-time run needs a real `llama-server` under
+/// the runtime tree, which only a real Lemonade download puts there. See
+/// `serve-76` and `serve-77` in
+/// `tests/e2e-cucumber/features/model_serving.feature`.
 #[cfg(feature = "e2e-test-hooks")]
 const BACKEND_TEST_RUN_BINARY_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY";
 const DEFAULT_LOG_TAIL_LINES: usize = 200;
@@ -1509,11 +1513,13 @@ mod tests {
         );
     }
 
-    /// The serve path itself runs the backend before it routes anything: a
-    /// backend that will not run stops `serve_http` where it stands, whichever
-    /// route the model would have taken, rather than at a readiness wait minutes
+    /// The serve path runs the backend once a route has been chosen and before
+    /// that route launches anything: a backend that will not run stops
+    /// `serve_http` where it stands, rather than at a readiness wait minutes
     /// later (ROCMAI-545). Reached through the real entry point, so removing the
     /// step fails this test rather than only the ones that call it directly.
+    /// (That the probe runs *after* routing, never before it, is
+    /// `a_request_serving_route_refuses_by_shape_never_reaches_the_backend_probe`.)
     #[cfg(target_os = "linux")]
     #[test]
     fn a_serve_stops_at_once_when_the_backend_will_not_run() {

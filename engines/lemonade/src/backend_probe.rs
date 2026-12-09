@@ -38,8 +38,11 @@ use crate::process::{apply_environment_vars, describe_exit_status, hide_child_co
 /// The opt-out, for a host where the test run is wrong about a backend that
 /// does work. Mirrors the backend alignment's own opt-out
 /// ([`crate::LEMONADE_BACKEND_ALIGNMENT_DISABLED_ENV`]) and the host-library
-/// check's: a gate with no exit turns one false positive into a host that
-/// cannot serve at all.
+/// check's ([`crate::host_libraries::LEMONADE_HOST_LIBRARY_CHECK_DISABLED_ENV`]):
+/// a gate with no exit turns one false positive into a host that cannot serve
+/// at all. Presence is the signal, as it is for both of those -- any value,
+/// the empty string included, turns the run off, so a user who exports the
+/// three together gets the same answer from each.
 pub(crate) const BACKEND_TEST_RUN_DISABLED_ENV: &str = "ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN";
 
 /// How long one run may take before it counts as stuck.
@@ -105,9 +108,9 @@ impl BackendTestRun {
     }
 }
 
-/// Whether the opt-out is set to anything other than the empty string.
+/// Whether the opt-out is present in the environment, whatever it is set to.
 fn backend_test_run_disabled() -> bool {
-    std::env::var_os(BACKEND_TEST_RUN_DISABLED_ENV).is_some_and(|value| !value.is_empty())
+    std::env::var_os(BACKEND_TEST_RUN_DISABLED_ENV).is_some()
 }
 
 /// Run `binary` briefly and report whether the `backend_name` backend can be

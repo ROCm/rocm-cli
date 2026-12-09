@@ -1366,6 +1366,17 @@ Feature: Model serving
   # build `cargo xtask e2e` makes; everything the user sees -- the two runs, the
   # wording, the exit code and the fix id -- is the shipped code.
   #
+  # Which of the two test runs this reaches: the INSTALL-time one. `rocm serve
+  # --managed` on this scenario's fresh root installs the Lemonade engine first,
+  # and the install's own run of the backend is where the planted binary is
+  # read. The serve-time run needs a real `llama-server` under the runtime tree,
+  # which only a real Lemonade download puts there, so no mock lane can reach
+  # it; it is covered by the unit tests in engines/lemonade/src/lib.rs
+  # (`a_serve_stops_at_once_when_the_backend_will_not_run` and its siblings).
+  # What this scenario holds is the user-visible half that is the same either
+  # way: a `rocm serve` that is refused in seconds, naming the exit code and a
+  # fix, instead of a readiness wait running out.
+  #
   # Linux only, because the stand-in is a shell script. The failure being
   # reported is a Windows one, and the machinery that reports it is the same on
   # both: the hex exit code, the fast refusal and the fix id are unit-tested

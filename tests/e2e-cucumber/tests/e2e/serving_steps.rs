@@ -6066,7 +6066,14 @@ fn planted_backend_dir(world: &E2eWorld) -> PathBuf {
 }
 
 /// Plant a stand-in GPU backend whose `--version` and `--list-devices` answer
-/// the way `script` says, and point the serve's backend test run at it.
+/// the way `script` says, and point the backend test run at it.
+///
+/// The run this reaches is the install-time one: `rocm serve --managed` on the
+/// scenario's fresh root installs the Lemonade engine first, and that install
+/// test-runs the backend. The serve-time run needs a real `llama-server` under
+/// the runtime tree, which no mock lane has, so it is unit-tested instead. What
+/// these scenarios hold is the half that is the same either way -- a `rocm
+/// serve` refused in seconds, with the exit code and a fix.
 ///
 /// A shell script rather than a built fixture binary: what matters is how it
 /// ends, and `sh` can be made to end any way at all -- including with the signal
