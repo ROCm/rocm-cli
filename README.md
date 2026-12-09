@@ -324,9 +324,9 @@ Before you start, you need:
   operating systems it supports in its
   [ROCm system requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html).
   - Linux: Ubuntu 24.04 or newer (see [Installation](#installation) for other
-    distributions), with the `amdgpu` kernel driver loaded. `rocm install driver`
-    prints a plan for installing it and changes nothing until you add
-    `--dkms --yes`. Applying the plan needs `sudo`.
+    distributions), with the `amdgpu` kernel driver loaded.
+    `rocm install driver --dkms` prints a plan for installing it and changes
+    nothing until you add `--yes`. Applying the plan needs `sudo`.
   - WSL2: Windows 11 with the AMD Adrenalin driver that supports WSL, Ubuntu
     24.04 or newer inside WSL, and ROCDXG installed in WSL. `rocm install driver`
     plans the ROCDXG install and applies it with `--yes`. See the
@@ -341,7 +341,7 @@ Before you start, you need:
   first `rocm serve` and prints its size first: up to about 4.4 GiB to download
   and 25 GiB on disk when it brings its own ROCm runtime, and much less when it
   can use the SDK from step 3 (one measured install was 1.4 GB; see
-  [Inference engines](https://github.com/ROCm/rocm-cli/blob/main/README.md#inference-engines)).
+  [Inference engines](#inference-engines)).
   `rocm serve` then fetches the model, a few GB for the models in this
   quickstart. The compiler toolchain (`--devel`) is not needed here and roughly doubles the SDK
   download.
@@ -376,7 +376,8 @@ Follow these steps:
    - `effective_default_engine`: `lemonade` or `vllm`. The engine decides which
      model you serve in step 4.
 
-   If the first line of the output says `AMD GPU not detected yet`, ROCm CLI
+   If the output, on the line under the `ROCm setup check` heading, says
+   `AMD GPU not detected yet`, ROCm CLI
    cannot see a GPU, and `rocm serve` in step 4 refuses to run without a usable
    one. Fix that first by running:
 

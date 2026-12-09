@@ -25,8 +25,8 @@ Before you start, you need:
   [ROCm system requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html).
   - Linux: Ubuntu 24.04 or newer (see
     [Installing ROCm CLI](install/installation.md) for other distributions),
-    with the `amdgpu` kernel driver loaded. `rocm install driver` prints a plan
-    for installing it and changes nothing until you add `--dkms --yes`.
+    with the `amdgpu` kernel driver loaded. `rocm install driver --dkms` prints
+    a plan for installing it and changes nothing until you add `--yes`.
     Applying the plan needs `sudo`.
   - WSL2: Windows 11 with the AMD Adrenalin driver that supports WSL, Ubuntu
     24.04 or newer inside WSL, and ROCDXG installed in WSL. `rocm install driver`
