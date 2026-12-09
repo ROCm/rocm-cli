@@ -309,7 +309,12 @@ fn spawn_lemond_logged(
         log_path,
     )
     .with_context(|| format!("failed to start {}", program.display()))?;
-    Ok(LemondChild::Pid(pid))
+    // Captured here, while the process is still the one that was just started,
+    // so a later look can tell it from whatever may hold its PID by then. A
+    // start-time that cannot be read (the child died in between) leaves the
+    // identity unverifiable and the state reads best-effort, exactly as
+    // `rocm_core::identity_state` documents for a record without one.
+    Ok(LemondChild::Pid(rocm_core::ProcessIdentity::capture(pid)))
 }
 
 /// Open the service log in append mode, starting it over first for
@@ -364,10 +369,71 @@ pub(crate) fn describe_exit_code(code: i32) -> String {
     format!("exit code {code} (0x{:08X})", code.cast_unsigned())
 }
 
+/// How an exited `lemond` is named where its exit code cannot be read back.
+///
+/// Windows frees a process's record once it has exited and the last handle to
+/// it is closed, and `spawn_windows_no_inherit` closes the one `CreateProcessW`
+/// returned as soon as the spawn is done -- deliberately, because a detached
+/// child outlives this process. So the exit *code* of a [`LemondChild::Pid`] is
+/// gone by the time anything asks, and what remains is the fact of the exit,
+/// which is what the readiness wait needs: it ends the wait at once instead of
+/// sitting out two minutes against a server that is not there (ROCMAI-545). The
+/// code, where a start-up crash produces one, is in the service log the failure
+/// quotes.
+#[cfg(any(windows, test))]
+const DETACHED_EXIT_UNREADABLE: &str =
+    "exit status unavailable: Windows released the process record";
+
+/// [`DETACHED_EXIT_UNREADABLE`] for a PID that is live but provably belongs to
+/// a different process than the one that was spawned.
+#[cfg(any(windows, test))]
+const DETACHED_EXIT_RECYCLED: &str =
+    "exit status unavailable: the process id now names an unrelated process";
+
+/// What a readiness wait should make of the identity verdict for a `lemond`
+/// this process holds nothing but a PID for.
+///
+/// Split out of the Windows arm of [`LemondChild::state`] so the decision runs
+/// on every lane, as [`rocm_core::classify_open_failure`]'s own split does: the
+/// three answers below are each a real Windows state (a process gone, a PID
+/// taken over, a process this account may not open) and none of them can be
+/// staged on the lane the engine's tests run on.
+///
+/// Only [`rocm_core::IdentityState::Indeterminate`] keeps the old conservatism:
+/// a process that could neither be confirmed nor refuted is left to the
+/// readiness probe and the timeout, because reporting an exit nobody observed
+/// would end a serve that is merely slow. The other three are observations:
+/// `Gone` is the kernel saying the PID has no live process, and `Recycled` is
+/// it saying the live one is not ours -- which means ours exited, since a PID
+/// is not handed on while its process lives.
+#[cfg(any(windows, test))]
+fn detached_server_state(identity: rocm_core::IdentityState) -> ServerProcess {
+    match identity {
+        rocm_core::IdentityState::Matches | rocm_core::IdentityState::Indeterminate => {
+            ServerProcess::Running
+        }
+        rocm_core::IdentityState::Gone => {
+            ServerProcess::Exited(DETACHED_EXIT_UNREADABLE.to_owned())
+        }
+        rocm_core::IdentityState::Recycled => {
+            ServerProcess::Exited(DETACHED_EXIT_RECYCLED.to_owned())
+        }
+    }
+}
+
 pub(crate) enum LemondChild {
     Child(std::process::Child),
+    /// A Windows `lemond` started through `spawn_hidden_console_with_log`,
+    /// which hands back a bare PID rather than a `Child`.
+    ///
+    /// The whole identity rather than the PID: no handle to the process is held
+    /// (see [`DETACHED_EXIT_UNREADABLE`]), so the PID on its own stops meaning
+    /// this process the moment it exits, and Windows recycles PIDs. The
+    /// start-time captured at the spawn is what still tells the two apart
+    /// afterwards, and it is the same identity `crate::state::terminate_pid`
+    /// documents a bare PID as lacking.
     #[cfg(windows)]
-    Pid(u32),
+    Pid(rocm_core::ProcessIdentity),
 }
 
 impl LemondChild {
@@ -375,36 +441,26 @@ impl LemondChild {
         match self {
             Self::Child(child) => child.id(),
             #[cfg(windows)]
-            Self::Pid(pid) => *pid,
+            Self::Pid(identity) => identity.pid,
         }
     }
 
     /// Whether this child is still running, for a readiness wait that must not
     /// sit out its whole timeout against a server that is already gone.
     ///
-    /// Only a process confirmed gone counts as exited. A look that fails -- a
-    /// `waitpid` error, or a Windows process this one cannot open -- leaves the
-    /// wait to the readiness probe and the timeout, because reporting an exit
-    /// that was never observed would end a serve that is merely slow.
+    /// Bounded on both arms: `try_wait` does not block, and the Windows arm
+    /// asks the identity rather than waiting on the PID. Nothing here may call
+    /// [`rocm_core::wait_for_process_exit`] -- that opens the PID and waits with
+    /// no timeout, so against a PID an unrelated process has taken over it
+    /// would block the readiness poll forever on a stranger.
     pub(crate) fn state(&mut self) -> ServerProcess {
         match self {
             Self::Child(child) => match child.try_wait() {
                 Ok(Some(status)) => ServerProcess::Exited(describe_exit_status(&status)),
                 Ok(None) | Err(_) => ServerProcess::Running,
             },
-            // `spawn_hidden_console_with_log` hands back a pid rather than a
-            // `Child`, so there is nothing to reap: the exit code is read from
-            // the process itself, and only once it is known to be gone (the
-            // wait then returns at once).
             #[cfg(windows)]
-            Self::Pid(pid) => {
-                if rocm_core::probe_process(*pid) != rocm_core::ProcessProbe::Gone {
-                    return ServerProcess::Running;
-                }
-                rocm_core::wait_for_process_exit(*pid).map_or(ServerProcess::Running, |code| {
-                    ServerProcess::Exited(describe_exit_code(code.cast_signed()))
-                })
-            }
+            Self::Pid(identity) => detached_server_state(rocm_core::identity_state(identity)),
         }
     }
 
@@ -417,14 +473,29 @@ impl LemondChild {
                     description: describe_exit_status(&status),
                 })
             }
+            // The identity is checked before the wait, and for the same reason
+            // the readiness poll never waits at all: `wait_for_process_exit`
+            // opens the PID and waits with `INFINITE`, so a PID that has been
+            // handed on would hold this until that unrelated process ended. A
+            // process already confirmed gone is not waited on either -- there is
+            // nothing left to wait for, and its code went with its record.
             #[cfg(windows)]
-            Self::Pid(pid) => {
-                let code = rocm_core::wait_for_process_exit(*pid)?;
-                Ok(LemondExitStatus {
-                    success: code == 0,
-                    description: describe_exit_code(code.cast_signed()),
-                })
-            }
+            Self::Pid(identity) => match rocm_core::identity_state(identity) {
+                rocm_core::IdentityState::Matches | rocm_core::IdentityState::Indeterminate => {
+                    let code = rocm_core::wait_for_process_exit(identity.pid)?;
+                    Ok(LemondExitStatus {
+                        success: code == 0,
+                        description: describe_exit_code(code.cast_signed()),
+                    })
+                }
+                gone => Ok(LemondExitStatus {
+                    success: false,
+                    description: match detached_server_state(gone) {
+                        ServerProcess::Exited(status) => status,
+                        ServerProcess::Running => DETACHED_EXIT_UNREADABLE.to_owned(),
+                    },
+                }),
+            },
         }
     }
 }
@@ -2321,5 +2392,96 @@ helper line
         let _ = crate::state::terminate_pid(lemond.id(), true);
         let _ = lemond.wait();
         assert_eq!(state, ServerProcess::Running);
+    }
+
+    /// The other half of the wait, for the Windows `lemond` this process holds
+    /// nothing but a PID for. Each verdict is a state no lane can stage, so the
+    /// decision is tested on the verdict rather than on a live process -- the
+    /// split `rocm_core`'s own `classify_open_failure` uses for the same reason.
+    ///
+    /// What this pins is that the two "the recorded process is not there"
+    /// verdicts both end the wait. Before the identity was captured, this arm
+    /// held a bare PID and no handle: a `lemond` that had exited read as
+    /// *running*, because Windows frees the process record once the last handle
+    /// closes, so the PID could not be opened and the exit code could not be
+    /// read -- and a PID that had since been handed to another process read as
+    /// running too, because something was there. Either way the serve waited out
+    /// its whole timeout against a server that was already gone (ROCMAI-545).
+    #[test]
+    fn a_detached_server_the_kernel_says_is_not_there_ends_the_wait() {
+        assert_eq!(
+            detached_server_state(rocm_core::IdentityState::Gone),
+            ServerProcess::Exited(DETACHED_EXIT_UNREADABLE.to_owned()),
+            "a PID with no live process behind it is an exit, not a slow start"
+        );
+        assert_eq!(
+            detached_server_state(rocm_core::IdentityState::Recycled),
+            ServerProcess::Exited(DETACHED_EXIT_RECYCLED.to_owned()),
+            "a PID another process now holds means ours exited: a PID is not \
+             handed on while its process lives"
+        );
+    }
+
+    /// And the two that are not observations of an exit leave the wait alone.
+    /// Without this, a decision that answered `Exited` for everything would
+    /// pass the test above and end every serve at its first poll.
+    #[test]
+    fn a_detached_server_that_is_not_confirmed_gone_is_still_waited_for() {
+        assert_eq!(
+            detached_server_state(rocm_core::IdentityState::Matches),
+            ServerProcess::Running
+        );
+        assert_eq!(
+            detached_server_state(rocm_core::IdentityState::Indeterminate),
+            ServerProcess::Running,
+            "a process that could not be looked at was not observed to exit"
+        );
+    }
+
+    /// The same three answers against real Windows processes, which only the
+    /// Windows lane can run. It is what holds the wiring the test above cannot
+    /// see: that `state()` asks the identity at all, and that the identity it
+    /// was given is the one it asks about.
+    #[cfg(windows)]
+    #[test]
+    fn a_real_detached_server_is_read_through_its_identity_not_its_pid() {
+        // Running: this process, whose identity is captured from itself and so
+        // matches by construction.
+        let mut live = LemondChild::Pid(rocm_core::ProcessIdentity::capture(std::process::id()));
+        assert_eq!(live.state(), ServerProcess::Running);
+
+        // A reused PID: the same live process under a start time that is not
+        // its own. Nothing but the identity separates this from the case above,
+        // so a `state()` that looked only at whether the PID is live would call
+        // it running and never notice the server it was waiting on had gone.
+        let mut impostor =
+            LemondChild::Pid(rocm_core::ProcessIdentity::new(std::process::id(), Some(1)));
+        assert_eq!(
+            impostor.state(),
+            ServerProcess::Exited(DETACHED_EXIT_RECYCLED.to_owned())
+        );
+
+        // Exited: a real child, captured while it was running and then stopped.
+        // The `Child` is kept alive so its handle still is, which is the one
+        // case where Windows can still answer about a process that has exited.
+        let mut child = ProcessCommand::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start a child to watch");
+        let mut stopped = LemondChild::Pid(rocm_core::ProcessIdentity::capture(child.id()));
+        assert_eq!(
+            stopped.state(),
+            ServerProcess::Running,
+            "the child was still running when its identity was captured"
+        );
+        child.kill().expect("stop the child");
+        child.wait().expect("reap the child");
+        assert!(
+            matches!(stopped.state(), ServerProcess::Exited(_)),
+            "a child that has been stopped must read as exited"
+        );
     }
 }
