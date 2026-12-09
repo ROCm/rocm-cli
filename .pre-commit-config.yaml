@@ -300,6 +300,24 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
+      - id: cargo-duplicate-helpers
+        name: Helper functions are not duplicated beyond duplicate-helpers.toml
+        # Check-only: it never rewrites or restages anything. Blocking, the local
+        # mirror of the duplicate-helpers step in the `clippy` CI job: a helper
+        # copied into a second file, or a listed copy that is gone, fails the hook
+        # and stops the commit, and the output names every location and how to
+        # resolve it. It reads the working tree, like the module-size hook. `files:`
+        # is the Rust sources plus the baseline, so a commit that edits only
+        # duplicate-helpers.toml runs it too. Only for someone who installed the
+        # hooks; CI stays the authority. A commit that only deletes a source file
+        # does not run it (prek never matches a deleted path); CI catches the
+        # stale entry that leaves behind.
+        entry: cargo xtask check-duplicate-helpers
+        language: system
+        files: '^(.*\.rs|duplicate-helpers\.toml)$'
+        pass_filenames: false
+        stages: [pre-commit]
+        groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
       - id: cargo-tpn
         name: THIRD_PARTY_NOTICES.txt is current
         # `--if-available` skips cleanly when cargo-about is absent or not the
