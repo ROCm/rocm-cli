@@ -513,6 +513,10 @@ mod tests {
     /// A fake `lemonade` that answers `status` with success, `backends` with a
     /// table that selects `vulkan` as already installed (so the install never
     /// has to run `lemonade backends install`), and anything else with success.
+    /// The script is `/bin/sh`, and it is planted through
+    /// [`crate::test_http::fake_runtime`], which is itself Linux-only — so this
+    /// carries the same gate as its one caller below.
+    #[cfg(target_os = "linux")]
     fn fake_lemonade_selecting_installed_vulkan(dir: &std::path::Path) -> PathBuf {
         let path = dir.join("lemonade");
         crate::test_http::fake_runtime::write_executable(

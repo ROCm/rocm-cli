@@ -6056,6 +6056,10 @@ async fn assert_no_policy_refused(world: &mut E2eWorld) {
 
 /// The directory the stand-in GPU backend is planted in, inside the scenario's
 /// isolated root so nothing survives it.
+///
+/// Gated with its one caller below: the stand-in is a shell script, so only a
+/// Unix lane plants one, and an ungated helper is dead code on Windows.
+#[cfg(unix)]
 fn planted_backend_dir(world: &E2eWorld) -> PathBuf {
     world
         .isolated_root
