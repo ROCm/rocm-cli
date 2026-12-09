@@ -78,8 +78,19 @@ pub const UV_PYTHON_INSTALL_DIR_ENV: &str = "UV_PYTHON_INSTALL_DIR";
 ///
 /// Under the managed root so an isolated `ROCM_CLI_DATA_DIR` is self-contained and deleting it leaves no
 /// interpreter behind (issue #1137).
+///
+/// Resolved through symlinks first, the same way the runtime install root is
+/// (see `resolved_install_root` in `apps/rocm/src/therock.rs`) and for the
+/// same reason: `uv python install` bakes this directory into its own
+/// version-alias symlink (e.g. `cpython-3.14 -> cpython-3.14.10-...`), so a
+/// root reached through a link leaves that symlink naming the route taken to
+/// get there rather than the place the interpreter actually lives. Once the
+/// link goes — a data directory moved onto another volume and linked back, or a
+/// `$TMPDIR` that is itself a link — every venv created with this interpreter as
+/// its base is left with a `bin/python` that resolves nowhere. See ROCMAI-1591.
 fn managed_python_dir(root: &Path) -> PathBuf {
-    crate::runtime::normalize_runtime_path_for_host(root).join("python")
+    let dir = crate::runtime::normalize_runtime_path_for_host(root).join("python");
+    crate::runtime::resolve_path_through_symlinks(&dir)
 }
 
 /// Where the `uv` cache for a spawned command comes from.
@@ -802,6 +813,13 @@ fn uv_binary_is_usable(path: &Path) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Record where the managed `uv` was installed, under `<data dir>/tools/registry`.
+///
+/// Deliberately NOT resolved through symlinks the way [`managed_python_dir`] is,
+/// even though this is a path being persisted. Nothing in the repository reads
+/// `uv.json` back (grep `uv.json`: this write is the only reference), so a route
+/// baked in here names nothing and misleads nobody. Resolve it if that changes —
+/// the hazard is the same one ROCMAI-1591 fixed for the interpreter folder.
 fn write_uv_manifest(paths: &AppPaths, manifest: &ManagedUvManifest) {
     let registry = managed_tools_dir(&paths.data_dir).join("registry");
     if std::fs::create_dir_all(&registry).is_err() {
@@ -1046,6 +1064,36 @@ All installed packages are compatible
             .map(|(_, value)| value.clone())
     }
 
+    fn python_install_dir_in(env: &[(String, String)]) -> Option<String> {
+        env.iter()
+            .find(|(key, _)| key == UV_PYTHON_INSTALL_DIR_ENV)
+            .map(|(_, value)| value.clone())
+    }
+
+    /// A real, empty directory on the host, named after the caller.
+    ///
+    /// Real rather than a bare literal because `managed_python_dir` reaches the
+    /// filesystem now: a Unix-style literal such as `/managed/root` is *not*
+    /// absolute on Windows (no drive), so it would be joined onto whichever drive
+    /// the test runner happens to live on and the assertion would turn on the
+    /// runner's working directory rather than on the behaviour under test.
+    ///
+    /// Resolved up front — with the same resolver `managed_python_dir` uses, as
+    /// `runtime::tests::scratch_dir` does and for the same reason — so an
+    /// assertion cannot turn on whether the platform's temp dir is itself reached
+    /// through a link, and so the expectation is a plain path rather than the
+    /// verbatim `\\?\C:\…` a bare `canonicalize` hands back on Windows.
+    fn python_scratch_dir(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-core-uv-python-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        crate::runtime::resolve_path_through_symlinks(&root)
+    }
+
     #[test]
     fn command_env_cache_dir_is_derived_from_data_dir() {
         let paths = test_paths("/managed/root");
@@ -1063,24 +1111,58 @@ All installed packages are compatible
 
     #[test]
     fn command_env_hands_uv_the_python_leaf_under_the_data_dir() {
-        let paths = test_paths("/managed/root");
-        let cache = UvCacheSource::Managed(PathBuf::from("/managed/root/uv-cache"));
-        let value = |env: &[(String, String)]| {
-            env.iter()
-                .find(|(key, _)| key == UV_PYTHON_INSTALL_DIR_ENV)
-                .map(|(_, value)| value.clone())
-        };
+        // Guards against gratuitous rewriting: on an ordinary, unlinked data dir
+        // the folder handed to `uv` is still the plain `<data dir>/python`, so
+        // interpreters already installed there are still found. The resolving this
+        // leaf now goes through is covered by the linked case below.
+        let root = python_scratch_dir("plain");
+        let paths = test_paths(&root.to_string_lossy());
+        let cache = UvCacheSource::Managed(root.join("uv-cache"));
         let env = uv_command_env_with(&paths, cache.clone(), None);
         assert_eq!(
-            value(&env).map(PathBuf::from),
-            Some(PathBuf::from("/managed/root").join("python"))
+            python_install_dir_in(&env).map(PathBuf::from),
+            Some(root.join("python"))
         );
         // A blank leftover is not a choice.
         let env = uv_command_env_with(&paths, cache.clone(), Some(OsStr::new(" ")));
-        assert!(value(&env).is_some());
+        assert!(python_install_dir_in(&env).is_some());
         // An ambient choice is left for uv to read itself, not overridden.
         let env = uv_command_env_with(&paths, cache, Some(OsStr::new("/shared/python")));
-        assert_eq!(value(&env), None);
+        assert_eq!(python_install_dir_in(&env), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn command_env_hands_uv_the_real_folder_a_linked_python_dir_points_at() {
+        // A data dir reached through a link is an ordinary end-user shape — a home
+        // directory moved onto another volume and linked back, or a `$TMPDIR` that
+        // is itself a link. `uv python install` bakes the folder it is given into
+        // its own version-alias symlink (`cpython-3.14 -> cpython-3.14.10-…`), so
+        // handing it the link spells the interpreter's home as a route rather than
+        // a place: every venv built from that interpreter keeps a `bin/python`
+        // resolving nowhere the moment the link goes. Same failure, and so the same
+        // fix, as `install_root_resolves_a_symlinked_runtimes_folder` in
+        // `apps/rocm/src/therock.rs` (ROCMAI-1591, rocm-cli#315).
+        let root = python_scratch_dir("linked");
+        let data = root.join("data");
+        let real = root.join("shared").join("python");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, data.join("python")).unwrap();
+        let paths = test_paths(&data.to_string_lossy());
+
+        let env = uv_command_env_with(&paths, UvCacheSource::Managed(root.join("uv-cache")), None);
+        let handed = python_install_dir_in(&env).map(PathBuf::from);
+
+        assert!(
+            !handed
+                .as_deref()
+                .is_some_and(|dir| dir.starts_with(data.join("python"))),
+            "the folder handed to uv must not be expressed through the link: {handed:?}"
+        );
+        assert_eq!(handed, Some(real));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

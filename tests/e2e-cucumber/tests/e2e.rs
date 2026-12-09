@@ -679,8 +679,23 @@ impl E2eWorld {
     /// [`shared_runtimes_dir`]): replace its empty isolated `data/runtimes` with a
     /// directory link to the shared dir, so an `install sdk` here populates the
     /// shared tree once and later scenarios find the runtime already present.
+    ///
+    /// `data/python` — the managed, portable interpreter `install sdk` downloads
+    /// before it can run `uv` at all — is NOT linked here, deliberately. The venv
+    /// `install sdk` writes into the shared `runtimes` folder keeps a `bin/python`
+    /// that is a link to that interpreter, so an isolated `data/python` leaves the
+    /// shared runtime unusable (`runtime Python executable is missing`) for every
+    /// scenario after the one that installed it — but the fix for that is
+    /// [`e2e_cucumber::shared_runtime::python_install_dir_env`], which hands `uv`
+    /// the pre-warm's own folder through `UV_PYTHON_INSTALL_DIR` in
+    /// [`E2eWorld::isolate_env`] (rocm-cli#1260). Linking `data/python` as well
+    /// would be a second, redundant route to the same folder, and the link is made
+    /// before anything has created the shared tree's `python` folder — a dangling
+    /// link `uv` then fails to `mkdir` over (`os error 183` on the Windows lane).
+    /// See ROCMAI-1591.
+    ///
     /// No-op when `E2E_SHARED_RUNTIMES_DIR` is unset (local runs stay fully
-    /// isolated) or when the link can't be created (falls back to an isolated
+    /// isolated) or when a link can't be created (falls back to an isolated
     /// install). Only scenarios that need *a* runtime active should call this —
     /// never the clean-slate scenarios that assert "no CLI-managed runtimes".
     pub fn use_shared_runtimes(&self) {
