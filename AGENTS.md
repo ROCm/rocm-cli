@@ -419,7 +419,9 @@ Two checks gate it, and they cover different things:
 
 - **`skill-evals` (skillgauge, advisory today)** — the frontmatter an agent
   runtime parses, the `evals/evals.json` coverage bar (at least 3 prompts that
-  should trigger the skill and 2 near misses that should not), the
+  should trigger the skill and 2 near misses that should not, counted over that
+  file alone -- a skill may also ship `evals/extended_evals.json`, which the
+  catalog does not grade; see [skill quality](docs/skill-quality.md)), the
   `skill-card.md` sections, and every internal markdown link. It is not yet a
   required status check in branch protection: an admin must add its exact
   context, `Skill checks (skillgauge)` (the job's `name:`, not the
