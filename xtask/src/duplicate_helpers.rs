@@ -147,7 +147,8 @@ impl Group {
     }
 }
 
-/// `value` as a TOML basic string.
+/// `value` as a TOML basic string: the quote and the backslash are escaped, and
+/// so is every control character, which a basic string may not hold literally.
 fn toml_string(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
@@ -155,6 +156,11 @@ fn toml_string(value: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if control.is_control() => {
+                let _ = write!(out, "\\u{:04X}", u32::from(control));
+            }
             other => out.push(other),
         }
     }
@@ -487,13 +493,17 @@ fn helper_of(file: &str, function: &ItemFn) -> Helper {
 /// they are `pub`, and however the source was formatted.
 fn shape_of(function: &ItemFn) -> String {
     let mut shape = String::new();
-    let mut after_fn = false;
+    let mut declaration_seen = false;
+    let mut skip_name = false;
     for token in function.sig.to_token_stream() {
-        if after_fn {
-            after_fn = false;
+        if skip_name {
+            skip_name = false;
             continue;
         }
-        after_fn = matches!(&token, TokenTree::Ident(ident) if ident == "fn");
+        if !declaration_seen && matches!(&token, TokenTree::Ident(ident) if ident == "fn") {
+            declaration_seen = true;
+            skip_name = true;
+        }
         shape.push_str(&token.to_string());
         shape.push(' ');
     }
@@ -805,6 +815,20 @@ mod tests {
         assert_eq!(outcome.new_groups.len(), 1, "the same signature is a clone");
     }
 
+    #[test]
+    fn a_copy_returning_a_function_pointer_with_other_parameters_is_not_a_clone() {
+        let body = "    let a = value + 1;\n    let b = a + 1;\n    let c = b + 1;\n    let d = c + 1;\n    d\n";
+        let narrow = format!("fn helper(value: u32) -> fn(u32) {{\n{body}}}\n");
+        let wide = format!("fn helper(value: u32) -> fn(u64) {{\n{body}}}\n");
+        let outcome = found(&[(CLI_A, narrow.clone()), (CLI_B, wide)], "");
+        assert!(
+            outcome.new_groups.is_empty(),
+            "the pointer's parameters are part of the signature: {outcome:?}"
+        );
+        let outcome = found(&[(CLI_A, narrow.clone()), (CLI_B, narrow)], "");
+        assert_eq!(outcome.new_groups.len(), 1, "the same signature is a clone");
+    }
+
     // --- the baseline -------------------------------------------------------
 
     fn clone_pair() -> Vec<(&'static str, String)> {
@@ -923,6 +947,26 @@ mod tests {
             (THIRD, "use shared::helper;\n".to_owned()),
         ];
         follow_the_advice_for_a_changed_group(&tree, &baseline, "helper");
+    }
+
+    #[test]
+    fn a_reason_with_control_characters_survives_the_printed_entry() {
+        let reason = "one\r\ntwo\tthree\u{1}four\u{7f}five";
+        let baseline = format!(
+            "[[group]]\nkind = \"clone\"\nname = \"helper\"\nlocations = [{CLI_A:?}, {CLI_B:?}]\nreason = \"one\\r\\ntwo\\tthree\\u0001four\\u007Ffive\"\n"
+        );
+        let tree = [(CLI_A, long("helper")), (THIRD, long("helper"))];
+        let text = verdict(&found(&tree, &baseline))
+            .expect_err("the group moved")
+            .to_string();
+        let printed = printed_entries(&text);
+        assert!(
+            !printed.chars().any(|c| c.is_control() && c != '\n'),
+            "TOML wants every control character but a tab escaped: {printed:?}"
+        );
+        let entries = parse_baseline(printed).expect("the printed entry is valid TOML");
+        assert_eq!(entries[0].1, reason);
+        verdict(&found(&tree, printed)).expect("the printed entry clears the failure");
     }
 
     #[test]
