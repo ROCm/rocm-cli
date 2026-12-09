@@ -62,9 +62,11 @@ pub fn context_overflow_message(raw: &str) -> Option<String> {
 /// unrecognised request field, an engine quoting the field list it expected —
 /// and the caller would then replace a possibly-informative error with a
 /// confident explanation of an overflow that never happened, which is worse
-/// for a reader than the raw text. Every occurrence of the key is tried
-/// rather than only the first, because an engine is free to wrap its error in
-/// an envelope carrying a `"type"` of its own.
+/// for a reader than the raw text. Occurrences of the key are walked in order
+/// until one matches, rather than only the first being looked at, because an
+/// engine is free to wrap its error in an envelope carrying a `"type"` of its
+/// own. The walk short-circuits on the first that does match — one is the
+/// whole answer — so "tried" means tried until then, not all of them always.
 ///
 /// Deliberately not a full parse, for the reason [`json_number_field`] gives:
 /// the body arrives wrapped in the backend's own error prose, so there is no
