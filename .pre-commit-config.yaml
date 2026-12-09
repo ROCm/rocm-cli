@@ -311,7 +311,12 @@ repos:
         # duplicate-helpers.toml runs it too. Only for someone who installed the
         # hooks; CI stays the authority. A commit that only deletes a source file
         # does not run it (prek never matches a deleted path); CI catches the
-        # stale entry that leaves behind.
+        # stale entry that leaves behind. It also refuses the first commit of a
+        # consolidation split over several commits (the helper added to the
+        # shared crate in one, the copies removed in the next); commit those
+        # steps with `SKIP=cargo-duplicate-helpers git commit ...`. Its file walk is
+        # the module-size check's, so a `.rs` file under a crate's `src/` that no
+        # `mod` declares fails it too, with that check's wording.
         entry: cargo xtask check-duplicate-helpers
         language: system
         files: '^(.*\.rs|duplicate-helpers\.toml)$'

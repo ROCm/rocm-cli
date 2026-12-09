@@ -7751,6 +7751,7 @@ fi
                 "MANIFEST.md",
                 "CONTRIBUTING.md",
                 "coverage-floors.toml",
+                "duplicate-helpers.toml",
                 "runtime-deps.toml",
                 "doctor-catalog.json",
                 "lychee.toml",
@@ -7872,6 +7873,7 @@ fi
                 ".github/CODEOWNERS",
                 ".github/ISSUE_TEMPLATE/bug_report.md",
                 ".github/pull_request_template.md",
+                ".github/copilot-instructions.md",
                 ".github/prompts/release-readiness-narrative.txt",
                 ".github/triage-maintainers.txt",
                 ".github/scan_tools_configs/zizmor.yml",
@@ -10462,6 +10464,11 @@ fi
                  make it fail on every commit",
             ),
             ("language: system", "it runs the local cargo"),
+            (
+                "groups: [local-tools]",
+                "it compiles xtask, and the CI job that runs prek with `--no-group local-tools` \
+                 would otherwise compile it too (see the header of .pre-commit-config.yaml)",
+            ),
         ] {
             assert!(
                 hook_block_sets(block, flag),
@@ -10528,6 +10535,13 @@ fi
         assert!(
             !code.iter().any(|line| line.contains("continue-on-error")),
             "the duplicate-helpers step must not swallow the exit status:\n{step}"
+        );
+
+        let filters = paths_filters(&read_classify_action());
+        assert!(
+            filter_matches(paths_filter(&filters, "rust"), "duplicate-helpers.toml"),
+            "the `rust` path filter must include duplicate-helpers.toml, so a pull request that \
+             edits only the baseline re-runs the check"
         );
     }
 
