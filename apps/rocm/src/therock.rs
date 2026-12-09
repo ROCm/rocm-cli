@@ -85,6 +85,7 @@ use crate::runtime_registry::{
 #[cfg(test)]
 use crate::shell_quote::shell_quote;
 use anyhow::{Context, Result, bail};
+use rocm_core::crypto::hex_lower;
 use rocm_core::{
     AppPaths, detect_host_gpu_diagnostics, detect_legacy_rocm_summary, ensure_uv_binary,
     interactive_terminal, runtime_is_windows, runtime_python_executable_in_env, unix_time_millis,
@@ -1081,7 +1082,7 @@ fn wheel_runtime_key(
         hasher.update([0]);
         hasher.update(target.as_bytes());
     }
-    let fingerprint = format!("{:x}", hasher.finalize());
+    let fingerprint = hex_lower(&hasher.finalize());
     slugify(&format!(
         "{}-wheel-multi-arch-{version}-{}",
         channel.as_str(),
@@ -1194,6 +1195,11 @@ mod tests {
     /// WSL, and touches nothing otherwise. Driven with the gate supplied, so both
     /// branches run on every Unix host; the real gate is tested in
     /// `runtime_rocdxg::tests` through a simulated host root (hooks lane).
+    ///
+    /// Known gaps: no test fails when the `report_runtime_librocdxg_link` call
+    /// in `install_wheel_runtime` is deleted (only the compiler's `dead_code`
+    /// lint notices), and a different directory list passed to the core entry
+    /// from inside the wrapper is caught by nothing.
     #[cfg(unix)]
     #[test]
     fn the_install_report_links_only_the_probes_library_directories_when_wsl() {

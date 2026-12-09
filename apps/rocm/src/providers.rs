@@ -908,6 +908,11 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    // A cloud provider stays off until `rocm config enable-provider`, and a
+    // prompt to it fails before any API-key lookup or network access. Once on,
+    // its requests go through ureq in this process (`post_json_with_headers` and
+    // its streaming sibling), never through `curl`, so a key never appears in a
+    // child's command line; no test pins that.
     #[test]
     fn remote_provider_chat_requires_config_opt_in_before_env_or_network() {
         let (_root, paths) = temp_app_paths("remote-provider-chat-disabled");
@@ -2187,6 +2192,14 @@ pub(crate) mod tests {
         );
         Ok(())
     }
+
+    // The `serve_smoke_test` tests below run the real smoke test against a
+    // local mock engine over a socket;
+    // `serve_smoke_test_fails_and_summary_says_so_when_engine_dies_mid_chunked_stream`
+    // also renders the summary from the outcome. What the smoke test detects
+    // and what it does not is stated in the docs of `run_smoke_test` and
+    // `SmokeOutcome` in serve_summary.rs, including the false pass that routing
+    // by model name allows.
 
     /// `rocm serve`'s post-launch smoke test is the CLI's streaming consumer. An
     /// engine that dies mid-answer must make the smoke test fail, and the

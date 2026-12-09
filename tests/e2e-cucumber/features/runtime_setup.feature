@@ -360,7 +360,9 @@ Feature: Runtime configuration
   # The advice `rocm serve` prints for a missing llama-server is `rocm engines
   # install lemonade --reinstall`. The Givens install Lemonade and delete the
   # selected backend's llama-server, so the last Then can only pass if the
-  # reinstall put it back.
+  # reinstall put it back. Only the selected backend's binary is deleted, so a
+  # general damaged-runtime repair is not tested, and the Linux direct route,
+  # where that advice mostly fires, is not exercised here.
   @id:runtime-lemonade-backend-alignment-reported @requires-gpu @requires-os:windows @requires-engine:lemonade @nightly
   Scenario: runtime-16 - Reinstalling Lemonade pairs its ROCm backend with the active SDK
     Given a managed runtime is active
@@ -428,8 +430,8 @@ Feature: Runtime configuration
   # name gfx90c on its own, the explicit door would keep refusing from its own
   # copy of the target name and this scenario would stay green through exactly
   # the regression it exists to catch. Both halves of that are measured, not
-  # assumed -- see the mutant list under "GPU targets with no ROCm build" in
-  # docs/testing.md. The direct, non-transitive evidence about the mapping is
+  # assumed -- see the mutant list above `gfx_target_has_no_rocm_build_names_only_gfx90c`
+  # in crates/rocm-core/src/gfx_target.rs. The direct, non-transitive evidence about the mapping is
   # the unit tests, and `no_rocm_build_implies_no_therock_family` is what keeps
   # the predicate from drifting away from it.
   #
@@ -744,7 +746,10 @@ Feature: Runtime configuration
   # Technical details: the version the alignment targets is overridden to
   # 7.99.0 through the `rocm/e2e-test-hooks` variable
   # ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION, so every tier fails on every lane
-  # without planting a runtime in the shared runtime tree. The Given's reinstall
+  # without planting a runtime in the shared runtime tree. The same variable stops
+  # the engine's lookup of which llama.cpp builds ship an archive from answering:
+  # an honest lookup finds that none ships 7.99.0 and skips the alignment, so no
+  # tier would fail and nothing would be recorded. The Given's reinstall
   # starts from a clean runtime tree; that `--reinstall` removes the record, as
   # the notice says, is unit-tested by
   # `reinstall_removes_the_record_of_a_failed_alignment` in

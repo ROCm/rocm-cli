@@ -19,7 +19,10 @@ Feature: How the daemon and an engine read each other over stdio
   # its record and its endpoint key. The server is a `vllm` one, for which the
   # engine's `Stop` is advisory (the recorded process decides whether the stop
   # is confirmed), so the stop going through is part of what is shown, not a
-  # side effect.
+  # side effect. An engine whose `Stop` decides the confirmation (`aim`) is not
+  # staged, because teardown would then run the real engine's stop. -05 to -07
+  # are three scenarios rather than one outline because the suite keys each
+  # result by its `@id`.
   #
   # engine-ipc-08 to -12 are the other direction: the real built-in `vllm`
   # engine, run as `rocm __engine-stdio vllm` the way the daemon runs it, reads a

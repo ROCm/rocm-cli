@@ -47,6 +47,7 @@ mod rust_source;
 mod signing;
 mod smoke;
 mod test_work_dir;
+mod testing_guide_size;
 mod tpn;
 mod verify_commits;
 mod verify_pinned_keys;
@@ -211,7 +212,7 @@ pub(crate) enum Command {
         /// Verify the notices file is up to date without writing; exit non-zero if it would change.
         #[arg(long)]
         check: bool,
-        /// Skip silently when cargo-about is missing or not the pinned version, instead of
+        /// Warn and pass when cargo-about is missing or not the pinned version, instead of
         /// failing. For the local git hook; conflicts with --check so CI's gate always runs.
         #[arg(long, conflicts_with = "check")]
         if_available: bool,
@@ -228,7 +229,8 @@ pub(crate) enum Command {
     /// DCO `Signed-off-by` trailer.
     VerifyCommits {
         /// Base ref for the `<base>..HEAD` range. Defaults to the PR base branch
-        /// (`origin/$GITHUB_BASE_REF`) in CI, otherwise `origin/main`.
+        /// (`origin/$GITHUB_BASE_REF`) in CI, otherwise whichever of `origin/main`
+        /// and `origin/release/*` is closest to `HEAD`.
         #[arg(long)]
         base: Option<String>,
         /// Strict mode: require GitHub to report each signature as "Verified"

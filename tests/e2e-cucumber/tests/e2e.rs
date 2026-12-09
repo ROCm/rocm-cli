@@ -573,6 +573,22 @@ impl E2eWorld {
         if let Some(uv_cache) = shared_uv_cache_dir() {
             env.push(("UV_CACHE_DIR", uv_cache.into_os_string()));
         }
+        // A scenario that opted into the shared runtimes tree installs `uv`'s
+        // interpreters beside that tree, not into its own data dir: a runtime it
+        // adds to the tree links to its interpreter, and the scenario's data dir
+        // is deleted when it ends. `python_install_dir_env` in
+        // `tests/e2e-cucumber/src/shared_runtime.rs` decides, and its unit tests
+        // pin the variable and the folder; this call only passes it the scenario's
+        // data dir, the shared tree and the ambient value.
+        if let Some(root) = &self.isolated_root
+            && let Some((name, dir)) = e2e_cucumber::shared_runtime::python_install_dir_env(
+                &root.path().join("data"),
+                shared_runtimes_dir().as_deref(),
+                std::env::var_os(rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV).as_deref(),
+            )
+        {
+            env.push((name, dir.into_os_string()));
+        }
         // A scenario that planted a fake pre-existing ROCm install points the
         // CLI's legacy-ROCm probe at it via ROCM_PATH, so `rocm examine` detects
         // "unmanaged ROCm" hermetically on any platform (see plant_unmanaged_rocm).
@@ -734,6 +750,47 @@ impl E2eWorld {
         Ok(real)
     }
 
+    /// The `data/runtimes` folder this scenario's `rocm` commands read: a link to
+    /// the shared tree when [`Self::use_shared_runtimes`] made one, a plain
+    /// directory when it could not, and absent when the scenario never opted in.
+    /// `None` only when the scenario has no isolated root, which `Default::default` always sets;
+    /// the `Option` keeps a report from panicking over the evidence it is making.
+    pub fn scenario_runtimes_dir(&self) -> Option<PathBuf> {
+        self.isolated_root
+            .as_ref()
+            .map(|root| root.path().join("data").join("runtimes"))
+    }
+
+    /// The report of a `rocm runtimes activate <key>` that failed here: the CLI's
+    /// failure plus what this scenario's runtimes folder holds, with a fresh
+    /// `rocm runtimes list` taken after the failure (see
+    /// [`e2e_cucumber::shared_runtime::activation_failure_report`]). One place for
+    /// both activation sites, so each carries the same evidence.
+    pub fn activation_failure_report(
+        &self,
+        key: &str,
+        rc: i32,
+        stdout: &str,
+        stderr: &str,
+    ) -> String {
+        let (list_out, list_err, list_rc) = run_rocm(self, &["runtimes", "list"]);
+        // A poisoned registry entry can make the list itself fail, and its stderr
+        // is then the only account of why.
+        let inventory = if list_rc == 0 {
+            list_out
+        } else {
+            format!("`rocm runtimes list` failed (rc={list_rc})\n{list_out}\n{list_err}")
+        };
+        e2e_cucumber::shared_runtime::activation_failure_report(
+            self.scenario_runtimes_dir().as_deref(),
+            key,
+            rc,
+            stdout,
+            stderr,
+            &inventory,
+        )
+    }
+
     /// Point this scenario's config at a specific runtime in the shared tree.
     ///
     /// The shared tree is reached through a symlinked `data/runtimes`, but the
@@ -775,12 +832,7 @@ impl E2eWorld {
         if rc != 0 {
             eprintln!(
                 "shared runtime: {}",
-                e2e_cucumber::cli_failure_report(
-                    &["runtimes", "activate", &key],
-                    rc,
-                    &stdout,
-                    &stderr
-                )
+                self.activation_failure_report(&key, rc, &stdout, &stderr)
             );
         }
     }
@@ -944,12 +996,17 @@ impl Drop for E2eWorld {
 /// scenario. Black-box: reads the service_id from each on-disk record and calls
 /// `rocm services stop <id> --yes` with the same isolated env the scenario used.
 ///
-/// Returns a one-line account of what it found and how each stop went. Teardown
-/// discards it — there, a failure to stop is unfortunate but has no reader. The
-/// serve retry quotes it, because there this is the load-bearing step: if no
-/// record existed yet, or the stop failed, the next attempt runs against a device
-/// the previous one still owns, and the run must say so rather than let it look
-/// like a genuinely broken serve.
+/// Returns an account of what it found and how each stop went, one line per
+/// service (see [`e2e_cucumber::join_stop_outcomes`]). A stop that failed quotes
+/// the stop's stderr as one line, header first and cut to a maximum length (see
+/// [`e2e_cucumber::stop_failure_summary`]), since stderr is where the stop says
+/// why.
+///
+/// Teardown discards the account — there, a failure to stop is unfortunate but
+/// has no reader. The serve retry quotes it, because there this is the
+/// load-bearing step: if no record existed yet, or the stop failed, the next
+/// attempt runs against a device the previous one still owns, and the run must
+/// say so rather than let it look like a genuinely broken serve.
 fn stop_managed_services(
     root: &std::path::Path,
     env: &[(&'static str, std::ffi::OsString)],
@@ -1006,7 +1063,7 @@ fn stop_managed_services(
     if outcomes.is_empty() {
         return format!("no services recorded in {}", services_dir.display());
     }
-    outcomes.join("; ")
+    e2e_cucumber::join_stop_outcomes(&outcomes)
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────

@@ -118,7 +118,7 @@ mark=":white_check_mark:"
   echo "### gfx942: ${mark} ${reason}"
   echo "- queue lane, MI325X (\`e2e-gpu-queue\`): ${queue_label} (result: ${QUEUE_RESULT:-absent})"
   if [[ "${queue}" = absent && "${required}" = true ]]; then
-    echo "- The queue lane did not produce a report for this pull request (it was skipped, cancelled or absent: switched off, refused for the nightly window, or cut off), and a skipped lane is never a pass: re-run once it can."
+    echo "- The queue lane did not produce a report for this pull request (it was skipped, cancelled or absent: switched off, this branch adds queue-pr-step.yml, or cut off), and a skipped lane is never a pass: re-run once it can."
   fi
 } >>"${summary_file}"
 echo "gfx942 queue lane: ${queue_label}; ${reason}"
