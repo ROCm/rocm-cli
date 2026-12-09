@@ -28,11 +28,9 @@ file, the workspace root manifest, `clippy.toml`, CI config, or a doc an xtask t
 directory adds `xtask`, which holds the proptest seed guard and which no other
 crate depends on. The selection is then widened by the files tests read from outside their crate
 (`CROSS_CRATE_READS`, described under [Pre-push hook scope](#pre-push-hook-scope)):
-any Rust file adds `xtask`, `docs/` and `skills/` add `rocm` and `xtask`, and
-`README.md` adds `rocm`, `rocm-core` and `xtask` (`rocm-core` holds the
-quantization cap the README prints), so a pull request that edits only a doc
-still runs the tests that read it. On `main` and in the merge queue the full
-workspace always runs.
+any Rust file adds `xtask`, `docs/` and `skills/` add `rocm` and `xtask`, and `README.md` adds
+`rocm`, `rocm-core` and `xtask`, so a pull request that edits only a doc still runs the tests
+that read it. On `main` and in the merge queue the full workspace always runs.
 
 Before any of that, the `changes` job decides which jobs run at all. It sorts
 the changed files into path categories (`rust`, `heavy`, `lint`, `tpn`, `docs`,
@@ -67,10 +65,8 @@ The directory-based selection cannot see a crate's tests reading a file from out
 so the selection is widened, in the hook and in CI's `test` job alike: any Rust file also selects
 `xtask` (its contract tests scan every source file), `docs/` and `skills/` also select
 `rocm` and `xtask` (the advised-commands test reads them and `rocm` compiles in the assistant
-skill), `README.md` also selects those two and `rocm-core`
-(`the_readme_spells_the_probe_cap_as_the_constant_sets_it` holds the README's
-quantization-cap figure to `MAX_PROBED_QUANTIZATIONS`),
-`skills/rocm-doctor/` also selects `e2e-cucumber` (its `skill_reference` test parses the
+skill), `README.md` also selects those two and `rocm-core` (which holds the quantization cap the
+README prints), `skills/rocm-doctor/` also selects `e2e-cucumber` (its `skill_reference` test parses the
 skill's catalog table; CI runs that test in the `test` job's `cargo nextest` over the selection
 and in the `windows-debug` job's `cargo test --workspace --all-targets`, whose steps run when the
 `heavy` category matches, as every `skills/` change does, while the hook's `test`
