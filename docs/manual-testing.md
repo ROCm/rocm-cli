@@ -510,10 +510,12 @@ rocm examine --framework skip --json
 Expected result:
 
 - Each AMD GPU carries a `gfx_target`, and an integrated one carries
-  `is_apu: true`. On a Ryzen 7000 or later desktop the iGPU is `gfx1036`; on a
-  Ryzen 6000 laptop `gfx1035`; on a Krackan Point laptop (Radeon 860M or 840M)
-  `gfx1152`, never `gfx1150`; on a Ryzen 4000 or 5000 machine `gfx90c`; on a
-  Ryzen 2000 or 3000 laptop (Raven Ridge or Picasso) `gfx902` or `gfx909`,
+  `is_apu: true`. On a Ryzen 7000 desktop without a `G` suffix (Raphael) the
+  iGPU is `gfx1036`; on a Ryzen 8000G desktop or a Ryzen 7040 or 8040 laptop
+  (Phoenix, Hawk Point) `gfx1103`; on a Ryzen 6000 laptop `gfx1035`; on a
+  Krackan Point laptop (Radeon 860M or 840M) `gfx1152`, never `gfx1150`; on a
+  Ryzen 4000 or 5000 machine `gfx90c`; on a Ryzen 2000 or 3000 laptop (Raven
+  Ridge or Picasso) `gfx902` or `gfx909`,
   which today only the kernel reports, so an `is_apu: false` there means the
   topology's target did not reach the verdict. With `amdgpu` not loaded such a
   laptop still reports an empty `gfx_target` and `is_apu: false`: no lookup

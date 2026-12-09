@@ -12,8 +12,10 @@
 //!
 //! Each property states an invariant the *report* must hold, so a failure names
 //! a defect a user would see. `generator_reach_is_measured_and_sufficient`
-//! asserts that the generators actually reach the regions the properties are
-//! about, so the harness cannot quietly go vacuous.
+//! asserts that the `lspci`, marketing-name and `rocminfo` generators actually
+//! reach the regions the properties are about, so the harness cannot quietly go
+//! vacuous. The Windows corpus is not drawn from there: `windows_corpus`
+//! asserts its own floor where it is built.
 
 use super::linux_gpus::{
     GpuProbeSources, apply_lspci_gpus, apply_rocminfo_gpu_agents, apu_verdict_from_target,
@@ -215,10 +217,13 @@ const AMD_MARKETING_NAMES: &[(&str, &str, bool, Option<&str>)] = &[
 
 /// gfx targets a real host reports, with ground truth about packaging.
 ///
-/// gfx902, gfx909 and gfx1037 are here because no lookup table produces them:
-/// they reach the CLI only through `gfx_target_from_gc_version`, from KFD's
-/// packed `gfx_target_version` or DRM ip-discovery, so the table drift guard
-/// cannot see them and ground truth has to.
+/// gfx902 and gfx909 are here because no lookup table produces them: they
+/// reach the CLI only through `gfx_target_from_gc_version`, from KFD's packed
+/// `gfx_target_version` or DRM ip-discovery, so the table drift guard
+/// (`every_target_a_lookup_table_produces_has_its_packaging_known`) cannot see
+/// them and ground truth has to. gfx1037 arrives both ways: the `mendocino`
+/// row of `AMD_MARKETING_GFX_TARGETS` produces it, which is why that guard
+/// requires it to be listed here, and KFD reports it as 100307.
 const GFX_TARGETS: &[(&str, bool)] = &[
     ("gfx900", false),
     ("gfx906", false),
@@ -1296,7 +1301,11 @@ fn generator_reach_is_measured_and_sufficient() {
         if is_lspci_gpu_line(&line) {
             lspci_gpu_class += 1;
         }
-        if !extract_lspci_name(&line).is_empty() {
+        // Not `!is_empty()`: `extract_lspci_name` falls back to the whole line,
+        // so that holds for every draw. The planted device name surviving the
+        // mutation into the extracted name is what shows a mutation left the
+        // name region readable.
+        if extract_lspci_name(&line).contains(device.0) {
             lspci_parsed += 1;
         }
         if device.3 {
@@ -1332,7 +1341,7 @@ fn generator_reach_is_measured_and_sufficient() {
         }
     }
     let mut spelled_resolved = 0u64;
-    let mut spelled_apu_truth = 0u64;
+    let mut spelled_differs = 0u64;
     for _ in 0..DRAWS {
         let (name, truth) = marketing_name_spelled_differently()
             .new_tree(&mut runner)
@@ -1341,8 +1350,11 @@ fn generator_reach_is_measured_and_sufficient() {
         if !classify_amd_marketing_name(&name).0.is_empty() {
             spelled_resolved += 1;
         }
-        if truth.2 {
-            spelled_apu_truth += 1;
+        // `classification_is_spelling_invariant` compares the canonical name
+        // with its respelling, so it only says something on a draw whose
+        // spelling really differs.
+        if name != truth.0 {
+            spelled_differs += 1;
         }
     }
 
@@ -1368,10 +1380,10 @@ fn generator_reach_is_measured_and_sufficient() {
     let pct = |n: u64| (n as f64) * 100.0 / f64::from(DRAWS);
     println!(
         "generator reach over {DRAWS} draws each:\n\
-         lspci lines     : name parsed {:.1}%, GPU-class {:.1}%, APU silicon {:.1}%, \
+         lspci lines     : device name survives {:.1}%, GPU-class {:.1}%, APU silicon {:.1}%, \
          scanned as APU {:.1}%, gfx resolved {:.1}%\n\
          APU names       : resolved {:.1}%, respelled {:.1}%\n\
-         respelled names : resolved {:.1}%, APU silicon {:.1}%\n\
+         respelled names : resolved {:.1}%, respelled {:.1}%\n\
          rocminfo agents : another target {:.1}%, Memory Properties without APU {:.1}%",
         pct(lspci_parsed),
         pct(lspci_gpu_class),
@@ -1381,7 +1393,7 @@ fn generator_reach_is_measured_and_sufficient() {
         pct(apu_name_resolved),
         pct(apu_name_spelled),
         pct(spelled_resolved),
-        pct(spelled_apu_truth),
+        pct(spelled_differs),
         pct(agent_other_target),
         pct(agent_discrete_reading),
     );
@@ -1390,7 +1402,7 @@ fn generator_reach_is_measured_and_sufficient() {
     // draws `lspci_line`: its soundness assertions say something only on draws
     // the scan resolves to a target or an APU verdict, so those are floored.
     let floors = [
-        ("lspci: name parsed", lspci_parsed, draws / 2),
+        ("lspci: device name survives", lspci_parsed, draws / 3),
         // A third, not a half: one class in five is the PCI bridge the probe
         // must not enumerate (`lspci_name_extraction_round_trips` asserts that
         // it is not), and the case and tab mutations break the case-sensitive
@@ -1402,7 +1414,7 @@ fn generator_reach_is_measured_and_sufficient() {
         ("APU names: resolved", apu_name_resolved, draws / 2),
         ("APU names: respelled", apu_name_spelled, draws / 4),
         ("respelled names: resolved", spelled_resolved, draws / 2),
-        ("respelled names: APU silicon", spelled_apu_truth, draws / 4),
+        ("respelled names: respelled", spelled_differs, draws / 4),
         (
             "rocminfo: another agent target",
             agent_other_target,

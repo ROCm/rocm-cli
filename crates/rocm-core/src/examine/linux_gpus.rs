@@ -2022,10 +2022,12 @@ mod tests {
         assert!(e.has_discrete_amd);
     }
 
-    /// The Vega and RDNA2 APUs that reach the CLI only as a target synthesised
-    /// from a GC version -- KFD's packed `gfx_target_version` 90002, 90009 and
-    /// 100307 -- and that a prefix rule never reached: Raven Ridge, Picasso /
-    /// Raven2 and Mendocino. Their gfx90x and gfx103x neighbours stay discrete.
+    /// The Vega and RDNA2 APUs that a prefix rule never reached: Raven Ridge,
+    /// Picasso / Raven2 and Mendocino. KFD reports them as a target synthesised
+    /// from a GC version -- the packed `gfx_target_version` 90002, 90009 and
+    /// 100307 -- and no lookup table produces gfx902 or gfx909; only Mendocino
+    /// also has a name row (`mendocino`). Their gfx90x and gfx103x neighbours
+    /// stay discrete.
     #[test]
     fn raven_picasso_and_mendocino_are_apus() {
         for apu in [

@@ -526,8 +526,11 @@ pub(crate) const AMD_MARKETING_GFX_TARGETS: &[AmdMarketingGfxTarget] = &[
     },
     // Mendocino (Ryzen 7020 series) sells as a Radeon 610M too, which the row
     // below answers as gfx1036; only the codename tells the two apart, so it is
-    // listed ahead of that row for `lspci`'s sake. A Windows Mendocino, named
-    // only "Radeon(TM) 610M", still reads as gfx1036 by name.
+    // listed ahead of that row for `lspci`'s sake; the first matching row wins
+    // (`gfx_target_from_amd_marketing_name`), and the test
+    // `a_name_carrying_both_mendocino_and_610m_reads_as_mendocino` pins the
+    // order. A Windows Mendocino, named only "Radeon(TM) 610M", still reads as
+    // gfx1036 by name.
     AmdMarketingGfxTarget {
         pattern: "mendocino",
         gfx_target: "gfx1037",
@@ -1056,6 +1059,7 @@ mod tests {
             "AMD Ryzen(TM) AI Max+ 395 w/ Radeon(TM) Graphics",
             "AMD Ryzen(R) AI Max PRO 390",
             "AMD Ryzen(tm) AI Max 385",
+            "AMD Ryzen(C) AI Max 385",
         ] {
             assert_eq!(
                 gfx_target_from_amd_marketing_name(name),
@@ -1067,6 +1071,30 @@ mod tests {
             gfx_target_from_amd_marketing_name("AMD Radeon(TM) Graphics"),
             None,
             "dropping the mark must not make the generic iGPU name resolve"
+        );
+    }
+
+    /// A name carrying both the codename and the `610M` marketing name matches
+    /// both rows, and the table answers a bare `610M` as gfx1036, so only the
+    /// row order makes such a name read as gfx1037. Swapping the two rows fails
+    /// this test.
+    #[test]
+    fn a_name_carrying_both_mendocino_and_610m_reads_as_mendocino() {
+        for name in [
+            "Mendocino [Radeon 610M]",
+            "[AMD/ATI] Mendocino [Radeon 610M]",
+            "AMD Radeon(TM) 610M Mendocino",
+        ] {
+            assert_eq!(
+                gfx_target_from_amd_marketing_name(name),
+                Some("gfx1037"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            gfx_target_from_amd_marketing_name("AMD Radeon(TM) 610M"),
+            Some("gfx1036"),
+            "a 610M with no codename keeps its own row"
         );
     }
 

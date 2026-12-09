@@ -204,9 +204,7 @@ pub(super) fn fill_unidentified_gpus_from_hipinfo(gpus: &mut [Gpu], hipinfo_stdo
         // A row reaches here only with an empty target, so this is the
         // "fills an empty row target" case of the rule table at
         // `apu_verdict_from_target`, the same one the KFD membership pass
-        // applies: an APU-family target makes the row integrated, and any
-        // other leaves the display probe's verdict, since a target outside the
-        // families is no evidence of a discrete card.
+        // applies. The rule is stated there, not here.
         gpu.is_apu = apu_verdict_from_target(gpu.is_apu, &gfx);
         gpu.gfx_target = gfx;
     }
