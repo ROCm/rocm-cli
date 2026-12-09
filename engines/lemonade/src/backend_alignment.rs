@@ -302,7 +302,9 @@ fn prepare_llamacpp_backend_for_active_rocm_impl(
 
 /// Install the backend `backend_versions.json` already pins. When that fails,
 /// put the pin file back to what the embeddable ships and install once more
-/// against it.
+/// against it, unless the install client reports that it failed after Lemonade said
+/// it was complete: a second install is then answered as done from the runtime
+/// already in place, so the failure is returned as it is.
 ///
 /// This is the recovery for a pin an earlier alignment kept and that can no
 /// longer be installed. It is deliberately a no-op when the file already holds
@@ -351,9 +353,10 @@ fn prepare_llamacpp_backend_for_active_rocm_impl(
 ///   user can act on;
 /// - a failed retry reports the retry's error (the first error was already
 ///   printed in the warning), puts the backend directories back, and puts the
-///   previous pin file back. Any install failure starts a restore, including a
-///   transient network or disk error, so a pin that was fine must not stay
-///   discarded by a retry that failed for another reason.
+///   previous pin file back. Any install failure but the after-`complete` one
+///   starts a restore, including a transient network or disk error, so a pin
+///   that was fine must not stay discarded by a retry that failed for another
+///   reason.
 ///
 /// `warn` receives each message printed to the user, so the message and the
 /// resulting pin-file state are asserted together in the tests.
@@ -367,12 +370,15 @@ fn install_pinned_backend_or_restore_packaged_pins(
     let Err(install_error) = fallback_install(manifest, false) else {
         return Ok(None);
     };
-    // The install client marked this one: a second request could run beside the
-    // install Lemonade is still running, or be answered as done for one that failed
-    // (`NotRetried` in `backend_install.rs`), and restoring the pins changes neither.
+    // The install client says a second request would be answered as done for an
+    // install that failed after `complete` (`NotRetried` in `backend_install.rs`),
+    // and restoring the pins does not change that. The other `NotRetried` case, an
+    // install that may still be running, cannot hold here: `fallback_install` runs
+    // each install in its own `lemond`, which `install_best_llamacpp_backend`
+    // (`llamacpp_backend.rs`) force-stops and waits for before it returns.
     if install_error
         .downcast_ref::<crate::backend_install::NotRetried>()
-        .is_some()
+        .is_some_and(crate::backend_install::NotRetried::after_complete)
     {
         return Err(install_error);
     }
@@ -2035,11 +2041,11 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_the_install_client_did_not_retry_is_not_repeated_by_the_pin_restore() {
+    fn a_failure_after_complete_is_not_repeated_by_the_pin_restore() {
         let flow = restore_flow(
             vec![Err(crate::backend_install::NotRetried::new(
                 "disk full",
-                "not repeated",
+                crate::backend_install::NOT_RETRIED_AFTER_COMPLETE,
             )
             .into())],
             restore_writing_packaged,
@@ -2052,6 +2058,27 @@ mod tests {
             "one install request, and no forced second one"
         );
         assert!(flow.warnings.is_empty(), "{:?}", flow.warnings);
+        fs::remove_dir_all(&flow.dir).ok();
+    }
+
+    #[test]
+    fn a_lost_install_stream_is_followed_by_the_pin_restore_and_a_forced_install() {
+        // The install ran in a `lemond` that was stopped before the error got here,
+        // so the forced install cannot overlap it.
+        let flow = restore_flow(
+            vec![
+                Err(crate::backend_install::NotRetried::new(
+                    "stream lost",
+                    crate::backend_install::NOT_RETRIED_STREAM_LOST,
+                )
+                .into()),
+                Ok(()),
+            ],
+            restore_writing_packaged,
+        );
+
+        assert!(flow.result.is_ok(), "{:?}", flow.result);
+        assert_eq!(flow.attempts, [false, true]);
         fs::remove_dir_all(&flow.dir).ok();
     }
 

@@ -285,9 +285,12 @@ fn aim_board_note(
 /// Not "exactly when the bail fires", and the difference is only in test-hook
 /// builds: the bail is also waived by `gpu_bail_waived_by_test_hook` in
 /// `serve()`: the scripted Lemonade backend failure, backend install against a
-/// stand-in server, or free-space override; the simulated OOM launch; the stand-in
-/// engine that exits during startup; and the scripted engine startup death. Each is
-/// compiled in only with a test feature and armed by an environment variable.
+/// stand-in server, or free-space override; the scripted stand-in engine
+/// (`ROCM_E2E_SCRIPTED_ENGINE`), which dies or is stopped after its startup window;
+/// the simulated OOM launch; the stand-in engine that exits during startup; and the
+/// managed engine made to die during startup
+/// (`scripted_managed_engine_startup_failure`). Each is compiled in only with a
+/// test feature and armed by an environment variable.
 /// Under any of them the gate can open while the bail cannot fire. That is
 /// deliberate — the hook stands in for the GPU the lane does not have, so the
 /// reuse path it exercises must still behave as it would on a real GPU-less

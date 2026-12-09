@@ -537,10 +537,21 @@ mod tests {
     fn a_count_that_goes_backwards_is_a_retry_and_is_written_at_once() {
         let base = Instant::now();
         let mut core = core(base);
-        core.on_sample(base, &sample(900, Some(1000)));
+        let mib = 1024 * 1024;
+        core.on_sample(base, &sample(10 * mib, Some(60 * mib)));
         assert!(
-            core.on_sample(base + SECOND, &sample(100, Some(1000)))
+            core.on_sample(base + SECOND, &sample(mib, Some(60 * mib)))
                 .is_some()
+        );
+        // Six seconds later, 6 MiB further: the rate is counted from where the retry
+        // began, not from the 10 MiB the failed attempt had reached, and the ETA
+        // follows from it.
+        assert_eq!(
+            core.on_sample(base + 7 * SECOND, &sample(7 * mib, Some(60 * mib)))
+                .as_deref(),
+            Some(
+                "Installing backend: [1/2] llama.zip 7.0 MiB / 60.0 MiB (11%), 1.0 MiB/s, ETA 53s, 7s elapsed"
+            )
         );
     }
 

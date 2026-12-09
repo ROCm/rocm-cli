@@ -128,11 +128,17 @@ fn key_fits_a_header(key: &str) -> bool {
         .all(|byte| byte == b' ' || byte == b'\t' || (0x21..=0x7e).contains(&byte))
 }
 
+/// The label of the install's progress lines. The end-to-end steps spell it again
+/// (`BACKEND_INSTALL_LABEL` in `lemonade_install_steps.rs`), which cannot import it.
+fn progress_label(backend: &str) -> String {
+    format!("Installing Lemonade {LLAMACPP_RECIPE}:{backend} backend")
+}
+
 /// [`run_lemonade_backend_install`] against a whole endpoint URL.
 fn install_over_endpoint(endpoint: &str, backend: &str, api_key: Option<&str>) -> Result<()> {
     let (stall, config) = install_timing();
     let progress = StepProgress::start_with(
-        &format!("Installing Lemonade {LLAMACPP_RECIPE}:{backend} backend"),
+        &progress_label(backend),
         config,
         Box::new(std::io::stderr()),
     );
@@ -205,20 +211,33 @@ fn install_backend_at(
             refusal_reason(response)
         ),
         Err(error) => {
-            // The read timeout also covers waiting for the response head, so a
-            // server that took the request and never answered is a stall too.
+            // A failure that can come after the request was sent leaves the install
+            // possibly running, as a stream lost later does (`NotRetried`). The read
+            // timeout also covers waiting for the response head, so a server that
+            // took the request and never answered is a stall too.
+            let sent = matches!(
+                &error,
+                ureq::Error::Transport(transport)
+                    if matches!(
+                        transport.kind(),
+                        ureq::ErrorKind::Io | ureq::ErrorKind::BadStatus | ureq::ErrorKind::BadHeader
+                    )
+            );
             let error = anyhow::Error::new(error);
-            if let Some(io_error) = error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<io::Error>())
-                && is_stall(io_error)
-            {
-                return Err(lost_stream(
-                    stream_error(io_error, stall).context(format!(
+            if sent {
+                let stalled = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<io::Error>())
+                    .filter(|io_error| is_stall(io_error));
+                let reason = match stalled {
+                    Some(io_error) => stream_error(io_error, stall).context(format!(
                         "Lemonade at {url} never answered the install request"
                     )),
-                    false,
-                ));
+                    None => error.context(format!(
+                        "Lemonade at {url} ended the install request without a usable answer"
+                    )),
+                };
+                return Err(lost_stream(reason, false));
             }
             return Err(error.context(format!("could not reach Lemonade at {url}")));
         }
@@ -242,7 +261,10 @@ pub(crate) const NOT_RETRIED_AFTER_COMPLETE: &str =
 pub(crate) const NOT_RETRIED_STREAM_LOST: &str = "Lemonade's install stream failed before it finished, and a second request could overlap an install Lemonade is still running, so the request was not repeated";
 
 /// A failure of an install request that must not be followed by a second one, which
-/// [`install_llamacpp_backend_with_retry`] honours. `context` says why.
+/// [`install_llamacpp_backend_with_retry`] honours. `context` says why. The pin
+/// restore in `backend_alignment.rs`, which starts its own `lemond`, honours only the
+/// after-`complete` case ([`NotRetried::after_complete`]): the other one is about a
+/// `lemond` that is stopped before that restore runs.
 ///
 /// - **After `complete`** (an `error` event, or the stream breaking or going
 ///   silent). At the pinned Lemonade, `complete` comes from the last runtime step
@@ -281,6 +303,12 @@ impl NotRetried {
 
     pub(crate) const fn context(&self) -> &'static str {
         self.context
+    }
+
+    /// Whether this is the after-`complete` case, where a later request is answered
+    /// from disk state that outlives the process serving the failed one.
+    pub(crate) fn after_complete(&self) -> bool {
+        self.context == NOT_RETRIED_AFTER_COMPLETE
     }
 }
 
@@ -633,6 +661,13 @@ mod tests {
             "serve_cmd.rs no longer spells `{}`",
             crate::BACKEND_INSTALL_ENDPOINT_TEST_ENV
         );
+        // The steps pick the install's progress lines out of serving's stderr by
+        // this label, and the scripted install runs for `rocm`.
+        let label = progress_label("rocm");
+        assert!(
+            steps.contains(&format!("\"{label}\"")),
+            "lemonade_install_steps.rs no longer spells the progress label `{label}`"
+        );
     }
 
     /// What the end-to-end steps look for in what serving prints.
@@ -976,6 +1011,32 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("Lemonade sent nothing for"), "{rendered}");
+        assert!(
+            !rendered.contains("could not reach"),
+            "a server that answered the connection is reachable: {rendered}"
+        );
+        assert_eq!(
+            error.downcast_ref::<NotRetried>().map(NotRetried::context),
+            Some(NOT_RETRIED_STREAM_LOST),
+            "a server that took the request may be installing, so it is not retried: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_connection_closed_after_the_request_without_an_answer_is_not_retried() {
+        let (endpoint, server) = serve(|_stream| {
+            // Takes the request and closes the connection without a response head.
+        });
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            None,
+            Duration::from_secs(5),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        let rendered = format!("{error:#}");
         assert!(
             !rendered.contains("could not reach"),
             "a server that answered the connection is reachable: {rendered}"

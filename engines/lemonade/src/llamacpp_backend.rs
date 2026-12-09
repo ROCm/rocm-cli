@@ -103,9 +103,10 @@ pub(crate) const BACKEND_INSTALL_RETRY_FAILED: &str = concat!(
 /// Lemonade runtime
 /// preparation. The embeddable download already has bounded transport retries;
 /// repeating that outer operation would redo deterministic failures and may
-/// re-extract a healthy runtime. A backend install can instead fail after a
-/// completed download when its connection to lemond is interrupted, and a second
-/// call can reuse the backend cache immediately without a delay.
+/// re-extract a healthy runtime. What the retry covers is an install that ended
+/// with a failure: an `error` event before `complete`, a refusal, a `lemond` that
+/// could not be reached, or one that closed the stream without saying the install
+/// finished. A second call can reuse the backend cache immediately without a delay.
 pub(crate) fn install_llamacpp_backend_with_retry(
     mut install: impl FnMut() -> Result<()>,
 ) -> Result<()> {
