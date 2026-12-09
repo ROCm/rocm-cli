@@ -2051,7 +2051,11 @@ pub(crate) mod tests {
     /// Every top-level command name in the clap tree, hidden ones and aliases
     /// included, dispatches as a structured command and never as a prose
     /// request. The names are read from the tree, so a command added to
-    /// [`Command`] is covered without an edit here.
+    /// [`Command`] is covered without an edit here. It checks the commands
+    /// the tree has at the moment it runs, so reverting `is_structured_verb`
+    /// to a hand-written list holding the same names leaves it green; what
+    /// it adds over the hand-written guard test is the forward property,
+    /// that a command added later fails here until it routes as structured.
     #[test]
     fn every_top_level_command_is_structured_not_freeform() {
         let cli = Cli::command();

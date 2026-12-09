@@ -1556,8 +1556,10 @@ Expected result: the call exits non-zero, saying it must be rerun with
 `--allow-mutation` only after explicit user approval (scenario `remote-23`); in
 the chat it is an approval card instead. No ssh session is opened to
 `<machine>`: `pgrep -a ssh` shows none while the call runs. `rocm remote
-targets` and `rocm remote status` are not run by the assistant yet and are
-refused there as unsupported.
+targets` and `rocm remote status` are not run by the chat or dashboard
+assistant yet and are refused there as unsupported. `rocmd`'s `rocm_command`
+tool is a separate surface with no such executor, and it still runs both as
+read-only calls.
 
 ### 4a. Dashboard Doctor Report
 
