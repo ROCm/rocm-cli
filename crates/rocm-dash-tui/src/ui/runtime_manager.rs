@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Runtime manager overlay (Phase 3 Wave 2).
+//! Runtime manager overlay.
 //!
 //! Lists the registered ROCm runtimes (plumbed in from the bin, which owns
 //! `rocm-core` — this crate stays core-free) and runs the
@@ -12,13 +12,11 @@
 //!   job-bridge.
 //! - **activate / rollback / uninstall** — mutating, routed through the approval
 //!   gate first.
-//! - **adopt** — pick an existing ROCm env folder with the Wave-0
+//! - **adopt** — pick an existing ROCm env folder with the
 //!   [`FolderBrowser`], then approve `rocm runtimes adopt`.
 //! - **import** — type a manifest path, then approve `rocm runtimes import`.
 //!
 //! Zero `std::thread::spawn`/`try_recv`: every command runs as a job-bridge job.
-
-use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -32,12 +30,12 @@ use rocm_dash_core::state::{SideEffect, State, StateEvent};
 use crate::ui::approval::{
     ApprovalChoice, ApprovalRequest, ApprovalVerdict, approval_key, draw_approval,
 };
-use crate::ui::exec::{exe_label, resolve_exe};
+use crate::ui::exec::{adopt_args, display_args, exe_label, resolve_exe};
 use crate::ui::folder_browser::{FolderBrowser, FolderOutcome, draw_folder_browser};
 use crate::ui::job_console::{ConsoleOutcome, on_console_key};
-use crate::ui::modal::{centered_rect, draw_popup_frame};
-use crate::ui::panel::{self, BoxRole};
-use crate::ui::theme::Theme;
+use crate::ui::panel::{self, BoxRole, centered_rect, draw_popup_frame};
+use crate::ui::theme::{StatusTone, Theme};
+use crate::ui::widgets::{apply_char_key, shortcut_key};
 
 /// A flattened registered-runtime entry for the list.
 ///
@@ -60,6 +58,28 @@ pub struct RuntimeSummary {
     /// Whether this runtime is the rollback target (`previous_runtime_key`).
     pub rollback: bool,
 }
+
+/// Tone of a runtime's list marker: the active default wins over the rollback
+/// target, and every other runtime is muted.
+const fn runtime_marker_tone(rt: &RuntimeSummary) -> StatusTone {
+    if rt.active {
+        StatusTone::Success
+    } else if rt.rollback {
+        StatusTone::Warning
+    } else {
+        StatusTone::Muted
+    }
+}
+
+/// Marker shown beside the active runtime in the list. Every place *in this
+/// module* that renders this glyph MUST use this constant so it can't drift
+/// out of sync with the legend rendered in `draw_runtime_manager`. Other
+/// modules (e.g. the compact runtime preview in `tabs/pane.rs`) render the
+/// same active/inactive concept independently and are not bound by this.
+const ACTIVE_MARKER: &str = "● ";
+/// Marker shown beside the rollback-target runtime in the list. See
+/// [`ACTIVE_MARKER`].
+const ROLLBACK_MARKER: &str = "↺ ";
 
 /// The mutating lifecycle verbs (everything except the read-only refresh).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,20 +148,6 @@ pub struct RuntimeManagerState {
     pub message: Option<String>,
 }
 
-/// Derive the conventional Python executable inside an env root, matching
-/// rocm-core's per-host layout (`Scripts\python.exe` on Windows, `bin/python`
-/// elsewhere) without taking a `rocm-core` dependency. The approval modal shows
-/// the exact argv, so the user verifies it before anything runs.
-fn derive_python_executable(root: &str) -> String {
-    let root = Path::new(root);
-    let path = if cfg!(windows) {
-        root.join("Scripts").join("python.exe")
-    } else {
-        root.join("bin").join("python")
-    };
-    path.to_string_lossy().into_owned()
-}
-
 /// Handle a key while the overlay is open. `runtimes` is the plumbed list.
 pub fn on_key(
     rm: &mut Option<RuntimeManagerState>,
@@ -158,15 +164,7 @@ pub fn on_key(
         match fb.on_key(key.code) {
             FolderOutcome::Chosen(path) => {
                 r.browser = None;
-                let root = path.to_string_lossy().into_owned();
-                let args = vec![
-                    "runtimes".to_string(),
-                    "adopt".to_string(),
-                    "--root".to_string(),
-                    root.clone(),
-                    "--python".to_string(),
-                    derive_python_executable(&root),
-                ];
+                let args = adopt_args(&path.to_string_lossy());
                 stage_approval(r, RuntimeAction::Adopt, args);
             }
             FolderOutcome::Cancelled => r.browser = None,
@@ -179,9 +177,6 @@ pub fn on_key(
     if let Some(input) = r.import_input.as_mut() {
         match key.code {
             KeyCode::Esc => r.import_input = None,
-            KeyCode::Backspace => {
-                input.pop();
-            }
             KeyCode::Enter => {
                 let path = input.trim().to_string();
                 if path.is_empty() {
@@ -193,8 +188,9 @@ pub fn on_key(
                     stage_approval(r, RuntimeAction::Import, args);
                 }
             }
-            KeyCode::Char(c) => input.push(c),
-            _ => {}
+            code => {
+                apply_char_key(input, code);
+            }
         }
         return Vec::new();
     }
@@ -230,10 +226,12 @@ pub fn on_key(
     }
 
     // 5) List navigation + actions.
-    match key.code {
+    match shortcut_key(key.code) {
         KeyCode::Esc | KeyCode::Char('q') => *rm = None,
-        KeyCode::Up | KeyCode::Char('k') => r.selected = r.selected.saturating_sub(1),
-        KeyCode::Down | KeyCode::Char('j') if !runtimes.is_empty() => {
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::Left => {
+            r.selected = r.selected.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Right if !runtimes.is_empty() => {
             r.selected = (r.selected + 1).min(runtimes.len() - 1);
         }
         KeyCode::Char('l') => return spawn_refresh(r, jobs),
@@ -259,6 +257,7 @@ pub fn on_key(
                     "runtimes".to_string(),
                     "uninstall".to_string(),
                     rt.key.clone(),
+                    "--yes".to_string(),
                 ];
                 stage_approval(r, RuntimeAction::Uninstall, args);
             } else {
@@ -281,7 +280,7 @@ fn stage_approval(r: &mut RuntimeManagerState, action: RuntimeAction, args: Vec<
     let request = ApprovalRequest::new(
         action.title().to_string(),
         vec![
-            format!("{} {}", exe_label(&cmd), args.join(" ")),
+            format!("{} {}", exe_label(&cmd), display_args(&args)),
             String::new(),
             action.explanation().to_string(),
         ],
@@ -346,7 +345,12 @@ pub fn draw_runtime_manager(
     let inner = panel::bento(
         f,
         area,
-        Some("Runtimes — ROCm installs"),
+        // Not "ROCm installs": this is the screen the ComfyUI selection errors
+        // send users to ("Pick one in `/runtimes`"), so it must not label its
+        // rows with the noun those errors and `rocm runtimes --help` deliberately
+        // stopped using. "ROCm SDKs" matches the sibling install panel's
+        // vocabulary without stuttering against the "Runtimes" title.
+        Some("Runtimes — managed ROCm SDKs"),
         BoxRole::Primary,
         false,
         theme,
@@ -355,14 +359,41 @@ pub fn draw_runtime_manager(
         return;
     }
 
+    // No legend row when there's nothing to explain — collapse it to zero
+    // height instead of always reserving it, so the empty-state hint isn't
+    // pushed down by a blank line. "Nothing to explain" means no row actually
+    // carries a marker yet (mirrors the HELD_LEGEND/any_held precedent in
+    // format.rs / tabs/observe.rs), not merely a non-empty list.
+    let any_marked = runtimes.iter().any(|rt| rt.active || rt.rollback);
+    let legend_height = u16::from(any_marked);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(legend_height),
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
         .split(inner);
+
+    if any_marked {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    ACTIVE_MARKER,
+                    Style::default().fg(theme.tone_color(StatusTone::Success)),
+                ),
+                Span::styled("= active", Style::default().fg(theme.muted)),
+                Span::styled(" · ", Style::default().fg(theme.muted)),
+                Span::styled(
+                    ROLLBACK_MARKER,
+                    Style::default().fg(theme.tone_color(StatusTone::Warning)),
+                ),
+                Span::styled("= rollback target", Style::default().fg(theme.muted)),
+            ])),
+            rows[0],
+        );
+    }
 
     if runtimes.is_empty() {
         f.render_widget(
@@ -371,26 +402,20 @@ pub fn draw_runtime_manager(
                  i to import a manifest, or l to refresh.",
                 Style::default().fg(theme.muted),
             ))),
-            rows[0],
+            rows[1],
         );
     } else {
         let items: Vec<ListItem> = runtimes
             .iter()
             .map(|rt| {
                 let marker = if rt.active {
-                    "● "
+                    ACTIVE_MARKER
                 } else if rt.rollback {
-                    "↺ "
+                    ROLLBACK_MARKER
                 } else {
                     "  "
                 };
-                let marker_color = if rt.active {
-                    theme.ok
-                } else if rt.rollback {
-                    theme.warn
-                } else {
-                    theme.muted
-                };
+                let marker_color = theme.tone_color(runtime_marker_tone(rt));
                 ListItem::new(Line::from(vec![
                     Span::styled(marker, Style::default().fg(marker_color)),
                     Span::styled(
@@ -418,9 +443,9 @@ pub fn draw_runtime_manager(
         );
         let list_area = panel::vertical_scrollbar(
             f,
-            rows[0],
+            rows[1],
             runtimes.len(),
-            rows[0].height as usize,
+            rows[1].height as usize,
             r.selected,
             theme,
         );
@@ -433,15 +458,15 @@ pub fn draw_runtime_manager(
             msg.to_string(),
             Style::default().fg(theme.err),
         ))),
-        rows[1],
+        rows[2],
     );
 
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "↑↓ select · Enter/a activate · r rollback · x uninstall · o adopt · i import · l refresh · Esc close",
+            "↑↓←→ select · Enter/a activate · r rollback · x uninstall · o adopt · i import · l refresh · Esc close",
             Style::default().fg(theme.muted),
         ))),
-        rows[2],
+        rows[3],
     );
 
     if let Some(fb) = &r.browser {
@@ -510,11 +535,8 @@ fn trunc(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    fn key(c: KeyCode) -> KeyEvent {
-        KeyEvent::new(c, KeyModifiers::NONE)
-    }
+    use crate::app::test_support::{caps, press as key};
+    use crossterm::event::KeyCode;
 
     fn runtimes() -> Vec<RuntimeSummary> {
         vec![
@@ -537,6 +559,23 @@ mod tests {
                 rollback: true,
             },
         ]
+    }
+
+    #[test]
+    fn marker_color_distinguishes_active_rollback_and_other_runtimes() {
+        let theme = Theme::from_name("default-dark");
+        let rt = |active, rollback| RuntimeSummary {
+            active,
+            rollback,
+            ..RuntimeSummary::default()
+        };
+        let color = |r: &RuntimeSummary| theme.tone_color(runtime_marker_tone(r));
+        assert_eq!(color(&rt(true, false)), theme.ok);
+        assert_eq!(color(&rt(false, true)), theme.warn);
+        assert_eq!(color(&rt(false, false)), theme.muted);
+        // A runtime that is both the active default and the rollback target
+        // reads as active.
+        assert_eq!(color(&rt(true, true)), theme.ok);
     }
 
     #[test]
@@ -590,7 +629,7 @@ mod tests {
         assert_eq!(pending.action, RuntimeAction::Uninstall);
         assert_eq!(
             pending.args,
-            vec!["runtimes", "uninstall", "therock-nightly-gfx94"]
+            vec!["runtimes", "uninstall", "therock-nightly-gfx94", "--yes"]
         );
     }
 
@@ -663,6 +702,18 @@ mod tests {
     }
 
     #[test]
+    fn backspace_edits_the_import_path() {
+        let mut rm = Some(RuntimeManagerState::default());
+        let mut jobs = State::default();
+        on_key(&mut rm, &[], &mut jobs, key(KeyCode::Char('i')));
+        for c in "ab".chars() {
+            on_key(&mut rm, &[], &mut jobs, key(KeyCode::Char(c)));
+        }
+        on_key(&mut rm, &[], &mut jobs, key(KeyCode::Backspace));
+        assert_eq!(rm.as_ref().unwrap().import_input.as_deref(), Some("a"));
+    }
+
+    #[test]
     fn import_empty_path_is_rejected() {
         let mut rm = Some(RuntimeManagerState::default());
         let mut jobs = State::default();
@@ -704,6 +755,66 @@ mod tests {
         assert_eq!(rm.as_ref().unwrap().selected, rts.len() - 1);
         for _ in 0..10 {
             on_key(&mut rm, &rts, &mut jobs, key(KeyCode::Up));
+        }
+        assert_eq!(rm.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn caps_lock_letters_trigger_the_same_shortcuts() {
+        let rts = runtimes();
+        let mut jobs = State::default();
+        for (letter, expected) in [
+            ('A', RuntimeAction::Activate),
+            ('R', RuntimeAction::Rollback),
+            ('X', RuntimeAction::Uninstall),
+        ] {
+            let mut rm = Some(RuntimeManagerState::default());
+            on_key(&mut rm, &rts, &mut jobs, caps(letter));
+            let pending = rm.as_ref().unwrap().approval.as_ref();
+            assert!(
+                pending.is_some_and(|p| p.action == expected),
+                "Caps Lock {letter} must stage {expected:?}"
+            );
+        }
+        let mut rm = Some(RuntimeManagerState::default());
+        on_key(&mut rm, &rts, &mut jobs, caps('L'));
+        assert!(rm.as_ref().unwrap().active_job.is_some(), "L must refresh");
+        let mut rm = Some(RuntimeManagerState::default());
+        on_key(&mut rm, &rts, &mut jobs, caps('O'));
+        assert!(
+            rm.as_ref().unwrap().browser.is_some(),
+            "O must open the browser"
+        );
+        let mut rm = Some(RuntimeManagerState::default());
+        on_key(&mut rm, &rts, &mut jobs, caps('J'));
+        assert_eq!(rm.as_ref().unwrap().selected, 1, "J must move down");
+        on_key(&mut rm, &rts, &mut jobs, caps('K'));
+        assert_eq!(rm.as_ref().unwrap().selected, 0, "K must move up");
+        on_key(&mut rm, &rts, &mut jobs, caps('I'));
+        assert_eq!(
+            rm.as_ref().unwrap().import_input.as_deref(),
+            Some(""),
+            "I must open the import prompt"
+        );
+        // The prompt is text entry: what is typed keeps its case.
+        on_key(&mut rm, &rts, &mut jobs, caps('Q'));
+        assert_eq!(rm.as_ref().unwrap().import_input.as_deref(), Some("Q"));
+        let mut rm = Some(RuntimeManagerState::default());
+        on_key(&mut rm, &rts, &mut jobs, caps('Q'));
+        assert!(rm.is_none(), "Q must close the overlay");
+    }
+
+    #[test]
+    fn left_right_alias_up_down() {
+        let mut rm = Some(RuntimeManagerState::default());
+        let mut jobs = State::default();
+        let rts = runtimes();
+        for _ in 0..10 {
+            on_key(&mut rm, &rts, &mut jobs, key(KeyCode::Right));
+        }
+        assert_eq!(rm.as_ref().unwrap().selected, rts.len() - 1);
+        for _ in 0..10 {
+            on_key(&mut rm, &rts, &mut jobs, key(KeyCode::Left));
         }
         assert_eq!(rm.as_ref().unwrap().selected, 0);
     }
@@ -772,6 +883,74 @@ mod tests {
         assert!(out.contains("Runtimes"));
         assert!(out.contains("therock-release-gfx94"));
         assert!(out.contains("activate"));
+        assert!(out.contains("= active"));
+        assert!(out.contains("= rollback target"));
+    }
+
+    #[test]
+    fn snapshot_legend_collapses_when_no_runtime_is_marked() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let theme = Theme::from_name("default-dark");
+        let backend = TestBackend::new(120, 22);
+        let mut term = Terminal::new(backend).unwrap();
+        let r = RuntimeManagerState::default();
+        // Non-empty list, but nothing active or rollback-marked — the legend
+        // has nothing to explain, so it must collapse just like the empty case.
+        let rts: Vec<RuntimeSummary> = runtimes()
+            .into_iter()
+            .map(|mut rt| {
+                rt.active = false;
+                rt.rollback = false;
+                rt
+            })
+            .collect();
+        let jobs = State::default();
+        term.draw(|f| draw_runtime_manager(f, f.area(), &r, &rts, &jobs, &theme))
+            .unwrap();
+        let out: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(out.contains("therock-release-gfx94"));
+        assert!(!out.contains("= active"));
+        assert!(!out.contains("= rollback target"));
+    }
+
+    #[test]
+    fn snapshot_legend_markers_are_color_matched() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let theme = Theme::from_name("default-dark");
+        let backend = TestBackend::new(120, 22);
+        let mut term = Terminal::new(backend).unwrap();
+        let r = RuntimeManagerState::default();
+        let rts = runtimes();
+        let jobs = State::default();
+        term.draw(|f| draw_runtime_manager(f, f.area(), &r, &rts, &jobs, &theme))
+            .unwrap();
+        let buffer = term.backend().buffer();
+        // `Buffer::content()` is row-major (index = y*width + x) and the legend
+        // renders above the list, so a plain `.find()` always hits the legend's
+        // own glyph first and never actually reaches the list row — making this
+        // assertion tautological. Take the LAST match instead: since the list
+        // is laid out below the legend, the last occurrence in iteration order
+        // is guaranteed to come from a list row, not the legend.
+        let active_cell = buffer
+            .content()
+            .iter()
+            .rfind(|cell| cell.symbol() == ACTIVE_MARKER.trim())
+            .expect("active marker glyph should render in the list");
+        assert_eq!(active_cell.fg, theme.ok);
+        let rollback_cell = buffer
+            .content()
+            .iter()
+            .rfind(|cell| cell.symbol() == ROLLBACK_MARKER.trim())
+            .expect("rollback marker glyph should render in the list");
+        assert_eq!(rollback_cell.fg, theme.warn);
     }
 
     #[test]
@@ -793,5 +972,34 @@ mod tests {
             .map(ratatui::buffer::Cell::symbol)
             .collect();
         assert!(out.contains("No runtimes registered"));
+        // The legend explains markers that don't exist yet on an empty list —
+        // it must be collapsed away entirely, not merely scrolled off.
+        assert!(!out.contains("= active"));
+        assert!(!out.contains("= rollback target"));
+    }
+
+    #[test]
+    fn draws_without_panicking_at_minimum_height_with_runtimes() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        // A non-empty runtime list now needs 4 inner rows (legend + list +
+        // message + footer), one more than before the legend row existed. At
+        // height 6 the bento border/padding leaves only 3 inner rows, so the
+        // layout must shrink gracefully instead of panicking.
+        let theme = Theme::from_name("default-dark");
+        let backend = TestBackend::new(40, 6);
+        let mut term = Terminal::new(backend).unwrap();
+        let r = RuntimeManagerState::default();
+        let rts = runtimes();
+        let jobs = State::default();
+        term.draw(|f| draw_runtime_manager(f, f.area(), &r, &rts, &jobs, &theme))
+            .unwrap();
+    }
+
+    #[test]
+    fn runtime_markers_are_non_empty_and_distinct() {
+        assert!(!ACTIVE_MARKER.trim().is_empty());
+        assert!(!ROLLBACK_MARKER.trim().is_empty());
+        assert_ne!(ACTIVE_MARKER, ROLLBACK_MARKER);
     }
 }

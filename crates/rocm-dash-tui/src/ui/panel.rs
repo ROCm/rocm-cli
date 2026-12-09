@@ -18,12 +18,18 @@
 //!
 //! The 4-tab folder panel ([`crate::ui::tabs::draw_tab_panel`]) is intentionally
 //! NOT drawn through here — it keeps its centered-label folder chrome.
+//!
+//! Popup geometry and framing live here too, beside [`popup`]: [`centered_rect`]
+//! (with [`centered_width`]), [`draw_popup_frame`] and [`grey_overlay`], shared by
+//! `ui/approval.rs`, `ui/job_console.rs` and the other overlays, and by the
+//! Modal renderers (`ui/help_modal.rs`, `ui/warnings_modal.rs`,
+//! `ui/theme_picker.rs` and `ui/menu.rs`).
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Padding, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Block, BorderType, Borders, Clear, Padding, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
 use crate::ui::theme::Theme;
@@ -39,8 +45,6 @@ pub enum BoxRole {
     Success,
     /// Caution (warn).
     Warning,
-    /// Error / danger (err).
-    Danger,
     /// Low-emphasis: logs, context, footnotes (muted).
     Muted,
     /// Generic chrome (border).
@@ -56,7 +60,6 @@ impl BoxRole {
             Self::Secondary => theme.accent_2,
             Self::Success => theme.ok,
             Self::Warning => theme.warn,
-            Self::Danger => theme.err,
             Self::Muted => theme.muted,
             Self::Neutral => theme.border,
         }
@@ -114,6 +117,24 @@ fn put(f: &mut Frame, x: u16, y: u16, text: &str, style: Style) {
     }
 }
 
+/// Whether [`stamp_title`] has room to draw `title` on a box `area_width`
+/// columns wide.
+///
+/// The top row spends one column on each rounded corner, one on the dash before
+/// the label, and one on each label bracket, so the label itself needs
+/// `area_width - 4` columns. A title that does not fit is dropped rather than
+/// overflowing the border.
+///
+/// Public so a caller choosing between a long and a short title — the help
+/// modals, which append a truncation marker only when they have to — can *ask*
+/// instead of re-deriving this arithmetic and drifting from it. Without it the
+/// longer form would silently erase the title it was meant to annotate.
+#[must_use]
+pub fn title_fits(area_width: u16, title: &str) -> bool {
+    let label_w = title.trim().chars().count();
+    label_w > 0 && label_w.saturating_add(4) < usize::from(area_width)
+}
+
 /// Overlay the btop-style title onto the already-drawn rounded top border.
 ///
 /// Layout on the top row: `╭─╮ Title ╭───────╮` — the inner `╮`/`╭` are the label
@@ -123,17 +144,13 @@ fn put(f: &mut Frame, x: u16, y: u16, text: &str, style: Style) {
 /// tint on every theme.
 fn stamp_title(f: &mut Frame, area: Rect, title: &str, border: Color, bg: Color, text_fg: Color) {
     let title = title.trim();
-    if title.is_empty() {
-        return;
+    if !title_fits(area.width, title) {
+        return; // empty, or not enough room — leave the plain rounded top edge
     }
     let label_w = title.chars().count() as u16;
     // corner(x0) + at least one dash, then the left bracket.
     let lb = area.x + 2;
     let rb = lb + 1 + label_w; // right bracket column
-    let x1 = area.x + area.width - 1;
-    if rb >= x1 {
-        return; // not enough room — leave the plain rounded top edge
-    }
     let y0 = area.y;
     let bracket = Style::default().fg(border).bg(bg);
     let text = Style::default()
@@ -235,9 +252,84 @@ pub fn vertical_scrollbar(
     position: usize,
     theme: &Theme,
 ) -> Rect {
-    if content_len <= viewport_len || area.width < 2 || area.height == 0 {
+    vertical_scrollbar_impl(f, area, content_len, viewport_len, position, theme, false)
+}
+
+/// Whether [`vertical_scrollbar`] would draw a bar here, and so take a column
+/// off the body it returns.
+///
+/// Exposed because a caller sometimes has to know the body's final size
+/// *before* drawing — the job console measures its follow-the-tail offset
+/// against that size, and cannot draw the bar until it knows the offset to put
+/// the thumb at. `vertical_scrollbar_impl` applies this same predicate, so the
+/// prediction and the drawing cannot disagree about whether a bar appeared.
+pub(crate) const fn vertical_bar_drawn(
+    area: Rect,
+    content_len: usize,
+    viewport_len: usize,
+) -> bool {
+    area.width >= 2 && area.height > 0 && content_len > viewport_len
+}
+
+/// Whether [`horizontal_scrollbar`] would draw a bar here, and so take a row
+/// off the body it returns. The horizontal counterpart of
+/// [`vertical_bar_drawn`], and used by that function for the same reason.
+pub(crate) const fn horizontal_bar_drawn(
+    area: Rect,
+    content_len: usize,
+    viewport_len: usize,
+) -> bool {
+    content_len > viewport_len && area.height >= 2 && area.width > 0
+}
+
+/// Like [`vertical_scrollbar`], but always reserves and draws the column even
+/// when `content_len` alone would not warrant one.
+///
+/// For a pair of panes that share one scroll position (e.g. two side-by-side
+/// panels scrolled in lockstep), gating each pane's column on its *own*
+/// `content_len` lets one reserve a column while its sibling doesn't, so the
+/// two end up different widths purely because one has slightly less content —
+/// a layout wobble with no functional meaning. Callers that need the pair to
+/// stay the same width decide reservation once (e.g. "either pane
+/// overflows") and pass that decision in here for both, rather than letting
+/// each pane re-derive its own answer.
+#[must_use]
+pub fn vertical_scrollbar_forced(
+    f: &mut Frame,
+    area: Rect,
+    content_len: usize,
+    viewport_len: usize,
+    position: usize,
+    theme: &Theme,
+) -> Rect {
+    vertical_scrollbar_impl(f, area, content_len, viewport_len, position, theme, true)
+}
+
+fn vertical_scrollbar_impl(
+    f: &mut Frame,
+    area: Rect,
+    content_len: usize,
+    viewport_len: usize,
+    position: usize,
+    theme: &Theme,
+    force: bool,
+) -> Rect {
+    let room = area.width >= 2 && area.height > 0;
+    if !room || !(force || vertical_bar_drawn(area, content_len, viewport_len)) {
         return area;
     }
+    // A forced bar can be asked to represent content that doesn't actually
+    // overflow (see `vertical_scrollbar_forced`). Normalize to a single unit
+    // of content/viewport in that case: ratatui's thumb-size formula treats
+    // `content_len` and `viewport_len` as real proportions, so feeding it
+    // `content_len <= viewport_len` as-is renders a partial thumb sized by
+    // that (meaningless) ratio rather than the "fully visible, nothing to
+    // scroll" full-track thumb this case should show.
+    let (content_len, viewport_len, position) = if content_len <= viewport_len {
+        (1, 1, 0)
+    } else {
+        (content_len, viewport_len, position)
+    };
     let max_position = content_len.saturating_sub(viewport_len);
     let rendered_position =
         position.min(max_position) * content_len.saturating_sub(1) / max_position.max(1);
@@ -271,7 +363,7 @@ pub fn horizontal_scrollbar(
     position: usize,
     theme: &Theme,
 ) -> Rect {
-    if content_len <= viewport_len || area.height < 2 || area.width == 0 {
+    if !horizontal_bar_drawn(area, content_len, viewport_len) {
         return area;
     }
     let max_position = content_len.saturating_sub(viewport_len);
@@ -289,6 +381,116 @@ pub fn horizontal_scrollbar(
     Rect {
         height: area.height - 1,
         ..area
+    }
+}
+
+/// `extent * pct / 100`, computed in `u32` so the intermediate product cannot
+/// overflow a `u16`.
+///
+/// `area.height * pct_y` overflows above 655 rows once `pct_y` is 100 — which
+/// [`draw_help`](crate::ui::help_modal::draw_help) now passes, to mean "the whole area when the content is taller
+/// than it". That is a debug-build panic on a terminal tall enough (tmux panes
+/// and some GUI terminals report large synthetic sizes), and a wrap-around in
+/// release. Widening here removes the ceiling for every caller rather than
+/// leaving each one to know where it is.
+fn scale_pct(extent: u16, pct: u16) -> u16 {
+    u16::try_from(u32::from(extent) * u32::from(pct) / 100).unwrap_or(u16::MAX)
+}
+
+/// Centered rectangle taking `pct_x`% width and `pct_y`% height of `area`,
+/// clamped to a maximum so it doesn't drown the screen on big terminals.
+pub fn centered_rect(pct_x: u16, pct_y: u16, max_w: u16, max_h: u16, area: Rect) -> Rect {
+    let h_pct = centered_height(pct_y, max_h, area);
+    let v_pad = (area.height.saturating_sub(h_pct)) / 2;
+    let w_pct = centered_width(pct_x, max_w, area);
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(v_pad),
+            Constraint::Length(h_pct),
+            Constraint::Min(0),
+        ])
+        .split(area);
+
+    let h_pad = (area.width.saturating_sub(w_pct)) / 2;
+    let horiz = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(h_pad),
+            Constraint::Length(w_pct),
+            Constraint::Min(0),
+        ])
+        .split(vert[1]);
+
+    horiz[1]
+}
+
+/// Narrowest a popup is allowed to be shrunk to by the percentage, so a modal
+/// on a merely small terminal is still wide enough to read.
+const MIN_POPUP_WIDTH: u16 = 20;
+
+/// Width [`centered_rect`] will give a popup, split out so a caller that needs
+/// to lay its content out *before* the popup exists (to size the popup to that
+/// content) cannot drift from the real geometry.
+///
+/// The [`MIN_POPUP_WIDTH`] floor is itself clamped to `area.width`, which is the
+/// difference between a number the popup might get and the number it *will*
+/// get. An unclamped floor returns 20 on a terminal narrower than 20 — a width
+/// the popup can never have, because [`centered_rect`]'s `Layout::split`
+/// truncates the segment to the area. That is harmless for a caller that only
+/// renders, but both help modals now *measure* their wrapped content against
+/// this width before the popup exists: measuring the wrap at 20 columns and
+/// rendering it into 12 under-counts the rows the content needs and cuts the
+/// tail off — the precise silent truncation content-sizing was added to remove.
+pub fn centered_width(pct_x: u16, max_w: u16, area: Rect) -> u16 {
+    let floor = MIN_POPUP_WIDTH.min(area.width);
+    scale_pct(area.width, pct_x).min(max_w).max(floor)
+}
+
+/// Shortest a popup is allowed to be shrunk to by the percentage: a border pair
+/// plus enough body rows to be worth opening.
+const MIN_POPUP_HEIGHT: u16 = 5;
+
+/// Height [`centered_rect`] will give a popup — the exact counterpart of
+/// [`centered_width`], and split out for the same reason: the number this
+/// computes has to be the number the popup gets.
+///
+/// The [`MIN_POPUP_HEIGHT`] floor is clamped to `area.height` for the reason
+/// spelled out on [`centered_width`]. An unclamped floor asks for 5 rows on an
+/// area shorter than 5, which the `Layout::split` below then truncates, so the
+/// requested geometry and the rendered geometry disagree. `draw_approval_inner`
+/// is the first caller that needs the height before the popup exists: it
+/// measures its wrapped body and passes that count in as `max_h`. Keeping the
+/// requested and rendered sides identical is what stops the defect that had
+/// gone live on the width reappearing here.
+fn centered_height(pct_y: u16, max_h: u16, area: Rect) -> u16 {
+    let floor = MIN_POPUP_HEIGHT.min(area.height);
+    scale_pct(area.height, pct_y).min(max_h).max(floor)
+}
+
+/// Render a bordered block with `title` over `area` after clearing it,
+/// returning the inner area so the caller can render content into it.
+pub fn draw_popup_frame(f: &mut Frame, area: Rect, title: &str, theme: &Theme) -> Rect {
+    f.render_widget(Clear, area);
+    // Compact frame: rounded + notch title but the classic 1-cell inset, so the
+    // many manager overlays keep their original content geometry.
+    popup(f, area, title, theme)
+}
+
+/// Dim the entire frame to a cool grey wash so a centered modal reads as the
+/// foreground. Call before drawing the modal box on top.
+pub fn grey_overlay(f: &mut Frame) {
+    use ratatui::style::Color;
+    let area = f.area();
+    let wash = Color::Rgb(0x1c, 0x1e, 0x22);
+    let dim = Color::Rgb(0x4c, 0x50, 0x57);
+    let buf = f.buffer_mut();
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            if let Some(c) = buf.cell_mut((x, y)) {
+                c.set_style(Style::default().fg(dim).bg(wash));
+            }
+        }
     }
 }
 
@@ -425,6 +627,40 @@ mod tests {
     }
 
     #[test]
+    fn vertical_scrollbar_forced_reserves_column_even_when_content_fits() {
+        let theme = Theme::default_dark();
+        let area = Rect::new(0, 0, 20, 10);
+        // Plain `vertical_scrollbar` would no-op here (8 <= 10) — `_forced`
+        // must reserve the column anyway, for a pane whose sibling overflows
+        // and needs both panes to share one width.
+        let got = draw_scrollbar(20, 10, |f| {
+            vertical_scrollbar_forced(f, area, 8, 10, 0, &theme)
+        });
+        assert_eq!(
+            got.width, 19,
+            "forced bar reserves the column regardless of content_len"
+        );
+    }
+
+    #[test]
+    fn vertical_scrollbar_forced_fills_the_track_when_content_fits() {
+        let theme = Theme::default_dark();
+        let backend = TestBackend::new(2, 4);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            let _ = vertical_scrollbar_forced(f, f.area(), 2, 4, 0, &theme);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        // content_len (2) < viewport_len (4): the thumb must fill the whole
+        // track ("fully visible, nothing to scroll") rather than computing a
+        // bogus partial thumb from a max_position that would underflow to 0
+        // by coincidence rather than by the fits-entirely case being handled.
+        let cells: Vec<&str> = (0..4).map(|y| buf.cell((1, y)).unwrap().symbol()).collect();
+        assert_eq!(cells, ["█", "█", "█", "█"]);
+    }
+
+    #[test]
     fn horizontal_scrollbar_shrinks_height_when_overflowing() {
         let theme = Theme::default_dark();
         let area = Rect::new(0, 0, 20, 10);
@@ -472,5 +708,94 @@ mod tests {
         assert_eq!(blend(a, b, 0.5), Color::Rgb(50, 100, 25));
         // Non-RGB falls back to a.
         assert_eq!(blend(Color::Red, b, 0.5), Color::Red);
+    }
+
+    /// The width the content-sized modals *measure* their wrapped content
+    /// against must be the width the popup actually gets.
+    ///
+    /// `centered_width`'s minimum-width floor is what can break that. On a
+    /// terminal narrower than the floor, an unclamped floor hands back a number
+    /// `centered_rect` then truncates (`Layout::split` cannot emit a segment
+    /// wider than its input), so `draw_help` / `draw_global_help` count the rows
+    /// their content wraps to at one width and render it at a narrower one —
+    /// under-counting the rows needed and cutting the tail off. That is the
+    /// silent truncation content-sizing exists to remove, re-introduced at a
+    /// geometry nothing else in this module exercises.
+    ///
+    /// Both live `(pct_x, max_w)` pairs are checked: `draw_help`'s 70/80 and
+    /// `draw_global_help`'s 80/100.
+    #[test]
+    fn popup_width_is_never_wider_than_a_narrow_area() {
+        for w in 0..=24u16 {
+            let area = Rect::new(0, 0, w, 40);
+            for (pct_x, max_w) in [(70u16, 80u16), (80, 100)] {
+                let measured = super::centered_width(pct_x, max_w, area);
+                assert!(
+                    measured <= w,
+                    "centered_width({pct_x}, {max_w}) returned {measured} on a \
+                     {w}-column area: the modals would measure their content at \
+                     a width the popup cannot have"
+                );
+                assert_eq!(
+                    super::centered_rect(pct_x, 100, max_w, 10, area).width,
+                    measured,
+                    "the popup's rendered width must equal the width its \
+                     content was measured against ({w}-column area)"
+                );
+            }
+        }
+    }
+
+    /// The height counterpart of the sweep above, pinned for the same reason.
+    ///
+    /// Unlike the width, nothing measures its content against this number yet,
+    /// so the defect is latent rather than live: `centered_rect` returns a rect
+    /// `Layout::split` has already truncated to the area, and *that* is why this
+    /// test asserts on `centered_height` rather than on `centered_rect(..).
+    /// height`. A test written against the returned rect could not fail — it
+    /// would be re-asserting ratatui's own invariant, which is precisely the
+    /// mistake `help_modal_is_clamped_when_the_content_cannot_fit` made before
+    /// it was deleted. The property this crate owns is that the height it *asks*
+    /// for is the height it gets.
+    ///
+    /// Both live `(pct_y, max_h)` shapes are swept: the content-sized help
+    /// modals' `pct_y = 100`, and a fixed-height overlay's 80/30.
+    #[test]
+    fn popup_height_is_never_taller_than_a_short_area() {
+        for h in 0..=8u16 {
+            let area = Rect::new(0, 0, 80, h);
+            for (pct_y, max_h) in [(100u16, 12u16), (80, 30)] {
+                let asked = super::centered_height(pct_y, max_h, area);
+                assert!(
+                    asked <= h,
+                    "centered_height({pct_y}, {max_h}) returned {asked} on a \
+                     {h}-row area: the popup would be laid out to a height it \
+                     cannot have"
+                );
+                assert_eq!(
+                    super::centered_rect(100, pct_y, 80, max_h, area).height,
+                    asked,
+                    "the popup's rendered height must equal the height it was \
+                     laid out to ({h}-row area)"
+                );
+            }
+        }
+    }
+
+    /// `centered_rect` scales a percentage of the area, and `area.height` is a
+    /// `u16`. Since `draw_help` passes `pct_y = 100`, a `u16` product overflows
+    /// above 655 rows — a debug-build panic on a tall terminal. The arithmetic
+    /// widens to `u32` so no caller has to know where the ceiling is.
+    #[test]
+    fn centered_rect_does_not_overflow_on_a_very_tall_or_wide_area() {
+        for (w, h) in [(2000u16, 2000u16), (u16::MAX, u16::MAX)] {
+            let area = Rect::new(0, 0, w, h);
+            let r = super::centered_rect(100, 100, u16::MAX, u16::MAX, area);
+            assert!(
+                r.height <= h && r.width <= w,
+                "centered_rect({w}x{h}) escaped its area: {r:?}"
+            );
+            assert_eq!(super::centered_width(100, u16::MAX, area), w);
+        }
     }
 }

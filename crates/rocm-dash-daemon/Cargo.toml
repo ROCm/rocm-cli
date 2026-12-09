@@ -29,10 +29,16 @@ color-eyre = "0.6"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 
+# `geteuid` (whose socket directory it is) and `O_NOFOLLOW` (the socket lock
+# is never opened through a symlink). Already in the lockfile via rocm-core.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tempfile = "3"
 # Test-only: pins the cross-crate `startup_phase` serde contract by
 # round-tripping the producer's real `ManagedServiceRecord` into this crate's
-# read-only `ServiceRecord`. Workspace-local path crate; adds no third-party
-# dependency to the tree.
-rocm-core = { path = "../rocm-core" }
+# read-only `ServiceRecord`, and gives the tests their scratch directories
+# (`test_scratch::TestRoot`, under `test-support`). Workspace-local path crate;
+# adds no third-party dependency to the tree.
+rocm-core = { path = "../rocm-core", features = ["test-support"] }

@@ -10,6 +10,27 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+e2e-test-hooks = [
+    "rocm-core/e2e-test-hooks",
+    "rocm-engine-lemonade/e2e-test-hooks",
+    "rocm-engine-vllm/e2e-test-hooks",
+    "rocm-engine-aim/e2e-test-hooks",
+]
+# Test-only fault injection for the e2e suite. Enabled ONLY by the `xtask e2e`
+# mock-lane build (never by the release build), it compiles in a `rocm serve`
+# hook that simulates a managed vLLM launch, so `rocm serve`'s own output can be
+# verified on a GPU-less CI host: one that OOM'd and never became ready (the
+# OOM guidance), one that became ready (the hook only fabricates the ready
+# record; a mock engine supplies the failure of the post-launch smoke test), or
+# one that died on a vLLM compiled extension that failed to load (the hook
+# plants the raw startup log; the vLLM engine computes the failure message).
+# That last mode calls into the vLLM engine's own test-only hook, hence the
+# dependency feature below — the two must never be enabled apart.
+# See `e2e_simulate_oom_launch` / `simulate_oom_managed_launch` in
+# `service_launch/readiness.rs`.
+e2e-oom-fault-injection = ["rocm-engine-vllm/e2e-test-hooks"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -22,7 +43,9 @@ rocm-deps = { path = "../../crates/rocm-deps" }
 # rocm-dash unified dashboard launch. The
 # telemetry daemon + ratatui-0.30 TUI are launched from the `dash` verb; tokio
 # drives the async daemon/TUI from the otherwise-sync `rocm` binary.
-# (rocm-dash-core is pulled in transitively by the two below — not a direct dep.)
+# rocm-dash-core is a direct dep so the launcher front door can build serving
+# `Instance`s from the managed-service registry.
+rocm-dash-core = { path = "../../crates/rocm-dash-core" }
 rocm-dash-daemon = { path = "../../crates/rocm-dash-daemon" }
 rocm-dash-tui = { path = "../../crates/rocm-dash-tui" }
 tokio = { workspace = true }
@@ -30,24 +53,54 @@ rocm-engine-lemonade = { path = "../../engines/lemonade" }
 rocm-engine-protocol = { path = "../../crates/rocm-engine-protocol" }
 rocmd = { path = "../rocmd" }
 rocm-engine-vllm = { path = "../../engines/vllm" }
+rocm-engine-aim = { path = "../../engines/aim" }
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tar = "0.4"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-width = "0.2"
 ureq = { version = "2.12", features = ["native-certs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+self-replace = "1.5"
 windows-native-keyring-store = "1.1"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-tokio-crypto-rust"] }
+
+[dev-dependencies]
+# `test-util` pauses tokio's clock in the dashboard daemon keeper's timing
+# tests (`#[tokio::test(start_paused = true)]` in `dash_daemon.rs`), so the
+# waits between its runs are read exactly. A feature of a crate already in
+# the tree; test-only.
+tokio = { workspace = true, features = ["test-util"] }
+# The fake engine child both engine IPC callers are tested against.
+rocm-engine-protocol = { path = "../../crates/rocm-engine-protocol", features = ["test-support"] }
+# The Windows DACL check the tests of the owner-only key stores read their
+# files back with (`owner_only_file::owner_only_dacl_mismatch`), and the tests'
+# scratch directories (`test_scratch::TestRoot`). Test-only.
+rocm-core = { path = "../../crates/rocm-core", features = ["test-support"] }
+# Property-based tests for the byte-size formatter behind the `download:
+# approved up to …` line. "A size is printed in its own unit" has to hold at
+# every unit boundary, and the narrow band where `{:.1}` rounding reaches 1024.0
+# is exactly the input a hand-picked example misses. Same version and features
+# as rocm-core's, so no new crate or feature enters the lockfile.
+# Test-only, so it adds nothing to any shipped binary.
+# Also used for the recursive-deletion paths in deletion_properties.
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3"
+shlex.workspace = true
+# Test-only: build.rs's `release_tag_grammar_is_the_same_everywhere` (run
+# through tests/build_metadata.rs) evaluates the release-tag pattern that
+# release.yml and xtask/src/smoke.rs carry. Already in the lockfile.
+regex = "1"

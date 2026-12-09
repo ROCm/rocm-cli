@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Config + provider manager overlay (Phase 3 Wave 3).
+//! Config + provider manager overlay.
 //!
 //! Folds the frozen `config_manager` and `provider_manager` into one screen:
 //!
@@ -28,10 +28,11 @@ use rocm_dash_core::state::{SideEffect, State, StateEvent};
 use crate::ui::approval::{
     ApprovalChoice, ApprovalRequest, ApprovalVerdict, approval_key, draw_approval,
 };
-use crate::ui::exec::{exe_label, resolve_exe};
+use crate::ui::exec::{display_args, exe_label, resolve_exe};
 use crate::ui::job_console::{ConsoleOutcome, on_console_key};
 use crate::ui::panel::{self, BoxRole};
 use crate::ui::theme::Theme;
+use crate::ui::widgets::shortcut_key;
 
 /// Assistant providers (mirrors the bin's `Provider` value-enum). Fixed set, so
 /// no plumbing is needed — these are not runtime-discovered data.
@@ -125,7 +126,7 @@ pub fn on_key(
     }
 
     // 3) Menu navigation + actions.
-    match key.code {
+    match shortcut_key(key.code) {
         KeyCode::Esc | KeyCode::Char('q') => *cm = None,
         KeyCode::Up | KeyCode::Char('k') => c.action_sel = c.action_sel.saturating_sub(1),
         KeyCode::Down | KeyCode::Char('j') => {
@@ -162,7 +163,7 @@ fn activate_selected(c: &mut ConfigManagerState, jobs: &mut State) -> Vec<SideEf
             let request = ApprovalRequest::new(
                 format!("{} {}", action.label().to_lowercase(), provider),
                 vec![
-                    format!("{} {}", exe_label(&cmd), args.join(" ")),
+                    format!("{} {}", exe_label(&cmd), display_args(&args)),
                     String::new(),
                     "This changes which assistant providers are enabled. No API key \
                      is entered or stored — keys are read from the environment only."
@@ -306,11 +307,8 @@ pub fn draw_config_manager(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    fn key(c: KeyCode) -> KeyEvent {
-        KeyEvent::new(c, KeyModifiers::NONE)
-    }
+    use crate::app::test_support::{caps, press as key};
+    use crossterm::event::KeyCode;
 
     #[test]
     fn show_is_read_only_and_spawns_without_approval() {
@@ -413,6 +411,22 @@ mod tests {
             on_key(&mut cm, &mut jobs, key(KeyCode::Right));
         }
         assert_eq!(cm.as_ref().unwrap().provider_sel, PROVIDERS.len() - 1);
+    }
+
+    #[test]
+    fn caps_lock_letters_trigger_the_same_shortcuts() {
+        let mut cm = Some(ConfigManagerState::default());
+        let mut jobs = State::default();
+        on_key(&mut cm, &mut jobs, caps('J'));
+        assert_eq!(cm.as_ref().unwrap().action_sel, 1, "J must move down");
+        on_key(&mut cm, &mut jobs, caps('K'));
+        assert_eq!(cm.as_ref().unwrap().action_sel, 0, "K must move up");
+        on_key(&mut cm, &mut jobs, caps('L'));
+        assert_eq!(cm.as_ref().unwrap().provider_sel, 1, "L must move right");
+        on_key(&mut cm, &mut jobs, caps('H'));
+        assert_eq!(cm.as_ref().unwrap().provider_sel, 0, "H must move left");
+        on_key(&mut cm, &mut jobs, caps('Q'));
+        assert!(cm.is_none(), "Q must close the overlay");
     }
 
     #[test]

@@ -2,6 +2,24 @@
 //
 // SPDX-License-Identifier: MIT
 
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub mod fake_engine;
+
+mod protocol_version;
+#[cfg(any(test, feature = "test-support"))]
+pub use protocol_version::engine_contract;
+pub use protocol_version::{
+    INCOMPATIBLE_PROTOCOL_CODE, INVALID_PAYLOAD_CODE, INVALID_REQUEST_CODE,
+    PRE_VERSIONING_PROTOCOL, ProtocolMismatch, RESPONSE_SERIALIZATION_FAILED_CODE,
+    UNKNOWN_METHOD_CODE, answer_engine_request, engine_protocol_compatible,
+    incompatible_request_response,
+};
+mod stdio_client;
+pub use stdio_client::{
+    ENGINE_PROGRESS_STDERR_ENV, EngineStdioOptions, decode_engine_response,
+    engine_request_envelope, run_engine_stdio,
+};
+
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -9,12 +27,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod endpoint_auth;
+
+/// The version of the engine stdio protocol this build speaks.
+///
+/// It is carried in every request and answer as `protocol_version`. See the
+/// `protocol_version` module for what a missing field means, the compatibility
+/// rule and when to raise it.
 pub const ENGINE_PROTOCOL_VERSION: &str = "0.1.0";
 pub const ENGINE_RECIPE_CONTRACT_VERSION: &str = "0.1.0";
 pub const ENGINE_PLUGIN_BINARY_PREFIX: &str = "rocm-engine-";
 pub const DEFAULT_LOG_TAIL_LINES: usize = 80;
 
-/// Environment variable holding a *path* to a 0600 file whose contents are the
+/// Environment variable holding a *path* to an owner-only file whose contents are the
 /// endpoint API key.
 ///
 /// `rocm serve` sets this explicitly on the internal `__engine-serve-http` child
@@ -29,24 +54,6 @@ pub const DEFAULT_LOG_TAIL_LINES: usize = 80;
 /// user's shell silently authenticate an endpoint we intended to leave open
 /// (e.g. a loopback bind).
 pub const ENDPOINT_API_KEY_FILE_ENV: &str = "ROCM_SERVE_API_KEY_FILE";
-
-/// Whether `host` names a public (non-loopback) bind, i.e. one that must be
-/// protected by an endpoint API key.
-///
-/// Shared so `rocm` (which decides at `serve` time whether to mint a key) and
-/// `rocmd` (which respawns recorded services during recovery) apply the same
-/// policy to the same `ManagedServiceRecord::host` value.
-///
-/// Deliberately an exact match against the three loopback spellings the CLI
-/// accepts, so anything unrecognized — an IPv6 loopback alias, a differently
-/// cased `localhost`, a hostname that happens to resolve locally — is treated
-/// as public and therefore *requires* a key. Misclassifying a loopback bind as
-/// public costs a key nobody needed; the reverse would open an unauthenticated
-/// network listener.
-#[must_use]
-pub fn is_public_bind_host(host: &str) -> bool {
-    !matches!(host, "127.0.0.1" | "localhost" | "::1")
-}
 
 /// Resolve the endpoint API key an engine adapter must enforce, if any.
 ///
@@ -101,7 +108,7 @@ pub fn endpoint_api_key_from_file(path: &std::path::Path) -> Option<String> {
     }
 }
 
-/// Deterministic path of the 0600 endpoint key file for `service_id`.
+/// Deterministic path of the owner-only endpoint key file for `service_id`.
 ///
 /// Shared so both binaries that need to locate a service's key file — `rocm`
 /// (which owns writing and clearing it) and `rocmd` (which only re-threads
@@ -141,6 +148,25 @@ pub fn endpoint_key_file_if_present(
 ) -> Option<PathBuf> {
     let path = endpoint_key_file_path(paths, service_id);
     path.exists().then_some(path)
+}
+
+/// Remove `service_id`'s endpoint key file and any leftover staged copy of it.
+///
+/// A store killed between staging and publishing leaves a staged copy beside
+/// the key (see `rocm_core::atomic_write::staged_siblings`), and this removes
+/// the copies it finds along with the key. Best-effort and idempotent: a
+/// missing file is not an error, a file it cannot remove is left where it is,
+/// and if the folder cannot be listed the staged copies are left, all without
+/// being reported, because no caller can act on a failed cleanup.
+///
+/// It removes the key and the staged copies present when the folder is
+/// listed. It does not exclude a store for the same service running at the
+/// same time, which may still publish a key or may fail.
+pub fn remove_endpoint_key_files(paths: &rocm_core::AppPaths, service_id: &str) {
+    let key = endpoint_key_file_path(paths, service_id);
+    for path in std::iter::once(key.clone()).chain(rocm_core::atomic_write::staged_siblings(&key)) {
+        let _ = fs::remove_file(&path);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -241,6 +267,61 @@ pub enum EngineMethod {
     Logs,
 }
 
+impl EngineMethod {
+    /// Every method, in declaration order. `every_method_is_in_all` holds this
+    /// list to the enum's derived decoder, so a new method that is not added
+    /// here fails a test rather than slipping past every loop over it.
+    pub const ALL: [Self; 9] = [
+        Self::Detect,
+        Self::Install,
+        Self::Capabilities,
+        Self::ResolveModel,
+        Self::Launch,
+        Self::Healthcheck,
+        Self::Endpoint,
+        Self::Stop,
+        Self::Logs,
+    ];
+
+    /// The method's name on the wire (`install`, `resolve_model`, ...).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Detect => "detect",
+            Self::Install => "install",
+            Self::Capabilities => "capabilities",
+            Self::ResolveModel => "resolve_model",
+            Self::Launch => "launch",
+            Self::Healthcheck => "healthcheck",
+            Self::Endpoint => "endpoint",
+            Self::Stop => "stop",
+            Self::Logs => "logs",
+        }
+    }
+
+    /// Whether the client checks the engine's protocol version before sending
+    /// this request: the methods that install or start something (a runtime, a
+    /// server), which must never reach an engine that would misread them. The
+    /// others are answered in the engine's protocol and that answer's version is
+    /// checked instead.
+    ///
+    /// `stop` changes state too, and is left out on purpose: it starts no extra
+    /// child for a check first, so a stop is never held behind one. An engine
+    /// that checks the version refuses a `stop` made for a protocol it cannot
+    /// serve, before reading its payload. An engine from before the field ignores
+    /// the version and acts on the `stop`; its answer names no version and reads
+    /// as `0.1.0`, so the client accepts it while this release's protocol is
+    /// `0.1.x` and refuses it once the protocol is past that. When the engine's
+    /// answer is an error or is refused, the stop paths in `rocm` and `rocmd`
+    /// still signal the server's recorded processes themselves; only for an
+    /// engine whose stop alone can confirm it (`aim`) does that leave the stop
+    /// unconfirmed.
+    #[must_use]
+    pub const fn requires_protocol_handshake(&self) -> bool {
+        matches!(self, Self::Install | Self::Launch)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DevicePolicy {
@@ -277,6 +358,17 @@ impl GpuSelection {
             format!("invalid --gpu value `{value}`: `{trimmed}` is not a GPU index")
         })?;
         Ok(Self::Index(index))
+    }
+}
+
+/// The two arguments `flag value` when `value` is set, none when it is not, for
+/// building the command line of an engine or supervisor child. Shared so `rocm`
+/// and `rocmd` spell optional flags the same way.
+#[must_use]
+pub fn optional_arg(flag: &str, value: Option<&str>) -> Vec<String> {
+    match value {
+        Some(value) => vec![flag.to_owned(), value.to_owned()],
+        None => Vec::new(),
     }
 }
 
@@ -323,9 +415,26 @@ pub fn launch_gpu_indices(selection: Option<&GpuSelection>) -> Vec<u32> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineRequestEnvelope {
+    /// The protocol the request was written in; absent means
+    /// [`PRE_VERSIONING_PROTOCOL`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
     pub method: EngineMethod,
     #[serde(default)]
     pub payload: Value,
+}
+
+impl EngineRequestEnvelope {
+    /// A request for `method` with `payload`, written in this build's
+    /// [`ENGINE_PROTOCOL_VERSION`].
+    #[must_use]
+    pub fn new(method: EngineMethod, payload: Value) -> Self {
+        Self {
+            protocol_version: Some(ENGINE_PROTOCOL_VERSION.to_owned()),
+            method,
+            payload,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +445,10 @@ pub struct EngineErrorDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineResponseEnvelope {
+    /// The protocol the answer was written in; absent means
+    /// [`PRE_VERSIONING_PROTOCOL`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
@@ -344,19 +457,33 @@ pub struct EngineResponseEnvelope {
 }
 
 impl EngineResponseEnvelope {
+    /// A successful envelope carrying `data`.
+    ///
+    /// Every response type here serializes infallibly in practice; should one
+    /// ever fail (a map with non-string keys, a custom `Serialize` error), the
+    /// engine answers with a [`RESPONSE_SERIALIZATION_FAILED_CODE`] failure envelope
+    /// instead of panicking mid-request.
     pub fn success<T>(data: T) -> Self
     where
         T: Serialize,
     {
-        Self {
-            ok: true,
-            data: Some(serde_json::to_value(data).expect("serializable response")),
-            error: None,
+        match serde_json::to_value(data) {
+            Ok(value) => Self {
+                protocol_version: Some(ENGINE_PROTOCOL_VERSION.to_owned()),
+                ok: true,
+                data: Some(value),
+                error: None,
+            },
+            Err(error) => Self::failure(
+                RESPONSE_SERIALIZATION_FAILED_CODE,
+                format!("failed to serialize the engine response: {error}"),
+            ),
         }
     }
 
     pub fn failure(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
+            protocol_version: Some(ENGINE_PROTOCOL_VERSION.to_owned()),
             ok: false,
             data: None,
             error: Some(EngineErrorDetail {
@@ -488,6 +615,12 @@ pub struct InstallResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolveModelResponse {
     pub canonical_model_id: String,
+    /// The model name the running server advertises in `/v1/models` and accepts
+    /// in requests, when it differs from `canonical_model_id` (a container
+    /// engine's `canonical_model_id` is the image to pull, not the served name).
+    /// `None` means they are the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model_id: Option<String>,
     pub task: String,
     pub source: String,
     pub revision: String,
@@ -503,6 +636,18 @@ pub struct ResolveModelResponse {
     pub warnings: Vec<String>,
 }
 
+impl ResolveModelResponse {
+    /// The model name the running server answers to: `served_model_id` when the
+    /// engine reported one, else `canonical_model_id`.
+    #[must_use]
+    pub fn served_model_name(&self) -> &str {
+        self.served_model_id
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.canonical_model_id)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EngineRecipeHint {
     pub contract_version: String,
@@ -511,6 +656,13 @@ pub struct EngineRecipeHint {
     pub required_flags: Vec<String>,
     #[serde(default)]
     pub parser_settings: BTreeMap<String, String>,
+    /// Engine-specific environment variables to pass through verbatim to the
+    /// engine's own process/container (e.g. AIM's `AIM_PROFILE_ID` override).
+    /// Generic by design — only `engines/aim` currently reads this.
+    /// Omitted when empty so a recipe hint serialises as it did before the
+    /// field existed (duplicate-serve reuse compares the JSON as a string).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_endpoint: Option<EngineRecipeEndpointHint>,
     #[serde(default)]
@@ -539,6 +691,80 @@ pub struct LaunchResponse {
     pub endpoint_url: String,
     pub log_path: String,
     pub state_path: String,
+}
+
+/// The [`HealthcheckResponse::device`] string, in the one shape every engine
+/// reports and the `device:` row of `rocm serve` / `rocm services list` prints
+/// verbatim.
+///
+/// ROCMAI-550 asks those two surfaces for "the llama.cpp backend actually
+/// chosen (`vulkan`/`rocm`) **and the device name**", so both halves are named
+/// arguments here rather than text each engine formats for itself:
+///
+/// | backend | ordinal | name | rendered |
+/// | --- | --- | --- | --- |
+/// | `vulkan` | `Some(0)` | `Some("AMD Radeon Graphics")` | `vulkan gpu 0 (AMD Radeon Graphics)` |
+/// | `vulkan` | `Some(0)` | `None` | `vulkan gpu 0` |
+/// | `vulkan` | `None` | `Some("AMD Radeon Graphics")` | `vulkan (AMD Radeon Graphics)` |
+/// | `vulkan` | `None` | `None` | `vulkan` |
+///
+/// The last row deliberately drops the `gpu` noun rather than printing a
+/// dangling `vulkan gpu`. That bare form is not hypothetical: it is what the
+/// ticket's own host produces. `gpu_indices` comes from
+/// `engines/lemonade`'s `resolve_serve_gpu_indices`, whose probe
+/// (`rocm_core::usable_amd_gpu_indices`) returns `None` off Linux, so a default
+/// `rocm serve` on Windows pins no ordinal and records an empty list — and
+/// Windows on a gfx90c Vega iGPU is exactly the machine ROCMAI-550 was filed
+/// from. `device: vulkan gpu` would answer "which GPU?" with the word "gpu".
+///
+/// The name is whatever the engine recorded for the host at launch; it is not
+/// per-ordinal. On a multi-GPU host the ordinal is the precise half and the
+/// name is context, which is why the ordinal is never dropped in favour of it.
+#[must_use]
+pub fn format_reported_device(
+    backend: &str,
+    gpu_index: Option<u32>,
+    gpu_name: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut device = backend.to_owned();
+    if let Some(index) = gpu_index {
+        let _ = write!(device, " gpu {index}");
+    }
+    if let Some(name) = gpu_name.map(str::trim).filter(|name| !name.is_empty()) {
+        let _ = write!(device, " ({name})");
+    }
+    device
+}
+
+/// The first pinned GPU ordinal recorded in a service state file, if any.
+///
+/// The ordinal half of what [`format_reported_device`] renders, read from the
+/// state file every engine writes at launch. It lives beside that function for
+/// the same reason that one does: `rocm serve`'s `device:` row and
+/// `rocm services list` print whichever engine answered verbatim, so the two
+/// engines that pin ordinals (`engines/lemonade`, `engines/vllm`) have to agree
+/// on *which* ordinal they report, not only on how it is spelled. They had
+/// byte-identical private copies of this, which is one keystroke away from
+/// disagreeing silently — the same duplication `format_reported_device` was
+/// centralized to end.
+///
+/// `None` covers every shape that is not a usable ordinal: no `gpu_indices`
+/// key, a non-array value, an empty list (a launch that pinned nothing, which
+/// is the default on Windows — see `format_reported_device`), a non-integer
+/// entry, and a value too large for `u32`. Those are "no ordinal to report",
+/// not errors: state files are written by engine processes of possibly
+/// different versions, and a row that says less is better than one that
+/// invents an ordinal or refuses to render.
+#[must_use]
+pub fn first_gpu_index_from_state(state: &Value) -> Option<u32> {
+    state
+        .get("gpu_indices")
+        .and_then(Value::as_array)
+        .and_then(|indices| indices.first())
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -621,6 +847,151 @@ pub struct LogsResponse {
 
 #[cfg(test)]
 mod tests {
+    /// The `device:` row has to carry a device, not the word "gpu".
+    ///
+    /// The ordinal-less case is the one ROCMAI-550 was filed about: on Windows
+    /// `rocm_core::usable_amd_gpu_indices` cannot probe, so a default
+    /// `rocm serve` records an empty `gpu_indices` and the old formatting
+    /// rendered a bare `vulkan gpu`. The name is what makes that row answer the
+    /// question; with neither, the noun goes too rather than dangling.
+    #[test]
+    fn reported_device_never_renders_a_dangling_gpu_noun() {
+        assert_eq!(
+            super::format_reported_device("vulkan", Some(0), Some("AMD Radeon Graphics")),
+            "vulkan gpu 0 (AMD Radeon Graphics)"
+        );
+        assert_eq!(
+            super::format_reported_device("vulkan", None, Some("AMD Radeon Graphics")),
+            "vulkan (AMD Radeon Graphics)"
+        );
+        assert_eq!(
+            super::format_reported_device("rocm", Some(1), None),
+            "rocm gpu 1"
+        );
+        // The regression this exists to stop: nothing known beyond the backend
+        // must not be padded out with a noun that names no device.
+        assert_eq!(
+            super::format_reported_device("vulkan", None, None),
+            "vulkan"
+        );
+    }
+
+    /// A name the host probe could not fill in arrives as `Some("")` or
+    /// `Some("  ")` just as easily as `None` (the Windows display-adapter probe
+    /// and the Linux DRM read both build it from scraped text), and
+    /// `vulkan ()` is worse than no parenthetical at all.
+    #[test]
+    fn reported_device_treats_a_blank_gpu_name_as_absent() {
+        assert_eq!(
+            super::format_reported_device("vulkan", Some(0), Some("")),
+            "vulkan gpu 0"
+        );
+        assert_eq!(
+            super::format_reported_device("vulkan", None, Some("   ")),
+            "vulkan"
+        );
+        assert_eq!(
+            super::format_reported_device("rocm", Some(2), Some("  MI300X  ")),
+            "rocm gpu 2 (MI300X)"
+        );
+    }
+
+    /// Every shape a state file can carry in `gpu_indices` resolves to "an
+    /// ordinal" or "no ordinal", never to a panic or an invented value.
+    ///
+    /// This used to be two byte-identical private helpers in `engines/lemonade`
+    /// and `engines/vllm`, neither of which tested the shapes below; only the
+    /// happy path was reachable from either engine's own tests. Centralizing it
+    /// is what makes the edge cases testable in one place for both callers.
+    #[test]
+    fn the_first_pinned_ordinal_is_read_and_every_other_shape_is_absent() {
+        use serde_json::json;
+
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": [1, 2]})),
+            Some(1),
+            "the first pinned ordinal is the one reported"
+        );
+        // A launch that pinned nothing — the default on Windows, which is the
+        // host ROCMAI-550 was filed from.
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": []})),
+            None
+        );
+        assert_eq!(super::first_gpu_index_from_state(&json!({})), None);
+        // A state file written by some other version of an engine must degrade
+        // to "no ordinal", not to a wrong one.
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": "0"})),
+            None
+        );
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": [-1]})),
+            None
+        );
+        assert_eq!(
+            super::first_gpu_index_from_state(&json!({"gpu_indices": [u64::from(u32::MAX) + 1]})),
+            None
+        );
+    }
+
+    /// A payload whose `Serialize` impl always fails.
+    struct Unserializable;
+
+    impl Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("refused on purpose"))
+        }
+    }
+
+    #[test]
+    fn success_with_an_unserializable_payload_is_a_failure_envelope() {
+        let envelope = EngineResponseEnvelope::success(Unserializable);
+        assert!(!envelope.ok);
+        assert!(envelope.data.is_none());
+        let error = envelope.error.expect("a failure envelope carries an error");
+        assert_eq!(error.code, RESPONSE_SERIALIZATION_FAILED_CODE);
+        assert!(
+            error.message.contains("refused on purpose"),
+            "the serializer's own error is kept: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn success_with_a_serializable_payload_carries_it() {
+        let envelope = EngineResponseEnvelope::success(serde_json::json!({"k": 1}));
+        assert!(envelope.ok);
+        assert!(envelope.error.is_none());
+        assert_eq!(envelope.data, Some(serde_json::json!({"k": 1})));
+    }
+
+    fn resolve_response(served: Option<&str>) -> ResolveModelResponse {
+        ResolveModelResponse {
+            canonical_model_id: "image:tag".to_owned(),
+            served_model_id: served.map(str::to_owned),
+            task: "chat".to_owned(),
+            source: "s".to_owned(),
+            revision: "r".to_owned(),
+            loader: "l".to_owned(),
+            trust_remote_code: false,
+            chat_template_mode: "auto".to_owned(),
+            dtype: "auto".to_owned(),
+            device_policy: DevicePolicy::GpuRequired,
+            estimated_memory: "1 GiB".to_owned(),
+            launch_defaults: Value::Null,
+            engine_recipe: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn served_model_name_prefers_a_non_blank_served_id() {
+        assert_eq!(resolve_response(Some("qwen")).served_model_name(), "qwen");
+        assert_eq!(resolve_response(Some(" ")).served_model_name(), "image:tag");
+        assert_eq!(resolve_response(None).served_model_name(), "image:tag");
+    }
+
     use super::*;
 
     #[test]
@@ -667,26 +1038,22 @@ mod tests {
     #[test]
     fn endpoint_api_key_from_file_reads_and_trims() {
         let dir = unique_temp_dir("endpoint-key");
-        std::fs::create_dir_all(&dir).unwrap();
         let key_file = dir.join("endpoint-api-key");
         std::fs::write(&key_file, "  secret-key-value\n").unwrap();
         assert_eq!(
             endpoint_api_key_from_file(&key_file),
             Some("secret-key-value".to_owned())
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn endpoint_api_key_from_file_none_for_missing_or_empty() {
         let dir = unique_temp_dir("endpoint-key-empty");
-        std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("does-not-exist");
         assert_eq!(endpoint_api_key_from_file(&missing), None);
         let empty = dir.join("empty");
         std::fs::write(&empty, "   \n").unwrap();
         assert_eq!(endpoint_api_key_from_file(&empty), None);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -695,17 +1062,14 @@ mod tests {
         // through, inject extra lines into the raw `Authorization: Bearer` header.
         // Trimming only strips the ends, so the reader must reject it outright.
         let dir = unique_temp_dir("endpoint-key-crlf");
-        std::fs::create_dir_all(&dir).unwrap();
         let key_file = dir.join("endpoint-key");
         std::fs::write(&key_file, "good-key\r\nX-Injected: value\n").unwrap();
         assert_eq!(endpoint_api_key_from_file(&key_file), None);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn endpoint_api_key_file_if_valid_returns_path_only_when_key_present() {
         let dir = unique_temp_dir("endpoint-key-file-if-valid");
-        std::fs::create_dir_all(&dir).unwrap();
         // A file holding a key resolves to that same path — the packaged
         // llama-server fallback hands this to `--api-key-file` instead of writing a
         // copy, so cleanup stays owned by the caller's key file.
@@ -721,22 +1085,22 @@ mod tests {
         let empty = dir.join("empty");
         std::fs::write(&empty, "\n").unwrap();
         assert_eq!(endpoint_api_key_file_if_valid(&empty), None);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn test_app_paths(label: &str) -> rocm_core::AppPaths {
+    fn test_app_paths(label: &str) -> (rocm_core::test_scratch::TestRoot, rocm_core::AppPaths) {
         let root = unique_temp_dir(label);
         std::fs::create_dir_all(root.join("data").join("services")).unwrap();
-        rocm_core::AppPaths {
+        let paths = rocm_core::AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
-        }
+        };
+        (root, paths)
     }
 
     #[test]
     fn endpoint_key_file_path_is_deterministic_per_service_under_services_dir() {
-        let paths = test_app_paths("key-file-path");
+        let (_root, paths) = test_app_paths("key-file-path");
         let path = endpoint_key_file_path(&paths, "svc-1");
         assert_eq!(path, paths.services_dir().join("svc-1.endpoint-key"));
         // Same inputs, same path: callers on both sides of a spawn (writer and
@@ -744,12 +1108,35 @@ mod tests {
         assert_eq!(path, endpoint_key_file_path(&paths, "svc-1"));
         // Different service ids never collide.
         assert_ne!(path, endpoint_key_file_path(&paths, "svc-2"));
-        std::fs::remove_dir_all(&paths.data_dir).ok();
+    }
+
+    /// A store killed between staging and publishing leaves a staged copy of
+    /// the key; removing the service's key takes that copy too, and leaves
+    /// another service's key and staged copy alone.
+    #[test]
+    fn remove_endpoint_key_files_takes_the_key_and_its_leftover_staged_copies() {
+        let (_root, paths) = test_app_paths("key-file-remove");
+        let key = endpoint_key_file_path(&paths, "svc-a");
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(&key, "published").unwrap();
+        let staged =
+            rocm_core::atomic_write::stage_owner_only_file_unpublished(&key, b"staged").unwrap();
+        let other_key = endpoint_key_file_path(&paths, "svc-ab");
+        let other_staged =
+            rocm_core::atomic_write::stage_owner_only_file_unpublished(&other_key, b"other")
+                .unwrap();
+
+        remove_endpoint_key_files(&paths, "svc-a");
+        let left = (key.exists(), staged.exists(), other_staged.exists());
+        // A second removal finds nothing and is a no-op.
+        remove_endpoint_key_files(&paths, "svc-a");
+
+        assert_eq!(left, (false, false, true));
     }
 
     #[test]
     fn endpoint_key_file_if_present_reflects_existence_only() {
-        let paths = test_app_paths("key-file-if-present");
+        let (_root, paths) = test_app_paths("key-file-if-present");
         let service_id = "svc-present";
         // No file written yet: not present, regardless of what a future key
         // would contain.
@@ -768,40 +1155,139 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert_eq!(endpoint_key_file_if_present(&paths, service_id), None);
-        std::fs::remove_dir_all(&paths.data_dir).ok();
-    }
-
-    #[test]
-    fn is_public_bind_host_recognizes_only_the_accepted_loopback_spellings() {
-        for host in ["127.0.0.1", "localhost", "::1"] {
-            assert!(!is_public_bind_host(host), "{host} must be loopback");
-        }
-        for host in [
-            "0.0.0.0",
-            "::",
-            "192.168.1.10",
-            "example.test",
-            // Conservative on purpose: an unrecognized spelling of a loopback
-            // address is classified public, so it requires a key rather than
-            // opening an unauthenticated listener.
-            "LOCALHOST",
-            "127.0.0.2",
-            "[::1]",
-        ] {
-            assert!(is_public_bind_host(host), "{host} must be public");
-        }
     }
 
     #[test]
     fn request_roundtrip_preserves_method() {
-        let envelope = EngineRequestEnvelope {
-            method: EngineMethod::Detect,
-            payload: serde_json::json!({ "runtime_id": "therock-release" }),
-        };
+        let envelope = EngineRequestEnvelope::new(
+            EngineMethod::Detect,
+            serde_json::json!({ "runtime_id": "therock-release" }),
+        );
 
         let serialized = serde_json::to_string(&envelope).unwrap();
         let parsed: EngineRequestEnvelope = serde_json::from_str(&serialized).unwrap();
         assert_eq!(parsed.method, EngineMethod::Detect);
+        assert_eq!(
+            parsed.protocol_version.as_deref(),
+            Some(ENGINE_PROTOCOL_VERSION)
+        );
+    }
+
+    /// Every message this build writes names the protocol it was written in,
+    /// and a message from before the field existed still reads, with no version.
+    #[test]
+    fn envelopes_carry_this_builds_protocol_version_and_tolerate_its_absence() {
+        let request = serde_json::to_value(EngineRequestEnvelope::new(
+            EngineMethod::Stop,
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        assert_eq!(request["protocol_version"], ENGINE_PROTOCOL_VERSION);
+        let success = serde_json::to_value(EngineResponseEnvelope::success(1)).unwrap();
+        assert_eq!(success["protocol_version"], ENGINE_PROTOCOL_VERSION);
+        let failure = serde_json::to_value(EngineResponseEnvelope::failure("c", "m")).unwrap();
+        assert_eq!(failure["protocol_version"], ENGINE_PROTOCOL_VERSION);
+
+        let legacy_request: EngineRequestEnvelope =
+            serde_json::from_str(r#"{"method":"stop","payload":{}}"#).unwrap();
+        assert_eq!(legacy_request.protocol_version, None);
+        let legacy_response: EngineResponseEnvelope =
+            serde_json::from_str(r#"{"ok":true,"data":{}}"#).unwrap();
+        assert_eq!(legacy_response.protocol_version, None);
+
+        // And a message with no version is written without the field, as one
+        // from before it was.
+        let mut request = EngineRequestEnvelope::new(EngineMethod::Stop, serde_json::json!({}));
+        request.protocol_version = None;
+        let request = serde_json::to_value(request).unwrap();
+        assert!(request.get("protocol_version").is_none(), "{request}");
+        let mut response = EngineResponseEnvelope::success(1);
+        response.protocol_version = None;
+        let response = serde_json::to_value(response).unwrap();
+        assert!(response.get("protocol_version").is_none(), "{response}");
+    }
+
+    /// `EngineMethod::ALL` lists every variant, checked against the enum's own
+    /// derive: decoding a name that is not a method fails with the full list of
+    /// method names serde knows, so a variant added to the enum and not to
+    /// `ALL` fails here.
+    #[test]
+    fn every_method_is_in_all() {
+        let error = serde_json::from_value::<EngineMethod>(serde_json::json!("not-a-method"))
+            .unwrap_err()
+            .to_string();
+        let known: Vec<&str> = error
+            .split_once("expected one of ")
+            .unwrap_or_else(|| panic!("unexpected serde error: {error}"))
+            .1
+            .split(", ")
+            .map(|name| name.trim_matches('`'))
+            .collect();
+        let listed: Vec<&str> = EngineMethod::ALL.iter().map(EngineMethod::name).collect();
+        assert_eq!(listed, known);
+    }
+
+    /// Each method is put on one side of the protocol check by hand: the match
+    /// is exhaustive, so a new method does not compile here until someone
+    /// decides whether the client checks the engine's protocol before sending it.
+    #[test]
+    fn every_method_is_placed_on_one_side_of_the_protocol_check() {
+        for method in EngineMethod::ALL {
+            let checked_first = match method {
+                EngineMethod::Install | EngineMethod::Launch => true,
+                EngineMethod::Detect
+                | EngineMethod::Capabilities
+                | EngineMethod::ResolveModel
+                | EngineMethod::Healthcheck
+                | EngineMethod::Endpoint
+                | EngineMethod::Stop
+                | EngineMethod::Logs => false,
+            };
+            assert_eq!(
+                method.requires_protocol_handshake(),
+                checked_first,
+                "{method:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_codes_have_their_wire_spellings() {
+        assert_eq!(INCOMPATIBLE_PROTOCOL_CODE, "incompatible_protocol");
+        assert_eq!(UNKNOWN_METHOD_CODE, "unknown_method");
+        assert_eq!(INVALID_REQUEST_CODE, "invalid_request");
+        assert_eq!(INVALID_PAYLOAD_CODE, "invalid_payload");
+        assert_eq!(
+            RESPONSE_SERIALIZATION_FAILED_CODE,
+            "response_serialization_failed"
+        );
+    }
+
+    /// A field this build does not know, as a newer protocol on the same minor
+    /// may add, is ignored in both envelopes rather than refused.
+    #[test]
+    fn envelopes_ignore_a_field_they_do_not_know() {
+        let request: EngineRequestEnvelope = serde_json::from_str(
+            r#"{"protocol_version":"0.1.9","method":"stop","payload":{},"hint":"new"}"#,
+        )
+        .unwrap();
+        assert_eq!(request.method, EngineMethod::Stop);
+        let response: EngineResponseEnvelope = serde_json::from_str(
+            r#"{"protocol_version":"0.1.9","ok":true,"data":{"stopped":true},"hint":"new"}"#,
+        )
+        .unwrap();
+        assert!(response.ok);
+        assert_eq!(response.data, Some(serde_json::json!({"stopped": true})));
+    }
+
+    #[test]
+    fn method_names_match_the_wire_spelling() {
+        for method in EngineMethod::ALL {
+            assert_eq!(
+                serde_json::to_value(&method).unwrap(),
+                serde_json::json!(method.name())
+            );
+        }
     }
 
     #[test]
@@ -839,6 +1325,15 @@ mod tests {
         // Multiple GPUs are no longer supported.
         assert!(GpuSelection::parse_cli_value("0,1").is_err());
         assert!(GpuSelection::parse_cli_value("0,2,3").is_err());
+    }
+
+    #[test]
+    fn optional_arg_is_the_flag_and_value_or_nothing() {
+        assert_eq!(
+            optional_arg("--runtime-id", Some("therock-release:gfx120X-all")),
+            ["--runtime-id", "therock-release:gfx120X-all"]
+        );
+        assert!(optional_arg("--runtime-id", None).is_empty());
     }
 
     #[test]
@@ -888,6 +1383,7 @@ mod tests {
                     "reasoning_parser".to_owned(),
                     "qwen3".to_owned(),
                 )]),
+                extra_env: BTreeMap::from([("AIM_PROFILE_ID".to_owned(), "foo".to_owned())]),
                 preferred_endpoint: Some(EngineRecipeEndpointHint {
                     endpoint_mode: "openai".to_owned(),
                     settings: BTreeMap::from([("streaming".to_owned(), "true".to_owned())]),
@@ -921,6 +1417,10 @@ mod tests {
         );
         assert_eq!(hint.unsupported_combinations.len(), 1);
         assert_eq!(hint.notes, vec!["signed recipe metadata"]);
+        assert_eq!(
+            hint.extra_env.get("AIM_PROFILE_ID").map(String::as_str),
+            Some("foo")
+        );
     }
 
     #[test]
@@ -939,6 +1439,7 @@ mod tests {
                 engine: "vllm".to_owned(),
                 required_flags: vec!["--enable-auto-tool-choice".to_owned()],
                 parser_settings: BTreeMap::new(),
+                extra_env: BTreeMap::new(),
                 preferred_endpoint: None,
                 unsupported_combinations: Vec::new(),
                 notes: Vec::new(),
@@ -1015,8 +1516,6 @@ mod tests {
                 .executable_path,
             first_lemonade
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1044,14 +1543,7 @@ mod tests {
         );
     }
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "rocm-engine-protocol-{label}-{}-{unique}",
-            std::process::id()
-        ))
+    fn unique_temp_dir(label: &str) -> rocm_core::test_scratch::TestRoot {
+        rocm_core::test_scratch::TestRoot::new(&format!("rocm-engine-protocol-{label}"))
     }
 }

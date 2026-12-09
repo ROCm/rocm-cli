@@ -6,7 +6,6 @@
 //!
 //! Field-extraction logic is vendored from instinct-dash `DockerService.ts`
 //! (HIP_VISIBLE_DEVICES → gpu_ids, `--tensor-parallel-size`/`-tp`, etc.).
-//! See `../../wiki/entities/dockerode.md`.
 //!
 //! The async inherent methods are the public API. The `ServiceDiscovery` trait
 //! impl is sync-only and returns `Unsupported`: bollard requires a tokio
@@ -16,8 +15,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bollard::Docker;
-use bollard::container::{InspectContainerOptions, ListContainersOptions};
-use bollard::secret::ContainerInspectResponse;
+use bollard::models::ContainerInspectResponse;
+use bollard::query_parameters::{InspectContainerOptions, ListContainersOptions};
 use rocm_dash_core::metrics::InstanceStatus;
 use rocm_dash_core::traits::{CollectorError, DiscoveredService, Result, ServiceDiscovery};
 use tokio::time::timeout;
@@ -102,7 +101,7 @@ impl DockerDiscovery {
             .as_ref()
             .ok_or_else(|| CollectorError::Unsupported("docker not connected".into()))?;
 
-        let opts: ListContainersOptions<String> = ListContainersOptions {
+        let opts = ListContainersOptions {
             all: false,
             ..Default::default()
         };
@@ -141,7 +140,7 @@ impl ServiceDiscovery for DockerDiscovery {
 
     fn discover(&self) -> Result<Vec<DiscoveredService>> {
         Err(CollectorError::Unsupported(
-            "DockerDiscovery is async — call discover_async() from a tokio runtime".into(),
+            "DockerDiscovery is async - call discover_async() from a tokio runtime".into(),
         ))
     }
 }
@@ -295,6 +294,7 @@ fn parse_container(inspect: &ContainerInspectResponse) -> Result<DiscoveredServi
     let port = extract_first_host_port(inspect).unwrap_or(DEFAULT_VLLM_PORT);
 
     Ok(DiscoveredService {
+        managed: false,
         container_id: id,
         container_name: name,
         model_name: model,

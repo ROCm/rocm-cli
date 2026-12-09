@@ -2,25 +2,32 @@
 //
 // SPDX-License-Identifier: MIT
 
-use crate::{format_structured_tool_call, runtime_usability_status, therock};
+use crate::cli::ComfyuiCommand;
+use crate::cli_audit::record_cli_audit_event;
+use crate::therock;
 use anyhow::{Context, Result, bail};
-use flate2::read::GzDecoder;
+use process::{comfyui_run_state_cli_label, endpoint_is_reachable, evaluate_running_state};
 use rocm_core::{
-    AppPaths, RocmCliConfig, download_file_to_path, ensure_uv_binary, format_http_base_url,
-    runtime_is_linux, runtime_is_windows, runtime_path_for_windows_child, runtime_path_list_join,
-    runtime_path_list_split, runtime_paths_equivalent, unix_time_millis, uv_command_env,
-    uv_pip_install_base,
+    AppPaths, RocmCliConfig, format_http_base_url, runtime_is_windows,
+    runtime_path_for_windows_child, unix_time_millis,
 };
+use runtime_env::apply_runtime_environment;
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
 use std::fmt::Write as FmtWrite;
 use std::fs;
-use std::io::{self, Read, Write as IoWrite};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
+
+mod install;
+mod process;
+mod runtime_env;
+mod source_swap;
+
+pub(crate) use install::install;
+use process::StopReport;
+pub(crate) use process::{start, stop};
 
 const APP_ID: &str = "comfyui";
 const APP_NAME: &str = "ComfyUI";
@@ -29,6 +36,27 @@ const COMFYUI_SOURCE_ARCHIVE_URL: &str =
 const COMFYUI_SOURCE_ARCHIVE_NAME: &str = "ComfyUI-master.tar.gz";
 const COMFYUI_DEFAULT_HOST: &str = "127.0.0.1";
 const COMFYUI_DEFAULT_PORT: u16 = 8188;
+
+/// The `status:` value `rocm comfyui status` prints for a ComfyUI answering on
+/// the default address with no record of rocm-cli starting it. The chat's
+/// tool summary matches the same constant, so the two cannot drift apart.
+pub(crate) const RUNNING_OUTSIDE_ROCM_CLI_STATUS: &str = "running outside rocm-cli";
+
+/// The `status:` value `rocm comfyui status` prints when rocm-cli has no
+/// record of starting a ComfyUI and nothing answers on the default address.
+pub(crate) const NOT_STARTED_BY_ROCM_CLI_STATUS: &str = "not started by rocm-cli";
+
+/// The ComfyUI source archive URL, overridable only in `e2e-test-hooks`
+/// builds so a fixture server can exercise the real download path.
+#[cfg(feature = "e2e-test-hooks")]
+fn comfyui_source_archive_url() -> String {
+    std::env::var("ROCM_CLI_COMFYUI_SOURCE_ARCHIVE_URL_OVERRIDE")
+        .unwrap_or_else(|_| COMFYUI_SOURCE_ARCHIVE_URL.to_owned())
+}
+#[cfg(not(feature = "e2e-test-hooks"))]
+fn comfyui_source_archive_url() -> String {
+    COMFYUI_SOURCE_ARCHIVE_URL.to_owned()
+}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct ComfyUiInstallOptions {
@@ -42,6 +70,197 @@ pub(crate) struct ComfyUiStartOptions {
     pub host: String,
     pub port: u16,
     pub no_open_browser: bool,
+}
+
+pub(crate) fn run(command: Option<ComfyuiCommand>) -> Result<()> {
+    let paths = AppPaths::discover()?;
+    let config = RocmCliConfig::load(&paths).unwrap_or_default();
+    match command.unwrap_or(ComfyuiCommand::Status) {
+        ComfyuiCommand::Status => {
+            print!("{}", render_status(&paths, &config)?);
+            record_cli_audit_event(
+                &paths,
+                "app",
+                "comfyui_status",
+                "info",
+                "rendered ComfyUI status",
+                None,
+            );
+            Ok(())
+        }
+        ComfyuiCommand::ModelsPath => {
+            print!("{}", render_models_path(&paths)?);
+            record_cli_audit_event(
+                &paths,
+                "app",
+                "comfyui_models_path",
+                "info",
+                "rendered ComfyUI models path",
+                None,
+            );
+            Ok(())
+        }
+        ComfyuiCommand::Logs { lines } => {
+            print!("{}", render_logs(&paths, lines)?);
+            record_cli_audit_event(
+                &paths,
+                "app",
+                "comfyui_logs",
+                "info",
+                "rendered ComfyUI logs",
+                None,
+            );
+            Ok(())
+        }
+        ComfyuiCommand::Install {
+            runtime_id,
+            reinstall,
+            dry_run,
+            yes: _,
+        } => {
+            match install(
+                &paths,
+                &config,
+                ComfyUiInstallOptions {
+                    runtime_id: runtime_id.clone(),
+                    reinstall,
+                    dry_run,
+                },
+            ) {
+                Ok(text) => {
+                    print!("{text}");
+                    record_cli_audit_event(
+                        &paths,
+                        "app",
+                        if dry_run {
+                            "comfyui_install_dry_run"
+                        } else {
+                            "comfyui_install"
+                        },
+                        "info",
+                        format!(
+                            "ComfyUI install completed runtime={} reinstall={} dry_run={}",
+                            runtime_id.as_deref().unwrap_or("<selected>"),
+                            reinstall,
+                            dry_run
+                        ),
+                        None,
+                    );
+                    Ok(())
+                }
+                Err(error) => {
+                    record_cli_audit_event(
+                        &paths,
+                        "app",
+                        if dry_run {
+                            "comfyui_install_dry_run"
+                        } else {
+                            "comfyui_install"
+                        },
+                        "error",
+                        format!(
+                            "ComfyUI install failed runtime={} reinstall={} dry_run={}: {error}",
+                            runtime_id.as_deref().unwrap_or("<selected>"),
+                            reinstall,
+                            dry_run
+                        ),
+                        None,
+                    );
+                    Err(error)
+                }
+            }
+        }
+        ComfyuiCommand::Start {
+            host,
+            port,
+            no_open_browser,
+            yes: _,
+        } => match start(
+            &paths,
+            ComfyUiStartOptions {
+                host,
+                port,
+                no_open_browser,
+            },
+        ) {
+            Ok(text) => {
+                print!("{text}");
+                record_cli_audit_event(
+                    &paths,
+                    "app",
+                    "comfyui_start",
+                    "info",
+                    "ComfyUI start requested",
+                    None,
+                );
+                Ok(())
+            }
+            Err(error) => {
+                record_cli_audit_event(
+                    &paths,
+                    "app",
+                    "comfyui_start",
+                    "error",
+                    format!("ComfyUI start failed: {error}"),
+                    None,
+                );
+                Err(error)
+            }
+        },
+        ComfyuiCommand::Stop { yes: _ } => {
+            report_stop(&paths, stop(&paths), &mut io::stdout().lock())
+        }
+    }
+}
+
+/// Prints what `stop` reports and records its audit event. A stop that did
+/// not reach "stopped" is printed in full and then returned as an error, so
+/// the command exits non-zero after saying why.
+fn report_stop(
+    paths: &AppPaths,
+    outcome: Result<StopReport>,
+    out: &mut dyn io::Write,
+) -> Result<()> {
+    let report = match outcome {
+        Ok(report) => report,
+        Err(error) => {
+            record_cli_audit_event(
+                paths,
+                "app",
+                "comfyui_stop",
+                "error",
+                format!("ComfyUI stop failed: {error}"),
+                None,
+            );
+            return Err(error);
+        }
+    };
+    // The stop has happened whether or not its report reaches the reader (a
+    // closed pipe, say), so it is audited first.
+    match &report.failure {
+        Some(failure) => record_cli_audit_event(
+            paths,
+            "app",
+            "comfyui_stop",
+            "error",
+            format!("ComfyUI stop did not stop it: {failure}"),
+            None,
+        ),
+        None => record_cli_audit_event(
+            paths,
+            "app",
+            "comfyui_stop",
+            "info",
+            "ComfyUI stop requested",
+            None,
+        ),
+    }
+    out.write_all(report.text.as_bytes())?;
+    out.flush()?;
+    if let Some(failure) = report.failure {
+        bail!("{failure}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,19 +338,148 @@ pub(crate) const fn default_port() -> u16 {
     COMFYUI_DEFAULT_PORT
 }
 
+/// The facts the chat's ComfyUI status answer is built from, read the way
+/// [`render_status`] reads them rather than scraped from its text.
+struct StatusSummary {
+    installed: bool,
+    /// The URL of a ComfyUI that answers, whether or not rocm-cli started it.
+    running_url: Option<String>,
+    starting: bool,
+    /// What `status` and `start` say about a reinstall that stopped part-way.
+    interrupted_reinstall: Option<String>,
+    /// The note about a saved record of the ComfyUI rocm-cli started that
+    /// cannot be parsed; whether that ComfyUI runs is then unknown.
+    unreadable_state: Option<String>,
+    /// The step that clears that record, worded for what answers on the
+    /// default address.
+    unreadable_next_step: Option<String>,
+}
+
+fn status_summary(
+    paths: &AppPaths,
+    check_default_address: impl Fn() -> DefaultAddressCheck,
+) -> Result<StatusSummary> {
+    let manifest = load_manifest(paths)?;
+    let interrupted_reinstall = manifest
+        .as_ref()
+        .filter(|manifest| source_swap::swap_interrupted(&manifest.source_path))
+        .map(|manifest| interrupted_reinstall_advice(&manifest.runtime_key));
+    let mut unreadable_state = None;
+    let mut unreadable_step = None;
+    let (running_url, starting) = match read_saved_state(paths)? {
+        SavedRunState::Saved(state) => match evaluate_running_state(&state).state {
+            ComfyUiRunState::Running => (Some(state.url), false),
+            ComfyUiRunState::Starting => (None, true),
+            ComfyUiRunState::Stopped => (None, false),
+        },
+        SavedRunState::Absent => (check_default_address().answering_url(), false),
+        SavedRunState::Unreadable(unreadable) => {
+            unreadable_state = Some(unreadable.note());
+            let answering = check_default_address().answering_url();
+            unreadable_step = Some(unreadable_next_step(&unreadable.path, answering.as_deref()));
+            (answering, false)
+        }
+    };
+    Ok(StatusSummary {
+        installed: manifest.is_some(),
+        running_url,
+        starting,
+        interrupted_reinstall,
+        unreadable_state,
+        unreadable_next_step: unreadable_step,
+    })
+}
+
+/// The chat's answer to "what is ComfyUI's status". It advises `start` only
+/// when nothing is running or starting, rocm-cli's record of what it started
+/// can be parsed, and `start` would not refuse; it passes on the
+/// interrupted-reinstall and unreadable-record notes, which name the command
+/// to run instead.
+pub(crate) fn render_chat_status_answer(paths: &AppPaths) -> Result<String> {
+    render_chat_status_answer_with(paths, check_default_address)
+}
+
+/// [`render_chat_status_answer`] with the check of ComfyUI's default address
+/// passed in, so tests decide what answers there.
+fn render_chat_status_answer_with(
+    paths: &AppPaths,
+    check_default_address: impl Fn() -> DefaultAddressCheck,
+) -> Result<String> {
+    let summary = status_summary(paths, check_default_address)?;
+    let mut output = String::new();
+    writeln!(output, "ComfyUI status")?;
+    writeln!(output)?;
+    if summary.installed {
+        writeln!(output, "ComfyUI: installed")?;
+    } else {
+        writeln!(output, "ComfyUI: not installed yet")?;
+    }
+    if summary.unreadable_state.is_some() {
+        writeln!(output, "Running: unknown")?;
+        if let Some(url) = &summary.running_url {
+            writeln!(output, "Note: {}.", something_answers_note(url))?;
+        }
+    } else if let Some(url) = &summary.running_url {
+        writeln!(output, "Running: yes")?;
+        writeln!(output, "URL: {url}")?;
+    } else if summary.starting {
+        writeln!(output, "Running: starting")?;
+    } else {
+        writeln!(output, "Running: no")?;
+    }
+    if let Some(note) = &summary.interrupted_reinstall {
+        writeln!(output, "Note: {note}.")?;
+    }
+    if let Some(note) = &summary.unreadable_state {
+        writeln!(output, "Note: {note}.")?;
+        if let Some(step) = &summary.unreadable_next_step {
+            writeln!(output, "Next step: {step}.")?;
+        }
+    }
+    if !summary.installed {
+        writeln!(
+            output,
+            "To install it, ask `can you setup ComfyUI for me` or run `rocm comfyui install`."
+        )?;
+    } else if summary.running_url.is_none()
+        && !summary.starting
+        && summary.interrupted_reinstall.is_none()
+        && summary.unreadable_state.is_none()
+    {
+        writeln!(
+            output,
+            "To open it, ask `can you start ComfyUI` or run `rocm comfyui start`."
+        )?;
+    }
+    writeln!(output)?;
+    writeln!(output, "Nothing was changed.")?;
+    Ok(output)
+}
+
 pub(crate) fn render_status(paths: &AppPaths, config: &RocmCliConfig) -> Result<String> {
+    render_status_with(paths, config, check_default_address)
+}
+
+/// [`render_status`] with the check of ComfyUI's default address passed in,
+/// so tests decide what answers there.
+fn render_status_with(
+    paths: &AppPaths,
+    config: &RocmCliConfig,
+    check_default_address: impl Fn() -> DefaultAddressCheck,
+) -> Result<String> {
     let mut output = String::new();
     writeln!(output, "{APP_NAME}")?;
     writeln!(output)?;
 
+    let mut interrupted = false;
     if let Some(manifest) = load_manifest(paths)? {
         writeln!(output, "  installed: yes")?;
         writeln!(
             output,
-            "  ROCm install: {}",
+            "  ROCm runtime: {}",
             therock::runtime_version_display(&manifest.runtime_version)
         )?;
-        writeln!(output, "  folder: {}", manifest.runtime_root.display())?;
+        writeln!(output, "  folder: {}", manifest.source_path.display())?;
         writeln!(
             output,
             "  models path: {}",
@@ -146,42 +494,68 @@ pub(crate) fn render_status(paths: &AppPaths, config: &RocmCliConfig) -> Result<
                 "failed"
             }
         )?;
+        if source_swap::swap_interrupted(&manifest.source_path) {
+            interrupted = true;
+            writeln!(
+                output,
+                "  note: {}",
+                interrupted_reinstall_advice(&manifest.runtime_key)
+            )?;
+        }
     } else {
         writeln!(output, "  installed: no")?;
         writeln!(output, "  next step: rocm comfyui install")?;
     }
 
-    if let Some(state) = load_state(paths)? {
-        let run_report = evaluate_running_state(&state);
-        writeln!(output)?;
-        writeln!(output, "Running")?;
-        writeln!(
-            output,
-            "  status: {}",
-            comfyui_run_state_cli_label(run_report.state)
-        )?;
-        writeln!(output, "  url: {}", state.url)?;
-        match run_report.state {
-            ComfyUiRunState::Running => {}
-            ComfyUiRunState::Starting => {
-                writeln!(output, "  note: starting")?;
-            }
-            ComfyUiRunState::Stopped => {
-                writeln!(output, "  next step: rocm comfyui start")?;
-            }
-        }
-    } else {
-        writeln!(output)?;
-        writeln!(output, "Running")?;
-        if let Some(url) = default_unmanaged_running_url() {
-            writeln!(output, "  status: running outside rocm-cli")?;
-            writeln!(output, "  url: {url}")?;
+    writeln!(output)?;
+    writeln!(output, "Running")?;
+    match read_saved_state(paths)? {
+        SavedRunState::Saved(state) => {
+            let run_report = evaluate_running_state(&state);
             writeln!(
                 output,
-                "  note: ROCm CLI did not start this ComfyUI process"
+                "  status: {}",
+                comfyui_run_state_cli_label(run_report.state)
             )?;
-        } else {
-            writeln!(output, "  status: not started by rocm-cli")?;
+            writeln!(output, "  url: {}", state.url)?;
+            match run_report.state {
+                ComfyUiRunState::Running => {}
+                ComfyUiRunState::Starting => {
+                    writeln!(output, "  note: starting")?;
+                }
+                // `start` refuses an interrupted reinstall; the note above
+                // names the command to run first.
+                ComfyUiRunState::Stopped if !interrupted => {
+                    writeln!(output, "  next step: rocm comfyui start")?;
+                }
+                ComfyUiRunState::Stopped => {}
+            }
+        }
+        SavedRunState::Unreadable(unreadable) => {
+            writeln!(output, "  status: unknown")?;
+            writeln!(output, "  note: {}", unreadable.note())?;
+            let answering = check_default_address().answering_url();
+            if let Some(url) = &answering {
+                writeln!(output, "  url: {url}")?;
+                writeln!(output, "  note: {}", something_answers_note(url))?;
+            }
+            writeln!(
+                output,
+                "  next step: {}",
+                unreadable_next_step(&unreadable.path, answering.as_deref())
+            )?;
+        }
+        SavedRunState::Absent => {
+            if let Some(url) = check_default_address().answering_url() {
+                writeln!(output, "  status: {RUNNING_OUTSIDE_ROCM_CLI_STATUS}")?;
+                writeln!(output, "  url: {url}")?;
+                writeln!(
+                    output,
+                    "  note: ROCm CLI did not start this ComfyUI process"
+                )?;
+            } else {
+                writeln!(output, "  status: {NOT_STARTED_BY_ROCM_CLI_STATUS}")?;
+            }
         }
     }
 
@@ -189,10 +563,13 @@ pub(crate) fn render_status(paths: &AppPaths, config: &RocmCliConfig) -> Result<
     if runtimes.is_empty() {
         writeln!(output)?;
         writeln!(output, "ROCm")?;
-        writeln!(output, "  Install ROCm first from Set Up ROCm.")?;
+        writeln!(
+            output,
+            "  Install ROCm first: run `rocm` and pick \"Set up this system\"."
+        )?;
     } else if let Some(active) = config.active_runtime_key.as_deref() {
         writeln!(output)?;
-        writeln!(output, "Default ROCm install")?;
+        writeln!(output, "Default ROCm runtime")?;
         writeln!(output, "  {active}")?;
     }
 
@@ -214,12 +591,68 @@ pub(crate) fn render_models_path(paths: &AppPaths) -> Result<String> {
     Ok(format!("{}\n", path.display()))
 }
 
-fn default_unmanaged_running_url() -> Option<String> {
-    unmanaged_running_url(COMFYUI_DEFAULT_HOST, COMFYUI_DEFAULT_PORT)
+/// What answers on ComfyUI's default address, the one address `status`, the
+/// chat's status answer and `stop` check for a ComfyUI rocm-cli has no
+/// readable record of. A bare TCP connect, so anything listening there counts.
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct DefaultAddressCheck {
+    url: String,
+    answers: bool,
 }
 
-fn unmanaged_running_url(host: &str, port: u16) -> Option<String> {
-    endpoint_is_reachable(host, port).then(|| format_http_base_url(host, port))
+impl DefaultAddressCheck {
+    fn answering_url(self) -> Option<String> {
+        self.answers.then_some(self.url)
+    }
+}
+
+fn check_default_address() -> DefaultAddressCheck {
+    check_default_address_on(default_address_port())
+}
+
+/// The real check, on `port` of ComfyUI's default host.
+fn check_default_address_on(port: u16) -> DefaultAddressCheck {
+    DefaultAddressCheck {
+        url: format_http_base_url(COMFYUI_DEFAULT_HOST, port),
+        answers: endpoint_is_reachable(COMFYUI_DEFAULT_HOST, port),
+    }
+}
+
+#[cfg(any(test, feature = "e2e-test-hooks"))]
+const DEFAULT_ADDRESS_PORT_OVERRIDE: &str = "ROCM_CLI_COMFYUI_DEFAULT_ADDRESS_PORT_OVERRIDE";
+
+/// The port an override value names: the default when it is unset, an error
+/// when it is set to anything that is not a port (empty, garbage, or not
+/// Unicode).
+#[cfg(any(test, feature = "e2e-test-hooks"))]
+fn parse_default_address_port_override(
+    value: Option<&std::ffi::OsStr>,
+) -> std::result::Result<u16, String> {
+    let Some(value) = value else {
+        return Ok(COMFYUI_DEFAULT_PORT);
+    };
+    let text = value.to_str().ok_or_else(|| {
+        format!(
+            "{DEFAULT_ADDRESS_PORT_OVERRIDE}={} is not a port: not Unicode",
+            value.display()
+        )
+    })?;
+    text.parse()
+        .map_err(|error| format!("{DEFAULT_ADDRESS_PORT_OVERRIDE}={text:?} is not a port: {error}"))
+}
+
+/// The port of that default address, overridable only in `e2e-test-hooks`
+/// builds so a scenario decides whether anything answers there. A value that
+/// is set but is not a port is a broken fixture, so it panics rather than
+/// probing the host's real ComfyUI port.
+#[cfg(feature = "e2e-test-hooks")]
+fn default_address_port() -> u16 {
+    parse_default_address_port_override(std::env::var_os(DEFAULT_ADDRESS_PORT_OVERRIDE).as_deref())
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+#[cfg(not(feature = "e2e-test-hooks"))]
+const fn default_address_port() -> u16 {
+    COMFYUI_DEFAULT_PORT
 }
 
 fn render_logs_with_options(
@@ -247,13 +680,20 @@ fn render_logs_with_options(
         if show_file_locations {
             writeln!(output, "  saved file: {}", path.display())?;
         }
-        let lines = read_tail_lines(path, limit)
+        let tail = read_log_tail(path, limit)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        if lines.is_empty() {
+        if tail.newest_line_exceeds_the_read_bound() {
+            // The file has content; saying it is empty would be false.
+            writeln!(
+                output,
+                "  No output shown: {}.",
+                rocm_core::newest_line_exceeds_bound_notice()
+            )?;
+        } else if tail.lines.is_empty() {
             writeln!(output, "  The saved log is empty.")?;
         } else {
             writeln!(output, "  latest output:")?;
-            for line in lines {
+            for line in tail.lines {
                 writeln!(output, "    {line}")?;
             }
         }
@@ -261,396 +701,37 @@ fn render_logs_with_options(
     Ok(output)
 }
 
-pub(crate) fn install(
-    paths: &AppPaths,
-    config: &RocmCliConfig,
-    options: ComfyUiInstallOptions,
-) -> Result<String> {
-    paths.ensure()?;
-    let runtime = select_runtime(paths, config, options.runtime_id.as_deref())?;
-    let app_root = runtime_app_root(&runtime.manifest);
-    let source_path = source_path_from_app_root(&app_root);
-    let log_path = install_log_path_from_app_root(&app_root);
-    let requirements_path = source_path.join("requirements.txt");
-    let models_folder = models_folder_for_source(&source_path);
-    let runtime_env = runtime_environment_from_runtime(&runtime.manifest, &runtime.python);
-
-    let mut output = String::new();
-    writeln!(output, "{APP_NAME}")?;
-    writeln!(output, "  action: install")?;
-    writeln!(
-        output,
-        "  ROCm install: {}",
-        therock::runtime_version_display(&runtime.manifest.version)
-    )?;
-    writeln!(output, "  folder: {}", app_root.display())?;
-    writeln!(output, "  models path: {}", models_folder.display())?;
-
-    if options.dry_run {
-        writeln!(output, "  mode: dry-run")?;
-        writeln!(
-            output,
-            "  install command: {}",
-            format_structured_tool_call(
-                "rocm",
-                &[
-                    "comfyui".to_owned(),
-                    "install".to_owned(),
-                    "--runtime-id".to_owned(),
-                    runtime.manifest.runtime_key,
-                ],
-            )
-        )?;
-        return Ok(output);
-    }
-
-    fs::create_dir_all(
-        log_path
-            .parent()
-            .context("ComfyUI install log path has no parent directory")?,
-    )?;
-    let mut log = fs::File::create(&log_path)
-        .with_context(|| format!("failed to create {}", log_path.display()))?;
-    writeln!(log, "{APP_NAME} install")?;
-    writeln!(log, "runtime_key={}", runtime.manifest.runtime_key)?;
-    writeln!(log, "python={}", runtime.python.display())?;
-
-    if options.reinstall && source_path.exists() {
-        writeln!(log, "Removing existing ComfyUI folder.")?;
-        fs::remove_dir_all(&source_path)
-            .with_context(|| format!("failed to remove {}", source_path.display()))?;
-    }
-    if source_path.exists() {
-        println!("Using existing ComfyUI source folder...");
-        let _ = io::stdout().flush();
-        writeln!(
-            log,
-            "Using existing ComfyUI folder at {}.",
-            source_path.display()
-        )?;
-    } else {
-        println!("Downloading ComfyUI source...");
-        let _ = io::stdout().flush();
-        download_and_extract_source(&app_root, &source_path, &mut log)?;
-    }
-    fs::create_dir_all(&models_folder)
-        .with_context(|| format!("failed to create {}", models_folder.display()))?;
-
-    let packages = filtered_requirement_specs(&requirements_path)?;
-    writeln!(
-        log,
-        "Installing {} ComfyUI dependency specs.",
-        packages.len()
-    )?;
-    if !packages.is_empty() {
-        println!("Installing ComfyUI dependencies...");
-        let _ = io::stdout().flush();
-        let uv = ensure_uv_binary(paths)
-            .context("failed to acquire uv binary for ComfyUI dependency install")?;
-        run_uv_logged_command(
-            paths,
-            &uv,
-            uv_install_args(&runtime.python, &packages),
-            Some(&runtime_env),
-            &mut log,
-            "install ComfyUI dependencies",
-        )?;
-    }
-
-    println!("Checking AMD GPU access for ComfyUI...");
-    let _ = io::stdout().flush();
-    let probe = probe_comfyui(&runtime.python, &source_path, Some(&runtime_env))?;
-    if !probe.torch_cuda_available {
-        bail!("ComfyUI install finished, but the AMD GPU check failed. No CPU mode was used.");
-    }
-    let manifest = ComfyUiManifest {
-        app_id: APP_ID.to_owned(),
-        runtime_key: runtime.manifest.runtime_key.clone(),
-        runtime_id: runtime.manifest.runtime_id.clone(),
-        runtime_version: runtime.manifest.version.clone(),
-        runtime_root: runtime.manifest.install_root.clone(),
-        python_executable: runtime.python.clone(),
-        source_url: COMFYUI_SOURCE_ARCHIVE_URL.to_owned(),
-        source_path: source_path.clone(),
-        requirements_path,
-        pip_cache_dir: None,
-        log_path,
-        torch_version: probe.torch_version.clone(),
-        torch_cuda_available: probe.torch_cuda_available,
-        installed_at_unix_ms: unix_time_millis(),
-    };
-    save_manifest(paths, &manifest)?;
-
-    writeln!(output, "  installed: yes")?;
-    writeln!(
-        output,
-        "  AMD GPU: ready ({} device{})",
-        probe.device_count,
-        if probe.device_count == 1 { "" } else { "s" }
-    )?;
-    if !probe.devices.is_empty() {
-        writeln!(output, "  GPU: {}", probe.devices.join(", "))?;
-    }
-    writeln!(output, "  next step: rocm comfyui start")?;
-    Ok(output)
+/// What `start` and `status` say about a reinstall that stopped part-way. The
+/// command names the runtime the install belongs to, so it finishes that
+/// install rather than one in whichever runtime is the default now; an install
+/// started there finds the swap's marker and completes it.
+fn interrupted_reinstall_advice(runtime_key: &str) -> String {
+    format!(
+        "a reinstall was interrupted; run `{}` to finish it",
+        finishing_install_command(runtime_key)
+    )
 }
 
-pub(crate) fn start(paths: &AppPaths, options: ComfyUiStartOptions) -> Result<String> {
-    let manifest = load_manifest(paths)?.context("ComfyUI is not installed yet")?;
-    if !manifest.source_path.join("main.py").is_file() {
-        bail!(
-            "ComfyUI main.py is missing from {}; reinstall ComfyUI",
-            manifest.source_path.display()
-        );
-    }
-    let runtime_env = runtime_environment_for_manifest(paths, &manifest)?;
-    let models_folder = models_folder_for_manifest(&manifest);
-    fs::create_dir_all(&models_folder)
-        .with_context(|| format!("failed to create {}", models_folder.display()))?;
-    let probe = probe_comfyui(
-        &manifest.python_executable,
-        &manifest.source_path,
-        Some(&runtime_env),
-    )?;
-    if !probe.torch_cuda_available {
-        bail!("ComfyUI cannot start because the AMD GPU check failed. No CPU mode was used.");
-    }
-    let url = format_http_base_url(&options.host, options.port);
-    let log_path = start_log_path_for_manifest(&manifest);
-    fs::create_dir_all(
-        log_path
-            .parent()
-            .context("ComfyUI start log path has no parent directory")?,
-    )?;
-    fs::File::create(&log_path)
-        .with_context(|| format!("failed to create {}", log_path.display()))?;
-    let pid = spawn_comfyui_background(paths, &manifest, &options, &runtime_env, &log_path)?;
-    let state = ComfyUiState {
-        app_id: APP_ID.to_owned(),
-        url: url.clone(),
-        host: options.host.clone(),
-        port: options.port,
-        pid,
-        source_path: manifest.source_path.clone(),
-        python_executable: manifest.python_executable,
-        log_path: log_path.clone(),
-        started_at_unix_ms: unix_time_millis(),
-    };
-    save_state(paths, &state)?;
-    let run_report = wait_for_running_state(&state, Duration::from_mins(3));
-    if run_report.state == ComfyUiRunState::Stopped {
-        bail!(
-            "ComfyUI stopped before the local URL was ready. Check the log at {}",
-            log_path.display()
-        );
-    }
-    let browser_status = if options.no_open_browser {
-        "not opened (--no-open-browser)".to_owned()
-    } else {
-        match open_browser(&url) {
-            Ok(()) => "opened".to_owned(),
-            Err(error) => format!("not opened ({error})"),
-        }
-    };
-
-    let mut output = String::new();
-    writeln!(output, "{APP_NAME}")?;
-    writeln!(
-        output,
-        "  status: {}",
-        comfyui_run_state_cli_label(run_report.state)
-    )?;
-    writeln!(
-        output,
-        "  AMD GPU check: ready ({} device{})",
-        probe.device_count,
-        if probe.device_count == 1 { "" } else { "s" }
-    )?;
-    if !probe.devices.is_empty() {
-        writeln!(output, "  GPU: {}", probe.devices.join(", "))?;
-    }
-    writeln!(output, "  URL: {url}")?;
-    writeln!(output, "  models path: {}", models_folder.display())?;
-    writeln!(output, "  browser: {browser_status}")?;
-    if run_report.state == ComfyUiRunState::Starting {
-        writeln!(output, "  note: still loading")?;
-    }
-    Ok(output)
+/// What a failure after the swap says: the new code is in place, what it
+/// changed (`changes`, already rendered with its leading space, or empty), and
+/// the install that finishes it.
+fn unfinished_install_advice(changes: &str, runtime_key: &str) -> String {
+    format!(
+        "the new ComfyUI code is in place{changes}, but the install did not finish; once the \
+         cause below is fixed, run `{}` to finish it",
+        finishing_install_command(runtime_key)
+    )
 }
 
-pub(crate) fn stop(paths: &AppPaths) -> Result<String> {
-    let Some(state) = load_state(paths)? else {
-        return Ok(format!(
-            "{APP_NAME}\n  status: stopped\n  note: ComfyUI was not running\n"
-        ));
-    };
-    let report = evaluate_running_state(&state);
-    if report.process_running {
-        terminate_process_tree(state.pid)?;
-        wait_until_stopped(state.pid);
-    }
-    let _ = fs::remove_file(state_path(paths));
-
-    let mut output = String::new();
-    writeln!(output, "{APP_NAME}")?;
-    writeln!(output, "  status: stopped")?;
-    writeln!(output, "  url: {}", state.url)?;
-    Ok(output)
-}
-
-fn spawn_comfyui_background(
-    paths: &AppPaths,
-    manifest: &ComfyUiManifest,
-    options: &ComfyUiStartOptions,
-    runtime_env: &ComfyUiRuntimeEnvironment,
-    log_path: &Path,
-) -> Result<u32> {
-    if runtime_is_windows() {
-        return spawn_comfyui_background_windows(paths, manifest, options, runtime_env, log_path);
-    }
-    spawn_comfyui_background_unix(manifest, options, runtime_env, log_path)
-}
-
-fn spawn_comfyui_background_unix(
-    manifest: &ComfyUiManifest,
-    options: &ComfyUiStartOptions,
-    runtime_env: &ComfyUiRuntimeEnvironment,
-    log_path: &Path,
-) -> Result<u32> {
-    let log = fs::OpenOptions::new()
-        .append(true)
-        .open(log_path)
-        .with_context(|| format!("failed to open {}", log_path.display()))?;
-    let stdout = log
-        .try_clone()
-        .context("failed to clone ComfyUI log file")?;
-    let stderr = log
-        .try_clone()
-        .context("failed to clone ComfyUI log file")?;
-    let mut command = Command::new(&manifest.python_executable);
-    command
-        .current_dir(&manifest.source_path)
-        .arg("main.py")
-        .arg("--listen")
-        .arg(&options.host)
-        .arg("--port")
-        .arg(options.port.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-    apply_runtime_environment(&mut command, runtime_env)?;
-    let child = command.spawn().with_context(|| {
-        format!(
-            "failed to start ComfyUI with {}",
-            manifest.python_executable.display()
-        )
-    })?;
-    Ok(child.id())
-}
-
-fn spawn_comfyui_background_windows(
-    paths: &AppPaths,
-    manifest: &ComfyUiManifest,
-    options: &ComfyUiStartOptions,
-    runtime_env: &ComfyUiRuntimeEnvironment,
-    log_path: &Path,
-) -> Result<u32> {
-    let state_dir = app_root(paths).join("state");
-    fs::create_dir_all(&state_dir)
-        .with_context(|| format!("failed to create {}", state_dir.display()))?;
-    let runner_path = state_dir.join("run-comfyui.ps1");
-    let launcher_path = state_dir.join("launch-comfyui.ps1");
-    let pid_path = state_dir.join("comfyui-launch.pid");
-
-    let mut runner = String::new();
-    writeln!(runner, "$ErrorActionPreference = 'Continue'")?;
-    writeln!(
-        runner,
-        "Set-Location -LiteralPath {}",
-        powershell_quote(&child_path_string(&manifest.source_path))
-    )?;
-    for (key, value) in runtime_environment_assignments(runtime_env)? {
-        if key == "PATH" {
-            continue;
-        }
-        writeln!(
-            runner,
-            "$env:{} = {}",
-            key,
-            powershell_quote(&value.to_string_lossy())
-        )?;
-    }
-    let mut path_prefix_entries = runtime_env.path_entries.clone();
-    path_prefix_entries.extend(runtime_env.library_entries.iter().cloned());
-    let path_prefix = path_prefix_entries
-        .iter()
-        .map(|path| child_path_string(path))
-        .collect::<Vec<_>>()
-        .join(";");
-    if !path_prefix.is_empty() {
-        writeln!(
-            runner,
-            "$env:PATH = {} + ';' + $env:PATH",
-            powershell_quote(&path_prefix)
-        )?;
-    }
-    let mut command_line = powershell_quote(&child_path_string(&manifest.python_executable));
-    for arg in [
-        "main.py",
-        "--listen",
-        options.host.as_str(),
-        "--port",
-        &options.port.to_string(),
-    ] {
-        write!(command_line, " {}", powershell_quote(arg))?;
-    }
-    writeln!(
-        runner,
-        "& {} *>> {}",
-        command_line,
-        powershell_quote(&child_path_string(log_path))
-    )?;
-    fs::write(&runner_path, runner)
-        .with_context(|| format!("failed to write {}", runner_path.display()))?;
-
-    let launcher = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',{}) -WindowStyle Hidden -PassThru\nSet-Content -LiteralPath {} -Value $p.Id -Encoding ASCII\n",
-        powershell_quote(&child_path_string(&runner_path)),
-        powershell_quote(&child_path_string(&pid_path))
-    );
-    fs::write(&launcher_path, launcher)
-        .with_context(|| format!("failed to write {}", launcher_path.display()))?;
-
-    let mut command = Command::new("powershell.exe");
-    command
-        .arg("-NoProfile")
-        .arg("-ExecutionPolicy")
-        .arg("Bypass")
-        .arg("-File")
-        .arg(&launcher_path);
-    let output = capture_configured_command(
-        command,
-        &format!("run ComfyUI launcher {}", launcher_path.display()),
-    )?;
-    let pid_text = fs::read_to_string(&pid_path).unwrap_or_default();
-    let _ = fs::remove_file(&pid_path);
-    if !output.status.success() && pid_text.trim().is_empty() {
-        bail!(
-            "failed to launch ComfyUI in the background: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let pid = pid_text
-        .split_whitespace()
-        .next()
-        .context("PowerShell launcher did not return a process id")?
-        .parse::<u32>()
-        .context("PowerShell launcher returned an invalid process id")?;
-    Ok(pid)
-}
-
-fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+/// The `rocm comfyui install` line both pieces of advice above tell the user
+/// to run. The key is quoted like every other value in a line the CLI offers
+/// to be copied (see [`crate::shell_quote`]), so the line names exactly the
+/// argv that finishes the install.
+fn finishing_install_command(runtime_key: &str) -> String {
+    format!(
+        "rocm comfyui install --runtime-id {}",
+        crate::shell_quote::shell_quote(runtime_key)
+    )
 }
 
 fn app_root(paths: &AppPaths) -> PathBuf {
@@ -693,6 +774,12 @@ fn install_log_path_from_app_root(app_root: &Path) -> PathBuf {
 }
 
 fn start_log_path_for_manifest(manifest: &ComfyUiManifest) -> PathBuf {
+    start_logs_folder_for_manifest(manifest).join(format!("start-{}.log", unix_time_millis()))
+}
+
+/// Where `start` and `install` write their logs for this install: beside its
+/// `source` folder, which is under the runtime it was installed into.
+fn start_logs_folder_for_manifest(manifest: &ComfyUiManifest) -> PathBuf {
     manifest
         .source_path
         .parent()
@@ -701,24 +788,35 @@ fn start_log_path_for_manifest(manifest: &ComfyUiManifest) -> PathBuf {
             Path::to_path_buf,
         )
         .join("logs")
-        .join(format!("start-{}.log", unix_time_millis()))
 }
 
 fn recent_log_paths(paths: &AppPaths) -> Result<Vec<PathBuf>> {
     let mut paths_seen = Vec::<PathBuf>::new();
+    let mut logs_folders = vec![app_root(paths).join("logs")];
     if let Some(manifest) = load_manifest(paths)? {
+        let start_logs = start_logs_folder_for_manifest(&manifest);
+        if !logs_folders.contains(&start_logs) {
+            logs_folders.push(start_logs);
+        }
         push_log_path(&mut paths_seen, manifest.log_path);
     }
-    if let Some(state) = load_state(paths)? {
+    // A record that cannot be parsed names no log; the start logs are still
+    // found by scanning the `logs` folder beside the install's `source`
+    // folder under the runtime, where `start` and `install` write. The
+    // `apps/comfyui/logs` folder under the data dir is scanned too. One that
+    // cannot be read at all (a directory at its path, say) is an error, as it
+    // is for `status` and `stop`.
+    if let SavedRunState::Saved(state) = read_saved_state(paths)? {
         push_log_path(&mut paths_seen, state.log_path);
     }
-    let logs_root = app_root(paths).join("logs");
-    if logs_root.is_dir() {
-        for entry in fs::read_dir(&logs_root)
-            .with_context(|| format!("failed to read {}", logs_root.display()))?
-        {
-            let path = entry?.path();
-            push_log_path(&mut paths_seen, path);
+    for logs_root in &logs_folders {
+        if logs_root.is_dir() {
+            for entry in fs::read_dir(logs_root)
+                .with_context(|| format!("failed to read {}", logs_root.display()))?
+            {
+                let path = entry?.path();
+                push_log_path(&mut paths_seen, path);
+            }
         }
     }
     paths_seen.retain(|path| path.is_file());
@@ -755,204 +853,17 @@ fn comfyui_log_title(path: &Path) -> &'static str {
     }
 }
 
-fn read_tail_lines(path: &Path, limit: usize) -> Result<Vec<String>> {
-    let bytes = fs::read(path)?;
-    let text = strip_ansi_sequences(&decode_log_bytes(&bytes));
-    let mut lines = text
-        .lines()
-        .rev()
-        .take(limit)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    lines.reverse();
-    Ok(lines)
-}
-
-fn decode_log_bytes(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xff, 0xfe]) || looks_like_utf16_le(bytes) {
-        let start = if bytes.starts_with(&[0xff, 0xfe]) {
-            2
-        } else {
-            0
-        };
-        let units = bytes[start..]
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect::<Vec<_>>();
-        return String::from_utf16_lossy(&units);
-    }
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-fn looks_like_utf16_le(bytes: &[u8]) -> bool {
-    if bytes.len() < 8 {
-        return false;
-    }
-    let sample_len = bytes.len().min(512);
-    let zero_odd_bytes = bytes[..sample_len]
-        .iter()
-        .enumerate()
-        .filter(|(index, byte)| index % 2 == 1 && **byte == 0)
-        .count();
-    zero_odd_bytes * 4 >= sample_len
-}
-
-fn strip_ansi_sequences(text: &str) -> String {
-    let mut cleaned = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            cleaned.push(ch);
-            continue;
-        }
-        if chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-        }
-    }
-    cleaned
-}
-
-fn evaluate_running_state(state: &ComfyUiState) -> ComfyUiRunReport {
-    let process_running = process_is_running(state.pid);
-    let endpoint_reachable = endpoint_is_reachable(&state.host, state.port);
-    let state = if endpoint_reachable {
-        ComfyUiRunState::Running
-    } else if process_running {
-        ComfyUiRunState::Starting
-    } else {
-        ComfyUiRunState::Stopped
-    };
-    ComfyUiRunReport {
-        state,
-        process_running,
-        endpoint_reachable,
-    }
-}
-
-fn wait_for_running_state(state: &ComfyUiState, timeout: Duration) -> ComfyUiRunReport {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut last_report = evaluate_running_state(state);
-    while std::time::Instant::now() < deadline {
-        if last_report.state == ComfyUiRunState::Running {
-            return last_report;
-        }
-        thread::sleep(Duration::from_millis(500));
-        last_report = evaluate_running_state(state);
-    }
-    last_report
-}
-
-const fn comfyui_run_state_cli_label(state: ComfyUiRunState) -> &'static str {
-    match state {
-        ComfyUiRunState::Running => "running",
-        ComfyUiRunState::Starting => "starting",
-        ComfyUiRunState::Stopped => "stopped",
-    }
-}
-
-fn endpoint_is_reachable(host: &str, port: u16) -> bool {
-    let Ok(addresses) = (host, port).to_socket_addrs() else {
-        return false;
-    };
-    addresses
-        .into_iter()
-        .any(|address| TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok())
-}
-
-fn process_is_running(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    if runtime_is_windows() {
-        return windows_process_is_running(pid);
-    }
-    if runtime_is_linux() {
-        return unix_process_is_running(pid);
-    }
-    true
-}
-
-fn windows_process_is_running(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    let mut command = Command::new("tasklist");
-    command.args(["/FI", &filter, "/FO", "CSV", "/NH"]);
-    let Ok(output) = capture_configured_command(command, "check ComfyUI process") else {
-        return false;
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.contains(&format!("\"{pid}\"")) {
-        return true;
-    }
-    if !output.status.success() {
-        return false;
-    }
-    false
-}
-
-fn unix_process_is_running(pid: u32) -> bool {
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-fn wait_until_stopped(pid: u32) {
-    for _ in 0..20 {
-        if !process_is_running(pid) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn terminate_process_tree(pid: u32) -> Result<()> {
-    if !process_is_running(pid) {
-        return Ok(());
-    }
-    if runtime_is_windows() {
-        return terminate_windows_process_tree(pid);
-    }
-    if runtime_is_linux() {
-        return terminate_unix_process(pid);
-    }
-    Ok(())
-}
-
-fn terminate_windows_process_tree(pid: u32) -> Result<()> {
-    let status = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("failed to run taskkill for ComfyUI")?;
-    if !status.success() && process_is_running(pid) {
-        bail!("failed to stop ComfyUI process {pid}");
-    }
-    Ok(())
-}
-
-fn terminate_unix_process(pid: u32) -> Result<()> {
-    let status = Command::new("kill")
-        .arg(pid.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("failed to run kill for ComfyUI")?;
-    if !status.success() && process_is_running(pid) {
-        bail!("failed to stop ComfyUI process {pid}");
-    }
-    Ok(())
+/// The last `limit` lines of a saved log, read through the shared bounded tail
+/// routine. A ComfyUI log may have been redirected by a Windows shell as
+/// UTF-16 and carries the colour codes of the Python process, so it is
+/// decoded the console way: UTF-16 detected, ANSI sequences stripped.
+fn read_log_tail(path: &Path, limit: usize) -> Result<rocm_core::LogTail> {
+    rocm_core::tail_log_decoded(
+        path,
+        limit,
+        rocm_core::LOG_VIEW_MAX_TAIL_READ,
+        rocm_core::LogDecode::CONSOLE,
+    )
 }
 
 fn load_manifest(paths: &AppPaths) -> Result<Option<ComfyUiManifest>> {
@@ -966,538 +877,143 @@ fn load_manifest(paths: &AppPaths) -> Result<Option<ComfyUiManifest>> {
         .with_context(|| format!("failed to parse {}", path.display()))
 }
 
+/// Reuse whatever URL the manifest already on disk recorded, rather than the
+/// current `comfyui_source_archive_url()` — that folder was produced by
+/// *some* prior install, which may have run under a different
+/// source-archive override than this one. Falls back to the current URL if
+/// there's no prior manifest that can be read (e.g. it was deleted out from
+/// under an otherwise-intact source folder, or is unreadable/unparseable) —
+/// this path must not abort on a broken manifest, since it's otherwise the
+/// one command that recovers from one.
+fn reused_source_url(paths: &AppPaths) -> String {
+    load_manifest(paths)
+        .ok()
+        .flatten()
+        .map_or_else(comfyui_source_archive_url, |manifest| manifest.source_url)
+}
+
 fn save_manifest(paths: &AppPaths, manifest: &ComfyUiManifest) -> Result<()> {
     let path = manifest_path(paths);
-    fs::create_dir_all(
-        path.parent()
-            .context("ComfyUI manifest path has no parent directory")?,
-    )?;
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(manifest).context("failed to serialize ComfyUI manifest")?,
+    let bytes =
+        serde_json::to_vec_pretty(manifest).context("failed to serialize ComfyUI manifest")?;
+    rocm_core::atomic_write::write_file_atomically(&path, &bytes)
+        .with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// What rocm-cli's saved record of the ComfyUI it started holds. `start`
+/// writes it; `stop` removes a record it can parse and moves one it cannot
+/// aside (see [`unreadable_state_aside_path`]). Every reader goes through
+/// [`read_saved_state`], so an unreadable record reads the same everywhere.
+#[derive(Debug)]
+enum SavedRunState {
+    /// No record: rocm-cli has not started a ComfyUI, or `stop` cleared it.
+    Absent,
+    Saved(ComfyUiState),
+    /// A record is there but cannot be parsed, so which process rocm-cli
+    /// started is unknown.
+    Unreadable(UnreadableRunState),
+}
+
+#[derive(Debug)]
+struct UnreadableRunState {
+    path: PathBuf,
+    cause: String,
+}
+
+impl UnreadableRunState {
+    /// The one wording of an unreadable record: `status`, the chat's status
+    /// answer, `stop` and a reinstall's warning all print this.
+    fn note(&self) -> String {
+        format!(
+            "rocm-cli's record of the ComfyUI it started cannot be parsed ({}: {}), so whether \
+             that ComfyUI is running is unknown",
+            self.path.display(),
+            self.cause
+        )
+    }
+}
+
+/// What a check of the default address found, worded once for `status`, the
+/// chat's status answer and `stop`.
+fn something_answers_note(url: &str) -> String {
+    format!(
+        "something answers at {url}, the only address rocm-cli checked; it cannot tell whether \
+         that is the ComfyUI it started"
     )
-    .with_context(|| format!("failed to write {}", path.display()))
 }
 
-fn load_state(paths: &AppPaths) -> Result<Option<ComfyUiState>> {
-    let path = state_path(paths);
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let bytes = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .with_context(|| format!("failed to parse {}", path.display()))
-}
-
-fn save_state(paths: &AppPaths, state: &ComfyUiState) -> Result<()> {
-    let path = state_path(paths);
-    fs::create_dir_all(
-        path.parent()
-            .context("ComfyUI state path has no parent directory")?,
-    )?;
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(state).context("failed to serialize ComfyUI state")?,
-    )
-    .with_context(|| format!("failed to write {}", path.display()))
-}
-
-fn select_runtime(
-    paths: &AppPaths,
-    config: &RocmCliConfig,
-    selector: Option<&str>,
-) -> Result<SelectedRuntime> {
-    let manifests = therock::load_runtime_manifests(paths)?;
-    if manifests.is_empty() {
-        bail!("Install ROCm first from Set Up ROCm, then install ComfyUI.");
-    }
-    let manifest = match selector.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(selector) => select_runtime_by_selector(&manifests, selector)?.clone(),
-        None => select_default_runtime(config, &manifests)?.clone(),
-    };
-    if runtime_usability_status(&manifest) != "ready" {
-        bail!(
-            "The selected ROCm install is not ready: {}",
-            runtime_usability_status(&manifest)
-        );
-    }
-    if manifest.format != "wheel" {
-        bail!("ComfyUI installs require a rocm-cli managed Python ROCm install.");
-    }
-    let python = manifest
-        .python_executable
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .with_context(|| {
-            "The selected ROCm install does not have a Python executable. Choose another ROCm install from /runtimes."
-                .to_string()
-        })?;
-    Ok(SelectedRuntime { manifest, python })
-}
-
-fn select_default_runtime<'a>(
-    config: &RocmCliConfig,
-    manifests: &'a [therock::InstalledRuntimeManifest],
-) -> Result<&'a therock::InstalledRuntimeManifest> {
-    if let Some(active_key) = config.active_runtime_key.as_deref() {
-        return select_runtime_by_selector(manifests, active_key);
-    }
-    let Some(default_runtime_id) = config.default_runtime_id.as_deref() else {
-        return select_single_ready_runtime(manifests);
-    };
-    let matches = manifests
-        .iter()
-        .filter(|manifest| manifest.runtime_id.eq_ignore_ascii_case(default_runtime_id))
-        .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [manifest] => Ok(*manifest),
-        [] => {
-            bail!("The configured default ROCm install was not found. Choose one from /runtimes.")
-        }
-        _ => bail!("More than one ROCm install matches the default. Choose one from /runtimes."),
-    }
-}
-
-fn select_single_ready_runtime(
-    manifests: &[therock::InstalledRuntimeManifest],
-) -> Result<&therock::InstalledRuntimeManifest> {
-    let ready = manifests
-        .iter()
-        .filter(|manifest| runtime_usability_status(manifest) == "ready")
-        .collect::<Vec<_>>();
-    match ready.as_slice() {
-        [manifest] => Ok(*manifest),
-        [] => bail!("Choose a ROCm install from /runtimes before installing ComfyUI."),
-        _ => bail!("More than one ROCm install is ready. Choose one from /runtimes."),
-    }
-}
-
-fn select_runtime_by_selector<'a>(
-    manifests: &'a [therock::InstalledRuntimeManifest],
-    selector: &str,
-) -> Result<&'a therock::InstalledRuntimeManifest> {
-    if let Some(manifest) = manifests
-        .iter()
-        .find(|manifest| manifest.runtime_key.eq_ignore_ascii_case(selector))
-    {
-        return Ok(manifest);
-    }
-    let matches = manifests
-        .iter()
-        .filter(|manifest| manifest.runtime_id.eq_ignore_ascii_case(selector))
-        .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [manifest] => Ok(*manifest),
-        [] => bail!("ROCm install not found: {selector}"),
-        _ => bail!(
-            "More than one ROCm install matches `{selector}`. Choose the exact runtime key from /runtimes."
+/// What `status` and the chat's status answer advise over an unreadable
+/// record, given what answers on the default address; `stop` refuses with the
+/// second form. `process`'s `stop_sets_an_unreadable_record_aside_and_stops_no_process`
+/// and `stop_over_an_unreadable_record_keeps_it_while_something_answers` prove
+/// both.
+fn unreadable_next_step(record: &Path, answering: Option<&str>) -> String {
+    match answering {
+        None => "run `rocm comfyui stop`, which moves the unreadable record aside and stops no \
+                 process"
+            .to_owned(),
+        Some(url) => format!(
+            "stop what answers at {url} yourself, then run `rocm comfyui stop` again; if what \
+             answers there is not the ComfyUI rocm-cli started, move {} aside yourself instead",
+            record.display()
         ),
     }
 }
 
-fn runtime_environment_for_manifest(
-    paths: &AppPaths,
-    manifest: &ComfyUiManifest,
-) -> Result<ComfyUiRuntimeEnvironment> {
-    let runtimes = therock::load_runtime_manifests(paths)?;
-    if let Some(runtime) = runtimes.iter().find(|runtime| {
-        runtime
-            .runtime_key
-            .eq_ignore_ascii_case(&manifest.runtime_key)
-            || runtime
-                .runtime_id
-                .eq_ignore_ascii_case(&manifest.runtime_id)
-    }) {
-        return Ok(runtime_environment_from_runtime(
-            runtime,
-            &manifest.python_executable,
-        ));
-    }
-
-    let mut env = ComfyUiRuntimeEnvironment {
-        venv_root: infer_python_env_root(&manifest.python_executable),
-        rocm_root: Some(manifest.runtime_root.clone()),
-        path_entries: Vec::new(),
-        library_entries: Vec::new(),
-    };
-    if let Some(bin_dir) = manifest.python_executable.parent() {
-        push_existing_path(&mut env.path_entries, bin_dir.to_path_buf());
-    }
-    collect_rocm_runtime_paths(&manifest.runtime_root, &mut env);
-    Ok(env)
+/// Where `stop` moves an unreadable record, replacing one moved there before.
+fn unreadable_state_aside_path(paths: &AppPaths) -> PathBuf {
+    state_path(paths).with_file_name("running.json.unreadable")
 }
 
-fn runtime_environment_from_runtime(
-    manifest: &therock::InstalledRuntimeManifest,
-    python: &Path,
-) -> ComfyUiRuntimeEnvironment {
-    let mut env = ComfyUiRuntimeEnvironment {
-        venv_root: infer_python_env_root(python),
-        rocm_root: manifest
-            .rocm_sdk
-            .as_ref()
-            .and_then(|sdk| sdk.root_path.clone())
-            .or_else(|| Some(manifest.install_root.clone())),
-        path_entries: Vec::new(),
-        library_entries: Vec::new(),
-    };
-    if let Some(bin_dir) = python.parent() {
-        push_existing_path(&mut env.path_entries, bin_dir.to_path_buf());
-    }
-    if let Some(sdk) = manifest.rocm_sdk.as_ref() {
-        if let Some(bin_path) = sdk.bin_path.as_ref() {
-            push_existing_path(&mut env.path_entries, bin_path.clone());
-        }
-        for bin_path in &sdk.bin_paths {
-            push_existing_path(&mut env.path_entries, bin_path.clone());
-        }
-        for library_path in &sdk.library_paths {
-            push_existing_path(&mut env.library_entries, library_path.clone());
-        }
-        if let Some(root_path) = sdk.root_path.as_ref() {
-            collect_rocm_runtime_paths(root_path, &mut env);
-        }
-        for root_path in &sdk.runtime_roots {
-            collect_rocm_runtime_paths(root_path, &mut env);
-        }
-    }
-    collect_rocm_runtime_paths(&manifest.install_root, &mut env);
-    if runtime_is_linux() {
-        push_existing_path(&mut env.library_entries, PathBuf::from("/usr/lib/wsl/lib"));
-    }
-    env
-}
-
-fn collect_rocm_runtime_paths(root: &Path, env: &mut ComfyUiRuntimeEnvironment) {
-    for path in [
-        root.join("bin"),
-        root.join("lib"),
-        root.join("lib64"),
-        root.join("lib").join("rocm_sysdeps").join("lib"),
-    ] {
-        if !path.is_dir() {
-            continue;
-        }
-        if path.file_name().and_then(|value| value.to_str()) == Some("bin") {
-            push_existing_path(&mut env.path_entries, path.clone());
-        }
-        push_existing_path(&mut env.library_entries, path);
-    }
-}
-
-fn infer_python_env_root(python: &Path) -> Option<PathBuf> {
-    let bin_dir = python.parent()?;
-    let name = bin_dir.file_name()?.to_string_lossy().to_ascii_lowercase();
-    if matches!(name.as_str(), "scripts" | "bin") {
-        return bin_dir.parent().map(Path::to_path_buf);
-    }
-    None
-}
-
-fn apply_runtime_environment(command: &mut Command, env: &ComfyUiRuntimeEnvironment) -> Result<()> {
-    for (key, value) in runtime_environment_assignments(env)? {
-        command.env(key, value);
-    }
-    Ok(())
-}
-
-fn runtime_environment_assignments(
-    env: &ComfyUiRuntimeEnvironment,
-) -> Result<Vec<(&'static str, OsString)>> {
-    let mut values = Vec::new();
-    if let Some(venv_root) = env.venv_root.as_ref() {
-        values.push(("VIRTUAL_ENV", venv_root.as_os_str().to_owned()));
-    }
-    if let Some(rocm_root) = env.rocm_root.as_ref() {
-        values.push(("ROCM_PATH", rocm_root.as_os_str().to_owned()));
-    }
-    let mut path_entries = env.path_entries.clone();
-    if runtime_is_windows() {
-        path_entries.extend(env.library_entries.iter().cloned());
-    }
-    if let Some(path) = prepend_env_paths(&path_entries, std::env::var_os("PATH"))? {
-        values.push(("PATH", path));
-    }
-    if runtime_is_linux()
-        && let Some(ld_library_path) =
-            prepend_env_paths(&env.library_entries, std::env::var_os("LD_LIBRARY_PATH"))?
-    {
-        values.push(("LD_LIBRARY_PATH", ld_library_path));
-    }
-    Ok(values)
-}
-
-fn prepend_env_paths(entries: &[PathBuf], current: Option<OsString>) -> Result<Option<OsString>> {
-    let mut parts = Vec::new();
-    for entry in entries {
-        push_existing_path(&mut parts, entry.clone());
-    }
-    if let Some(current) = current
-        && !current.is_empty()
-    {
-        for entry in split_runtime_paths(&current) {
-            push_existing_path(&mut parts, entry);
-        }
-    }
-    if parts.is_empty() {
-        Ok(None)
-    } else {
-        join_runtime_paths(parts)
-    }
-}
-
-fn split_runtime_paths(paths: &OsString) -> Vec<PathBuf> {
-    runtime_path_list_split(paths)
-}
-
-fn join_runtime_paths(paths: Vec<PathBuf>) -> Result<Option<OsString>> {
-    runtime_path_list_join(paths).map(Some)
-}
-
-fn push_existing_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if !path.is_dir() {
-        return;
-    }
-    if !paths.iter().any(|seen| same_path_text(seen, &path)) {
-        paths.push(path);
-    }
-}
-
-fn same_path_text(left: &Path, right: &Path) -> bool {
-    runtime_paths_equivalent(left, right)
-}
-
-fn download_and_extract_source(
-    app_root: &Path,
-    source_path: &Path,
-    log: &mut fs::File,
-) -> Result<()> {
-    let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
-    fs::create_dir_all(
-        archive_path
-            .parent()
-            .context("ComfyUI archive path has no parent directory")?,
-    )?;
-    if archive_path.is_file() {
-        writeln!(
-            log,
-            "Using downloaded source archive {}.",
-            archive_path.display()
-        )?;
-    } else {
-        writeln!(log, "Downloading {COMFYUI_SOURCE_ARCHIVE_URL}.")?;
-        download_file(COMFYUI_SOURCE_ARCHIVE_URL, &archive_path)?;
-    }
-    let extract_root = app_root
-        .join("extract")
-        .join(format!("source-{}", unix_time_millis()));
-    fs::create_dir_all(&extract_root)
-        .with_context(|| format!("failed to create {}", extract_root.display()))?;
-    let archive = fs::File::open(&archive_path)
-        .with_context(|| format!("failed to open {}", archive_path.display()))?;
-    let decoder = GzDecoder::new(archive);
-    let mut tar = tar::Archive::new(decoder);
-    tar.unpack(&extract_root)
-        .with_context(|| format!("failed to extract {}", archive_path.display()))?;
-    let extracted = first_child_dir(&extract_root)?;
-    if source_path.exists() {
-        fs::remove_dir_all(source_path)
-            .with_context(|| format!("failed to remove {}", source_path.display()))?;
-    }
-    fs::create_dir_all(
-        source_path
-            .parent()
-            .context("ComfyUI source path has no parent directory")?,
-    )?;
-    fs::rename(&extracted, source_path).or_else(|_| {
-        copy_dir_all(&extracted, source_path)?;
-        fs::remove_dir_all(&extracted)?;
-        Ok::<(), anyhow::Error>(())
-    })?;
-    fs::remove_dir_all(&extract_root).ok();
-    writeln!(log, "Installed source at {}.", source_path.display())?;
-    Ok(())
-}
-
-fn first_child_dir(root: &Path) -> Result<PathBuf> {
-    for entry in fs::read_dir(root).with_context(|| format!("failed to read {}", root.display()))? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            return Ok(path);
-        }
-    }
-    bail!("ComfyUI source archive did not contain a directory")
-}
-
-fn copy_dir_all(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to).with_context(|| format!("failed to create {}", to.display()))?;
-    for entry in fs::read_dir(from).with_context(|| format!("failed to read {}", from.display()))? {
-        let entry = entry?;
-        let path = entry.path();
-        let target = to.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_all(&path, &target)?;
+/// Reads the record. Only a record that cannot be parsed (an empty or cut-off
+/// file, say) is [`SavedRunState::Unreadable`]; a read that fails for another
+/// reason (permission denied, a sharing violation) is an error, because the
+/// record may be intact.
+///
+/// There is no existence check first: a missing record is the read's own
+/// `NotFound`, so a directory at the path, a dangling link or a `state`
+/// folder that cannot be listed are errors rather than "no record".
+fn read_saved_state(paths: &AppPaths) -> Result<SavedRunState> {
+    let path = state_path(paths);
+    let read = fs::read(&path).map_err(|error| {
+        // A link whose target is gone reads as `NotFound`, but a record was
+        // put there; it is not "no record".
+        if error.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(&path).is_ok() {
+            io::Error::other(format!("{error} (it is a link whose target is missing)"))
         } else {
-            fs::copy(&path, &target).with_context(|| {
-                format!("failed to copy {} to {}", path.display(), target.display())
-            })?;
+            error
         }
-    }
-    Ok(())
+    });
+    classify_saved_state(path, read)
 }
 
-fn download_file(url: &str, destination: &Path) -> Result<()> {
-    download_file_to_path(url, destination, Duration::from_mins(2))
-}
-
-fn filtered_requirement_specs(requirements_path: &Path) -> Result<Vec<String>> {
-    let text = fs::read_to_string(requirements_path)
-        .with_context(|| format!("failed to read {}", requirements_path.display()))?;
-    let mut output = Vec::new();
-    for token in requirement_tokens(&text) {
-        if requirement_package_name(&token)
-            .is_some_and(|name| matches!(name.as_str(), "torch" | "torchvision" | "torchaudio"))
-        {
-            continue;
+fn classify_saved_state(path: PathBuf, read: io::Result<Vec<u8>>) -> Result<SavedRunState> {
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(SavedRunState::Absent);
         }
-        output.push(token);
-    }
-    Ok(output)
-}
-
-fn requirement_tokens(text: &str) -> Vec<String> {
-    text.lines()
-        .flat_map(|line| {
-            line.split('#')
-                .next()
-                .unwrap_or_default()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|token| !token.trim().is_empty())
-        .collect()
-}
-
-fn requirement_package_name(spec: &str) -> Option<String> {
-    let trimmed = spec.trim();
-    if trimmed.starts_with('-') || trimmed.contains("://") {
-        return None;
-    }
-    let end = trimmed
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.'))
-        .unwrap_or(trimmed.len());
-    (end > 0).then(|| trimmed[..end].replace('_', "-").to_ascii_lowercase())
-}
-
-fn uv_install_args(venv_python: &Path, packages: &[String]) -> Vec<String> {
-    let mut args = uv_pip_install_base(venv_python);
-    args.push("--upgrade".to_owned());
-    args.extend(packages.iter().cloned());
-    args
-}
-
-fn run_uv_logged_command(
-    paths: &AppPaths,
-    uv: &Path,
-    args: Vec<String>,
-    runtime_env: Option<&ComfyUiRuntimeEnvironment>,
-    log: &mut fs::File,
-    context_text: &str,
-) -> Result<()> {
-    writeln!(
-        log,
-        "command: {} {}",
-        uv.display(),
-        args.iter()
-            .map(|arg| quote_log_arg(arg))
-            .collect::<Vec<_>>()
-            .join(" ")
-    )?;
-    let mut command = Command::new(uv);
-    command
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (key, value) in uv_command_env(paths) {
-        command.env(key, value);
-    }
-    if let Some(runtime_env) = runtime_env {
-        apply_runtime_environment(&mut command, runtime_env)?;
-    }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("{context_text}: failed to run {}", uv.display()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("child stdout was not captured")?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("child stderr was not captured")?;
-    let stdout_log = log
-        .try_clone()
-        .context("failed to clone ComfyUI install log for stdout")?;
-    let stderr_log = log
-        .try_clone()
-        .context("failed to clone ComfyUI install log for stderr")?;
-    let stdout_thread =
-        thread::spawn(move || stream_logged_output(stdout, stdout_log, OutputTarget::Stdout));
-    let stderr_thread =
-        thread::spawn(move || stream_logged_output(stderr, stderr_log, OutputTarget::Stderr));
-    let status = child
-        .wait()
-        .with_context(|| format!("{context_text}: failed waiting for {}", uv.display()))?;
-    stdout_thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("{context_text}: stdout reader failed"))?
-        .context("failed to stream command stdout")?;
-    stderr_thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("{context_text}: stderr reader failed"))?
-        .context("failed to stream command stderr")?;
-    if status.success() {
-        return Ok(());
-    }
-    bail!("{context_text}: uv exited with {status}");
-}
-
-enum OutputTarget {
-    Stdout,
-    Stderr,
-}
-
-fn stream_logged_output<R: Read>(
-    mut reader: R,
-    mut log: fs::File,
-    target: OutputTarget,
-) -> io::Result<()> {
-    let mut buffer = [0_u8; 8192];
-    loop {
-        let len = reader.read(&mut buffer)?;
-        if len == 0 {
-            break;
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
         }
-        log.write_all(&buffer[..len])?;
-        match target {
-            OutputTarget::Stdout => {
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(&buffer[..len])?;
-                stdout.flush()?;
-            }
-            OutputTarget::Stderr => {
-                let mut stderr = io::stderr().lock();
-                stderr.write_all(&buffer[..len])?;
-                stderr.flush()?;
-            }
-        }
-    }
-    Ok(())
+    };
+    Ok(match serde_json::from_slice(&bytes) {
+        Ok(state) => SavedRunState::Saved(state),
+        Err(error) => SavedRunState::Unreadable(UnreadableRunState {
+            path,
+            cause: error.to_string(),
+        }),
+    })
+}
+
+/// Writes the record through a temporary file renamed over it, so a write
+/// that is cut short leaves the previous record or none, never a truncated
+/// one.
+fn save_state(paths: &AppPaths, state: &ComfyUiState) -> Result<()> {
+    let path = state_path(paths);
+    let bytes = serde_json::to_vec_pretty(state).context("failed to serialize ComfyUI state")?;
+    rocm_core::atomic_write::write_file_atomically(&path, &bytes)
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn probe_comfyui(
@@ -1623,6 +1139,10 @@ fn create_temp_dir_under(root: &Path, label: &str) -> Result<PathBuf> {
     bail!("failed to allocate a temporary command capture directory")
 }
 
+/// Quotes `value` for log text only, using Rust's own `{value:?}`
+/// Debug-format escaping; the real args passed to `Command::args` alongside
+/// this are unquoted. Deliberately kept separate from `rocm_core::quoting`
+/// (ROCMAI-727); see that module's doc comment for why.
 fn quote_log_arg(value: &str) -> String {
     if value
         .chars()
@@ -1642,76 +1162,24 @@ fn child_path_string(path: &Path) -> String {
     }
 }
 
-fn open_browser(url: &str) -> Result<()> {
-    let status = if runtime_is_windows() {
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-    } else if cfg!(target_os = "macos") && !runtime_is_linux() {
-        Command::new("open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-    } else {
-        Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-    }
-    .context("failed to open browser")?;
-    if status.success() {
-        Ok(())
-    } else {
-        bail!("browser opener exited with status {status}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::process::ensure_source_is_startable;
     use super::*;
+    #[cfg(unix)]
+    use crate::chat;
     use rocm_core::{runtime_python_executable_in_env, runtime_rocm_library_filename};
     use std::net::TcpListener;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn unused_local_port() -> Result<u16> {
+    pub(super) fn unused_local_port() -> Result<u16> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         Ok(listener.local_addr()?.port())
     }
 
     #[test]
-    fn requirements_filter_preserves_therock_torch_stack() {
-        let text = "torch torchvision>=1 torchaudio\nnumpy>=1.25\n# comment\naiohttp\n";
-        assert_eq!(
-            requirement_tokens(text),
-            vec![
-                "torch".to_owned(),
-                "torchvision>=1".to_owned(),
-                "torchaudio".to_owned(),
-                "numpy>=1.25".to_owned(),
-                "aiohttp".to_owned()
-            ]
-        );
-        let kept = requirement_tokens(text)
-            .into_iter()
-            .filter(|token| {
-                !requirement_package_name(token).is_some_and(|name| {
-                    matches!(name.as_str(), "torch" | "torchvision" | "torchaudio")
-                })
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(kept, vec!["numpy>=1.25".to_owned(), "aiohttp".to_owned()]);
-    }
-
-    #[test]
     fn status_without_install_is_plain() -> Result<()> {
-        let paths = test_paths("comfyui-status");
+        let (_root, paths) = test_paths("comfyui-status");
         let config = RocmCliConfig::default();
         let rendered = render_status(&paths, &config)?;
         assert!(rendered.contains("installed: no"));
@@ -1720,34 +1188,128 @@ mod tests {
     }
 
     #[test]
-    fn install_dry_run_uses_selected_runtime_folder() -> Result<()> {
-        let paths = test_paths("comfyui-selected-runtime-folder");
-        let runtime = ready_runtime_manifest(&paths, "selected-runtime")?;
+    fn status_labels_managed_rocm_as_runtime_not_install() -> Result<()> {
+        // `render_status` shares the ROCm noun with `select_runtime`'s errors.
+        // With a ComfyUI install and an active runtime present it must render
+        // "ROCm runtime:" and "Default ROCm runtime", never the stale
+        // "ROCm install" labels the rename left behind.
+        let (_root, paths) = test_paths("comfyui-status-runtime-label");
+        let runtime = ready_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         write_runtime_manifest(&paths, &runtime)?;
+        // Built from `runtime_app_root`, the same helper `install()` uses, rather
+        // than the test-only `source_path(&paths)` (which hangs off a different,
+        // data-dir-rooted `app_root`): this way the planted manifest's
+        // `source_path` is the layout a real install actually produces, so this
+        // test can show status's `folder:` line agrees with install's.
+        let managed_source_path = source_path_from_app_root(&runtime_app_root(&runtime));
+        save_manifest(
+            &paths,
+            &ComfyUiManifest {
+                app_id: APP_ID.to_owned(),
+                runtime_key: runtime.runtime_key.clone(),
+                runtime_id: runtime.runtime_id.clone(),
+                runtime_version: runtime.version.clone(),
+                runtime_root: runtime.install_root.clone(),
+                python_executable: paths.data_dir.join("runtimes").join("python.exe"),
+                source_url: comfyui_source_archive_url(),
+                source_path: managed_source_path.clone(),
+                requirements_path: managed_source_path.join("requirements.txt"),
+                pip_cache_dir: None,
+                log_path: app_root(&paths).join("logs").join("install-100.log"),
+                torch_version: Some("2.10.0".to_owned()),
+                torch_cuda_available: true,
+                installed_at_unix_ms: 100,
+            },
+        )?;
         let config = RocmCliConfig {
-            active_runtime_key: Some(runtime.runtime_key.clone()),
+            active_runtime_key: Some(runtime.runtime_key),
             ..Default::default()
         };
 
-        let rendered = install(
-            &paths,
-            &config,
-            ComfyUiInstallOptions {
-                runtime_id: None,
-                reinstall: false,
-                dry_run: true,
-            },
-        )?;
+        let rendered = render_status(&paths, &config)?;
 
-        let runtime_app = runtime_app_root(&runtime);
-        assert!(rendered.contains(&runtime_app.display().to_string()));
-        assert!(!rendered.contains(&app_root(&paths).display().to_string()));
+        assert!(
+            rendered.contains("ROCm runtime:"),
+            "status should label the managed ROCm as `ROCm runtime:`, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("Default ROCm runtime"),
+            "status should title the active default `Default ROCm runtime`, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("ROCm install"),
+            "status must not reintroduce the `ROCm install` label, got: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("  folder: {}\n", managed_source_path.display())),
+            "status `folder:` should report the ComfyUI source checkout, not the runtime root, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&format!("  folder: {}\n", runtime.install_root.display())),
+            "status `folder:` must not report the bare runtime root, got: {rendered}"
+        );
+        Ok(())
+    }
+
+    fn test_manifest_with_source_url(paths: &AppPaths, source_url: &str) -> ComfyUiManifest {
+        ComfyUiManifest {
+            app_id: APP_ID.to_owned(),
+            runtime_key: "test-runtime".to_owned(),
+            runtime_id: "test-runtime-id".to_owned(),
+            runtime_version: "1.0.0".to_owned(),
+            runtime_root: paths.data_dir.join("runtimes").join("test-runtime"),
+            python_executable: paths.data_dir.join("runtimes").join("python.exe"),
+            source_url: source_url.to_owned(),
+            source_path: source_path(paths),
+            requirements_path: source_path(paths).join("requirements.txt"),
+            pip_cache_dir: None,
+            log_path: app_root(paths).join("logs").join("install-100.log"),
+            torch_version: None,
+            torch_cuda_available: false,
+            installed_at_unix_ms: 100,
+        }
+    }
+
+    #[test]
+    fn reused_source_url_falls_back_to_current_url_when_no_manifest_on_disk() {
+        let (_root, paths) = test_paths("comfyui-reused-url-no-manifest");
+
+        let url = reused_source_url(&paths);
+
+        assert_eq!(url, comfyui_source_archive_url());
+    }
+
+    #[test]
+    fn reused_source_url_returns_recorded_url_from_valid_manifest() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-reused-url-valid-manifest");
+        let recorded_url = "https://example.invalid/prior-comfyui-source.tar.gz";
+        save_manifest(&paths, &test_manifest_with_source_url(&paths, recorded_url))?;
+
+        let url = reused_source_url(&paths);
+
+        assert_eq!(url, recorded_url);
+        Ok(())
+    }
+
+    #[test]
+    fn reused_source_url_falls_back_to_current_url_on_unparseable_manifest() -> Result<()> {
+        // Mutation-sensitive: fails the instant `reused_source_url` reverts
+        // from `.ok().flatten()` to propagating `load_manifest`'s error,
+        // which is the exact regression this PR shipped and then fixed.
+        let (_root, paths) = test_paths("comfyui-reused-url-corrupt-manifest");
+        let path = manifest_path(&paths);
+        fs::create_dir_all(path.parent().expect("manifest path has a parent"))?;
+        fs::write(&path, b"not valid json")?;
+
+        let url = reused_source_url(&paths);
+
+        assert_eq!(url, comfyui_source_archive_url());
         Ok(())
     }
 
     #[test]
     fn logs_render_inline_latest_output() -> Result<()> {
-        let paths = test_paths("comfyui-logs");
+        let (_root, paths) = test_paths("comfyui-logs");
         let logs = app_root(&paths).join("logs");
         fs::create_dir_all(&logs)?;
         let install_log = logs.join("install-100.log");
@@ -1763,7 +1325,7 @@ mod tests {
                 runtime_version: "7.13.0a20260511".to_owned(),
                 runtime_root: paths.data_dir.join("runtimes").join("runtime"),
                 python_executable: paths.data_dir.join("runtimes").join("python.exe"),
-                source_url: COMFYUI_SOURCE_ARCHIVE_URL.to_owned(),
+                source_url: comfyui_source_archive_url(),
                 source_path: source_path(&paths),
                 requirements_path: source_path(&paths).join("requirements.txt"),
                 pip_cache_dir: None,
@@ -1806,7 +1368,7 @@ mod tests {
 
     #[test]
     fn log_tail_decodes_utf16_and_strips_ansi() -> Result<()> {
-        let paths = test_paths("comfyui-log-cleanup");
+        let (_root, paths) = test_paths("comfyui-log-cleanup");
         let log = app_root(&paths).join("logs").join("start-utf16.log");
         fs::create_dir_all(log.parent().context("test log has no parent")?)?;
         let text = "\u{feff}\u{1b}[32m[INFO]\u{1b}[0m Device: AMD Radeon RX 9070 XT\n";
@@ -1822,44 +1384,225 @@ mod tests {
         Ok(())
     }
 
+    /// The lines of [`read_log_tail`], for the tests that compare lines.
+    fn read_tail_lines(path: &Path, limit: usize) -> Result<Vec<String>> {
+        Ok(read_log_tail(path, limit)?.lines)
+    }
+
+    /// A log holding `bytes`, in a root the caller holds while it reads it.
+    fn tail_fixture(name: &str, bytes: &[u8]) -> Result<(crate::test_support::TestRoot, PathBuf)> {
+        let (root, paths) = test_paths(name);
+        let dir = app_root(&paths).join("logs");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("start-fixture.log");
+        fs::write(&path, bytes)?;
+        Ok((root, path))
+    }
+
+    fn utf16_le(text: &str, bom: bool) -> Vec<u8> {
+        let mut bytes = if bom { vec![0xff, 0xfe] } else { Vec::new() };
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// 5 MiB: a marked first line, 5120 lines of 1 KiB, a marked last line.
+    fn large_log_with_head_marker() -> Vec<u8> {
+        let mut bytes = b"HEAD-MARKER\n".to_vec();
+        let filler = format!("{}\n", "x".repeat(1023));
+        for _ in 0..5120 {
+            bytes.extend_from_slice(filler.as_bytes());
+        }
+        bytes.extend_from_slice(b"TAIL-MARKER\n");
+        bytes
+    }
+
+    /// What `render_logs` prints for a lone saved log with these bytes, and
+    /// the log's size on disk, so a message is asserted with the state it
+    /// describes.
+    fn render_lone_log(name: &str, bytes: &[u8]) -> Result<(String, u64)> {
+        let (_root, paths) = test_paths(name);
+        let logs = app_root(&paths).join("logs");
+        fs::create_dir_all(&logs)?;
+        let log = logs.join("start-fixture.log");
+        fs::write(&log, bytes)?;
+        let size = fs::metadata(&log)?.len();
+        Ok((render_logs(&paths, 5)?, size))
+    }
+
     #[test]
-    fn running_state_requires_saved_process_and_reachable_port() -> Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        let state = ComfyUiState {
-            app_id: APP_ID.to_owned(),
-            url: format!("http://127.0.0.1:{port}"),
-            host: "127.0.0.1".to_owned(),
-            port,
-            pid: std::process::id(),
-            source_path: PathBuf::from("source"),
-            python_executable: PathBuf::from("python"),
-            log_path: PathBuf::from("start.log"),
-            started_at_unix_ms: 200,
-        };
+    fn logs_say_a_log_is_empty_only_when_it_is_and_name_the_bound_when_it_is_not() -> Result<()> {
+        let bound = rocm_core::LOG_VIEW_MAX_TAIL_READ;
+        assert_eq!(
+            bound,
+            4 * 1024 * 1024,
+            "the notice below names this many MiB"
+        );
+        let notice = "No output shown: the newest line is longer than the 4 MiB a log view reads.";
+        let over_the_bound = usize::try_from(bound)? + 1024;
 
-        let report = evaluate_running_state(&state);
+        // An empty file: the log really is empty, and says so.
+        let (rendered, size) = render_lone_log("comfyui-logs-empty", b"")?;
+        assert_eq!(size, 0);
+        assert!(rendered.contains("The saved log is empty."), "{rendered}");
+        assert!(!rendered.contains(notice), "{rendered}");
 
-        assert_eq!(report.state, ComfyUiRunState::Running);
-        assert!(report.process_running);
-        assert!(report.endpoint_reachable);
+        // One line longer than the bound, with and without a final newline,
+        // and as sixteen-bit text: the file has content, so it is not empty,
+        // and the notice names the bound.
+        let one_line = "x".repeat(over_the_bound).into_bytes();
+        let mut with_newline = one_line.clone();
+        with_newline.push(b'\n');
+        let wide = utf16_le(&"y".repeat(over_the_bound / 2 + 1), true);
+        for (name, bytes) in [
+            ("comfyui-logs-long-line", one_line),
+            ("comfyui-logs-long-line-newline", with_newline),
+            ("comfyui-logs-long-line-wide", wide),
+        ] {
+            let (rendered, size) = render_lone_log(name, &bytes)?;
+            assert!(size > bound, "{name}: the log is bigger than the bound");
+            assert!(rendered.contains(notice), "{name}: {rendered}");
+            assert!(!rendered.contains("is empty"), "{name}: {rendered}");
+            assert!(!rendered.contains("latest output:"), "{name}: {rendered}");
+        }
+
+        // A big log whose newest lines are short is shown, not described.
+        let (rendered, size) = render_lone_log("comfyui-logs-big", &large_log_with_head_marker())?;
+        assert!(size > bound);
+        assert!(rendered.contains("TAIL-MARKER"), "{rendered}");
+        assert!(!rendered.contains(notice), "{rendered}");
         Ok(())
     }
 
     #[test]
-    fn unmanaged_running_url_reports_reachable_loopback_endpoint() -> Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
+    fn read_tail_lines_a_large_file_is_read_through_a_bounded_window() -> Result<()> {
+        // A line far outside the tail window is not returned however large the
+        // limit: the log is not read whole.
+        let (_log_root, log) = tail_fixture("comfyui-tail-large", &large_log_with_head_marker())?;
 
-        let url = unmanaged_running_url("127.0.0.1", port);
+        let lines = read_tail_lines(&log, 10_000)?;
 
-        assert_eq!(url, Some(format!("http://127.0.0.1:{port}")));
+        assert!(!lines.iter().any(|line| line == "HEAD-MARKER"));
+        assert_eq!(lines.last().map(String::as_str), Some("TAIL-MARKER"));
+        assert!(lines.len() < 5122, "got {} lines", lines.len());
+        assert!(lines.len() > 3500, "the window holds about 4 MiB of lines");
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_a_large_sixteen_bit_log_is_read_through_a_bounded_window() -> Result<()> {
+        // The window of a UTF-16 log must start on a character boundary or
+        // every following character decodes as garbage.
+        let mut text = String::from("HEAD-MARKER\r\n");
+        let filler = format!("\u{1b}[33m{}\u{1b}[0m\r\n", "y".repeat(1000));
+        for _ in 0..3000 {
+            text.push_str(&filler);
+        }
+        text.push_str("TAIL-MARKER\r\n");
+        let (_log_root, log) = tail_fixture("comfyui-tail-large-utf16", &utf16_le(&text, true))?;
+        assert!(fs::metadata(&log)?.len() > 6_000_000);
+
+        let lines = read_tail_lines(&log, 10_000)?;
+
+        assert!(!lines.iter().any(|line| line == "HEAD-MARKER"));
+        assert_eq!(lines.last().map(String::as_str), Some("TAIL-MARKER"));
+        let whole = "y".repeat(1000);
+        for line in &lines[..lines.len() - 1] {
+            assert_eq!(line, &whole, "a partial leading fragment was kept");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_decodes_a_bomless_utf16_log_and_strips_ansi() -> Result<()> {
+        let text = "\u{1b}[32m[INFO]\u{1b}[0m one\r\n\u{1b}[1;31mtwo\u{1b}[0m\r\n";
+        let (_log_root, log) = tail_fixture("comfyui-tail-utf16-nobom", &utf16_le(text, false))?;
+
+        let lines = read_tail_lines(&log, 5)?;
+
+        assert_eq!(lines, vec!["[INFO] one", "two"]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_strips_ansi_from_an_eight_bit_log() -> Result<()> {
+        let (_log_root, log) =
+            tail_fixture("comfyui-tail-ansi-utf8", b"\x1b[32mgreen\x1b[0m done\n")?;
+
+        assert_eq!(read_tail_lines(&log, 5)?, vec!["green done"]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_decodes_invalid_eight_bit_text_lossily() -> Result<()> {
+        let (_log_root, log) = tail_fixture("comfyui-tail-invalid", b"ok\nbad\xffbyte\nlast\n")?;
+
+        assert_eq!(
+            read_tail_lines(&log, 5)?,
+            vec!["ok", "bad\u{FFFD}byte", "last"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_missing_file_is_a_not_found_error_naming_the_path() {
+        let (_root, paths) = test_paths("comfyui-tail-missing");
+        let missing = app_root(&paths).join("logs").join("absent.log");
+
+        let error = read_tail_lines(&missing, 5).expect_err("a missing log must not read");
+
+        assert_eq!(
+            error.to_string(),
+            format!("failed to open {}", missing.display())
+        );
+        let io_error = error
+            .downcast_ref::<io::Error>()
+            .expect("the io error is kept as the cause");
+        assert_eq!(io_error.kind(), io::ErrorKind::NotFound);
+        // A limit of 0 returns before the file is looked at.
+        assert!(
+            read_tail_lines(&missing, 0)
+                .expect("limit 0 never opens the file")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn read_tail_lines_limit_zero_returns_nothing_for_an_existing_log() -> Result<()> {
+        let (_log_root, log) = tail_fixture("comfyui-tail-zero", b"a\nb\n")?;
+
+        assert!(read_tail_lines(&log, 0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_returns_every_line_when_fewer_than_the_limit() -> Result<()> {
+        let (_log_root, log) = tail_fixture("comfyui-tail-few", b"a\nb\n")?;
+
+        assert_eq!(read_tail_lines(&log, 50)?, vec!["a", "b"]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_keeps_a_final_line_without_a_trailing_newline() -> Result<()> {
+        let (_log_root, log) = tail_fixture("comfyui-tail-no-newline", b"a\nb\nc")?;
+
+        assert_eq!(read_tail_lines(&log, 2)?, vec!["b", "c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_strips_crlf_line_endings() -> Result<()> {
+        let (_log_root, log) = tail_fixture("comfyui-tail-crlf", b"a\r\nb\r\n")?;
+
+        assert_eq!(read_tail_lines(&log, 5)?, vec!["a", "b"]);
         Ok(())
     }
 
     #[test]
     fn status_reports_stopped_when_saved_comfyui_pid_is_gone() -> Result<()> {
-        let paths = test_paths("comfyui-stale-state");
+        let (_root, paths) = test_paths("comfyui-stale-state");
         let logs = app_root(&paths).join("logs");
         fs::create_dir_all(&logs)?;
         let port = unused_local_port()?;
@@ -1883,170 +1626,738 @@ mod tests {
         assert!(rendered.contains("status: stopped"));
         assert!(rendered.contains("next step: rocm comfyui start"));
         assert!(!rendered.contains("status: starting or running"));
-        Ok(())
-    }
-
-    #[test]
-    fn default_runtime_selection_uses_single_ready_runtime() -> Result<()> {
-        let paths = test_paths("comfyui-single-ready-runtime");
-        let runtime_root = paths.data_dir.join("runtimes").join("default");
-        let python = runtime_python_executable_in_env(&runtime_root);
-        let python_bin = python
-            .parent()
-            .context("runtime Python path has no parent")?
-            .to_path_buf();
-        let sdk_root = runtime_root.join("sdk");
-        let sdk_bin = sdk_root.join("bin");
-        fs::create_dir_all(&python_bin)?;
-        fs::create_dir_all(&sdk_bin)?;
-        fs::write(runtime_root.join(".rocm-cli-runtime.json"), "{}")?;
-        fs::write(&python, "python")?;
-        let amdhip = sdk_bin.join(runtime_rocm_library_filename("amdhip64"));
-        let hipblas = sdk_bin.join(runtime_rocm_library_filename("hipblas"));
-        fs::write(&amdhip, "amdhip")?;
-        fs::write(&hipblas, "hipblas")?;
-
-        let manifest = therock::InstalledRuntimeManifest {
-            runtime_key: "release-pip-gfx120x-all-7-13-0a20260511".to_owned(),
-            runtime_id: "therock-release:gfx120X-all".to_owned(),
-            channel: "release".to_owned(),
-            format: "wheel".to_owned(),
-            family: "gfx120X-all".to_owned(),
-            family_source: "test".to_owned(),
-            version: "7.13.0a20260511".to_owned(),
-            install_root: runtime_root,
-            selected_artifact_url: "https://example.invalid/simple".to_owned(),
-            index_url: None,
-            tarball_file_name: None,
-            python_launcher: None,
-            python_executable: Some(python.display().to_string()),
-            pip_cache_dir: None,
-            rocm_sdk: Some(therock::RocmSdkPythonProbe {
-                import_ok: true,
-                root_path: Some(sdk_root),
-                bin_path: Some(sdk_bin),
-                resolved_libraries: vec![
-                    therock::RocmSdkLibraryProbe {
-                        shortname: "amdhip64".to_owned(),
-                        paths: vec![amdhip],
-                    },
-                    therock::RocmSdkLibraryProbe {
-                        shortname: "hipblas".to_owned(),
-                        paths: vec![hipblas],
-                    },
-                ],
-                ..therock::RocmSdkPythonProbe::default()
-            }),
-            read_only: false,
-            imported_from: None,
-            installed_at_unix_ms: 100,
-        };
-
-        let manifests = [manifest];
-        let selected = select_default_runtime(&RocmCliConfig::default(), &manifests)?;
-        assert_eq!(
-            selected.runtime_key,
-            "release-pip-gfx120x-all-7-13-0a20260511"
+        // The summary the assistant prints is read from this status text.
+        let summary = crate::chat::deterministic_comfyui_tool_summary(&rendered)
+            .context("a status summary")?;
+        assert!(
+            summary.contains("  Running: not running (stopped)."),
+            "{summary}"
         );
         Ok(())
     }
 
+    /// Truncated (cut off mid-write) and empty: the two shapes of a record
+    /// left by an older rocm-cli, which wrote it in place, or by something
+    /// else writing to it; `save_state` now replaces it atomically.
+    pub(super) const UNREADABLE_RECORDS: [&str; 2] = ["{\"app_id\": \"comfy", ""];
+
+    /// The default address as a check finds it with nothing listening there.
+    pub(super) fn quiet_default_address() -> DefaultAddressCheck {
+        DefaultAddressCheck {
+            url: "http://127.0.0.1:8188".to_owned(),
+            answers: false,
+        }
+    }
+
+    /// The default address as a check finds it with something listening.
+    pub(super) fn answering_default_address() -> DefaultAddressCheck {
+        DefaultAddressCheck {
+            answers: true,
+            ..quiet_default_address()
+        }
+    }
+
+    /// Plants `text` where `start` saves its record of the ComfyUI it started.
+    pub(super) fn plant_unreadable_record(paths: &AppPaths, text: &str) -> Result<PathBuf> {
+        let path = state_path(paths);
+        fs::create_dir_all(path.parent().context("state path has no parent")?)?;
+        fs::write(&path, text)?;
+        Ok(path)
+    }
+
+    /// The names in `path`'s directory other than `keep`: a staging file a
+    /// replacement left behind would show up here.
+    #[cfg(unix)]
+    fn other_entries(path: &Path, keep: &str) -> Result<Vec<String>> {
+        Ok(fs::read_dir(path.parent().context("no parent")?)?
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != keep)
+            .collect())
+    }
+
+    /// `start` writes the record a `status`, `stop` or reinstall later reads;
+    /// a write cut short in place would leave the truncated record these
+    /// commands must then cope with. Swapping `write_file_atomically` for a
+    /// bare `fs::write` keeps the bytes right and loses that, so the test reads
+    /// the inode, which is why it is Unix-only; `rocm-core`'s atomic-write
+    /// tests cover the publish itself on Windows.
+    #[cfg(unix)]
     #[test]
-    fn runtime_environment_preloads_managed_rocm_paths() -> Result<()> {
-        let paths = test_paths("comfyui-runtime-env");
-        let env_root = paths.data_dir.join("envs").join("therock");
-        let python = runtime_python_executable_in_env(&env_root);
-        let python_bin = python
-            .parent()
-            .context("runtime Python path has no parent")?
-            .to_path_buf();
-        let sdk_root = paths.data_dir.join("runtimes").join("sdk");
-        let sdk_bin = sdk_root.join("bin");
-        let sdk_lib = sdk_root.join("lib");
-        let runtime_root = paths.data_dir.join("runtimes").join("default");
-        let runtime_bin = runtime_root.join("bin");
-        let runtime_lib = runtime_root.join("lib");
-        let runtime_sysdeps = runtime_root.join("lib").join("rocm_sysdeps").join("lib");
-        for dir in [
-            &python_bin,
-            &sdk_bin,
-            &sdk_lib,
-            &runtime_bin,
-            &runtime_lib,
-            &runtime_sysdeps,
+    fn saving_the_run_record_replaces_the_file_rather_than_rewriting_it_in_place() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_root, paths) = test_paths("comfyui-state-atomic");
+        let path = plant_unreadable_record(&paths, UNREADABLE_RECORDS[0])?;
+        let before_ino = fs::metadata(&path)?.ino();
+        let state = ComfyUiState {
+            app_id: APP_ID.to_owned(),
+            url: "http://127.0.0.1:8188".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 8188,
+            pid: 42,
+            source_path: source_path(&paths),
+            python_executable: paths.data_dir.join("python"),
+            log_path: paths.data_dir.join("start.log"),
+            started_at_unix_ms: 1,
+        };
+
+        let saved = save_state(&paths, &state).and_then(|()| {
+            Ok((
+                fs::metadata(&path)?.ino(),
+                read_saved_state(&paths)?,
+                other_entries(&path, "running.json")?,
+            ))
+        });
+        let (after_ino, saved, leftovers) = saved?;
+
+        assert_ne!(
+            before_ino, after_ino,
+            "the record must be published as a new file, not rewritten in place"
+        );
+        assert!(
+            matches!(saved, SavedRunState::Saved(ref saved) if saved.pid == 42),
+            "{saved:?}"
+        );
+        assert!(
+            leftovers.is_empty(),
+            "no staging file is left: {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    /// The manifest gets the same atomic replacement as the run record: a cut
+    /// short in-place write would leave `status` and `start` unable to parse
+    /// it. Unix-only for the same reason as the run-record test above.
+    #[cfg(unix)]
+    #[test]
+    fn saving_the_manifest_replaces_the_file_rather_than_rewriting_it_in_place() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_root, paths) = test_paths("comfyui-manifest-atomic");
+        let path = manifest_path(&paths);
+        fs::create_dir_all(path.parent().context("manifest path has no parent")?)?;
+        fs::write(&path, "{\"app_id\": \"comfy")?;
+        let before_ino = fs::metadata(&path)?.ino();
+        let manifest = test_manifest_with_source_url(&paths, "https://example.test/comfy.tar.gz");
+
+        let saved = save_manifest(&paths, &manifest).and_then(|()| {
+            Ok((
+                fs::metadata(&path)?.ino(),
+                load_manifest(&paths)?,
+                other_entries(&path, "current.json")?,
+            ))
+        });
+        let (after_ino, loaded, leftovers) = saved?;
+
+        assert_ne!(
+            before_ino, after_ino,
+            "the manifest must be published as a new file, not rewritten in place"
+        );
+        assert_eq!(
+            loaded.map(|manifest| manifest.source_url).as_deref(),
+            Some("https://example.test/comfy.tar.gz")
+        );
+        assert!(
+            leftovers.is_empty(),
+            "no staging file is left: {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    /// Only a record that cannot be parsed is unreadable. One whose read
+    /// fails for another reason may be intact, so it is an error rather than
+    /// something `stop` would set aside; one that vanished before the read is
+    /// absent.
+    #[test]
+    fn only_a_record_that_cannot_be_parsed_counts_as_unreadable() -> Result<()> {
+        let path = PathBuf::from("state").join("running.json");
+        for text in UNREADABLE_RECORDS {
+            let classified = classify_saved_state(path.clone(), Ok(text.as_bytes().to_vec()))?;
+            assert!(
+                matches!(classified, SavedRunState::Unreadable(ref unreadable) if unreadable.path == path),
+                "{text:?}: {classified:?}"
+            );
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+            io::ErrorKind::InvalidData,
         ] {
-            fs::create_dir_all(dir)?;
+            let error = classify_saved_state(path.clone(), Err(io::Error::from(kind)))
+                .expect_err("a failed read is an error");
+            assert!(
+                format!("{error:#}").starts_with(&format!("failed to read {}", path.display())),
+                "{error:#}"
+            );
         }
+        let vanished = classify_saved_state(path, Err(io::Error::from(io::ErrorKind::NotFound)))?;
+        assert!(matches!(vanished, SavedRunState::Absent), "{vanished:?}");
+        Ok(())
+    }
 
-        let manifest = therock::InstalledRuntimeManifest {
-            runtime_key: "therock-release-gfx120x-all".to_owned(),
-            runtime_id: "therock-release:gfx120X-all".to_owned(),
-            channel: "release".to_owned(),
-            format: "wheel".to_owned(),
-            family: "gfx120X-all".to_owned(),
-            family_source: "test".to_owned(),
-            version: "7.13.0a20260511".to_owned(),
-            install_root: runtime_root.clone(),
-            selected_artifact_url: "https://example.invalid/simple".to_owned(),
-            index_url: None,
-            tarball_file_name: None,
-            python_launcher: None,
-            python_executable: Some(python.display().to_string()),
-            pip_cache_dir: None,
-            rocm_sdk: Some(therock::RocmSdkPythonProbe {
-                import_ok: true,
-                root_path: Some(sdk_root.clone()),
-                bin_path: Some(sdk_bin.clone()),
-                runtime_roots: vec![runtime_root],
-                bin_paths: vec![sdk_bin.clone()],
-                library_paths: vec![sdk_lib.clone()],
-                ..Default::default()
-            }),
-            read_only: false,
-            imported_from: None,
-            installed_at_unix_ms: 100,
-        };
+    /// Something other than a file where the record belongs is not "no
+    /// record": `status` and `stop` fail naming the path rather than report
+    /// nothing started. A directory fails the read even as `root` (Linux
+    /// reports "is a directory"; Windows refuses to open a directory as a
+    /// file with "access denied"), so this runs everywhere.
+    #[test]
+    fn something_other_than_a_file_at_the_record_is_an_error_not_no_record() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-record-is-a-directory");
+        let path = state_path(&paths);
+        fs::create_dir_all(path.join("inside"))?;
 
-        let env = runtime_environment_from_runtime(&manifest, &python);
-        let mut command = Command::new(&python);
-        apply_runtime_environment(&mut command, &env)?;
+        let read = read_saved_state(&paths);
+        let status = render_status_with(&paths, &RocmCliConfig::default(), quiet_default_address);
+        let stop = process::stop_with(&paths, quiet_default_address);
 
-        assert_eq!(
-            command_env_value(&command, "VIRTUAL_ENV").as_deref(),
-            Some(env_root.as_os_str())
+        let expected = format!("failed to read {}", path.display());
+        let read = read.expect_err("a directory is not a record");
+        assert!(format!("{read:#}").starts_with(&expected), "{read:#}");
+        let status = status.expect_err("status must not report no record");
+        assert!(format!("{status:#}").starts_with(&expected), "{status:#}");
+        let stop = stop.expect_err("stop must not report nothing running");
+        assert!(format!("{stop:#}").starts_with(&expected), "{stop:#}");
+        Ok(())
+    }
+
+    /// A link at the record whose target is gone is an error too, though the
+    /// read itself says `NotFound`.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_at_the_record_is_an_error_not_no_record() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-record-dangling-link");
+        let path = state_path(&paths);
+        fs::create_dir_all(path.parent().context("no parent")?)?;
+        std::os::unix::fs::symlink(path.with_file_name("gone.json"), &path)?;
+
+        let read = read_saved_state(&paths);
+
+        let error = read.expect_err("a dangling link is not \"no record\"");
+        assert!(
+            format!("{error:#}").starts_with(&format!("failed to read {}", path.display())),
+            "{error:#}"
         );
-        assert_eq!(
-            command_env_value(&command, "ROCM_PATH").as_deref(),
-            Some(sdk_root.as_os_str())
-        );
-        let path = command_env_value(&command, "PATH").context("PATH should be set")?;
-        let path_entries = split_runtime_paths(&path);
-        assert!(path_entries.contains(&python_bin));
-        assert!(path_entries.contains(&sdk_bin));
-        assert!(path_entries.contains(&runtime_bin));
+        Ok(())
+    }
 
-        if runtime_is_windows() {
-            assert!(path_entries.contains(&sdk_lib));
-            assert!(path_entries.contains(&runtime_lib));
-        } else if runtime_is_linux() {
-            let ld_library_path =
-                command_env_value(&command, "LD_LIBRARY_PATH").context("LD_LIBRARY_PATH")?;
-            let library_entries = split_runtime_paths(&ld_library_path);
-            assert!(library_entries.contains(&sdk_lib));
-            assert!(library_entries.contains(&runtime_lib));
-            assert!(library_entries.contains(&runtime_sysdeps));
+    /// With a record that can be parsed, `logs` shows the log it names and
+    /// also an earlier start log beside the install's `source` folder, which
+    /// nothing else names.
+    #[test]
+    fn logs_with_a_saved_record_also_show_an_older_start_log_in_the_runtime_folder() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-logs-runtime-folder-saved");
+        let runtime_app = paths
+            .data_dir
+            .join("runtimes")
+            .join("rt")
+            .join("apps")
+            .join(APP_ID);
+        let mut manifest = test_manifest_with_source_url(&paths, &comfyui_source_archive_url());
+        manifest.source_path = source_path_from_app_root(&runtime_app);
+        save_manifest(&paths, &manifest)?;
+        let logs = runtime_app.join("logs");
+        fs::create_dir_all(&logs)?;
+        let older = logs.join("start-100.log");
+        let current = logs.join("start-200.log");
+        fs::write(&older, "older run\n")?;
+        fs::write(&current, "current run\n")?;
+        save_state(
+            &paths,
+            &ComfyUiState {
+                app_id: APP_ID.to_owned(),
+                url: "http://127.0.0.1:8188".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: 8188,
+                pid: 0,
+                source_path: manifest.source_path,
+                python_executable: paths.data_dir.join("python"),
+                log_path: current.clone(),
+                started_at_unix_ms: 200,
+            },
+        )?;
+
+        let rendered = render_logs(&paths, 10);
+
+        let rendered = rendered?;
+        for (log, line) in [(&current, "current run"), (&older, "older run")] {
+            assert!(
+                rendered.contains(&format!(
+                    "  saved file: {}\n  latest output:\n    {line}\n",
+                    log.display()
+                )),
+                "{rendered}"
+            );
         }
         Ok(())
     }
 
-    fn command_env_value(command: &Command, key: &str) -> Option<OsString> {
-        command
-            .get_envs()
-            .find(|(name, _)| name.to_string_lossy() == key)
-            .and_then(|(_, value)| value.map(OsString::from))
+    /// `start` writes its logs beside the install's `source` folder under the
+    /// runtime. With the record unparseable nothing names that log, so `logs`
+    /// finds it through the manifest's folder.
+    #[test]
+    fn logs_over_an_unreadable_record_show_a_start_log_in_the_runtime_folder() -> Result<()> {
+        for (index, text) in UNREADABLE_RECORDS.iter().enumerate() {
+            let (_root, paths) = test_paths(&format!("comfyui-logs-runtime-folder-{index}"));
+            let runtime_app = paths
+                .data_dir
+                .join("runtimes")
+                .join("roots")
+                .join("rt")
+                .join("apps")
+                .join(APP_ID);
+            let mut manifest = test_manifest_with_source_url(&paths, &comfyui_source_archive_url());
+            manifest.source_path = source_path_from_app_root(&runtime_app);
+            save_manifest(&paths, &manifest)?;
+            let start_log = start_log_path_for_manifest(&manifest);
+            fs::create_dir_all(start_log.parent().context("start log has no parent")?)?;
+            fs::write(&start_log, "run 1\nrun 2\n")?;
+            plant_unreadable_record(&paths, text)?;
+
+            let rendered = render_logs(&paths, 10);
+
+            let rendered = rendered?;
+            assert!(
+                start_log.starts_with(&runtime_app),
+                "{}",
+                start_log.display()
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "Run log\n  saved file: {}\n  latest output:\n    run 1\n    run 2\n",
+                    start_log.display()
+                )),
+                "{rendered}"
+            );
+        }
+        Ok(())
     }
 
-    fn ready_runtime_manifest(
+    /// `logs` over something that cannot be read at all where the record
+    /// belongs fails naming it, as `status` and `stop` do, rather than
+    /// showing the logs as if there were no record.
+    #[test]
+    fn logs_over_a_record_that_cannot_be_read_fails_naming_it() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-logs-record-is-a-directory");
+        let logs = app_root(&paths).join("logs");
+        fs::create_dir_all(&logs)?;
+        fs::write(logs.join("start-200.log"), "run 1\n")?;
+        let path = state_path(&paths);
+        fs::create_dir_all(path.join("inside"))?;
+
+        let rendered = render_logs(&paths, 10);
+
+        let error = rendered.expect_err("a directory is not a record");
+        assert!(
+            format!("{error:#}").starts_with(&format!("failed to read {}", path.display())),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    /// The real default-address check: a port something listens on answers,
+    /// with its URL; the same port once freed does not. A test running in
+    /// parallel can bind the port the moment it is freed, so the freed half
+    /// is tried on a fresh port a few times and must hold on at least one; a
+    /// check that always answers fails every attempt.
+    #[test]
+    fn the_default_address_check_finds_a_listener_and_only_a_listener() -> Result<()> {
+        let mut freed_was_quiet = false;
+        for _ in 0..5 {
+            let listener = TcpListener::bind((COMFYUI_DEFAULT_HOST, 0))?;
+            let port = listener.local_addr()?.port();
+            let url = format!("http://127.0.0.1:{port}");
+
+            let listening = check_default_address_on(port);
+            drop(listener);
+            let freed = check_default_address_on(port);
+
+            assert_eq!(
+                listening,
+                DefaultAddressCheck {
+                    url: url.clone(),
+                    answers: true
+                }
+            );
+            assert_eq!(freed.url, url);
+            if !freed.answers {
+                freed_was_quiet = true;
+                break;
+            }
+        }
+        assert!(
+            freed_was_quiet,
+            "a freed port must not answer on at least one of five tries"
+        );
+        Ok(())
+    }
+
+    /// The port override: unset means ComfyUI's default port, a port is
+    /// used as given, and anything else set (empty, garbage, not Unicode) is
+    /// an error naming the variable, so a broken fixture never probes the
+    /// host's real port.
+    #[test]
+    fn the_default_address_port_override_is_a_port_or_an_error() {
+        use std::ffi::OsStr;
+
+        assert_eq!(parse_default_address_port_override(None), Ok(8188));
+        assert_eq!(
+            parse_default_address_port_override(Some(OsStr::new("9123"))),
+            Ok(9123)
+        );
+        for bad in ["", "8l88", "70000", " 9123"] {
+            let error = parse_default_address_port_override(Some(OsStr::new(bad))).expect_err(bad);
+            assert!(
+                error.starts_with(&format!(
+                    "ROCM_CLI_COMFYUI_DEFAULT_ADDRESS_PORT_OVERRIDE={bad:?} is not a port: "
+                )),
+                "{error}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let error = parse_default_address_port_override(Some(OsStr::from_bytes(b"91\xff23")))
+                .expect_err("not Unicode");
+            assert!(error.ends_with("is not a port: not Unicode"), "{error}");
+        }
+    }
+
+    /// A stop that failed outright is audited as a failure and returned;
+    /// nothing is written, since there is no report to print.
+    #[test]
+    fn a_stop_that_failed_is_audited_and_returned_without_a_report() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-report-stop-error");
+        let mut out = Vec::new();
+
+        let outcome = report_stop(&paths, Err(anyhow::anyhow!("boom")), &mut out);
+        let audit = fs::read_to_string(paths.audit_events_path()).unwrap_or_default();
+
+        let error = outcome.expect_err("the stop's error is returned");
+        assert_eq!(format!("{error:#}"), "boom");
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        assert!(
+            audit.contains("\"level\":\"error\"") && audit.contains("ComfyUI stop failed: boom"),
+            "{audit}"
+        );
+        Ok(())
+    }
+
+    /// The audit event is recorded before the report is written, so a reader
+    /// that has gone away (`rocm comfyui stop | head`) does not lose it.
+    #[test]
+    fn a_stop_is_audited_even_when_its_report_cannot_be_written() -> Result<()> {
+        struct ClosedPipe;
+        impl io::Write for ClosedPipe {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_root, paths) = test_paths("comfyui-report-stop-closed-pipe");
+
+        let outcome = report_stop(
+            &paths,
+            Ok(StopReport {
+                text: "ComfyUI\n  status: stopped\n".to_owned(),
+                failure: None,
+            }),
+            &mut ClosedPipe,
+        );
+        let audit = fs::read_to_string(paths.audit_events_path()).unwrap_or_default();
+
+        assert!(outcome.is_err(), "the failed write is still reported");
+        assert!(audit.contains("ComfyUI stop requested"), "{audit}");
+        Ok(())
+    }
+
+    /// Over a truncated or empty record `status` still succeeds, says it
+    /// cannot tell, names the file and advises the step that clears it, which
+    /// depends on whether anything answers on the default address. Both steps
+    /// are proved by `process`'s
+    /// `stop_sets_an_unreadable_record_aside_and_stops_no_process` and
+    /// `stop_over_an_unreadable_record_keeps_it_while_something_answers`.
+    #[test]
+    fn status_over_an_unreadable_record_reports_unknown_and_names_the_file() -> Result<()> {
+        for (index, text) in UNREADABLE_RECORDS.iter().enumerate() {
+            for answering in [false, true] {
+                let (_root, paths) =
+                    test_paths(&format!("comfyui-status-unreadable-{index}-{answering}"));
+                let path = plant_unreadable_record(&paths, text)?;
+                let check = if answering {
+                    answering_default_address
+                } else {
+                    quiet_default_address
+                };
+
+                let rendered = render_status_with(&paths, &RocmCliConfig::default(), check);
+
+                let rendered = rendered?;
+                assert!(
+                    rendered.contains("Running\n  status: unknown\n"),
+                    "{rendered}"
+                );
+                assert!(
+                    rendered.contains(&format!(
+                        "  note: rocm-cli's record of the ComfyUI it started cannot be parsed \
+                         ({}: EOF while parsing",
+                        path.display()
+                    )),
+                    "{rendered}"
+                );
+                if answering {
+                    assert!(
+                        rendered.contains(&format!(
+                            "  url: http://127.0.0.1:8188\n  note: something answers at \
+                             http://127.0.0.1:8188, the only address rocm-cli checked; it cannot \
+                             tell whether that is the ComfyUI it started\n  next step: stop what \
+                             answers at http://127.0.0.1:8188 yourself, then run `rocm comfyui \
+                             stop` again; if what answers there is not the ComfyUI rocm-cli \
+                             started, move {} aside yourself instead\n",
+                            path.display()
+                        )),
+                        "{rendered}"
+                    );
+                } else {
+                    assert!(
+                        rendered.contains(
+                            "  next step: run `rocm comfyui stop`, which moves the unreadable record \
+                             aside and stops no process\n"
+                        ),
+                        "{rendered}"
+                    );
+                    assert!(!rendered.contains("answers at"), "{rendered}");
+                }
+                assert!(!rendered.contains("comfyui start"), "{rendered}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The chat's status answer, and the summary of a `status` tool call, say
+    /// the running state is unknown, pass on why and the step that clears it,
+    /// and do not advise `start`, which could launch a second ComfyUI. With
+    /// something answering on the default address the answer says so, and
+    /// does not call it running.
+    #[test]
+    fn chat_status_answer_over_an_unreadable_record_says_unknown_and_does_not_advise_start()
+    -> Result<()> {
+        for (index, text) in UNREADABLE_RECORDS.iter().enumerate() {
+            for answering in [false, true] {
+                let (_root, paths) =
+                    test_paths(&format!("comfyui-chat-unreadable-{index}-{answering}"));
+                // Installed, so the answer would otherwise advise `start`.
+                save_manifest(
+                    &paths,
+                    &test_manifest_with_source_url(&paths, &comfyui_source_archive_url()),
+                )?;
+                let path = plant_unreadable_record(&paths, text)?;
+                let check = if answering {
+                    answering_default_address
+                } else {
+                    quiet_default_address
+                };
+
+                let answer = render_chat_status_answer_with(&paths, check);
+                let status = render_status_with(&paths, &RocmCliConfig::default(), check);
+                let (answer, status) = (answer?, status?);
+
+                assert!(answer.contains("ComfyUI: installed\n"), "{answer}");
+                assert!(answer.contains("Running: unknown\n"), "{answer}");
+                let note_prefix = format!(
+                    "Note: rocm-cli's record of the ComfyUI it started cannot be parsed ({}: ",
+                    path.display()
+                );
+                assert!(answer.contains(&note_prefix), "{answer}");
+                let next_step = if answering {
+                    assert!(
+                        answer.contains(
+                            "Note: something answers at http://127.0.0.1:8188, the only address \
+                             rocm-cli checked; it cannot tell whether that is the ComfyUI it \
+                             started.\n"
+                        ),
+                        "{answer}"
+                    );
+                    format!(
+                        "stop what answers at http://127.0.0.1:8188 yourself, then run `rocm \
+                         comfyui stop` again; if what answers there is not the ComfyUI rocm-cli \
+                         started, move {} aside yourself instead",
+                        path.display()
+                    )
+                } else {
+                    assert!(!answer.contains("answers at"), "{answer}");
+                    "run `rocm comfyui stop`, which moves the unreadable record aside and stops no \
+                     process"
+                        .to_owned()
+                };
+                assert!(
+                    answer.contains(&format!("Next step: {next_step}.\n")),
+                    "{answer}"
+                );
+                assert!(!answer.contains("comfyui start"), "{answer}");
+                assert!(!answer.contains("Running: no"), "{answer}");
+                assert!(!answer.contains("Running: yes"), "{answer}");
+
+                let summary = crate::chat::deterministic_comfyui_tool_summary(&status)
+                    .context("a status summary")?;
+                assert!(summary.contains("  Running: unknown."), "{summary}");
+                assert!(summary.contains(&format!("  {note_prefix}")), "{summary}");
+                assert!(
+                    summary.contains(&format!("  Next step: {next_step}.")),
+                    "{summary}"
+                );
+                assert!(!summary.contains("not running"), "{summary}");
+            }
+        }
+        Ok(())
+    }
+
+    /// With no record, `status` and the chat's status answer report what the
+    /// default-address check finds: something answering there is a ComfyUI
+    /// running outside rocm-cli, and `start` is not advised; nothing
+    /// answering is not running, and `start` is advised.
+    #[test]
+    fn with_no_record_status_and_the_chat_answer_report_what_answers_on_the_default_address()
+    -> Result<()> {
+        for answering in [true, false] {
+            let (_root, paths) = test_paths(&format!("comfyui-no-record-{answering}"));
+            // Installed, so `start` is advised when nothing answers.
+            save_manifest(
+                &paths,
+                &test_manifest_with_source_url(&paths, &comfyui_source_archive_url()),
+            )?;
+            let check = if answering {
+                answering_default_address
+            } else {
+                quiet_default_address
+            };
+
+            let answer = render_chat_status_answer_with(&paths, check);
+            let status = render_status_with(&paths, &RocmCliConfig::default(), check);
+            let (answer, status) = (answer?, status?);
+
+            if answering {
+                assert!(
+                    answer.contains("Running: yes\nURL: http://127.0.0.1:8188\n"),
+                    "{answer}"
+                );
+                assert!(!answer.contains("comfyui start"), "{answer}");
+                // The summary the assistant prints is read from this very
+                // status text, so the wording is tied end to end.
+                let summary = crate::chat::deterministic_comfyui_tool_summary(&status)
+                    .context("a status summary")?;
+                assert!(
+                    summary.contains("  Running: running (not started by rocm-cli)."),
+                    "{summary}"
+                );
+                assert!(
+                    status.contains(&format!(
+                        "Running\n  status: {RUNNING_OUTSIDE_ROCM_CLI_STATUS}\n  url: \
+                         http://127.0.0.1:8188\n  note: ROCm CLI did not start this ComfyUI \
+                         process\n"
+                    )),
+                    "{status}"
+                );
+            } else {
+                assert!(answer.contains("Running: no\n"), "{answer}");
+                assert!(answer.contains("run `rocm comfyui start`"), "{answer}");
+                assert!(
+                    status.contains(&format!(
+                        "Running\n  status: {NOT_STARTED_BY_ROCM_CLI_STATUS}\n"
+                    )),
+                    "{status}"
+                );
+                let summary = crate::chat::deterministic_comfyui_tool_summary(&status)
+                    .context("a status summary")?;
+                assert!(
+                    summary.contains("  Running: not running (not started by rocm-cli)."),
+                    "{summary}"
+                );
+            }
+            assert!(!answer.contains("unknown"), "{answer}");
+        }
+        Ok(())
+    }
+
+    /// An unreadable record names no log, and `logs` still shows the run log
+    /// under the app's `logs` folder rather than failing on the record.
+    #[test]
+    fn logs_over_an_unreadable_record_still_show_the_saved_log() -> Result<()> {
+        for (index, text) in UNREADABLE_RECORDS.iter().enumerate() {
+            let (_root, paths) = test_paths(&format!("comfyui-logs-unreadable-{index}"));
+            let logs = app_root(&paths).join("logs");
+            fs::create_dir_all(&logs)?;
+            let run_log = logs.join("start-200.log");
+            fs::write(&run_log, "run 1\nrun 2\n")?;
+            plant_unreadable_record(&paths, text)?;
+
+            let rendered = render_logs(&paths, 10);
+
+            let rendered = rendered?;
+            assert!(
+                rendered.contains(&format!(
+                    "Run log\n  saved file: {}\n  latest output:\n    run 1\n    run 2\n",
+                    run_log.display()
+                )),
+                "{rendered}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `rocm comfyui stop` prints its report either way. One that did not
+    /// reach "stopped" is then an error, so the command exits non-zero, and
+    /// is audited as one; one that did is audited as a request.
+    #[test]
+    fn a_stop_that_did_not_stop_prints_its_report_then_fails() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-report-stop");
+        let mut failed_out = Vec::new();
+        let failed = report_stop(
+            &paths,
+            Ok(StopReport {
+                text: "ComfyUI\n  status: unknown\n".to_owned(),
+                failure: Some("something still answers".to_owned()),
+            }),
+            &mut failed_out,
+        );
+        let failed_audit = fs::read_to_string(paths.audit_events_path()).unwrap_or_default();
+        let mut stopped_out = Vec::new();
+        let stopped = report_stop(
+            &paths,
+            Ok(StopReport {
+                text: "ComfyUI\n  status: stopped\n".to_owned(),
+                failure: None,
+            }),
+            &mut stopped_out,
+        );
+        let audit = fs::read_to_string(paths.audit_events_path()).unwrap_or_default();
+
+        let error = failed.expect_err("a stop that did not stop must fail");
+        assert_eq!(format!("{error:#}"), "something still answers");
+        assert_eq!(
+            String::from_utf8(failed_out)?,
+            "ComfyUI\n  status: unknown\n"
+        );
+        assert!(
+            failed_audit.contains("\"level\":\"error\"")
+                && failed_audit.contains("something still answers"),
+            "{failed_audit}"
+        );
+        stopped?;
+        assert_eq!(
+            String::from_utf8(stopped_out)?,
+            "ComfyUI\n  status: stopped\n"
+        );
+        assert!(
+            audit.contains("\"level\":\"info\"") && audit.contains("ComfyUI stop requested"),
+            "{audit}"
+        );
+        Ok(())
+    }
+
+    pub(super) fn ready_runtime_manifest(
         paths: &AppPaths,
         runtime_key: &str,
     ) -> Result<therock::InstalledRuntimeManifest> {
@@ -2077,6 +2388,7 @@ mod tests {
             version: "7.13.0a20260511".to_owned(),
             install_root: runtime_root,
             selected_artifact_url: "https://example.invalid/simple".to_owned(),
+            source_layout_generation: None,
             index_url: None,
             tarball_file_name: None,
             python_launcher: None,
@@ -2098,13 +2410,16 @@ mod tests {
                 ],
                 ..therock::RocmSdkPythonProbe::default()
             }),
+            sdk_torch: None,
+            wheel_composition: None,
             read_only: false,
             imported_from: None,
+            devel: true,
             installed_at_unix_ms: 100,
         })
     }
 
-    fn write_runtime_manifest(
+    pub(super) fn write_runtime_manifest(
         paths: &AppPaths,
         manifest: &therock::InstalledRuntimeManifest,
     ) -> Result<()> {
@@ -2117,16 +2432,415 @@ mod tests {
         Ok(())
     }
 
-    fn test_paths(name: &str) -> AppPaths {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("rocm-cli-{name}-{nonce}"));
-        AppPaths {
+    pub(super) fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-{name}"));
+        let paths = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
+        };
+        (root, paths)
+    }
+
+    /// User content an existing ComfyUI folder holds, keyed by path relative to
+    /// `source/`. Every kept top-level entry appears at least once, so dropping
+    /// any of them from the preserved list turns a reinstall test red.
+    const USER_FILES: [(&str, &str); 10] = [
+        ("models/checkpoints/my-model.safetensors", "user model"),
+        ("user/default/workflows/my-workflow.json", "user workflow"),
+        ("output/ComfyUI_00001_.png", "user image"),
+        ("input/my-upload.png", "user upload"),
+        ("custom_nodes/my-node/__init__.py", "user node"),
+        ("datasets/my-set/0001.png", "user dataset"),
+        ("extra_model_paths.yaml", "user model paths"),
+        // The user's copy of a file the new release also ships wins.
+        ("custom_nodes/websocket_image_save.py", "old sample node"),
+        // No release ships these: left in place.
+        ("styles.csv", "user styles"),
+        ("temp/scratch.png", "scratch"),
+    ];
+
+    /// A ComfyUI install that has been used: release code plus user content.
+    fn plant_used_comfyui_source(source: &Path) -> Result<()> {
+        for (relative, contents) in [
+            ("main.py", "old main"),
+            ("requirements.txt", "torch\n"),
+            ("comfy/removed_upstream.py", "old code"),
+        ]
+        .into_iter()
+        .chain(USER_FILES)
+        {
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().context("fixture path has no parent")?)?;
+            fs::write(&path, contents)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn assert_user_files_intact(source: &Path) {
+        for (relative, contents) in USER_FILES {
+            let path = source.join(relative);
+            assert_eq!(
+                fs::read_to_string(&path).ok().as_deref(),
+                Some(contents),
+                "a reinstall must keep {}",
+                path.display()
+            );
+        }
+    }
+
+    /// Writes the archive `download_and_extract_source` would otherwise
+    /// download, so a reinstall runs offline. Its top-level folder mirrors
+    /// GitHub's `ComfyUI-master/`. Only the unix-only install tests use it.
+    #[cfg(unix)]
+    pub(super) fn plant_cached_source_archive(
+        app_root: &Path,
+        files: &[(&str, &str)],
+    ) -> Result<()> {
+        let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
+        fs::create_dir_all(
+            archive_path
+                .parent()
+                .context("archive path has no parent")?,
+        )?;
+        let encoder = flate2::write::GzEncoder::new(
+            fs::File::create(&archive_path)?,
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(encoder);
+        for (relative, contents) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(
+                &mut header,
+                format!("ComfyUI-master/{relative}"),
+                contents.as_bytes(),
+            )?;
+        }
+        builder.into_inner()?.finish()?;
+        Ok(())
+    }
+
+    /// Hold the returned root for as long as the paths are used.
+    pub(super) fn reinstall_fixture(
+        name: &str,
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        RocmCliConfig,
+        PathBuf,
+    )> {
+        let (root, paths) = test_paths(name);
+        let runtime = ready_runtime_manifest(&paths, "reinstall-runtime")?;
+        write_runtime_manifest(&paths, &runtime)?;
+        let config = RocmCliConfig {
+            active_runtime_key: Some(runtime.runtime_key.clone()),
+            ..Default::default()
+        };
+        let app_root = runtime_app_root(&runtime);
+        plant_used_comfyui_source(&source_path_from_app_root(&app_root))?;
+        Ok((root, paths, config, app_root))
+    }
+
+    pub(super) fn reinstall_options(dry_run: bool) -> ComfyUiInstallOptions {
+        ComfyUiInstallOptions {
+            runtime_id: None,
+            reinstall: true,
+            dry_run,
+        }
+    }
+
+    /// A cached release archive and a runtime Python that passes the GPU
+    /// check, so `install` runs to completion offline.
+    #[cfg(unix)]
+    pub(super) fn plant_installable_release(paths: &AppPaths, app_root: &Path) -> Result<()> {
+        plant_cached_source_archive(
+            app_root,
+            &[
+                ("main.py", "new main"),
+                ("requirements.txt", "torch\n"),
+                ("comfy/added_upstream.py", "new code"),
+            ],
+        )?;
+        let runtime = ready_runtime_manifest(paths, "reinstall-runtime")?;
+        let python = PathBuf::from(runtime.python_executable.context("runtime has no Python")?);
+        rocm_core::fake_executable::write_fake_executable(
+            &python,
+            "#!/bin/sh\nprintf '%s' '{\"torch_version\": \"2.4.0\", \"torch_cuda_available\": true, \"device_count\": 1, \"devices\": [\"Fake GPU\"]}' > \"$2\"\n",
+        )?;
+        Ok(())
+    }
+
+    /// `start` refuses a folder whose reinstall was interrupted, and `status`
+    /// says so. The command both name is then run exactly as printed and
+    /// clears it: the marker is gone and `start`'s checks pass.
+    #[cfg(unix)]
+    #[test]
+    fn start_refuses_an_interrupted_reinstall_until_install_finishes_it() -> Result<()> {
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-start-mid-swap")?;
+        let source = source_path_from_app_root(&app_root);
+        plant_installable_release(&paths, &app_root)?;
+        install(&paths, &config, reinstall_options(false))?;
+        // As an interrupted reinstall leaves it.
+        fs::write(source.join(source_swap::SWAP_MARKER), "models\n")?;
+        fs::remove_file(source.join("main.py"))?;
+        let advice = "a reinstall was interrupted; run `rocm comfyui install --runtime-id reinstall-runtime` to finish it";
+
+        let refused = start(
+            &paths,
+            ComfyUiStartOptions {
+                host: "127.0.0.1".to_owned(),
+                port: unused_local_port()?,
+                no_open_browser: true,
+            },
+        )
+        .expect_err("start must refuse a half-replaced folder");
+        assert!(format!("{refused:#}").contains(advice), "{refused:#}");
+        let status = render_status(&paths, &config)?;
+        assert!(status.contains(&format!("  note: {advice}\n")), "{status}");
+
+        // `rocm comfyui install --runtime-id reinstall-runtime`, as printed.
+        install(
+            &paths,
+            &config,
+            ComfyUiInstallOptions {
+                runtime_id: Some("reinstall-runtime".to_owned()),
+                reinstall: false,
+                dry_run: false,
+            },
+        )?;
+
+        assert!(!source.join(source_swap::SWAP_MARKER).exists());
+        let manifest = load_manifest(&paths)?.context("manifest")?;
+        ensure_source_is_startable(&manifest)?;
+        assert!(!render_status(&paths, &config)?.contains("interrupted"));
+        assert_user_files_intact(&source);
+        Ok(())
+    }
+
+    /// A long-lived process standing in for a running ComfyUI.
+    pub(super) fn spawn_stand_in_process() -> Result<std::process::Child> {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("ping");
+            command.args(["-n", "60", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("60");
+            command
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to spawn a stand-in process")
+    }
+
+    /// The chat's status answer passes on the interrupted-reinstall note and
+    /// does not advise `start`, which would refuse; `status` drops its
+    /// `start` next step too. Once the named install finishes the swap, both
+    /// advise `start` again.
+    #[cfg(unix)]
+    #[test]
+    fn chat_status_answer_names_the_install_that_finishes_an_interrupted_reinstall() -> Result<()> {
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-chat-status-mid-swap")?;
+        let source = source_path_from_app_root(&app_root);
+        plant_installable_release(&paths, &app_root)?;
+        install(&paths, &config, reinstall_options(false))?;
+        // A saved state for a ComfyUI that has exited: status reports it
+        // stopped.
+        let mut exited = spawn_stand_in_process()?;
+        let dead_pid = exited.id();
+        exited.kill()?;
+        exited.wait()?;
+        let port = unused_local_port()?;
+        save_state(
+            &paths,
+            &ComfyUiState {
+                app_id: APP_ID.to_owned(),
+                url: format!("http://127.0.0.1:{port}"),
+                host: "127.0.0.1".to_owned(),
+                port,
+                pid: dead_pid,
+                source_path: source.clone(),
+                python_executable: paths.data_dir.join("python"),
+                log_path: paths.data_dir.join("start.log"),
+                started_at_unix_ms: 1,
+            },
+        )?;
+        // As an interrupted reinstall leaves it.
+        fs::write(source.join(source_swap::SWAP_MARKER), "models\n")?;
+        fs::remove_file(source.join("main.py"))?;
+        let advice = "a reinstall was interrupted; run `rocm comfyui install --runtime-id reinstall-runtime` to finish it";
+
+        let answer = render_chat_status_answer(&paths)?;
+        assert!(answer.contains("Running: no\n"), "{answer}");
+        assert!(answer.contains(&format!("Note: {advice}.\n")), "{answer}");
+        assert!(!answer.contains("comfyui start"), "{answer}");
+        let status = render_status(&paths, &config)?;
+        assert!(!status.contains("comfyui start"), "{status}");
+        // The summary the assistant answers with after a status tool call
+        // passes the note on too.
+        // Another tool's output ahead of it in the same text keeps its notes.
+        let summary = chat::deterministic_comfyui_tool_summary(&format!(
+            "Engines\n  note: another tool's note\n\n{status}"
+        ))
+        .context("a status summary")?;
+        assert!(summary.contains(&format!("  Note: {advice}.")), "{summary}");
+        assert!(!summary.contains("another tool"), "{summary}");
+        // What the note claims: start refuses until that install runs.
+        let manifest = load_manifest(&paths)?.context("manifest")?;
+        assert!(ensure_source_is_startable(&manifest).is_err());
+
+        install(
+            &paths,
+            &config,
+            ComfyUiInstallOptions {
+                runtime_id: Some("reinstall-runtime".to_owned()),
+                reinstall: false,
+                dry_run: false,
+            },
+        )?;
+
+        let answer = render_chat_status_answer(&paths)?;
+        assert!(!answer.contains("interrupted"), "{answer}");
+        assert!(answer.contains("run `rocm comfyui start`"), "{answer}");
+        let summary = chat::deterministic_comfyui_tool_summary(&render_status(&paths, &config)?)
+            .context("a status summary")?;
+        assert!(!summary.contains("Note:"), "{summary}");
+        assert!(render_status(&paths, &config)?.contains("next step: rocm comfyui start"));
+        ensure_source_is_startable(&load_manifest(&paths)?.context("manifest")?)?;
+        Ok(())
+    }
+
+    /// An installed ComfyUI with a saved state for the given process and
+    /// port, as `start` leaves it. Hold the returned root for as long as the
+    /// paths are used.
+    #[cfg(unix)]
+    fn installed_with_state(
+        name: &str,
+        pid: u32,
+        port: u16,
+    ) -> Result<(crate::test_support::TestRoot, AppPaths, String)> {
+        let (root, paths, config, app_root) = reinstall_fixture(name)?;
+        let source = source_path_from_app_root(&app_root);
+        plant_installable_release(&paths, &app_root)?;
+        install(&paths, &config, reinstall_options(false))?;
+        let url = format_http_base_url("127.0.0.1", port);
+        save_state(
+            &paths,
+            &ComfyUiState {
+                app_id: APP_ID.to_owned(),
+                url: url.clone(),
+                host: "127.0.0.1".to_owned(),
+                port,
+                pid,
+                source_path: source,
+                python_executable: paths.data_dir.join("python"),
+                log_path: paths.data_dir.join("start.log"),
+                started_at_unix_ms: 1,
+            },
+        )?;
+        Ok((root, paths, url))
+    }
+
+    /// A ComfyUI that answers on its port is reported running, with its URL,
+    /// and `start` is not advised.
+    #[cfg(unix)]
+    #[test]
+    fn chat_status_answer_reports_a_running_comfyui_with_its_url() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let (_root, paths, url) =
+            installed_with_state("comfyui-chat-status-running", std::process::id(), port)?;
+
+        let answer = render_chat_status_answer(&paths)?;
+
+        assert!(
+            answer.contains(&format!("Running: yes\nURL: {url}\n")),
+            "{answer}"
+        );
+        assert!(!answer.contains("comfyui start"), "{answer}");
+        // What the answer claims: the URL answers.
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        drop(listener);
+        Ok(())
+    }
+
+    /// A ComfyUI whose process is up but whose port does not answer yet is
+    /// reported starting, and `start`, which would launch a second one, is
+    /// not advised.
+    #[cfg(unix)]
+    #[test]
+    fn chat_status_answer_reports_a_starting_comfyui() -> Result<()> {
+        let mut child = spawn_stand_in_process()?;
+        let port = unused_local_port()?;
+        let result = installed_with_state("comfyui-chat-status-starting", child.id(), port)
+            .and_then(|(root, paths, _)| {
+                let status = render_status(&paths, &RocmCliConfig::default())?;
+                Ok((render_chat_status_answer(&paths)?, status, root))
+            });
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let (answer, status, _root) = result?;
+        assert!(answer.contains("Running: starting\n"), "{answer}");
+        // `status` says `note: starting` under `Running`; the tool summary
+        // sums that up as its running state, not as a note.
+        assert!(status.contains("  note: starting\n"), "{status}");
+        let summary =
+            chat::deterministic_comfyui_tool_summary(&status).context("a status summary")?;
+        assert!(summary.contains("  Running: starting."), "{summary}");
+        assert!(!summary.contains("Note:"), "{summary}");
+        assert!(!answer.contains("URL:"), "{answer}");
+        assert!(!answer.contains("comfyui start"), "{answer}");
+        Ok(())
+    }
+
+    /// Both pieces of advice name an install to run as printed, so the line
+    /// must split back to exactly that argv whatever the runtime key holds.
+    /// The key is read back by stripping the fixed text around it rather than
+    /// splitting on the backticks, which a hostile key may itself contain.
+    /// Mutation: interpolating the key bare in `finishing_install_command`
+    /// fails this for both.
+    #[test]
+    fn finishing_advice_names_the_install_as_its_argv() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+
+        let mut runner = TestRunner::new(Config {
+            cases: 256,
+            ..Config::default()
+        });
+        runner
+            .run(&crate::shell_quote::hostile::arg(), |runtime_key| {
+                let expected = ["rocm", "comfyui", "install", "--runtime-id", &runtime_key]
+                    .map(str::to_owned)
+                    .to_vec();
+                for (message, prefix, suffix) in [
+                    (
+                        interrupted_reinstall_advice(&runtime_key),
+                        "a reinstall was interrupted; run `",
+                        "` to finish it",
+                    ),
+                    (
+                        unfinished_install_advice(" (replaced: comfy)", &runtime_key),
+                        "the new ComfyUI code is in place (replaced: comfy), but the install \
+                         did not finish; once the cause below is fixed, run `",
+                        "` to finish it",
+                    ),
+                ] {
+                    let command = message
+                        .strip_prefix(prefix)
+                        .and_then(|rest| rest.strip_suffix(suffix))
+                        .unwrap_or_else(|| panic!("unexpected advice: {message}"));
+                    prop_assert_eq!(shlex::split(command), Some(expected.clone()), "{}", message);
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }

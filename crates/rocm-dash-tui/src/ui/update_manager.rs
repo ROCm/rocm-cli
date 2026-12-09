@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Update overlay (Phase 3 Wave 2).
+//! Update overlay.
 //!
 //! Wraps `rocm update`: a read-only check (and a `--apply --dry-run` preview)
 //! that run straight through the job-bridge, plus the mutating `--apply` /
@@ -21,10 +21,11 @@ use rocm_dash_core::state::{SideEffect, State, StateEvent};
 use crate::ui::approval::{
     ApprovalChoice, ApprovalRequest, ApprovalVerdict, approval_key, draw_approval,
 };
-use crate::ui::exec::{exe_label, resolve_exe};
+use crate::ui::exec::{display_args, exe_label, resolve_exe};
 use crate::ui::job_console::{ConsoleOutcome, on_console_key};
 use crate::ui::panel::{self, BoxRole};
 use crate::ui::theme::Theme;
+use crate::ui::widgets::shortcut_key;
 
 /// The update menu actions, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +59,7 @@ impl UpdateAction {
     }
 
     /// `rocm` argv (after the binary) for this action.
-    fn args(self) -> Vec<String> {
+    pub(crate) fn args(self) -> Vec<String> {
         match self {
             Self::Check => vec!["update".into()],
             Self::Preview => vec!["update".into(), "--apply".into(), "--dry-run".into()],
@@ -145,10 +146,12 @@ pub fn on_key(
     }
 
     // 3) Menu navigation + action.
-    match key.code {
+    match shortcut_key(key.code) {
         KeyCode::Esc | KeyCode::Char('q') => *update = None,
-        KeyCode::Up | KeyCode::Char('k') => u.selected = u.selected.saturating_sub(1),
-        KeyCode::Down | KeyCode::Char('j') => {
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::Left => {
+            u.selected = u.selected.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Right => {
             u.selected = (u.selected + 1).min(ACTIONS.len() - 1);
         }
         KeyCode::Enter => return activate_selected(u, jobs),
@@ -166,7 +169,7 @@ fn activate_selected(u: &mut UpdateManagerState, jobs: &mut State) -> Vec<SideEf
         let request = ApprovalRequest::new(
             action.label().to_string(),
             vec![
-                format!("{} {}", exe_label(&cmd), action.args().join(" ")),
+                format!("{} {}", exe_label(&cmd), display_args(&action.args())),
                 String::new(),
                 "This installs a ROCm package update on this machine.".to_string(),
             ],
@@ -276,7 +279,7 @@ pub fn draw_update_manager(
 
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "↑↓ select · Enter run · Esc close",
+            "↑↓←→ select · Enter run · Esc close",
             Style::default().fg(theme.muted),
         ))),
         rows[2],
@@ -290,11 +293,8 @@ pub fn draw_update_manager(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    fn key(c: KeyCode) -> KeyEvent {
-        KeyEvent::new(c, KeyModifiers::NONE)
-    }
+    use crate::app::test_support::{caps, press as key};
+    use crossterm::event::KeyCode;
 
     #[test]
     fn check_is_read_only_and_spawns_without_approval() {
@@ -390,6 +390,32 @@ mod tests {
         assert_eq!(u.as_ref().unwrap().selected, ACTIONS.len() - 1);
         for _ in 0..10 {
             on_key(&mut u, &mut jobs, key(KeyCode::Up));
+        }
+        assert_eq!(u.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn caps_lock_letters_trigger_the_same_shortcuts() {
+        let mut u = Some(UpdateManagerState::default());
+        let mut jobs = State::default();
+        on_key(&mut u, &mut jobs, caps('J'));
+        assert_eq!(u.as_ref().unwrap().selected, 1, "J must move down");
+        on_key(&mut u, &mut jobs, caps('K'));
+        assert_eq!(u.as_ref().unwrap().selected, 0, "K must move up");
+        on_key(&mut u, &mut jobs, caps('Q'));
+        assert!(u.is_none(), "Q must close the overlay");
+    }
+
+    #[test]
+    fn left_right_alias_up_down() {
+        let mut u = Some(UpdateManagerState::default());
+        let mut jobs = State::default();
+        for _ in 0..10 {
+            on_key(&mut u, &mut jobs, key(KeyCode::Right));
+        }
+        assert_eq!(u.as_ref().unwrap().selected, ACTIONS.len() - 1);
+        for _ in 0..10 {
+            on_key(&mut u, &mut jobs, key(KeyCode::Left));
         }
         assert_eq!(u.as_ref().unwrap().selected, 0);
     }

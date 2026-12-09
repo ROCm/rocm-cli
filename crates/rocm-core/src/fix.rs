@@ -5,1104 +5,397 @@
 //! Apply remediations for diagnosed ROCm failure modes.
 //!
 //! Rust port of the `rocm-doctor` skill's `apply_fix.py`. Only small, safe,
-//! well-bounded fixes are auto-applicable (the runners below); everything else
-//! is advisory and only prints its plan. The consent model mirrors the Python:
-//! print the exact change, honor `--dry-run`, refuse on a non-interactive shell
-//! without `--yes`, and otherwise confirm before mutating anything.
+//! well-bounded fixes are auto-applicable (the runners in `fix/runners.rs`);
+//! everything else is advisory and only prints its plan. The consent model
+//! mirrors the Python: print the exact change, honor `--dry-run`, refuse on a
+//! non-interactive shell without `--yes`, and otherwise confirm before mutating
+//! anything.
 //!
-//! Exit codes match `apply_fix.py`: `0` ok/dry-run/print-only, `2` unknown id,
-//! `3` environment/OS not right, `4` a command failed, `5` user declined.
+//! Exit codes are named in [`exit`] and published in the catalog manifest, so
+//! the number, its meaning, and what a reader is told it means all come from one
+//! place.
+//!
+//! This file is the module root. The exit codes, [`FixOptions`] and [`FixClass`]
+//! live in `fix/options.rs` and are re-exported from here, so
+//! `crate::fix::exit` and `rocm_core::fix::FixClass` keep resolving.
+//! `fix/consent.rs` holds the consent decision, the timeouts, the `fail!`
+//! helper, and the one way a runner runs a host command and reports how it
+//! ended (`run_step`, `Step`, `CheckIn`, `StepFailure`, `read_failure`). The
+//! runners, one per auto-applicable fix, are in `fix/runners.rs`, and the
+//! groups fix-4 names, decided for `rocm diagnose` and `rocm fix` alike, in
+//! `fix/render_group.rs`. The closed
+//! catalog (`RECIPES`, `FixRecipe`, the lookups by fix-id and the test-only
+//! oracles) is in `fix/catalog.rs`, its rendering in `fix/render.rs` and its
+//! published JSON contract in `fix/manifest.rs`. What stays here is the
+//! dispatch: [`apply`], and the plan it makes and acts on.
 
-use crate::examine::{run, which};
-use crate::{runtime_is_linux, runtime_is_windows};
-use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+mod catalog;
+mod consent;
+mod manifest;
+mod options;
+mod render;
+mod render_group;
+mod runners;
 
-const RUN_TIMEOUT: Duration = Duration::from_mins(1);
-const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
+use catalog::{FixRecipe, find_recipe};
+use consent::{current_os, fail};
+use render::{
+    diagnosis_position_refusal, looks_like_a_diagnosis_position, print_recipe, verify_steps,
+};
+use std::io::Write;
 
-/// Options controlling how a fix is applied.
-#[derive(Debug, Clone, Default)]
-pub struct FixOptions {
-    /// Skip the interactive confirmation (the user already approved the plan).
-    pub yes: bool,
-    /// Show the plan without changing anything.
-    pub dry_run: bool,
-    /// For `fix-9-igpu-dgpu`: the discrete GPU index to pin.
-    pub device_index: Option<i64>,
-}
-
-/// A remediation recipe keyed by the stable `fix-id`.
-struct FixRecipe {
-    fix_id: &'static str,
-    title: &'static str,
-    rationale: &'static str,
-    auto_applicable: bool,
-    commands: &'static [&'static str],
-    needs_sudo: bool,
-    needs_reboot: bool,
-    needs_relogin: bool,
-    verify: &'static str,
-    notes: &'static [&'static str],
-    applies_on: &'static [&'static str],
-    runner: Option<fn(&FixOptions) -> i32>,
-}
-
-const LINUX_AND_WINDOWS: &[&str] = &["linux", "windows"];
-const LINUX_ONLY: &[&str] = &["linux"];
-const WINDOWS_ONLY: &[&str] = &["windows"];
-
-/// The recipe registry. Mirrors the diagnosis catalog; only the four small,
-/// safe fixes carry a `runner` and are auto-applicable.
-const RECIPES: &[FixRecipe] = &[
-    FixRecipe {
-        fix_id: "fix-1-arch",
-        title: "GPU gfx target not in framework arch list",
-        rationale: "Your GPU's gfx target is not in the framework wheel's compiled kernel list. Re-install the framework from an index that includes this gfx, OR rebuild llama.cpp with AMDGPU_TARGETS=<gfx>.",
-        auto_applicable: false,
-        commands: &[
-            "# PyTorch (Linux): switch to the ROCm nightly that ships the gfx115x kernels.",
-            "pip uninstall -y torch torchvision torchaudio",
-            "pip install --pre torch torchvision torchaudio \\",
-            "  --index-url https://download.pytorch.org/whl/nightly/rocm6.4",
-            "# PyTorch (Windows): use TheRock's per-gfx wheels (https://github.com/ROCm/TheRock).",
-            "# llama.cpp:",
-            "# cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=<your_gfx_target>",
-            "# cmake --build build -j",
-        ],
-        needs_sudo: false,
-        needs_reboot: false,
-        needs_relogin: false,
-        verify: "python -c \"import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())\"",
-        notes: &[
-            "TheRock per-gfx wheels are the recommended fallback when the official pytorch index does not yet cover your gfx (and the only first-party option on Windows AMD).",
-            "HSA_OVERRIDE_GFX_VERSION is NOT the right fix here -- it papers over the mismatch and risks page faults at runtime.",
-        ],
-        applies_on: LINUX_AND_WINDOWS,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-2-unset-override",
-        title: "Unset HSA_OVERRIDE_GFX_VERSION",
-        rationale: "HSA_OVERRIDE_GFX_VERSION is set, but your GPU now has a native wheel. The override hides the real gfx and causes page faults / OUT_OF_REGISTERS at runtime.",
-        auto_applicable: true,
-        commands: &[
-            "# Linux:",
-            "unset HSA_OVERRIDE_GFX_VERSION",
-            "# Then remove the line from ~/.bashrc / ~/.zshrc / ~/.profile.",
-            "# Windows:",
-            "setx HSA_OVERRIDE_GFX_VERSION \"\"",
-            "# Or remove via System Properties -> Environment Variables.",
-        ],
-        needs_sudo: false,
-        needs_reboot: false,
-        needs_relogin: false,
-        verify: "env | grep HSA_OVERRIDE_GFX_VERSION || echo OK_UNSET",
-        notes: &[],
-        applies_on: LINUX_AND_WINDOWS,
-        runner: Some(run_unset_override),
-    },
-    FixRecipe {
-        fix_id: "fix-3-rocm-kernel",
-        title: "ROCm/distro/kernel triple unsupported",
-        rationale: "ROCm is installed but your kernel/distro combination is outside the supported matrix. Match the kernel to the matrix before reinstalling, or rerun with --no-dkms and accept the risk.",
-        auto_applicable: false,
-        commands: &[
-            "# Cross-check the live AMD matrix before changing anything:",
-            "#   https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html",
-            "# Common fix on Ubuntu: install the HWE kernel that matches your ROCm release, then reboot.",
-        ],
-        needs_sudo: false,
-        needs_reboot: true,
-        needs_relogin: false,
-        verify: "lsmod | grep amdgpu && rocminfo | head -n 5",
-        notes: &[],
-        applies_on: LINUX_ONLY,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-4-render-group",
-        title: "Add user to render/video groups",
-        rationale: "The current user can't open /dev/kfd because they aren't in the render group. Adding the user is the safe, standard fix.",
-        auto_applicable: true,
-        commands: &["sudo usermod -a -G render,video \"$USER\""],
-        needs_sudo: true,
-        needs_reboot: false,
-        needs_relogin: true,
-        verify: "groups | tr ' ' '\\n' | grep -E '^(render|video)$' && rocminfo | head -n 5",
-        notes: &[],
-        applies_on: LINUX_ONLY,
-        runner: Some(run_render_group),
-    },
-    FixRecipe {
-        fix_id: "fix-5-amdgpu-load",
-        title: "Load amdgpu (and clear any blacklist)",
-        rationale: "The amdgpu kernel module is not loaded. Check /etc/modprobe.d for a blacklist entry, regenerate the initramfs, and modprobe.",
-        auto_applicable: false,
-        commands: &[
-            "grep -RIl 'blacklist amdgpu' /etc/modprobe.d /usr/lib/modprobe.d 2>/dev/null || true",
-            "sudo $EDITOR <file shown above>     # remove the blacklist line",
-            "sudo update-initramfs -u            # Debian/Ubuntu",
-            "sudo dracut -f                      # Fedora/RHEL",
-            "sudo modprobe amdgpu",
-        ],
-        needs_sudo: true,
-        needs_reboot: true,
-        needs_relogin: false,
-        verify: "lsmod | grep amdgpu && rocminfo | head -n 5",
-        notes: &[
-            "If Secure Boot is enabled and amdgpu still won't load, the DKMS module isn't signed. Either sign it with mokutil or disable Secure Boot in firmware.",
-        ],
-        applies_on: LINUX_ONLY,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-6-path",
-        title: "Add the ROCm/HIP bin directory to PATH",
-        rationale: "Linux: ROCm is installed but its bin directory isn't on PATH, so `rocminfo` / `hipcc` aren't visible to the shell. Windows: the HIP SDK is installed but its bin directory isn't on the User PATH, so `hipInfo.exe` and the runtime DLLs can't be found.",
-        auto_applicable: true,
-        commands: &[
-            "# Linux:",
-            "echo 'export PATH=\"/opt/rocm/bin:$PATH\"' >> ~/.bashrc",
-            "# Windows:",
-            "setx PATH \"%PATH%;C:\\Program Files\\AMD\\ROCm\\<version>\\bin\"",
-        ],
-        needs_sudo: false,
-        needs_reboot: false,
-        needs_relogin: false,
-        verify: "rocminfo | head -n 5 && hipcc --version",
-        notes: &[],
-        applies_on: LINUX_AND_WINDOWS,
-        runner: Some(run_path_export),
-    },
-    FixRecipe {
-        fix_id: "fix-7-stale-repos",
-        title: "Quarantine duplicate AMD repos",
-        rationale: "More than one ROCm/AMDGPU repo file exists. The package manager is mixing versions; quarantine the extras before reinstalling.",
-        auto_applicable: false,
-        commands: &[
-            "ls /etc/apt/sources.list.d/ | grep -iE 'rocm|amdgpu|radeon'",
-            "# For each duplicate file:",
-            "sudo mv /etc/apt/sources.list.d/<file>.list /etc/apt/sources.list.d/<file>.list.bak",
-            "sudo apt update",
-        ],
-        needs_sudo: true,
-        needs_reboot: false,
-        needs_relogin: false,
-        verify: "sudo apt update 2>&1 | tail -n 20",
-        notes: &[],
-        applies_on: LINUX_ONLY,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-8-wheel-rocm",
-        title: "Reinstall the framework against the system ROCm/HIP major",
-        rationale: "The framework's bundled HIP version doesn't match the system ROCm (Linux) or HIP SDK (Windows). libamdhip64.so.X / amdhip64_X.dll load failures are the usual signal.",
-        auto_applicable: false,
-        commands: &[
-            "pip uninstall -y torch torchvision torchaudio",
-            "# Linux: pick the index that matches your system ROCm major:",
-            "pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/rocm6.4",
-            "pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/rocm6.3",
-            "# Windows: use TheRock's wheels matching your HIP SDK major:",
-            "#   https://github.com/ROCm/TheRock",
-        ],
-        needs_sudo: false,
-        needs_reboot: false,
-        needs_relogin: false,
-        verify: "python -c \"import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available())\"",
-        notes: &[],
-        applies_on: LINUX_AND_WINDOWS,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-9-igpu-dgpu",
-        title: "Hide the iGPU with HIP_VISIBLE_DEVICES",
-        rationale: "Both an APU iGPU and a discrete AMD GPU are visible. Pin the runtime to the dGPU so the iGPU doesn't destabilise it.",
-        auto_applicable: true,
-        commands: &[
-            "# Linux:",
-            "rocminfo | grep -E 'Agent |Marketing|gfx'   # find the dGPU index",
-            "export HIP_VISIBLE_DEVICES=<dGPU-index>",
-            "# Windows:",
-            "& \"$env:HIP_PATH\\bin\\hipInfo.exe\" | Select-String \"device#|Name\"",
-            "setx HIP_VISIBLE_DEVICES <dGPU-index>",
-        ],
-        needs_sudo: false,
-        needs_reboot: false,
-        needs_relogin: false,
-        verify: "python -c \"import torch; print(torch.cuda.device_count(), torch.cuda.get_device_name(0))\"",
-        notes: &[
-            "Pass --device-index N to persist the env var; without it, this fix only prints the rocminfo / hipInfo query so you can identify N.",
-        ],
-        applies_on: LINUX_AND_WINDOWS,
-        runner: Some(run_hip_visible_devices),
-    },
-    FixRecipe {
-        fix_id: "fix-10-container",
-        title: "Re-launch the container with AMD devices passed through",
-        rationale: "The container can't see /dev/kfd or /dev/dri/renderD*. Pass the devices and the host's render group via the runtime flags.",
-        auto_applicable: false,
-        commands: &[
-            "docker run --rm -it \\",
-            "  --device=/dev/kfd \\",
-            "  --device=/dev/dri \\",
-            "  --group-add render \\",
-            "  --security-opt seccomp=unconfined \\",
-            "  --shm-size=8g \\",
-            "  rocm/pytorch:latest",
-        ],
-        needs_sudo: false,
-        needs_reboot: false,
-        needs_relogin: false,
-        verify: "rocminfo | head -n 5",
-        notes: &[
-            "Rootless podman additionally needs `--userns=keep-id` and a host user that is in the render group; podman maps it through.",
-        ],
-        applies_on: LINUX_ONLY,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-11-iommu",
-        title: "Add iommu=pt to the kernel command line",
-        rationale: "Multi-GPU jobs hang when the IOMMU is in the default 'on' mode with translation; pass-through mode fixes the hang. This requires editing GRUB and rebooting; we will not do that for you.",
-        auto_applicable: false,
-        commands: &[
-            "cat /proc/cmdline",
-            "sudo $EDITOR /etc/default/grub        # add iommu=pt to GRUB_CMDLINE_LINUX_DEFAULT",
-            "sudo update-grub                       # Debian/Ubuntu",
-            "sudo grub2-mkconfig -o /boot/grub2/grub.cfg   # Fedora/RHEL",
-            "# Reboot, then retry the multi-GPU workload.",
-        ],
-        needs_sudo: true,
-        needs_reboot: true,
-        needs_relogin: false,
-        verify: "cat /proc/cmdline | grep -o 'iommu=\\w*'",
-        notes: &[],
-        applies_on: LINUX_ONLY,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-12-installer",
-        title: "Reset amdgpu-install state and reinstall",
-        rationale: "amdgpu-install left a half-configured DKMS / repo state. Run the documented uninstall, clean up, and reinstall without the flag that broke things (commonly --accept-eula on newer installers).",
-        auto_applicable: false,
-        commands: &[
-            "sudo amdgpu-install --uninstall",
-            "sudo apt autoremove --purge -y",
-            "sudo apt update",
-            "sudo amdgpu-install --usecase=rocm,hip",
-        ],
-        needs_sudo: true,
-        needs_reboot: true,
-        needs_relogin: false,
-        verify: "dpkg -l | grep -E 'rocm|amdgpu' | head -n 20 && rocminfo | head -n 5",
-        notes: &[
-            "If `apt autoremove --purge` warns it will remove unrelated packages, stop and resolve those by hand before continuing.",
-        ],
-        applies_on: LINUX_ONLY,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-13-hip-sdk-missing",
-        title: "Install the AMD HIP SDK for Windows",
-        rationale: "Your framework links against HIP but the HIP SDK isn't installed on this host. The runtime DLLs (amdhip64_X.dll, hipblas.dll, hsa-runtime64.dll) and hipInfo.exe ship inside the SDK installer.",
-        auto_applicable: false,
-        commands: &[
-            "# Download and install the HIP SDK (matched to your framework's HIP major):",
-            "#   https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html",
-            "# After install, reopen the shell so HIP_PATH and PATH pick up the new install.",
-        ],
-        needs_sudo: false,
-        needs_reboot: false,
-        needs_relogin: false,
-        verify: "powershell -NoProfile -Command \"& \\\"$env:HIP_PATH\\bin\\hipInfo.exe\\\" | Select-Object -First 5\"",
-        notes: &[
-            "If you only need PyTorch on Windows AMD and don't need the C/C++ HIP toolchain, the TheRock wheels bundle their own HIP runtime and may not require a system HIP SDK install.",
-        ],
-        applies_on: WINDOWS_ONLY,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-14-adrenalin-too-old",
-        title: "Update the Adrenalin / kernel-mode driver",
-        rationale: "The HIP SDK is installed but the AMD kernel-mode driver (Adrenalin / Adrenalin Pro) is older than the SDK release notes call out. The user-space SDK and the driver have to match.",
-        auto_applicable: false,
-        commands: &[
-            "# Cross-check the HIP SDK release notes for the exact driver pairing:",
-            "#   https://rocm.docs.amd.com/projects/install-on-windows/en/latest/install/install.html",
-            "# Then download the matching driver from:",
-            "#   https://www.amd.com/en/support",
-            "# Reboot after the install for the kernel-mode driver to take effect.",
-        ],
-        needs_sudo: false,
-        needs_reboot: true,
-        needs_relogin: false,
-        verify: "powershell -NoProfile -Command \"(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -like '*AMD*' -or $_.Name -like '*Radeon*' } | Select-Object -First 1).DriverVersion\"",
-        notes: &[],
-        applies_on: WINDOWS_ONLY,
-        runner: None,
-    },
-    FixRecipe {
-        fix_id: "fix-15-msvc-redist",
-        title: "Install the MSVC 2015-2022 runtime redistributable",
-        rationale: "The HIP SDK's amdhip64_X.dll links against the MSVC 2015-2022 runtime. When vcruntime140.dll / vcruntime140_1.dll aren't on PATH, `import torch` fails with a missing-DLL error that points at vcruntime140_1.dll, not at the HIP runtime itself.",
-        auto_applicable: false,
-        commands: &[
-            "# Download and install (x64):",
-            "#   https://aka.ms/vs/17/release/vc_redist.x64.exe",
-            "# After the install, reopen the shell and re-run your import / hipInfo check.",
-        ],
-        needs_sudo: false,
-        needs_reboot: false,
-        needs_relogin: false,
-        verify: "where vcruntime140.dll && where vcruntime140_1.dll",
-        notes: &[
-            "If installing the redistributable still leaves a missing-DLL error, the failing DLL is probably amdhip64_X.dll itself; that points at fix-13-hip-sdk-missing rather than this fix.",
-        ],
-        applies_on: WINDOWS_ONLY,
-        runner: None,
-    },
-];
-
-fn find_recipe(fix_id: &str) -> Option<&'static FixRecipe> {
-    RECIPES.iter().find(|r| r.fix_id == fix_id)
-}
-
-const fn current_os() -> &'static str {
-    if runtime_is_windows() {
-        "windows"
-    } else if runtime_is_linux() {
-        "linux"
-    } else {
-        "other"
-    }
-}
-
-/// Whether `value` is a `rocm diagnose` ranking position (`#2`, or a bare `2`)
-/// rather than a fix-id.
-///
-/// Used only to turn an unknown-id refusal into a corrective one; it never
-/// selects a fix, because a position is meaningful only within the report that
-/// produced it and `fix` has no memory of that report.
-fn looks_like_a_diagnosis_position(value: &str) -> bool {
-    let trimmed = value.trim();
-    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
-}
-
-/// List every fix-id (id, kind, OS scope, title).
-#[must_use]
-pub fn list_recipes() -> String {
-    use std::fmt::Write as _;
-    let mut out = String::from("Available fix-ids (mirror the diagnosis catalog):\n");
-    // The markers were printed with nothing saying what they mean.
-    out.push_str(
-        "  AUTO = `rocm fix <id>` can carry it out; PRINT-ONLY = it prints the steps for you to run.\n",
-    );
-    for r in RECIPES {
-        let kind = if r.auto_applicable {
-            "AUTO"
-        } else {
-            "PRINT-ONLY"
-        };
-        let scope = r.applies_on.join("/");
-        let _ = writeln!(
-            out,
-            "  [{kind:>10}] [{scope:>14}] {}  -- {}",
-            r.fix_id, r.title
-        );
-    }
-    out
-}
-
-fn print_recipe(r: &FixRecipe) {
-    println!("Fix:        {}  -- {}", r.fix_id, r.title);
-    println!("OS scope:   {}", r.applies_on.join(", "));
-    println!("Rationale:  {}", r.rationale);
-    if !r.commands.is_empty() {
-        println!("Commands:");
-        for c in r.commands {
-            println!("  $ {c}");
-        }
-    }
-    let mut flags = Vec::new();
-    if r.needs_sudo {
-        flags.push("requires sudo");
-    }
-    if r.needs_reboot {
-        flags.push("requires reboot");
-    }
-    if r.needs_relogin {
-        flags.push("requires re-login");
-    }
-    if !r.auto_applicable {
-        flags.push("manual only (this command will NOT run it)");
-    }
-    if !flags.is_empty() {
-        println!("Flags:      {}", flags.join(", "));
-    }
-    for n in r.notes {
-        println!("Note:       {n}");
-    }
-    if !r.verify.is_empty() {
-        println!("Verify:     {}", r.verify);
-    }
-}
+pub(crate) use catalog::{
+    COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED, IGPU_PIN_LINUX, IGPU_PIN_WINDOWS, IGPU_QUERY_LINUX,
+    IGPU_QUERY_WINDOWS, IGPU_VERIFY, RENDER_GROUP_VERIFY, is_catalog_id, path_export_line,
+};
+pub use catalog::{class_on, needs_on};
+pub use consent::{DRY_RUN_NOTICE, NON_INTERACTIVE_REFUSAL};
+pub use manifest::{
+    CATALOG_CONTRACT_VERSION, CatalogManifest, ManifestEntry, ManifestPlatform, catalog_manifest,
+    catalog_manifest_json,
+};
+pub use options::{FixClass, FixOptions, exit};
+pub(crate) use render::format_flags;
+pub use render::{fix_plan_text, list_recipes};
+pub(crate) use render_group::{
+    DEVICE_STAT_FORMAT, PlanReader, getent_answered, getent_args, no_target_reason,
+    parse_device_stat, parse_getent_group, render_group_targets, usermod_args,
+};
+pub use runners::{FixPreview, fix_preview_text};
+// The catalog's test-only oracles, which the `diagnose` module holds its own copies of
+// a recipe to.
+#[cfg(test)]
+pub(crate) use catalog::{
+    OLDEST_ROCM_MAJOR_THE_CLI_INSTALLS, acting_fix_ids, assert_engine_shell_boundary_is_labelled,
+    assert_needs_reboot_matches_the_catalog, assert_plan_matches_the_catalog_copy,
+    fails_in_windows_powershell, recipe_applies_on, recipe_linux_verify, recipe_rationale,
+    recipe_verify_notes_and_run_commands, torch_rocm_indexes_named_in,
+};
+#[cfg(all(test, windows))]
+pub(crate) use catalog::{ShellRun, run_typed_in_cmd_and_powershell};
 
 /// Apply (or print) the fix identified by `fix_id`. Returns the process exit code.
 #[must_use]
 pub fn apply(fix_id: &str, opts: &FixOptions) -> i32 {
     let Some(recipe) = find_recipe(fix_id) else {
-        eprintln!("Unknown fix-id: {fix_id}");
+        fail!("{} {fix_id}", exit::UNKNOWN_ID_PREFIX);
         if looks_like_a_diagnosis_position(fix_id) {
             // `rocm diagnose` ranks findings `#1`, `#2`, and users reach for that
             // number here. It is a position in one report, not a name -- and it
-            // does not line up with the catalog's `fix-1 … fix-15` either, so a
+            // does not line up with the catalog's `fix-N` names either, so a
             // bare "unknown id" left them with nothing to correct.
-            eprintln!(
-                "`{fix_id}` looks like a position in a `rocm diagnose` report, not a fix-id."
-            );
-            eprintln!(
-                "Use the `id:` shown against that cause — `rocm diagnose` prints an `apply with:` line you can copy."
-            );
-        } else {
-            eprintln!("Run `rocm diagnose` to see which fix-id applies.");
-        }
-        return 2;
-    };
-    print_recipe(recipe);
-    println!();
-
-    let os = current_os();
-    if !recipe.applies_on.contains(&os) {
-        println!(
-            "This fix only applies on: {}. Running OS is: {os}.",
-            recipe.applies_on.join(", ")
-        );
-        return 3;
-    }
-    if !recipe.auto_applicable {
-        println!("This fix is print-only (manual change required).");
-        println!("Copy the commands above, run them yourself, then verify with:");
-        if !recipe.verify.is_empty() {
-            println!("  $ {}", recipe.verify);
-        }
-        return 0;
-    }
-    if let Some(runner) = recipe.runner {
-        runner(opts)
-    } else {
-        // Internal error (auto-applicable recipe with no runner) -> 1, not 4
-        // (4 is reserved for "attempted but the command failed").
-        eprintln!("Internal error: auto-applicable recipe has no runner.");
-        1
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Consent / environment helpers
-// ---------------------------------------------------------------------------
-
-fn confirm(prompt: &str, assume_yes: bool) -> bool {
-    if assume_yes {
-        return true;
-    }
-    if !std::io::stdin().is_terminal() {
-        println!("Non-interactive shell and --yes not passed; refusing to apply.");
-        return false;
-    }
-    print!("{prompt} [y/N]: ");
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return false;
-    }
-    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
-fn is_root() -> bool {
-    run("id", &["-u"], QUERY_TIMEOUT).1.trim() == "0"
-}
-
-/// Pick the shell rc file to append to (.zshrc for zsh, else .bashrc).
-fn shell_rc_file() -> Option<PathBuf> {
-    let home = home_dir()?;
-    let shell = std::env::var("SHELL").unwrap_or_default();
-    let primary = if shell.contains("zsh") {
-        home.join(".zshrc")
-    } else {
-        home.join(".bashrc")
-    };
-    if !primary.exists() && home.join(".bashrc").exists() {
-        Some(home.join(".bashrc"))
-    } else {
-        Some(primary)
-    }
-}
-
-fn append_line(path: &Path, header: &str, line: &str) -> std::io::Result<()> {
-    use std::fs::OpenOptions;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "\n{header}")?;
-    writeln!(file, "{line}")
-}
-
-// ---------------------------------------------------------------------------
-// Runners (one per auto-applicable fix)
-// ---------------------------------------------------------------------------
-
-/// fix-4: add the current user to the render group (and 'video' for safety).
-fn run_render_group(opts: &FixOptions) -> i32 {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_default();
-    if user.is_empty() {
-        println!("Could not determine current user from $USER/$LOGNAME.");
-        return 3;
-    }
-    if !which("usermod") {
-        println!("`usermod` not on PATH; cannot add groups.");
-        return 3;
-    }
-    let root = is_root();
-    if !which("sudo") && !root {
-        println!("`sudo` is not on PATH and we are not root; cannot add groups.");
-        return 3;
-    }
-    let (program, args): (&str, Vec<String>) = if root {
-        (
-            "usermod",
-            vec![
-                "-a".into(),
-                "-G".into(),
-                "render,video".into(),
-                user.clone(),
-            ],
-        )
-    } else {
-        (
-            "sudo",
-            vec![
-                "usermod".into(),
-                "-a".into(),
-                "-G".into(),
-                "render,video".into(),
-                user.clone(),
-            ],
-        )
-    };
-    println!("Will run: {program} {}", args.join(" "));
-    if opts.dry_run {
-        println!("(dry-run; not executed)");
-        return 0;
-    }
-    if !confirm("Add user to render,video groups?", opts.yes) {
-        return 5;
-    }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (rc, out, err) = run(program, &arg_refs, RUN_TIMEOUT);
-    print!("{out}");
-    eprint!("{err}");
-    if rc != 0 {
-        println!("usermod exited {rc}; group membership NOT changed.");
-        return 4;
-    }
-    println!("Added {user} to render,video.");
-    println!(
-        "IMPORTANT: log out and back in (or reboot) for the membership to take effect in new shells and services. `newgrp render` patches the current shell only."
-    );
-    0
-}
-
-/// fix-2: help the user clear HSA_OVERRIDE_GFX_VERSION for future shells.
-fn run_unset_override(opts: &FixOptions) -> i32 {
-    if runtime_is_windows() {
-        run_unset_override_windows(opts)
-    } else {
-        run_unset_override_linux()
-    }
-}
-
-fn run_unset_override_linux() -> i32 {
-    let current = std::env::var("HSA_OVERRIDE_GFX_VERSION").unwrap_or_default();
-    if current.is_empty() {
-        println!("HSA_OVERRIDE_GFX_VERSION is already unset in this shell.");
-    } else {
-        println!("HSA_OVERRIDE_GFX_VERSION={current} is set in this shell.");
-        println!("In your current shell, run:");
-        println!("  unset HSA_OVERRIDE_GFX_VERSION");
-        println!("(This command can't unset it in your parent shell; it only sees a copy.)");
-    }
-    let Some(home) = home_dir() else {
-        return 0;
-    };
-    let candidates = [
-        home.join(".bashrc"),
-        home.join(".bash_profile"),
-        home.join(".zshrc"),
-        home.join(".profile"),
-        home.join(".config").join("fish").join("config.fish"),
-    ];
-    let hits: Vec<PathBuf> = candidates
-        .into_iter()
-        .filter(|f| {
-            std::fs::read_to_string(f).is_ok_and(|b| b.contains("HSA_OVERRIDE_GFX_VERSION"))
-        })
-        .collect();
-    if hits.is_empty() {
-        println!("\nNo persistent HSA_OVERRIDE_GFX_VERSION found in your shell rc files.");
-        return 0;
-    }
-    println!("\nPersistent HSA_OVERRIDE_GFX_VERSION found in:");
-    for f in &hits {
-        println!("  - {}", f.display());
-    }
-    println!(
-        "\nRemove or comment those lines manually. This command does NOT edit your shell rc files for you; that's your dotfiles. Suggested:"
-    );
-    for f in &hits {
-        println!(
-            "  $ $EDITOR {}   # delete or comment the HSA_OVERRIDE_GFX_VERSION line",
-            f.display()
-        );
-    }
-    0
-}
-
-fn run_unset_override_windows(opts: &FixOptions) -> i32 {
-    let current = std::env::var("HSA_OVERRIDE_GFX_VERSION").unwrap_or_default();
-    if current.is_empty() {
-        println!("HSA_OVERRIDE_GFX_VERSION is not set in this shell.");
-    } else {
-        println!("HSA_OVERRIDE_GFX_VERSION={current} is set in this shell.");
-        println!("Note: clearing it in your Windows env scope does NOT affect this");
-        println!("already-open shell -- close and reopen your terminal afterwards.");
-    }
-    let user_val = ps_env_scope("HSA_OVERRIDE_GFX_VERSION", "User");
-    let machine_val = ps_env_scope("HSA_OVERRIDE_GFX_VERSION", "Machine");
-    if user_val.is_empty() && machine_val.is_empty() {
-        println!("\nNo persistent HSA_OVERRIDE_GFX_VERSION found in either the User");
-        println!("or Machine env scope. You're done after closing/reopening shells.");
-        return 0;
-    }
-    println!("\nPersistent HSA_OVERRIDE_GFX_VERSION found in:");
-    if !user_val.is_empty() {
-        println!("  User scope:    {user_val}");
-    }
-    if !machine_val.is_empty() {
-        println!("  Machine scope: {machine_val}");
-    }
-    if !user_val.is_empty() {
-        println!("\nClear from the User scope (no admin needed):");
-        println!("  Will run: setx HSA_OVERRIDE_GFX_VERSION \"\"");
-        if opts.dry_run {
-            println!("  (dry-run; not executed)");
-        } else if confirm("Clear HSA_OVERRIDE_GFX_VERSION from User scope?", opts.yes) {
-            let (rc, out, err) = run("setx", &["HSA_OVERRIDE_GFX_VERSION", ""], RUN_TIMEOUT);
-            print!("{out}");
-            eprint!("{err}");
-            if rc != 0 {
-                println!("setx exited {rc}; User scope NOT changed.");
-                return 4;
+            for line in diagnosis_position_refusal(fix_id) {
+                fail!("{line}");
             }
-            println!("Cleared from User scope. Reopen your terminal for it to take effect.");
+        } else {
+            fail!("Run `rocm diagnose` to see which fix-id applies.");
+        }
+        return exit::UNKNOWN_ID;
+    };
+    act_on(recipe, opts)
+}
+
+/// What `rocm fix <id>` will do with an entry on this host.
+///
+/// Every decision lives in [`plan_of`] and every message lives in [`act_on`], so
+/// the two can be checked apart. The split exists because several of these end
+/// in exit code 0: a test that watched only the code could not tell
+/// [`Plan::Unfixable`] from [`Plan::PrintSteps`], and the difference matters —
+/// the second tells the user to copy commands, which an unfixable entry does not
+/// have.
+// No `PartialEq`: `Run` carries a function pointer, whose comparison is not
+// meaningful. Tests match on the variant instead.
+#[derive(Debug, Clone, Copy)]
+enum Plan {
+    /// The entry does not apply on the running OS.
+    WrongMachine,
+    /// No reliable fix exists. Name the problem and change nothing.
+    Unfixable,
+    /// Hand off to the recipe's runner, carried here so [`act_on`] cannot
+    /// reach this arm without one.
+    Run(fn(&FixOptions) -> i32),
+    /// The catalog says the CLI carries this out, and nothing can.
+    MissingRunner,
+    /// Print the steps for the user to carry out.
+    PrintSteps,
+}
+
+/// Decide what to do with `recipe` here. No output, no side effects.
+fn plan_of(recipe: &FixRecipe) -> Plan {
+    let Some(platform) = recipe.platform(current_os()) else {
+        return Plan::WrongMachine;
+    };
+    if platform.class == FixClass::DiagnoseOnly {
+        return Plan::Unfixable;
+    }
+    // The class says what happens to the *machine*; it does not say whether a
+    // runner runs. `fix-2-unset-override` is print-only on Linux and still has
+    // real work to do there -- it reads the live value and scans five rc files
+    // to name the ones that set it. Gating the runner on the class would throw
+    // that away and print a generic "copy the commands above" in its place.
+    if let Some(runner) = recipe.runner {
+        return Plan::Run(runner);
+    }
+    if platform.class.applies_itself() {
+        return Plan::MissingRunner;
+    }
+    Plan::PrintSteps
+}
+
+/// Everything `apply` does once the id has resolved to a recipe.
+///
+/// Split out from [`apply`] so the class gate can be reached with a recipe the
+/// catalog does not contain, which keeps every class's branch reachable from a
+/// test however few entries the catalog happens to carry for it.
+/// [`FixClass::DiagnoseOnly`] had no member at all until
+/// `info-20-gpu-no-rocm-support`, the first; the seam is what exercised its
+/// branch before that, and still covers any class the catalog later empties.
+#[must_use]
+fn act_on(recipe: &FixRecipe, opts: &FixOptions) -> i32 {
+    // The plan and the blank line after it (`plan_preamble`).
+    print_recipe(recipe);
+
+    // Exhaustive on purpose. An arm removed here is a compile error rather than
+    // a silent fall-through to the next branch, which is how a disabled guard
+    // would otherwise keep returning the same exit code and pass its own test.
+    match plan_of(recipe) {
+        Plan::WrongMachine => {
+            fail!(
+                "This fix only applies on: {}. Running OS is: {}.",
+                recipe.os_scope().join(", "),
+                current_os()
+            );
+            exit::NOT_APPLICABLE
+        }
+        Plan::Unfixable => {
+            // Not an error, so not a nonzero code: the command did everything it
+            // could, which is name the problem. NOT_APPLICABLE would say "not
+            // applicable *here*", a claim that would send a caller looking for
+            // another machine to run it on.
+            println!("This problem has no reliable fix, so this command changes nothing.");
+            println!("The explanation above is the whole of what is known about it.");
+            exit::OK
+        }
+        Plan::Run(runner) => runner(opts),
+        Plan::MissingRunner => {
+            // A recipe the catalog says the CLI carries out, with nothing to
+            // carry it out with -> INTERNAL, not FAILED (which is reserved for
+            // "attempted, and a command or the read it planned from failed").
+            // Held by
+            // `a_recipe_that_acts_has_a_runner`.
+            fail!("Internal error: a recipe the catalog says is applied here has no runner.");
+            exit::INTERNAL
+        }
+        Plan::PrintSteps => {
+            println!("This fix is print-only (manual change required).");
+            println!("Copy the commands above, run them yourself, then verify with:");
+            for step in verify_steps(recipe) {
+                println!("{step}");
+            }
+            exit::OK
         }
     }
-    if !machine_val.is_empty() {
-        println!(
-            "\nThe Machine scope value cannot be cleared without an Admin shell. Either run an elevated PowerShell and execute:"
-        );
-        println!(
-            "  [Environment]::SetEnvironmentVariable('HSA_OVERRIDE_GFX_VERSION', $null, 'Machine')"
-        );
-        println!(
-            "or remove it through System Properties -> Environment Variables -> System variables. This command does NOT elevate itself."
-        );
-    }
-    0
-}
-
-/// fix-6: persist the ROCm/HIP bin directory on PATH (with consent).
-fn run_path_export(opts: &FixOptions) -> i32 {
-    if runtime_is_windows() {
-        run_path_export_windows(opts)
-    } else {
-        run_path_export_linux(opts)
-    }
-}
-
-fn run_path_export_linux(opts: &FixOptions) -> i32 {
-    // Same resolver `examine` uses, so the line we append names the install the
-    // report pointed at -- including a versioned root like /opt/rocm-6.4.1.
-    let Some(install) = crate::discover_rocm_installs().into_iter().next() else {
-        println!("No ROCm install found; nothing to add to PATH.");
-        return 3;
-    };
-    let bin_path = install.path.join("bin");
-    if !bin_path.is_dir() {
-        println!(
-            "{} does not exist; nothing to add to PATH.",
-            bin_path.display()
-        );
-        return 3;
-    }
-    let bin_dir_owned = bin_path.to_string_lossy().into_owned();
-    let bin_dir = bin_dir_owned.as_str();
-    let Some(rc_file) = shell_rc_file() else {
-        println!("Could not determine your home directory.");
-        return 3;
-    };
-    let export_line = format!("export PATH=\"{bin_dir}:$PATH\"");
-    if let Ok(existing) = std::fs::read_to_string(&rc_file)
-        && existing
-            .lines()
-            .any(|l| l.contains("PATH=") && l.contains(bin_dir))
-    {
-        println!(
-            "{} already adds {bin_dir} to PATH; no change.",
-            rc_file.display()
-        );
-        return 0;
-    }
-    println!("Plan: append the following line to {}:", rc_file.display());
-    println!("  {export_line}");
-    if opts.dry_run {
-        println!("(dry-run; not executed)");
-        return 0;
-    }
-    if !confirm(&format!("Append to {}?", rc_file.display()), opts.yes) {
-        return 5;
-    }
-    if let Err(exc) = append_line(
-        &rc_file,
-        "# Added by rocm examine (fix-6-path)",
-        &export_line,
-    ) {
-        println!("Failed to write {}: {exc}", rc_file.display());
-        return 4;
-    }
-    println!(
-        "Appended to {}. Open a new shell or run `source {}` for the change to take effect.",
-        rc_file.display(),
-        rc_file.display()
-    );
-    0
-}
-
-fn run_path_export_windows(opts: &FixOptions) -> i32 {
-    let mut sdk_path = std::env::var("HIP_PATH").unwrap_or_default();
-    if sdk_path.is_empty() {
-        sdk_path = newest_rocm_install_dir();
-    }
-    if sdk_path.is_empty() {
-        println!("No HIP SDK install found. Run fix-13-hip-sdk-missing first.");
-        return 3;
-    }
-    let bin_dir = Path::new(&sdk_path).join("bin");
-    if !bin_dir.is_dir() {
-        println!(
-            "{} does not exist on disk; HIP SDK install looks incomplete.",
-            bin_dir.display()
-        );
-        return 3;
-    }
-    let bin_dir = bin_dir.to_string_lossy().into_owned();
-    let user_path = ps_env_scope("PATH", "User");
-    if !user_path.is_empty() && user_path.to_lowercase().contains(&bin_dir.to_lowercase()) {
-        println!("User PATH already contains {bin_dir}; no change.");
-        return 0;
-    }
-    let new_path = if user_path.is_empty() {
-        bin_dir.clone()
-    } else {
-        format!("{user_path};{bin_dir}")
-    };
-    println!("Plan: prepend {bin_dir} to your User PATH:");
-    println!("  setx PATH \"{new_path}\"");
-    if opts.dry_run {
-        println!("(dry-run; not executed)");
-        return 0;
-    }
-    if !confirm("Update User PATH?", opts.yes) {
-        return 5;
-    }
-    let (rc, out, err) = run("setx", &["PATH", &new_path], RUN_TIMEOUT);
-    print!("{out}");
-    eprint!("{err}");
-    if rc != 0 {
-        println!("setx exited {rc}; User PATH NOT changed.");
-        return 4;
-    }
-    println!(
-        "Added {bin_dir} to your User PATH. setx only takes effect in NEW shells -- close this terminal and reopen it before re-running hipInfo."
-    );
-    0
-}
-
-/// fix-9: persist HIP_VISIBLE_DEVICES so the iGPU is hidden.
-fn run_hip_visible_devices(opts: &FixOptions) -> i32 {
-    if let Some(idx) = opts.device_index.filter(|&i| i < 0) {
-        println!("--device-index must be >= 0 (got {idx}).");
-        return 3;
-    }
-    if runtime_is_windows() {
-        run_hip_visible_devices_windows(opts)
-    } else {
-        run_hip_visible_devices_linux(opts)
-    }
-}
-
-fn run_hip_visible_devices_linux(opts: &FixOptions) -> i32 {
-    let Some(idx) = opts.device_index else {
-        println!(
-            "Run `rocminfo | grep -E 'Agent |Marketing|gfx'` and identify the row of your DISCRETE GPU (the iGPU is typically Agent 1). Then re-run with --device-index N."
-        );
-        return 3;
-    };
-    let Some(rc_file) = shell_rc_file() else {
-        println!("Could not determine your home directory.");
-        return 3;
-    };
-    let export_line = format!("export HIP_VISIBLE_DEVICES={idx}");
-    if let Ok(existing) = std::fs::read_to_string(&rc_file)
-        && existing.contains("HIP_VISIBLE_DEVICES=")
-    {
-        println!(
-            "{} already sets HIP_VISIBLE_DEVICES; edit by hand rather than appending a second copy.",
-            rc_file.display()
-        );
-        return 0;
-    }
-    println!("Plan: append the following line to {}:", rc_file.display());
-    println!("  {export_line}");
-    if opts.dry_run {
-        println!("(dry-run; not executed)");
-        return 0;
-    }
-    if !confirm(&format!("Append to {}?", rc_file.display()), opts.yes) {
-        return 5;
-    }
-    if let Err(exc) = append_line(
-        &rc_file,
-        "# Added by rocm examine (fix-9-igpu-dgpu)",
-        &export_line,
-    ) {
-        println!("Failed to write {}: {exc}", rc_file.display());
-        return 4;
-    }
-    println!(
-        "Appended to {}. Open a new shell for the change to take effect, then re-run your workload.",
-        rc_file.display()
-    );
-    0
-}
-
-fn run_hip_visible_devices_windows(opts: &FixOptions) -> i32 {
-    let Some(idx) = opts.device_index else {
-        println!("Run the following to identify the discrete GPU's index:");
-        println!(
-            "  & \"$env:HIP_PATH\\bin\\hipInfo.exe\" | Select-String \"device#|Name|gcnArchName\""
-        );
-        println!(
-            "Then re-run with --device-index N (the iGPU is typically device# 0; the dGPU is usually device# 1)."
-        );
-        return 3;
-    };
-    let existing = ps_env_scope("HIP_VISIBLE_DEVICES", "User");
-    if !existing.is_empty() {
-        println!(
-            "User scope already sets HIP_VISIBLE_DEVICES={existing:?}; remove or update it manually rather than overwriting from this command."
-        );
-        return 0;
-    }
-    println!("Plan: persist HIP_VISIBLE_DEVICES in the User env scope:");
-    println!("  setx HIP_VISIBLE_DEVICES {idx}");
-    if opts.dry_run {
-        println!("(dry-run; not executed)");
-        return 0;
-    }
-    if !confirm("Set HIP_VISIBLE_DEVICES in the User scope?", opts.yes) {
-        return 5;
-    }
-    let (rc, out, err) = run(
-        "setx",
-        &["HIP_VISIBLE_DEVICES", &idx.to_string()],
-        RUN_TIMEOUT,
-    );
-    print!("{out}");
-    eprint!("{err}");
-    if rc != 0 {
-        println!("setx exited {rc}; HIP_VISIBLE_DEVICES NOT changed.");
-        return 4;
-    }
-    println!(
-        "setx only takes effect in NEW shells -- close this terminal and reopen it before re-running your workload."
-    );
-    0
-}
-
-/// Read a Windows environment variable from a given scope via PowerShell.
-fn ps_env_scope(var: &str, scope: &str) -> String {
-    let script = format!("[Environment]::GetEnvironmentVariable('{var}','{scope}')");
-    let (rc, out, _) = run(
-        "powershell",
-        &["-NoProfile", "-Command", &script],
-        QUERY_TIMEOUT,
-    );
-    if rc == 0 {
-        out.trim().to_owned()
-    } else {
-        String::new()
-    }
-}
-
-/// Newest ROCm/HIP SDK install root on this host, or empty if there is none.
-///
-/// This was the third independent Windows install scan in the codebase, and it
-/// disagreed with the other two on every axis that matters: it searched
-/// `C:\Program Files (x86)\AMD\ROCm` where the resolver searches
-/// `C:\Program Files\ROCm`, it sorted with a plain `versions.sort()` so `6.2`
-/// outranked `6.10`, and it accepted any directory whose name began with a
-/// digit without checking for an install marker. So `fix-6-path` could put an
-/// older SDK — or an empty directory — on the user's PATH.
-///
-/// It now asks the same resolver as `examine`, which also means `$ROCM_PATH` is
-/// honoured here for the first time.
-fn newest_rocm_install_dir() -> String {
-    crate::discover_rocm_installs()
-        .into_iter()
-        .next()
-        .map(|install| install.path.to_string_lossy().into_owned())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_is_linux;
+    use catalog::{RECIPES, on};
+    use render::verify_lines;
 
-    /// Plant a directory the shared resolver will accept as a ROCm install.
-    /// `bin/rocminfo` is one of the markers it gates on; a bare directory is
-    /// deliberately not enough.
-    fn plant_install(root: &std::path::Path) {
-        std::fs::create_dir_all(root.join("bin")).expect("create planted install");
-        std::fs::write(root.join("bin").join("rocminfo"), "").expect("write marker");
+    /// Whether a recipe applies on the platform the test is running on.
+    ///
+    /// Gating on `runtime_is_linux()` stopped being the same question once WSL
+    /// became its own family: a WSL host is Linux, but a Linux-scoped recipe is
+    /// correctly refused there.
+    fn recipe_applies_here(fix_id: &str) -> bool {
+        find_recipe(fix_id).is_some_and(|r| r.platform(current_os()).is_some())
     }
 
+    /// A recipe that exists only here, to reach a class the catalog has no
+    /// member of.
+    fn unfixable_recipe(class: FixClass) -> FixRecipe {
+        FixRecipe {
+            fix_id: "fix-0-not-in-the-catalog",
+            title: "A problem that can be named but not repaired",
+            rationale: "Synthetic. Exists to drive the class gate in `act_on`.",
+            commands: &[],
+            needs_sudo: false,
+            needs_reboot: false,
+            needs_relogin: false,
+            verify: "",
+            verify_linux: None,
+            notes: &[],
+            doc_url: None,
+            applies_on: Box::leak(Box::new([on(current_os(), class)])),
+            runner: None,
+        }
+    }
+
+    /// `DIAGNOSE-ONLY` reports success, because naming the problem *is* the
+    /// whole job.
+    ///
+    /// The distinction this pins is 0 against 3. Exit 3 is "not applicable on
+    /// this machine", which would send a caller looking for a different machine
+    /// to run the fix on; there is no such machine, because there is no fix.
+    /// Driven through the synthetic recipe rather than through
+    /// `info-20-gpu-no-rocm-support`, the catalog's one `DIAGNOSE-ONLY` entry,
+    /// so the exit code stays pinned to the class and not to whichever entries
+    /// happen to carry it.
     #[test]
-    #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
-    fn the_path_fix_finds_the_install_the_rest_of_the_cli_found() {
-        // Discriminating on purpose: the scanner this replaces looked only in
-        // two hardcoded `C:\Program Files` directories and ignored $ROCM_PATH
-        // outright, so it returned nothing here no matter what was planted.
-        // Going through the shared resolver is what makes this pass -- and is
-        // what stops fix-6-path putting 6.2 on PATH when 6.10 is installed.
-        let root = std::env::temp_dir().join(format!(
-            "rocm-fix-path-resolver-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let install = root.join("rocm-6.10.0");
-        plant_install(&install);
-
-        let previous = std::env::var_os("ROCM_PATH");
-        unsafe {
-            std::env::set_var("ROCM_PATH", &install);
-        }
-        let found = newest_rocm_install_dir();
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("ROCM_PATH", value),
-                None => std::env::remove_var("ROCM_PATH"),
-            }
-        }
-        std::fs::remove_dir_all(&root).ok();
-
+    fn a_problem_with_no_reliable_fix_reports_success_and_does_not_look_portable() {
+        let opts = FixOptions::default();
         assert_eq!(
-            found,
-            install.to_string_lossy(),
-            "fix-6-path must resolve installs the same way examine does"
+            act_on(&unfixable_recipe(FixClass::DiagnoseOnly), &opts),
+            0,
+            "an unfixable problem is not an error and is not a wrong-machine result"
         );
-    }
-
-    #[test]
-    #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
-    fn the_path_fix_reports_nothing_rather_than_a_directory_with_no_install_in_it() {
-        // The old scan accepted any directory whose name started with a digit,
-        // so an empty leftover could be put on PATH. The resolver requires a
-        // marker.
-        let root = std::env::temp_dir().join(format!(
-            "rocm-fix-path-empty-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let empty = root.join("6.10");
-        std::fs::create_dir_all(&empty).expect("create empty dir");
-
-        let previous = std::env::var_os("ROCM_PATH");
-        unsafe {
-            std::env::set_var("ROCM_PATH", &empty);
-        }
-        let found = newest_rocm_install_dir();
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("ROCM_PATH", value),
-                None => std::env::remove_var("ROCM_PATH"),
-            }
-        }
-        std::fs::remove_dir_all(&root).ok();
-
+        // The code alone does not pin the branch: print-only exits 0 as well, so
+        // an assertion on the code would survive the unfixable arm being
+        // disabled, and the user would be told to copy commands that do not
+        // exist. This is the part that only holds while the arm is reached.
         assert!(
-            found.is_empty(),
-            "an empty directory is not an install, but {found:?} was returned"
+            matches!(
+                plan_of(&unfixable_recipe(FixClass::DiagnoseOnly)),
+                Plan::Unfixable
+            ),
+            "DIAGNOSE-ONLY must not fall through to the print-the-steps path"
+        );
+        for actionable in [FixClass::Auto, FixClass::NeedsArgument, FixClass::PrintOnly] {
+            assert!(
+                !matches!(plan_of(&unfixable_recipe(actionable)), Plan::Unfixable),
+                "{actionable:?} has something to offer and must not be treated as unfixable"
+            );
+        }
+    }
+
+    /// The same recipe, reclassified, takes a different path — so the assertion
+    /// above is about the class and not about the synthetic recipe's emptiness.
+    ///
+    /// Without this pairing, `act_on` could ignore the class entirely and both
+    /// this test and the one above would still pass: a runner-less print-only
+    /// recipe also returns 0. What separates them is the OS gate, which a
+    /// recipe scoped to another platform fails.
+    #[test]
+    fn the_class_gate_is_reached_only_after_the_platform_gate() {
+        let opts = FixOptions::default();
+        let elsewhere = FixRecipe {
+            applies_on: Box::leak(Box::new([on(
+                if current_os() == "windows" {
+                    "linux"
+                } else {
+                    "windows"
+                },
+                FixClass::DiagnoseOnly,
+            )])),
+            ..unfixable_recipe(FixClass::DiagnoseOnly)
+        };
+        assert_eq!(
+            act_on(&elsewhere, &opts),
+            3,
+            "a recipe that does not apply here is a wrong-machine result, whatever its class"
         );
     }
 
+    /// The published `internal` description: a recipe the catalog says the CLI
+    /// carries out here, with no runner to carry it out, is the CLI's own fault
+    /// and exits with the code published as `internal`, not `failed`.
+    /// `a_recipe_that_acts_has_a_runner` keeps the real catalog off this path;
+    /// this drives the path itself with a synthetic recipe.
     #[test]
-    fn every_recipe_id_is_unique_and_covers_the_catalog() {
-        let mut ids: Vec<&str> = RECIPES.iter().map(|r| r.fix_id).collect();
-        ids.sort_unstable();
-        let count = ids.len();
-        ids.dedup();
-        assert_eq!(ids.len(), count, "duplicate fix-id in RECIPES");
-        assert_eq!(count, 15, "expected 15 catalog entries");
+    fn a_recipe_the_catalog_says_is_applied_with_no_runner_exits_internal() {
+        // `Auto` is the class that says the CLI applies the fix itself
+        // (`FixClass::applies_itself`); a runner-less `NeedsArgument` entry only
+        // prints steps, so it is not this path.
+        let recipe = unfixable_recipe(FixClass::Auto);
+        let plan = plan_of(&recipe);
+        assert!(matches!(plan, Plan::MissingRunner), "{plan:?}");
+        assert_eq!(
+            act_on(&recipe, &FixOptions::default()),
+            exit::INTERNAL,
+            "an AUTO entry with no runner must exit with the code published as internal"
+        );
     }
 
+    /// A Linux verify line is only worth having on a recipe that applies on
+    /// Linux or WSL; on any other it could never be run.
     #[test]
-    fn auto_applicable_recipes_have_a_runner() {
-        for r in RECIPES {
-            assert_eq!(
-                r.auto_applicable,
-                r.runner.is_some(),
-                "{}: auto_applicable must match presence of a runner",
+    fn a_linux_verify_line_belongs_to_a_recipe_that_applies_on_linux_or_wsl() {
+        let with_one: Vec<&FixRecipe> = RECIPES
+            .iter()
+            .filter(|r| r.verify_linux.is_some())
+            .collect();
+        assert!(
+            !with_one.is_empty(),
+            "no recipe carries a Linux verify line"
+        );
+        for r in with_one {
+            assert!(
+                r.platform("linux").is_some() || r.platform("wsl").is_some(),
+                "{} has a Linux verify line but does not apply on Linux or WSL",
                 r.fix_id
             );
         }
     }
 
     #[test]
-    fn exactly_the_four_known_fixes_are_auto() {
-        let auto: Vec<&str> = RECIPES
-            .iter()
-            .filter(|r| r.auto_applicable)
-            .map(|r| r.fix_id)
-            .collect();
+    fn a_print_only_plan_labels_its_linux_verify_step() {
+        let mut recipe = unfixable_recipe(FixClass::PrintOnly);
+        recipe.verify = "hipcc --version";
+        assert_eq!(verify_steps(&recipe), ["  $ hipcc --version"]);
+        recipe.verify_linux = Some("rocminfo | head -n 5");
         assert_eq!(
-            auto,
-            vec![
-                "fix-2-unset-override",
-                "fix-4-render-group",
-                "fix-6-path",
-                "fix-9-igpu-dgpu"
+            verify_steps(&recipe),
+            [
+                "  $ hipcc --version",
+                "  $ rocminfo | head -n 5   # Linux, WSL"
             ]
         );
+        recipe.verify = "";
+        recipe.verify_linux = None;
+        assert!(verify_steps(&recipe).is_empty() && verify_lines(&recipe).is_empty());
+    }
+
+    #[test]
+    fn the_published_exit_codes_are_the_ones_apply_returns() {
+        // Reachable without a machine in a particular state, so they are worth
+        // pinning here: an unknown id and a recipe for another platform.
+        let manifest = catalog_manifest();
+        assert_eq!(
+            apply("fix-does-not-exist", &FixOptions::default()),
+            manifest.exit_codes["unknown_id"],
+            "an unknown id must exit with the code the manifest publishes for it"
+        );
+        assert_eq!(
+            apply(fix_id_for_another_platform(), &FixOptions::default()),
+            manifest.exit_codes["not_applicable"],
+            "a recipe for another platform must exit with the published code"
+        );
+        // The map is a contract in itself: dropping a name would leave a reader
+        // unable to interpret a code it still receives.
+        for name in [
+            "ok",
+            "internal",
+            "unknown_id",
+            "not_applicable",
+            "failed",
+            "declined",
+        ] {
+            assert!(
+                manifest.exit_codes.contains_key(name),
+                "the published exit-code map is missing `{name}`"
+            );
+        }
+    }
+
+    /// A catalog entry that cannot apply on the platform running the test.
+    fn fix_id_for_another_platform() -> &'static str {
+        RECIPES
+            .iter()
+            .find(|r| r.platform(current_os()).is_none())
+            .map(|r| r.fix_id)
+            .expect("every platform has an entry belonging to a different one")
     }
 
     #[test]
@@ -1113,7 +406,7 @@ mod tests {
 
     #[test]
     fn dry_run_never_mutates_and_returns_zero_for_auto_linux_fix() {
-        if !runtime_is_linux() {
+        if !recipe_applies_here("fix-2-unset-override") {
             return;
         }
         // fix-2 unset-override is print-only on linux (no mutation regardless);
@@ -1127,12 +420,44 @@ mod tests {
     }
 
     #[test]
-    fn print_only_fix_returns_zero() {
-        if !runtime_is_linux() {
+    fn fix_9_without_device_index_is_print_only_and_returns_zero() {
+        if !recipe_applies_here("fix-9-igpu-dgpu") {
+            // Refused at the OS gate here (WSL is its own family), which is a
+            // different assertion -- covered by the inapplicable-recipe test.
             return;
         }
-        let code = apply("fix-5-amdgpu-load", &FixOptions::default());
-        assert_eq!(code, 0);
+        // Regression: the missing `--device-index` branch only prints the
+        // query that identifies the dGPU, so it is a print-only preview and
+        // must return 0 -- not the environment/OS code 3. A dry-run without the
+        // argument must likewise succeed, since the runner never mutates.
+        for dry_run in [false, true] {
+            let opts = FixOptions {
+                dry_run,
+                ..FixOptions::default()
+            };
+            let code = apply("fix-9-igpu-dgpu", &opts);
+            assert_eq!(
+                code, 0,
+                "fix-9 without --device-index (dry_run={dry_run}) must be a print-only success"
+            );
+        }
+    }
+
+    #[test]
+    fn print_only_fix_returns_zero() {
+        // Pick a recipe that applies on THIS platform rather than naming a Linux
+        // one: the assertion is about print-only recipes succeeding, and hunting
+        // for an applicable one keeps it meaningful on every lane.
+        let fix_id = RECIPES
+            .iter()
+            .find(|r| {
+                r.platform(current_os())
+                    .is_some_and(|p| p.class == FixClass::PrintOnly)
+            })
+            .map(|r| r.fix_id)
+            .expect("every supported platform has at least one print-only recipe");
+        let code = apply(fix_id, &FixOptions::default());
+        assert_eq!(code, 0, "{fix_id} is print-only here and must succeed");
     }
 
     #[test]
@@ -1145,56 +470,459 @@ mod tests {
     }
 
     #[test]
-    fn list_includes_all_ids() {
-        let listing = list_recipes();
-        for r in RECIPES {
-            assert!(listing.contains(r.fix_id), "listing missing {}", r.fix_id);
-        }
-    }
-
-    #[test]
-    fn listing_explains_its_applicability_markers() {
-        // The markers were emitted with nothing saying what they mean, leaving
-        // the reader to guess whether PRINT-ONLY was a debug flag.
-        let listing = list_recipes();
-        assert!(
-            listing.contains("AUTO =") && listing.contains("PRINT-ONLY ="),
-            "the listing must explain its markers:\n{listing}"
-        );
-    }
-
-    #[test]
-    fn diagnosis_positions_are_recognised_as_positions() {
-        // What `rocm diagnose` shows as `#1`/`#2`, plus the bare number a user
-        // might type instead.
-        for value in ["#1", "#2", "1", "12", " #3 "] {
-            assert!(
-                looks_like_a_diagnosis_position(value),
-                "{value} should read as a ranking position"
-            );
-        }
-        // Real ids and other typos must keep the generic refusal — claiming a
-        // fix-id is a "position" would be worse than saying nothing.
-        for value in [
-            "fix-4-render-group",
-            "fix-1-arch",
-            "bogus",
-            "#",
-            "",
-            "fix-#1",
-        ] {
-            assert!(
-                !looks_like_a_diagnosis_position(value),
-                "{value} should NOT read as a ranking position"
-            );
-        }
-    }
-
-    #[test]
     fn a_position_argument_is_refused_with_the_same_exit_code() {
         // Still 2: this is clearer wording on an existing refusal, not a new
         // behaviour that a script could start depending on.
         assert_eq!(apply("#1", &FixOptions::default()), 2);
         assert_eq!(apply("bogus", &FixOptions::default()), 2);
+
+        // ROCMAI-543: the two lines `apply` writes to stderr on this path must
+        // be plain ASCII, or a Windows console on the OEM code page renders the
+        // punctuation as mojibake like `ΓÇö`. The exit code above says nothing
+        // about them, and `fail!` writes past any in-process capture.
+        let refusal = diagnosis_position_refusal("#1");
+        for line in &refusal {
+            assert!(
+                line.is_ascii(),
+                "the position-argument refusal must be ASCII-only (ROCMAI-543): {line}"
+            );
+        }
+        // Both halves still have to do their job: name what the user typed, and
+        // name where the real id is printed.
+        assert!(refusal[0].contains("#1"), "refusal: {refusal:?}");
+        assert!(
+            refusal[1].contains("id:") && refusal[1].contains("apply with:"),
+            "the refusal must keep pointing at the `id:`/`apply with:` lines \
+             `rocm diagnose` prints: {refusal:?}"
+        );
+    }
+
+    /// What [`scan_exit_code_literals`] found in a source file.
+    #[derive(Default)]
+    struct ExitCodeScan {
+        /// The `-> i32` functions it inspected, so a test can notice when a
+        /// reorder or rename leaves it looking at fewer of them than it should.
+        checked: Vec<String>,
+        /// `function: literal` for each integer literal reported as a result.
+        bare: Vec<String>,
+    }
+
+    /// Whether a `cfg` predicate holds only in test builds: `test`, or an
+    /// `all(..)` with such a member, or an `any(..)` of which every member is
+    /// such. `not(..)` and every other predicate are not.
+    fn cfg_requires_test(meta: &syn::Meta) -> bool {
+        match meta {
+            syn::Meta::Path(path) => path.is_ident("test"),
+            syn::Meta::List(list) => {
+                let Ok(members) = syn::parse::Parser::parse2(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    list.tokens.clone(),
+                ) else {
+                    return false;
+                };
+                if list.path.is_ident("all") {
+                    members.iter().any(cfg_requires_test)
+                } else if list.path.is_ident("any") {
+                    !members.is_empty() && members.iter().all(cfg_requires_test)
+                } else {
+                    false
+                }
+            }
+            syn::Meta::NameValue(_) => false,
+        }
+    }
+
+    /// Whether `attrs` carry a `#[cfg(..)]` that holds only in test builds, such
+    /// as `#[cfg(test)]` or `#[cfg(all(test, windows))]`.
+    fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Meta>()
+                    .is_ok_and(|meta| cfg_requires_test(&meta))
+        })
+    }
+
+    /// The text of `expr` when it is an integer literal in any spelling
+    /// (`4`, `4_i32`, `0x4`, `-1`).
+    fn int_literal(expr: &syn::Expr) -> Option<String> {
+        match expr {
+            syn::Expr::Lit(lit) => match &lit.lit {
+                syn::Lit::Int(int) => Some(int.to_string()),
+                _ => None,
+            },
+            syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+                int_literal(&unary.expr).map(|text| format!("-{text}"))
+            }
+            syn::Expr::Paren(paren) => int_literal(&paren.expr),
+            _ => None,
+        }
+    }
+
+    /// Whether `expr` can evaluate to an integer literal: it is one, or an `if`,
+    /// `match` or block with a literal result in some branch.
+    fn yields_literal(expr: &syn::Expr) -> bool {
+        let mut branches = FunctionResults::default();
+        branches.result(expr);
+        !branches.literals.is_empty()
+    }
+
+    fn pattern_name(pat: &syn::Pat) -> Option<String> {
+        match pat {
+            syn::Pat::Ident(ident) => Some(ident.ident.to_string()),
+            syn::Pat::Type(typed) => pattern_name(&typed.pat),
+            _ => None,
+        }
+    }
+
+    /// The results of one function body: the integer literals it returns, and
+    /// the names it returns that were set to an integer literal.
+    #[derive(Default)]
+    struct FunctionResults {
+        literals: Vec<String>,
+        returned_names: Vec<String>,
+        literal_locals: std::collections::HashSet<String>,
+    }
+
+    impl FunctionResults {
+        /// Record `expr`, a value the function hands back: look through the
+        /// branches of an `if` or `match` and the block of a tail expression.
+        fn result(&mut self, expr: &syn::Expr) {
+            if let Some(text) = int_literal(expr) {
+                self.literals.push(text);
+                return;
+            }
+            match expr {
+                syn::Expr::Path(path) => {
+                    if let Some(name) = path.path.get_ident() {
+                        self.returned_names.push(name.to_string());
+                    }
+                }
+                syn::Expr::Paren(paren) => self.result(&paren.expr),
+                syn::Expr::Block(block) => self.tail(&block.block),
+                syn::Expr::Unsafe(block) => self.tail(&block.block),
+                syn::Expr::If(branch) => {
+                    self.tail(&branch.then_branch);
+                    if let Some((_, otherwise)) = &branch.else_branch {
+                        self.result(otherwise);
+                    }
+                }
+                syn::Expr::Match(matched) => {
+                    for arm in &matched.arms {
+                        self.result(&arm.body);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn tail(&mut self, block: &syn::Block) {
+            if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last() {
+                self.result(expr);
+            }
+        }
+    }
+
+    impl<'ast> syn::visit::Visit<'ast> for FunctionResults {
+        fn visit_expr_return(&mut self, ret: &'ast syn::ExprReturn) {
+            if let Some(expr) = &ret.expr {
+                self.result(expr);
+            }
+            syn::visit::visit_expr_return(self, ret);
+        }
+
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if let (Some(name), Some(init)) = (pattern_name(&local.pat), &local.init)
+                && yields_literal(&init.expr)
+            {
+                self.literal_locals.insert(name);
+            }
+            syn::visit::visit_local(self, local);
+        }
+
+        fn visit_expr_assign(&mut self, assign: &'ast syn::ExprAssign) {
+            if let syn::Expr::Path(target) = &*assign.left
+                && let Some(name) = target.path.get_ident()
+                && yields_literal(&assign.right)
+            {
+                self.literal_locals.insert(name.to_string());
+            }
+            syn::visit::visit_expr_assign(self, assign);
+        }
+
+        // A `return` inside a closure or a nested function is that function's
+        // result, not this one's.
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+
+        fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+    }
+
+    fn scan_function(sig: &syn::Signature, body: &syn::Block, scan: &mut ExitCodeScan) {
+        let returns_i32 = matches!(
+            &sig.output,
+            syn::ReturnType::Type(_, ty)
+                if matches!(&**ty, syn::Type::Path(path) if path.path.is_ident("i32"))
+        );
+        if !returns_i32 {
+            return;
+        }
+        let name = sig.ident.to_string();
+        let mut results = FunctionResults::default();
+        syn::visit::Visit::visit_block(&mut results, body);
+        results.tail(body);
+        for literal in &results.literals {
+            scan.bare.push(format!("{name}: {literal}"));
+        }
+        for local in &results.returned_names {
+            if results.literal_locals.contains(local) {
+                scan.bare
+                    .push(format!("{name}: `{local}` is set to an integer literal"));
+            }
+        }
+        scan.checked.push(name);
+    }
+
+    fn scan_items(items: &[syn::Item], scan: &mut ExitCodeScan) {
+        for item in items {
+            match item {
+                syn::Item::Fn(function) if !is_cfg_test(&function.attrs) => {
+                    scan_function(&function.sig, &function.block, scan);
+                }
+                syn::Item::Impl(imp) if !is_cfg_test(&imp.attrs) => {
+                    for item in &imp.items {
+                        if let syn::ImplItem::Fn(method) = item {
+                            scan_function(&method.sig, &method.block, scan);
+                        }
+                    }
+                }
+                syn::Item::Mod(module) if !is_cfg_test(&module.attrs) => {
+                    if let Some((_, items)) = &module.content {
+                        scan_items(items, scan);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Find the integer literals that a free or `impl` function returning `i32`
+    /// reports as its result, in `source`, wherever in the file it sits.
+    ///
+    /// It parses the source, so the spelling of the literal does not matter
+    /// (`4i32`, `4_i32`, `0x4`, `-1`), nor does the layout (a one-line `match`,
+    /// a `return 3` with no semicolon, a comment). A literal counts when it is
+    /// the operand of a `return`, the function's tail expression, an arm of a
+    /// tail `if` or `match`, or a local that was set to such a value and is then
+    /// returned by name (tracked by name, without scoping, so an unrelated local
+    /// of the same name can be flagged: a spurious failure, never a miss).
+    ///
+    /// What it does not see: trait default methods, a function nested in a
+    /// function body, a return type spelled through an alias, a literal reaching
+    /// the result through a cast or arithmetic, a helper that returns it, or a
+    /// value read from a struct. So this is a net under the `exit::` constants,
+    /// not a proof that no runner can return a number of its own.
+    fn scan_exit_code_literals(source: &str) -> ExitCodeScan {
+        let file = syn::parse_file(source).expect("the source parses");
+        let mut scan = ExitCodeScan::default();
+        scan_items(&file.items, &mut scan);
+        scan
+    }
+
+    #[test]
+    fn the_bare_exit_code_lint_flags_each_way_of_writing_one() {
+        let scan = scan_exit_code_literals(
+            r"
+            fn tail() -> i32 { 0 }
+            fn returned() -> i32 { return 3; }
+            fn no_semicolon(x: bool) -> i32 { if x { return 3 } exit::OK }
+            fn branches(x: bool) -> i32 { if x { 5 } else { exit::OK } }
+            fn one_line_match(r: Result<(), ()>) -> i32 { match r { Ok(_) => 0, Err(_) => 4 } }
+            fn suffixed() -> i32 { return 4i32; }
+            fn underscored() -> i32 { return 4_i32; }
+            fn hex() -> i32 { return 0x4; }
+            fn negative() -> i32 { return -1; }
+            fn via_local() -> i32 { let rc = 4; rc }
+            fn via_typed_local() -> i32 { let rc: i32 = 4; rc }
+            fn via_assignment() -> i32 { let mut rc = exit::OK; rc = 4; rc }
+            fn via_if_local(c: bool) -> i32 { let code = if c { 3 } else { exit::OK }; return code; }
+            fn via_match_local(rc: i32) -> i32 { let code = match rc { 1 => exit::OK, _ => 4 }; code }
+            fn in_else(c: bool) -> i32 { if c { exit::OK } else { 4 } }
+            fn in_block_arm(r: Result<(), ()>) -> i32 { match r { Ok(_) => exit::OK, Err(_) => { 4 } } }
+            fn in_unsafe() -> i32 { unsafe { 4 } }
+            fn parenthesised() -> i32 { (4) }
+            fn returned_parenthesised() -> i32 { return (4); }
+            fn parenthesised_branch(c: bool) -> i32 { (if c { 4 } else { exit::OK }) }
+            struct Runner;
+            impl Runner { fn method(&self) -> i32 { 3 } }
+            mod inner { pub fn nested() -> i32 { 5 } }
+            #[cfg(not(test))]
+            fn not_test() -> i32 { 3 }
+            #[cfg(any(test, windows))]
+            fn maybe_test() -> i32 { 3 }
+            ",
+        );
+        assert_eq!(
+            scan.bare,
+            [
+                "tail: 0",
+                "returned: 3",
+                "no_semicolon: 3",
+                "branches: 5",
+                "one_line_match: 0",
+                "one_line_match: 4",
+                "suffixed: 4i32",
+                "underscored: 4_i32",
+                "hex: 0x4",
+                "negative: -1",
+                "via_local: `rc` is set to an integer literal",
+                "via_typed_local: `rc` is set to an integer literal",
+                "via_assignment: `rc` is set to an integer literal",
+                "via_if_local: `code` is set to an integer literal",
+                "via_match_local: `code` is set to an integer literal",
+                "in_else: 4",
+                "in_block_arm: 4",
+                "in_unsafe: 4",
+                "parenthesised: 4",
+                "returned_parenthesised: 4",
+                "parenthesised_branch: 4",
+                "method: 3",
+                "nested: 5",
+                "not_test: 3",
+                "maybe_test: 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_bare_exit_code_lint_leaves_named_constants_and_unrelated_integers_alone() {
+        let scan = scan_exit_code_literals(
+            r"
+            fn named(x: bool) -> i32 { if x { return exit::FAILED; } exit::OK }
+            fn compares(rc: i32) -> i32 { if rc != 0 { return exit::FAILED; } exit::OK }
+            fn other_integers() -> i32 {
+                let width = 80;
+                let _ = width;
+                for _ in 0..3 {}
+                exit::OK
+            }
+            fn commented() -> i32 {
+                // return 5; is what this used to say
+                exit::OK
+            }
+            fn closure() -> i32 {
+                let f = |x: i32| { return 7; };
+                f(1);
+                exit::OK
+            }
+            fn not_a_runner() -> usize { 3 }
+            fn nested() -> i32 { fn inner() -> i32 { 7 } exit::OK }
+            #[cfg(test)]
+            mod tests { fn in_tests() -> i32 { 3 } }
+            #[cfg(all(test, windows))]
+            mod windows_tests { fn in_tests() -> i32 { 3 } }
+            #[cfg(test)]
+            fn test_only() -> i32 { 3 }
+            #[cfg(test)]
+            struct TestRunner;
+            #[cfg(test)]
+            impl TestRunner { fn method(&self) -> i32 { 3 } }
+            ",
+        );
+        assert_eq!(scan.bare, Vec::<String>::new());
+        assert_eq!(
+            scan.checked,
+            [
+                "named",
+                "compares",
+                "other_integers",
+                "commented",
+                "closure",
+                "nested"
+            ]
+        );
+    }
+
+    /// Every runner reports its result through `exit::`, so the published
+    /// manifest and the code that produces the codes are meant not to come to
+    /// disagree. [`scan_exit_code_literals`] says what the check can and cannot
+    /// see; `rc != 0` on a child's own status is not a runner result and is not
+    /// matched.
+    #[test]
+    fn fix_runners_return_named_exit_constants_not_integers() {
+        let mut scan = scan_exit_code_literals(include_str!("fix.rs"));
+        // The module root and its children are one body of code, so the scan
+        // covers `fix.rs` and every file in `fix/`. The list below is held to
+        // the directory, so a child added without being listed fails the test
+        // rather than silently going unscanned.
+        let children: [(&str, &str); 7] = [
+            ("catalog.rs", include_str!("fix/catalog.rs")),
+            ("consent.rs", include_str!("fix/consent.rs")),
+            ("manifest.rs", include_str!("fix/manifest.rs")),
+            ("options.rs", include_str!("fix/options.rs")),
+            ("render.rs", include_str!("fix/render.rs")),
+            ("render_group.rs", include_str!("fix/render_group.rs")),
+            ("runners.rs", include_str!("fix/runners.rs")),
+        ];
+        let mut on_disk: Vec<String> =
+            std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fix"))
+                .expect("the fix/ directory is readable")
+                .map(|entry| {
+                    entry
+                        .expect("a directory entry is readable")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .filter(|name| {
+                    std::path::Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext == "rs")
+                })
+                .collect();
+        on_disk.sort();
+        let listed: Vec<&str> = children.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            on_disk, listed,
+            "every file in fix/ must be listed here, or the exit-code lint skips it"
+        );
+        for (_, source) in children {
+            let more = scan_exit_code_literals(source);
+            scan.checked.extend(more.checked);
+            scan.bare.extend(more.bare);
+        }
+        // A reorder or a rename must not leave the scan looking at fewer
+        // runners than it should without anyone noticing.
+        for runner in [
+            "apply",
+            "act_on",
+            "run_render_group",
+            "render_group_with",
+            "run_unset_override",
+            "run_unset_override_linux",
+            "report_persistent_override",
+            "run_unset_override_windows",
+            "unset_override_windows_with",
+            "report_and_clear_override_windows",
+            "run_path_export",
+            "run_path_export_linux",
+            "run_path_export_windows",
+            "path_export_windows",
+            "run_hip_visible_devices",
+            "run_hip_visible_devices_linux",
+            "pin_device_in_rc_file",
+            "run_hip_visible_devices_windows",
+            "hip_visible_devices_windows",
+        ] {
+            assert!(
+                scan.checked.iter().any(|name| name == runner),
+                "the scan no longer inspects `{runner}`; checked: {:?}",
+                scan.checked
+            );
+        }
+        assert_eq!(
+            scan.bare,
+            Vec::<String>::new(),
+            "use exit::OK, exit::NOT_APPLICABLE, exit::FAILED or exit::DECLINED"
+        );
     }
 }

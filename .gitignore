@@ -1,5 +1,5 @@
 /target
-# Crate-local target/ dirs (the Lemonade tests write scratch trees there).
+# Crate-local target/ dirs.
 **/target/
 /target-codex-*
 /target-rocm-*
@@ -13,7 +13,22 @@ active-implementation-log.md
 current-user-asks.md
 __pycache__/
 /.hawkeye-bin/
+# skillgauge writes its JSON run reports here.
+/.skillscope/
+/.skillgauge/
 /.claude
+/.supergoal/
 /plans/
 /workspace/
 /e2e-consolidated-report.md
+# Default outputs of the rocm-dash-tui gen_cast and gen_screenshots examples when
+# run from the repository root.
+/rocm-dash.cast
+/screenshots/
+
+# Sphinx docs: _toc.yml is generated from _toc.yml.in at build time
+docs/rocm-docs/sphinx/_toc.yml
+docs/rocm-docs/_build/
+
+# macOS Finder metadata
+.DS_Store

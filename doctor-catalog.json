@@ -1,0 +1,499 @@
+{
+  "contract_version": 1,
+  "entries": [
+    {
+      "id": "fix-1-arch",
+      "title": "GPU gfx target not in framework arch list",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "windows",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false,
+      "doc_url": "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html"
+    },
+    {
+      "id": "fix-2-unset-override",
+      "title": "Unset HSA_OVERRIDE_GFX_VERSION",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "windows",
+          "class": "auto"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-3-rocm-kernel",
+      "title": "ROCm/distro/kernel triple unsupported",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": true,
+      "needs_relogin": false,
+      "doc_url": "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html"
+    },
+    {
+      "id": "fix-4-render-group",
+      "title": "Add user to render/video groups",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "auto"
+        }
+      ],
+      "needs_sudo": true,
+      "needs_reboot": false,
+      "needs_relogin": true
+    },
+    {
+      "id": "fix-5-amdgpu-load",
+      "title": "Load amdgpu (and clear any blacklist)",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": true,
+      "needs_reboot": true,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-6-path",
+      "title": "Add the ROCm/HIP bin directory to PATH",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "auto"
+        },
+        {
+          "os": "windows",
+          "class": "auto"
+        },
+        {
+          "os": "wsl",
+          "class": "auto"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-7-stale-repos",
+      "title": "Quarantine duplicate AMD repos",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": true,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-8-wheel-rocm",
+      "title": "Reinstall the framework against the system ROCm/HIP X.Y release",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "windows",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false,
+      "doc_url": "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html"
+    },
+    {
+      "id": "fix-9-igpu-dgpu",
+      "title": "Hide the iGPU with HIP_VISIBLE_DEVICES",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "needs-argument",
+          "needs": "--device-index"
+        },
+        {
+          "os": "windows",
+          "class": "needs-argument",
+          "needs": "--device-index"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-10-container",
+      "title": "Re-launch the container with AMD devices passed through",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-11-iommu",
+      "title": "Add iommu=pt to the kernel command line",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": true,
+      "needs_reboot": true,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-12-installer",
+      "title": "Reset repo-native install state and reinstall",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": true,
+      "needs_reboot": true,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-13-hip-sdk-missing",
+      "title": "Install the AMD HIP SDK for Windows",
+      "platforms": [
+        {
+          "os": "windows",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false,
+      "doc_url": "https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html"
+    },
+    {
+      "id": "fix-14-adrenalin-too-old",
+      "title": "Update the Adrenalin / kernel-mode driver",
+      "platforms": [
+        {
+          "os": "windows",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": true,
+      "needs_relogin": false,
+      "doc_url": "https://rocm.docs.amd.com/projects/install-on-windows/en/latest/install/install.html"
+    },
+    {
+      "id": "fix-15-msvc-redist",
+      "title": "Install the MSVC 2015-2022 runtime redistributable",
+      "platforms": [
+        {
+          "os": "windows",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false,
+      "doc_url": "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    },
+    {
+      "id": "fix-16-vllm-oom",
+      "title": "vLLM ran the GPU out of memory at startup",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-17-torch-dlpack",
+      "title": "Restore the engine's pinned torch (torch-c-dlpack-ext loads the CUDA variant)",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-wsl-1-gpu-not-exposed",
+      "title": "Expose the GPU to the WSL distro (/dev/dxg)",
+      "platforms": [
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-wsl-2-dxcore-missing",
+      "title": "Restore the WSL DXCore libraries",
+      "platforms": [
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": true,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-wsl-3-rocdxg-missing",
+      "title": "Install ROCDXG in the WSL distro",
+      "platforms": [
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": true,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-wsl-4-rocdxg-not-linked",
+      "title": "Refresh the linker cache so ROCDXG is loadable",
+      "platforms": [
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": true,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-wsl-5-distro-too-old",
+      "title": "Move to a distro release the WSL path supports",
+      "platforms": [
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-wsl-6-host-driver-too-old",
+      "title": "Update the AMD driver on the Windows host",
+      "platforms": [
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-wsl-7-wsl1",
+      "title": "Convert the distro from WSL 1 to WSL 2",
+      "platforms": [
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-18-comgr-conflict",
+      "title": "Code object manager library does not belong to the active HIP runtime",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-19-shm-too-small",
+      "title": "Raise the shared memory allowance",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": true,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-21-msvc-redist-outdated",
+      "title": "Update the MSVC 2015-2022 runtime redistributable",
+      "platforms": [
+        {
+          "os": "windows",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false,
+      "doc_url": "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    },
+    {
+      "id": "fix-22-display-driver-old",
+      "title": "Look for a newer AMD display driver (advice only)",
+      "platforms": [
+        {
+          "os": "windows",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": true,
+      "needs_relogin": false,
+      "doc_url": "https://www.amd.com/en/support"
+    },
+    {
+      "id": "info-20-gpu-no-rocm-support",
+      "title": "GPU has no ROCm/HIP support (Vulkan backend still works)",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "diagnose-only"
+        },
+        {
+          "os": "windows",
+          "class": "diagnose-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false,
+      "doc_url": "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html"
+    },
+    {
+      "id": "fix-23-vllm-extension-load",
+      "title": "Find why a vLLM compiled extension did not load (op missing from torch.ops)",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    },
+    {
+      "id": "fix-24-vllm-gpu-memory-fault",
+      "title": "Work around a GPU memory fault while vLLM initialises its KV cache",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "wsl",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
+    }
+  ],
+  "exit_codes": {
+    "declined": 5,
+    "failed": 4,
+    "internal": 1,
+    "not_applicable": 3,
+    "ok": 0,
+    "unknown_id": 2
+  },
+  "exit_code_descriptions": {
+    "declined": "The fix needed confirmation and did not get it: the user answered no, or stdin is not a terminal and `--yes` was not given. Nothing the confirmation guarded was changed.",
+    "failed": "A step of the fix failed: a command it ran exited non-zero or could not be started, a file it wrote could not be written, or a read of state it needed before planning did not complete (on Windows, the current User value that fix-2, fix-6, and fix-9 with a device index read first, and for fix-2 the Machine value too, even under `--dry-run`). The change that step was to make was not made. If a command instead did not finish (it timed out or was stopped), the change may or may not have been made: stderr says how to check it and which `rocm fix` to re-run.",
+    "internal": "The CLI is inconsistent with itself (a recipe it says it can carry out, with nothing to carry it out with); never a fault of the machine. Exit 1 is also any other error the command reports on stderr, such as `--json` combined with a fix-id.",
+    "not_applicable": "The entry exists but cannot be used here: it is for another platform, the host lacks something the fix cannot do without (a tool it runs, or `sudo` when not root; an install it points at; the current user's name; or a home directory to write a file in), or an argument it was given is one it cannot use, such as a negative device index written `--device-index=-1`. Nothing was tried. Written with a space instead, `--device-index -1` is a usage error and exits 2 (see `unknown_id`).",
+    "ok": "Nothing failed: the fix was applied, found nothing to change (already in place, or a setting it leaves for you to edit), was previewed with `--dry-run`, or only printed what to do (steps to run yourself, or the explanation of a diagnose-only entry); or the catalog was listed. A `--dry-run` preview is not always 0: it exits 3 or 4 when the fix cannot be planned.",
+    "unknown_id": "No catalog entry has that fix-id; no fix step was run, and a stderr line starts with `Unknown fix-id:`. Exit 2 is also what the argument parser returns for a malformed command line (an unknown option, a missing value, or a value it cannot read, such as a non-number for `--device-index`, or a negative one written after a space, `--device-index -1`, which it reads as an unknown option), before any fix-id is looked up; that refusal has a stderr line starting with `error:` and never says `Unknown fix-id:`. Another line, such as a one-time `rocm:` notice, can come first. The code alone cannot tell the two apart; the message can."
+  }
+}

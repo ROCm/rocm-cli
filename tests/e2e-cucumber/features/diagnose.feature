@@ -5,60 +5,64 @@ Feature: Diagnosing failures and listing fixes
   # remediations. Both are black-box and GPU-independent (no serve, no download,
   # no mutation), so every scenario here runs on the mock lane / per-PR tier.
   #
-  # The catalog is OS-gated (the checkers only run on linux/windows), so these
-  # scenarios do NOT assert a specific fix-id — the top match is environment-
-  # dependent. They assert the SHAPE of a diagnosis (a scored match with an id
-  # and a plan) and the query/refusal contracts.
-
-  # @requires-bare-metal: these two need the catalog to actually produce a match.
-  # On WSL2 the catalog is deliberately not run at all — that platform uses
-  # /dev/dxg and the Windows host driver, so bare-metal Linux diagnoses would be
-  # false positives — which leaves these scenarios with no premise there. That is
-  # designed behaviour with its own unit test, not a bug, so they are skipped
-  # rather than xfail'd. `@requires-os:linux` would not do it: WSL2 is linux.
-  @id:diagnose-matches-known-symptom @requires-bare-metal
-  Scenario: 1 - Diagnosing a recognised failure reports a likely cause and a fix
+  # The catalog is platform-gated (linux, windows and wsl each select their own
+  # entries), so these scenarios do NOT assert a specific fix-id — the top match
+  # is environment-dependent. They assert the SHAPE of a diagnosis (a scored match
+  # with an id and a plan) and the query/refusal contracts.
+  #
+  # These two used to carry @requires-bare-metal, because WSL2 ran no catalog at
+  # all and so had no premise for a match. WSL2 has its own entries now, and the
+  # symptom-keyword checks that were always valid there run too, so both hold on
+  # every supported platform and the tag is gone.
+  @id:diagnose-matches-known-symptom
+  Scenario: diagnose-01 - Diagnosing a recognised failure reports a likely cause and a fix
     Given a user who hit a known ROCm failure
     When the user asks the CLI to diagnose that symptom
     Then the CLI reports a likely cause with a suggested fix
     And every reported cause comes with a command that applies it
+    And every reported cause states its remediation flags
 
   @id:diagnose-always-offers-a-way-forward
-  Scenario: 2 - Diagnosing any failure always gives the user a way to escalate
+  Scenario: diagnose-02 - Diagnosing any failure always gives the user a way to escalate
     Given a user who hit a failure the CLI does not recognise
     When the user asks the CLI to diagnose that symptom in machine-readable form
     Then the CLI always points to somewhere the problem can be reported
 
-  @id:diagnose-json-has-match-flag @requires-bare-metal
-  Scenario: 3 - A diagnosis is available in machine-readable form for tooling
+  @id:diagnose-json-has-match-flag
+  Scenario: diagnose-03 - A diagnosis is available in machine-readable form for tooling
     Given a user who hit a known ROCm failure
     When the user asks the CLI to diagnose that symptom in machine-readable form
     Then the result is machine-readable and identifies the matched cause
 
-  @id:fix-lists-known-recipes
-  Scenario: 4 - The user can see every fix the CLI knows how to apply
+  @id:diagnose-fix-lists-known-recipes
+  Scenario: diagnose-04 - The user can see every fix the CLI knows how to apply
     When the user asks the CLI which fixes it offers
     Then the CLI lists the fixes it can apply
     And each fix indicates whether the CLI can apply it automatically
     And the listing explains what those indicators mean
 
-  @id:fix-dry-run-changes-nothing
-  Scenario: 5 - Previewing a fix explains the change without making it
+  # This scenario exercises `rocm fix <id> --dry-run` (print_recipe's `Flags:`
+  # line), not the `rocm diagnose` report itself -- see diagnose-01's "states
+  # its remediation flags" step for the equivalent `flags:` line on that
+  # surface.
+  @id:diagnose-fix-dry-run-changes-nothing
+  Scenario: diagnose-05 - Previewing a fix explains the change without making it
     Given a user who has chosen a known fix
     When the user previews that fix without applying it
     Then the CLI describes what the fix would change
     And nothing on the machine is changed
+    And the preview states plainly that this fix is manual only
 
-  @id:fix-unknown-id-rejected
-  Scenario: 6 - Asking for a fix the CLI does not know is refused clearly
+  @id:diagnose-fix-unknown-id-rejected
+  Scenario: diagnose-06 - Asking for a fix the CLI does not know is refused clearly
     Given a user who names a fix the CLI does not offer
     When the user asks the CLI to apply that fix
     Then the CLI refuses and explains that the fix is not recognised
 
   # A diagnosis ranks causes `#1`, `#2`; reaching for that number here is the
   # natural mistake, and it used to get the same bare "unknown id" as a typo.
-  @id:fix-position-argument-rejected
-  Scenario: 7 - Asking for a fix by its position in the diagnosis is corrected
+  @id:diagnose-fix-position-argument-rejected
+  Scenario: diagnose-07 - Asking for a fix by its position in the diagnosis is corrected
     Given a user who refers to a cause by its position in the diagnosis
     When the user asks the CLI to apply that fix
     Then the CLI refuses and explains that a position is not a fix-id
@@ -72,14 +76,22 @@ Feature: Diagnosing failures and listing fixes
   # same recipe persists through `setx` into the user environment, which the
   # suite cannot plant or read back safely. The gate itself is shared code, so
   # this still guards it — just not the Windows persistence step.
-  @id:fix-requires-agreement-before-changing-anything @requires-os:linux
-  Scenario: 8 - A fix that changes the machine is not applied without agreement
+  #
+  # @requires-bare-metal on top of that: the scenario needs a fix that both
+  # applies here AND reaches the consent gate, and only fix-9 does that on a host
+  # with nothing installed. fix-9 does not apply on WSL2 — a single device with
+  # no topology cannot have an iGPU/dGPU collision — so there the run stops at
+  # the wrong-platform refusal before the gate is ever reached. That is designed
+  # behaviour, not a bug, so it is a skip rather than an xfail. The gate is
+  # shared code and stays covered by the mock and Linux GPU lanes.
+  @id:diagnose-fix-requires-agreement-before-changing-anything @requires-os:linux @requires-bare-metal
+  Scenario: diagnose-08 - A fix that changes the machine is not applied without agreement
     Given a user who has chosen a fix that would change the machine
     When the user asks the CLI to apply it without agreeing to the change
     Then the CLI refuses and explains that it needs agreement
     And the file the fix would have changed is untouched
 
-  # The other half of scenario 3, and the half every host can prove. A caller
+  # The other half of diagnose-03, and the half every host can prove. A caller
   # cannot read "did anything match?" off the size of the list: every checker
   # that fires at all is reported, including ones scoring too low to act on,
   # and several open with a nonzero score for a situation that is merely
@@ -88,7 +100,7 @@ Feature: Diagnosing failures and listing fixes
   # that are not wrong with it. A caller treating that as a diagnosis proposes
   # a fix for a machine with nothing wrong, and never routes the user onward.
   @id:diagnose-json-states-when-nothing-matched
-  Scenario: 9 - A tool is told plainly when no cause was established
+  Scenario: diagnose-09 - A tool is told plainly when no cause was established
     Given a user who hit a failure the CLI does not recognise
     When the user asks the CLI to diagnose that symptom in machine-readable form
     Then the result states that no cause was established
@@ -101,14 +113,17 @@ Feature: Diagnosing failures and listing fixes
   # proves nothing about what gets reported there.
   #
   # Be precise about where each half runs, because the halves are not equal.
-  # There is NO WSL2 lane in CI (every job pins a native runner), so the
-  # route-out half is proven only by a developer running the suite on WSL2.
-  # What CI gets is the covered half plus the cross-check against the host
-  # report — both of which can fail, which is the bar an assertion has to clear
-  # to be worth writing. An earlier version of this scenario returned early on a
-  # covered platform and asserted nothing at all on any lane CI runs.
+  # Every lane CI runs — mock, the GPU lanes, and the WSL2 lane on Strix Halo —
+  # is a covered platform, so what CI proves is the covered half plus the
+  # cross-check against the host report. Both of those can fail, which is the bar
+  # an assertion has to clear to be worth writing. An earlier version of this
+  # scenario returned early on a covered platform and asserted nothing at all.
+  #
+  # The uncovered half no longer means WSL2: that platform has its own entries
+  # now. It means a host that is neither Linux, Windows nor WSL, which no lane
+  # runs, so that half is exercised by the unit tests rather than here.
   @id:diagnose-states-whether-the-platform-is-covered
-  Scenario: 10 - A platform the catalog does not cover says so and routes onward
+  Scenario: diagnose-10 - A platform the catalog does not cover says so and routes onward
     Given a user who hit a known ROCm failure
     When the user asks the CLI to diagnose that symptom in machine-readable form
     Then the result says whether this platform is covered
@@ -121,22 +136,1391 @@ Feature: Diagnosing failures and listing fixes
   # broken machine when the truth is "wrong operating system". The scenario
   # picks whichever catalog entry belongs to the OTHER platform, so it carries
   # the same weight on the Linux and Windows lanes.
-  @id:fix-inapplicable-here-is-declined-not-attempted
-  Scenario: 11 - A fix meant for another operating system is declined, not attempted
+  @id:diagnose-fix-inapplicable-here-is-declined-not-attempted
+  Scenario: diagnose-11 - A fix meant for another operating system is declined, not attempted
     Given a user who has chosen a fix meant for a different operating system
     When the user asks the CLI to apply that fix
     Then the CLI declines because the fix does not apply to this machine
     And nothing on the machine is changed
 
-  # Scenario 4 proves the listing works; this proves it is COMPLETE. Which
+  # diagnose-04 proves the listing works; this proves it is COMPLETE. Which
   # failure modes exist, and which of them the CLI will carry out itself, are
   # part of the published contract rather than private detail — so a mode added
   # or removed is a change to what callers were promised, and it should not be
   # possible to make it quietly. This is deliberately the brittle test that
   # breaks when the catalog changes; that break is the notification. Do not
   # loosen it.
-  @id:fix-catalog-is-complete
-  Scenario: 12 - The CLI offers every fix its catalog documents
+  @id:diagnose-fix-catalog-is-complete
+  Scenario: diagnose-12 - The CLI offers every fix its catalog documents
     When the user asks the CLI which fixes it offers
     Then every fix the catalog documents is listed
     And only the fixes the CLI can carry out itself are marked as such
+
+  # This failure mode is reachable ONLY from the error text. The fact that
+  # decides it is the torch version inside the managed runtime, which the host
+  # examination does not read — so unlike every other entry there is no
+  # structural signal to fall back on, and a symptom that does not score is a
+  # symptom that gets the render-group false lead instead. That makes "the text
+  # scores" the whole behaviour, which is why it is asserted directly here.
+  #
+  # The assertion is that the entry CLEARS the report's own threshold, not that
+  # it ranks first: a runner with a real fault of its own (a blacklisted amdgpu)
+  # legitimately scores higher for any symptom, so a ranking assertion would be
+  # a test of the runner's health. Clearing the threshold comes from the keyword
+  # alone and holds on every host.
+  #
+  # @requires-os:linux because the vLLM engine does not run on native Windows.
+  # The checker is registered for linux and wsl, and it reads only the symptom
+  # text, so the scenario holds on the WSL lane too. It is not tagged
+  # @requires-bare-metal, which would skip it exactly where the WSL entry was
+  # added. Following the diagnosis to the fix it named proves the recipe applies
+  # on the host the report was produced on.
+  @id:diagnose-recognises-the-engine-import-failure @requires-os:linux
+  Scenario: diagnose-13 - A vLLM engine-startup import failure is recognised from its error text
+    Given a user who hit the vLLM engine-startup import failure
+    When the user asks the CLI to diagnose that symptom in machine-readable form
+    Then the CLI reports the engine-startup import failure as an established cause
+    And the CLI can act on the fix named for the engine-startup import failure
+
+  # Every other recipe in the catalog is a flat sequence for one shell. This one
+  # is not: `rocm engines shell vllm` opens an INTERACTIVE subshell, the two
+  # probes are meant to run inside it, and the reinstall replaces the very
+  # environment that subshell is standing in, so it must not run there. The CLI
+  # renders every command line with the same `$` prefix, so ordering alone said
+  # none of that, and a user pasting the block wholesale was left depending on
+  # terminal stdin buffering to land each line in the right shell. What the user
+  # can observe is the printed plan, so that is what is asserted.
+  #
+  # Deliberately not OS-gated even though the fix applies on Linux and WSL only:
+  # the plan is printed before the fix's own platform gate is reached, so the
+  # text under test is identical on every lane and the Windows lane exercises it
+  # too. The step therefore asserts the printed block and not the exit code,
+  # which does differ (0 on Linux and WSL, where the fix applies, and 3 on
+  # Windows, where it does not).
+  @id:diagnose-fix-says-which-shell-each-step-runs-in
+  Scenario: diagnose-14 - A fix whose steps span two shells says which shell each step runs in
+    Given a user who has chosen the fix for the engine-startup import failure
+    When the user previews that fix without applying it
+    Then the printed plan says which shell each step runs in
+
+  # diagnose-08/-11 cover the refusal branches (no agreement, wrong OS); this
+  # covers the third failure shape a fix can hit -- an approved, applicable fix
+  # whose underlying command itself fails (e.g. `usermod` exiting non-zero).
+  # Until now that branch of `fix-4-render-group` had no e2e coverage: a
+  # regression could move the explanation back to stdout, or off exit code 4,
+  # while every other listed scenario kept passing. Linux-only because the
+  # recipe itself is `applies_on: LINUX_ONLY`.
+  #
+  # @requires-bare-metal on top of that, same reasoning as diagnose-08:
+  # `fix-4-render-group`'s `applies_on` does not include `wsl`, so on a WSL2
+  # host the CLI refuses it as the wrong platform before ever invoking the
+  # (faked) `usermod` — there is no command-failure branch to reach there.
+  #
+  # The Then step also holds the claim against the state: the stand-in records
+  # that it was asked to add the user to the groups, and the success line is
+  # absent, so "NOT changed" is said about a change that was attempted and
+  # refused, not about one that never ran or quietly went through.
+  @id:diagnose-fix-command-failure-reported-on-stderr @requires-os:linux @requires-bare-metal
+  Scenario: diagnose-15 - A fix whose helper command fails explains why, on stderr, with exit code 4
+    Given a user who has approved a fix whose helper command will fail
+    When the user asks the CLI to apply the approved fix
+    Then the CLI reports the command failure on stderr with exit code 4
+
+  # diagnose-08 proves the non-interactive refusal (piped stdin, `is_terminal()`
+  # false); this proves the sibling branch on a real terminal — the CLI must
+  # print the confirmation prompt, read the typed answer, and, on anything but
+  # y/yes, decline the same way. That branch has no piped-stdin equivalent: a
+  # real TTY is required to reach it at all, so this is the one scenario in the
+  # suite driven through the pseudo-terminal harness instead of piped stdin.
+  # Linux-only for the same reason diagnose-08 is: the recipe under test
+  # (`fix-9-igpu-dgpu`) only appends a shell rc file on Linux.
+  #
+  # @requires-bare-metal for the same reason as diagnose-08: `fix-9-igpu-dgpu`
+  # does not apply on WSL2 (no per-device topology to collide over there), so
+  # the run stops at the wrong-platform refusal before the confirmation prompt
+  # is ever printed.
+  @id:diagnose-fix-interactive-decline-reported @requires-os:linux @requires-bare-metal
+  Scenario: diagnose-16 - Declining the confirmation prompt on a real terminal is reported the same way
+    Given a user who has chosen a fix that would change the machine
+    When the user is asked interactively to apply it and types no
+    Then the CLI declines on the terminal and explains that it needs agreement
+    And the file the fix would have changed is untouched
+
+  # WSL2 reaches the GPU through /dev/dxg and the Windows host driver, so the
+  # bare-metal questions — render group, /dev/kfd, modprobe amdgpu — have no
+  # answer there and any finding naming one would be a false positive. This is
+  # the guard on the platform split; it is what makes covering WSL2 safe rather
+  # than merely louder. @requires-os:linux would not express it: WSL2 is linux.
+  @id:diagnose-wsl-never-reports-bare-metal-causes @requires-wsl
+  Scenario: diagnose-17 - A WSL machine is never given a bare-metal cause
+    Given a user who hit a known ROCm failure
+    When the user asks the CLI to diagnose that symptom in machine-readable form
+    Then no reported cause is one that only exists on bare-metal Linux
+    And the result says this platform is covered
+
+  # The remedies for a WSL GPU problem mostly live on the Windows host or install
+  # packages with sudo, so none of them are ones the CLI carries out. A caller
+  # that could not tell "explained" from "attempted" would report a changed
+  # machine when nothing was touched.
+  @id:diagnose-wsl-fix-is-explained-not-attempted @requires-wsl
+  Scenario: diagnose-18 - A WSL remedy is explained rather than carried out
+    Given a user who has chosen a WSL remedy that belongs on the Windows host
+    When the user asks the CLI to apply that fix
+    Then the CLI explains the remedy instead of carrying it out
+    And nothing on the machine is changed
+
+  # `rocm diagnose` can be pointed at another machine — a WSL distribution, from
+  # the Windows host. The dangerous failure is not an error, it is a SILENT
+  # fallback: reporting on the local machine when the user asked about a
+  # different one hands them a verdict about the wrong host, and nothing in the
+  # output says so. This holds everywhere, because "that machine is not reachable
+  # from here" is as true on Linux, where there is no wsl.exe at all, as it is on
+  # a Windows host that has no such distribution.
+  @id:diagnose-unreachable-machine-is-refused-not-substituted
+  Scenario: diagnose-19 - Asking about a machine that cannot be reached is refused, not substituted
+    Given a user who asks to diagnose a machine that does not exist
+    When the user asks the CLI to diagnose that machine
+    Then the CLI refuses and explains that it could not reach that machine
+    And no diagnosis of this machine is reported
+
+  # diagnose-05 only proves the manual/zero-optional-flags wording, because
+  # PREVIEW_FIX_ID (fix-1-arch) needs none of sudo/reboot/re-login. The
+  # sudo+re-login combination only exists on a fix gated to bare-metal Linux
+  # (fix-4-render-group), so it needs its own scenario.
+  #
+  # Unlike diagnose-14, this one IS OS-gated. `print_recipe` still runs before
+  # the fix's own platform gate (see `apply` in fix.rs), but the Flags: line it
+  # prints comes from the recipe's class on the *running* host's OS
+  # (`print_recipe` hands `current_os()` to the plan builder, which asks
+  # `FixRecipe::class_on_os`). "AUTO" only renders where `fix-4-render-group` is
+  # actually `Auto` -- bare-metal Linux. Everywhere else (`applies_on` has no
+  # other member) that lookup falls back to PRINT-ONLY, the generic "this
+  # fix does not apply here" answer diagnose-11 already covers -- not a second,
+  # platform-specific behaviour worth asserting under this scenario's name.
+  #
+  # The step still asserts only the printed Flags: text, never the exit code --
+  # `fix-4-render-group` gates its own dry-run on host state ($USER,
+  # `usermod`/`sudo` on PATH), so unlike PREVIEW_FIX_ID its exit code is not
+  # guaranteed to be 0 even on Linux.
+  @id:diagnose-fix-preview-states-required-flags @requires-os:linux @requires-bare-metal
+  Scenario: diagnose-20 - Previewing a fix that needs sudo and a re-login says so, and that it's auto-applicable here
+    Given a user who has chosen a fix that needs sudo and a re-login
+    When the user previews that fix without applying it
+    Then the preview states that the fix requires sudo and a re-login
+    And the preview states that the CLI can run it automatically
+  # `--model` answers the question that comes before the other two: given this
+  # machine and that model, will it run. The point is that it answers in seconds
+  # and downloads no weights (a curated model fetches nothing at all), so the user
+  # is not told by a download that failed.
+  #
+  # Host-agnostic in the same way diagnose-10 is, and for the same reason. The
+  # verdict depends on what this machine can measure of its own GPU, which
+  # differs per lane, so the scenario asks the CLI what it measured and then
+  # holds it to the matching half of the contract. Each half can fail, which is
+  # the bar an assertion has to clear: a lane that could not measure its GPU --
+  # whether because there is no GPU at all, an engine this platform's gate
+  # rules out, or a GPU whose memory the CLI cannot read -- exercises the
+  # "told why, not that the model is incompatible" half, the GPU lanes the
+  # "measured and it does not fit" half. What holds everywhere is that a model
+  # no machine could serve is never called ready, and that asking costs no
+  # download.
+  @id:diagnose-model-too-large-is-refused-with-something-that-fits
+  Scenario: diagnose-21 - A model this machine cannot serve is refused before anything is downloaded
+    Given a user asking about a model no single machine could serve
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the model is never reported as ready
+    And a machine that measured its GPU is told the model will not run, and what would
+    And a machine that could not measure its GPU is told why, rather than that the model is incompatible
+    And the human-readable answer names what would run instead
+    And no model weights were fetched
+
+  # The other half of the verdict, and the one a user acts on: a model that does
+  # fit has to say which engine would serve it, because that is what `rocm serve`
+  # will pick and the user has no other way to know before starting it.
+  @id:diagnose-model-that-fits-is-ready-and-names-the-engine
+  Scenario: diagnose-22 - A model this machine can serve is reported ready, with the engine that would serve it
+    Given a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then a machine with enough measured GPU memory is told the model is ready
+    And the answer names the engine that would serve it
+    And a machine that could not measure its GPU is told why, rather than that the model is incompatible
+
+  # The failure this guards is not an error, it is a WRONG ANSWER that reads like
+  # a real one. If a recipe catalog that cannot be read is scored as though it
+  # had been, the user is told their machine cannot run a model when the truth is
+  # that the CLI never found out what the model needs — and they go looking for
+  # hardware they may already have. Deterministic on every lane: the catalog
+  # source is pointed at a path that does not exist.
+  @id:diagnose-model-unreachable-catalog-is-not-an-incompatible-model
+  Scenario: diagnose-23 - A recipe catalog that cannot be read is not reported as an incompatible model
+    Given a machine that cannot reach the model recipe catalog
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the CLI reports that it could not determine the answer
+    And the reason given is the unreachable catalog, not the model
+    And nothing is claimed about whether the model fits this machine
+
+  # A model outside the curated catalog is not a model this CLI has judged
+  # incompatible -- it is one the CLI never had the metadata to judge at all.
+  # Folding the two together would tell a user "this will not run" about a
+  # model that might run fine, on the strength of nothing. Deterministic on
+  # every lane: the catalog is read successfully, it simply carries no recipe
+  # by this name.
+  @id:diagnose-model-not-curated-is-undetermined-not-blocked
+  Scenario: diagnose-24 - A model outside the curated catalog is undetermined, not blocked
+    Given a user asking about a model the curated catalog does not carry
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the CLI reports that it could not determine the answer
+    And the reason given is that the model is not curated, not that it does not fit
+    And nothing is claimed about whether the model fits this machine
+
+  # `degraded` exists so a model that runs, but below what the recipe
+  # recommends, is never folded into the same answer as one that will not run
+  # at all -- a user who is about to accept slower loading deserves a different
+  # word than one being turned away. The fixture recipe needs almost no GPU
+  # memory (so it clears the fit check on any lane that measured a GPU) but
+  # recommends more system RAM than any real test host has, so the RAM
+  # softening is the only thing left to trigger. A machine with no GPU still
+  # cannot serve it at all, so that half is asserted the same way diagnose-21
+  # and diagnose-22 already do.
+  @id:diagnose-model-below-recommended-ram-is-degraded-not-blocked
+  Scenario: diagnose-25 - A model that runs below its recommended system RAM is degraded, not blocked
+    Given a user asking about a model that recommends far more system RAM than this host has
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then a machine with enough measured GPU memory to run it is told the model is degraded
+    And a machine that could not measure its GPU is told why, rather than that the model is incompatible
+
+  # `--model` and `--distro` together used to be refused only when the probe
+  # happened to come back looking remote, so the refusal tracked a derived
+  # examination property rather than the flag itself. Keyed on the flag now:
+  # the refusal fires before any probe runs at all, so this holds even with no
+  # `wsl.exe` on PATH and no distribution installed -- every lane proves it,
+  # not only a WSL host.
+  @id:diagnose-model-with-distro-is-refused-not-answered-for-the-local-host
+  Scenario: diagnose-26 - Asking --model with --distro is refused before answering for the wrong machine
+    Given a user who asks --model together with --distro
+    When the user asks the CLI to diagnose with both flags
+    Then the CLI refuses and says --model answers for this machine, not the one --distro names
+    And no model verdict is reported
+
+  # One entry behaves differently depending on the machine: it persists the
+  # change on Windows, and on Linux it only reports where the value is set,
+  # because the code that would write it takes no options and never does.
+  # The listing said "the CLI will run this" on both, so a user on Linux — and
+  # an agent reading the same listing — was told a change was coming that never
+  # came. Host-independent on purpose: the assertion is that the listing agrees
+  # with the machine in front of it, whichever machine that is.
+  @id:diagnose-fix-applicability-is-per-machine
+  Scenario: diagnose-27 - A fix that only explains itself here is not advertised as one the CLI will run
+    Given a fix the CLI carries out on one kind of machine and only explains on another
+    When the user asks the CLI which fixes it offers
+    Then that fix is shown as what it does on this machine
+
+  # The other half of the same defect. This entry does have a fix and the CLI
+  # will carry it out, but not until it is told which device to pin; asked
+  # plainly it prints the query that identifies one and stops. It was marked as
+  # a fix the CLI applies, so the report of a change that never happened looked
+  # like success.
+  # @requires-bare-metal because the entry under test is scoped to bare-metal
+  # Linux and Windows. On WSL it is refused at the platform gate instead, which
+  # is a different contract with its own scenario — and the right one, since the
+  # catalog does not claim this remedy applies there.
+  @id:diagnose-fix-needing-an-argument-says-so @requires-bare-metal
+  Scenario: diagnose-28 - A fix that needs more information says what it needs and changes nothing
+    Given a user who has chosen a fix that cannot run until it is told what to act on
+    When the user asks the CLI to apply it without saying what to act on
+    Then the CLI names what it still needs and reports no change
+
+  # Nothing here sends a report: the CLI only ever offers a prefilled mail that
+  # the user sends themselves. What these two prove is the part that has to be
+  # right before anything is offered: that the machine can see exactly what
+  # would be published, and that asking produces either a report or a stated
+  # refusal and never a silent send.
+  #
+  # Host-independent on purpose, and the branches land on different lanes. A
+  # lane with an AMD GPU on the compatibility matrix exercises the prepared
+  # report; a lane without one exercises the unreadable-architecture refusal,
+  # which is the case the mock lane actually has. The WSL lane reaches neither:
+  # `examine` returns before any GPU probe there, so it refuses because the
+  # platform was never inspected, whatever hardware it holds. Saying "a lane
+  # without an allowlisted GPU exercises the refusal" would be wrong for that
+  # lane, and would record the guard as firing correctly when it fired for an
+  # unrelated structural reason. Written so that whichever branch a lane
+  # reaches is a real assertion rather than a skip.
+  @id:diagnose-report-is-shown-and-not-sent
+  Scenario: diagnose-29 - Asking what a report would say shows it and sends nothing
+    When the user asks the CLI what a report would carry
+    Then the CLI either shows the whole report or says why it will not prepare one
+    And the CLI states that nothing has been sent
+
+  # The rule this guards is that a report is assembled field by field, never by
+  # copying a larger structure. The unit tests sweep for planted markers; this
+  # asserts the same property against whatever this real machine happens to be,
+  # which is the case a fixture cannot reproduce.
+  @id:diagnose-report-carries-no-identifying-detail
+  Scenario: diagnose-30 - What a report would carry never identifies the machine
+    When the user asks the CLI what a report would carry in machine-readable form
+    Then the answer names no user, no host, and no file path
+
+  # `--send` promises the report is always read before its form is offered.
+  # That promise only holds if asking for the form without asking to see the
+  # report first is refused outright, before anything about this machine is
+  # examined — so this is the same exit code any other argument mistake gets,
+  # not a diagnosis outcome, and it is true on every host and every lane.
+  @id:diagnose-send-without-report-is-refused
+  Scenario: diagnose-31 - Asking the CLI for a way to send a report, without asking to see it first, is refused
+    When the user asks the CLI for a way to send a report, without asking to see the report first
+    Then the CLI refuses and explains that the report must be requested too
+
+  # Forces the same headless shape a server or container presents: no display,
+  # no forwarded display, no override asking for a browser anyway. Linux-only
+  # because the CLI only reads the environment for this decision on Linux;
+  # Windows and macOS always treat a user as present, so there is no
+  # environment that forces this branch on those hosts.
+  #
+  # Host-independent beyond that, and for the same structural reason
+  # diagnose-29 and diagnose-30 are: the WSL lane refuses before any GPU
+  # probe, and most other lanes have no GPU on the compatibility matrix
+  # either, so a report is prepared on some lanes and refused on others.
+  # Written so whichever branch a lane reaches is a real assertion rather
+  # than a skip.
+  #
+  # The last step pairs the notice with its proof. The mail leaves from the
+  # user's own account, so the CLI says it carries their address, and says the
+  # report itself names no user, host, or file path. That second half is
+  # checked against this run's own output, not taken from the wording.
+  @id:diagnose-send-on-a-headless-machine-prints-instead-of-opening @requires-os:linux
+  Scenario: diagnose-32 - Asking to send on a machine with no desktop prints the address and a link instead of starting a mail client
+    When the user asks the CLI for a way to send a report, with no desktop available to open it on
+    Then the CLI either shows the whole report or says why it will not prepare one
+    And the CLI states that nothing has been sent
+    And the CLI prints the address to mail and a link, and starts nothing
+    And the CLI says the mail carries the user's own address, and the report names no user, host, or file path
+
+  # HIP compiles device code at run time through a library a machine can hold
+  # more than one copy of. When the copy that loads belongs to a different
+  # installation than the runtime, compilation fails with an error naming
+  # neither. Both remedies — remove one stack, or reorder the search path — can
+  # break a working Python environment, and which is right depends on which
+  # stack the user means to keep. So the CLI states them and changes nothing.
+  #
+  # The conflict itself cannot be provoked here: the suite cannot install a
+  # second ROCm stack, and the detection rule is proven by unit tests that build
+  # the machine state directly. What this pins is the half that matters if the
+  # entry ever stops being advisory — that asking for it changes nothing and
+  # recommends neither option.
+  #
+  # `@requires-os:linux` because `fix-18-comgr-conflict` is registered for
+  # `["linux", "wsl"]` (comgr and LD_LIBRARY_PATH are POSIX-loader concepts, not
+  # Windows ones). Unlike diagnose-20's preview, this step applies the fix for
+  # real, so it goes through the fix's own platform gate and would be refused
+  # for the wrong reason -- "wrong OS", not "advisory" -- on a native Windows
+  # lane. `@requires-os:linux` matches WSL2 too, which is where this fix does
+  # apply.
+  @id:diagnose-fix-comgr-conflict-is-advisory-only @requires-os:linux
+  Scenario: diagnose-33 - The fix for a shadowed compilation library changes nothing and recommends nothing
+    Given a user who has chosen the fix for a shadowed compilation library
+    When the user asks the CLI to apply that fix
+    Then the CLI explains that it will not make the change itself
+    And the CLI offers both options without ranking them
+
+  # The skill that drives this CLI states, in prose, which entries exist and what
+  # the CLI does with each. Every one of those is a copy of something the binary
+  # already knows, and a copy can go stale silently. This is the machine-readable
+  # form that replaces the copying — what a tool reads instead of parsing the
+  # listing meant for people.
+  #
+  # A meaning is only worth publishing if it is true, so the last two steps run
+  # the CLI and hold the published text to what it does. Exit 2 is the one code
+  # with two causes: a fix-id the catalog does not have, and a command line the
+  # argument parser rejects before any fix-id is looked up. They share the code
+  # on purpose (a code of its own would change what existing readers of 2
+  # receive), so the catalog has to say so and say how to tell them apart.
+  @id:diagnose-fix-catalog-is-machine-readable
+  Scenario: diagnose-34 - A tool can read the catalog without parsing prose, and the shared exit code 2 can be told apart
+    When a tool asks the CLI for its catalog in machine-readable form
+    Then the catalog names every entry and what the CLI does with each
+    And it gives the meaning of every exit code the CLI can return
+    And asking for a fix it does not offer exits with the code the catalog describes for that
+    And a malformed command line exits with that same code, as the catalog warns, and is told apart by its message
+
+  # `--json` describes the whole catalog, so pairing it with one entry is a
+  # question with no answer. Refusing beats ignoring the flag: a caller that
+  # asked for machine-readable output and silently got something else has no way
+  # to notice.
+  @id:diagnose-fix-catalog-json-rejects-a-fix-id
+  Scenario: diagnose-35 - Asking to apply one fix in machine-readable form is refused
+    Given a user who has chosen a known fix
+    When the user asks the CLI to apply that fix in machine-readable form
+    Then the CLI refuses and explains that the two cannot be combined
+
+  # vLLM runs on Linux and WSL, but not native Windows. This scenario is
+  # GPU-independent: it supplies the captured startup error as symptom text and
+  # proves the public diagnosis output preserves both branches of the remedy.
+  @id:diagnose-vllm-oom-is-conditional @requires-os:linux
+  Scenario: diagnose-36 - A vLLM startup OOM receives conditional remediation
+    Given a user whose vLLM server ran out of GPU memory
+    When the user asks the CLI to diagnose that symptom in machine-readable form
+    Then the diagnosis identifies the vLLM startup OOM
+    And the OOM remedy distinguishes a busy GPU from a model that does not fit
+    # A report that names `rocm fix <id>` and a `rocm fix` that then refuses that
+    # id leaves the user worse off than no fix path at all. The two halves are
+    # selected by separate platform lists -- the checker's, and the recipe's
+    # against the RUNNING os, where WSL2 is its own family -- so they can
+    # disagree while each looks right alone. Every Linux lane runs this step; the
+    # WSL one is where the two lists can differ.
+    And the CLI can act on the fix the diagnosis named
+
+  # `--symptom` is where a user pastes a raw terminal capture, and a terminal
+  # capture is full of line advances that are not `\n`: a progress bar repaints
+  # with `\r`, and curses- and `rich`-style progress UIs move down with `ESC E`,
+  # `ESC D` or `CSI n B` (terminfo's `nel`, `ind` and `cud1`). If those are not
+  # line boundaries the whole paste collapses into a single line, a `vllm`
+  # mention anywhere in it anchors another engine's OOM, and the user is told
+  # with high confidence that vLLM ran out of memory -- quoting the other
+  # engine's error text back as the evidence for it. A confidently wrong cause is
+  # worse than no cause, so this is pinned at the level the user sees it.
+  @id:diagnose-vllm-oom-not-attributed-across-rendered-lines @requires-os:linux
+  Scenario: diagnose-37 - Another engine's OOM is not blamed on a vLLM mention elsewhere in the paste
+    Given a user who pasted a capture naming vLLM and another engine's OOM on separate rendered lines
+    When the user asks the CLI to diagnose that symptom in machine-readable form
+    Then no vLLM startup OOM is reported
+
+  # Round 2 of ROCMAI-449 (`fix-6-path`): the escaped-write fix
+  # (`ps_single_quote_escape` in crates/rocm-core/src/quoting.rs) is unit-tested
+  # against the exact script string that gets built, but only a real Windows
+  # host with a real `powershell.exe` can prove the escaped script still
+  # parses and the value it carries survives the round trip. This also covers
+  # the user-observable behaviour round 1 (`cb9f748d`) introduced -- the
+  # PowerShell write in place of `setx`, and prepend- rather than
+  # append-ordering -- which had no e2e coverage of any kind before this.
+  #
+  # Real, not mocked: every other fix-recipe e2e mock in this suite (see
+  # `fake_executable::write_fake_executable` in diagnose-15/-16) stands a fake
+  # in for an external helper like `usermod`/`sudo`, never for the thing under
+  # test. There is no precedent for faking `powershell.exe`/`setx.exe` itself,
+  # so this runs the real write against the real User-scope PATH and restores
+  # it afterward via `LifecycleState`'s `Drop` -- the same mechanism
+  # lifecycle-13's `install.ps1` PATH scenario already uses for the same
+  # machine-global state.
+  @id:diagnose-fix-path-prepends-with-apostrophe-intact @requires-os:windows
+  Scenario: diagnose-38 - Fixing a missing PATH entry prepends it and survives an apostrophe already on the real PATH
+    Given a Windows host with a HIP SDK install and an apostrophe already on the real User PATH
+    When the user asks the CLI to apply the approved fix
+    Then the CLI used PowerShell's SetEnvironmentVariable, not setx, to update the User PATH
+    And the HIP SDK bin dir is prepended on the real User PATH, apostrophe intact
+
+  # The headline behaviour `cb9f748d` fixed: before it, a failed PATH read was
+  # silently treated as an empty PATH, and the write that followed replaced
+  # the user's entire real User PATH with just the SDK's bin dir. This denies
+  # the CLI's own PowerShell resolution (one of the three real causes
+  # `ps_env_scope`'s doc comment names -- "PowerShell missing") rather than
+  # faking the read failing, so the abort this proves is a real one, not a
+  # simulated one, and it never touches the real User PATH at all, so no
+  # capture/restore is needed here. diagnose-69 and diagnose-70 hold fix-2 and
+  # fix-9 to the same rule. The empty `PATH` denies PowerShell only: Rust's
+  # `Command` looks in System32 before `PATH`, so `setx.exe` is still found,
+  # while `powershell.exe`, in a System32 subdirectory, is not.
+  @id:diagnose-fix-path-aborts-on-unreadable-user-path @requires-os:windows
+  Scenario: diagnose-39 - A fix-6-path run that cannot read the real User PATH aborts instead of wiping it
+    Given a Windows host with a HIP SDK install and no way to resolve PowerShell
+    When the user asks the CLI to apply the approved fix
+    Then the CLI aborts the PATH fix with exit code 4 and changes nothing
+
+  # The ticket's host: a laptop whose only AMD GPU is a Vega iGPU ROCm has never
+  # shipped a runtime build for. The point of the whole change is what such a
+  # machine is told, and before it the top-ranked answer was "install the HIP
+  # SDK" -- a download that would not have helped, on a host whose default
+  # engine does not use HIP at all.
+  #
+  # The host is simulated rather than required: a KFD node planted under the
+  # scenario's own root reports gfx_target_version 90012 (gfx90c), and a
+  # stand-in `lspci` lists an empty bus so the runner's real cards are not
+  # described. The same mechanism `examine-23` uses, so this runs on every Linux
+  # lane, GPU or not -- WSL2 included, since `@requires-os:linux` matches a host
+  # whose `os_family` is `linux` and WSL2's is. Every `rocm` call in the scenario
+  # therefore has to carry the planted host root, or the WSL2 lane answers about
+  # itself instead of about the simulated machine.
+  @id:diagnose-unsupported-gpu-is-explained-not-fixed @requires-os:linux
+  Scenario: diagnose-40 - A GPU with no ROCm build is explained, and nothing is offered to install
+    Given a machine whose only GPU is one ROCm has no build for
+    When the user asks the CLI to diagnose that machine's state
+    Then the diagnosis names the architecture and says Vulkan still works
+    And that cause offers no fix to apply, and says so
+    And no cause tells this user to install the HIP SDK
+
+  # On Windows an AMD display driver dated before 27 July 2023 gets advice, not a
+  # finding: the entry scores below the match threshold. The scenario names no
+  # driver. It holds `diagnose` to what `rocm examine --json` reports on the same
+  # machine, so it passes with a current driver (no advice) and with an old one
+  # (advice present). The old-driver branch needs such a machine and is not
+  # exercised here.
+  @id:diagnose-windows-display-driver-advice-follows-the-inspection @requires-os:windows @requires-gpu
+  Scenario: diagnose-41 - On Windows the diagnosis agrees with the inspection about the old display driver
+    Given a machine with an AMD GPU
+    When the user diagnoses this machine in machine-readable form, with no symptom
+    Then the diagnosis offers the old display driver advice only when the inspection reports an old driver
+
+  # The remediation text names a command and the files to move aside, so it is
+  # checked against a simulated Ubuntu 24.04 machine (os-release and two stale
+  # repo files planted under the host root, as in diagnose-40) rather than the
+  # runner's own distro: the advice depends on the distro and the runner's is
+  # not fixed. The named command is then held to existing and accepting the
+  # flags it is advised with; its behaviour is covered by driver-install-06.
+  @id:diagnose-stale-repos-advice-names-the-driver-reinstall @requires-os:linux
+  Scenario: diagnose-42 - Stale repo advice on Ubuntu 24.04 names the planted repo files and a driver reinstall that exists
+    Given an Ubuntu 24.04 machine with two stale ROCm repo files
+    When the user diagnoses that machine with a stale repo symptom
+    Then the stale repo cause names both planted repo files and the driver reinstall command
+    And the advised driver reinstall command accepts the flags it is advised with
+
+  # The verify line of the MSVC runtime fix is shown to users of Windows
+  # PowerShell 5.1 and of cmd. `&&` and `||` are syntax errors in the first, a
+  # bare `where` is `Where-Object` there, it does not expand `%NAME%`, and in a
+  # `powershell -Command "..."` body it takes neither `\"` as an escaped quote
+  # nor `$_` (the outer shell expands it).
+  # Deliberately not OS-gated: the plan is printed before the fix's platform
+  # gate, so the text is the same on every lane, and the scenario asserts the
+  # printed lines and not the exit code. It does not run the line. The test
+  # `the_msvc_verify_runs_in_cmd_and_powershell` in
+  # crates/rocm-core/src/fix/catalog.rs does that, and only on Windows.
+  @id:diagnose-msvc-verify-line-text-is-powershell-safe
+  Scenario: diagnose-43 - The lines printed for the MSVC runtime fix avoid the constructs known to break in Windows PowerShell, and the verify line is a PowerShell command
+    Given a user who has chosen the fix for the missing MSVC runtime
+    When the user previews that fix without applying it
+    Then the printed commands and verify line avoid the constructs known to break in Windows PowerShell
+    And the printed verify command is a PowerShell command that selects FileVersion
+
+  # The same check for the two other fixes whose lines are shown on Windows
+  # and were written for one shell: the override fix's verify line used
+  # `env | grep ... ||`, and the PATH fix's verify line used `rocminfo | head
+  # && ...`. The override fix's Linux line is `echo "${HSA_OVERRIDE_GFX_VERSION:-OK_UNSET}"`:
+  # it has no `||`, which the rule refuses on a line a Windows user sees, and it
+  # needs no `python`, which a stock Ubuntu lacks. The override fix also used to print `setx HSA_OVERRIDE_GFX_VERSION ""`,
+  # and Windows PowerShell 5.1 drops the empty argument, so setx failed with
+  # "Invalid syntax" and cleared nothing; the step refuses an empty-string
+  # argument too. Text only, like diagnose-43. `the_override_verify_runs_in_cmd_and_powershell`
+  # in crates/rocm-core/src/fix/catalog.rs runs the override verify line, on Windows.
+  # These three scenarios see what `rocm fix <id> --dry-run` prints from the
+  # catalog. The `Fix` values `rocm diagnose` builds for Windows are held to the
+  # same text rule by `windows_diagnosis_remediation_passes_the_powershell_text_rule`
+  # in crates/rocm-core/src/diagnose/catalog.rs, and a printed line the rule passes is
+  # still not proven to run: the Windows-only tests named above do that.
+  @id:diagnose-override-fix-lines-are-powershell-safe
+  Scenario: diagnose-44 - The lines printed for the GPU override fix avoid the constructs known to break in Windows PowerShell
+    Given a user who has chosen the fix for the GPU override
+    When the user previews that fix without applying it
+    Then the printed commands and verify line avoid the constructs known to break in Windows PowerShell
+    And the printed Linux verify line reads the override without needing Python
+    And the printed notes say a stock Linux install has python3 and not python
+
+  @id:diagnose-path-fix-lines-are-powershell-safe
+  Scenario: diagnose-45 - The lines printed for the PATH fix avoid the constructs known to break in Windows PowerShell
+    Given a user who has chosen the fix for ROCm missing from PATH
+    When the user previews that fix without applying it
+    Then the printed commands and verify line avoid the constructs known to break in Windows PowerShell
+    And the printed Linux verify line shows the GPU without needing a compiler
+    And the printed notes say a runtime-only Linux install has no hipcc
+
+  # The three scenarios above see `rocm fix <id> --dry-run`, which prints the
+  # catalog's lines. `rocm diagnose` builds its own `Fix` values and prints the
+  # verify line from them, so the line a user reads after a diagnosis is checked
+  # here, on Linux, where it can be told apart from the catalog's by running
+  # the binary. The exact line is asserted, and that it names `python3`: a stock
+  # Ubuntu has no `python`. Text only: the line is run by
+  # `the_override_fix_verify_runs_where_only_python3_exists` in
+  # crates/rocm-core/src/diagnose/host.rs, on Unix hosts. The Windows arms of these
+  # printed lines are held by `windows_diagnosis_remediation_passes_the_powershell_text_rule`
+  # (text) and the Windows-only `*_verify_runs_*` tests in
+  # crates/rocm-core/src/fix/catalog.rs (run); there is no Windows scenario for them.
+  @id:diagnose-override-verify-line-names-python3 @requires-os:linux
+  Scenario: diagnose-46 - The verify line printed for the GPU override cause reads the override and uses python3
+    Given a Linux machine whose shell has a GPU override set
+    When the user diagnoses that machine with a page fault symptom
+    Then the override cause prints a verify line that reads the override and checks torch with python3
+
+  # The fix-6 Linux arm used to chain `hipcc --version` after `rocminfo`, which
+  # fails on a runtime-only install even with PATH fixed. The host is simulated
+  # as in diagnose-40 and the symptom is what raises the cause.
+  @id:diagnose-path-verify-line-is-rocminfo-alone @requires-os:linux
+  Scenario: diagnose-47 - The verify line printed for the PATH cause is rocminfo alone, with no hipcc
+    Given a simulated Linux machine with ROCm missing from PATH
+    When the user diagnoses that machine with a rocminfo not found symptom
+    Then the PATH cause prints a verify line that shows the GPU with rocminfo alone
+
+  # A missing system HIP SDK is a fault only when something on the machine calls
+  # into it: a HIP-built PyTorch from outside a managed runtime, or a HIP-built
+  # llama.cpp on PATH. Lemonade's bundled llama.cpp does not, and a managed
+  # TheRock runtime brings its own HIP. On v0.2.1 a healthy Windows Strix Halo
+  # serving through Lemonade was still told "install the HIP SDK" as its #1
+  # cause, before and after `rocm install sdk`. Like diagnose-41 the scenario
+  # names no host shape: it holds `diagnose` to what `rocm examine --json`
+  # reports on the same machine, so on the self-hosted Windows GPU lanes (Strix
+  # Halo, Lemonade, no system SDK) it asserts the cause is absent. The arm where
+  # an ambient HIP framework needs the SDK is held by the unit test
+  # `fix_13_does_not_fire_on_a_lemonade_strix_halo_host_with_a_managed_runtime`
+  # in crates/rocm-core/src/diagnose/windows.rs. The oracle also counts a weak listing
+  # (below the match threshold) as present, which is what production does for
+  # an ambient HIP torch beside a healthy SDK; ROCMAI-837 considers that +25
+  # bonus wrong, so whoever changes it must update this scenario's oracle too.
+  @id:diagnose-windows-hip-sdk-advice-follows-the-inspection @requires-os:windows @requires-gpu
+  Scenario: diagnose-48 - On Windows the diagnosis lists the HIP SDK cause only when the inspection finds something that needs it
+    Given a machine with an AMD GPU
+    When the user diagnoses this machine in machine-readable form, with no symptom
+    Then the diagnosis lists the HIP SDK cause only when the inspection finds something that needs it
+
+  # A GGUF outside the catalog has no recipe, so there is no tested minimum to
+  # compare. Its header still says how many layers it has, how many KV heads and
+  # how wide, and the file's size is the weights: enough to estimate memory at a
+  # chosen context size. (That a remote file is read for its header alone is
+  # asserted by the gguf_source unit test that serves an 8 GiB file and records
+  # every range; a local file is only opened, so no step here could see a
+  # download.) The answer must stay
+  # visibly an estimate -- a different outcome from the closed verdict, and a
+  # different word -- because a figure derived from metadata and allowances
+  # calibrated on one GPU is not a model that was loaded. The file is a few kilobytes of header and a
+  # tiny weight region, so the scenario is deterministic on every lane; the
+  # comparison with GPU memory is host-specific and asserted per half, as
+  # diagnose-21 and diagnose-22 do.
+  @id:diagnose-model-gguf-is-estimated-from-its-header-not-judged
+  Scenario: diagnose-49 - A GGUF outside the catalog is sized from its header and reported as an estimate, not a verdict
+    Given a user asking about a small GGUF file on this machine
+    When the user asks the CLI whether that file would run at 2048 tokens with a q8_0 KV cache, in machine-readable form
+    Then the answer is an estimate under its own outcome, and the verdict stays undetermined
+    And the estimate sizes the file's weights and its KV cache at that context
+    And a machine that measured its GPU is told whether the estimate fits, and one that could not is told why
+
+  # The human-readable half of diagnose-49: the label is what a reader sees
+  # first, and READY or BLOCKED over a figure derived from metadata would claim
+  # a certainty the estimate does not have.
+  @id:diagnose-model-gguf-estimate-is-labelled-in-the-text-report
+  Scenario: diagnose-50 - The text report labels a GGUF estimate as an estimate and never calls the file ready or blocked
+    Given a user asking about a small GGUF file on this machine
+    When the user asks the CLI whether that file would run at 2048 tokens with a q8_0 KV cache, in human-readable form
+    Then the report is labelled an estimate, or undetermined with the figures, and is never ready or blocked
+
+  # `--report` promises that nothing leaves the machine. A GGUF reference such as
+  # owner/repo:Q4_K_M is read from Hugging Face, which would put the model's name
+  # on the wire, so a prepared report must not assess the model at all. The
+  # second half proves the endpoint is wired in: without `--report` the same
+  # question does reach it, and the note about ignoring the model is not shown.
+  @id:diagnose-report-never-reaches-the-hub-for-a-model
+  Scenario: diagnose-51 - A prepared problem report never asks the hub about a model
+    Given a Hugging Face endpoint that records every request made to it
+    When the user asks the CLI to prepare a problem report that names a model on that endpoint
+    Then no request reached the endpoint
+    And the CLI says the model was ignored rather than assessed
+    When the user asks the CLI the same model question without preparing a report
+    Then the endpoint was asked about the model
+    And the CLI does not say the model was ignored
+
+  # A llama.cpp vision model ships its multimodal projector (mmproj) beside the
+  # model. Naming the projector exactly is answered for what it is, with the
+  # model file named instead, rather than as a file the repository lacks; and
+  # it is refused from the listing alone, before any header is read.
+  @id:diagnose-a-projector-named-exactly-is-answered-as-a-projector
+  Scenario: diagnose-52 - Naming a model's multimodal projector says what it is and names the model
+    Given a Hugging Face repository that holds a model and its multimodal projector
+    When the user asks the CLI whether the projector file would run, naming it exactly
+    Then the CLI says the file is a multimodal projector and names the model file instead
+    And the endpoint was asked only for the repository's file list
+
+  # The context options describe the model being asked about. Without --model
+  # they would be accepted and do nothing, so the CLI refuses them as a usage
+  # error before anything runs.
+  @id:diagnose-context-options-need-a-model
+  Scenario: diagnose-53 - The context options are refused without a model to apply them to
+    When the user asks the CLI for a context size or a KV cache type without naming a model
+    Then the CLI refuses each as a usage error that names --model
+
+  # A curated model's memory minimum comes from its recipe and is fixed, so a
+  # context size cannot change the answer. The report says so instead of
+  # silently ignoring the option, and makes no estimate.
+  @id:diagnose-context-options-do-not-apply-to-a-curated-model
+  Scenario: diagnose-54 - A curated model is told the context options do not apply to it
+    When the user asks the CLI whether the smallest curated model would run at 8192 tokens, in machine-readable form
+    Then the answer says the context options do not apply to a curated recipe, and carries no estimate
+
+  # A .gguf path that does not exist is a path to check, not a model to report
+  # upstream: the answer names the path, gives no upstream route, and its plan
+  # is to ask again once the path is right.
+  @id:diagnose-a-missing-gguf-path-is-a-path-to-check
+  Scenario: diagnose-55 - A GGUF path that does not exist is answered as a path to check, not a model to report
+    When the user asks the CLI whether a GGUF file that does not exist would run, in machine-readable form
+    Then the answer says the file could not be opened and offers no upstream route
+    And the plan is to ask again about that path
+
+  # owner/repo with no :QUANT names a repository, and every file in it is a
+  # different model, so nothing is read; with a context size the user is told
+  # what would make it answerable. The stand-in hub shows no request was made.
+  @id:diagnose-a-bare-repository-with-a-context-size-asks-for-a-quantization
+  Scenario: diagnose-56 - A bare repository with a context size is told to name a quantization, and nothing is fetched
+    Given a Hugging Face endpoint that records every request made to it
+    When the user asks the CLI about a repository with no quantization at 8192 tokens, in machine-readable form
+    Then the answer says the reference names a repository and asks for a quantization
+    And no request reached the endpoint
+
+  # A quantization that matches nothing lists what the repository does hold,
+  # and a multimodal projector is among the files listed, marked as one, rather
+  # than left out: a user looking at the hub sees it there too.
+  @id:diagnose-a-quantization-that-matches-nothing-lists-every-gguf
+  Scenario: diagnose-57 - A quantization that matches nothing lists the repository's files, projectors marked
+    Given a Hugging Face repository that holds a model and its multimodal projector
+    When the user asks the CLI about a quantization the repository does not hold
+    Then the CLI says nothing matches and lists the model and the projector, marked as a projector
+
+  # A report names the CLI that wrote it with the same leading version
+  # `rocm version` prints, and only that one token: the ref and hash after it
+  # can carry a local branch name. The step also checks that version against
+  # the one `rocm version`'s ref calls for (`X.Y.Z` for a `vX.Y.Z` tag,
+  # `0.0.0-dev` for any other ref), so both surfaces regressing to the same
+  # frozen workspace version would fail too. A CI lane resolves a branch, never
+  # a tag, so only the `0.0.0-dev` half runs here; the tag half is checked on the
+  # release binaries by release.yml's "Check the release binary's version" steps
+  # and by the `format_cli_version_*` unit tests in apps/rocm/build.rs. The host
+  # is simulated as in diagnose-40, with a released GPU instead, so a report is
+  # prepared on every Linux lane rather than only on one whose own GPU is on the
+  # matrix.
+  @id:diagnose-report-names-the-cli-version @requires-os:linux
+  Scenario: diagnose-58 - A problem report names the CLI version that rocm version prints
+    Given a simulated Linux machine whose only GPU is a released one
+    When the user asks the CLI what that machine's report would carry in machine-readable form
+    Then the report names the CLI version that `rocm version` leads with
+
+  # A pasted error is hostile to every shell's argument parser: bash and
+  # PowerShell run a `$(...)` even inside double quotes, a stray quote ends the
+  # argument early, cmd.exe has no single quotes at all, and an error that
+  # starts with `-` is read as a flag. `--symptom-file -` takes the paste on
+  # standard input instead, so the shell only ever parses the fixed command.
+  # Each platform's own shells do the piping -- bash on Linux and WSL, cmd.exe
+  # and Windows PowerShell on Windows -- and each result is compared with the
+  # same text handed over as one argument with no shell involved. The paste
+  # matches a catalog entry that scores on every platform, so the comparison is
+  # between two real diagnoses rather than two empty ones; which entry it is,
+  # is not asserted (see the note at the top of this file). Nothing in the
+  # paste can run or be read as a flag: each shell only reads it from a file
+  # (cat, type, Get-Content) into the pipe and never parses it. That holds by
+  # how the paste is handed over, so it is stated here rather than asserted.
+  @id:diagnose-a-piped-paste-is-diagnosed-as-pasted
+  Scenario: diagnose-59 - A pasted error piped to the diagnosis is diagnosed the same as if it had been passed safely
+    Given a pasted error containing quotes, a command substitution and a leading minus sign
+    When the user pipes it to the diagnosis instead of passing it as an argument
+    Then the diagnosis matches the same failure modes as the same text passed safely as an argument
+
+  # Typing `rocm diagnose --symptom-file -` with nothing piped in leaves the CLI
+  # waiting on the terminal. It says so, and how to end the paste; the user
+  # pastes, ends it the way they were told, and the terminal then contains the
+  # whole report the same text passed as an argument gets, below the hint and
+  # the echoed paste. The step first requires that report to differ from the
+  # one without any symptom, so a paste that was read and then dropped cannot
+  # pass.
+  # @requires-os:linux like every other pseudo-terminal scenario in this suite:
+  # on Windows the step hangs under the harness's pseudo-console before the
+  # paste is diagnosed (not investigated further; the console is started with
+  # cursor inheritance, which waits on a reply the screen emulator does not
+  # send). That leaves the Windows half of the hint (Ctrl-Z then Enter) without
+  # an e2e check; docs/manual-testing.md's "Pasting An Error Into `rocm diagnose`"
+  # section covers it by hand.
+  @id:diagnose-a-paste-at-the-terminal-is-explained-and-diagnosed @requires-os:linux
+  Scenario: diagnose-60 - Pasting the error at the terminal is explained, and the paste is diagnosed when the user ends it
+    Given a pasted error containing quotes, a command substitution and a leading minus sign
+    When the user asks to paste the error at the terminal, pastes it and ends it as told
+    Then the CLI told the user how to end the paste
+    And the terminal shows the whole report the same text passed safely as an argument gets
+
+  @id:diagnose-an-unreadable-error-file-is-a-usage-error
+  Scenario: diagnose-61 - An error file that cannot be read, or is not text, is refused as a usage error
+    Given an error file that does not exist and one that is not text
+    When the user asks the CLI to diagnose the error in each file
+    Then each is refused as a usage error that names the file and says why
+    And nothing is diagnosed
+
+  # A diagnosis scores the catalog from two sources at once: what the examined
+  # host shows, and the error the user pasted. A finding about the host can
+  # outrank the entry the paste added to, so the ranking alone does not say
+  # which entries the paste contributed to, and a tool reading the result needs
+  # that said per entry. "Contributed" is all it says: any keyword hit counts,
+  # however weak, so it is not a verdict that the entry explains the error. The
+  # misconfiguration is an unneeded GPU override in the environment the CLI
+  # examines, which every lane reads the same way, so this holds on Linux,
+  # Windows and WSL alike. The paste is an ISA error, which no host state scores
+  # on its own and which names nothing the override entry reads, so the two
+  # answers cannot depend on the runner.
+  @id:diagnose-json-says-which-causes-the-paste-contributed-to
+  Scenario: diagnose-62 - A tool can tell which causes the pasted error contributed to
+    Given a machine with a known misconfiguration in its environment
+    And a pasted error that describes a different failure
+    When the user asks for a diagnosis with that paste, in machine-readable form
+    Then the paste is reported as not contributing to the misconfiguration on the machine
+    And the paste is reported as contributing to the cause it describes
+
+  # The same answer, for a person. Only the cause the paste did not contribute
+  # to is marked, and the mark appears only because the paste contributed to
+  # something else in the same report.
+  @id:diagnose-text-marks-causes-the-paste-did-not-contribute-to
+  Scenario: diagnose-63 - The human-readable diagnosis marks a cause the pasted error did not contribute to
+    Given a machine with a known misconfiguration in its environment
+    And a pasted error that describes a different failure
+    When the user asks for a diagnosis with that paste
+    Then the misconfiguration on the machine is marked as found from the host alone
+    And the cause the pasted error describes carries no such mark
+
+  # With nothing pasted, nothing in a paste contributed to anything. A tool is
+  # still told so on every entry rather than the answer being left out, because
+  # a missing answer is what a CLI too old to give one prints. A person is told
+  # nothing: the mark would sit on every cause and say nothing. The host is the
+  # one diagnose-62 uses, so at least one cause is listed on every lane, and
+  # both forms are asserted against it.
+  @id:diagnose-without-a-paste-credits-no-cause-to-one
+  Scenario: diagnose-64 - Without a pasted error no cause is credited to one, and none is marked
+    Given a machine with a known misconfiguration in its environment
+    When the user asks for a diagnosis without pasting an error, in machine-readable form
+    Then every listed cause is reported as not contributed to by a paste
+    When the user asks for a diagnosis without pasting an error
+    Then no listed cause is marked as found from the host alone
+
+  # fix-4's verify line was kept in two copies, and only the one `rocm diagnose`
+  # printed listed `/dev/kfd`, so `rocm fix` told the user to check less than the
+  # diagnosis did. Both now print one line. Like diagnose-43 to -45 this sees
+  # `rocm fix <id> --dry-run`, which prints the plan before the platform gate, so
+  # it runs on every lane. That `rocm diagnose` prints the same line is held by a
+  # unit test, because the diagnosis only fires on a Linux host.
+  @id:diagnose-render-group-verify-line-shows-who-owns-the-gpu-device
+  Scenario: diagnose-65 - The verify line printed for the render-group fix shows who owns the GPU compute device
+    Given a user who has chosen the fix for a missing render group
+    When the user previews that fix without applying it
+    Then the printed verify line checks the user belongs to the group that owns the GPU compute device, and shows that group
+
+  # fix-8 compares the framework's ROCm version with the system's at X.Y, the
+  # granularity PyTorch's wheel indexes are published at, but its titles said
+  # "major". Text only; the comparison itself is unit tested.
+  @id:diagnose-wheel-mismatch-fix-names-the-release-it-compares
+  Scenario: diagnose-66 - The fix for a mismatched framework wheel names the part of the version it compares
+    Given a user who has chosen the fix for a framework wheel built for another ROCm release
+    When the user previews that fix without applying it
+    Then the printed title names the X.Y release, not the major version
+
+  # diagnose-66 sees the `rocm fix` plan; this is the other copy, the cause that
+  # `rocm diagnose` prints. The library-load error in the report raises it on
+  # its own, so it is listed on every lane whatever ROCm the runner has.
+  @id:diagnose-wheel-mismatch-cause-names-the-release-it-compares
+  Scenario: diagnose-67 - Diagnosing a failed load of the ROCm runtime library names the release the framework and the system must share
+    When the user diagnoses this machine with a ROCm runtime library load failure
+    Then the wheel mismatch cause and its plan name the X.Y release, not the major version
+
+  # The sibling of diagnose-15 the reported bug was about: the helper command
+  # never finishes. The CLI stops it at the fix's one-minute bound, but it can
+  # only stop the command it started (`sudo`), so the change may still have
+  # been made. Before ROCMAI-345 this was reported as "usermod exited 124;
+  # group membership NOT changed." -- naming no timeout and claiming a state
+  # nobody had checked. The stand-in records its arguments and then sleeps far
+  # past the bound, so the scenario waits out the real minute: there is no
+  # test-only way to shorten it, on purpose, so the bound under test is the one
+  # users get. Same lane as diagnose-15, for the same reasons.
+  @id:diagnose-fix-command-timeout-says-change-may-be-partial @requires-os:linux @requires-bare-metal
+  Scenario: diagnose-68 - A fix whose helper command never finishes says the change may be partial and how to check it
+    Given a user who has approved a fix whose helper command never finishes
+    When the user asks the CLI to apply the approved fix
+    Then the CLI reports on stderr, with exit code 4, that the helper was stopped after a minute, how to check the change and which fix to re-run
+    And the CLI claims neither that the change was made nor that nothing changed
+    And the helper was asked to add the user to the render and video groups
+
+  # A User-scope read that cannot complete used to be taken as "not set": with
+  # nothing in the Machine scope either, fix-2 printed that no persistent
+  # override was found and the user was done, and exited 0, on a machine that
+  # may still carry it. Same real "PowerShell missing" cause as diagnose-39.
+  # Applied for real: should the guard regress, both reads would read as unset
+  # and fix-2 would find nothing to clear, so the runner's User environment is
+  # never written.
+  @id:diagnose-fix-override-aborts-on-unreadable-user-scope @requires-os:windows
+  Scenario: diagnose-69 - Clearing the GPU override stops when the saved value cannot be read, instead of calling it gone
+    Given a Windows host where PowerShell cannot be found
+    And a user who has chosen the fix for the GPU override
+    When the user asks the CLI to apply the approved fix
+    Then the CLI stops with exit code 4, saying it could not read the saved override and that nothing was changed
+    And the CLI does not report the override as already gone
+
+  # The same failed read made fix-9 skip its "already set" guard and overwrite
+  # a User-scope device setting the user may have chosen on purpose. Previewed
+  # rather than applied: the empty PATH hides PowerShell but not setx.exe, so
+  # an applied fix-9 whose guard regressed would set HIP_VISIBLE_DEVICES on the
+  # runner itself, with nothing to restore it. The preview reads the setting
+  # before planning, the same way the apply does, and a preview never runs
+  # setx. So this holds the stop and what the preview prints: the catalog entry
+  # still appears, the change it would make does not. That an applied fix-9
+  # writes nothing after a failed read is held by the unit tests in
+  # fix/runners.rs (`pin_device_read_timeout_stops_before_setx`,
+  # `a_read_that_exits_non_zero_stops_every_windows_fix_without_writing`).
+  @id:diagnose-fix-igpu-aborts-on-unreadable-user-scope @requires-os:windows
+  Scenario: diagnose-70 - A dry run of the discrete-GPU pin that cannot read the saved device setting stops with exit code 4 and previews no change
+    Given a Windows host where PowerShell cannot be found
+    And a user who has chosen the fix that hides the integrated GPU
+    When the user previews that fix for the second GPU
+    Then the CLI stops with exit code 4, saying it could not read the saved device setting and that nothing was changed
+    And the fix's catalog entry is printed, but not the device setting it would save
+
+  # ROCMAI-955. A vLLM error is often an ordinary PyTorch line that does not say
+  # vLLM, and the vLLM entry will not claim a line that does not, so the
+  # rocm-doctor skill tells an agent to write `vllm: ` in front of the user's
+  # paste (it moves to naming the engine in a later change). The user can now
+  # say where the paste came from instead, and the paste is used, and reported,
+  # exactly as given. @requires-os:linux for the reason given on
+  # diagnose-36: the vLLM entry is not in the native Windows catalog. Writing
+  # `vllm` into the paste still matches as before; diagnose-36 covers that form.
+  @id:diagnose-named-engine-matches-the-paste-unedited @requires-os:linux
+  Scenario: diagnose-71 - A pasted vLLM error is matched as vLLM's when the user names the engine, and not edited
+    Given a user who pasted a vLLM out-of-memory error that does not name vLLM
+    When the user asks the CLI to diagnose that symptom, naming vLLM as the engine it came from
+    Then the diagnosis identifies the vLLM startup OOM
+    And the symptom in the report is exactly what the user pasted
+
+  # The record of where the paste came from does not depend on whether this
+  # machine's catalog has an entry for that engine, so it holds on every lane,
+  # native Windows included.
+  @id:diagnose-named-engine-is-recorded-in-the-report
+  Scenario: diagnose-72 - The report says which engine the user named and keeps the paste as given
+    Given a user who pasted a vLLM out-of-memory error that does not name vLLM
+    When the user asks the CLI to diagnose that symptom, naming vLLM as the engine it came from
+    Then the report says the user named vLLM as the source of the symptom
+    And the symptom in the report is exactly what the user pasted
+
+  # Only the engines the catalog tells apart are accepted. An engine `rocm
+  # serve` knows but the catalog does not would change nothing, so it is
+  # refused rather than accepted and silently ignored.
+  @id:diagnose-unknown-engine-is-refused
+  Scenario: diagnose-73 - Naming an engine the diagnosis cannot tell apart is refused
+    Given a user who pasted a vLLM out-of-memory error that does not name vLLM
+    When the user asks the CLI to diagnose that symptom, naming an engine the diagnosis does not know
+    Then the CLI refuses the engine, names the ones it accepts, and diagnoses nothing
+
+  # `--engine` makes the diagnosis repeat the user's paste, verbatim, and
+  # `--report` is built from that diagnosis. A paste can carry the user's own
+  # paths and host names, and the report is the document printed for mailing,
+  # so the paste must not reach it: the report names the cause it established
+  # and nothing the user typed. The machine is simulated as in diagnose-58, a
+  # Linux host whose only GPU is on the compatibility matrix, so a real report
+  # is prepared on every Linux lane (WSL2 included, GPU or not) and the check
+  # runs against it, not against a refusal that never quotes the paste. Native
+  # Windows cannot be simulated this way; the payload unit test
+  # `a_shared_report_never_carries_the_pasted_symptom_or_its_provenance` holds
+  # the same property on every platform.
+  @id:diagnose-named-engine-paste-stays-out-of-the-report @requires-os:linux
+  Scenario: diagnose-74 - A report asked for with a named engine carries nothing the user pasted
+    Given a simulated Linux machine whose only GPU is a released one
+    And a user who pasted a vLLM error that names their own machine
+    When the user asks the CLI what a report would carry, naming vLLM as the engine the error came from
+    Then the CLI either shows the whole report or says why it will not prepare one
+    And the CLI states that nothing has been sent
+    And nothing the user pasted appears in what the CLI printed
+
+  # `--engine` needs a symptom, and `--symptom-file` supplies one as much as
+  # `--symptom` does, so the two are accepted together. The paste is piped in
+  # with the line break a shell or editor adds at the end; the symptom the
+  # report records is the text as `--symptom-file` reads it, with that one line
+  # break removed and nothing else changed. Holds on every lane: the record of
+  # where the paste came from does not depend on this machine's catalog.
+  @id:diagnose-named-engine-takes-a-piped-paste
+  Scenario: diagnose-75 - A vLLM error piped to the diagnosis is taken as vLLM's when the user names the engine
+    Given a user who pasted a vLLM out-of-memory error that does not name vLLM
+    When the user pipes it to the diagnosis, naming vLLM as the engine it came from
+    Then the report says the user named vLLM as the source of the symptom
+    And the symptom in the report is exactly what the user pasted
+
+  # The text report says which engine `--engine` named, and whether any entry on
+  # this machine reads it. Linux and WSL2 have the vLLM out-of-memory entry, so
+  # the line says the symptom was read as vLLM's, and the step checks that
+  # the vLLM entry is in the report. Native Windows has no vLLM entry, so the
+  # line says the flag changed nothing (diagnose-77), and that step checks that
+  # the report is otherwise the one the same paste gets without the flag. The
+  # line is derived from the catalog table the checks run from, not from a list
+  # of operating systems, so each half runs on the lanes its claim is about.
+  @id:diagnose-named-engine-is-stated-in-the-text-report @requires-os:linux
+  Scenario: diagnose-76 - The text report names the engine and says the symptom was read as that engine's
+    Given a user who pasted a vLLM out-of-memory error that does not name vLLM
+    When the user asks the CLI to diagnose that symptom as text, naming vLLM as the engine it came from
+    Then the report says the symptom was read as vLLM's, and the vLLM out-of-memory cause is reported
+
+  @id:diagnose-named-engine-without-an-entry-says-it-changed-nothing @requires-os:windows
+  Scenario: diagnose-77 - On a machine with no entry for the named engine, the text report says the flag changed nothing
+    Given a user who pasted a vLLM out-of-memory error that does not name vLLM
+    When the user asks the CLI to diagnose that symptom as text, naming vLLM as the engine it came from
+    Then the report says no entry for vLLM exists on this OS, and the diagnosis is the one without the flag
+
+  # `provenance.symptom` repeats the paste verbatim, and a paste can hold text
+  # no catalog message does: an accented path, the box-drawing characters a
+  # `rich` traceback frames itself with, an emoji. On a Windows console using
+  # the OEM code page raw UTF-8 shows as mojibake, so `--json` is ASCII on the
+  # wire: each non-ASCII character is written as a `\u` escape, which every JSON
+  # parser decodes back to the identical text. Holds on every lane. The paste
+  # goes in through a file because a shell would get to it first otherwise.
+  @id:diagnose-named-engine-json-is-ascii-and-keeps-the-paste
+  Scenario: diagnose-78 - A pasted error with non-ASCII text is printed as ASCII JSON and reads back unchanged
+    Given a user whose pasted vLLM error contains non-ASCII text, saved to a file
+    When the user asks the CLI to diagnose that file in machine-readable form, naming vLLM as the engine
+    Then every byte the CLI printed is ASCII
+    And the symptom in the report reads back exactly as the file held it
+
+  # The line in diagnose-76 says how the symptom was read, not that it matched.
+  # With an error that has nothing to do with vLLM (a plain Python traceback)
+  # the same line appears, and the report holds no vLLM cause: naming the engine
+  # never makes a paste match on its own. Linux and WSL2, where the vLLM entry
+  # exists and so reads the engine; native Windows says the flag changed nothing
+  # instead (diagnose-77).
+  @id:diagnose-named-engine-claims-no-match-for-an-unrelated-paste @requires-os:linux
+  Scenario: diagnose-79 - Naming vLLM for an error that is not vLLM's says how it was read and reports no vLLM cause
+    Given a user who pasted a Python error that has nothing to do with vLLM
+    When the user asks the CLI to diagnose that symptom as text, naming vLLM as the engine it came from
+    Then the report says the symptom was read as vLLM's, and no vLLM cause is reported
+
+  # A vLLM compiled extension that failed to load (for example one built against
+  # a newer glibc than the host has) surfaces at engine start as an op missing
+  # from `torch.ops`. Before fix-23 the catalog had nothing for that line, so the
+  # report was the sub-threshold noise diagnose-13 describes. The symptom is the
+  # real line, apostrophes and process prefix included, because that is what a
+  # user copies out of the log; the threshold assertion follows diagnose-13 for
+  # the same reason.
+  #
+  # @requires-os:linux, not @requires-bare-metal, for diagnose-13's reasons: the
+  # checker is registered for linux and wsl and reads only the symptom text.
+  @id:diagnose-recognises-a-vllm-extension-load-failure @requires-os:linux
+  Scenario: diagnose-80 - A vLLM compiled extension that failed to load is recognised from its error text
+    Given a user who hit a vLLM compiled-extension load failure
+    When the user asks the CLI to diagnose that symptom in machine-readable form
+    Then the CLI reports the vLLM compiled-extension load failure as an established cause
+    And the CLI can act on the fix named for the vLLM compiled-extension load failure
+
+  # ROCMAI-912. An APU has no private VRAM: every adapter query reports the
+  # fixed BIOS carve-out as the device's memory (512 MiB on a Ryzen 7 4700U,
+  # ~4 GiB on a Strix Halo) while the engine allocates out of system memory the
+  # GPU is given an aperture onto. Comparing a recipe's minimum against the
+  # carve-out refuses nearly every curated model on machines that serve them,
+  # which is why `--model` used to answer "could not determine" on every APU.
+  #
+  # The aperture IS readable -- `mem_info_gtt_total` beside the carve-out on
+  # Linux, `DXGI_ADAPTER_DESC1::SharedSystemMemory` on Windows -- so the figure
+  # the verdict is reached against is that one. The host is simulated, as in
+  # diagnose-40: a kernel topology naming a gfx1151 part and a DRM card
+  # carrying both counters, so the scenario describes the same machine on every
+  # lane rather than whatever GPU the runner has. Linux-gated because the
+  # simulation seam re-roots Linux paths only. On Windows, the adapter choice
+  # and the implausible-reading rule are pure functions in
+  # `host_gpu/unified_memory.rs`, unit-tested on every platform. The Windows
+  # Strix Halo lane reaches the DXGI read through the `--model` scenarios, but
+  # their steps accept an unreadable pool, so no test checks the reading. The
+  # readings of a real APU are checked by hand in section 20 of
+  # docs/manual-testing.md.
+  @id:diagnose-model-an-apu-is-measured-on-its-shared-pool @requires-os:linux
+  Scenario: diagnose-81 - An integrated GPU is judged on the pool it allocates from, not its carve-out
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the memory the answer was reached against is the shared pool, not the carve-out
+    And the model is reported as degraded, because the pool is shared rather than set aside
+
+  # The other half: the pool is readable in general, not on every host. An
+  # older kernel exposes no `mem_info_gtt_total`, and a container may pass no
+  # DRM device through. That host must be told the figure could not be read --
+  # not handed installed system RAM, which over-estimates in the one direction
+  # that produces a confident wrong "it fits", and not the generic
+  # "could not measure the GPU" either, whose remedy is to run `amd-smi` again:
+  # `amd-smi` already answered here, with the wrong pool, and would answer
+  # identically forever.
+  @id:diagnose-model-an-unreadable-shared-pool-is-said-not-guessed @requires-os:linux
+  Scenario: diagnose-82 - An integrated GPU whose pool cannot be read is told so, not given a number
+    Given a machine whose only GPU shares system memory, with the pool it may use unreadable
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the CLI reports that it could not determine the answer
+    And the reason given is that the shared pool could not be read, and no memory figure is claimed
+
+  # The hazard the aperture read introduces. `mem_info_gtt_total` exists on a
+  # discrete card too, so the figure reaches the classification on every host.
+  # A discrete card must be judged on its own VRAM and nothing else: added to
+  # it, an 8 GiB card would answer as 68 GiB and every model would "fit";
+  # replacing it would judge the card on a pool it never allocates from. The
+  # planted machine carries a large aperture beside a small VRAM figure, so a
+  # verdict reached on either wrong number is visible in the report.
+  @id:diagnose-model-a-discrete-card-is-never-credited-with-the-aperture @requires-os:linux
+  Scenario: diagnose-83 - A discrete GPU is judged on its own VRAM, never on the system-memory aperture
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the memory the answer was reached against is the card's own VRAM alone
+
+  # The other half of the aperture's attribution problem, and the one a user can
+  # see. `mem_info_gtt_total` is per device; the verdict answers for one device.
+  # On a host showing two AMD DRM cards there is no way to tell from the file
+  # which figure belongs to the part the engine would allocate from, so neither
+  # is reported -- the user gets "could not determine" instead of a confident
+  # number that might describe the other card. `two_amd_cards_leave_the_gtt_aperture_unattributable`
+  # proves the reader does that; this proves the CLI does.
+  #
+  # The machine is an APU beside a second AMD card that ROCm does not enumerate
+  # as a compute device, which is the shape where this rule is the one that
+  # decides. On a two-card host with no `amd-smi` at all, the sysfs VRAM
+  # fallback's own older ordinal-ambiguity guard (`read_drm_vram_usage`)
+  # withholds every row first, and the answer is "GPU memory unmeasured" before
+  # the aperture is ever consulted -- so the scenario plants a stub `amd-smi`
+  # reporting the one compute device, alongside the two cards in sysfs. The
+  # premise it rests on is diagnose-81: the same APU with the same readable
+  # 60 GiB aperture, alone, does get a figure.
+  @id:diagnose-model-two-amd-cards-leave-the-pool-unattributable @requires-os:linux
+  Scenario: diagnose-84 - An integrated GPU beside a second AMD card is credited with neither pool
+    Given a machine whose integrated GPU shares system memory beside a second AMD card
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the CLI reports that it could not determine the answer
+    And neither card's aperture is offered as the pool the model would use
+
+  # Who the shared-pool softening is allowed to speak about. It is the last
+  # thing the assessment does, and it used to fire on the host alone: every
+  # `Ready` verdict on an APU was downgraded, told "this host's integrated GPU
+  # has no dedicated VRAM" and handed a plan about closing programs and
+  # serving. For a `cpu_only` recipe that is advice about a device the model
+  # never touches -- the engine allocates from system memory, so what the
+  # accelerator's pool is shared with cannot make it worse, and the report
+  # volunteers GPU evidence no earlier branch put there.
+  #
+  # No shipped recipe is `cpu_only` today (all 49 are `gpu_required` or
+  # `gpu_preferred`), so the catalog is planted: a signed recipe index -- the
+  # only way the CLI loads one, as `model-catalog-03` does -- carrying the
+  # smallest curated recipe twice, once as shipped and once with its device
+  # policy and GPU minimum removed. Both halves are asked on the SAME host in
+  # the same scenario, because the first assertion alone would pass just as
+  # happily against a shared-pool check someone had deleted outright; the
+  # second is the premise that makes the first mean something.
+  @id:diagnose-model-a-cpu-only-recipe-is-not-softened-by-a-pool-it-never-uses @requires-os:linux
+  Scenario: diagnose-85 - A CPU-only recipe is not softened by a shared pool it never allocates from
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a recipe catalog offering the smallest curated model CPU-only beside a copy that needs the GPU
+    When the user asks the CLI whether the CPU-only recipe would run, in machine-readable form
+    Then the model is reported ready, with no GPU evidence and nothing to remediate
+    When the user asks the CLI whether the copy that needs the GPU would run, in machine-readable form
+    Then the model is reported as degraded, because the pool is shared rather than set aside
+
+  # The same distinction one layer down, for a model the catalog has no recipe
+  # for. A GGUF outside the catalog is answered with an estimate (diagnose-49),
+  # and that estimate prints the host's memory beside the model's parts with
+  # nothing to tell the two kinds of number apart. On an APU the figure is the
+  # ceiling on a pool the operating system draws on too, so a bare "fits"
+  # against it means "this machine would allow it at best", not "this much is
+  # waiting for it" -- and nothing in the estimate measured how much of the
+  # pool is free. The note is the only place a reader is told which kind of
+  # number they are looking at, and it reaches `--json` on the estimate itself.
+  #
+  # Same planted APU as diagnose-81, same tiny GGUF as diagnose-49. The
+  # aperture is asserted as the figure compared against, not merely that some
+  # note exists: a host that fell back to `cannot_estimate` would carry no
+  # figure at all and this scenario would be describing nothing.
+  @id:diagnose-model-a-gguf-estimate-says-its-pool-is-shared @requires-os:linux
+  Scenario: diagnose-86 - A GGUF estimate on an integrated GPU is told the figure is a shared ceiling, not free memory
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a user asking about a small GGUF file on this machine
+    When the user asks the CLI whether that file would run at 2048 tokens with a q8_0 KV cache, in machine-readable form
+    Then the estimate is compared against the shared pool's ceiling, and says the pool is shared
+
+  # The human-readable half of diagnose-86. The text report words the shared
+  # pool differently from a card's dedicated VRAM, and the label step of
+  # diagnose-50 used to recognise only the dedicated wording, so a correct
+  # ESTIMATED label on an integrated GPU (the Strix Halo lanes) failed it as
+  # "undetermined". Planting the APU puts that branch under every lane.
+  @id:diagnose-model-a-gguf-text-estimate-says-its-pool-is-shared @requires-os:linux
+  Scenario: diagnose-87 - The text report of a GGUF estimate on an integrated GPU is labelled and says the pool is shared
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a user asking about a small GGUF file on this machine
+    When the user asks the CLI whether that file would run at 2048 tokens with a q8_0 KV cache, in human-readable form
+    Then the text report compares the estimate with the shared pool's ceiling and says the pool is shared
+    And the report is labelled an estimate, or undetermined with the figures, and is never ready or blocked
+
+  # WSL2 mounts /dev/shm with no size limit of its own, so it gets the kernel's
+  # default of half the VM's memory -- not the 64 MB a container starts with.
+  # The CLI and the docs used to say WSL2 ships that container default, which
+  # sent a WSL user who read the fix looking for a shortage their machine did
+  # not have. The check itself always read the measured size. What this checks
+  # is that the diagnosis agrees with the machine in front of it, and that the
+  # reason the fix prints says only one thing about WSL2, the pinned sentence
+  # that it gives /dev/shm half the VM's memory -- a wording pin; the first
+  # step's measurement is what shows that sentence true of this machine. The
+  # fix is still offered on WSL2, because a container in the distro, a small
+  # VM or a remount can shrink the allowance; the unit test
+  # `on_wsl2_the_shm_finding_follows_the_measured_allowance_not_a_container_default`
+  # holds that a shrunk allowance there is still reported.
+  #
+  # @requires-wsl, not @requires-os:linux: the premise is WSL2's own default, and
+  # a bare-metal lane would be asserting something about a different platform.
+  # The first step measures the allowance and the VM's memory itself, and fails
+  # with both figures when the allowance is not about half the memory (a
+  # remount) or is under 1 GiB (a VM given about 2 GB or less), so such a lane
+  # says why.
+  @id:diagnose-wsl-usual-shared-memory-is-not-reported-short @requires-wsl
+  Scenario: diagnose-88 - A WSL machine with its usual shared memory is not told it is short, and the fix explains what WSL2 gives it
+    Given a WSL machine whose shared memory is the usual half of its memory
+    When the user asks for a diagnosis without pasting an error, in machine-readable form
+    Then the shared memory allowance is not reported as too small
+    When the user asks the CLI to apply the fix for a shared memory allowance that is too small
+    Then the CLI explains that it will not make the change itself
+    And nothing on the machine is changed
+    And this machine's shared memory allowance is what it was
+    And the reason the fix gives says WSL2 normally gives half the VM's memory
+
+  # `rocm diagnose --help` tells a user who has hit no failure that the command
+  # is for them too: with no `--symptom` it reports what it finds on the
+  # machine as it is, and a diagnosis applies no fix and installs nothing. The
+  # help line alone would only pin the wording, so the same scenario holds the
+  # command to both halves of it. The machine carries the unneeded GPU override
+  # diagnose-62 plants, a misconfiguration every lane reads from the
+  # environment, so a diagnosis with nothing pasted has something to find on
+  # Linux, Windows and WSL alike. "Installs nothing" is checked as what the CLI
+  # owns: its settings and data folders, where a saved setting or an installed
+  # runtime would land, are compared file by file before and after. The cache
+  # folder is left out, because CI shares it between scenarios running at once,
+  # and so is the CLI's own log, which every command opens.
+  # Changes outside the CLI's folders are not observed here. What keeps a
+  # diagnosis from applying a fix is that `rocm_core::apply_fix` has one
+  # caller, `fix` in apps/rocm/src/diagnose_cmd.rs, which only `rocm fix`
+  # dispatches to (diagnose-08 holds that a fix asks first).
+  @id:diagnose-runs-before-a-failure-and-installs-nothing
+  Scenario: diagnose-89 - A user who has hit no failure is told to diagnose anyway, and the diagnosis finds a misconfiguration and installs nothing
+    Given a machine with a known misconfiguration in its environment
+    When the user asks how to diagnose this machine
+    Then the help says the machine can be diagnosed before anything has failed, and that only a fix changes it
+    When the user diagnoses the machine without describing a failure
+    Then the misconfiguration on the machine is reported, with a fix to apply
+    And the CLI's own settings and installs are left as they were
+
+  # A container on WSL that was started without the GPU device cannot reach the
+  # GPU at all, and until that is put right nothing the report says about the
+  # workload can be tried. The pasted out-of-memory error scores far higher,
+  # though, and the report used to rank it first and close with "Next step:
+  # run `rocm fix fix-16-vllm-oom`", sending the user to tune memory on a GPU
+  # their container cannot see (ROCMAI-785).
+  #
+  # The machine is planted: a host root whose kernel string reads as WSL2, with
+  # a docker marker and no `/dev/dxg`, which every Linux lane can stand up.
+  # The report the ticket came from had a 64 MiB `/dev/shm` outranking the
+  # missing device instead, and that shape cannot be planted: `/dev/shm` is
+  # measured from this process's own mount, deliberately not through the host
+  # root (`hardware_root.rs`). The out-of-memory finding stands in for it as the
+  # higher-scoring finding, and being HIGH it also reaches the closing line's
+  # "Next step" branch, which the shared-memory one would not. The
+  # shared-memory host is pinned in rocm-core by
+  # `in_a_docker_container_on_wsl_without_a_gpu_the_missing_device_ranks_first`.
+  @id:diagnose-a-gpu-the-program-cannot-reach-is-ranked-first @requires-os:linux
+  Scenario: diagnose-90 - A GPU the program cannot reach is ranked first and named as the next step
+    Given a container on a WSL machine that was started without the GPU
+    And a user whose vLLM server ran out of GPU memory
+    When the user asks the CLI to diagnose that symptom on that machine
+    Then the cause ranked first is that the GPU is not exposed to the container, above the out-of-memory finding that scores higher
+    And the closing advice names that cause, and the CLI accepts the fix it names on that machine
+
+  # The host the pool read exists for, and the one none of diagnose-81 to
+  # diagnose-87 describes: a machine where nothing reports the GPU's memory at
+  # all. That is a Windows laptop whose integrated GPU has no ROCm build --
+  # `amd-smi` ships inside the SDK, so an unsupported part has no telemetry to
+  # read a carve-out from. Such a host used to be told "the GPU memory on this
+  # host could not be read", with a plan whose one step was to run the telemetry
+  # it does not have; every one of those machines got the same dead end.
+  #
+  # The pool the GPU shares is a different counter and is readable without any
+  # of that, and the kernel topology still names the part, which is what says
+  # the pool belongs to a GPU that allocates from it rather than to a discrete
+  # card beside it. So the answer is a verdict against the pool, as on any other
+  # integrated GPU.
+  #
+  # Simulated as the same APU and the same 60 GiB pool diagnose-81 plants, with
+  # every VRAM counter taken away: that is the Linux spelling of the shape, so
+  # it runs on lanes that have no Windows APU. Linux-gated for the reason
+  # diagnose-81 is -- the simulation seam re-roots Linux paths only.
+  @id:diagnose-model-an-apu-with-no-memory-telemetry-is-still-measured @requires-os:linux
+  Scenario: diagnose-91 - An integrated GPU whose memory nothing reports is still judged on the pool it shares
+    Given a machine whose only GPU shares system memory and reports no memory telemetry
+    And a user asking about the smallest curated model
+    When the user asks the CLI whether that model would run, in machine-readable form
+    Then the memory the answer was reached against is the pool the GPU shares
+    And the model is reported as degraded, because the pool is shared rather than set aside
+
+  # A device the user can already read and write is not a group-membership
+  # problem, whatever groups the user is in. The render-group cause only ever
+  # added score for missing groups, so it was offered here, with a closing
+  # "run `rocm fix fix-4-render-group`" directive asking for sudo and a
+  # re-login. A pasted permission error on the device still raises it; that
+  # half is unit tested (`a_kfd_permission_symptom_still_raises_it_on_a_writable_device`
+  # in crates/rocm-core/src/diagnose/linux.rs).
+  #
+  # The host is simulated like diagnose-40's: a `/dev/kfd` planted under the
+  # scenario's own root, and stand-in `stat`, `id` and `getent` ahead of the
+  # real ones, so the device's mode and owner, the user's groups and the groups
+  # the host has are the scenario's on every lane. The Then step first checks
+  # that the CLI's own inspection sees the device as writable by a user in no
+  # GPU group, the state that used to raise the cause. Not `@requires-bare-metal`:
+  # with the planted root a WSL2 lane examines the simulated machine, as it
+  # does in diagnose-40.
+  @id:diagnose-render-group-not-offered-for-a-writable-device @requires-os:linux
+  Scenario: diagnose-92 - A GPU device the user can already open is not diagnosed as a group-membership problem
+    Given a machine whose GPU compute device every user can read and write, with the user in no GPU group
+    When the user asks the CLI to diagnose the machine, in machine-readable form
+    Then adding the user to a GPU group is not offered as a cause
+
+  # `rocm diagnose` printed a `usermod` line built from the device's owning
+  # group (`video,video` here) while `rocm fix fix-4-render-group` ran its own
+  # hard-coded `render,video`, so the user approved one command and got another.
+  # Both now come from one resolver, which names only groups the host has. The
+  # device belongs to `video`, not the usual `render`, which is where the two
+  # used to differ. Simulated as in diagnose-92; the preview runs nothing, and
+  # the stand-in `sudo` and `usermod` would only record and fail if it did.
+  @id:diagnose-and-fix-propose-the-same-groups @requires-os:linux
+  Scenario: diagnose-93 - The diagnosis and the fix it names propose adding the user to the same groups
+    Given a machine whose GPU compute device belongs to the video group, which the user is not in
+    When the user compares the diagnosis with a preview of the fix it names
+    Then both propose adding the user to the device's own group, once, in the same command
+
+  # A proposed remedy has to name a group that exists on the machine. When the
+  # device belongs to a group the local group database does not name, `stat`
+  # answers the literal `UNKNOWN`, and the diagnosis used to print that lookup
+  # failure as a group the user could join. Fixed by #302 (EAI-8240): the
+  # lookup failure now falls back to `render`. This guards the fix.
+  #
+  # The device is a plain file under a simulated host root and a stand-in `stat`
+  # answers for it, and a stand-in `getent` holds the machine's group database
+  # (`render` and `video`), so neither the lane's own groups nor its GPU matter:
+  # this runs on every Linux lane, GPU or not -- WSL2
+  # included, as `@requires-os:linux` matches a host whose `os_family` is
+  # `linux` and WSL2's is. Every `rocm` call in the scenario carries the planted
+  # host root.
+  @id:diagnose-commands-name-a-real-group @requires-os:linux
+  Scenario: diagnose-94 - Every group named in a diagnosis is one the machine recognises
+    Given a machine whose GPU device belongs to a group the machine cannot name
+    When the user diagnoses a device-permission failure on that machine
+    Then every group named in the remedy exists on the machine
+
+  # A GPU memory fault while vLLM fills its KV cache (ROCm/rocm-cli issue 1132).
+  # Before fix-24 the catalog had nothing for these lines and the report said no
+  # known misconfiguration matched. The symptom is the real shape of the log: the
+  # HSA error on one line and vLLM's identity on its neighbours, as in a pasted
+  # log. Like diagnose-80, @requires-os:linux and not @requires-bare-metal: the
+  # checker is registered for linux and wsl and reads only the symptom text.
+  @id:diagnose-recognises-a-vllm-gpu-memory-fault @requires-os:linux
+  Scenario: diagnose-95 - A GPU memory fault during the vLLM KV-cache fill is recognised from its log text
+    Given a user who hit a vLLM GPU memory fault while the KV cache was filled
+    When the user asks the CLI to diagnose that symptom in machine-readable form
+    Then the CLI reports the vLLM GPU memory fault as an established cause
+    And the CLI can act on the fix named for the vLLM GPU memory fault
+
+  # The other half. The HSA error is what any ROCm program prints when it
+  # faults, and the remedy here is a vLLM flag, so the same fault with no sign of
+  # vLLM in the text must not be blamed on it.
+  @id:diagnose-does-not-blame-vllm-for-another-programs-gpu-fault @requires-os:linux
+  Scenario: diagnose-96 - A GPU memory fault with nothing identifying vLLM is not attributed to it
+    Given a user who hit a GPU memory fault in a program that is not vLLM
+    When the user asks the CLI to diagnose that symptom in machine-readable form
+    Then no vLLM GPU memory fault is reported
+
+  # The fault line carries no sign of vLLM, which is why diagnose-96 does not
+  # blame it. A user who says the paste came from vLLM has supplied what the text
+  # lacks (as with the out-of-memory entry, diagnose-71), so it is recognised
+  # without anyone editing the paste. Same text as diagnose-96, so the two
+  # scenarios differ only in the engine being named.
+  @id:diagnose-named-engine-claims-a-bare-gpu-memory-fault @requires-os:linux
+  Scenario: diagnose-97 - A GPU memory fault is recognised as vLLM's when the user names the engine
+    Given a user who pasted a GPU memory fault that does not name vLLM
+    When the user asks the CLI to diagnose that symptom, naming vLLM as the engine it came from
+    Then the CLI reports the vLLM GPU memory fault as an established cause

@@ -11,6 +11,45 @@ TheRock SDK venv with `python -m rocm_sdk` commands.
 
 It downloads TheRock wheels and can take a while, so it is not part of the
 default smoke suite.
+
+It runs `rocm examine`, then checks the plan `rocm install sdk` prints: the
+wheel format, a `pip_cache_dir`, a `rocm[libraries,device-...]` spec (with
+`--devel`, `rocm[libraries,devel,...]`; without it, no toolchain), pinned
+`torch`, `torchvision` and `torchaudio`, and never `device-all`. A dry run also
+checks that the pip cache is `<target>/pip-cache` and was not created. A real
+install then checks the runtime manifest and its pip cache at
+`<install-root>/pip-cache`, `python -m rocm_sdk version` and `targets`,
+`rocm_sdk.find_libraries("amdhip64", "hipblas")`, the installed SDK and PyTorch
+distributions, and that the vLLM adapter's `detect` runs (it reports
+`external_vllm` whether or not anything is installed, `detect_response_for` in
+engines/vllm/src/lib.rs, so this is not a detection check).
+
+Known stale against the current CLI: since the move from pip to uv, the plan
+(`write_wheel_plan` in apps/rocm/src/therock/wheel_plan.rs) prints no
+`pip_cache_dir:` line and a real install records `pip_cache_dir: None` in the
+runtime manifest (`install_wheel_runtime` in apps/rocm/src/therock.rs); and the
+torch and torchvision specs carry a `[device-...]` extra before `==`
+(`therock_pip_package_specs` in apps/rocm/src/therock/resolve/wheel.rs), so
+`torch==` and `torchvision==` no longer match. A run fails at those checks before it reaches the others. Treat a failure there as the script's, not the CLI's, until they are
+updated.
+
+    # full live run, GPU family auto-detected
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --fresh
+    # resolver and harness only, no SDK wheel download
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --dry-run --check-windows-tools
+    # first-time-setup style explicit folder, no download
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --dry-run --prefix .rocm-work/tests/rocm-folder
+    # fixed package selection, for developer tests only
+    python scripts/therock_sdk_install_test.py --root .rocm-work/tests/therock-sdk-install --fresh --family gfx1200
+
+`--check-windows-tools` lists which of these are on PATH, on Windows only
+(elsewhere it prints nothing): winget, the installer TheRock's Windows guide
+uses, and the source-build tools it installs (Git, CMake, Ninja, the MSVC
+compiler, DVC, Strawberry Perl and ccache). See
+https://github.com/ROCm/TheRock/blob/main/docs/development/windows_support.md#install-tools.
+They are for information only: a wheel install must not need any of them, nor a
+global Python or curl, since rocm-cli downloads natively and can bootstrap a
+managed Python under its data directory.
 """
 
 from __future__ import annotations
@@ -26,9 +65,21 @@ import time
 from pathlib import Path
 from typing import Any
 
-THEROCK_SDK_PACKAGE_SPEC = "rocm[libraries,devel]"
 THEROCK_TORCH_PACKAGES = ["torch", "torchvision", "torchaudio"]
 THEROCK_RUNTIME_PACKAGES = ["rocm", "rocm-sdk-core"]
+
+
+def therock_sdk_package_spec(include_devel: bool) -> str:
+    """The `rocm` wheel spec prefix `rocm install sdk` is expected to plan for.
+
+    The compiler toolchain is opt-in, so a default install asks for the runtime
+    libraries alone and only `--devel` adds `devel`.
+
+    A prefix, not the whole spec: the canonical index always appends a further
+    extra naming the device payload (`rocm[libraries,devel,device-gfx1201]`), so
+    the closing bracket is not in a fixed place.
+    """
+    return "rocm[libraries,devel," if include_devel else "rocm[libraries,device-"
 
 
 def fail(message: str) -> None:
@@ -363,6 +414,19 @@ def verify_rocm_manifest_packages(manifest: dict[str, Any]) -> None:
         fail("manifest rocm_sdk packages missed the family-specific ROCm library wheel")
 
 
+def verify_manifest_devel(manifest: dict[str, Any], expected: bool) -> None:
+    """The manifest must record whether the toolchain was installed.
+
+    `rocm update` reinstalls from this field, so a wrong value silently adds or
+    drops the compiler toolchain on the next update.
+    """
+    recorded = manifest.get("devel")
+    if not isinstance(recorded, bool):
+        fail(f"manifest did not record a boolean devel flag: {recorded!r}")
+    if recorded != expected:
+        fail(f"manifest recorded devel={recorded}, expected {expected}")
+
+
 def verify_rocm_runtime_libraries(
     python: Path,
     env: dict[str, str],
@@ -399,7 +463,9 @@ def verify_rocm_runtime_libraries(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--profile", choices=["debug", "release"], default="debug")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--target-dir", type=Path)
@@ -411,7 +477,7 @@ def main() -> int:
     )
     parser.add_argument("--channel", choices=["release", "nightly"], default="release")
     parser.add_argument(
-        "--family", help="override ROCM_CLI_THEROCK_FAMILY, e.g. gfx120X-all"
+        "--family", help="override ROCM_CLI_THEROCK_FAMILY, e.g. gfx1200"
     )
     parser.add_argument(
         "--python", help="Python executable used by rocm-cli to create the SDK venv"
@@ -420,6 +486,11 @@ def main() -> int:
         "--prefix", type=Path, help="explicit ROCm runtime folder to pass to rocm-cli"
     )
     parser.add_argument("--check-windows-tools", action="store_true")
+    parser.add_argument(
+        "--devel",
+        action="store_true",
+        help="install the compiler toolchain too, as `rocm install sdk --devel` does",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -476,8 +547,20 @@ def main() -> int:
     ]
     if args.prefix is not None:
         install_argv.extend(["--prefix", str(args.prefix)])
+    if args.devel:
+        install_argv.append("--devel")
     if args.dry_run:
         install_argv.append("--dry-run")
+    else:
+        # Approve replacing whatever runtime is the active default, so a reused
+        # test root stays non-interactive. Only on the real-install path: a dry
+        # run returns before the consent gate, and passing the flag there would
+        # claim an approval this harness was not asked for. `--yes` rather than
+        # `--approve-replacing-active-default` because this harness is meant to
+        # install the system packages the SDK needs too, and it is run by hand
+        # from a developer's terminal (no workflow invokes it), which can answer
+        # a sudo password prompt.
+        install_argv.append("--yes")
     install_output = run(
         "rocm install sdk pip",
         install_argv,
@@ -496,10 +579,17 @@ def main() -> int:
     assert_contains(install_output, "python_wheel_tag:", "sdk install")
     assert_contains(install_output, "platform_wheel_tags:", "sdk install")
     assert_contains(install_output, "package_specs:", "sdk install")
-    assert_contains(install_output, f"{THEROCK_SDK_PACKAGE_SPEC}==", "sdk install")
+    assert_contains(install_output, therock_sdk_package_spec(args.devel), "sdk install")
+    if not args.devel:
+        # The toolchain is opt-in: a plain install must not plan for it.
+        assert_not_contains(install_output, "rocm[libraries,devel", "sdk install")
     for package in THEROCK_TORCH_PACKAGES:
         assert_contains(install_output, f"{package}==", "sdk install")
     assert_not_contains(install_output, "rocm[devel]", "sdk install")
+    # The canonical source never installs every published device payload: a host
+    # whose chip it cannot name fails closed instead. Downloading ~4.3 GiB of
+    # device wheels to use one of them is the regression this forbids.
+    assert_not_contains(install_output, "device-all", "sdk install")
     if args.dry_run:
         assert_contains(install_output, "mode: dry-run", "sdk dry-run")
         dry_run_target = install_output_field(install_output, "target")
@@ -560,9 +650,10 @@ def main() -> int:
         runtime_python, THEROCK_RUNTIME_PACKAGES, env
     )
     verify_rocm_manifest_packages(manifest)
+    verify_manifest_devel(manifest, args.devel)
 
     vllm_detect = run(
-        "vLLM adapter detects the managed TheRock runtime",
+        "vLLM adapter detect runs",
         [str(vllm), "detect"],
         env=env,
         timeout=120,
@@ -570,7 +661,7 @@ def main() -> int:
     assert_contains(
         vllm_detect,
         "external_vllm",
-        "vLLM TheRock runtime detection",
+        "vLLM adapter detect output",
     )
 
     print("therock-sdk-install: ok")

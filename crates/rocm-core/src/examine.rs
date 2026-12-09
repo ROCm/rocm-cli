@@ -9,69 +9,64 @@
 //! **Examination** JSON document (`rocm examine --json`). The field names and
 //! shapes mirror `examine.py` field-for-field so the catalog consumes the CLI's
 //! output unchanged.
+//!
+//! This file holds the document types and `Examination::probe`, which runs the
+//! probes in order. The probes live in child modules: `linux_gpus` (Linux GPU
+//! enumeration), `linux_driver` (kernel modules, device nodes, Secure Boot),
+//! `rocm_install_probe` (how ROCm was installed, and the repository files),
+//! `library_copies` (the loader library-copy search), `framework` (PyTorch and
+//! llama.cpp), `host_env` (OS, CPU, environment, shared memory, container and
+//! kernel log), `wsl` (the WSL probe and the probe of a named distribution) and
+//! `windows` (the native Windows probes).
 
-use crate::{runtime_is_linux, runtime_is_windows};
+use crate::FrameworkInterpreter;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
-/// Environment variables that commonly steer (or break) ROCm/HIP runtime
-/// behavior. Captured verbatim into `Examination::env`.
-/// Cap on captured `PATH` / `LD_LIBRARY_PATH` length, to keep the Examination
-/// JSON bounded. Generous on purpose: the stored value is read by the catalog
-/// (e.g. the `fix-6-path` PATH check), so the cut must sit well past any
-/// realistic ROCm/HIP bin entry to avoid false "not on PATH" diagnoses.
-const ENV_VALUE_MAX_CHARS: usize = 16_000;
+mod framework;
+mod host_env;
+mod library_copies;
+mod linux_driver;
+mod linux_gpus;
+mod rocm_install_probe;
+mod windows;
+mod wsl;
 
-const TRACKED_ENV_VARS: &[&str] = &[
-    "HSA_OVERRIDE_GFX_VERSION",
-    "HIP_VISIBLE_DEVICES",
-    "ROCR_VISIBLE_DEVICES",
-    "CUDA_VISIBLE_DEVICES",
-    "GPU_DEVICE_ORDINAL",
-    "ROCM_PATH",
-    "ROCM_HOME",
-    "HIP_PATH",
-    "HIP_PLATFORM",
-    "PYTORCH_ROCM_ARCH",
-    "HCC_AMDGPU_TARGET",
-    "AMDGPU_TARGETS",
-    "LD_LIBRARY_PATH",
-    "PATH",
-];
+use framework::probe_framework;
+use host_env::{
+    probe_container, probe_cpu_linux, probe_cpu_windows, probe_dmesg_amdgpu, probe_env, probe_os,
+    probe_shared_memory,
+};
+#[cfg(test)]
+pub(crate) use host_env::{probe_cpu_windows_with, record_cpu};
+pub(crate) use library_copies::comgr_matches_runtime;
+use library_copies::probe_comgr;
+use linux_driver::{
+    probe_device_groups, probe_devices, probe_modules, probe_secure_boot, probe_user,
+};
+use linux_gpus::{
+    GpuProbeSources, probe_gpus_after_lspci, probe_gpus_lspci, summarise_gpu_categories,
+};
+pub use linux_gpus::{KERNEL_TOPOLOGY_GPU_NAME, gfx_is_apu_family};
+#[cfg(any(test, feature = "test-support"))]
+pub use linux_gpus::{
+    TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_GFX1103,
+    TEST_FIXTURE_LSPCI_LINE_NAME_TABLE_READS_AS_NOTHING,
+};
+use rocm_install_probe::probe_rocm_install;
+pub(crate) use windows::parse_dotted_version;
+use windows::{
+    probe_adrenalin_windows, probe_gpus_windows, probe_hip_sdk_windows, probe_msvc_redist_windows,
+};
+use wsl::probe_wsl;
+pub use wsl::{parse_wsl_distro_list, probe_wsl_distro_from_host};
 
-/// Repo files dropped by the `amdgpu-install` pipeline; their presence marks an
-/// amdgpu-install-managed ROCm.
-const AMDGPU_INSTALL_MARKERS: &[&str] = &[
-    "/etc/apt/sources.list.d/amdgpu.list",
-    "/etc/apt/sources.list.d/rocm.list",
-    "/etc/apt/sources.list.d/radeon.list",
-    "/etc/yum.repos.d/amdgpu.repo",
-    "/etc/yum.repos.d/rocm.repo",
-];
-
-/// Marketing-name fragments that identify an AMD APU when `rocminfo` is absent.
-const APU_KEYWORDS: &[&str] = &[
-    "strix halo",
-    "ryzen ai max",
-    "phoenix",
-    "hawk point",
-    "strix point",
-    "krackan",
-    "rembrandt",
-    "raphael",
-    "barcelo",
-    "lucienne",
-    "renoir",
-    "cezanne",
-];
-
-/// A single GPU as enumerated by `lspci`/`rocminfo` (Linux) or the display
-/// inventory (Windows).
+/// A single GPU, as the examination enumerated it.
+///
+/// On Linux from `lspci`, the kernel's KFD topology (or its sysfs fallback)
+/// and `rocminfo`; on Windows from the display inventory. `is_apu` is `None`
+/// when nothing said which package it is; see `examine::linux_gpus`'s
+/// `apu_verdict_from_target` for the Linux rules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Gpu {
     pub name: String,
@@ -82,8 +77,14 @@ pub struct Gpu {
 }
 
 /// Stat of a device node such as `/dev/kfd` or `/dev/dri/renderD*`.
+///
+/// `path` is always the logical host path (`/dev/kfd`), as `rocm examine
+/// --json` reports it. When a test build re-roots hardware probes (see
+/// [`crate::host_path`]), the node is read under that root, but the root never
+/// appears here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Device {
+    /// The logical host path of the node, never the re-rooted one.
     pub path: String,
     pub exists: bool,
     pub mode: String,
@@ -93,9 +94,145 @@ pub struct Device {
     pub user_can_write: Option<bool>,
 }
 
-/// Structured machine state consumed by the diagnosis catalog. Field order and
-/// names mirror `examine.py`'s `Examination` dataclass so the JSON contract is
-/// identical.
+/// The oldest distro release the WSL path supports.
+///
+/// Ubuntu 22.04 ships glibc 2.35, below the glibc 2.38 / `GLIBCXX_3.4.32` floor
+/// the pinned Lemonade embeddable is linked against (newer Lemonade releases
+/// need more), so the engine cannot start there. See `docs/wsl.md`.
+pub const WSL_MIN_UBUNTU: (u32, u32) = (24, 4);
+
+/// WSL2-specific machine state. `None` on every other platform.
+///
+/// WSL reaches the GPU through `/dev/dxg` and the Windows host driver rather than
+/// the in-tree `amdgpu` module, so none of the bare-metal driver fields describe
+/// it. These are the facts the WSL half of the catalog reasons over.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WslFacts {
+    /// `1` or `2`. A kernel release that names neither is read as `2`: WSL 2 has
+    /// been the default for years, and the cost of the two errors is not
+    /// symmetric — calling a WSL 2 host "WSL 1" tells the user to convert a
+    /// distro that is already converted. `0` only in the default value, which
+    /// stands for "the probe did not run".
+    pub version: u8,
+    pub dxg_device: bool,
+    pub dxcore: bool,
+    pub wsl_lib_dir: bool,
+    pub librocdxg: bool,
+    pub rocdxg_dids: bool,
+    /// Whether the linker cache lists ROCDXG.
+    ///
+    /// `None` when `ldconfig` could not be run at all — on Debian and its
+    /// derivatives it lives in `/sbin`, off a non-root user's `PATH`. An
+    /// unreadable cache is not an unregistered library, and reporting it as one
+    /// told users with a working install to re-run `ldconfig`.
+    pub ldconfig_librocdxg: Option<bool>,
+    /// Whether `librocdxg.so` is in a directory on `LD_LIBRARY_PATH`, which the
+    /// loader searches before the linker cache. A library there loads without
+    /// being registered, so only [`Self::librocdxg_unloadable`] -- not the cache
+    /// answer alone -- says the runtime cannot find it. `false` from the
+    /// `--distro` probe, which runs a non-login shell and sees none of the
+    /// user's environment.
+    #[serde(default)]
+    pub librocdxg_on_ld_library_path: bool,
+    /// Whether `librocdxg.so` is in the same `lib` directory as a
+    /// `libhsa-runtime64`, which finds it through its own `$ORIGIN` search path. A
+    /// TheRock tarball is laid out this way and is never in the linker cache.
+    /// Unlike `LD_LIBRARY_PATH` this is a fact about files, so the `--distro` probe
+    /// can ask it from outside the distribution.
+    #[serde(default)]
+    pub librocdxg_beside_runtime: bool,
+    /// Whether `rocminfo` is on PATH.
+    pub rocminfo: bool,
+    /// Whether ROCm can actually enumerate a GPU here.
+    ///
+    /// `None` when `rocminfo` is absent, so the question could not be asked. This
+    /// is the only WSL-collected evidence that the plumbing is complete yet no
+    /// device is reachable, which is what distinguishes an out-of-date Windows
+    /// host driver from a distro-side fault. The probe's own `has_amd_gpu` cannot
+    /// stand in: the probes that populate it are skipped here, so it is `false`
+    /// straight out of the probe. It only becomes meaningful once
+    /// [`Examination::adopt_wsl_host_gpu`] has set it from the Windows-side
+    /// detection, which says a display adapter exists, not that ROCm can
+    /// enumerate it. This field is the only evidence of the latter.
+    pub rocm_sees_gpu: Option<bool>,
+    /// `None` when the distro release could not be parsed, which fails closed:
+    /// an unreadable release is not evidence of a supported one.
+    pub distro_supported: Option<bool>,
+    /// `None` when WSL interop could not reach the Windows host — distinct from
+    /// a host that answered and reported no AMD adapter, which is `Some("")`.
+    pub host_driver_version: Option<String>,
+    pub host_reachable: bool,
+    /// Whether these facts were gathered from inside the distribution.
+    ///
+    /// `false` when inspected from the Windows host over `wsl.exe`, which sees
+    /// the GPU stack but no environment — so the checks that read one cannot
+    /// run, and a caller must say so rather than let "nothing matched" read as
+    /// a clean bill of health.
+    pub locally_probed: bool,
+}
+
+impl WslFacts {
+    /// `librocdxg.so` exists somewhere the probe looked: under a ROCm install, or
+    /// in a directory on `LD_LIBRARY_PATH`. A library reached only through the
+    /// variable (a source build in a home directory) is on disk even though no
+    /// ROCm root holds it.
+    #[must_use]
+    pub const fn librocdxg_present(&self) -> bool {
+        self.librocdxg || self.librocdxg_on_ld_library_path
+    }
+
+    /// The linker cache positively lacks ROCDXG and neither `LD_LIBRARY_PATH` nor
+    /// the runtime's own directory supplies it. `None` from the cache (ldconfig
+    /// could not run) is not evidence, so it is not "unloadable".
+    #[must_use]
+    pub const fn librocdxg_unloadable(&self) -> bool {
+        matches!(self.ldconfig_librocdxg, Some(false))
+            && !self.librocdxg_on_ld_library_path
+            && !self.librocdxg_beside_runtime
+    }
+}
+
+/// One copy of a ROCm library found on the machine.
+///
+/// Used for both the code object manager and the HIP runtime, because the
+/// question asked of them is the same one: of the copies on this machine, which
+/// would load, and which installation does it belong to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryCopy {
+    /// The path as found, before symlinks are resolved -- this is the name the
+    /// loader would use, and the one a user will recognise.
+    pub path: String,
+    /// The file the path resolves to. Two entries naming one file through a
+    /// symlink are collapsed on this, so a versioned library and its unversioned
+    /// alias are not reported as two copies.
+    pub real_path: String,
+    /// Version read from the resolved file name, empty when it carries none.
+    ///
+    /// Empty is an honest answer. The version is read from the name rather than
+    /// by loading the library, so a renamed file yields nothing -- which is
+    /// better than a confident wrong answer.
+    pub version: String,
+    /// Where the search found it: `active-runtime`, `ld-library-path`,
+    /// `loader-cache`, `rocm-install`, or `managed-runtime`.
+    pub source: String,
+    /// The installation this copy belongs to, empty when no known installation
+    /// claims it.
+    ///
+    /// Matched against the known installation roots rather than derived from the
+    /// path, and this is the detail the whole diagnosis turns on. A managed
+    /// runtime spreads its libraries across several `_rocm_sdk_*` directories;
+    /// deriving a root by walking up from `.../_rocm_sdk_core/lib` would make
+    /// each of them look like a separate installation, and the entry would then
+    /// report a conflict on every healthy managed install -- the exact false
+    /// report this design exists to avoid.
+    pub install_root: String,
+}
+
+/// Structured machine state consumed by the diagnosis catalog.
+///
+/// Field order and names mirror `examine.py`'s `Examination` dataclass so the
+/// JSON contract is identical, except for the `wsl` section, which has no
+/// `examine.py` analogue.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Examination {
     // platform
@@ -103,22 +240,64 @@ pub struct Examination {
     pub os_version: String,
     pub distro_id: String,
     pub distro_version: String,
+    /// `/etc/os-release` `ID_LIKE`, for `openmpi::resolve_package_manager`
+    /// fallback matching. Not part of the examine.py wire contract, but
+    /// included in JSON anyway (like the `comgr_*`/`hip_*` fields below):
+    /// `rocm remote doctor` diagnoses a remote host by deserializing its
+    /// `examine --json` output, and `repo_pkg_family`'s fallback needs this
+    /// field populated on that deserialized value, not just on a freshly
+    /// probed local `Examination`.
+    ///
+    /// `#[serde(default)]`: a remote on an older CLI version won't have
+    /// printed this field at all, and `parse_examination` must keep accepting
+    /// that document rather than failing outright over one missing field it
+    /// can safely fall back to "" (unknown) for.
+    #[serde(default)]
+    pub distro_id_like: String,
     pub kernel_release: String,
     pub kernel_cmdline: String,
     pub is_wsl: bool,
+    /// Populated only when `is_wsl`; see [`WslFacts`].
+    pub wsl: Option<WslFacts>,
 
     // hardware
     pub cpu_vendor: String,
     pub cpu_model: String,
     pub gpus: Vec<Gpu>,
+    /// Whether an AMD GPU was found. On bare metal the hardware probes own this
+    /// field. WSL skips those probes, so [`Examination::probe_with_interpreter`]
+    /// leaves it `false` there; `rocm examine --json` then sets it with
+    /// [`Examination::adopt_wsl_host_gpu`] from the Windows-side detection the
+    /// human report also reads. `gpus`, `has_apu` and `has_discrete_amd` stay
+    /// at their probe values (empty, `false`, `false`) on WSL either way, so
+    /// `has_amd_gpu: true` beside both `false` is the normal WSL shape: the
+    /// Windows side reports a gfx target, not a PCI listing to tell an APU
+    /// from a discrete part. Other readers do not depend on them on WSL: the
+    /// failure catalog scopes the checks that read them to `linux` and
+    /// `windows`, and the WSL checks and the model-fit probe-result check use
+    /// `wsl.rocm_sees_gpu`.
     pub has_amd_gpu: bool,
     pub has_nvidia_gpu: bool,
     pub has_apu: bool,
     pub has_discrete_amd: bool,
 
     // driver / runtime (Linux)
+    /// amdgpu is present: listed as a module, or registered as a PCI driver
+    /// (`/sys/bus/pci/drivers/amdgpu`), which it is whether amdgpu is loaded
+    /// as a module or built into the kernel (where it never appears in
+    /// `lsmod`), or kfd is present on the host (kfd is linked into amdgpu).
+    ///
+    /// This is the driver being present, not a GPU being bound to it: a
+    /// built-in driver registers at boot with or without a matching GPU, as a
+    /// loaded module does when `modprobe`d on any machine. Whether there is an
+    /// AMD GPU is `has_amd_gpu`. `diagnose` reads only `Some(false)`, as a
+    /// module that failed to load (DKMS, a blacklist, Secure Boot), none of
+    /// which can stop a driver that is present.
     pub amdgpu_loaded: Option<bool>,
     pub amdgpu_blacklisted_in: Vec<String>,
+    /// kfd is available: as a separate `amdkfd` module on kernels before 4.20
+    /// (where kfd was merged into `amdgpu.ko`), or through `/sys/class/kfd/kfd`
+    /// or `/dev/kfd` on current ones. The name predates the merge.
     pub amdkfd_loaded: Option<bool>,
     pub secure_boot: String,
     pub iommu_kernel_param: String,
@@ -130,6 +309,17 @@ pub struct Examination {
     pub user_groups: Vec<String>,
     pub in_render_group: Option<bool>,
     pub in_video_group: Option<bool>,
+    /// Which of the groups the render-group fix can name exist in the host's
+    /// group database, as `getent group` answered for the group that owns
+    /// `/dev/kfd`, `render` and `video` (`fix::render_group`'s
+    /// `lookup_candidates`). `rocm diagnose` names only these in the `usermod`
+    /// line it prints, through the resolver `rocm fix` uses too.
+    ///
+    /// `None` when the database was not read: off Linux, when `getent` did not
+    /// answer, and in an examination from a CLI that predates the field, which
+    /// `#[serde(default)]` keeps readable for `rocm remote doctor`.
+    #[serde(default)]
+    pub groups_on_host: Option<Vec<String>>,
 
     // ROCm install (Linux)
     pub rocm_version: String,
@@ -140,13 +330,82 @@ pub struct Examination {
     pub hip_libs_on_ld_path: Option<bool>,
     pub rocm_repos_seen: Vec<String>,
 
+    // Code object manager (Linux). HIP compiles device code at run time through
+    // `libamd_comgr`, and a machine can hold more than one copy -- a system ROCm
+    // install and a ROCm Python wheel each ship one. Holding two is not a fault;
+    // every managed environment this CLI creates holds one, and there the wheel
+    // copy is the right copy to load. What matters is which copy the loader
+    // picks, and that was invisible: nothing looked past the first match.
+    // `serde(default)` on all three, because this structure is read back from
+    // *another machine*: `rocm remote doctor` deserializes an examination the
+    // remote's own CLI produced, and that CLI may predate these fields. Without
+    // a default, adding a field here refuses every remote running an older
+    // build -- reported to the user as "the remote CLI is probably a different
+    // version", which is true and useless, since the older CLI is the one that
+    // cannot be changed.
+    /// Every copy found, in an estimated loader search order. Not every tier is
+    /// one the loader actually consults -- see [`Self::comgr_selected`].
+    #[serde(default)]
+    pub comgr_paths: Vec<LibraryCopy>,
+    /// The copy that would load: the first entry in `comgr_paths` found on the
+    /// `active-runtime`, `ld-library-path` or `loader-cache` tier. `None` when
+    /// no copy was found on one of those tiers, even when `comgr_paths` is not
+    /// empty -- a `rocm-install` or `managed-runtime` hit is evidence a copy
+    /// exists, not evidence the loader would pick it.
+    #[serde(default)]
+    pub comgr_selected: Option<LibraryCopy>,
+    /// Version of the selected copy; empty when it cannot be read from the name.
+    #[serde(default)]
+    pub comgr_version: String,
+    /// Whether the selected code object manager copy belongs to the same
+    /// installation as the selected HIP runtime.
+    ///
+    /// Computed by [`comgr_matches_runtime`], the same function
+    /// `check_18_comgr_conflict` in `diagnose/engine.rs` uses to decide whether to
+    /// report a conflict -- so this field and that finding cannot disagree
+    /// about one machine.
+    ///
+    /// `None` when there is not enough evidence to call it either way: either
+    /// library missing, an unattributed copy on either side, or a runtime whose
+    /// own installation ships no code object manager at all to compare against.
+    #[serde(default)]
+    pub comgr_matches_runtime: Option<bool>,
+
+    /// Every copy of the HIP runtime found, in an estimated loader search
+    /// order. Not every tier is one the loader actually consults -- see
+    /// [`Self::hip_selected`].
+    ///
+    /// Searched the same way, and for the same reason: deciding whether the code
+    /// object manager belongs to the active runtime means knowing which runtime
+    /// is active, and that is the same question about a different file.
+    #[serde(default)]
+    pub hip_paths: Vec<LibraryCopy>,
+    /// The HIP runtime copy that would load: the first entry in `hip_paths`
+    /// found on the `active-runtime`, `ld-library-path` or `loader-cache`
+    /// tier. `None` when no copy was found on one of those tiers, even when
+    /// `hip_paths` is not empty, for the same reason `comgr_selected` can be
+    /// `None` while `comgr_paths` is not.
+    #[serde(default)]
+    pub hip_selected: Option<LibraryCopy>,
+
     // HIP SDK install (Windows)
     pub hip_sdk_path: String,
     pub hip_sdk_version: String,
     pub hipinfo_present: bool,
     pub hipinfo_status: String,
     pub adrenalin_version: String,
+    /// The display driver's date as `yyyy-MM-dd`. Empty when it was not read
+    /// or did not parse as a date; an empty date is never treated as old.
+    #[serde(default)]
+    pub adrenalin_date: String,
     pub msvc_redist_present: Option<bool>,
+    /// File version of the Visual C++ runtime in `System32`, for example
+    /// `14.29.30133.0`. When `msvcp140.dll` and `vcruntime140.dll` differ, the
+    /// older of the two. Empty when neither could be read, and always empty off
+    /// Windows. Presence alone does not say the runtime is new enough: binaries
+    /// built with a recent toolset crash on a runtime older than 14.40.
+    #[serde(default)]
+    pub msvc_redist_version: String,
 
     // framework
     pub framework: String,
@@ -154,6 +413,16 @@ pub struct Examination {
     pub framework_rocm_version: String,
     pub framework_arch_list: Vec<String>,
     pub framework_notes: Vec<String>,
+    /// Which interpreter answered: `"managed-runtime"`, `"path"`, or `""` when
+    /// no framework was probed.
+    ///
+    /// The versions themselves carry no provenance — `hip=7.2.53211` reads the
+    /// same whether it came from a managed runtime or an ambient pip wheel — and
+    /// the distinction decides whether comparing it against the *system* ROCm
+    /// means anything. A managed runtime ships its own ROCm and never loads the
+    /// system's, so for it the comparison is meaningless. See
+    /// `check_8_wheel_rocm_mismatch` in `diagnose/host.rs`.
+    pub framework_source: String,
 
     // environment
     pub env: BTreeMap<String, String>,
@@ -161,6 +430,24 @@ pub struct Examination {
     // container
     pub in_container: bool,
     pub container_kind: String,
+
+    // Shared memory (Linux). A serving workload needs gigabytes of `/dev/shm`;
+    // a container gives it 64 MB by default. When it runs out the workload
+    // crashes without the message ever naming shared memory, so the user has no
+    // route from the error to the cause.
+    /// Size of the `/dev/shm` filesystem in bytes.
+    ///
+    /// The total, not the free space, is what decides: a 64 MB allowance cannot
+    /// hold an 8 GB workload even when completely empty, so judging on free
+    /// space would miss the case on an idle machine entirely.
+    ///
+    /// `None` when the path does not exist or cannot be queried, which is a
+    /// different answer from zero -- a machine we could not measure is not a
+    /// machine with a shortage.
+    pub shm_total_bytes: Option<u64>,
+    /// Free space on `/dev/shm` in bytes. Reported because "64 MB total" and
+    /// "64 MB total, 2 MB free" are different conversations.
+    pub shm_available_bytes: Option<u64>,
 
     // evidence
     pub dmesg_amdgpu_tail: Vec<String>,
@@ -180,9 +467,11 @@ impl Default for Examination {
             os_version: String::new(),
             distro_id: String::new(),
             distro_version: String::new(),
+            distro_id_like: String::new(),
             kernel_release: String::new(),
             kernel_cmdline: String::new(),
             is_wsl: false,
+            wsl: None,
             cpu_vendor: "unknown".to_owned(),
             cpu_model: String::new(),
             gpus: Vec::new(),
@@ -201,6 +490,7 @@ impl Default for Examination {
             user_groups: Vec::new(),
             in_render_group: None,
             in_video_group: None,
+            groups_on_host: None,
             rocm_version: String::new(),
             rocm_install_method: String::new(),
             rocm_path: String::new(),
@@ -208,20 +498,31 @@ impl Default for Examination {
             rocminfo_status: String::new(),
             hip_libs_on_ld_path: None,
             rocm_repos_seen: Vec::new(),
+            comgr_paths: Vec::new(),
+            comgr_selected: None,
+            comgr_version: String::new(),
+            comgr_matches_runtime: None,
+            hip_paths: Vec::new(),
+            hip_selected: None,
             hip_sdk_path: String::new(),
             hip_sdk_version: String::new(),
             hipinfo_present: false,
             hipinfo_status: String::new(),
             adrenalin_version: String::new(),
+            adrenalin_date: String::new(),
             msvc_redist_present: None,
+            msvc_redist_version: String::new(),
             framework: "unknown".to_owned(),
             framework_version: String::new(),
             framework_rocm_version: String::new(),
             framework_arch_list: Vec::new(),
             framework_notes: Vec::new(),
+            framework_source: String::new(),
             env: BTreeMap::new(),
             in_container: false,
             container_kind: String::new(),
+            shm_total_bytes: None,
+            shm_available_bytes: None,
             dmesg_amdgpu_tail: Vec::new(),
             notes: Vec::new(),
             probe_failures: Vec::new(),
@@ -230,9 +531,14 @@ impl Default for Examination {
     }
 }
 
-/// Route-out guidance shown when WSL2 is detected (out of scope for this
-/// catalog, which targets bare-metal Linux). Mirrors `examine.py`.
-pub const WSL_ROUTE_OUT_NOTE: &str = "Detected WSL2. rocm examine does not cover the ROCm-on-WSL flow (it requires Adrenalin Pro + the WSL kernel update on the Windows host). Either run `rocm examine` on the native Linux host, or follow AMD's WSL guide directly: https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/wsl/howto_wsl.html";
+/// Guidance shown when WSL2 is detected.
+///
+/// Named for what it does. It used to be a route-out — `rocm examine` did not
+/// cover the ROCm-on-WSL flow and sent the user elsewhere — and it kept that
+/// name for a while after it stopped routing anyone anywhere. It now explains
+/// which checks are skipped on this platform and points at the one that covers
+/// it.
+pub const WSL_PLATFORM_NOTE: &str = "Detected WSL2. The GPU is reached through /dev/dxg and the Windows host driver, so the bare-metal driver checks do not apply and are skipped. Run `rocm diagnose` for the WSL-specific checks. Setup guide: https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/wsl/howto_wsl.html";
 
 /// Which framework probe to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,45 +550,111 @@ pub enum FrameworkProbe {
 }
 
 impl Examination {
+    /// Record the AMD display driver from a read of the Windows device
+    /// inventory, which chooses the adapter the same way `rocm examine` and
+    /// `rocm install driver` do. Each command makes its own read. `None` leaves
+    /// the fields empty, which no check treats as an old driver.
+    pub fn set_windows_driver(&mut self, info: Option<&crate::windows_driver::WindowsDriverInfo>) {
+        let Some(info) = info else {
+            return;
+        };
+        self.adrenalin_version.clone_from(&info.version);
+        self.adrenalin_date = info.date.map(|d| d.to_string()).unwrap_or_default();
+    }
+
     /// Probe the host and return the examination. Never fails; probe errors are
     /// recorded in `probe_failures`/`notes` and the relevant fields are left at
     /// their defaults (matching `examine.py`'s degrade-gracefully behavior).
     #[must_use]
     pub fn probe(framework: FrameworkProbe) -> Self {
+        Self::probe_with_interpreter(framework, None)
+    }
+
+    /// Probe this host and gather its summary from the examination, returning
+    /// both: what `rocm examine --json` prints as one document.
+    ///
+    /// The pairing is made here so no caller can hand the summary an
+    /// examination of another host. The summary takes the examination's kernel
+    /// release (a failed read included) instead of running `uname -r` again, so
+    /// one inspection reads it once: `summary.kernel` and `kernel_release`
+    /// cannot disagree on a transient failure, and a hung `uname` costs one
+    /// timeout rather than two. Probing is as [`Self::probe_with_interpreter`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the host summary cannot be gathered (the application
+    /// directories cannot be resolved); the examination itself never fails.
+    pub fn probe_with_summary(
+        framework: FrameworkProbe,
+        interpreter: Option<&FrameworkInterpreter>,
+    ) -> anyhow::Result<(Self, crate::ExamineSummary)> {
+        let examination = Self::probe_with_interpreter(framework, interpreter);
+        let summary = crate::ExamineSummary::gather_after(&examination)?;
+        Ok((examination, summary))
+    }
+
+    /// As [`Self::probe`], but running the framework probe under `interpreter`
+    /// when one is given.
+    ///
+    /// The interpreter is injected rather than resolved here on purpose: which
+    /// runtime is active is registry and config policy, and threading it in
+    /// keeps that out of the host prober — and keeps the probe testable without
+    /// standing up a fake `$HOME` *and* a real torch.
+    #[must_use]
+    pub fn probe_with_interpreter(
+        framework: FrameworkProbe,
+        interpreter: Option<&FrameworkInterpreter>,
+    ) -> Self {
         let mut e = Self::default();
         probe_os(&mut e);
         if e.is_wsl {
-            // WSL2 is out of scope for the *driver* probes: it uses /dev/dxg and
-            // the Windows host driver, not the in-tree amdgpu module or
-            // /dev/kfd, so asking about modprobe, the render group or /dev/kfd
-            // would only mislead. The "wsl" status carries that verdict.
+            // WSL2 keeps the *driver* probes skipped: it reaches the GPU through
+            // /dev/dxg and the Windows host driver, not the in-tree amdgpu module
+            // or /dev/kfd, so asking about modprobe, the render group or
+            // /dev/kfd would only mislead.
             //
-            // The frameworks are a different matter. PyTorch on WSL2 is a
-            // supported, documented configuration, and stopping before the
-            // framework probe meant `--json` could never tell a WSL user which
-            // ROCm build their torch was compiled against -- a question that has
-            // nothing to do with the kernel module. So run that one, and only
-            // that one, before routing out.
-            probe_framework(&mut e, framework);
-            e.notes.push(WSL_ROUTE_OUT_NOTE.to_owned());
-            e.status = "wsl".to_owned();
+            // Everything else applies. This used to return here after the
+            // framework probe alone, which left `env`, the container fields and
+            // the ROCm install at their defaults -- so the WSL half of the
+            // catalog had nothing to read and questions with no kernel-module
+            // component, like "is HSA_OVERRIDE_GFX_VERSION set", went unanswered
+            // on the one platform most likely to need them.
+            probe_wsl(&mut e);
+            probe_rocm_install(&mut e);
+            probe_env(&mut e);
+            probe_container(&mut e);
+            probe_framework(&mut e, framework, interpreter);
+            // WSL2 normally gives /dev/shm half the VM's memory, but a container
+            // inside the distro, a small VM or a remount can still leave it
+            // short, and the checker reads the measured size.
+            probe_shared_memory(&mut e);
+            // A wheel copy and a system copy collide on WSL2 exactly as they do
+            // on bare metal, so skipping the search here would leave a WSL user
+            // unable to see a conflict that is really there.
+            probe_comgr(&mut e, interpreter);
+            e.status = e.compute_status();
             return e;
         }
         if e.os_family == "linux" {
             probe_cpu_linux(&mut e);
             probe_gpus_lspci(&mut e);
-            probe_gpus_rocminfo(&mut e);
-            probe_gpus_sysfs_fallback(&mut e);
+            let kfd_nodes = crate::host_path("/sys/class/kfd/kfd/topology/nodes");
+            probe_gpus_after_lspci(&mut e, GpuProbeSources::host(&kfd_nodes));
             summarise_gpu_categories(&mut e);
             probe_modules(&mut e);
             probe_user(&mut e);
             probe_devices(&mut e);
+            probe_device_groups(&mut e);
             probe_secure_boot(&mut e);
             probe_rocm_install(&mut e);
             probe_env(&mut e);
+            // After both: the search consults `LD_LIBRARY_PATH` (read by
+            // `probe_env`) and the resolved ROCm install (`probe_rocm_install`).
+            probe_comgr(&mut e, interpreter);
             probe_container(&mut e);
+            probe_shared_memory(&mut e);
             probe_dmesg_amdgpu(&mut e);
-            probe_framework(&mut e, framework);
+            probe_framework(&mut e, framework, interpreter);
         } else if e.os_family == "windows" {
             probe_cpu_windows(&mut e);
             probe_gpus_windows(&mut e);
@@ -291,7 +663,7 @@ impl Examination {
             probe_msvc_redist_windows(&mut e);
             summarise_gpu_categories(&mut e);
             probe_env(&mut e);
-            probe_framework(&mut e, framework);
+            probe_framework(&mut e, framework, interpreter);
         } else {
             e.notes.push(format!(
                 "rocm examine supports Linux and Windows; got {}. This skill cannot help on this platform.",
@@ -302,10 +674,35 @@ impl Examination {
         e
     }
 
+    /// Set `has_amd_gpu` on a WSL host from whether the Windows side detected a
+    /// GPU target, the value the human report's "AMD GPU detected" line reads.
+    /// It sets that one field only: `has_apu` and `has_discrete_amd` stay at
+    /// their probe values, because a target string does not say which kind of
+    /// part it is.
+    ///
+    /// WSL reaches the GPU through the Windows host driver, so the DRM/KFD probes
+    /// that fill `has_amd_gpu` are skipped and the field would read `false` on a
+    /// healthy machine. The caller already holds the detection (it is the
+    /// `summary` of `rocm examine --json`), so this takes it rather than probing
+    /// again: the Windows query is a PowerShell call with its own timeout. Does
+    /// nothing off WSL, where the probes own the field, and leaves `gpus` empty
+    /// (there is no PCI listing to build entries from) and `status` alone
+    /// (`compute_status` answers `wsl` before it asks about a GPU).
+    pub const fn adopt_wsl_host_gpu(&mut self, host_has_amd_gpu: bool) {
+        if self.is_wsl {
+            self.has_amd_gpu = host_has_amd_gpu;
+        }
+    }
+
     /// Coarse machine-readable verdict reported via the `status` field. The
     /// process exit code does NOT encode this — `rocm examine` always exits 0
     /// when it ran; callers branch on `status` instead.
-    fn compute_status(&self) -> String {
+    ///
+    /// Public so that a tool which edits a recorded examination (the skill-eval
+    /// recordings do) can recompute the verdict from the same rule the probe uses,
+    /// instead of typing a `status` that could disagree with the other fields.
+    #[must_use]
+    pub fn compute_status(&self) -> String {
         let value = if self.is_wsl {
             "wsl"
         } else if !matches!(self.os_family.as_str(), "linux" | "windows") {
@@ -321,1134 +718,15 @@ impl Examination {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shell / fs helpers (never panic)
-// ---------------------------------------------------------------------------
-
-/// Run a command with a timeout. Returns `(rc, stdout, stderr)`. `rc` is `127`
-/// when the program can't be spawned and `124` on timeout.
-pub(crate) fn run(program: &str, args: &[&str], timeout: Duration) -> (i32, String, String) {
-    let Ok(mut child) = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
-        return (127, String::new(), String::new());
-    };
-    let stdout_handle = child.stdout.take().map(|mut stdout| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = stdout.read_to_string(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = stderr.read_to_string(&mut buf);
-            buf
-        })
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => break None,
-        }
-    };
-    let stdout = stdout_handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let rc = match status {
-        Some(status) => status.code().unwrap_or(-1),
-        None => 124,
-    };
-    (rc, stdout, stderr)
-}
-
-fn read_text(path: &str) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
-}
-
-/// Whether `program` resolves on `PATH` (best-effort, no execution).
-pub(crate) fn which(program: &str) -> bool {
-    let Ok(path) = std::env::var("PATH") else {
-        return false;
-    };
-    let (sep, exts): (char, &[&str]) = if runtime_is_windows() {
-        (';', &[".exe", ".bat", ".cmd", ""])
-    } else {
-        (':', &[""])
-    };
-    for dir in path.split(sep) {
-        if dir.is_empty() {
-            continue;
-        }
-        for ext in exts {
-            if Path::new(dir).join(format!("{program}{ext}")).is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-const SHORT: Duration = Duration::from_secs(5);
-const MEDIUM: Duration = Duration::from_secs(8);
-
-// ---------------------------------------------------------------------------
-// Platform probes
-// ---------------------------------------------------------------------------
-
-fn probe_os(e: &mut Examination) {
-    // The OS *version*, mirroring examine.py's `platform.version()`. This used
-    // to hold `std::env::consts::OS`, which is the OS *name* and so merely
-    // repeated `os_family`, telling a reader of the report nothing.
-    //
-    // Left empty on platforms the CLI does not support rather than guessed at:
-    // an empty field reads as "not collected", while a wrong one would be
-    // reasoned over by the diagnosis catalog.
-    e.os_version = if runtime_is_linux() {
-        run("uname", &["-v"], SHORT).1.trim().to_owned()
-    } else if runtime_is_windows() {
-        run("cmd", &["/C", "ver"], SHORT).1.trim().to_owned()
-    } else {
-        String::new()
-    };
-    if runtime_is_linux() {
-        e.os_family = "linux".to_owned();
-        e.kernel_release = run("uname", &["-r"], SHORT).1.trim().to_owned();
-        e.kernel_cmdline = read_text("/proc/cmdline").trim().to_owned();
-        let osr = read_text("/etc/os-release");
-        for line in osr.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let value = value.trim().trim_matches('"');
-            match key {
-                "ID" => e.distro_id = value.to_owned(),
-                "VERSION_ID" => e.distro_version = value.to_owned(),
-                _ => {}
-            }
-        }
-        if let Some(param) = parse_iommu_param(&e.kernel_cmdline) {
-            e.iommu_kernel_param = param;
-        }
-        // One shared answer. This used to be its own predicate, and it differed
-        // from the install summary's — so `rocm examine` and `rocm examine
-        // --json` could disagree about the platform they were describing.
-        e.is_wsl = crate::is_wsl_host();
-    } else if runtime_is_windows() {
-        e.os_family = "windows".to_owned();
-    } else {
-        e.os_family = "other".to_owned();
-    }
-}
-
-/// Extract the value of `iommu=<value>` from a kernel cmdline string.
-fn parse_iommu_param(cmdline: &str) -> Option<String> {
-    cmdline.split_whitespace().find_map(|token| {
-        token
-            .strip_prefix("iommu=")
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    })
-}
-
-fn probe_cpu_linux(e: &mut Examination) {
-    let txt = read_text("/proc/cpuinfo");
-    for line in txt.lines() {
-        if (e.cpu_vendor == "unknown")
-            && line.starts_with("vendor_id")
-            && let Some((_, value)) = line.split_once(':')
-        {
-            let value = value.trim();
-            e.cpu_vendor = if value.contains("AMD") {
-                "amd".to_owned()
-            } else if value.contains("Intel") {
-                "intel".to_owned()
-            } else {
-                value.to_lowercase()
-            };
-        }
-        if e.cpu_model.is_empty()
-            && line.starts_with("model name")
-            && let Some((_, value)) = line.split_once(':')
-        {
-            e.cpu_model = value.trim().to_owned();
-        }
-        if e.cpu_vendor != "unknown" && !e.cpu_model.is_empty() {
-            break;
-        }
-    }
-}
-
-fn probe_cpu_windows(e: &mut Examination) {
-    let (rc, out, _) = run(
-        "powershell",
-        &[
-            "-NoProfile",
-            "-Command",
-            "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name",
-        ],
-        MEDIUM,
-    );
-    if rc == 0 && !out.trim().is_empty() {
-        e.cpu_model = out
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let lname = e.cpu_model.to_lowercase();
-        e.cpu_vendor = if lname.contains("amd") {
-            "amd".to_owned()
-        } else if lname.contains("intel") {
-            "intel".to_owned()
-        } else {
-            "unknown".to_owned()
-        };
-    } else {
-        e.probe_failures
-            .push("Get-CimInstance Win32_Processor failed; cannot identify CPU.".to_owned());
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GPU probes
-// ---------------------------------------------------------------------------
-
-/// Best-effort `(gfx_target, is_apu)` for an AMD marketing name.
-fn classify_amd_marketing_name(name: &str) -> (String, bool) {
-    let mut n = name.to_lowercase();
-    for deco in ["(tm)", "(r)", "(c)", "(\u{2122})"] {
-        n = n.replace(deco, " ");
-    }
-    let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
-    let contains = |needle: &str| n.contains(needle);
-    if contains("ryzen ai max") || contains("strix halo") {
-        return ("gfx1151".to_owned(), true);
-    }
-    if contains("radeon 8050s") || contains("radeon 8060s") || contains("radeon 8045s") {
-        return ("gfx1151".to_owned(), true);
-    }
-    if contains("radeon 880m")
-        || contains("radeon 890m")
-        || contains("strix point")
-        || contains("krackan")
-    {
-        return ("gfx1150".to_owned(), true);
-    }
-    if contains("radeon 780m")
-        || contains("radeon 760m")
-        || contains("radeon 740m")
-        || contains("phoenix")
-        || contains("hawk point")
-    {
-        return ("gfx1103".to_owned(), true);
-    }
-    (String::new(), APU_KEYWORDS.iter().any(|kw| n.contains(kw)))
-}
-
-/// Whether a gfx target belongs to an AMD APU family.
-///
-/// APUs: gfx1103 (Phoenix / Hawk Point) and the gfx115x parts (Strix Point /
-/// Strix Halo). Their neighbors gfx1100 / gfx1101 / gfx1102 (Navi 31 / 32 / 33)
-/// share the gfx110x prefix but are *discrete* RDNA3 GPUs, so they must not
-/// match — otherwise they inflate `has_apu` and suppress `has_discrete_amd`,
-/// which gates the iGPU+dGPU collision fix. (Target -> product per LLVM
-/// AMDGPUUsage.)
-///
-/// Two consumers rely on this, for different reasons:
-///
-/// - the doctor, to tell an integrated GPU from a discrete one when diagnosing
-///   iGPU+dGPU device-visibility collisions;
-/// - serve's VRAM reporting, because an APU has no private VRAM — see
-///   `vram_capacity_is_meaningful` in the `rocm` binary.
-///
-/// This answers a question about the *part*, not about the host: a machine can
-/// pair an APU with a discrete card, so a true verdict here does not mean every
-/// GPU on the host is integrated.
-pub fn gfx_is_apu_family(gfx: &str) -> bool {
-    let g = gfx.to_lowercase();
-    // gfx115x: every Strix part is an APU.
-    if gfx_model_digit(&g, "gfx115").is_some() {
-        return true;
-    }
-    // gfx110x: only gfx1103 and above are APUs; gfx1100/1101/1102 are discrete.
-    if let Some(digit) = gfx_model_digit(&g, "gfx110") {
-        return digit >= 3;
-    }
-    false
-}
-
-/// The model digit that follows `prefix` in a gfx target, e.g. `3` from
-/// `gfx1103` given prefix `gfx110`. Returns `None` when `gfx` does not start
-/// with `prefix` or has no digit there. Any trailing feature suffix (such as
-/// `:sramecc+:xnack-`) is ignored, matching how gcnArchName can be reported.
-fn gfx_model_digit(gfx: &str, prefix: &str) -> Option<u32> {
-    gfx.strip_prefix(prefix)?.chars().next()?.to_digit(10)
-}
-
-fn probe_gpus_lspci(e: &mut Examination) {
-    if !which("lspci") {
-        e.probe_failures
-            .push("lspci not found; cannot enumerate PCI GPUs".to_owned());
-        return;
-    }
-    let (rc, out, _) = run("lspci", &["-nn", "-D"], MEDIUM);
-    if rc != 0 {
-        e.probe_failures
-            .push("lspci returned non-zero; PCI enumeration incomplete".to_owned());
-        return;
-    }
-    for line in out.lines() {
-        let is_controller = line.contains("VGA compatible controller")
-            || line.contains("3D controller")
-            || line.contains("Display controller");
-        if !is_controller {
-            continue;
-        }
-        let pci_id = line
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        let is_amd = line.contains("[1002")
-            || line.contains("Advanced Micro Devices")
-            || line.contains("AMD");
-        let is_nvidia = line.contains("[10de") || line.contains("NVIDIA");
-        let name = extract_lspci_name(line);
-        if is_nvidia {
-            e.has_nvidia_gpu = true;
-            e.gpus.push(Gpu {
-                name,
-                pci_id,
-                is_amd: false,
-                is_apu: Some(false),
-                ..Gpu::default()
-            });
-            continue;
-        }
-        if !is_amd {
-            continue;
-        }
-        let (gfx_guess, is_apu_guess) = classify_amd_marketing_name(&name);
-        e.gpus.push(Gpu {
-            name,
-            gfx_target: gfx_guess,
-            pci_id,
-            is_apu: Some(is_apu_guess),
-            is_amd: true,
-        });
-    }
-}
-
-/// Pull the marketing name out of an `lspci -nn` line: the text between the
-/// controller-kind `]:` and the trailing `[vendor:device]`.
-fn extract_lspci_name(line: &str) -> String {
-    let after_colon = match line.find("]:") {
-        Some(idx) => &line[idx + 2..],
-        None => match line.find(':') {
-            Some(idx) => &line[idx + 1..],
-            None => line,
-        },
-    };
-    let trimmed = match after_colon.rfind('[') {
-        Some(idx) => &after_colon[..idx],
-        None => after_colon,
-    };
-    trimmed.trim().to_owned()
-}
-
-fn probe_gpus_rocminfo(e: &mut Examination) {
-    if !which("rocminfo") {
-        e.rocminfo_present = false;
-        e.rocminfo_status = "missing".to_owned();
-        return;
-    }
-    e.rocminfo_present = true;
-    let (rc, out, err) = run("rocminfo", &[], Duration::from_secs(15));
-    if rc != 0 {
-        let merged = format!("{out}\n{err}").to_lowercase();
-        e.rocminfo_status = if merged.contains("rock module is not loaded") {
-            "not-loaded".to_owned()
-        } else if merged.contains("permission denied") || merged.contains("operation not permitted")
-        {
-            "permission-denied".to_owned()
-        } else {
-            format!("error rc={rc}")
-        };
-        return;
-    }
-    e.rocminfo_status = "ok".to_owned();
-
-    let mut gfx_targets: Vec<(String, String)> = Vec::new();
-    let mut cur_name = String::new();
-    let mut cur_marketing = String::new();
-    let mut cur_is_gpu = false;
-    for line in out.lines() {
-        let s = line.trim();
-        if s.starts_with("Agent ") {
-            if cur_is_gpu && cur_name.starts_with("gfx") {
-                gfx_targets.push((cur_name.clone(), cur_marketing.clone()));
-            }
-            cur_name.clear();
-            cur_marketing.clear();
-            cur_is_gpu = false;
-        } else if let Some(rest) = s.strip_prefix("Name:") {
-            cur_name = rest.trim().to_owned();
-        } else if let Some(rest) = s.strip_prefix("Marketing Name:") {
-            cur_marketing = rest.trim().to_owned();
-        } else if let Some(rest) = s.strip_prefix("Device Type:") {
-            cur_is_gpu = rest.contains("GPU");
-        }
-    }
-    if cur_is_gpu && cur_name.starts_with("gfx") {
-        gfx_targets.push((cur_name, cur_marketing));
-    }
-    if gfx_targets.is_empty() {
-        return;
-    }
-
-    let amd_indices: Vec<usize> = e
-        .gpus
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| g.is_amd)
-        .map(|(idx, _)| idx)
-        .collect();
-    for (idx, (gfx, marketing)) in gfx_targets.into_iter().enumerate() {
-        if let Some(&gpu_idx) = amd_indices.get(idx) {
-            let gpu = &mut e.gpus[gpu_idx];
-            gpu.gfx_target = gfx.clone();
-            if !marketing.is_empty() && gpu.name.is_empty() {
-                gpu.name = marketing;
-            }
-            gpu.is_apu = Some(gfx_is_apu_family(&gfx));
-        } else {
-            let is_apu = gfx_is_apu_family(&gfx);
-            e.gpus.push(Gpu {
-                name: if marketing.is_empty() {
-                    "AMD GPU".to_owned()
-                } else {
-                    marketing
-                },
-                gfx_target: gfx,
-                is_amd: true,
-                is_apu: Some(is_apu),
-                ..Gpu::default()
-            });
-        }
-    }
-}
-
-/// Last-resort GPU discovery from sysfs, for hosts where neither `lspci` nor
-/// `rocminfo` is reachable.
-///
-/// Both preceding probes shell out, so on a machine with no `lspci` installed
-/// and ROCm's `bin` off PATH they enumerate nothing and `has_amd_gpu` comes back
-/// false — on a machine that plainly has a GPU. That is not hypothetical: it is
-/// what the MI300X runner reports, and it is why the e2e harness reads the human
-/// text form rather than this one (`capability.rs`). The human report never had
-/// the problem because it asks the kernel directly, via
-/// [`crate::detect_linux_sysfs_gfx_target`].
-///
-/// So ask the kernel here too, but only as a fallback: `lspci` carries PCI ids,
-/// vendor strings and the APU/discrete distinction that sysfs does not, and
-/// those are worth keeping whenever they are available.
-fn probe_gpus_sysfs_fallback(e: &mut Examination) {
-    if e.gpus.iter().any(|gpu| gpu.is_amd) {
-        return;
-    }
-    let Some(gfx_target) = crate::detect_linux_sysfs_gfx_target() else {
-        return;
-    };
-    // `is_apu` is left unset rather than guessed: sysfs gives the target, not
-    // the packaging, and `summarise_gpu_categories` reads `Some(true)` /
-    // `Some(false)` to populate has_apu / has_discrete_amd. Claiming either
-    // would be inventing a fact, so both stay false and only has_amd_gpu moves.
-    e.gpus.push(Gpu {
-        name: "AMD GPU (from kernel topology)".to_owned(),
-        gfx_target,
-        is_amd: true,
-        is_apu: None,
-        ..Gpu::default()
-    });
-    e.notes.push(
-        "GPU discovered from the kernel topology because neither lspci nor rocminfo was \
-         available; PCI id and marketing name are unknown."
-            .to_owned(),
-    );
-}
-
-fn summarise_gpu_categories(e: &mut Examination) {
-    e.has_amd_gpu = e.gpus.iter().any(|g| g.is_amd);
-    e.has_apu = e.gpus.iter().any(|g| g.is_amd && g.is_apu == Some(true));
-    e.has_discrete_amd = e.gpus.iter().any(|g| g.is_amd && g.is_apu == Some(false));
-}
-
-// ---------------------------------------------------------------------------
-// Kernel module / device probes (Linux)
-// ---------------------------------------------------------------------------
-
-fn probe_modules(e: &mut Examination) {
-    let (rc, out, _) = run("lsmod", &[], SHORT);
-    let module_text = if rc == 0 {
-        Some(out.lines().skip(1).collect::<Vec<_>>().join("\n"))
-    } else {
-        let txt = read_text("/proc/modules");
-        if txt.is_empty() { None } else { Some(txt) }
-    };
-    if let Some(text) = module_text {
-        let modules: Vec<&str> = text
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .collect();
-        e.amdgpu_loaded = Some(modules.contains(&"amdgpu"));
-        e.amdkfd_loaded = Some(modules.contains(&"amdkfd"));
-    }
-
-    for dir in ["/etc/modprobe.d", "/usr/lib/modprobe.d", "/run/modprobe.d"] {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("conf") {
-                continue;
-            }
-            let body = read_text(&path.to_string_lossy());
-            if body.lines().any(line_blacklists_amdgpu) {
-                e.amdgpu_blacklisted_in
-                    .push(path.to_string_lossy().into_owned());
-            }
-        }
-    }
-}
-
-/// Matches `^\s*blacklist\s+amdgpu\b`.
-fn line_blacklists_amdgpu(line: &str) -> bool {
-    let rest = line.trim_start();
-    let Some(rest) = rest.strip_prefix("blacklist") else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    rest == "amdgpu"
-        || rest.strip_prefix("amdgpu").is_some_and(|tail| {
-            tail.is_empty() || !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-        })
-}
-
-fn probe_devices(e: &mut Examination) {
-    e.kfd = Some(stat_device("/dev/kfd", &e.user_name, &e.user_groups));
-    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
-        let mut render: Vec<String> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                name.starts_with("renderD")
-                    .then(|| entry.path().to_string_lossy().into_owned())
-            })
-            .collect();
-        render.sort();
-        for path in render {
-            e.render_devices
-                .push(stat_device(&path, &e.user_name, &e.user_groups));
-        }
-    }
-}
-
-fn stat_device(path: &str, user_name: &str, user_groups: &[String]) -> Device {
-    let mut device = Device {
-        path: path.to_owned(),
-        exists: Path::new(path).exists(),
-        ..Device::default()
-    };
-    if !device.exists {
-        return device;
-    }
-    let (rc, out, _) = run("stat", &["-c", "%A|%U|%G", path], SHORT);
-    if rc == 0 {
-        let fields: Vec<&str> = out.trim().split('|').collect();
-        if fields.len() == 3 {
-            device.mode = fields[0].to_owned();
-            device.owner_user = fields[1].to_owned();
-            device.owner_group = fields[2].to_owned();
-            let (can_read, can_write) = mode_access(
-                &device.mode,
-                &device.owner_user,
-                &device.owner_group,
-                user_name,
-                user_groups,
-            );
-            device.user_can_read = can_read;
-            device.user_can_write = can_write;
-        }
-    }
-    device
-}
-
-/// Derive read/write access from a `stat`-style mode string and group
-/// membership, following POSIX precedence (owner, then group, then other).
-fn mode_access(
-    mode: &str,
-    owner_user: &str,
-    owner_group: &str,
-    user_name: &str,
-    user_groups: &[String],
-) -> (Option<bool>, Option<bool>) {
-    let bytes = mode.as_bytes();
-    if bytes.len() < 10 {
-        return (None, None);
-    }
-    let class = if !user_name.is_empty() && user_name == owner_user {
-        1
-    } else if user_groups.iter().any(|g| g == owner_group) {
-        4
-    } else {
-        7
-    };
-    let read = bytes[class] == b'r';
-    let write = bytes[class + 1] == b'w';
-    (Some(read), Some(write))
-}
-
-fn probe_user(e: &mut Examination) {
-    e.user_name = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_default();
-    let (rc, out, _) = run("id", &["-Gn"], Duration::from_secs(3));
-    if rc == 0 {
-        e.user_groups = out.split_whitespace().map(str::to_owned).collect();
-    }
-    e.in_render_group = Some(e.user_groups.iter().any(|g| g == "render"));
-    e.in_video_group = Some(e.user_groups.iter().any(|g| g == "video"));
-}
-
-fn probe_secure_boot(e: &mut Examination) {
-    if !which("mokutil") {
-        return;
-    }
-    let (rc, out, _) = run("mokutil", &["--sb-state"], Duration::from_secs(3));
-    if rc == 0 {
-        let o = out.to_lowercase();
-        if o.contains("enabled") {
-            e.secure_boot = "enabled".to_owned();
-        } else if o.contains("disabled") {
-            e.secure_boot = "disabled".to_owned();
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ROCm install probe (Linux)
-// ---------------------------------------------------------------------------
-
-fn probe_rocm_install(e: &mut Examination) {
-    // Shared with the human `rocm examine` report and the fix-6 PATH runner so
-    // all three agree on which install is the active one. Handles versioned
-    // roots (`/opt/rocm-6.4.1`) as well as the conventional `/opt/rocm`.
-    let install = crate::discover_rocm_installs().into_iter().next();
-    let rocm_dir = install
-        .as_ref()
-        .map(|install| install.path.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    e.rocm_path = rocm_dir.clone();
-    e.rocm_version = install
-        .and_then(|install| install.version)
-        .unwrap_or_default();
-
-    for marker in AMDGPU_INSTALL_MARKERS {
-        if Path::new(marker).exists() {
-            e.rocm_install_method = "amdgpu-install".to_owned();
-            e.rocm_repos_seen.push((*marker).to_owned());
-        }
-    }
-
-    if e.rocm_install_method.is_empty() {
-        if which("dpkg") {
-            let (rc, out, _) = run("dpkg", &["-l", "rocm-hip-runtime"], MEDIUM);
-            if rc == 0 && out.contains("rocm-hip-runtime") {
-                e.rocm_install_method = "apt".to_owned();
-            }
-        }
-        if e.rocm_install_method.is_empty() && which("rpm") {
-            let (rc, out, _) = run("rpm", &["-q", "rocm-hip-runtime"], MEDIUM);
-            if rc == 0 && out.contains("rocm-hip-runtime") {
-                e.rocm_install_method = "dnf".to_owned();
-            }
-        }
-    }
-    if e.rocm_install_method.is_empty() {
-        e.rocm_install_method = if rocm_dir.is_empty() {
-            "none".to_owned()
-        } else {
-            "tarball-or-other".to_owned()
-        };
-    }
-
-    for dir in ["/etc/apt/sources.list.d", "/etc/yum.repos.d"] {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.contains("rocm") || name.contains("amdgpu") || name.contains("radeon") {
-                let full = entry.path().to_string_lossy().into_owned();
-                if !e.rocm_repos_seen.contains(&full) {
-                    e.rocm_repos_seen.push(full);
-                }
-            }
-        }
-    }
-}
-
-/// Pull `X.Y[.Z]` out of a `rocm-X.Y.Z` path component.
-pub(crate) fn extract_rocm_version(path: &str) -> Option<String> {
-    let idx = path.find("rocm-")?;
-    let tail = &path[idx + "rocm-".len()..];
-    let version: String = tail
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let trimmed = version.trim_matches('.');
-    (trimmed.contains('.')).then(|| trimmed.to_owned())
-}
-
-// ---------------------------------------------------------------------------
-// Framework probes
-// ---------------------------------------------------------------------------
-
-const PYTORCH_PROBE: &str = concat!(
-    "import json,sys\n",
-    "out={'ok':False}\n",
-    "try:\n",
-    "  import torch\n",
-    "  out['ok']=True\n",
-    "  out['version']=torch.__version__\n",
-    "  out['hip']=getattr(torch.version,'hip',None)\n",
-    "  out['cuda']=getattr(torch.version,'cuda',None)\n",
-    "  out['is_available']=bool(torch.cuda.is_available())\n",
-    "  try: out['device_count']=int(torch.cuda.device_count())\n",
-    "  except Exception: out['device_count']=0\n",
-    "  try: out['arch_list']=list(torch.cuda.get_arch_list())\n",
-    "  except Exception: out['arch_list']=[]\n",
-    "except Exception as ex:\n",
-    "  out['error']=type(ex).__name__+': '+str(ex)\n",
-    "sys.stdout.write(json.dumps(out))\n",
-);
-
-fn probe_framework(e: &mut Examination, framework: FrameworkProbe) {
-    match framework {
-        FrameworkProbe::Skip => e.framework = "skipped".to_owned(),
-        FrameworkProbe::PyTorch => probe_pytorch(e),
-        FrameworkProbe::LlamaCpp => probe_llama_cpp(e),
-        FrameworkProbe::Auto => {
-            if which("python") || which("python3") {
-                probe_pytorch(e);
-                if e.framework == "pytorch" {
-                    return;
-                }
-            }
-            probe_llama_cpp(e);
-        }
-    }
-}
-
-fn probe_pytorch(e: &mut Examination) {
-    let py = if which("python") {
-        "python"
-    } else if which("python3") {
-        "python3"
-    } else {
-        e.framework_notes
-            .push("No python interpreter found to probe torch.".to_owned());
-        return;
-    };
-    let (rc, out, err) = run(py, &["-c", PYTORCH_PROBE], Duration::from_secs(20));
-    let (out, err) = if (rc != 0 || out.trim().is_empty()) && py == "python" && which("python3") {
-        let (_, out2, err2) = run("python3", &["-c", PYTORCH_PROBE], Duration::from_secs(20));
-        if out2.trim().is_empty() {
-            (out, err)
-        } else {
-            (out2, err2)
-        }
-    } else {
-        (out, err)
-    };
-    if out.trim().is_empty() {
-        e.framework_notes.push(
-            "Could not import torch; if PyTorch is in a venv, activate it and re-run inside that venv."
-                .to_owned(),
-        );
-        if let Some(last) = err.trim().lines().last() {
-            let snippet: String = last.chars().take(200).collect();
-            e.framework_notes.push(format!("python stderr: {snippet}"));
-        }
-        return;
-    }
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(out.trim()) else {
-        let snippet: String = out.chars().take(200).collect();
-        e.framework_notes
-            .push(format!("torch probe returned non-JSON: {snippet}"));
-        return;
-    };
-    if data.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-        let err = data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        e.framework_notes
-            .push(format!("torch import failed: {err}"));
-        return;
-    }
-    e.framework = "pytorch".to_owned();
-    e.framework_version = data
-        .get("version")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let hip = data.get("hip").and_then(serde_json::Value::as_str);
-    let cuda = data.get("cuda").and_then(serde_json::Value::as_str);
-    if let Some(hip) = hip.filter(|h| !h.is_empty()) {
-        e.framework_rocm_version = format!("hip={hip}");
-    } else if let Some(cuda) = cuda.filter(|c| !c.is_empty()) {
-        e.framework_rocm_version = format!("cuda={cuda}");
-        e.framework_notes.push(
-            "This torch wheel is a CUDA build, not a ROCm build. Reinstall from the ROCm wheel index."
-                .to_owned(),
-        );
-    }
-    if let Some(arch) = data.get("arch_list").and_then(serde_json::Value::as_array) {
-        e.framework_arch_list = arch
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect();
-    }
-    if data
-        .get("is_available")
-        .and_then(serde_json::Value::as_bool)
-        == Some(false)
-    {
-        e.framework_notes.push(
-            "torch.cuda.is_available() returned False -- runtime can't see a GPU.".to_owned(),
-        );
-    }
-}
-
-fn probe_llama_cpp(e: &mut Examination) {
-    let binary = ["llama-cli", "llama-server", "main"]
-        .into_iter()
-        .find(|name| which(name));
-    let Some(binary) = binary else {
-        e.framework_notes
-            .push("No llama.cpp binary (llama-cli/llama-server/main) on PATH.".to_owned());
-        return;
-    };
-    let (rc, out, err) = run(binary, &["--version"], Duration::from_secs(10));
-    let body = format!("{out}{err}");
-    if rc != 0 && body.is_empty() {
-        e.framework_notes
-            .push(format!("{binary} --version exited rc={rc}"));
-        return;
-    }
-    e.framework = "llama-cpp".to_owned();
-    e.framework_version = body.trim().lines().next().map_or_else(
-        || "unknown".to_owned(),
-        |line| line.chars().take(200).collect(),
-    );
-    if body.contains("HIP") || body.contains("ROCm") || body.contains("hipBLAS") {
-        e.framework_rocm_version = "GGML_HIP=ON".to_owned();
-    } else {
-        e.framework_notes.push(
-            "llama.cpp binary doesn't advertise HIP/ROCm support; was it built with `cmake -DGGML_HIP=ON -DAMDGPU_TARGETS=<gfx>`?"
-                .to_owned(),
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Misc probes
-// ---------------------------------------------------------------------------
-
-fn probe_env(e: &mut Examination) {
-    for key in TRACKED_ENV_VARS {
-        let Ok(value) = std::env::var(key) else {
-            continue;
-        };
-        let value = if matches!(*key, "PATH" | "LD_LIBRARY_PATH") {
-            truncate_to_chars(value, ENV_VALUE_MAX_CHARS)
-        } else {
-            value
-        };
-        e.env.insert((*key).to_owned(), value);
-    }
-    let ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-    let mut hit: Option<String> = None;
-    for dir in ld.split(':') {
-        if dir.is_empty() {
-            continue;
-        }
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("libamdhip64")
-                {
-                    hit = Some(entry.path().to_string_lossy().into_owned());
-                    break;
-                }
-            }
-        }
-        if hit.is_some() {
-            break;
-        }
-    }
-    if let Some(hit) = hit {
-        e.hip_libs_on_ld_path = Some(true);
-        e.notes
-            .push(format!("libamdhip64 visible via LD_LIBRARY_PATH: {hit}"));
-    } else {
-        e.hip_libs_on_ld_path = if ld.is_empty() { None } else { Some(false) };
-    }
-}
-
-/// Truncate `value` to at most `max_chars` characters, appending a marker when
-/// truncated. Slices on char boundaries (matching Python's `value[:n]`); a byte
-/// slice would panic when the cut lands inside a multibyte character.
-fn truncate_to_chars(value: String, max_chars: usize) -> String {
-    if value.chars().count() > max_chars {
-        let truncated: String = value.chars().take(max_chars).collect();
-        format!("{truncated}...[truncated]")
-    } else {
-        value
-    }
-}
-
-fn probe_container(e: &mut Examination) {
-    for (marker, kind) in [("/.dockerenv", "docker"), ("/run/.containerenv", "podman")] {
-        if Path::new(marker).exists() {
-            e.in_container = true;
-            e.container_kind = kind.to_owned();
-            return;
-        }
-    }
-    let cg = read_text("/proc/1/cgroup");
-    if !cg.is_empty()
-        && ["docker", "containerd", "lxc", "kubepods", "podman"]
-            .iter()
-            .any(|x| cg.contains(x))
-    {
-        e.in_container = true;
-        if e.container_kind.is_empty() {
-            e.container_kind = "container".to_owned();
-        }
-    }
-}
-
-fn probe_dmesg_amdgpu(e: &mut Examination) {
-    let (rc, out, _) = run("journalctl", &["-k", "--no-pager", "-n", "400"], MEDIUM);
-    let text = if rc == 0 && !out.is_empty() {
-        out
-    } else {
-        let (rc2, out2, _) = run("dmesg", &[], SHORT);
-        if rc2 == 0 { out2 } else { String::new() }
-    };
-    if text.is_empty() {
-        return;
-    }
-    let interesting = [
-        "page fault",
-        "ras controller",
-        "vm_fault",
-        "amdgpu_device_init",
-        "out_of_registers",
-        "ring",
-        "gpu reset",
-        "psp",
-        "hw_fault",
-    ];
-    let mut hits: Vec<String> = Vec::new();
-    for line in text.lines() {
-        if !line.contains("amdgpu") && !line.contains("amdkfd") {
-            continue;
-        }
-        let lower = line.to_lowercase();
-        if interesting.iter().any(|s| lower.contains(s)) {
-            hits.push(line.trim().chars().take(300).collect());
-        }
-    }
-    let start = hits.len().saturating_sub(15);
-    e.dmesg_amdgpu_tail = hits.split_off(start);
-}
-
-// ---------------------------------------------------------------------------
-// Windows-specific probes (best-effort)
-// ---------------------------------------------------------------------------
-
-const WIN_GPU_SCRIPT: &str = "Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -match 'VEN_1002' -or $_.AdapterCompatibility -match 'AMD|Advanced Micro Devices' -or $_.Name -match 'AMD|Radeon|Instinct' -or $_.PNPDeviceID -match 'VEN_10DE' -or $_.Name -match 'NVIDIA' } | ForEach-Object { \"$($_.Name)`t$($_.DriverVersion)`t$($_.PNPDeviceID)\" }";
-
-fn probe_gpus_windows(e: &mut Examination) {
-    let (rc, out, _) = run(
-        "powershell",
-        &["-NoProfile", "-Command", WIN_GPU_SCRIPT],
-        MEDIUM,
-    );
-    if rc != 0 {
-        e.probe_failures
-            .push("Win32_VideoController query failed; cannot enumerate GPUs.".to_owned());
-        return;
-    }
-    for line in out.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        let name = fields
-            .first()
-            .copied()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let pnp = fields.get(2).copied().unwrap_or_default().trim().to_owned();
-        let lname = name.to_lowercase();
-        let is_amd = pnp.to_uppercase().contains("VEN_1002")
-            || lname.contains("amd")
-            || lname.contains("radeon")
-            || lname.contains("instinct");
-        let is_nvidia = pnp.to_uppercase().contains("VEN_10DE") || lname.contains("nvidia");
-        if is_nvidia && !is_amd {
-            e.has_nvidia_gpu = true;
-            e.gpus.push(Gpu {
-                name,
-                pci_id: pnp,
-                is_amd: false,
-                is_apu: Some(false),
-                ..Gpu::default()
-            });
-            continue;
-        }
-        if !is_amd {
-            continue;
-        }
-        let (gfx_guess, is_apu_guess) = classify_amd_marketing_name(&name);
-        e.gpus.push(Gpu {
-            name,
-            gfx_target: gfx_guess,
-            pci_id: pnp,
-            is_apu: Some(is_apu_guess),
-            is_amd: true,
-        });
-    }
-}
-
-fn probe_hip_sdk_windows(e: &mut Examination) {
-    // `$HIP_PATH` still wins: it names the SDK specifically, where the resolver
-    // answers the broader "which ROCm installs are on this machine".
-    let mut root = std::env::var("HIP_PATH").unwrap_or_default();
-    if root.is_empty() || !Path::new(&root).is_dir() {
-        // Was a hand-rolled scan of one directory with `versions.sort()`, so
-        // `6.2` outranked `6.10` and any directory whose name looked plausible
-        // counted as an install. The shared resolver orders by numeric
-        // component, searches the same roots as everything else, honours
-        // `$ROCM_PATH`, and requires an install marker before believing a
-        // directory.
-        root = crate::discover_rocm_installs()
-            .into_iter()
-            .next()
-            .map(|install| install.path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-    }
-    if root.is_empty() || !Path::new(&root).is_dir() {
-        return;
-    }
-    e.hip_sdk_path = root.clone();
-    // Prefer what the install says about itself; the directory name is only a
-    // fallback for a `$HIP_PATH` pointing somewhere unversioned.
-    e.hip_sdk_version = crate::rocm_install_version(Path::new(&root)).unwrap_or_else(|| {
-        Path::new(&root)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    });
-
-    let hipinfo = Path::new(&root).join("bin").join("hipInfo.exe");
-    if hipinfo.is_file() {
-        e.hipinfo_present = true;
-        let (rc, out, _) = run(&hipinfo.to_string_lossy(), &[], Duration::from_secs(15));
-        if rc == 0 {
-            e.hipinfo_status = "ok".to_owned();
-            for line in out.lines() {
-                if let Some(rest) = line.trim().strip_prefix("gcnArchName:")
-                    && let Some(gfx) = crate::extract_first_gfx_token(rest)
-                    && let Some(gpu) = e
-                        .gpus
-                        .iter_mut()
-                        .find(|g| g.is_amd && g.gfx_target.is_empty())
-                {
-                    gpu.gfx_target = gfx;
-                    gpu.is_apu = Some(gfx_is_apu_family(&gpu.gfx_target));
-                }
-            }
-        } else {
-            e.hipinfo_status = format!("error rc={rc}");
-        }
-    } else {
-        e.hipinfo_present = false;
-        e.hipinfo_status = "missing".to_owned();
-    }
-}
-
-fn probe_adrenalin_windows(e: &mut Examination) {
-    let script = "(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -match 'VEN_1002' -or $_.Name -match 'AMD|Radeon|Instinct' } | Select-Object -First 1).DriverVersion";
-    let (rc, out, _) = run("powershell", &["-NoProfile", "-Command", script], MEDIUM);
-    if rc == 0 && !out.trim().is_empty() {
-        e.adrenalin_version = out
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-    }
-}
-
-fn probe_msvc_redist_windows(e: &mut Examination) {
-    let mut search_dirs: Vec<String> = Vec::new();
-    if let Ok(path) = std::env::var("PATH") {
-        search_dirs.extend(path.split(';').map(str::to_owned));
-    }
-    for dir in [r"C:\Windows\System32", r"C:\Windows\SysWOW64"] {
-        search_dirs.push(dir.to_owned());
-    }
-    let present = search_dirs.iter().any(|dir| {
-        !dir.is_empty()
-            && (Path::new(dir).join("vcruntime140.dll").is_file()
-                || Path::new(dir).join("vcruntime140_1.dll").is_file())
-    });
-    e.msvc_redist_present = Some(present);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn plant(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"").expect("plant library");
+        path
+    }
 
     #[test]
     fn examination_serializes_expected_keys() {
@@ -1475,18 +753,36 @@ mod tests {
 
     #[test]
     fn examination_top_level_keys_match_examine_py_contract() {
-        // The field set examine.py emits, plus the CLI-only `status` addition.
-        // diagnose.py reads against these names, so this is the frozen wire
-        // contract — adding/removing/renaming a top-level field is a contract
-        // change and must be intentional.
+        // The field set examine.py emits, plus the CLI-only `status` and `wsl`
+        // additions. diagnose.py reads against these names, so this is the frozen
+        // wire contract — adding/removing/renaming a top-level field is a
+        // contract change and must be intentional.
+        //
+        // `wsl` is one of the intentional ones: WSL2 has no examine.py analogue,
+        // and nesting its facts under a single key keeps the rest of the contract
+        // byte-identical instead of scattering ten flat `wsl_*` fields through it.
+        //
+        // `framework_source` is another. examine.py only ever probes the ambient
+        // interpreter, so it has no need to say which one answered; the CLI
+        // prefers the active managed runtime's, and the version strings alone
+        // cannot distinguish the two. Without it, `check_8_wheel_rocm_mismatch`
+        // compares a managed runtime's HIP against the *system* ROCm — versions
+        // that are free to differ on a perfectly healthy host — and tells the
+        // user to reinstall torch.
         let expected: std::collections::BTreeSet<&str> = [
             "os_family",
             "os_version",
             "distro_id",
             "distro_version",
+            // CLI addition beyond examine.py, added deliberately: `ID_LIKE`,
+            // so `rocm remote doctor` can resolve a remote host's package
+            // manager family from its deserialized `examine --json` output,
+            // not only from a freshly probed local `Examination`.
+            "distro_id_like",
             "kernel_release",
             "kernel_cmdline",
             "is_wsl",
+            "wsl",
             "cpu_vendor",
             "cpu_model",
             "gpus",
@@ -1505,6 +801,10 @@ mod tests {
             "user_groups",
             "in_render_group",
             "in_video_group",
+            // CLI addition beyond examine.py, added deliberately: which of the
+            // groups the render-group fix can name exist, so the `usermod` line
+            // `diagnose` prints never names a group the host does not have.
+            "groups_on_host",
             "rocm_version",
             "rocm_install_method",
             "rocm_path",
@@ -1512,20 +812,43 @@ mod tests {
             "rocminfo_status",
             "hip_libs_on_ld_path",
             "rocm_repos_seen",
+            // CLI additions beyond examine.py, added deliberately: which copies
+            // of the code object manager library the machine holds, and which
+            // one would load. examine.py never looked, which is why a second
+            // copy shadowing the first was invisible.
+            "comgr_paths",
+            "comgr_selected",
+            "comgr_version",
+            "comgr_matches_runtime",
+            // The HIP runtime is searched the same way and for the same reason:
+            // deciding whether the code object manager belongs to the active
+            // runtime means knowing which runtime is active.
+            "hip_paths",
+            "hip_selected",
             "hip_sdk_path",
             "hip_sdk_version",
             "hipinfo_present",
             "hipinfo_status",
             "adrenalin_version",
+            // CLI addition beyond examine.py, added deliberately: the driver
+            // date, so an old display driver can be told from a current one.
+            "adrenalin_date",
             "msvc_redist_present",
+            "msvc_redist_version",
             "framework",
             "framework_version",
             "framework_rocm_version",
             "framework_arch_list",
             "framework_notes",
+            "framework_source",
             "env",
             "in_container",
             "container_kind",
+            // CLI additions beyond examine.py, added deliberately: the shared
+            // memory allowance, which a serving workload exhausts without the
+            // crash ever naming it.
+            "shm_total_bytes",
+            "shm_available_bytes",
             "dmesg_amdgpu_tail",
             "notes",
             "probe_failures",
@@ -1544,6 +867,27 @@ mod tests {
             actual, expected,
             "Examination top-level keys drifted from examine.py"
         );
+    }
+
+    #[test]
+    fn the_windows_driver_fills_version_and_date_and_none_changes_nothing() {
+        let mut e = Examination::default();
+        e.set_windows_driver(None);
+        assert_eq!(
+            (e.adrenalin_version.as_str(), e.adrenalin_date.as_str()),
+            ("", "")
+        );
+        let info =
+            crate::windows_driver::WindowsDriverInfo::from_probe("30.0.13014.8", "2021-08-04");
+        e.set_windows_driver(info.as_ref());
+        assert_eq!(e.adrenalin_version, "30.0.13014.8");
+        assert_eq!(e.adrenalin_date, "2021-08-04");
+        // An unreadable date stays empty, never reaching the check as text.
+        let undated = crate::windows_driver::WindowsDriverInfo::from_probe("30.0.13014.8", "soon");
+        let mut e = Examination::default();
+        e.set_windows_driver(undated.as_ref());
+        assert_eq!(e.adrenalin_version, "30.0.13014.8");
+        assert_eq!(e.adrenalin_date, "");
     }
 
     #[test]
@@ -1574,79 +918,6 @@ mod tests {
     }
 
     #[test]
-    fn asking_to_skip_the_frameworks_is_recorded_as_skipped() {
-        // Host-independent on purpose: every other variant depends on what is
-        // installed, so this is the one the CLI flag can be pinned against
-        // anywhere. "skipped" is a distinct answer from "unknown" -- the latter
-        // means the probe ran and found nothing.
-        let mut e = Examination::default();
-        probe_framework(&mut e, FrameworkProbe::Skip);
-        assert_eq!(e.framework, "skipped");
-    }
-
-    #[test]
-    fn a_skipped_framework_probe_runs_no_interpreter() {
-        // The reason to offer `skip` at all: the other variants start Python to
-        // read the framework's ROCm build. Nothing else on the Examination may
-        // move, or "skip" would be quietly doing work.
-        let mut e = Examination::default();
-        probe_framework(&mut e, FrameworkProbe::Skip);
-        assert!(e.framework_version.is_empty());
-        assert!(e.framework_rocm_version.is_empty());
-        assert!(e.framework_arch_list.is_empty());
-        assert!(e.framework_notes.is_empty());
-    }
-
-    #[test]
-    fn the_sysfs_fallback_leaves_a_real_pci_enumeration_alone() {
-        // lspci carries the PCI id, the marketing name and the APU/discrete
-        // distinction; the topology read carries none of those. So the fallback
-        // must only fill a gap, never overwrite a richer answer.
-        let mut e = Examination {
-            os_family: "linux".to_owned(),
-            gpus: vec![Gpu {
-                name: "Instinct MI300X".to_owned(),
-                gfx_target: "gfx942".to_owned(),
-                pci_id: "1002:74a1".to_owned(),
-                is_amd: true,
-                is_apu: Some(false),
-            }],
-            ..Examination::default()
-        };
-        probe_gpus_sysfs_fallback(&mut e);
-        assert_eq!(e.gpus.len(), 1, "the fallback must not add a second entry");
-        assert_eq!(e.gpus[0].pci_id, "1002:74a1");
-        assert!(
-            e.notes.is_empty(),
-            "a no-op fallback should not annotate the report"
-        );
-    }
-
-    #[test]
-    fn a_topology_sourced_gpu_counts_as_present_without_claiming_a_package() {
-        // What the fallback produces: enough to stop reporting "no AMD GPU",
-        // and no more. `is_apu: None` is deliberate -- the topology says which
-        // target, not whether it is integrated -- so the APU and discrete
-        // tallies must both stay false rather than guess.
-        let mut e = Examination {
-            os_family: "linux".to_owned(),
-            gpus: vec![Gpu {
-                name: "AMD GPU (from kernel topology)".to_owned(),
-                gfx_target: "gfx942".to_owned(),
-                is_amd: true,
-                is_apu: None,
-                ..Gpu::default()
-            }],
-            ..Examination::default()
-        };
-        summarise_gpu_categories(&mut e);
-        assert!(e.has_amd_gpu, "the machine has a GPU and must say so");
-        assert!(!e.has_apu);
-        assert!(!e.has_discrete_amd);
-        assert_eq!(e.compute_status(), "ok");
-    }
-
-    #[test]
     fn status_reflects_scope_precedence() {
         let mut e = Examination {
             os_family: "linux".to_owned(),
@@ -1665,185 +936,166 @@ mod tests {
         assert_eq!(e.compute_status(), "wsl");
     }
 
+    /// `rocm examine --json` and the human report must answer "is there an AMD
+    /// GPU" from one value on WSL. The probe leaves `has_amd_gpu` false there
+    /// (its hardware probes are skipped), and the human report reads the
+    /// Windows-side gfx target, so the field follows that target.
     #[test]
-    fn env_truncation_is_char_safe_across_multibyte_boundary() {
-        // 5000 'é' chars = 10000 bytes; byte 4000 lands inside a char, which a
-        // byte slice would panic on. Must truncate cleanly to 4000 chars.
-        let value = "é".repeat(5000);
-        let out = truncate_to_chars(value, 4000);
-        assert!(out.ends_with("...[truncated]"));
-        assert_eq!(out.chars().filter(|&c| c == 'é').count(), 4000);
-    }
-
-    #[test]
-    fn env_truncation_leaves_short_values_untouched() {
-        assert_eq!(truncate_to_chars("short".to_owned(), 4000), "short");
-    }
-
-    #[test]
-    fn iommu_param_parsed_from_cmdline() {
-        assert_eq!(
-            parse_iommu_param("BOOT_IMAGE=/vmlinuz iommu=pt amd_iommu=on quiet"),
-            Some("pt".to_owned())
-        );
-        assert_eq!(parse_iommu_param("BOOT_IMAGE=/vmlinuz quiet"), None);
-    }
-
-    #[test]
-    fn lspci_name_extraction() {
-        let line = "0000:03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX] [1002:744c]";
-        assert_eq!(
-            extract_lspci_name(line),
-            "Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX]"
-        );
-    }
-
-    #[test]
-    fn blacklist_amdgpu_detection() {
-        assert!(line_blacklists_amdgpu("blacklist amdgpu"));
-        assert!(line_blacklists_amdgpu("  blacklist   amdgpu"));
-        assert!(!line_blacklists_amdgpu("blacklist amdgpufoo"));
-        assert!(!line_blacklists_amdgpu("# blacklist amdgpu"));
-    }
-
-    #[test]
-    fn mode_access_owner_group_other_precedence() {
-        // crw-rw---- root render: a render member can write, others cannot.
-        let groups = vec!["render".to_owned()];
-        let (r, w) = mode_access("crw-rw----", "root", "render", "alice", &groups);
-        assert_eq!((r, w), (Some(true), Some(true)));
-        let (r, w) = mode_access("crw-rw----", "root", "render", "alice", &[]);
-        assert_eq!((r, w), (Some(false), Some(false)));
-    }
-
-    #[test]
-    fn gfx_apu_family_neighboring_contract() {
-        // gfx110x straddles two silicon families: gfx1100/gfx1101/gfx1102 are
-        // discrete RDNA3 parts (Navi 31/32/33 -> Radeon RX 7900/7800/7600),
-        // while gfx1103 (Phoenix / Hawk Point) is an APU. gfx115x (Strix Point
-        // / Strix Halo) are APUs. Target->product mapping per LLVM AMDGPUUsage.
-        //
-        // The discrete neighbors must NOT be classified as an APU family: they
-        // drive `has_discrete_amd`, which gates the iGPU+dGPU collision fix.
-        assert!(!gfx_is_apu_family("gfx1100"));
-        assert!(!gfx_is_apu_family("gfx1101"));
-        assert!(!gfx_is_apu_family("gfx1102"));
-        // Integrated APUs (every gfx115x part plus gfx1103+).
-        assert!(gfx_is_apu_family("gfx1103"));
-        assert!(gfx_is_apu_family("gfx1150"));
-        assert!(gfx_is_apu_family("gfx1151"));
-        assert!(gfx_is_apu_family("gfx1152"));
-        assert!(gfx_is_apu_family("gfx1153"));
-        // Unrelated families are never APUs.
-        assert!(!gfx_is_apu_family("gfx1200"));
-        assert!(!gfx_is_apu_family("gfx942"));
-        // A trailing gcnArchName feature suffix must not change the verdict.
-        assert!(gfx_is_apu_family("gfx1103:sramecc+:xnack-"));
-        assert!(!gfx_is_apu_family("gfx1100:xnack-"));
-        // Degenerate inputs never match.
-        assert!(!gfx_is_apu_family("gfx110"));
-        assert!(!gfx_is_apu_family(""));
-    }
-
-    #[test]
-    fn apu_plus_discrete_neighbor_sets_both_category_flags() {
-        // A machine with a real APU (gfx1103 Phoenix) and its discrete RDNA3
-        // neighbor (gfx1100 Navi 31) must report BOTH an APU and a discrete
-        // AMD GPU. Before the gfx110x carve-out, gfx1100 was tagged an APU
-        // too, so `has_discrete_amd` stayed false and the iGPU+dGPU collision
-        // fix was silently suppressed for exactly this pairing.
+    fn wsl_has_amd_gpu_follows_the_windows_side_gfx_target() {
         let mut e = Examination {
-            gpus: vec![
-                Gpu {
-                    gfx_target: "gfx1103".to_owned(),
-                    is_amd: true,
-                    is_apu: Some(gfx_is_apu_family("gfx1103")),
-                    ..Gpu::default()
-                },
-                Gpu {
-                    gfx_target: "gfx1100".to_owned(),
-                    is_amd: true,
-                    is_apu: Some(gfx_is_apu_family("gfx1100")),
-                    ..Gpu::default()
-                },
-            ],
+            os_family: "linux".to_owned(),
+            is_wsl: true,
             ..Examination::default()
         };
-        summarise_gpu_categories(&mut e);
-        assert!(e.has_apu, "gfx1103 APU should set has_apu");
+        assert!(!e.has_amd_gpu, "the probe itself reports no GPU on WSL");
+
+        e.adopt_wsl_host_gpu(true);
+        assert!(e.has_amd_gpu, "a detected gfx target means a GPU is there");
         assert!(
-            e.has_discrete_amd,
-            "gfx1100 dGPU should set has_discrete_amd"
+            e.gpus.is_empty(),
+            "there is no PCI listing on WSL to build gpu entries from"
         );
+        assert!(
+            !e.has_apu && !e.has_discrete_amd,
+            "a target string does not say which kind of part it is"
+        );
+        assert_eq!(
+            e.compute_status(),
+            "wsl",
+            "status answers wsl before it asks about a GPU"
+        );
+
+        e.adopt_wsl_host_gpu(false);
+        assert!(!e.has_amd_gpu, "no detected target, no GPU: it can go back");
     }
 
+    /// Off WSL the hardware probes own `has_amd_gpu`; a gfx target from the
+    /// summary must neither set nor clear it.
     #[test]
-    fn lone_discrete_rdna3_is_not_reported_as_apu() {
-        // A box with only a gfx1100 discrete card must not claim to have an APU.
-        let mut e = Examination {
-            gpus: vec![Gpu {
-                gfx_target: "gfx1100".to_owned(),
-                is_amd: true,
-                is_apu: Some(gfx_is_apu_family("gfx1100")),
-                ..Gpu::default()
-            }],
+    fn adopting_a_host_gpu_does_nothing_off_wsl() {
+        let mut bare_metal = Examination {
+            os_family: "linux".to_owned(),
+            has_amd_gpu: false,
             ..Examination::default()
         };
-        summarise_gpu_categories(&mut e);
-        assert!(!e.has_apu, "a lone gfx1100 dGPU must not set has_apu");
-        assert!(e.has_discrete_amd);
+        bare_metal.adopt_wsl_host_gpu(true);
+        assert!(!bare_metal.has_amd_gpu);
+
+        bare_metal.has_amd_gpu = true;
+        bare_metal.adopt_wsl_host_gpu(false);
+        assert!(bare_metal.has_amd_gpu);
     }
 
+    /// The probes themselves, not just `host_path`, answer from a simulated
+    /// host root. Plants a bare-metal machine with one GPU, inside a Podman
+    /// container, then runs the converted probes and asserts they describe it
+    /// rather than the machine the test runs on. A probe that still names its
+    /// absolute path directly reads the real host and fails here.
+    ///
+    /// The container is planted twice — first by Podman's marker, then by the
+    /// cgroup alone with no marker — so a probe reading the real host's markers
+    /// or cgroup answers differently whether the test runs bare, under Docker
+    /// or under Podman. The GPU is a gfx1101. WSL is checked in both
+    /// directions: first a non-WSL `/proc/version`, then a WSL kernel, then a
+    /// `/dev/dxg` alone. The positive answers are the ones a bare-metal runner
+    /// cannot give, so they catch an unrouted WSL read anywhere but on a real
+    /// WSL host.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
     #[test]
-    fn marketing_name_maps_strix_halo() {
-        assert_eq!(
-            classify_amd_marketing_name("AMD Radeon(TM) 8060S Graphics"),
-            ("gfx1151".to_owned(), true)
-        );
-        assert_eq!(
-            classify_amd_marketing_name("Ryzen AI Max+ 395"),
-            ("gfx1151".to_owned(), true)
-        );
-    }
+    fn converted_probes_read_the_simulated_host_root() {
+        use crate::hardware_root::TEST_HOST_ROOT_ENV;
+        use crate::test_env::RestoredEnvVar;
 
-    #[test]
-    fn rocm_version_extracted_from_path() {
-        assert_eq!(
-            extract_rocm_version("/opt/rocm-6.4.1"),
-            Some("6.4.1".to_owned())
+        let root = std::env::temp_dir().join(format!(
+            "rocm-core-host-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let plant = |relative: &str, body: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().expect("planted path has a parent"))
+                .expect("create planted directory");
+            std::fs::write(path, body).expect("write planted file");
+        };
+        plant(
+            "sys/class/kfd/kfd/topology/nodes/0/properties",
+            "cpu_cores_count 16\nsimd_count 0\ngfx_target_version 0\n",
         );
-        assert_eq!(extract_rocm_version("/opt/rocm"), None);
-    }
-
-    #[test]
-    fn os_version_carries_a_version_not_the_os_name() {
-        // This field used to hold `std::env::consts::OS`, so it repeated
-        // `os_family` and told a reader of the report nothing.
-        let mut e = Examination::default();
-        probe_os(&mut e);
-
-        // Holds on every platform: a real version on the supported ones, and
-        // empty on the rest -- neither of which is the OS name.
-        assert_ne!(
-            e.os_version,
-            std::env::consts::OS,
-            "os_version must not merely repeat the OS name"
+        plant(
+            "sys/class/kfd/kfd/topology/nodes/1/properties",
+            "cpu_cores_count 0\nsimd_count 120\ngfx_target_version 110001\n",
         );
+        plant("dev/kfd", "");
+        plant(
+            "proc/version",
+            "Linux version 6.8.0-generic (buildd@lcy02)\n",
+        );
+        plant("run/.containerenv", "");
 
-        if runtime_is_linux() || runtime_is_windows() {
-            assert!(
-                !e.os_version.is_empty(),
-                "a supported host must report an OS version"
+        let (gpu_nodes, gfx_target, kfd, wsl, podman, cgroup_only) = {
+            let _guard = crate::hardware_root::HOST_ROOT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, &root);
+
+            let gpu_nodes = crate::host_gpu::linux::linux_kfd_gpu_node_count();
+            let gfx_target = crate::host_gpu::linux::detect_linux_kfd_gfx_target();
+            let kfd = linux_driver::stat_device("/dev/kfd", "nobody", &[]);
+            let wsl = crate::is_wsl_host();
+            let mut podman = Examination::default();
+            probe_container(&mut podman);
+
+            // Without a marker file, only the cgroup can say "container".
+            std::fs::remove_file(root.join("run/.containerenv")).expect("remove marker");
+            plant("proc/1/cgroup", "0::/kubepods/besteffort/pod1234\n");
+            let mut cgroup_only = Examination::default();
+            probe_container(&mut cgroup_only);
+
+            // Now make the same root read as WSL, one signal at a time. "Not
+            // WSL" is what a bare-metal runner answers anyway, so only these
+            // positive answers fail when a WSL read misses the root.
+            plant(
+                "proc/version",
+                "Linux version 5.15.167.4-microsoft-standard-WSL2 (root@build)\n",
             );
-            assert_ne!(e.os_version, e.os_family);
-        } else {
-            // Blank by choice on a host the CLI does not support, rather than
-            // a guess the diagnosis catalog would then reason over.
-            assert!(
-                e.os_version.is_empty(),
-                "unsupported hosts report no version, got {:?}",
-                e.os_version
+            let wsl_by_kernel = crate::is_wsl_host();
+            plant(
+                "proc/version",
+                "Linux version 6.8.0-generic (buildd@lcy02)\n",
             );
-        }
+            plant("dev/dxg", "");
+            let wsl_by_dxg = crate::is_wsl_host();
+
+            (
+                gpu_nodes,
+                gfx_target,
+                kfd,
+                (wsl, wsl_by_kernel, wsl_by_dxg),
+                podman,
+                cgroup_only,
+            )
+        };
+        std::fs::remove_dir_all(&root).ok();
+        let (wsl, wsl_by_kernel, wsl_by_dxg) = wsl;
+
+        assert_eq!(gpu_nodes, Some(1), "one GPU node in the planted topology");
+        assert_eq!(gfx_target.as_deref(), Some("gfx1101"));
+        assert!(kfd.exists, "the planted /dev/kfd is found");
+        assert_eq!(kfd.path, "/dev/kfd", "the logical path is reported");
+        assert!(!wsl, "the planted host is bare metal, not WSL");
+        assert!(wsl_by_kernel, "a planted WSL kernel reads as WSL");
+        assert!(wsl_by_dxg, "a planted /dev/dxg reads as WSL");
+        assert!(podman.in_container);
+        assert_eq!(podman.container_kind, "podman");
+        assert!(cgroup_only.in_container);
+        assert_eq!(cgroup_only.container_kind, "container");
     }
 }
+
+/// Property tests for the driver-side text readers above; a child module so it
+/// can reach them while they stay private.
+#[cfg(test)]
+#[path = "examine_driver_proptests.rs"]
+mod driver_proptests;

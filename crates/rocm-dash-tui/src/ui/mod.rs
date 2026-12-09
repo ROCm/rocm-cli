@@ -4,7 +4,6 @@
 
 pub mod approval;
 pub mod automations_manager;
-pub mod bench;
 pub mod bench_run;
 pub mod command_screen;
 pub mod config_manager;
@@ -14,18 +13,22 @@ pub mod engine_manager;
 pub mod examine_manager;
 pub mod exec;
 pub mod folder_browser;
+mod footer;
 pub mod format;
 pub mod gradient;
-pub mod heatmap;
+mod header;
+mod help_modal;
 pub mod install_manager;
-pub mod instance_list;
+mod instance_detail;
 pub mod job_console;
 pub mod launcher;
 pub mod logs_view;
+mod menu;
 pub mod modal;
 pub mod model_picker;
 pub mod onboarding;
 pub mod panel;
+mod quit_confirm;
 pub mod runtime_manager;
 pub mod serve_wizard;
 pub mod services_manager;
@@ -33,17 +36,23 @@ pub mod sparkline;
 pub mod spinner;
 pub mod tabs;
 pub mod theme;
+mod theme_picker;
 pub mod update_manager;
+mod warnings_modal;
 pub mod widgets;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{ActiveTab, AppState, ConnState, FooterChip, KeyAction, Modal};
+use crate::app::{ActiveTab, AppState, Modal};
 use crate::ui::theme::Theme;
+
+use footer::draw_footer;
+use header::draw_header;
+pub(crate) use quit_confirm::quit_confirm_request;
 
 pub fn draw(f: &mut Frame, state: &mut AppState) {
     let theme = state.theme;
@@ -68,7 +77,7 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
     let body = outer[1];
     let footer_area = outer[2];
 
-    draw_header(f, outer[0], state, &theme);
+    state.last_header_badge = draw_header(f, outer[0], state, &theme);
 
     // The body is framed by the outlined folder-tab panel (the live chrome). On
     // a wide screen the panel wraps only the CENTER column so the tabs read as
@@ -123,21 +132,32 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
     // Modal overlay (rendered last so it sits on top of the body).
     match state.modal {
         Modal::None => {}
-        Modal::Help => modal::draw_help(f, body, state.active_tab, &theme),
+        Modal::Help => help_modal::draw_help(f, body, state.active_tab, &theme),
         // Observe folds the telemetry tabs; its detail modal is the instance
         // detail (the selectable list on that surface).
         Modal::Detail => {
             if state.active_tab == ActiveTab::Observe {
-                tabs::instances::draw_detail(f, body, state, &theme);
+                let max_scroll = instance_detail::draw_detail(f, body, state, &theme);
+                state.instance_detail_max_scroll = max_scroll;
             }
         }
         Modal::ThemePicker => {
-            modal::draw_theme_picker(f, body, state.theme_picker_sel, &state.theme_name, &theme);
+            theme_picker::draw_theme_picker(
+                f,
+                body,
+                state.theme_picker_sel,
+                &state.theme_name,
+                &theme,
+            );
         }
-        Modal::Menu => modal::draw_menu(f, body, state.menu_sel, &theme),
-        Modal::Palette => modal::draw_palette(f, body, state.palette_sel, &theme),
-        Modal::Options => modal::draw_options(f, body, state, &theme),
-        Modal::GlobalHelp => modal::draw_global_help(f, body, &theme),
+        Modal::Menu => menu::draw_menu(f, body, state.menu_sel, &theme),
+        Modal::Palette => menu::draw_palette(f, body, state.palette_sel, &theme),
+        Modal::Options => menu::draw_options(f, body, state, &theme),
+        Modal::GlobalHelp => help_modal::draw_global_help(f, body, &theme),
+        Modal::Warnings => {
+            let warnings = state.latest.as_ref().map_or(&[][..], |s| &s.warnings[..]);
+            warnings_modal::draw_warnings(f, body, warnings, &theme);
+        }
     }
 
     // Operational managers render as a centered MODAL on every tab. The
@@ -149,17 +169,45 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
     // Dim the whole frame behind an open manager so the modal reads as the
     // foreground (and the body underneath is visibly inert).
     if state.has_open_overlay() {
-        modal::grey_overlay(f);
+        panel::grey_overlay(f);
     }
-    let manager_rect = modal::centered_rect(82, 80, 130, 34, body);
+    let manager_rect = manager_rect(body);
     draw_active_manager(f, manager_rect, state, &theme);
 
     // Approval modal (Phase 4): drawn LAST so it sits on top of every overlay
     // and owns the screen while a mutating-tool approval is pending. This is the
     // sole approval renderer (the single gating path). It dims the backdrop too.
     if let Some(pa) = &state.approval {
-        modal::grey_overlay(f);
+        panel::grey_overlay(f);
         approval::draw_approval(f, body, &pa.req, pa.choice, &theme);
+    }
+
+    // Quit-confirm prompt (issue #145): a quit attempted while a model is
+    // still serving. Same reuse of the approval seam, same "drawn last, owns
+    // the screen" rule — the two are never open at the same time, so render
+    // order between them never matters: `open_approval` refuses outright
+    // while `quit_confirm` is open, and `open_quit_confirm` closes any open
+    // approval the same way it closes every other overlay (see their doc
+    // comments on `AppState`, not a doc comment on `quit_confirm` itself).
+    if let Some(choice) = state.quit_confirm {
+        panel::grey_overlay(f);
+        // `true`: the dashboard's own `s` key (`quit_confirm_open_services_key`
+        // in `event_loop`) can act on the hint this renders.
+        // Scrolled, not plain: on a short screen the body outgrows even the
+        // rows `draw_approval_scrolled` now claims for it, and the line it
+        // would otherwise cut is the command that stops the model
+        // (ROCMAI-1050). The offset is written back so a stale one cannot
+        // blank the body on the next frame.
+        state
+            .quit_confirm_max_scroll
+            .set(approval::draw_approval_scrolled(
+                f,
+                body,
+                &quit_confirm_request(state, true),
+                choice,
+                state.quit_confirm_scroll,
+                &theme,
+            ));
     }
 }
 
@@ -168,10 +216,30 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
 /// A single hint line sits below it — no header, tab shell, dock, or footer
 /// legend. Used by the bare-`rocm` launcher's in-place flows (Set up / Serve /
 /// Diagnose), where the full dashboard chrome would be misleading. The overlay
-/// is drawn through the same [`draw_active_manager`] path the dashboard uses (so
-/// the approval / job-console layering is identical). Falls back to a centered
-/// "closing…" note when no overlay is open — defensive; the event loop breaks at
-/// that point and hands control back to the launcher.
+/// (and any job console nested inside it) is drawn through the same
+/// [`draw_active_manager`] path [`draw`] uses, and the same dimmed-backdrop
+/// wash is applied behind it. It is NOT identical to [`draw`] in two ways:
+/// there is no approval layer here (a focused-host session has no chat, so no
+/// tool call can ever be pending), and the "Esc back to menu" hint below is
+/// rendered with a foreground-only `Style` (no `bg`) — `ratatui::Style::patch`
+/// leaves an unset field untouched rather than clearing it, so the hint
+/// inherits the wash's background from the cells underneath it rather than
+/// reverting to plain theme bg, exactly like `draw`'s footer. Falls back to a
+/// centered "closing…" note when no overlay is open — defensive; the event
+/// loop breaks at that point and hands control back to the launcher.
+///
+/// Also renders the quit-confirm prompt (issue #145) when open, same as
+/// `draw`'s own arm — dead last, "owns the screen" the same way. No focused
+/// path actually opens it today (`actions::request_quit`'s own doc comment:
+/// unreachable in practice), but a future one that does needs two things
+/// together, not this arm alone: `open_quit_confirm` closes every manager
+/// overlay, which would otherwise make `AppState::focused_should_exit` fire
+/// on the very next loop iteration and exit silently before this ever drew —
+/// so that gate also exempts a pending quit-confirm (see its own doc
+/// comment). Drawing the prompt here is what makes that exemption show
+/// something instead of merely not exiting.
+/// `offer_stop_action: false` — same reasoning as the launcher's own copy:
+/// a focused host has no live Services overlay of its own to jump to.
 pub fn draw_focused(f: &mut Frame, state: &mut AppState) {
     let theme = state.theme;
     state.scrollbars.borrow_mut().clear();
@@ -187,7 +255,12 @@ pub fn draw_focused(f: &mut Frame, state: &mut AppState) {
     let footer_area = outer[1];
 
     if state.has_open_overlay() {
-        let manager_rect = modal::centered_rect(82, 80, 130, 34, body);
+        // Dim the periphery behind the modal, matching `draw()`'s treatment so
+        // the overlay reads as the foreground here too (previously this path
+        // skipped the wash entirely, leaving the area outside the manager card
+        // at plain theme background instead of dimmed).
+        panel::grey_overlay(f);
+        let manager_rect = manager_rect(body);
         draw_active_manager(f, manager_rect, state, &theme);
     } else {
         f.render_widget(
@@ -209,13 +282,33 @@ pub fn draw_focused(f: &mut Frame, state: &mut AppState) {
         ))),
         footer_area,
     );
+
+    if let Some(choice) = state.quit_confirm {
+        panel::grey_overlay(f);
+        state
+            .quit_confirm_max_scroll
+            .set(approval::draw_approval_scrolled(
+                f,
+                body,
+                &quit_confirm_request(state, false),
+                choice,
+                state.quit_confirm_scroll,
+                &theme,
+            ));
+    }
+}
+
+/// Where an operational manager overlay is drawn inside the dashboard `body`.
+/// One place, so the draw paths and the tests that check what fits agree.
+pub(crate) fn manager_rect(body: Rect) -> Rect {
+    panel::centered_rect(82, 80, 130, 34, body)
 }
 
 /// Draw whichever operational manager is open into `rect`. The managers are
 /// mutually exclusive (only one `Some` at a time), so this draws at most one.
 /// `rect` is the ROCm/Serving Details pane when inline, or a centered overlay
 /// rect when a manager was opened from a non-domain tab. No-op when none open.
-fn draw_active_manager(f: &mut Frame, rect: Rect, state: &AppState, theme: &Theme) {
+fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &Theme) {
     if !state.has_open_overlay() {
         return;
     }
@@ -229,20 +322,50 @@ fn draw_active_manager(f: &mut Frame, rect: Rect, state: &AppState, theme: &Them
     // Console sub-view: whichever manager is streaming a job shows the shared
     // job console here, panned by the single `console_scroll`/`console_hscroll`
     // source. Centralized so the 13 managers don't each duplicate the branch.
-    if let Some(job) = state.active_job_id().and_then(|id| state.jobs.job(id)) {
-        let handles = job_console::draw_job_console(
-            f,
-            rect,
-            job,
-            (state.console_scroll, state.console_hscroll),
-            state.tick_count,
-            theme,
-        );
-        state.scrollbars.borrow_mut().extend(handles);
-        return;
+    if let Some(job_id) = state.active_job_id().map(ToOwned::to_owned) {
+        // A manager can point its console at a different job, or restart the
+        // same one, without the overlay ever closing — so the view is
+        // re-pointed here rather than only in `close_overlays`. Before the
+        // job is borrowed below, because this needs the state mutably.
+        let run = state.jobs.job(&job_id).map_or(0, |j| j.run);
+        state.sync_console_to_job(&job_id, run);
+        let exit = state.console_exit();
+        let scroll = job_console::ConsoleScroll {
+            vertical: state.console_scroll,
+            horizontal: state.console_hscroll,
+            follow: state.console_follow,
+        };
+        let tick_count = state.tick_count;
+        // A job id with no job behind it falls out of this block to the owning
+        // manager's own screen, as it did before the console learned to follow.
+        if let Some(job) = state.jobs.job(&job_id) {
+            let frame =
+                job_console::draw_job_console(f, rect, job, scroll, tick_count, exit, theme);
+            // Store the frame's own measurement back: the key handlers clamp
+            // against `console_max_scroll` and the follow state decides where the
+            // next frame renders, and only the frame knew the body's real height.
+            // A frame that laid nothing out measured nothing, and leaving the
+            // stored view alone is what keeps a too-small window from inventing a
+            // bound the next keypress would clamp against.
+            if frame.measured {
+                state.console_scroll = frame.scroll;
+                state.console_max_scroll = frame.max_scroll;
+                state.console_follow = frame.follow;
+            }
+            state.scrollbars.borrow_mut().extend(frame.handles);
+            return;
+        }
     }
     if let Some(sm) = &state.services {
-        services_manager::draw_services_manager(f, rect, sm, &state.instances, &state.jobs, theme);
+        services_manager::draw_services_manager(
+            f,
+            rect,
+            sm,
+            &state.instances,
+            &state.jobs,
+            state.services_past_attempts,
+            theme,
+        );
     } else if let Some(w) = &state.serve_wizard {
         serve_wizard::draw_serve_wizard(f, rect, w, &state.jobs, &state.model_recipes, theme);
     } else if let Some(em) = &state.engine_manager {
@@ -299,234 +422,49 @@ const fn wide_triptych(body: Rect) -> Option<(Rect, Rect, Rect)> {
     Some((left, center_outer, right))
 }
 
-fn draw_header(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    // In demo/replay the data is not live, so never present the session as
-    // "connected" to a real daemon — the Connected case shows a simulated label
-    // instead, and the SIMULATED DATA chip below makes the state unmistakable.
-    // Other states (e.g. Disconnected on end-of-recording or a failed replay
-    // file) still surface their reason so playback status is not masked.
-    let (status_text, status_color) = match &state.conn {
-        ConnState::Initial => ("starting".to_string(), theme.muted),
-        ConnState::Connecting => ("connecting…".to_string(), theme.warn),
-        ConnState::Connected { .. } if state.simulated => {
-            ("simulated — not live".to_string(), theme.warn)
-        }
-        ConnState::Connected { host, version } => (
-            format!("connected · {host} · rocm daemon {version}"),
-            theme.ok,
-        ),
-        ConnState::Disconnected { reason } => (format!("disconnected · {reason}"), theme.err),
-    };
-
-    let mut spans: Vec<Span> = vec![
-        Span::styled(
-            "rocm.ai",
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .fg(theme.accent),
-        ),
-        Span::raw("  "),
-    ];
-    if state.simulated {
-        spans.push(Span::styled(
-            " SIMULATED DATA ",
-            Style::default()
-                .bg(theme.warn)
-                .fg(theme.surface_2)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::raw("  "));
-    }
-    spans.push(Span::styled(
-        format!("→ {}", state.connect),
-        Style::default().fg(theme.muted),
-    ));
-    spans.push(Span::raw("   "));
-    spans.push(Span::styled(status_text, Style::default().fg(status_color)));
-    let warning_count = state.latest.as_ref().map_or(0, |s| s.warnings.len());
-    if warning_count > 0 {
-        spans.push(Span::raw("   "));
-        spans.push(Span::styled(
-            format!(" ⚠ {warning_count} "),
-            Style::default()
-                .bg(theme.warn)
-                .fg(theme.surface_2)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if let Some(r) = state.replay.as_ref() {
-        spans.push(Span::raw("   "));
-        let (icon, fg) = if r.paused {
-            ("⏸", theme.warn)
-        } else {
-            ("▶", theme.ok)
-        };
-        spans.push(Span::styled(
-            format!(" {icon} {:.2}× ", r.speed),
-            Style::default()
-                .bg(theme.surface_2)
-                .fg(fg)
-                .add_modifier(Modifier::BOLD),
-        ));
-        if r.total_s > 0 {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(
-                format!(
-                    "{} / {}",
-                    crate::app::format_mmss(r.elapsed_s),
-                    crate::app::format_mmss(r.total_s)
-                ),
-                Style::default().fg(theme.muted),
-            ));
-        }
-    }
-    spans.push(Span::raw("   "));
-    spans.push(Span::styled(
-        format!("theme: {}", state.theme_name),
-        Style::default().fg(theme.muted),
-    ));
-    // Headline chrome hint (per the mocks): Esc menu · t theme · ? help.
-    spans.push(Span::raw("   "));
-    spans.push(Span::styled(
-        "Esc menu · t theme · ? help",
-        Style::default().fg(theme.muted),
-    ));
-    let inner = panel::bento(f, area, None, panel::BoxRole::Neutral, false, theme);
-    f.render_widget(Paragraph::new(vec![Line::from(spans)]), inner);
-}
-
-/// One footer-legend segment: a key chip (optionally clickable) or plain text.
-enum Seg {
-    /// A keycap. `Some(action)` => left-clicking it dispatches that action and
-    /// the cap is highlighted to signal it is interactive; `None` => a display
-    /// keycap (e.g. the `1–4` range) that has no single click target.
-    Key(&'static str, Option<KeyAction>),
-    /// A plain text separator / label.
-    Sep(&'static str),
-}
-
-/// Draw the footer legend and return the clickable chip geometry for hit-testing.
-fn draw_footer(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) -> Vec<FooterChip> {
-    let is_action_tab = matches!(state.active_tab, ActiveTab::Rocm | ActiveTab::Serving);
-    let enter_action = if is_action_tab {
-        KeyAction::PaneActivate
-    } else {
-        KeyAction::OpenDetail
-    };
-    let mut segs: Vec<Seg> = vec![
-        Seg::Key("Tab", Some(KeyAction::SwitchTab(state.active_tab.next()))),
-        Seg::Sep(" next  "),
-        Seg::Key("1–5", None),
-        Seg::Sep(" jump  "),
-    ];
-    // On a domain tab with a manager open inline, the pane keys route to the
-    // manager — advertise the back-out instead of the (now wrong) select/open.
-    if is_action_tab && state.has_open_overlay() {
-        segs.push(Seg::Key("Esc", None));
-        segs.push(Seg::Sep(" back out  "));
-    } else if matches!(
-        state.active_tab,
-        ActiveTab::Observe | ActiveTab::Rocm | ActiveTab::Serving
-    ) {
-        segs.push(Seg::Key("j/k", Some(KeyAction::Move(1))));
-        segs.push(Seg::Sep(" select  "));
-        segs.push(Seg::Key("Enter", Some(enter_action)));
-        segs.push(Seg::Sep(if is_action_tab {
-            " open  "
-        } else {
-            " detail  "
-        }));
-    }
-    // Guided-action letter hotkeys — Observe only (telemetry quick-jumps). On
-    // ROCm/Serving the Actions list is the single path, so no letter chips.
-    if state.active_tab == ActiveTab::Observe {
-        segs.push(Seg::Key("w", Some(KeyAction::OpenServeWizard)));
-        segs.push(Seg::Sep(" serve  "));
-        segs.push(Seg::Key("e", Some(KeyAction::OpenEngineManager)));
-        segs.push(Seg::Sep(" engines  "));
-        segs.push(Seg::Key("d", Some(KeyAction::OpenExamine)));
-        segs.push(Seg::Sep(" examine  "));
-        segs.push(Seg::Key("u", Some(KeyAction::OpenUpdate)));
-        segs.push(Seg::Sep(" update  "));
-        segs.push(Seg::Key("i", Some(KeyAction::OpenInstall)));
-        segs.push(Seg::Sep(" install  "));
-        segs.push(Seg::Key("l", Some(KeyAction::OpenLogs)));
-        segs.push(Seg::Sep(" logs  "));
-        segs.push(Seg::Key("s", Some(KeyAction::OpenServices)));
-        segs.push(Seg::Sep(" services  "));
-        segs.push(Seg::Key("b", Some(KeyAction::OpenBenchRun)));
-        segs.push(Seg::Sep(" bench  "));
-    }
-    if state.replay.is_some() {
-        segs.push(Seg::Key("Space", Some(KeyAction::ReplayTogglePause)));
-        segs.push(Seg::Sep(" pause  "));
-        segs.push(Seg::Key("+/-", Some(KeyAction::ReplaySpeedUp)));
-        segs.push(Seg::Sep(" speed  "));
-    }
-    segs.push(Seg::Key("t", Some(KeyAction::OpenThemePicker)));
-    segs.push(Seg::Sep(" theme  "));
-    segs.push(Seg::Key("?", Some(KeyAction::ToggleHelp)));
-    segs.push(Seg::Sep(" help  "));
-    segs.push(Seg::Key("q", Some(KeyAction::Quit)));
-    segs.push(Seg::Sep(" quit"));
-
-    // Lay out left-to-right, rendering each segment in its own cell span so the
-    // recorded chip geometry matches the painted columns exactly.
-    let mut cx = area.x;
-    let row = area.y;
-    let max_x = area.x.saturating_add(area.width);
-    let mut chips: Vec<FooterChip> = Vec::new();
-    // Keycap surface tracks the theme's luminance (a small nudge off the bg)
-    // rather than surface_2 (= br_black), which collides with text on light
-    // themes. Clickable caps add UNDERLINE as a non-color affordance so
-    // interactivity does not rely on hue alone.
-    let cap_bg = panel::blend(theme.bg, theme.fg, 0.12);
-    for seg in &segs {
-        if cx >= max_x {
-            break;
-        }
-        let (text, key, action): (&str, bool, Option<KeyAction>) = match seg {
-            Seg::Key(cap, act) => (cap, true, *act),
-            Seg::Sep(sep) => (sep, false, None),
-        };
-        let body = if key {
-            format!(" {text} ")
-        } else {
-            text.to_string()
-        };
-        let width = body.chars().count() as u16;
-        let draw_w = width.min(max_x - cx);
-        let style = match (key, action.is_some()) {
-            // Clickable keycap: accent + bold + underline (color-independent cue).
-            (true, true) => Style::default()
-                .bg(cap_bg)
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            // Display-only keycap (e.g. 1–4): same surface, muted, no underline.
-            (true, false) => Style::default().bg(cap_bg).fg(theme.muted),
-            // Separator / label.
-            _ => Style::default().fg(theme.muted),
-        };
-        f.render_widget(
-            Paragraph::new(Span::styled(body, style)),
-            Rect::new(cx, row, draw_w, 1),
-        );
-        if let Some(act) = action {
-            chips.push(FooterChip {
-                x0: cx,
-                x1: cx + width,
-                y: row,
-                action: act,
-            });
-        }
-        cx = cx.saturating_add(width);
-    }
-    chips
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Shared with `app`'s own test module rather than each carrying its own
+    // byte-identical copy — see its doc comment.
+    use crate::app::test_support::{st, with_registry_probe};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    pub(in crate::ui) fn flat(term: &Terminal<TestBackend>) -> String {
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect()
+    }
+
+    /// Render `draw` onto a fresh `w`x`h` backend and return it row by row,
+    /// trailing blanks trimmed. Row structure is what the sizing tests below
+    /// assert on — `flat` throws it away.
+    pub(in crate::ui) fn rows(w: u16, h: u16, draw: impl Fn(&mut ratatui::Frame)) -> Vec<String> {
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Index of the popup's bottom border row (the rounded bottom-left corner).
+    pub(in crate::ui) fn bottom_border_row(rows: &[String]) -> usize {
+        rows.iter()
+            .position(|r| r.contains('╰'))
+            .unwrap_or_else(|| panic!("no popup bottom border was painted:\n{}", rows.join("\n")))
+    }
 
     #[test]
     fn wide_triptych_aligns_tabs_with_center_not_far_left() {
@@ -551,5 +489,375 @@ mod tests {
     #[test]
     fn narrow_body_has_no_triptych() {
         assert!(wide_triptych(Rect::new(0, 0, 100, 40)).is_none());
+    }
+
+    #[test]
+    fn draw_renders_the_press_s_hint_for_a_stoppable_managed_instance() {
+        // Regression guard: `quit_confirm_request_offers_the_stop_hint_only_for_the_dashboard_with_something_stoppable`
+        // already pins the request-building logic, but nothing rendered the
+        // actual frame through the top-level `draw` entry point a real user
+        // sees — a wiring break between `draw`'s `offer_stop_action: true` arm
+        // (`ui/mod.rs`'s own render match on `state.quit_confirm`) and the
+        // request builder could pass that test while never reaching the
+        // screen.
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use rocm_dash_core::metrics::{Instance, InstanceStatus};
+
+        let mut state = AppState::new("t".into(), "default-dark".into());
+        state.instances.insert(
+            "svc-managed".to_string(),
+            Instance {
+                container_id: "svc-managed".to_string(),
+                managed: true,
+                status: InstanceStatus::Running,
+                ..Default::default()
+            },
+        );
+        with_registry_probe(&mut state, true, &["svc-managed"]);
+        state.open_quit_confirm();
+
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        term.draw(|f| draw(f, &mut state)).unwrap();
+        let painted: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            painted.contains("Press s to open Services"),
+            "the dashboard's rendered quit-confirm prompt must offer the \
+             stop hint for a stoppable managed instance: {painted:?}"
+        );
+    }
+
+    /// A state whose latest snapshot has a working GPU and these warnings — the
+    /// case where the warning text was shown nowhere at all.
+    pub(in crate::ui) fn state_with_warnings(warnings: &[&str]) -> AppState {
+        let mut s = AppState::new("t".into(), "default-dark".into());
+        s.latest = Some(rocm_dash_core::metrics::Snapshot {
+            gpus: vec![rocm_dash_core::metrics::GpuMetrics {
+                device_id: "gpu-0".into(),
+                vram_total_mb: 1024,
+                ..Default::default()
+            }],
+            warnings: warnings.iter().map(|w| (*w).to_string()).collect(),
+            ..Default::default()
+        });
+        s
+    }
+
+    /// Draw a whole frame and return its rows as text.
+    pub(in crate::ui) fn draw_frame(state: &mut AppState, w: u16, h: u16) -> Vec<String> {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, state)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf.cell((x, y)).unwrap().symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn warnings_popup_shows_the_warning_text_while_a_gpu_is_reported() {
+        let mut s = state_with_warnings(&["vram attribution: first", "vllm scrape: second"]);
+        s.modal = Modal::Warnings;
+        let frame = draw_frame(&mut s, 120, 40).join("\n");
+        assert!(frame.contains("vram attribution: first"), "{frame}");
+        assert!(frame.contains("vllm scrape: second"), "{frame}");
+        assert!(frame.contains("Warnings (2)"), "{frame}");
+    }
+
+    /// The wash `grey_overlay` paints behind an open overlay (see the
+    /// `grey_overlay_dims_every_cell` test in `menu.rs` for the exact color:
+    /// the function itself is `panel::grey_overlay`, and the test stays beside
+    /// `draw_logo`, which it composes); these tests only check that
+    /// `draw`/`draw_focused` actually invoke it at their three call sites, not
+    /// the wash's own correctness.
+    const OVERLAY_WASH: ratatui::style::Color = ratatui::style::Color::Rgb(0x1c, 0x1e, 0x22);
+
+    #[test]
+    fn draw_dims_periphery_with_grey_overlay_behind_manager_overlay() {
+        // Covers `draw`'s manager-overlay `grey_overlay(f)` call (the
+        // `has_open_overlay()` branch, not the approval one).
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = AppState::new("t".into(), "default-dark".into());
+        state.services = Some(crate::ui::services_manager::ServicesManagerState::default());
+        assert!(state.has_open_overlay());
+
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        term.draw(|f| draw(f, &mut state)).unwrap();
+        let corner = term.backend().buffer().cell((0, 0)).unwrap();
+        assert_eq!(
+            corner.style().bg,
+            Some(OVERLAY_WASH),
+            "corner cell must carry grey_overlay's wash bg while a manager overlay is open"
+        );
+    }
+
+    #[test]
+    fn draw_dims_periphery_with_grey_overlay_behind_approval_modal() {
+        // Covers `draw`'s approval-modal `grey_overlay(f)` call, distinct from
+        // the manager-overlay one above (`state.approval` is `Some` with no
+        // manager open).
+        use crate::app::PendingApproval;
+        use crate::ui::approval::{ApprovalChoice, ApprovalRequest};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = AppState::new("t".into(), "default-dark".into());
+        state.approval = Some(PendingApproval {
+            req: ApprovalRequest::new("run it", vec!["echo hi".into()]),
+            choice: ApprovalChoice::default(),
+            name: "tool".into(),
+            arguments: serde_json::Value::Null,
+        });
+        assert!(!state.has_open_overlay());
+
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        term.draw(|f| draw(f, &mut state)).unwrap();
+        let corner = term.backend().buffer().cell((0, 0)).unwrap();
+        assert_eq!(
+            corner.style().bg,
+            Some(OVERLAY_WASH),
+            "corner cell must carry grey_overlay's wash bg while the approval modal is open"
+        );
+    }
+
+    #[test]
+    fn draw_focused_dims_periphery_with_grey_overlay_behind_manager_overlay() {
+        // Covers `draw_focused`'s own `grey_overlay(f)` call — a separate
+        // renderer from `draw`, previously skipping the wash entirely for the
+        // bare-launcher focused-host path.
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = AppState::new("t".into(), "default-dark".into());
+        state.services = Some(crate::ui::services_manager::ServicesManagerState::default());
+        assert!(state.has_open_overlay());
+
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        term.draw(|f| draw_focused(f, &mut state)).unwrap();
+        let corner = term.backend().buffer().cell((0, 0)).unwrap();
+        assert_eq!(
+            corner.style().bg,
+            Some(OVERLAY_WASH),
+            "corner cell must carry grey_overlay's wash bg in the focused-host renderer too"
+        );
+    }
+
+    #[test]
+    fn draw_focused_renders_the_quit_confirm_prompt_when_open() {
+        // No focused path opens `quit_confirm` today (`actions::request_quit`'s
+        // own doc comment), but `draw_focused` must still render it if one
+        // ever does — otherwise a future focused path would open an
+        // invisible, key-eating prompt instead of a visible one. Paired with
+        // `focused_should_exit_stays_shut_while_quit_confirm_is_pending`
+        // (`app::event_loop` tests), which covers the exit-gate half of the
+        // same guarantee. Mirrors `launcher_renders_the_quit_confirm_prompt_when_open`
+        // in `ui::launcher`, the same regression for that renderer.
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = AppState::new("t".into(), "default-dark".into());
+        state.open_quit_confirm();
+
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        term.draw(|f| draw_focused(f, &mut state)).unwrap();
+        let painted: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            painted.contains("quit"),
+            "the focused-host renderer must render the quit-confirm prompt: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn re_running_a_job_in_place_resets_the_console_view_through_the_draw_path() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use rocm_dash_core::state::StateEvent;
+
+        // `sync_console_to_job` has its own tests, and they prove the function
+        // rather than that anything calls it — delete the one call in
+        // `draw_active_manager` and those stay green. This is the wiring: a
+        // manager re-running its job in place never touches `close_overlays`,
+        // so the draw path is the only thing that can notice.
+        let mut s = st();
+        s.logs_view = Some(crate::ui::logs_view::LogsViewState {
+            active_job: Some("examine".into()),
+            ..Default::default()
+        });
+        let start = || StateEvent::StartJob {
+            id: "examine".into(),
+            cmd: "rocm".into(),
+            args: vec!["examine".into()],
+        };
+        s.jobs.apply(start());
+        for i in 0..200 {
+            s.jobs.apply(StateEvent::JobLine {
+                id: "examine".into(),
+                line: format!("line {i}"),
+            });
+        }
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+        // Read the first run to the top and stay there — the offset the
+        // re-arm clause cannot rescue, because 0 is not past a bound of 0.
+        s.console_scroll = 0;
+        s.console_follow = false;
+
+        // The re-run: same id, same manager, no overlay close.
+        s.jobs.apply(StateEvent::JobDone {
+            id: "examine".into(),
+            code: 0,
+        });
+        s.jobs.apply(start());
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+
+        assert!(
+            s.console_follow,
+            "a re-run must follow its own output, not inherit the last run's pause"
+        );
+    }
+
+    #[test]
+    fn a_window_too_small_to_draw_the_console_leaves_the_stored_view_alone() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // The write-back below is the seam between the frame's measurement
+        // and the state the key handlers read, and it is the one place that
+        // can act on a frame that measured nothing. A console whose popup has
+        // no room returns its own offset as the bound; written back, that
+        // bound equals the offset, and the next keypress reads "at the tail"
+        // and resumes a reader's deliberately paused console.
+        let mut s = st();
+        s.logs_view = Some(crate::ui::logs_view::LogsViewState {
+            active_job: Some("logs".into()),
+            ..Default::default()
+        });
+        s.jobs.apply(rocm_dash_core::state::StateEvent::StartJob {
+            id: "logs".into(),
+            cmd: "rocm".into(),
+            args: vec!["logs".into()],
+        });
+        for i in 0..200 {
+            s.jobs.apply(rocm_dash_core::state::StateEvent::JobLine {
+                id: "logs".into(),
+                line: format!("line {i}"),
+            });
+        }
+        // Claim the job first, so the resize is the only thing under test and
+        // not the job-change reset.
+        s.sync_console_to_job("logs", 1);
+        s.console_max_scroll = 120;
+        s.console_scroll = 40;
+        s.console_follow = false;
+
+        let mut term = Terminal::new(TestBackend::new(4, 2)).unwrap();
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+
+        assert_eq!(s.console_scroll, 40, "the reader's place survives");
+        assert_eq!(s.console_max_scroll, 120, "and so does the real bound");
+        assert!(
+            !s.console_follow,
+            "a window too small to draw must not resume following"
+        );
+    }
+
+    #[test]
+    fn draw_focused_shows_overlay_without_tab_chrome() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut s = st();
+        // Intro card (no auto-run) → deterministic overlay content to assert on.
+        s.examine_manager = Some(crate::ui::examine_manager::ExamineManagerState::default());
+        let backend = TestBackend::new(120, 32);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+        let out: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(out.contains("Examine"), "overlay content present: {out:?}");
+        assert!(
+            !out.contains("1–5"),
+            "no dash tab-shell hint in focused mode"
+        );
+        assert!(
+            out.contains("Esc"),
+            "focused hint carries an Esc affordance"
+        );
+        // Periphery must carry the same grey_overlay wash `draw()` uses behind
+        // every dashboard modal — text-only assertions above would still pass
+        // if the `grey_overlay` call in `draw_focused` were dropped, since the
+        // corner is plain theme bg either way in terms of glyphs (it's blank).
+        let wash = ratatui::style::Color::Rgb(0x1c, 0x1e, 0x22);
+        let corner = term.backend().buffer().cell((0, 0)).unwrap();
+        assert_eq!(
+            corner.style().bg,
+            Some(wash),
+            "corner cell must carry grey_overlay's wash bg, not plain theme bg"
+        );
+        // The "Esc back to menu" hint is rendered with a foreground-only
+        // style (no explicit bg), and `ratatui::Style::patch` leaves an
+        // unset field alone rather than clearing it — so the hint inherits
+        // grey_overlay's wash bg from the cells underneath it, exactly like
+        // `draw()`'s footer. Assert on the cell directly (not just its
+        // text), so this fails if the hint's style ever gains an explicit
+        // `bg` that would revert it to plain theme background.
+        let hint_row_y = term.backend().buffer().area().height - 1;
+        let hint_cell = term.backend().buffer().cell((0, hint_row_y)).unwrap();
+        assert_eq!(
+            hint_cell.symbol(),
+            "E",
+            "hint row should start with the Esc affordance"
+        );
+        assert_eq!(
+            hint_cell.style().bg,
+            Some(wash),
+            "the Esc hint inherits grey_overlay's wash bg, same as draw()'s footer"
+        );
+    }
+
+    #[test]
+    fn draw_focused_serve_with_empty_recipes_does_not_panic() {
+        // Edge input: the serve wizard must render (and the focused host must
+        // paint it) with NO built-in recipes — the user can still type a path.
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut s = st();
+        s.model_recipes = Vec::new();
+        s.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState::default());
+        let backend = TestBackend::new(120, 32);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| crate::ui::draw_focused(f, &mut s)).unwrap();
+        let out: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        // No panic == pass; the focused hint is present regardless of recipes.
+        assert!(
+            out.contains("Esc"),
+            "focused hint renders with empty recipes"
+        );
     }
 }

@@ -34,6 +34,18 @@ const MAX_RETAINED_LOGS: usize = 7;
 /// else (dependency noise stays out of the file).
 const DEFAULT_FILTER: &str = "warn,rocm=info,rocm_dash_tui=info,rocm_dash_daemon=info";
 
+/// Whether this invocation opens the client log file at all.
+///
+/// `rocm uninstall` does not: it inspects and deletes the folders the logger
+/// would create, so starting the logger first made a dry run list a `logs`
+/// folder it had just made. In a direct invocation the subcommand is the first
+/// argument, because `rocm` has no global flags and does not abbreviate
+/// subcommand names; an uninstall reached from `rocm chat` or a freeform
+/// request runs under a logger that was already started.
+pub fn is_enabled_for(raw_args: &[String]) -> bool {
+    raw_args.first().is_none_or(|arg| arg != "uninstall")
+}
+
 /// Initialize the process-wide `tracing` subscriber, writing to a daily-
 /// rotated file under `paths.client_log_dir()`.
 ///
@@ -87,6 +99,10 @@ pub fn init(paths: &AppPaths) -> Option<WorkerGuard> {
 fn validated_log_dir(paths: &AppPaths) -> Option<PathBuf> {
     let root = paths.data_dir.as_path();
     let log_dir = paths.client_log_dir();
+    // Logging is usually what first brings the data folder into being, so it
+    // is created here as ROCm CLI's own (marked), and only if this call is
+    // what creates it.
+    rocm_core::create_marked_root(root).ok()?;
     std::fs::create_dir_all(&log_dir).ok()?;
 
     let canonical_root = std::fs::canonicalize(root).ok()?;
@@ -148,14 +164,13 @@ mod tests {
         // `validated_log_dir` barrier and keeps assertions stable where
         // `$TMPDIR` is itself a symlink). Use `expect` rather than falling back
         // to the raw `temp_dir()` so the env-derived path is never used
-        // un-canonicalized. Name-scoped with pid + millis to stay unique across
-        // parallel test threads and repeated runs.
+        // un-canonicalized. Name-scoped with a per-process unique suffix so
+        // parallel test threads and repeated runs never share a root.
         let base = std::fs::canonicalize(std::env::temp_dir())
             .expect("OS temp dir must exist and canonicalize");
         let root = base.join(format!(
-            "rocm-cli-logging-test-{name}-{}-{}",
-            std::process::id(),
-            rocm_core::unix_time_millis()
+            "rocm-cli-logging-test-{name}-{}",
+            crate::test_support::unique_suffix()
         ));
         let _ = std::fs::remove_dir_all(&root);
         (
@@ -166,6 +181,58 @@ mod tests {
                 cache_dir: root.join("cache"),
             },
         )
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn uninstall_is_the_only_invocation_that_skips_the_log_file() {
+        // The scenario `uninstall-06` proves the behavior (a dry run creates and
+        // lists nothing); this pins which invocations that applies to.
+        assert!(!is_enabled_for(&args(&["uninstall"])));
+        assert!(!is_enabled_for(&args(&["uninstall", "--dry-run"])));
+        assert!(is_enabled_for(&args(&[])));
+        assert!(is_enabled_for(&args(&["examine"])));
+        assert!(is_enabled_for(&args(&["--help"])));
+        // `runtimes uninstall` removes one runtime, not the folders the logger
+        // writes to, and a longer word is not the subcommand.
+        assert!(is_enabled_for(&args(&["runtimes", "uninstall", "x"])));
+        assert!(is_enabled_for(&args(&["uninstall-all"])));
+    }
+
+    /// Logging usually creates the data folder first; when it does, the
+    /// folder is marked as ROCm CLI's own. A data folder that was already
+    /// there is not marked.
+    #[test]
+    fn the_data_folder_logging_creates_is_marked_and_an_existing_one_is_not() {
+        let (root, fresh) = temp_paths("marks-data-root");
+        validated_log_dir(&fresh).expect("log dir");
+        let fresh_marked = fresh
+            .data_dir
+            .join(rocm_core::ROCM_CLI_ROOT_MARKER)
+            .is_file();
+
+        let (other_root, existing) = temp_paths("keeps-existing-data-root");
+        std::fs::create_dir_all(&existing.data_dir).unwrap();
+        validated_log_dir(&existing).expect("log dir");
+        let existing_marked = existing
+            .data_dir
+            .join(rocm_core::ROCM_CLI_ROOT_MARKER)
+            .exists();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other_root);
+        assert!(
+            fresh_marked,
+            "the data folder logging created is not marked"
+        );
+        assert!(!existing_marked, "an existing data folder was marked");
+    }
+
+    #[test]
+    fn temp_paths_gives_each_call_its_own_root_even_for_one_label() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| temp_paths("same-label").0);
     }
 
     #[test]

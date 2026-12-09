@@ -2,488 +2,329 @@
 //
 // SPDX-License-Identifier: MIT
 
-use anyhow::{Context, Result, bail};
-use rocm_core::{
-    AppPaths, ManagedToolConfig, RocmCliConfig, detect_host_gpu_diagnostics,
-    detect_host_therock_family, detect_managed_therock_family, disk_space, ensure_uv_binary,
-    known_therock_families, managed_tools_dir, normalize_runtime_path_for_host,
-    normalize_runtime_path_for_storage, normalize_runtime_path_text_for_host,
-    normalize_runtime_path_text_for_storage, normalize_therock_family, runtime_is_windows,
-    runtime_os_name, runtime_path_for_windows_child, runtime_path_list_split,
-    runtime_python_executable_in_env, unix_time_millis, uv_command_env, uv_pip_install_base,
-    uv_venv_args, verify_rsa_pkcs1_sha256_signature,
+/// Property-based tests for version ordering and update-source selection.
+/// A child module so it can reach this module's private items, and the
+/// `pub(super)` comparators in `version`, directly.
+#[cfg(test)]
+#[path = "therock_version_proptests.rs"]
+mod version_proptests;
+
+mod consent;
+mod family;
+mod fetch;
+mod io;
+mod kept_torch;
+mod probe;
+mod process;
+mod python;
+mod resolve;
+mod source;
+#[cfg(test)]
+mod test_support;
+mod update;
+mod version;
+mod wheel_plan;
+
+use self::consent::{
+    SdkInstallApproval, active_default_runtime_relation, confirm_overwrite_existing_sdk,
+    fresh_install_line, refuse_non_interactive_message, sdk_install_approval,
+};
+pub(crate) use self::consent::{
+    SdkInstallApprovalSource, SdkInstallConsent, preapproved_install_line,
+};
+use self::family::{family_override_or_recovered_arch, resolve_family};
+pub(crate) use self::fetch::truthy_env;
+use self::fetch::{download_file, preflight_tarball_space};
+use self::probe::probe_rocm_sdk_runtime_for_target;
+pub(crate) use self::probe::{
+    RuntimeDeviceProbe, TorchAlignmentProbe, install_pinned_package, probe_rocm_sdk_runtime,
+    probe_runtime_devices, probe_torch_alignment, requirement_pinned_version, split_local_version,
+};
+use self::process::{extract_tarball_and_discard_archive, progress_line, run_uv_progress_command};
+pub(crate) use self::python::NEXT_MANAGED_PYTHON_VERSION;
+use self::python::{
+    ensure_marked_uv_venv, managed_python_version, python_for_install, python_requirement,
+    python_requirement_for_version,
+};
+use self::resolve::{
+    AggregateDeviceTarget, PipRuntimePlan, canonical_auto_select_needs_next_python,
+    preview_pip_runtime, resolve_pip_runtime, resolve_tarball_artifact, unverified_torchaudio_note,
+    wheel_runtime_composition,
+};
+pub(crate) use self::source::RuntimeVersionSelector;
+#[cfg(test)]
+use self::source::resolve_source;
+use self::source::{
+    SourceLayout, THEROCK_NEXT_NIGHTLY_FIRST_BUILD_DATE, TheRockChannel, gate_install_layout,
+    layout_serving, requested_source_layout,
+};
+pub(crate) use self::update::{
+    RuntimeUpdatePlan, maybe_refresh_startup_update_check, recorded_python_version,
+    render_update_json, render_update_report, runtime_update_check, runtime_update_plan,
+};
+pub(crate) use self::version::runtime_version_display;
+use self::version::{
+    parse_host_version, parse_version_for_ordering, runtime_version_build_date, version_relation,
+};
+use self::wheel_plan::{
+    PlanStack, ResolvedStack, UNRESOLVED_PROGRESS, UnresolvedPreview, WheelPlan,
+    unresolved_wheel_preview, write_dry_run_tail, write_wheel_plan,
 };
 #[cfg(test)]
-use rocm_core::{
-    generate_rsa_signing_keypair, managed_uv_cache_dir, sign_rsa_pkcs1_sha256_signature,
+pub(crate) use crate::runtime_registry::RocmSdkLibraryProbe;
+#[cfg(test)]
+use crate::runtime_registry::runtime_registry_dir;
+pub(crate) use crate::runtime_registry::{
+    InstalledRuntimeManifest, RocmSdkPythonProbe, WheelRuntimeComposition, load_runtime_manifests,
+    validate_rocm_sdk_runtime_probe,
 };
-use serde::{Deserialize, Serialize};
+use crate::runtime_registry::{
+    ManifestOverwrite, runtime_manifest_path, wheel_composition_includes_devel,
+    write_runtime_manifest,
+};
+#[cfg(test)]
+use crate::shell_quote::shell_quote;
+use anyhow::{Context, Result, bail};
+use rocm_core::crypto::hex_lower;
+use rocm_core::{
+    AppPaths, detect_host_gpu_diagnostics, detect_legacy_rocm_summary, ensure_uv_binary,
+    interactive_terminal, runtime_is_windows, runtime_python_executable_in_env, unix_time_millis,
+    uv_pip_install_base,
+};
+#[cfg(test)]
+use rocm_core::{disk_space, managed_uv_cache_dir, normalize_therock_family};
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::Duration;
 
-const THEROCK_NIGHTLY_PIP_INDEX_BASE: &str = "https://rocm.nightlies.amd.com/v2";
-const THEROCK_RELEASE_PIP_INDEX_BASE: &str = "https://repo.amd.com/rocm/whl";
-const THEROCK_RELEASE_PIP_MULTI_ARCH_INDEX_BASE: &str = "https://repo.amd.com/rocm/whl-multi-arch";
-const THEROCK_RELEASE_TARBALL_BASE: &str = "https://repo.amd.com/rocm/tarball/";
-const THEROCK_NIGHTLY_TARBALL_BASE: &str = "https://rocm.nightlies.amd.com/tarball/";
-const DEFAULT_MANAGED_PYTHON_VERSION: &str = "3.12";
-const STARTUP_UPDATE_CHECK_INTERVAL_MS: u128 = 12 * 60 * 60 * 1_000;
-const STARTUP_UPDATE_CHECK_TIMEOUT_SECS: u64 = 2;
-/// Timeout for the best-effort HEAD probe that sizes a download before starting it.
-const THEROCK_HEAD_PROBE_TIMEOUT_SECS: u64 = 10;
-/// Whole-transfer budget for an artifact download. A single-digit-gigabyte SDK
-/// tarball on a slow link needs well past the ten minutes the metadata fetches
-/// use; a retry that resumes cannot help if the attempt itself is cut short.
-const THEROCK_DOWNLOAD_TIMEOUT: Duration = Duration::from_hours(1);
-/// Largest `Content-Length` accepted as a real SDK tarball size.
+fn render_canonical_provenance(
+    output: &mut String,
+    channel: TheRockChannel,
+    source_url: &str,
+    layout_generation: &str,
+    version: &str,
+) {
+    let build_date = runtime_version_build_date(version)
+        .unwrap_or_else(|| "not encoded in stable version".to_owned());
+    let _ = writeln!(output, "  channel: {}", channel.as_str());
+    let _ = writeln!(output, "  canonical_source: {source_url}");
+    let _ = writeln!(output, "  selected_rocm_version: {version}");
+    let _ = writeln!(output, "  build_date: {build_date}");
+    let _ = writeln!(output, "  source_layout_generation: {layout_generation}");
+}
+
+/// Outcome of an `install sdk` request.
 ///
-/// SDK tarballs are single-digit gigabytes; anything past this is a
-/// misconfigured proxy or a hostile header rather than a real artifact, and
-/// must not be allowed to refuse an install on its own authority.
-const THEROCK_MAX_PLAUSIBLE_TARBALL_BYTES: u64 = 256 * 1024 * 1024 * 1024;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TheRockChannel {
-    Release,
-    Nightly,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) enum RuntimeVersionSelector {
-    Version(String),
-    BuildDate(String),
-}
-
-impl RuntimeVersionSelector {
-    pub(crate) fn version(value: impl Into<String>) -> Result<Self> {
-        let value = value.into();
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            bail!("TheRock version cannot be empty");
-        }
-        if trimmed
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-        {
-            bail!("TheRock version must be a single version string");
-        }
-        Ok(Self::Version(trimmed.to_owned()))
-    }
-
-    pub(crate) fn build_date(value: impl AsRef<str>) -> Result<Self> {
-        Ok(Self::BuildDate(normalize_requested_build_date(
-            value.as_ref(),
-        )?))
-    }
-
-    fn describe(&self) -> String {
-        match self {
-            Self::Version(version) => format!("version {version}"),
-            Self::BuildDate(date) => format!("build date {date}"),
-        }
-    }
-
-    fn matches_version(&self, version: &str) -> bool {
-        match self {
-            Self::Version(requested) => version == requested,
-            Self::BuildDate(date) => runtime_version_build_date(version).as_deref() == Some(date),
-        }
-    }
-}
-
-impl TheRockChannel {
-    fn parse(value: &str) -> Result<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "release" => Ok(Self::Release),
-            "nightly" => Ok(Self::Nightly),
-            other => bail!("unsupported TheRock channel: {other}"),
-        }
-    }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Release => "release",
-            Self::Nightly => "nightly",
-        }
-    }
-
-    const fn tarball_base_url(self) -> &'static str {
-        match self {
-            Self::Release => THEROCK_RELEASE_TARBALL_BASE,
-            Self::Nightly => THEROCK_NIGHTLY_TARBALL_BASE,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct FamilyResolution {
-    family: String,
-    source: String,
-}
-
-#[derive(Debug, Clone)]
-struct PipRuntimeResolution {
-    family: String,
-    family_source: String,
-    index_url: String,
-    latest_version: String,
-    package_versions: TheRockPipPackageVersions,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct TheRockPipPackageVersions {
-    rocm: String,
-    torch: String,
-    torchvision: String,
-    torchaudio: String,
-    compatibility_key: String,
-}
-
-#[derive(Debug, Clone)]
-struct WheelCompatibility {
-    python_tag: String,
-    platform_tags: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct TarballArtifact {
-    family: String,
-    family_source: String,
-    file_name: String,
-    version: String,
-    url: String,
-}
-
-#[derive(Debug, Clone)]
-struct CachedHttpText {
-    text: String,
-}
-
-#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
-struct CachedHttpMetadata {
-    url: String,
-    #[serde(default)]
-    etag: Option<String>,
-    #[serde(default)]
-    last_modified: Option<String>,
-    #[serde(default)]
-    signature: Option<CachedHttpSignatureMetadata>,
-    fetched_at_unix_ms: u128,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-struct CachedHttpSignatureMetadata {
-    url: String,
-    verified_at_unix_ms: u128,
-    public_key_source: String,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-struct CachedHttpCacheEntry {
-    metadata: CachedHttpMetadata,
-    body: String,
-    #[serde(default)]
-    signature_bytes: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct MetadataSignaturePolicy {
-    required: bool,
-    public_key_path: Option<PathBuf>,
-    public_key_pem: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct PythonLauncher {
-    executable: PathBuf,
-    source: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ManagedPythonManifest {
-    executable: PathBuf,
-    version: String,
-    installed_at_unix_ms: u128,
-}
-
+/// `mutated` is `false` for dry-run plans and for installs the user declined at
+/// the confirmation prompt, so the caller can skip the post-install activation
+/// and success reporting that only make sense after a real install.
 #[derive(Debug)]
-struct HttpResponseBody {
-    status: u16,
-    headers: String,
-    body: Vec<u8>,
+pub(crate) struct SdkInstallResult {
+    pub output: String,
+    pub mutated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct StartupUpdateCheckRecord {
-    pub runtime_key: String,
-    pub runtime_id: String,
-    pub channel: String,
-    pub format: String,
-    pub family: String,
-    pub installed_version: String,
-    #[serde(default)]
-    pub latest_version: Option<String>,
-    pub status: String,
-    #[serde(default)]
-    pub message: Option<String>,
-    pub checked_at_unix_ms: u128,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeUpdatePlan {
-    pub latest_version: String,
-    pub latest_source: String,
-    pub format: String,
-    pub status: String,
-    pub update_available: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct InstalledRuntimeManifest {
-    pub runtime_key: String,
-    pub runtime_id: String,
-    pub channel: String,
-    pub format: String,
-    pub family: String,
-    pub family_source: String,
-    pub version: String,
-    pub install_root: PathBuf,
-    pub selected_artifact_url: String,
-    #[serde(default)]
-    pub index_url: Option<String>,
-    #[serde(default)]
-    pub tarball_file_name: Option<String>,
-    #[serde(default)]
-    pub python_launcher: Option<String>,
-    #[serde(default)]
-    pub python_executable: Option<String>,
-    #[serde(default)]
-    pub pip_cache_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub rocm_sdk: Option<RocmSdkPythonProbe>,
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default)]
-    pub imported_from: Option<PathBuf>,
-    pub installed_at_unix_ms: u128,
-}
-
-impl InstalledRuntimeManifest {
-    fn normalize_host_paths(mut self) -> Self {
-        self.install_root = normalize_manifest_path(self.install_root);
-        self.python_launcher = self
-            .python_launcher
-            .map(|value| normalize_runtime_path_text_for_host(&value));
-        self.python_executable = self
-            .python_executable
-            .map(|value| normalize_runtime_path_text_for_host(&value));
-        self.pip_cache_dir = self.pip_cache_dir.map(normalize_manifest_path);
-        self.imported_from = self.imported_from.map(normalize_manifest_path);
-        if let Some(probe) = self.rocm_sdk.as_mut() {
-            probe.normalize_host_paths();
-        }
-        self
-    }
-
-    pub(crate) fn normalize_storage_paths(mut self) -> Self {
-        self.install_root = normalize_storage_manifest_path(&self.install_root);
-        self.python_launcher = self
-            .python_launcher
-            .map(|value| normalize_runtime_path_text_for_storage(&value));
-        self.python_executable = self
-            .python_executable
-            .map(|value| normalize_runtime_path_text_for_storage(&value));
-        self.pip_cache_dir = self
-            .pip_cache_dir
-            .as_deref()
-            .map(normalize_storage_manifest_path);
-        self.imported_from = self
-            .imported_from
-            .as_deref()
-            .map(normalize_storage_manifest_path);
-        if let Some(probe) = self.rocm_sdk.as_mut() {
-            probe.normalize_storage_paths();
-        }
-        self
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct RocmSdkPythonProbe {
-    #[serde(default)]
-    pub import_ok: bool,
-    #[serde(default)]
-    pub rocm_sdk_version: Option<String>,
-    #[serde(default)]
-    pub site_packages: Option<PathBuf>,
-    #[serde(default)]
-    pub root_path: Option<PathBuf>,
-    #[serde(default)]
-    pub bin_path: Option<PathBuf>,
-    #[serde(default)]
-    pub cmake_path: Option<PathBuf>,
-    #[serde(default)]
-    pub runtime_roots: Vec<PathBuf>,
-    #[serde(default)]
-    pub bin_paths: Vec<PathBuf>,
-    #[serde(default)]
-    pub library_paths: Vec<PathBuf>,
-    #[serde(default)]
-    pub default_target_family: Option<String>,
-    #[serde(default)]
-    pub available_target_families: Vec<String>,
-    #[serde(default)]
-    pub resolved_target_family: Option<String>,
-    #[serde(default)]
-    pub packages: Vec<RocmSdkPackageProbe>,
-    #[serde(default)]
-    pub library_shortnames: Vec<String>,
-    #[serde(default)]
-    pub resolved_libraries: Vec<RocmSdkLibraryProbe>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-impl RocmSdkPythonProbe {
-    fn normalize_host_paths(&mut self) {
-        self.site_packages = self.site_packages.take().map(normalize_manifest_path);
-        self.root_path = self.root_path.take().map(normalize_manifest_path);
-        self.bin_path = self.bin_path.take().map(normalize_manifest_path);
-        self.cmake_path = self.cmake_path.take().map(normalize_manifest_path);
-        self.runtime_roots = std::mem::take(&mut self.runtime_roots)
-            .into_iter()
-            .map(normalize_manifest_path)
-            .collect();
-        self.bin_paths = std::mem::take(&mut self.bin_paths)
-            .into_iter()
-            .map(normalize_manifest_path)
-            .collect();
-        self.library_paths = std::mem::take(&mut self.library_paths)
-            .into_iter()
-            .map(normalize_manifest_path)
-            .collect();
-        for library in &mut self.resolved_libraries {
-            library.paths = std::mem::take(&mut library.paths)
-                .into_iter()
-                .map(normalize_manifest_path)
-                .collect();
+impl SdkInstallResult {
+    const fn plan(output: String) -> Self {
+        Self {
+            output,
+            mutated: false,
         }
     }
 
-    fn normalize_storage_paths(&mut self) {
-        self.site_packages = self
-            .site_packages
-            .as_deref()
-            .map(normalize_storage_manifest_path);
-        self.root_path = self
-            .root_path
-            .as_deref()
-            .map(normalize_storage_manifest_path);
-        self.bin_path = self
-            .bin_path
-            .as_deref()
-            .map(normalize_storage_manifest_path);
-        self.cmake_path = self
-            .cmake_path
-            .as_deref()
-            .map(normalize_storage_manifest_path);
-        self.runtime_roots = self
-            .runtime_roots
-            .iter()
-            .map(|path| normalize_storage_manifest_path(path))
-            .collect();
-        self.bin_paths = self
-            .bin_paths
-            .iter()
-            .map(|path| normalize_storage_manifest_path(path))
-            .collect();
-        self.library_paths = self
-            .library_paths
-            .iter()
-            .map(|path| normalize_storage_manifest_path(path))
-            .collect();
-        for library in &mut self.resolved_libraries {
-            library.paths = library
-                .paths
-                .iter()
-                .map(|path| normalize_storage_manifest_path(path))
-                .collect();
+    const fn installed(output: String) -> Self {
+        Self {
+            output,
+            mutated: true,
         }
     }
 }
 
-fn normalize_manifest_path(path: PathBuf) -> PathBuf {
-    normalize_runtime_path_for_host(&path)
+#[derive(Clone, Copy, Debug, Default)]
+struct InstallSourceOverride<'a> {
+    family: Option<&'a str>,
+    device_target: Option<&'a str>,
+    layout: Option<SourceLayout>,
+    /// `--python-version`: the interpreter a ROCm 10+ install runs on in place
+    /// of the layout's default.
+    python_version: Option<&'a str>,
 }
 
-fn normalize_storage_manifest_path(path: &Path) -> PathBuf {
-    normalize_runtime_path_for_storage(path)
+/// What to install, as resolved from the `rocm install sdk` arguments.
+///
+/// A struct rather than a parameter list: with `include_devel` added this is
+/// past the point where positional `bool`s at a call site say anything about
+/// what they mean.
+#[derive(Debug)]
+pub(crate) struct SdkInstallRequest<'a> {
+    pub channel: &'a str,
+    pub format: &'a str,
+    pub prefix: Option<PathBuf>,
+    pub version_selector: Option<RuntimeVersionSelector>,
+    pub family_override: Option<&'a str>,
+    /// `--python-version`: the Python a ROCm 10+ install runs on, when not the
+    /// default one. Only a wheel install has a Python to choose.
+    pub python_version: Option<&'a str>,
+    pub dry_run: bool,
+    /// Install the compiler and headers alongside the runtime libraries.
+    pub include_devel: bool,
+    /// The *source* of any up-front approval rather than a bare bool, because
+    /// the progress line names it: `--yes` and
+    /// `--approve-replacing-active-default` both clear this gate, but only the
+    /// former also approves a `sudo` system-package install, so collapsing them
+    /// would print "Approved by --yes" on every install ROCm CLI's own
+    /// terminal-less surfaces make.
+    pub consent: SdkInstallConsent,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct RocmSdkPackageProbe {
-    pub name: String,
-    pub version: String,
+impl Default for SdkInstallRequest<'_> {
+    fn default() -> Self {
+        Self {
+            channel: "",
+            format: "",
+            prefix: None,
+            version_selector: None,
+            family_override: None,
+            python_version: None,
+            dry_run: false,
+            include_devel: false,
+            // Withholding consent is the safe default: a caller that leaves it
+            // unset has granted nothing, so the gate prompts or refuses rather
+            // than silently displacing the active default runtime.
+            consent: SdkInstallConsent::Ask,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct RocmSdkLibraryProbe {
-    pub shortname: String,
-    pub paths: Vec<PathBuf>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct TarballIndexFile {
-    name: String,
-    mtime: f64,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
-struct ParsedVersion {
-    major: u32,
-    minor: u32,
-    patch: u32,
-    stage: VersionStage,
-    stage_number: u64,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
-enum VersionStage {
-    Alpha,
-    Rc,
-    Stable,
-}
-
+/// Install a TheRock SDK runtime.
 pub(crate) fn install_sdk(
     paths: &AppPaths,
-    channel: &str,
-    format: &str,
-    prefix: Option<PathBuf>,
-    version_selector: Option<RuntimeVersionSelector>,
-    family_override: Option<&str>,
-    dry_run: bool,
-) -> Result<String> {
+    request: SdkInstallRequest<'_>,
+) -> Result<SdkInstallResult> {
+    let SdkInstallRequest {
+        channel,
+        format,
+        prefix,
+        version_selector,
+        family_override,
+        python_version,
+        dry_run,
+        include_devel,
+        consent,
+    } = request;
     let channel = TheRockChannel::parse(channel)?;
+    if python_version.is_some() && format != "wheel" {
+        bail!("--python-version applies only to wheel installs; a tarball install uses no Python");
+    }
     ensure_install_format_supported(format)?;
     match format {
         "wheel" => install_wheel_runtime(
             paths,
             channel,
             prefix,
-            family_override,
+            InstallSourceOverride {
+                family: family_override,
+                python_version,
+                ..InstallSourceOverride::default()
+            },
             version_selector.as_ref(),
             dry_run,
+            include_devel,
+            consent,
         ),
         "tarball" => {
-            if version_selector.is_some() {
-                bail!("specific TheRock version selection is only supported for wheel installs")
+            // A tarball catalog lists whole archives, not a resolvable package
+            // graph, so there is nothing to pin a version against — except in
+            // the next layout's catalogs, whose archives are named by the
+            // version they carry. The canonical catalogs do not support a pin,
+            // so an earlier version is a wheel install.
+            if let Some(selector) = version_selector.as_ref()
+                && layout_serving(channel, Some(selector)) == SourceLayout::Canonical
+            {
+                bail!(
+                    "specific TheRock version selection for tarball installs is supported only for the newer package layout: a stable ROCm 10+ release (e.g. `--version 10.0.0`) or a nightly built on or after {THEROCK_NEXT_NIGHTLY_FIRST_BUILD_DATE}; for any earlier version, use `--format wheel`"
+                )
             }
-            install_tarball_runtime(paths, channel, prefix, family_override, dry_run)
+            install_tarball_runtime(
+                paths,
+                channel,
+                prefix,
+                family_override,
+                version_selector.as_ref(),
+                None,
+                dry_run,
+                consent,
+            )
+        }
+        other => bail!("unsupported install format: {other}"),
+    }
+}
+
+/// Apply an update using the exact family, device payload, and source layout
+/// resolved by its plan.
+///
+/// Consent is preapproved rather than asked for: the update targets the runtime
+/// the user selected (or the active default), so installing over it is the
+/// operation requested, and `rocm update` has no terminal contract — reaching a
+/// prompt here would only fail the command. `rocm update` does accept a `--yes`
+/// flag for consistency with other mutating commands, but it is inert and never
+/// reaches this function, so it grants nothing here.
+///
+/// `activate_after_install` mirrors `rocm update --apply --activate` so the
+/// approval line can state what will actually happen. Without it,
+/// `apply_runtime_update` installs beside the active default and leaves the
+/// default untouched, so the line must not claim an activation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn install_sdk_for_update(
+    paths: &AppPaths,
+    channel: &str,
+    format: &str,
+    family: &str,
+    device_target: Option<&str>,
+    source_layout_generation: Option<&str>,
+    include_devel: bool,
+    python_version: Option<&str>,
+    dry_run: bool,
+    activate_after_install: bool,
+) -> Result<SdkInstallResult> {
+    let channel = TheRockChannel::parse(channel)?;
+    ensure_install_format_supported(format)?;
+    let consent = SdkInstallConsent::Preapproved(SdkInstallApprovalSource::UpdateApply {
+        activates: activate_after_install,
+    });
+    let layout = Some(SourceLayout::from_generation(source_layout_generation)?);
+    match format {
+        "wheel" => install_wheel_runtime(
+            paths,
+            channel,
+            None,
+            InstallSourceOverride {
+                family: Some(family),
+                device_target,
+                layout,
+                python_version,
+            },
+            None,
+            dry_run,
+            include_devel,
+            consent,
+        ),
+        "tarball" => {
+            if python_version.is_some() {
+                bail!("a tarball install uses no Python, so it has no --python-version");
+            }
+            install_tarball_runtime(
+                paths,
+                channel,
+                None,
+                Some(family),
+                None,
+                layout,
+                dry_run,
+                consent,
+            )
         }
         other => bail!("unsupported install format: {other}"),
     }
@@ -502,420 +343,291 @@ fn ensure_install_format_supported_for_platform(format: &str, windows: bool) -> 
     Ok(())
 }
 
-pub(crate) fn render_update_report(paths: &AppPaths) -> Result<String> {
-    let manifests = load_runtime_manifests(paths)?;
-    let mut output = String::new();
-    let _ = writeln!(output, "update");
-    let _ = writeln!(
-        output,
-        "  policy: bounded startup check, cached metadata, prompt before mutating state."
-    );
-    if let Some(record) = load_startup_update_check(paths)? {
-        let _ = writeln!(
-            output,
-            "  startup_check: runtime={} status={} checked_at_unix_ms={}",
-            record.runtime_key, record.status, record.checked_at_unix_ms
-        );
-    }
-
-    if manifests.is_empty() {
-        let _ = writeln!(output, "  managed runtimes: none");
-        let _ = writeln!(
-            output,
-            "  next step: run `rocm install sdk --channel release --dry-run` to resolve a TheRock runtime"
-        );
-        return Ok(output);
-    }
-
-    for manifest in manifests {
-        let plan = match runtime_update_plan(paths, &manifest) {
-            Ok(plan) => Some(plan),
-            Err(error) => {
-                let _ = writeln!(
-                    output,
-                    "  runtime {} format={} status=error message={}",
-                    manifest.runtime_key, manifest.format, error
-                );
-                None
-            }
-        };
-
-        let Some(plan) = plan else {
-            continue;
-        };
-        let _ = writeln!(
-            output,
-            "  runtime {} format={} channel={} family={} installed={} latest={} status={}",
-            manifest.runtime_key,
-            plan.format,
-            manifest.channel,
-            manifest.family,
-            runtime_version_display(&manifest.version),
-            runtime_version_display(&plan.latest_version),
-            plan.status
-        );
-        let _ = writeln!(
-            output,
-            "    install_root: {}",
-            manifest.install_root.display()
-        );
-        let _ = writeln!(output, "    source: {}", plan.latest_source);
-        if plan.update_available {
-            let _ = writeln!(
-                output,
-                "    next step: run `rocm update --apply --runtime {}` to install the newer runtime side-by-side",
-                manifest.runtime_key
-            );
-            let _ = writeln!(
-                output,
-                "    activate: add `--activate` to make the newly installed runtime the default after install"
-            );
-        }
-    }
-
-    Ok(output)
-}
-
-pub(crate) fn runtime_update_plan(
-    paths: &AppPaths,
-    manifest: &InstalledRuntimeManifest,
-) -> Result<RuntimeUpdatePlan> {
-    let (latest_version, latest_source, format) =
-        resolve_latest_for_manifest(paths, manifest, None)?;
-    let status = match compare_version_strings(&manifest.version, &latest_version) {
-        Ordering::Less => "update_available",
-        Ordering::Equal => "up_to_date",
-        Ordering::Greater => "ahead_of_index",
-    };
-    Ok(RuntimeUpdatePlan {
-        latest_version,
-        latest_source,
-        format,
-        status: status.to_owned(),
-        update_available: status == "update_available",
-    })
-}
-
-fn resolve_latest_for_manifest(
-    paths: &AppPaths,
-    manifest: &InstalledRuntimeManifest,
-    download_timeout_secs: Option<u64>,
-) -> Result<(String, String, String)> {
-    let channel = TheRockChannel::parse(&manifest.channel)?;
-    match manifest.format.as_str() {
-        "wheel" => {
-            let manifest_python = manifest
-                .python_executable
-                .as_deref()
-                .map(PathBuf::from)
-                .filter(|path| path.is_file())
-                .map(|executable| PythonLauncher {
-                    executable,
-                    source: "manifest",
-                });
-            let python_executable = match manifest_python {
-                Some(python) => python,
-                None => resolve_python_launcher(paths)?,
-            };
-            let wheel_compatibility =
-                wheel_compatibility_for_python(&python_executable.executable)?;
-            let resolution = resolve_pip_runtime_with_timeout(
-                paths,
-                channel,
-                Some(manifest.family.as_str()),
-                &wheel_compatibility,
-                None,
-                download_timeout_secs,
-            )?;
-            Ok((
-                resolution.latest_version,
-                resolution.index_url,
-                "wheel".to_owned(),
-            ))
-        }
-        "tarball" => {
-            let artifact = resolve_tarball_artifact_with_timeout(
-                paths,
-                channel,
-                Some(manifest.family.as_str()),
-                download_timeout_secs,
-            )?;
-            Ok((artifact.version, artifact.url, "tarball".to_owned()))
-        }
-        other => bail!("unknown manifest format `{other}`"),
-    }
-}
-
-pub(crate) fn maybe_refresh_startup_update_check(
-    paths: &AppPaths,
-    active_runtime_key: Option<&str>,
-) -> Result<Option<StartupUpdateCheckRecord>> {
-    maybe_refresh_startup_update_check_at(paths, active_runtime_key, unix_time_millis())
-}
-
-fn maybe_refresh_startup_update_check_at(
-    paths: &AppPaths,
-    active_runtime_key: Option<&str>,
-    now_unix_ms: u128,
-) -> Result<Option<StartupUpdateCheckRecord>> {
-    if startup_update_check_disabled() {
-        return Ok(None);
-    }
-
-    let manifests = load_runtime_manifests(paths)?;
-    let Some(manifest) = select_startup_update_manifest(&manifests, active_runtime_key) else {
-        return Ok(None);
-    };
-
-    if let Some(previous) = load_startup_update_check(paths)?
-        && previous.runtime_key == manifest.runtime_key
-        && !startup_update_check_due(previous.checked_at_unix_ms, now_unix_ms)
-    {
-        return Ok(Some(previous));
-    }
-
-    let record = build_startup_update_check_record(
-        paths,
-        manifest,
-        now_unix_ms,
-        Some(STARTUP_UPDATE_CHECK_TIMEOUT_SECS),
-    );
-    save_startup_update_check(paths, &record)?;
-    Ok(Some(record))
-}
-
-fn startup_update_check_disabled() -> bool {
-    std::env::var_os("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK").is_some()
-}
-
-const fn startup_update_check_due(previous_unix_ms: u128, now_unix_ms: u128) -> bool {
-    now_unix_ms.saturating_sub(previous_unix_ms) >= STARTUP_UPDATE_CHECK_INTERVAL_MS
-}
-
-fn select_startup_update_manifest<'a>(
-    manifests: &'a [InstalledRuntimeManifest],
-    active_runtime_key: Option<&str>,
-) -> Option<&'a InstalledRuntimeManifest> {
-    active_runtime_key
-        .and_then(|key| {
-            manifests
-                .iter()
-                .find(|manifest| manifest.runtime_key == key)
-        })
-        .or_else(|| manifests.first())
-}
-
-fn build_startup_update_check_record(
-    paths: &AppPaths,
-    manifest: &InstalledRuntimeManifest,
-    now_unix_ms: u128,
-    download_timeout_secs: Option<u64>,
-) -> StartupUpdateCheckRecord {
-    match resolve_latest_for_manifest(paths, manifest, download_timeout_secs) {
-        Ok((latest_version, _latest_source, kind)) => {
-            let status = match compare_version_strings(&manifest.version, &latest_version) {
-                Ordering::Less => "update_available",
-                Ordering::Equal => "up_to_date",
-                Ordering::Greater => "ahead_of_index",
-            };
-            StartupUpdateCheckRecord {
-                runtime_key: manifest.runtime_key.clone(),
-                runtime_id: manifest.runtime_id.clone(),
-                channel: manifest.channel.clone(),
-                format: kind,
-                family: manifest.family.clone(),
-                installed_version: manifest.version.clone(),
-                latest_version: Some(latest_version),
-                status: status.to_owned(),
-                message: None,
-                checked_at_unix_ms: now_unix_ms,
-            }
-        }
-        Err(error) => StartupUpdateCheckRecord {
-            runtime_key: manifest.runtime_key.clone(),
-            runtime_id: manifest.runtime_id.clone(),
-            channel: manifest.channel.clone(),
-            format: manifest.format.clone(),
-            family: manifest.family.clone(),
-            installed_version: manifest.version.clone(),
-            latest_version: None,
-            status: "error".to_owned(),
-            message: Some(error.to_string()),
-            checked_at_unix_ms: now_unix_ms,
-        },
-    }
-}
-
-fn startup_update_check_path(paths: &AppPaths) -> PathBuf {
-    paths
-        .cache_dir
-        .join("therock")
-        .join("startup-update-check.json")
-}
-
-fn load_startup_update_check(paths: &AppPaths) -> Result<Option<StartupUpdateCheckRecord>> {
-    let path = startup_update_check_path(paths);
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let bytes = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    let record = serde_json::from_slice(&bytes)
-        .with_context(|| format!("failed to parse {}", path.display()))?;
-    Ok(Some(record))
-}
-
-fn save_startup_update_check(paths: &AppPaths, record: &StartupUpdateCheckRecord) -> Result<()> {
-    let path = startup_update_check_path(paths);
-    let parent = path
-        .parent()
-        .context("startup update check path has no parent directory")?;
-    fs::create_dir_all(parent)?;
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(record)
-            .context("failed to serialize startup update check record")?,
-    )
-    .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
-}
-
+#[allow(clippy::too_many_arguments)]
 fn install_wheel_runtime(
     paths: &AppPaths,
     channel: TheRockChannel,
     prefix: Option<PathBuf>,
-    family_override: Option<&str>,
+    source_override: InstallSourceOverride<'_>,
     version_selector: Option<&RuntimeVersionSelector>,
     dry_run: bool,
-) -> Result<String> {
-    progress_line(format!(
-        "Checking Python for the ROCm install; if needed, ROCm CLI will prepare Python {}.",
-        managed_python_version()
-    ));
-    let python_launcher = resolve_python_launcher(paths)?;
-    progress_line(match python_launcher.source {
-        "path" => format!(
-            "Using Python from PATH: {}.",
-            python_launcher.executable.display()
-        ),
-        "env" => format!(
-            "Using Python from ROCM_CLI_PYTHON: {}.",
-            python_launcher.executable.display()
-        ),
-        "managed" => format!(
-            "Using ROCm CLI's portable Python: {}.",
-            python_launcher.executable.display()
-        ),
-        _ => format!(
-            "Using Python from {}.",
-            python_launcher.executable.display()
-        ),
+    include_devel: bool,
+    consent: SdkInstallConsent,
+) -> Result<SdkInstallResult> {
+    let InstallSourceOverride {
+        family: family_override,
+        device_target: device_target_override,
+        layout: layout_override,
+        python_version: python_version_override,
+    } = source_override;
+    // `device_target_override` (an update apply's exact recorded arch) is only
+    // otherwise consulted after `resolve_pip_runtime` returns — too late for the
+    // channel/arch check below, which needs an exact arch before it can run at
+    // all. Recover it into the family override up front, same as `resolve_pip_runtime`
+    // does internally.
+    let recovered_family_override = family_override
+        .map(|family| family_override_or_recovered_arch(family, device_target_override));
+    // Fail fast on a request `resolve_pip_runtime` could only ever reject (wrong
+    // channel, or a grouped family with no exact arch) before paying for Python
+    // provisioning below, which can mean a real download for a layout this host
+    // or channel can never actually use.
+    gate_install_layout(
+        channel,
+        &resolve_family(paths, recovered_family_override.as_deref())?,
+        version_selector,
+        layout_override,
+    )?;
+    // The interpreter has to be picked before `resolve_pip_runtime`, which
+    // selects wheels using that interpreter's own tags. `requested_source_layout`
+    // only answers from the *request*: a plain auto-select, a stable ROCm 10+
+    // pin and a nightly built since the next layout began all route to `Next`
+    // and get `cp314` that way. A pin into the canonical layout can still
+    // resolve a ROCm 10+ build on that feed (the legacy nightlies carry ROCm 10
+    // alphas), so `canonical_auto_select_needs_next_python` peeks the feed's own
+    // `rocm` listing to catch that case.
+    let python_layout = match requested_source_layout(channel, layout_override, version_selector) {
+        SourceLayout::Next => SourceLayout::Next,
+        SourceLayout::Canonical => {
+            if canonical_auto_select_needs_next_python(paths, channel, version_selector)? {
+                SourceLayout::Next
+            } else {
+                SourceLayout::Canonical
+            }
+        }
+    };
+    let python_requirement = match python_version_override {
+        Some(version) => python_requirement_for_version(python_layout, version)?,
+        None => python_requirement(python_layout),
+    };
+    // A preview promises nothing here: whether a Python would be prepared, and
+    // which, is only known once the search below has run (a version override can
+    // make the answer a refusal), and is reported then.
+    progress_line(if dry_run {
+        "Checking Python for the ROCm install.".to_owned()
+    } else {
+        format!(
+            "Checking Python for the ROCm install; if needed, ROCm CLI will prepare Python {}.",
+            managed_python_version(python_requirement)
+        )
     });
-    let wheel_compatibility = wheel_compatibility_for_python(&python_launcher.executable)?;
+    // A preview must not prepare the Python it reports: resolving one can
+    // download a managed `uv` and Python and save the result in the
+    // configuration. It asks what a real install would do instead and prints
+    // that. A real install resolves, and so prepares, exactly as it always did.
+    // It also prints the line naming the interpreter, once the decision is made.
+    let python = python_for_install(paths, python_requirement, dry_run)?;
+    let wheel_compatibility = python.wheel_compatibility()?;
     progress_line(format!(
         "Checking TheRock {} packages for this AMD GPU...",
         channel.as_str()
     ));
-    let resolution = resolve_pip_runtime(
-        paths,
-        channel,
-        family_override,
-        &wheel_compatibility,
-        version_selector,
-    )?;
-    progress_line(format!(
-        "Found TheRock package family {} version {} with a matching PyTorch stack.",
-        resolution.family, resolution.latest_version
-    ));
-    let runtime_key = runtime_key(
-        channel,
-        "wheel",
+    // A preview must not fetch `uv` either: on the ROCm 10 layout resolving the
+    // package versions runs `uv pip compile`, and a real install gets the managed
+    // `uv` for that by downloading it. A preview uses a `uv` that is already there
+    // and otherwise stops with what it can know without one, which says so. A real
+    // install and an update resolve, and so fetch, exactly as they always did.
+    let resolution = if dry_run {
+        match preview_pip_runtime(
+            paths,
+            channel,
+            recovered_family_override.as_deref(),
+            &wheel_compatibility,
+            version_selector,
+            layout_override,
+            include_devel,
+        )? {
+            PipRuntimePlan::Resolved(resolution) => resolution,
+            PipRuntimePlan::NeedsUv(unresolved) => {
+                progress_line(UNRESOLVED_PROGRESS);
+                let host_version_newer = host_rocm_version_newer_than(&unresolved.rocm_version);
+                return Ok(SdkInstallResult::plan(unresolved_wheel_preview(
+                    &UnresolvedPreview {
+                        channel,
+                        version_selector,
+                        unresolved: &unresolved,
+                        device_target_override,
+                        prefix: prefix.as_deref(),
+                        host_version_newer: host_version_newer.as_deref(),
+                        python: &python,
+                        wheel_compatibility: &wheel_compatibility,
+                    },
+                )));
+            }
+        }
+    } else {
+        resolve_pip_runtime(
+            paths,
+            channel,
+            recovered_family_override.as_deref(),
+            &wheel_compatibility,
+            version_selector,
+            layout_override,
+            include_devel,
+        )?
+    };
+    let device_target = AggregateDeviceTarget::prefer_recorded(
+        &resolution.device_target,
+        device_target_override,
         &resolution.family,
-        Some(&resolution.latest_version),
+        &resolution.published_device_targets,
     );
-    let install_root = prefix.unwrap_or_else(|| managed_runtime_root(paths, "wheel", &runtime_key));
+    // The exact device payload, not the version alone, decides what this runtime
+    // can run, so it is what identifies the runtime. A preview on a host with no
+    // usable target still composes a key here — from the `<undetermined>` extras
+    // — which no real install can ever produce, and the refusal below stops it
+    // from reaching a manifest.
+    let wheel_composition = wheel_runtime_composition(&resolution, &device_target, include_devel);
+    progress_line(format!(
+        "Found canonical TheRock aggregate version {} with a matching PyTorch stack for target family {}.",
+        resolution.latest_version, resolution.family
+    ));
+    let runtime_key = wheel_runtime_key(channel, &resolution.latest_version, &wheel_composition);
+    let install_root = resolved_install_root(paths, "wheel", &runtime_key, prefix);
     let manifest_path = runtime_manifest_path(paths, &runtime_key);
 
+    // Probed once and reused by the progress line below: each call is a full
+    // filesystem scan for a legacy ROCm, and the summary block and the visible
+    // note report the same answer about the same resolved version.
+    let host_version_newer = host_rocm_version_newer_than(&resolution.latest_version);
+    let no_wheel_warning = no_wheel_warning_for(
+        resolution.newest_repo_version.as_deref(),
+        &resolution.latest_version,
+    );
+    // Under the alignment opt-out an environment that already holds torch keeps it:
+    // the install then asks `uv` for the ROCm packages alone. Decided here, from the
+    // environment the install will run in, so the preview and the install name the
+    // same requirements.
+    let planned_env_python = venv_python_path(&install_root);
+    let planned_kept = kept_torch::kept_torch_stack(rocm_core::torch_alignment_disabled(), || {
+        kept_torch::installed_torch_stack(&planned_env_python)
+    });
+    let plan = WheelPlan {
+        channel,
+        version_selector,
+        index_url: &resolution.index_url,
+        layout_generation: resolution.layout.generation(),
+        latest_version: &resolution.latest_version,
+        family: &resolution.family,
+        family_source: &resolution.family_source,
+        device_target: &device_target,
+        host_version_newer: host_version_newer.as_deref(),
+        python: &python,
+        wheel_compatibility: &wheel_compatibility,
+        version_resolution_specs: resolution.version_resolution_specs.as_deref(),
+        torchaudio_pin: resolution.torchaudio_pin.as_ref(),
+        no_wheel_warning: no_wheel_warning.as_deref(),
+        stack: PlanStack::Resolved(ResolvedStack {
+            compatibility_key: &resolution.package_versions.compatibility_key,
+            install_root: &install_root,
+            runtime_key: &runtime_key,
+            package_specs: &wheel_composition.package_specs,
+            // A real install decides again once the environment is prepared (it may
+            // be recreated and lose its torch), and writes the one `torch_kept:` line
+            // then; a preview cannot know, so it prints the plan's.
+            kept_torch: if dry_run { planned_kept.as_ref() } else { None },
+            manifest_path: &manifest_path,
+        }),
+    };
     let mut output = String::new();
-    let _ = writeln!(output, "sdk install");
-    let _ = writeln!(
-        output,
-        "  summary: rocm-cli will install the ROCm SDK and matching PyTorch packages for this Python and operating system"
-    );
-    let _ = writeln!(output, "  channel: {}", channel.as_str());
-    let _ = writeln!(output, "  format: wheel");
-    if let Some(selector) = version_selector {
-        let _ = writeln!(output, "  requested: {}", selector.describe());
-    }
-    let _ = writeln!(output, "  family: {}", resolution.family);
-    let _ = writeln!(output, "  family_source: {}", resolution.family_source);
-    let _ = writeln!(output, "  index_url: {}", resolution.index_url);
-    let _ = writeln!(
-        output,
-        "  latest_compatible_version: {}",
-        runtime_version_display(&resolution.latest_version)
-    );
-    let _ = writeln!(
-        output,
-        "  compatibility_key: {}",
-        runtime_version_display(&resolution.package_versions.compatibility_key)
-    );
-    let _ = writeln!(output, "  target: {}", install_root.display());
-    let _ = writeln!(output, "  runtime_key: {runtime_key}");
-    let _ = writeln!(
-        output,
-        "  python_launcher: {}",
-        python_launcher.executable.display()
-    );
-    let _ = writeln!(output, "  python_source: {}", python_launcher.source);
-    let _ = writeln!(
-        output,
-        "  python_wheel_tag: {}",
-        wheel_compatibility.python_tag
-    );
-    let _ = writeln!(
-        output,
-        "  platform_wheel_tags: {}",
-        wheel_compatibility.platform_tags.join(",")
-    );
-    let _ = writeln!(
-        output,
-        "  package_specs: {}",
-        therock_pip_package_specs(&resolution.package_versions).join(" ")
-    );
-    let _ = writeln!(
-        output,
-        "  package_policy: find the newest TheRock ROCm SDK version that has a matching PyTorch stack in the same index, then install pinned rocm[libraries,devel], torch, torchvision, and torchaudio versions in one uv transaction"
-    );
+    write_wheel_plan(&mut output, &plan);
     if dry_run {
-        let env_python = venv_python_path(&install_root);
-        let mut install_args = uv_pip_install_base(&env_python);
-        install_args.extend(["--index-url".to_owned(), resolution.index_url.clone()]);
-        if matches!(channel, TheRockChannel::Nightly) {
-            install_args.extend(["--prerelease".to_owned(), "allow".to_owned()]);
+        write_dry_run_tail(&mut output, &plan);
+        return Ok(SdkInstallResult::plan(output));
+    }
+
+    // Only a preview returns above with an interpreter it has not prepared.
+    let python_launcher = python.into_launcher()?;
+
+    // Requirement: surface the "newest version has no wheels" case as a warning
+    // on the real install path too, not only in the dry-run plan.
+    if let Some(warning) = no_wheel_warning.as_deref() {
+        progress_line(format!("Warning: {warning}"));
+    }
+    if let Some(note) = resolution
+        .torchaudio_pin
+        .as_ref()
+        .and_then(unverified_torchaudio_note)
+    {
+        progress_line(note);
+    }
+
+    // Explain, in the visible install log, why an older TheRock ROCm is chosen
+    // when this host reports a newer legacy ROCm (the ticket's 7.14 case). The
+    // same note is recorded in the summary block above; surfacing it here keeps
+    // it from being buried at the end of a long key/value dump.
+    if let Some(host_version) = host_version_newer.as_deref() {
+        progress_line(format!(
+            "Note: this host reports ROCm {host_version}, but ROCm {resolved} is the newest TheRock ROCm with a matching PyTorch stack for this repository; installing {resolved} (pass `--version <VERSION>` to override).",
+            resolved = runtime_version_display(&resolution.latest_version)
+        ));
+    }
+
+    // Past the preview, the plan has to be installable. A runtime composed
+    // without its exact device payload loads and then faults on the first
+    // kernel, so an undetermined target is refused here rather than papered
+    // over with every published payload.
+    //
+    // Checked *before* the consent gate: an install that cannot work should say
+    // so, not first demand a consent flag for it. With the order reversed, a
+    // non-interactive host with an unresolvable target reports only "re-run with
+    // --approve-replacing-active-default", and supplying it just surfaces this
+    // error instead.
+    if let Some(reason) = device_target.reason() {
+        bail!(
+            "cannot compose a canonical TheRock {} runtime: {reason}.\n\
+             The aggregate `rocm` distribution ships no GPU backend unless an exact `device-<target>` extra requests one, so this install would produce a runtime that cannot run a kernel.\n\
+             Re-run `rocm install sdk` on the target host, or preview the plan with `--dry-run`.\n\n{}",
+            channel.as_str(),
+            detect_host_gpu_diagnostics()
+        );
+    }
+
+    // Installs with no active default runtime proceed with just an informational
+    // line. Only an install that would displace the current active default asks
+    // for confirmation, and it asks regardless of family or channel because
+    // activation is global. With no terminal to answer the prompt it refuses
+    // instead, naming `--approve-replacing-active-default` as the
+    // non-interactive approval — see `refuse_non_interactive_message` for why
+    // that flag and not `--yes`.
+    let existing = active_default_runtime_relation(
+        paths,
+        channel,
+        &resolution.family,
+        &resolution.latest_version,
+    )?;
+    match sdk_install_approval(existing.is_some(), consent, interactive_terminal()) {
+        SdkInstallApproval::ProceedFresh => {
+            progress_line(fresh_install_line(
+                &runtime_version_display(&resolution.latest_version),
+                &resolution.family,
+            ));
         }
-        install_args.extend(therock_pip_package_specs(&resolution.package_versions));
-        let venv_args = uv_venv_args(&python_launcher.executable, &install_root);
-        let venv_args_display = venv_args
-            .iter()
-            .map(|arg| quote_display_arg(arg))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let install_args_display = install_args
-            .iter()
-            .map(|arg| quote_display_arg(arg))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let _ = writeln!(output, "  mode: dry-run");
-        let _ = writeln!(
-            output,
-            "  command: uv {venv_args_display} && uv {install_args_display}"
-        );
-        let _ = writeln!(
-            output,
-            "  activation: use the managed venv Python; TheRock libraries are resolved from that venv by rocm_sdk.initialize_process"
-        );
-        let _ = writeln!(output, "  manifest: {}", manifest_path.display());
-        return Ok(output);
+        SdkInstallApproval::ProceedApproved(source) => {
+            progress_line(preapproved_install_line(
+                source,
+                existing.as_deref().unwrap_or_default(),
+                &runtime_version_display(&resolution.latest_version),
+            ));
+        }
+        SdkInstallApproval::PromptOverwrite => {
+            if !confirm_overwrite_existing_sdk(
+                channel,
+                &resolution.family,
+                &resolution.latest_version,
+                existing.as_deref().unwrap_or_default(),
+            )? {
+                let _ = writeln!(
+                    output,
+                    "  status: cancelled by user; the existing ROCm SDK was left unchanged"
+                );
+                return Ok(SdkInstallResult::plan(output));
+            }
+        }
+        SdkInstallApproval::RefuseNonInteractive => {
+            bail!(refuse_non_interactive_message(
+                existing.as_deref().unwrap_or_default()
+            ));
+        }
     }
 
     let uv = ensure_uv_binary(paths)?;
@@ -928,12 +640,29 @@ fn install_wheel_runtime(
         "Creating Python environment at {}.",
         install_root.display()
     ));
-    ensure_uv_venv(paths, &uv, &python_launcher.executable, &install_root)?;
+    ensure_marked_uv_venv(paths, &uv, &python_launcher.executable, &install_root)?;
     let env_python = venv_python_path(&install_root);
+    // `ensure_uv_venv` recreates an environment built for another interpreter, and
+    // the recreated one holds no torch. Asked again, so that case installs the
+    // full stack instead of leaving the runtime without torch.
+    let kept = planned_kept.clone().filter(|_| {
+        kept_torch::kept_torch_stack(true, || kept_torch::installed_torch_stack(&env_python))
+            .is_some()
+    });
+    if let Some(kept) = &kept {
+        progress_line(format!(
+            "ROCM_CLI_DISABLE_TORCH_ALIGNMENT is set: keeping the torch this runtime already holds ({}).",
+            kept.describe()
+        ));
+    }
+    if let Some(line) = kept_torch::install_line(planned_kept.as_ref(), kept.as_ref()) {
+        let _ = writeln!(output, "{line}");
+    }
+    let install_specs = kept_torch::install_specs(&wheel_composition.package_specs, kept.as_ref());
 
     progress_line(format!(
         "Installing {} from {}",
-        therock_pip_package_specs(&resolution.package_versions).join(" "),
+        install_specs.join(" "),
         resolution.index_url
     ));
     let mut install_args = uv_pip_install_base(&env_python);
@@ -941,7 +670,7 @@ fn install_wheel_runtime(
     if matches!(channel, TheRockChannel::Nightly) {
         install_args.extend(["--prerelease".to_owned(), "allow".to_owned()]);
     }
-    install_args.extend(therock_pip_package_specs(&resolution.package_versions));
+    install_args.extend(install_specs.iter().cloned());
     run_uv_progress_command(
         paths,
         &uv,
@@ -950,13 +679,22 @@ fn install_wheel_runtime(
             .map(String::as_str)
             .collect::<Vec<_>>()
             .as_slice(),
-        "install TheRock devel SDK, torch stack, and resolved dependencies",
+        // Read back out of the specs `uv` is being handed on this very call
+        // rather than off `include_devel` a second time, so the line a user
+        // watches cannot name a toolchain the install is not requesting.
+        if wheel_composition_includes_devel(Some(&wheel_composition)).unwrap_or(include_devel) {
+            "install TheRock SDK with the compiler toolchain, torch stack, and resolved dependencies"
+        } else {
+            "install TheRock SDK, torch stack, and resolved dependencies"
+        },
     )?;
 
     progress_line("Checking the installed ROCm SDK...");
-    let rocm_sdk_probe = probe_rocm_sdk_runtime(&env_python)
-        .context("TheRock packages did not expose a usable rocm_sdk runtime")?;
+    let rocm_sdk_probe =
+        probe_rocm_sdk_runtime_for_target(&env_python, Some(device_target.as_str()))
+            .context("TheRock packages did not expose a usable rocm_sdk runtime")?;
     validate_rocm_sdk_runtime_probe(&rocm_sdk_probe)?;
+    report_runtime_librocdxg_link(&mut output, &rocm_sdk_probe);
     let installed_version = rocm_sdk_probe
         .rocm_sdk_version
         .clone()
@@ -971,17 +709,21 @@ fn install_wheel_runtime(
         version: installed_version.clone(),
         install_root: install_root.clone(),
         selected_artifact_url: resolution.index_url.clone(),
+        source_layout_generation: Some(resolution.layout.generation().to_owned()),
         index_url: Some(resolution.index_url.clone()),
         tarball_file_name: None,
         python_launcher: Some(python_launcher.executable.display().to_string()),
         python_executable: Some(env_python.display().to_string()),
         pip_cache_dir: None,
         rocm_sdk: Some(rocm_sdk_probe.clone()),
+        sdk_torch: Some(resolution.package_versions.torch.clone()),
+        wheel_composition: Some(wheel_composition),
         read_only: false,
         imported_from: None,
+        devel: include_devel,
         installed_at_unix_ms: unix_time_millis(),
     };
-    save_runtime_manifest(paths, &manifest)?;
+    write_runtime_manifest(paths, &manifest, ManifestOverwrite::Replace)?;
 
     let _ = writeln!(
         output,
@@ -1009,52 +751,176 @@ fn install_wheel_runtime(
         let _ = writeln!(output, "  rocm_sdk_target_family: {target_family}");
     }
     let _ = writeln!(output, "  manifest: {}", manifest_path.display());
-    Ok(output)
+    Ok(SdkInstallResult::installed(output))
 }
 
-fn therock_pip_package_specs(package_versions: &TheRockPipPackageVersions) -> Vec<String> {
-    vec![
-        format!("rocm[libraries,devel]=={}", package_versions.rocm),
-        format!("torch=={}", package_versions.torch),
-        format!("torchvision=={}", package_versions.torchvision),
-        format!("torchaudio=={}", package_versions.torchaudio),
-    ]
+/// On WSL the runtime's HSA runtime opens `librocdxg.so`, which the wheel does
+/// not ship, so it would load the host's copy instead of the one beside it. Link
+/// the runtime's own copy into the library directories the probe recorded and
+/// write one report line per copy. The WSL gate is read inside
+/// `link_installed_runtime_copies`, so the install cannot pass a wrong answer.
+fn report_runtime_librocdxg_link(output: &mut String, probe: &RocmSdkPythonProbe) {
+    write_librocdxg_report(
+        output,
+        rocm_core::runtime_rocdxg::link_installed_runtime_copies(&librocdxg_dirs(probe)),
+    );
 }
 
-fn quote_display_arg(value: &str) -> String {
-    if value.is_empty()
-        || value
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '[' | ']' | '(' | ')' | '&' | ';' | '|'))
-    {
-        format!("\"{}\"", value.replace('"', "\\\""))
-    } else {
-        value.to_owned()
+/// [`report_runtime_librocdxg_link`] with the WSL gate supplied, so the unit tests
+/// run the WSL branch on every Unix host. Shares the directory choice and the report
+/// writing with the install's own path.
+#[cfg(all(test, unix))]
+fn report_runtime_librocdxg_link_when(
+    output: &mut String,
+    is_wsl: bool,
+    probe: &RocmSdkPythonProbe,
+) {
+    write_librocdxg_report(
+        output,
+        rocm_core::runtime_rocdxg::link_installed_runtime_copies_when(
+            is_wsl,
+            &librocdxg_dirs(probe),
+        ),
+    );
+}
+
+/// The directories whose `librocdxg.so.1` is linked: the ones the probe recorded.
+/// `rocm examine` scans a list computed separately from the registry record
+/// (`managed_runtime_library_dirs`) that includes these; a test in `rocm-core`
+/// pins that.
+fn librocdxg_dirs(probe: &RocmSdkPythonProbe) -> Vec<PathBuf> {
+    probe.library_paths.clone()
+}
+
+fn write_librocdxg_report(output: &mut String, lines: Vec<String>) {
+    for line in lines {
+        let _ = writeln!(output, "  {line}");
     }
 }
 
+/// The host's legacy/system ROCm version when it is strictly newer than the
+/// version rocm-cli is about to install, otherwise `None`. Used to explain why a
+/// seemingly older wheel version is selected over the host's ROCm.
+fn host_rocm_version_newer_than(resolved_version: &str) -> Option<String> {
+    host_version_newer_than(detect_legacy_rocm_summary().version, resolved_version)
+}
+
+/// Pure core of [`host_rocm_version_newer_than`]: given the host's detected ROCm
+/// version (if any) and the version about to be installed, return the host
+/// version only when it is strictly newer. Split out from the filesystem probe so
+/// the newer-than decision is unit-testable without a real legacy ROCm on disk.
+fn host_version_newer_than(host_version: Option<String>, resolved_version: &str) -> Option<String> {
+    let host_version = host_version?;
+    // Only claim the host is newer when BOTH versions parse and the host is
+    // strictly greater. Only a string that fails to parse is "can't tell", and
+    // "can't tell" is never "newer". Falling back to a lexicographic compare
+    // here wrongly ranks e.g. `7.2.4-98` above `7.13.0` (because '2' > '1' at
+    // the third char), inventing a host-newer note that misleads the user.
+    //
+    // Each side is read with the parser for where it came from.
+    // `parse_host_version` additionally drops the packaging build number a
+    // legacy ROCm reports (`7.2.4-98` -> 7.2.4); a two-component report
+    // (`7.4` -> 7.4.0) and a `-rc1` pre-release are read the same way by both.
+    // `resolved_version` is not a host string: it is the version resolved from
+    // the index or the tarball catalogue, so it is read exactly as the
+    // comparator that picked it reads it.
+    let host_parsed = parse_host_version(&host_version)?;
+    let resolved_parsed = parse_version_for_ordering(resolved_version)?;
+    (host_parsed > resolved_parsed).then_some(host_version)
+}
+
+/// The wheel-path `version_note` body explaining why a host-newer legacy ROCm is
+/// passed over for the newest TheRock version that still has a matching PyTorch
+/// stack. Pure so the exact user-facing wording is unit-testable.
+fn wheel_host_version_note(host_version: &str, resolved_display: &str) -> String {
+    format!(
+        "this host reports ROCm {host_version}, but {resolved_display} is the newest TheRock ROCm with a matching PyTorch stack, so it is selected; pass `--version <VERSION>` to override"
+    )
+}
+
+/// The tarball-path `version_note` body explaining why a host-newer legacy ROCm is
+/// passed over for the newest TheRock tarball for this GPU family.
+fn tarball_host_version_note(host_version: &str, resolved_display: &str) -> String {
+    format!(
+        "this host reports ROCm {host_version}, but {resolved_display} is the newest TheRock ROCm tarball for this GPU family, so it is selected"
+    )
+}
+
+/// The `warning` body surfaced when the repository's newest version has no
+/// installable PyTorch wheels for this Python/platform, so an older one is used.
+fn no_wheel_warning_message(newest: &str, resolved_display: &str) -> String {
+    format!(
+        "ROCm {newest} is the newest version in this repository but has no installable PyTorch wheels for this Python and platform; installing ROCm {resolved_display} instead"
+    )
+}
+
+/// The `warning` surfaced when the repository's newest version has no installable
+/// PyTorch wheels, or `None` when there is no such gap: [`repo_version_without_wheels`]
+/// decides whether there is one and [`no_wheel_warning_message`] words it. One call
+/// for a plan that is resolved and one that is not, so they cannot disagree.
+fn no_wheel_warning_for(newest_repo: Option<&str>, resolved_version: &str) -> Option<String> {
+    repo_version_without_wheels(newest_repo, resolved_version)
+        .map(|newest| no_wheel_warning_message(&newest, &runtime_version_display(resolved_version)))
+}
+
+/// The repo's newest version when it is strictly newer than the version we are
+/// about to install — i.e. the newest release exists in the index but has no
+/// installable PyTorch wheels for this Python/platform, so an older one is used.
+/// Returns `None` when the newest version is the one being installed (or is
+/// unknown), so the caller only warns when there is a real gap.
+fn repo_version_without_wheels(
+    newest_repo: Option<&str>,
+    resolved_version: &str,
+) -> Option<String> {
+    let newest = newest_repo?;
+    // "Is there a genuinely newer version?", not "which string sorts higher?".
+    // Two spellings of one version would otherwise produce a warning naming the
+    // same version on both sides of "installing X instead", and a pair this
+    // tool cannot identify would produce one it cannot justify.
+    matches!(
+        version_relation(newest, resolved_version),
+        Some(Ordering::Greater)
+    )
+    .then(|| newest.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn install_tarball_runtime(
     paths: &AppPaths,
     channel: TheRockChannel,
     prefix: Option<PathBuf>,
     family_override: Option<&str>,
+    version_selector: Option<&RuntimeVersionSelector>,
+    layout_override: Option<SourceLayout>,
     dry_run: bool,
-) -> Result<String> {
-    let artifact = resolve_tarball_artifact(paths, channel, family_override)?;
+    consent: SdkInstallConsent,
+) -> Result<SdkInstallResult> {
+    let artifact = resolve_tarball_artifact(
+        paths,
+        channel,
+        family_override,
+        version_selector,
+        layout_override,
+    )?;
     let runtime_key = runtime_key(
         channel,
         "tarball",
         &artifact.family,
         Some(&artifact.version),
     );
-    let install_root =
-        prefix.unwrap_or_else(|| managed_runtime_root(paths, "tarball", &runtime_key));
+    let install_root = resolved_install_root(paths, "tarball", &runtime_key, prefix);
     let manifest_path = runtime_manifest_path(paths, &runtime_key);
     let cache_path = paths.cache_dir.join("therock").join(&artifact.file_name);
 
     let mut output = String::new();
     let _ = writeln!(output, "sdk install");
-    let _ = writeln!(output, "  channel: {}", channel.as_str());
+    render_canonical_provenance(
+        &mut output,
+        channel,
+        &artifact.catalog_url,
+        artifact.layout.generation(),
+        &artifact.version,
+    );
     let _ = writeln!(output, "  format: tarball");
     let _ = writeln!(output, "  family: {}", artifact.family);
     let _ = writeln!(output, "  family_source: {}", artifact.family_source);
@@ -1065,30 +931,95 @@ fn install_tarball_runtime(
         "  latest_version: {}",
         runtime_version_display(&artifact.version)
     );
+    // Probed once and reused by the progress line below; see the wheel path.
+    let host_version_newer = host_rocm_version_newer_than(&artifact.version);
+    if let Some(host_version) = host_version_newer.as_deref() {
+        let _ = writeln!(
+            output,
+            "  version_note: {}",
+            tarball_host_version_note(host_version, &runtime_version_display(&artifact.version))
+        );
+    }
     let _ = writeln!(output, "  target: {}", install_root.display());
     let _ = writeln!(output, "  cache_path: {}", cache_path.display());
     let _ = writeln!(output, "  runtime_key: {runtime_key}");
     if dry_run {
         let _ = writeln!(output, "  mode: dry-run");
         let _ = writeln!(output, "  manifest: {}", manifest_path.display());
-        return Ok(output);
+        return Ok(SdkInstallResult::plan(output));
     }
 
-    fs::create_dir_all(paths.cache_dir.join("therock"))?;
-    fs::create_dir_all(&install_root)?;
-    if has_nontrivial_directory_contents(&install_root)? {
-        bail!(
-            "tarball install target {} is not empty; choose a clean prefix or remove the old extraction first",
-            install_root.display()
-        );
+    // Mirror the wheel path: surface the host-newer ROCm explanation as a visible
+    // line so "why this version and not the host's newer ROCm" is in the install
+    // log rather than only in the trailing summary block.
+    if let Some(host_version) = host_version_newer.as_deref() {
+        progress_line(format!(
+            "Note: this host reports ROCm {host_version}, but ROCm {resolved} is the newest TheRock ROCm tarball for this GPU family; installing {resolved}.",
+            resolved = runtime_version_display(&artifact.version)
+        ));
     }
+
+    // Same gate as the wheel path: only an install that would displace the
+    // current active default runtime asks for confirmation, and it asks
+    // regardless of family or channel because activation is global.
+    let existing =
+        active_default_runtime_relation(paths, channel, &artifact.family, &artifact.version)?;
+    match sdk_install_approval(existing.is_some(), consent, interactive_terminal()) {
+        SdkInstallApproval::ProceedFresh => {
+            progress_line(fresh_install_line(
+                &runtime_version_display(&artifact.version),
+                &artifact.family,
+            ));
+        }
+        SdkInstallApproval::ProceedApproved(source) => {
+            progress_line(preapproved_install_line(
+                source,
+                existing.as_deref().unwrap_or_default(),
+                &runtime_version_display(&artifact.version),
+            ));
+        }
+        SdkInstallApproval::PromptOverwrite => {
+            if !confirm_overwrite_existing_sdk(
+                channel,
+                &artifact.family,
+                &artifact.version,
+                existing.as_deref().unwrap_or_default(),
+            )? {
+                let _ = writeln!(
+                    output,
+                    "  status: cancelled by user; the existing ROCm SDK was left unchanged"
+                );
+                return Ok(SdkInstallResult::plan(output));
+            }
+        }
+        SdkInstallApproval::RefuseNonInteractive => {
+            bail!(refuse_non_interactive_message(
+                existing.as_deref().unwrap_or_default()
+            ));
+        }
+    }
+
+    prepare_tarball_install_root(paths, &install_root)?;
 
     if let Some(warning) = preflight_tarball_space(&artifact.url, &cache_path, &install_root)? {
         let _ = writeln!(output, "  {warning}");
     }
 
-    download_file(&artifact.url, &cache_path)?;
-    extract_tarball_and_discard_archive(&cache_path, &install_root)?;
+    let download_label = format!("Downloading {}…", artifact.file_name);
+    let spinner = crate::cli_progress::AnimatedSpinner::start(download_label.clone());
+    let download_result = download_file(&artifact.url, &cache_path, &mut |bytes, total| {
+        spinner.set_progress(&download_label, bytes, total);
+    });
+    drop(spinner);
+    download_result?;
+
+    let extract_spinner =
+        crate::cli_progress::AnimatedSpinner::start(format!("Extracting {}…", artifact.file_name));
+    let extract_result = extract_tarball_and_discard_archive(&cache_path, &install_root);
+    drop(extract_spinner);
+    if let Some(cleanup_warning) = extract_result? {
+        progress_line(cleanup_warning);
+    }
 
     let manifest = InstalledRuntimeManifest {
         runtime_key: runtime_key.clone(),
@@ -1100,2346 +1031,63 @@ fn install_tarball_runtime(
         version: artifact.version.clone(),
         install_root: install_root.clone(),
         selected_artifact_url: artifact.url.clone(),
+        source_layout_generation: Some(artifact.layout.generation().to_owned()),
         index_url: None,
         tarball_file_name: Some(artifact.file_name.clone()),
         python_launcher: None,
         python_executable: None,
         pip_cache_dir: None,
         rocm_sdk: None,
+        sdk_torch: None,
+        wheel_composition: None,
         read_only: false,
         imported_from: None,
+        // Tarball artifacts ship the whole SDK; the extra is a wheel concept.
+        devel: true,
         installed_at_unix_ms: unix_time_millis(),
     };
-    save_runtime_manifest(paths, &manifest)?;
+    write_runtime_manifest(paths, &manifest, ManifestOverwrite::Replace)?;
 
     let _ = writeln!(output, "  extracted: {}", install_root.display());
     let _ = writeln!(output, "  manifest: {}", manifest_path.display());
-    Ok(output)
+    Ok(SdkInstallResult::installed(output))
 }
 
-fn resolve_pip_runtime(
-    paths: &AppPaths,
+/// Identify a wheel runtime by channel, version, AND the exact composition it
+/// was installed from.
+///
+/// Two installs of the same version that request different device payloads are
+/// different runtimes: one can run this host's kernels and the other cannot. A
+/// version-only key gave them the same name, so a corrected composition
+/// overwrote the old tree in place — the one thing side-by-side installs exist
+/// to avoid — and left no way to tell the two apart afterwards.
+///
+/// The fingerprint is a truncated SHA-256 over the generation and the specs,
+/// length-delimited so no regrouping of the same characters collides. Truncation
+/// is safe here: this names sibling directories, it does not authenticate them.
+fn wheel_runtime_key(
     channel: TheRockChannel,
-    family_override: Option<&str>,
-    wheel_compatibility: &WheelCompatibility,
-    version_selector: Option<&RuntimeVersionSelector>,
-) -> Result<PipRuntimeResolution> {
-    resolve_pip_runtime_with_timeout(
-        paths,
-        channel,
-        family_override,
-        wheel_compatibility,
-        version_selector,
-        None,
-    )
-}
-
-fn resolve_pip_runtime_with_timeout(
-    paths: &AppPaths,
-    channel: TheRockChannel,
-    family_override: Option<&str>,
-    wheel_compatibility: &WheelCompatibility,
-    version_selector: Option<&RuntimeVersionSelector>,
-    download_timeout_secs: Option<u64>,
-) -> Result<PipRuntimeResolution> {
-    let family_resolution = resolve_family(paths, family_override)?;
-    let index_urls = therock_index_urls(channel, &family_resolution.family);
-    let mut errors = Vec::new();
-    for index_url in index_urls {
-        match resolve_pip_runtime_from_index(
-            paths,
-            channel,
-            &family_resolution,
-            &index_url,
-            wheel_compatibility,
-            version_selector,
-            download_timeout_secs,
-        ) {
-            Ok(resolution) => return Ok(resolution),
-            Err(error) => errors.push(format!("{index_url}: {error}")),
-        }
-    }
-    bail!(
-        "failed to resolve TheRock {} wheel runtime from candidate indexes:\n  - {}\n\n{}",
-        channel.as_str(),
-        errors.join("\n  - "),
-        family_resolution_hint(
-            &family_resolution.source,
-            &family_resolution.family,
-            channel,
-            "wheel",
-        )
-    )
-}
-
-fn resolve_pip_runtime_from_index(
-    paths: &AppPaths,
-    channel: TheRockChannel,
-    family_resolution: &FamilyResolution,
-    index_url: &str,
-    wheel_compatibility: &WheelCompatibility,
-    version_selector: Option<&RuntimeVersionSelector>,
-    download_timeout_secs: Option<u64>,
-) -> Result<PipRuntimeResolution> {
-    let rocm_versions =
-        load_simple_index_versions(paths, index_url, "rocm", None, download_timeout_secs)?;
-    if matches!(channel, TheRockChannel::Release)
-        && version_selector.is_none()
-        && !rocm_versions
-            .iter()
-            .any(|version| is_stable_runtime_version(version))
-    {
-        bail!(
-            "release channel only installs stable TheRock wheel versions, but no stable `rocm` package versions were found in {index_url}; try `rocm install sdk --channel release --format tarball` for stable release artifacts, or use `--channel nightly --format wheel` for preview builds"
-        );
-    }
-    let torch_versions = load_simple_index_versions(
-        paths,
-        index_url,
-        "torch",
-        Some(wheel_compatibility),
-        download_timeout_secs,
-    )?;
-    let torchvision_versions = load_simple_index_versions(
-        paths,
-        index_url,
-        "torchvision",
-        Some(wheel_compatibility),
-        download_timeout_secs,
-    )?;
-    let torchaudio_versions = load_simple_index_versions(
-        paths,
-        index_url,
-        "torchaudio",
-        Some(wheel_compatibility),
-        download_timeout_secs,
-    )?;
-    let package_versions = select_matching_pip_package_versions(
-        channel,
-        &rocm_versions,
-        &torch_versions,
-        &torchvision_versions,
-        &torchaudio_versions,
-        version_selector,
-    )
-    .with_context(|| {
-        let requested = version_selector.map_or_else(|| "latest compatible version".to_owned(), RuntimeVersionSelector::describe);
-        format!(
-            "no mutually compatible TheRock rocm[libraries,devel], torch, torchvision, and torchaudio versions were found for {requested} in {index_url}"
-        )
-    })?;
-    let latest_version = package_versions.rocm.clone();
-    Ok(PipRuntimeResolution {
-        family: family_resolution.family.clone(),
-        family_source: family_resolution.source.clone(),
-        index_url: index_url.to_owned(),
-        latest_version,
-        package_versions,
-    })
-}
-
-fn resolve_tarball_artifact(
-    paths: &AppPaths,
-    channel: TheRockChannel,
-    family_override: Option<&str>,
-) -> Result<TarballArtifact> {
-    resolve_tarball_artifact_with_timeout(paths, channel, family_override, None)
-}
-
-fn resolve_tarball_artifact_with_timeout(
-    paths: &AppPaths,
-    channel: TheRockChannel,
-    family_override: Option<&str>,
-    download_timeout_secs: Option<u64>,
-) -> Result<TarballArtifact> {
-    let family_resolution = resolve_family(paths, family_override)?;
-    let html = download_text_cached(
-        paths,
-        &format!("tarball-index-{}", channel.as_str()),
-        channel.tarball_base_url(),
-        download_timeout_secs,
-    )?
-    .text;
-    let files = parse_tarball_index_html(&html)?;
-    let prefix = format!(
-        "therock-dist-{}-{}-",
-        platform_tarball_token(),
-        family_resolution.family
-    );
-    let mut candidates = files
-        .into_iter()
-        .filter_map(|file| {
-            let version = file
-                .name
-                .strip_prefix(&prefix)?
-                .strip_suffix(".tar.gz")?
-                .to_owned();
-            Some((file, version))
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| {
-        left.0
-            .mtime
-            .partial_cmp(&right.0.mtime)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| compare_version_strings(&left.1, &right.1))
-    });
-    let (file, version) = candidates.pop().with_context(|| {
-        format!(
-            "no matching TheRock tarball artifact was found for the resolved GPU family\n\n{}",
-            family_resolution_hint(
-                &family_resolution.source,
-                &family_resolution.family,
-                channel,
-                "tarball",
-            )
-        )
-    })?;
-    Ok(TarballArtifact {
-        family: family_resolution.family,
-        family_source: family_resolution.source,
-        url: format!(
-            "{}/{}",
-            channel.tarball_base_url().trim_end_matches('/'),
-            file.name
-        ),
-        file_name: file.name,
-        version,
-    })
-}
-
-fn resolve_family(paths: &AppPaths, family_override: Option<&str>) -> Result<FamilyResolution> {
-    if let Some(value) = family_override
-        && let Some(family) = normalize_therock_family(value)
-    {
-        return Ok(FamilyResolution {
-            family,
-            source: "manifest".to_owned(),
-        });
-    }
-
-    if let Some(value) = std::env::var("ROCM_CLI_THEROCK_FAMILY").ok()
-        && let Some(family) = normalize_therock_family(&value)
-    {
-        return Ok(FamilyResolution {
-            family,
-            source: "env".to_owned(),
-        });
-    }
-
-    if let Some(family) = detect_managed_therock_family(paths) {
-        return Ok(FamilyResolution {
-            family,
-            source: "managed-runtime".to_owned(),
-        });
-    }
-
-    if let Some(family) = detect_host_therock_family() {
-        return Ok(FamilyResolution {
-            family,
-            source: "host".to_owned(),
-        });
-    }
-
-    bail!(
-        "unable to resolve a supported TheRock GPU family for this host.\n\
-         Re-run with an explicit package family: `rocm install sdk --family <FAMILY>`.\n\
-         Recognized families: {}.\n\n{}",
-        known_therock_families().join(", "),
-        detect_host_gpu_diagnostics()
-    )
-}
-
-fn select_matching_pip_package_versions(
-    channel: TheRockChannel,
-    rocm_versions: &[String],
-    torch_versions: &[String],
-    torchvision_versions: &[String],
-    torchaudio_versions: &[String],
-    version_selector: Option<&RuntimeVersionSelector>,
-) -> Option<TheRockPipPackageVersions> {
-    let mut rocm_candidates = if version_selector.is_some() {
-        rocm_versions.to_vec()
-    } else {
-        channel_rocm_candidates(rocm_versions, channel)
-    };
-    if let Some(selector) = version_selector {
-        rocm_candidates.retain(|version| selector.matches_version(version));
-    }
-    rocm_candidates.sort_by(|left, right| compare_version_strings(left, right));
-
-    for rocm_version in rocm_candidates.into_iter().rev() {
-        let mut torch_candidates = package_versions_matching_rocm(torch_versions, &rocm_version);
-        torch_candidates.sort_by(|left, right| compare_version_strings(left, right));
-
-        for torch_version in torch_candidates.into_iter().rev() {
-            let Some(torch_base) = parse_package_base_version(&torch_version) else {
-                continue;
-            };
-            let torchaudio_version =
-                select_latest_stack_package(torchaudio_versions, &rocm_version, |base| {
-                    pytorch_audio_matches_torch(&torch_base, base)
-                });
-            let torchvision_version =
-                select_latest_stack_package(torchvision_versions, &rocm_version, |base| {
-                    pytorch_vision_matches_torch(&torch_base, base)
-                });
-            if let (Some(torchaudio), Some(torchvision)) = (torchaudio_version, torchvision_version)
-            {
-                return Some(TheRockPipPackageVersions {
-                    compatibility_key: rocm_version.clone(),
-                    rocm: rocm_version,
-                    torch: torch_version,
-                    torchvision,
-                    torchaudio,
-                });
-            }
-        }
-    }
-
-    None
-}
-
-fn channel_rocm_candidates(versions: &[String], channel: TheRockChannel) -> Vec<String> {
-    let mut all = versions.to_vec();
-    all.sort_by(|left, right| compare_version_strings(left, right));
-    if matches!(channel, TheRockChannel::Release) {
-        return all
-            .iter()
-            .filter(|version| is_stable_runtime_version(version))
-            .cloned()
-            .collect::<Vec<_>>();
-    }
-    all
-}
-
-fn is_stable_runtime_version(version: &str) -> bool {
-    parse_version(version).is_some_and(|parsed| parsed.stage == VersionStage::Stable)
-}
-
-fn select_latest_stack_package(
-    versions: &[String],
-    rocm_version: &str,
-    matches_stack: impl Fn(&ParsedVersion) -> bool,
-) -> Option<String> {
-    let mut candidates = package_versions_matching_rocm(versions, rocm_version)
-        .into_iter()
-        .filter(|version| {
-            parse_package_base_version(version).is_some_and(|base| matches_stack(&base))
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| compare_version_strings(left, right));
-    candidates.pop()
-}
-
-fn package_versions_matching_rocm(versions: &[String], rocm_version: &str) -> Vec<String> {
-    versions
-        .iter()
-        .filter(|version| package_rocm_suffix(version).as_deref() == Some(rocm_version))
-        .cloned()
-        .collect()
-}
-
-fn pytorch_audio_matches_torch(torch_base: &ParsedVersion, audio_base: &ParsedVersion) -> bool {
-    audio_base.major == torch_base.major
-        && audio_base.minor == torch_base.minor
-        && audio_base.stage == torch_base.stage
-}
-
-fn pytorch_vision_matches_torch(torch_base: &ParsedVersion, vision_base: &ParsedVersion) -> bool {
-    let Some(expected_minor) = torch_base.minor.checked_add(15) else {
-        return false;
-    };
-    vision_base.major == 0
-        && vision_base.minor == expected_minor
-        && vision_base.stage == torch_base.stage
-}
-
-fn parse_package_base_version(version: &str) -> Option<ParsedVersion> {
-    parse_version(version.split('+').next().unwrap_or(version))
-}
-
-fn package_rocm_suffix(version: &str) -> Option<String> {
-    let decoded = decode_simple_index_version(version);
-    let lower = decoded.to_ascii_lowercase();
-    let marker = "+rocm";
-    let start = lower.rfind(marker)? + marker.len();
-    decoded.get(start..).map(str::to_owned)
-}
-
-fn decode_simple_index_version(version: &str) -> String {
-    version.replace("%2B", "+").replace("%2b", "+")
-}
-
-pub(crate) fn runtime_version_display(version: &str) -> String {
-    if let Some(date) = runtime_version_build_date(version) {
-        format!("{version} (build {date})")
-    } else {
-        version.to_owned()
-    }
-}
-
-pub(crate) fn runtime_version_build_date(version: &str) -> Option<String> {
-    let bytes = version.as_bytes();
-    if bytes.len() < 8 {
-        return None;
-    }
-    for window in bytes.windows(8) {
-        if !window.iter().all(u8::is_ascii_digit) {
-            continue;
-        }
-        let digits = std::str::from_utf8(window).ok()?;
-        let year = digits[0..4].parse::<u32>().ok()?;
-        let month = digits[4..6].parse::<u32>().ok()?;
-        let day = digits[6..8].parse::<u32>().ok()?;
-        if !(2000..=2099).contains(&year) || month == 0 || month > 12 {
-            continue;
-        }
-        let max_day = days_in_month(year, month);
-        if day == 0 || day > max_day {
-            continue;
-        }
-        return Some(format!("{year:04}-{month:02}-{day:02}"));
-    }
-    None
-}
-
-fn normalize_requested_build_date(value: &str) -> Result<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        bail!("TheRock build date cannot be empty");
-    }
-    let digits = trimmed
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect::<String>();
-    if digits.len() != 8 {
-        bail!("TheRock build date `{trimmed}` must use YYYY-MM-DD, YYYYMMDD, or MMDDYYYY");
-    }
-
-    let parsed = if digits.starts_with("20") {
-        parse_yyyy_mm_dd(&digits)
-    } else if digits[4..].starts_with("20") {
-        parse_mm_dd_yyyy(&digits)
-    } else {
-        None
-    };
-    let Some((year, month, day)) = parsed else {
-        bail!("TheRock build date `{trimmed}` must use YYYY-MM-DD, YYYYMMDD, or MMDDYYYY");
-    };
-    validate_date_components(year, month, day)
-        .with_context(|| format!("invalid TheRock build date `{trimmed}`"))?;
-    Ok(format!("{year:04}-{month:02}-{day:02}"))
-}
-
-fn parse_yyyy_mm_dd(digits: &str) -> Option<(u32, u32, u32)> {
-    Some((
-        digits[0..4].parse().ok()?,
-        digits[4..6].parse().ok()?,
-        digits[6..8].parse().ok()?,
-    ))
-}
-
-fn parse_mm_dd_yyyy(digits: &str) -> Option<(u32, u32, u32)> {
-    Some((
-        digits[4..8].parse().ok()?,
-        digits[0..2].parse().ok()?,
-        digits[2..4].parse().ok()?,
-    ))
-}
-
-fn validate_date_components(year: u32, month: u32, day: u32) -> Result<()> {
-    if !(2000..=2099).contains(&year) {
-        bail!("year must be between 2000 and 2099");
-    }
-    if month == 0 || month > 12 {
-        bail!("month must be between 1 and 12");
-    }
-    let max_day = days_in_month(year, month);
-    if day == 0 || day > max_day {
-        bail!("day must be between 1 and {max_day}");
-    }
-    Ok(())
-}
-
-const fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-const fn is_leap_year(year: u32) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
-}
-
-fn load_simple_index_versions(
-    paths: &AppPaths,
-    index_url: &str,
-    package_name: &str,
-    wheel_compatibility: Option<&WheelCompatibility>,
-    download_timeout_secs: Option<u64>,
-) -> Result<Vec<String>> {
-    let url = format!("{}/{package_name}/", index_url.trim_end_matches('/'));
-    let html = download_text_cached(
-        paths,
-        &format!("simple-index-{}-{}", slugify(index_url), package_name),
-        &url,
-        download_timeout_secs,
-    )?
-    .text;
-    Ok(parse_simple_index_versions(
-        &html,
-        package_name,
-        wheel_compatibility,
-    ))
-}
-
-fn parse_simple_index_versions(
-    html: &str,
-    package_name: &str,
-    wheel_compatibility: Option<&WheelCompatibility>,
-) -> Vec<String> {
-    let marker = format!("{package_name}-");
-    let mut versions = Vec::new();
-    for line in html.lines() {
-        let mut rest = line;
-        while let Some(start) = rest.find(&marker) {
-            let version_start = start + marker.len();
-            let Some(candidate) = rest.get(version_start..) else {
-                break;
-            };
-            if let Some((version, consumed)) =
-                parse_simple_index_version_candidate(candidate, wheel_compatibility)
-            {
-                if let Some(version) = version {
-                    versions.push(version);
-                }
-                rest = candidate.get(consumed..).unwrap_or_default();
-            } else {
-                break;
-            }
-        }
-    }
-    versions.sort_by(|left, right| compare_version_strings(left, right));
-    versions.dedup();
-    versions
-}
-
-fn parse_simple_index_version_candidate(
-    candidate: &str,
-    wheel_compatibility: Option<&WheelCompatibility>,
-) -> Option<(Option<String>, usize)> {
-    let tar_pos = candidate.find(".tar.gz");
-    let wheel_pos = candidate.find(".whl");
-    match (tar_pos, wheel_pos) {
-        (Some(tar_pos), Some(wheel_pos)) if tar_pos < wheel_pos => {
-            let version = decode_simple_index_version(candidate.get(..tar_pos)?);
-            Some((Some(version), tar_pos + ".tar.gz".len()))
-        }
-        (Some(tar_pos), None) => {
-            let version = decode_simple_index_version(candidate.get(..tar_pos)?);
-            Some((Some(version), tar_pos + ".tar.gz".len()))
-        }
-        (_, Some(wheel_pos)) => {
-            let wheel_stem = candidate.get(..wheel_pos)?;
-            if let Some(wheel_compatibility) = wheel_compatibility
-                && !wheel_stem_matches_compatibility(wheel_stem, wheel_compatibility)
-            {
-                return Some((None, wheel_pos + ".whl".len()));
-            }
-            let version = wheel_stem.split('-').next()?;
-            Some((
-                Some(decode_simple_index_version(version)),
-                wheel_pos + ".whl".len(),
-            ))
-        }
-        (None, None) => None,
-    }
-}
-
-fn wheel_compatibility_for_python(python_executable: &Path) -> Result<WheelCompatibility> {
-    let python_tag = capture_python_stdout(
-        python_executable,
-        "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')",
-        "inspect Python wheel tag",
-    )
-    .with_context(|| {
-        format!(
-            "failed to inspect Python wheel tag via {}",
-            python_executable.display()
-        )
-    })?;
-    let python_tag = python_tag.trim().to_owned();
-    if python_tag.is_empty() {
-        bail!("Python did not report a wheel tag");
-    }
-    Ok(WheelCompatibility {
-        python_tag,
-        platform_tags: current_platform_wheel_tags()?,
-    })
-}
-
-fn current_platform_wheel_tags() -> Result<Vec<String>> {
-    let platform_tag = match (runtime_os_name(), std::env::consts::ARCH) {
-        ("windows", "x86_64") => "win_amd64",
-        ("linux", "x86_64") => "linux_x86_64",
-        ("linux", "aarch64") => "linux_aarch64",
-        (os, arch) => bail!("TheRock wheel filtering is not implemented for {os}/{arch}"),
-    };
-    Ok(vec![platform_tag.to_owned(), "any".to_owned()])
-}
-
-fn wheel_stem_matches_compatibility(wheel_stem: &str, compatibility: &WheelCompatibility) -> bool {
-    let mut parts = wheel_stem.rsplitn(4, '-');
-    let Some(platform_tag) = parts.next() else {
-        return false;
-    };
-    let Some(abi_tag) = parts.next() else {
-        return false;
-    };
-    let Some(python_tag) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_none() {
-        return false;
-    }
-
-    wheel_python_tag_matches(python_tag, &compatibility.python_tag)
-        && wheel_abi_tag_matches(abi_tag, &compatibility.python_tag)
-        && wheel_platform_tag_matches(platform_tag, &compatibility.platform_tags)
-}
-
-fn wheel_python_tag_matches(wheel_tag: &str, python_tag: &str) -> bool {
-    wheel_tag
-        .split('.')
-        .any(|tag| tag == python_tag || tag == "py3")
-}
-
-fn wheel_abi_tag_matches(wheel_tag: &str, python_tag: &str) -> bool {
-    wheel_tag
-        .split('.')
-        .any(|tag| tag == python_tag || tag == "abi3" || tag == "none")
-}
-
-fn wheel_platform_tag_matches(wheel_tag: &str, platform_tags: &[String]) -> bool {
-    wheel_tag
-        .split('.')
-        .any(|tag| platform_tags.iter().any(|platform| platform == tag))
-}
-
-#[cfg(test)]
-fn select_latest_version(versions: &[String], channel: TheRockChannel) -> Option<String> {
-    let mut stable = Vec::new();
-    let mut all = versions.to_vec();
-    all.sort_by(|left, right| compare_version_strings(left, right));
-    for version in versions {
-        if is_stable_runtime_version(version) {
-            stable.push(version.clone());
-        }
-    }
-    stable.sort_by(|left, right| compare_version_strings(left, right));
-    match channel {
-        TheRockChannel::Release => stable.pop(),
-        TheRockChannel::Nightly => all.pop(),
-    }
-}
-
-/// Pinned production metadata signing public key (trust root). Empty until the
-/// repository owner publishes production keys (see docs/release-trust.md,
-/// "Remaining Owner Step"). While empty, metadata verification stays opt-in
-/// (enabled only via the `ROCM_CLI_METADATA_PUBLIC_KEY_*` env vars). Once
-/// populated, metadata signatures are verified by default with this key as the
-/// trust root.
-const PINNED_METADATA_PUBLIC_KEY_PEM: &str = "";
-
-/// The pinned metadata trust root, or `None` while the sentinel is still empty.
-fn pinned_metadata_public_key() -> Option<String> {
-    let pem = PINNED_METADATA_PUBLIC_KEY_PEM.trim();
-    (!pem.is_empty()).then(|| pem.to_owned())
-}
-
-impl MetadataSignaturePolicy {
-    fn from_env() -> Self {
-        Self::resolve(
-            truthy_env("ROCM_CLI_REQUIRE_METADATA_SIGNATURE"),
-            env_path("ROCM_CLI_METADATA_PUBLIC_KEY_PATH"),
-            env_nonempty("ROCM_CLI_METADATA_PUBLIC_KEY_PEM"),
-            pinned_metadata_public_key(),
-        )
-    }
-
-    /// Combine the env-provided inputs with the pinned trust root. An explicit
-    /// env key (path or PEM) wins as an escape hatch; otherwise the pinned key is
-    /// used, and its presence makes verification required by default.
-    fn resolve(
-        env_required: bool,
-        env_path: Option<PathBuf>,
-        env_pem: Option<String>,
-        pinned_pem: Option<String>,
-    ) -> Self {
-        let pinned = if env_path.is_none() && env_pem.is_none() {
-            pinned_pem
-        } else {
-            None
-        };
-        Self {
-            required: env_required || pinned.is_some(),
-            public_key_path: env_path,
-            public_key_pem: env_pem.or(pinned),
-        }
-    }
-
-    const fn active(&self) -> bool {
-        self.required || self.public_key_path.is_some() || self.public_key_pem.is_some()
-    }
-
-    fn validate_configuration(&self) -> Result<()> {
-        if !self.active() {
-            return Ok(());
-        }
-        if let Some(public_key_path) = &self.public_key_path {
-            if !public_key_path.is_file() {
-                bail!(
-                    "metadata public key not found: {}",
-                    public_key_path.display()
-                );
-            }
-            return Ok(());
-        }
-        if self.public_key_pem.is_some() {
-            return Ok(());
-        }
-        bail!(
-            "metadata signature verification requires ROCM_CLI_METADATA_PUBLIC_KEY_PATH or ROCM_CLI_METADATA_PUBLIC_KEY_PEM"
-        )
-    }
-}
-
-fn truthy_env(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|value| {
-        matches!(
-            value.trim(),
-            "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
-        )
-    })
-}
-
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
-fn env_path(name: &str) -> Option<PathBuf> {
-    env_nonempty(name).map(PathBuf::from)
-}
-
-fn with_metadata_public_key<T>(
-    policy: &MetadataSignaturePolicy,
-    temp_key_path: &Path,
-    verify: impl FnOnce(&Path, &'static str) -> Result<T>,
-) -> Result<Option<T>> {
-    if !policy.active() {
-        return Ok(None);
-    }
-    if let Some(public_key_path) = &policy.public_key_path {
-        policy.validate_configuration()?;
-        return verify(public_key_path, "path").map(Some);
-    }
-    if let Some(public_key_pem) = &policy.public_key_pem {
-        let staged_key = stage_file_for_atomic_publish(temp_key_path, public_key_pem.as_bytes())?;
-        let result = verify(&staged_key, "env-pem");
-        let _ = fs::remove_file(staged_key);
-        return result.map(Some);
-    }
-    bail!(
-        "metadata signature verification requires ROCM_CLI_METADATA_PUBLIC_KEY_PATH or ROCM_CLI_METADATA_PUBLIC_KEY_PEM"
-    )
-}
-
-fn metadata_signature_url(url: &str) -> String {
-    format!("{url}.sig")
-}
-
-fn metadata_signature_path(body_path: &Path) -> PathBuf {
-    body_path.with_extension("sig")
-}
-
-fn fetch_and_verify_metadata_signature(
-    policy: &MetadataSignaturePolicy,
-    url: &str,
-    payload: &[u8],
-    temp_key_path: &Path,
-    max_time_secs: Option<u64>,
-) -> Result<Option<(CachedHttpSignatureMetadata, Vec<u8>)>> {
-    if !policy.active() {
-        return Ok(None);
-    }
-    let signature_url = metadata_signature_url(url);
-    let response = http_get(&signature_url, &[], max_time_secs)?;
-    if response.status != 200 {
-        bail!(
-            "HTTP {} while fetching metadata signature {signature_url}",
-            response.status
-        );
-    }
-    let signature = response.body;
-    let public_key_source =
-        with_metadata_public_key(policy, temp_key_path, |public_key, source| {
-            verify_metadata_signature_bytes(payload, &signature, public_key)?;
-            Ok(source.to_owned())
-        })?
-        .context("metadata signature policy was active but no public key was resolved")?;
-    Ok(Some((
-        CachedHttpSignatureMetadata {
-            url: signature_url,
-            verified_at_unix_ms: unix_time_millis(),
-            public_key_source,
-        },
-        signature,
-    )))
-}
-
-#[cfg(test)]
-fn verify_cached_metadata_signature(
-    policy: &MetadataSignaturePolicy,
-    payload_path: &Path,
-    signature_path: &Path,
-    temp_key_path: &Path,
-) -> Result<()> {
-    if !policy.active() {
-        return Ok(());
-    }
-    if !signature_path.is_file() {
-        bail!(
-            "metadata signature verification requested but cached signature is missing: {}",
-            signature_path.display()
-        );
-    }
-    with_metadata_public_key(policy, temp_key_path, |public_key, _source| {
-        verify_metadata_signature(payload_path, signature_path, public_key)
-    })?;
-    Ok(())
-}
-
-#[cfg(test)]
-fn verify_metadata_signature(
-    payload_path: &Path,
-    signature_path: &Path,
-    public_key_path: &Path,
-) -> Result<()> {
-    let public_key_pem = fs::read_to_string(public_key_path).with_context(|| {
-        format!(
-            "failed to read metadata public key: {}",
-            public_key_path.display()
-        )
-    })?;
-    let signature = fs::read(signature_path).with_context(|| {
-        format!(
-            "failed to read metadata signature: {}",
-            signature_path.display()
-        )
-    })?;
-    let payload = fs::read(payload_path).with_context(|| {
-        format!(
-            "failed to read metadata payload: {}",
-            payload_path.display()
-        )
-    })?;
-    verify_rsa_pkcs1_sha256_signature(&public_key_pem, &payload, &signature, "metadata")
-}
-
-fn verify_metadata_signature_bytes(
-    payload: &[u8],
-    signature: &[u8],
-    public_key_path: &Path,
-) -> Result<()> {
-    let public_key_pem = fs::read_to_string(public_key_path).with_context(|| {
-        format!(
-            "failed to read metadata public key: {}",
-            public_key_path.display()
-        )
-    })?;
-    verify_rsa_pkcs1_sha256_signature(&public_key_pem, payload, signature, "metadata")
-}
-
-#[cfg(test)]
-fn metadata_cache_can_revalidate(
-    metadata: &CachedHttpMetadata,
-    policy: &MetadataSignaturePolicy,
-    signature_path: &Path,
-) -> bool {
-    !policy.active() || (metadata.signature.is_some() && signature_path.is_file())
-}
-
-fn load_cached_http_entry(
-    metadata_path: &Path,
-    legacy_body_path: &Path,
-    legacy_signature_path: &Path,
-) -> Option<CachedHttpCacheEntry> {
-    let bytes = fs::read(metadata_path).ok()?;
-    if let Ok(entry) = serde_json::from_slice(&bytes) {
-        return Some(entry);
-    }
-
-    let metadata: CachedHttpMetadata = serde_json::from_slice(&bytes).ok()?;
-    let body = fs::read_to_string(legacy_body_path).ok()?;
-    let signature_bytes = metadata
-        .signature
-        .as_ref()
-        .map(|_| fs::read(legacy_signature_path))
-        .transpose()
-        .ok()?;
-    Some(CachedHttpCacheEntry {
-        metadata,
-        body,
-        signature_bytes,
-    })
-}
-
-const fn cached_http_entry_can_revalidate(
-    entry: &CachedHttpCacheEntry,
-    policy: &MetadataSignaturePolicy,
-) -> bool {
-    !policy.active() || (entry.metadata.signature.is_some() && entry.signature_bytes.is_some())
-}
-
-fn verify_cached_http_entry_signature(
-    policy: &MetadataSignaturePolicy,
-    entry: &CachedHttpCacheEntry,
-    temp_key_path: &Path,
-) -> Result<()> {
-    if !policy.active() {
-        return Ok(());
-    }
-    let signature = entry.signature_bytes.as_deref().context(
-        "metadata signature verification requested but cached signature bytes are missing",
-    )?;
-    with_metadata_public_key(policy, temp_key_path, |public_key, _source| {
-        verify_metadata_signature_bytes(entry.body.as_bytes(), signature, public_key)
-    })?;
-    Ok(())
-}
-
-fn write_cached_http_entry(path: &Path, entry: &CachedHttpCacheEntry) -> Result<()> {
-    write_file_atomically(
-        path,
-        &serde_json::to_vec_pretty(entry).context("failed to serialize metadata cache entry")?,
-    )
-}
-
-#[cfg(test)]
-fn write_cached_http_entry_with<S, P, F>(
-    path: &Path,
-    entry: &CachedHttpCacheEntry,
-    suffix_for_attempt: S,
-    before_publish: P,
-    publish: F,
-) -> Result<()>
-where
-    S: FnMut(u32) -> OsString,
-    P: FnOnce(),
-    F: FnOnce(&Path, &Path) -> io::Result<()>,
-{
-    write_file_atomically_with_publish(
-        path,
-        &serde_json::to_vec_pretty(entry).context("failed to serialize metadata cache entry")?,
-        suffix_for_attempt,
-        before_publish,
-        publish,
-    )
-}
-
-fn download_text_cached(
-    paths: &AppPaths,
-    cache_key: &str,
-    url: &str,
-    max_time_secs: Option<u64>,
-) -> Result<CachedHttpText> {
-    let (body_path, metadata_path) = metadata_cache_paths(paths, cache_key);
-    let signature_path = metadata_signature_path(&body_path);
-    let signature_policy = MetadataSignaturePolicy::from_env();
-    signature_policy.validate_configuration()?;
-    let previous_entry = load_cached_http_entry(&metadata_path, &body_path, &signature_path)
-        .filter(|entry| entry.metadata.url == url);
-    let cache_dir = body_path
-        .parent()
-        .context("metadata cache path has no parent directory")?;
-    fs::create_dir_all(cache_dir)?;
-
-    let tmp_public_key = body_path.with_extension("public-key.pem");
-    let mut headers = Vec::new();
-    if let Some(etag) = previous_entry
-        .as_ref()
-        .filter(|entry| cached_http_entry_can_revalidate(entry, &signature_policy))
-        .and_then(|entry| entry.metadata.etag.as_deref())
-    {
-        headers.push(("If-None-Match", etag));
-    }
-
-    let response = http_get(url, &headers, max_time_secs)?;
-    if response.status == 304 {
-        let entry = previous_entry.context(
-            "metadata cache returned 304 but no complete cached generation is available",
-        )?;
-        verify_cached_http_entry_signature(&signature_policy, &entry, &tmp_public_key)?;
-        return Ok(CachedHttpText { text: entry.body });
-    }
-    if response.status != 200 {
-        bail!("HTTP {} while fetching {url}", response.status);
-    }
-
-    let body =
-        String::from_utf8(response.body).context("metadata response body was not valid UTF-8")?;
-    let fetched_signature = fetch_and_verify_metadata_signature(
-        &signature_policy,
-        url,
-        body.as_bytes(),
-        &tmp_public_key,
-        max_time_secs,
-    )?;
-    let signature_metadata = fetched_signature
-        .as_ref()
-        .map(|(metadata, _)| metadata.clone());
-    let metadata = CachedHttpMetadata {
-        url: url.to_owned(),
-        etag: http_header_value(&response.headers, "etag"),
-        last_modified: http_header_value(&response.headers, "last-modified"),
-        signature: signature_metadata,
-        fetched_at_unix_ms: unix_time_millis(),
-    };
-    let entry = CachedHttpCacheEntry {
-        metadata,
-        body,
-        signature_bytes: fetched_signature.map(|(_, signature)| signature),
-    };
-    write_cached_http_entry(&metadata_path, &entry)?;
-    let _ = fs::remove_file(&body_path);
-    let _ = fs::remove_file(&signature_path);
-    Ok(CachedHttpText { text: entry.body })
-}
-
-fn metadata_cache_paths(paths: &AppPaths, cache_key: &str) -> (PathBuf, PathBuf) {
-    let base = paths
-        .cache_dir
-        .join("therock")
-        .join("metadata")
-        .join(slugify(cache_key));
-    (base.with_extension("body"), base.with_extension("json"))
-}
-
-fn http_header_value(headers: &str, name: &str) -> Option<String> {
-    let prefix = format!("{}:", name.to_ascii_lowercase());
-    let mut value = None;
-    for line in headers.lines() {
-        let trimmed = line.trim();
-        if trimmed.to_ascii_lowercase().starts_with(&prefix) {
-            value = trimmed
-                .split_once(':')
-                .map(|(_, rest)| rest.trim().to_owned())
-                .filter(|rest| !rest.is_empty());
-        }
-    }
-    value
-}
-
-/// Fetch an artifact to `destination`.
-///
-/// Streams rather than buffers: SDK tarballs are single-digit gigabytes, and
-/// holding one in memory to write it out again costs that much RAM on top of
-/// the same amount of disk. The primitive also handles the free-space
-/// preflight, retry with resume, and the length cross-check that catches a
-/// transfer the server ended early.
-fn download_file(url: &str, destination: &Path) -> Result<()> {
-    let parent = destination
-        .parent()
-        .context("download destination has no parent directory")?;
-    fs::create_dir_all(parent)?;
-    rocm_core::download_file_streaming(&rocm_core::DownloadRequest::new(
-        url,
-        destination,
-        THEROCK_DOWNLOAD_TIMEOUT,
-    ))
-    .with_context(|| format!("failed to fetch {url}"))?;
-    Ok(())
-}
-
-/// Content length of `url` from a HEAD request, when the server reports one.
-///
-/// Best effort: any failure yields `None`, so a server that rejects HEAD or
-/// omits `Content-Length` simply skips the preflight instead of blocking the
-/// install.
-fn head_content_length(url: &str) -> Option<u64> {
-    let timeout = Duration::from_secs(THEROCK_HEAD_PROBE_TIMEOUT_SECS);
-    let agent = ureq::AgentBuilder::new()
-        // `timeout_connect` takes precedence over `timeout` and defaults to 30s,
-        // so without it a host that blackholes rather than refuses would stall
-        // the probe well past the intended ceiling.
-        .timeout_connect(timeout)
-        .timeout(timeout)
-        .build();
-    let response = agent.head(url).set("User-Agent", "rocm-cli").call().ok()?;
-    if response.status() != 200 {
-        return None;
-    }
-    let length: u64 = response.header("Content-Length")?.trim().parse().ok()?;
-    // The header is unauthenticated and is never cross-checked against the body
-    // the subsequent GET delivers, so an inflated value from a proxy or CDN
-    // would refuse an install that would in fact succeed. Treat an implausible
-    // size as no answer at all: the preflight is skipped and `download_file`
-    // still checks the real, buffered body length before writing.
-    (length <= THEROCK_MAX_PLAUSIBLE_TARBALL_BYTES).then_some(length)
-}
-
-/// Refuse (or warn) before a multi-GB SDK tarball download and extraction.
-///
-/// The download requirement comes from `Content-Length` and is exact, so a
-/// shortfall is a hard error — it saves the user a long download that cannot
-/// possibly succeed. The extraction requirement is only an estimate (see
-/// [`disk_space::EXTRACTED_SIZE_MULTIPLIER`]), so a shortfall there is a
-/// warning: a false refusal that blocks a valid install would be worse than a
-/// late failure.
-///
-/// Any extraction warning is returned rather than printed, so the caller can
-/// place it in the same accumulated output block as the rest of the install
-/// report instead of having it appear ahead of that block.
-fn preflight_tarball_space(
-    url: &str,
-    cache_path: &Path,
-    install_root: &Path,
-) -> Result<Option<String>> {
-    let Some(download_bytes) = head_content_length(url) else {
-        return Ok(None);
-    };
-    disk_space::ensure_space_for(
-        "download the SDK tarball",
-        cache_path,
-        disk_space::with_margin(download_bytes),
-    )?;
-
-    // When the cache and the install root share a filesystem, the archive and
-    // the extracted tree must both fit at the same time.
-    let mut extract_estimate = disk_space::estimated_extracted_size(download_bytes);
-    if disk_space::on_same_filesystem(cache_path, install_root) == Some(true) {
-        extract_estimate = extract_estimate.saturating_add(download_bytes);
-    }
-    Ok(disk_space::warn_if_low_space(
-        "extract the SDK tarball",
-        install_root,
-        disk_space::with_margin(extract_estimate),
-    ))
-}
-
-fn http_get(
-    url: &str,
-    headers: &[(&str, &str)],
-    max_time_secs: Option<u64>,
-) -> Result<HttpResponseBody> {
-    let timeout = max_time_secs
-        .filter(|value| *value > 0)
-        .map_or_else(|| Duration::from_mins(10), Duration::from_secs);
-    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-    let mut request = agent.get(url).set("User-Agent", "rocm-cli");
-    for (name, value) in headers {
-        request = request.set(name, value);
-    }
-    let response = match request.call() {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(error) => bail!("HTTP request failed for {url}: {error}"),
-    };
-    let status = response.status();
-    let headers = response
-        .headers_names()
-        .into_iter()
-        .filter_map(|name| {
-            response
-                .header(&name)
-                .map(|value| format!("{name}: {value}"))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut reader = response.into_reader();
-    let mut body = Vec::new();
-    reader
-        .read_to_end(&mut body)
-        .with_context(|| format!("failed to read HTTP response body for {url}"))?;
-    Ok(HttpResponseBody {
-        status,
-        headers,
-        body,
-    })
-}
-
-fn linux_temp_dir(prefix: &str) -> Result<PathBuf> {
-    let root = std::env::temp_dir();
-    let base = format!("{prefix}-{}-{}", std::process::id(), unix_time_millis());
-    for attempt in 0..100 {
-        let dir = root.join(format!("{base}-{attempt}"));
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to create {}", dir.display()));
-            }
-        }
-    }
-    bail!(
-        "failed to create a unique temporary directory under {}",
-        root.display()
-    )
-}
-
-fn windows_temp_dir(prefix: &str) -> Result<PathBuf> {
-    let root = windows_runtime_temp_root().unwrap_or_else(std::env::temp_dir);
-    let base = format!("{prefix}-{}-{}", std::process::id(), unix_time_millis());
-    for attempt in 0..100 {
-        let dir = root.join(format!("{base}-{attempt}"));
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to create {}", dir.display()));
-            }
-        }
-    }
-    bail!(
-        "failed to create a unique temporary directory under {}",
-        root.display()
-    )
-}
-
-fn windows_runtime_temp_root() -> Option<PathBuf> {
-    for name in ["TEMP", "TMP", "LOCALAPPDATA"] {
-        if let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) {
-            let path = PathBuf::from(value);
-            return Some(if name == "LOCALAPPDATA" {
-                path.join("Temp")
-            } else {
-                path
-            });
-        }
-    }
-    None
-}
-
-fn windows_child_path(path: &Path) -> String {
-    runtime_path_for_windows_child(path)
-}
-
-/// A unique temp path next to `path`, preserving the full file name so a
-/// multi-extension artifact keeps its extensions (`sdk.tar.gz` becomes
-/// `sdk.tar.gz.tmp-<id>`, where `with_extension` would drop `.gz`).
-const ATOMIC_WRITE_TEMP_ATTEMPTS: u32 = 128;
-
-fn temp_sibling_path(path: &Path, suffix: &OsStr) -> Result<PathBuf> {
-    let parent = path.parent().context("file path has no parent directory")?;
-    let mut file_name = path
-        .file_name()
-        .context("file path has no file name")?
-        .to_os_string();
-    file_name.push(".tmp-");
-    file_name.push(suffix);
-    Ok(parent.join(file_name))
-}
-
-fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp_id = format!("{}-{}", std::process::id(), unix_time_millis());
-    write_file_atomically_with(
-        path,
-        bytes,
-        |attempt| OsString::from(format!("{temp_id}-{attempt}")),
-        || {},
-    )
-}
-
-fn write_file_atomically_with<S, P>(
-    path: &Path,
-    bytes: &[u8],
-    suffix_for_attempt: S,
-    before_publish: P,
-) -> Result<()>
-where
-    S: FnMut(u32) -> OsString,
-    P: FnOnce(),
-{
-    write_file_atomically_with_publish(
-        path,
-        bytes,
-        suffix_for_attempt,
-        before_publish,
-        publish_temp_file,
-    )
-}
-
-fn write_file_atomically_with_publish<S, P, F>(
-    path: &Path,
-    bytes: &[u8],
-    suffix_for_attempt: S,
-    before_publish: P,
-    publish: F,
-) -> Result<()>
-where
-    S: FnMut(u32) -> OsString,
-    P: FnOnce(),
-    F: FnOnce(&Path, &Path) -> io::Result<()>,
-{
-    let tmp = stage_file_for_atomic_publish_with(path, bytes, suffix_for_attempt)?;
-    before_publish();
-    publish_staged_file_with(&tmp, path, publish)
-}
-
-fn stage_file_for_atomic_publish(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    let temp_id = format!("{}-{}", std::process::id(), unix_time_millis());
-    stage_file_for_atomic_publish_with(path, bytes, |attempt| {
-        OsString::from(format!("{temp_id}-{attempt}"))
-    })
-}
-
-fn stage_file_for_atomic_publish_with<S>(
-    path: &Path,
-    bytes: &[u8],
-    mut suffix_for_attempt: S,
-) -> Result<PathBuf>
-where
-    S: FnMut(u32) -> OsString,
-{
-    let parent = path.parent().context("file path has no parent directory")?;
-    fs::create_dir_all(parent)?;
-
-    let mut reserved = None;
-    for attempt in 0..ATOMIC_WRITE_TEMP_ATTEMPTS {
-        let suffix = suffix_for_attempt(attempt);
-        let tmp = temp_sibling_path(path, &suffix)?;
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(file) => {
-                reserved = Some((tmp, file));
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to create {}", tmp.display()));
-            }
-        }
-    }
-    let Some((tmp, mut file)) = reserved else {
-        bail!(
-            "failed to reserve a temporary file next to {} after {} attempts",
-            path.display(),
-            ATOMIC_WRITE_TEMP_ATTEMPTS
-        );
-    };
-
-    if let Err(error) = file.write_all(bytes) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(disk_space::map_write_error(error, &tmp));
-    }
-    drop(file);
-    Ok(tmp)
-}
-
-#[cfg(test)]
-fn publish_staged_file(tmp: &Path, path: &Path) -> Result<()> {
-    publish_staged_file_with(tmp, path, publish_temp_file)
-}
-
-fn publish_staged_file_with<F>(tmp: &Path, path: &Path, publish: F) -> Result<()>
-where
-    F: FnOnce(&Path, &Path) -> io::Result<()>,
-{
-    publish(tmp, path)
-        .inspect_err(|_| {
-            let _ = fs::remove_file(tmp);
-        })
-        .with_context(|| format!("failed to publish {}", path.display()))
-}
-
-#[cfg(not(windows))]
-fn publish_temp_file(tmp: &Path, path: &Path) -> io::Result<()> {
-    fs::rename(tmp, path)
-}
-
-#[cfg(windows)]
-fn publish_temp_file(tmp: &Path, path: &Path) -> io::Result<()> {
-    if path.try_exists()? {
-        return replace_file_windows(path, tmp);
-    }
-
-    match fs::rename(tmp, path) {
-        Ok(()) => Ok(()),
-        Err(rename_error) => {
-            if path.try_exists()? {
-                replace_file_windows(path, tmp)
-            } else {
-                Err(rename_error)
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn replace_file_windows(path: &Path, replacement: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-
-    let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let replacement_wide: Vec<u16> = replacement
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-
-    // SAFETY: both path buffers are valid, NUL-terminated UTF-16 strings and
-    // remain alive for the duration of the synchronous Windows API call. The
-    // optional backup, exclude, and reserved pointers are intentionally null.
-    let replaced = unsafe {
-        ReplaceFileW(
-            path_wide.as_ptr(),
-            replacement_wide.as_ptr(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    };
-    if replaced == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn extract_tarball(archive_path: &Path, target_dir: &Path) -> Result<()> {
-    run_command(
-        Path::new("tar"),
-        &[
-            "-xf",
-            archive_path.to_string_lossy().as_ref(),
-            "-C",
-            target_dir.to_string_lossy().as_ref(),
-        ],
-        "extract TheRock tarball artifact",
-    )
-    .map_err(|error| {
-        // The extraction preflight only warns, because the extracted size is an
-        // estimate. When that warning turns out to be right, the failure arrives
-        // as `tar` stderr rather than an `io::Error`, so it never reaches
-        // `map_write_error` — without this the user gets the raw
-        // "tar: ...: No space left on device" this feature exists to replace.
-        disk_space::subprocess_full_disk_error(&format!("{error:#}"), target_dir).unwrap_or(error)
-    })
-}
-
-/// Unpack the SDK archive and then delete it.
-///
-/// Only the extracted tree is used from here on, so keeping the archive would
-/// double the disk cost of every installed version. This mirrors the cleanup
-/// `ensure_uv_binary` already performs after unpacking its own download.
-///
-/// Removing the archive is best-effort: the install has already succeeded by
-/// this point, so a cleanup failure is reported rather than raised.
-fn extract_tarball_and_discard_archive(archive_path: &Path, target_dir: &Path) -> Result<()> {
-    extract_tarball(archive_path, target_dir)?;
-    if let Err(error) = fs::remove_file(archive_path) {
-        progress_line(format!(
-            "Could not remove the downloaded archive {}: {error}",
-            archive_path.display()
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_uv_venv(
-    paths: &AppPaths,
-    uv: &Path,
-    python_launcher: &Path,
-    install_root: &Path,
-) -> Result<()> {
-    let env_python = venv_python_path(install_root);
-    if env_python.is_file() {
-        if run_command(
-            &env_python,
-            &["--version"],
-            "verify existing managed TheRock runtime Python",
-        )
-        .is_ok()
-        {
-            return Ok(());
-        }
-        progress_line("Existing Python environment is incomplete; recreating it.");
-        fs::remove_dir_all(install_root).with_context(|| {
-            format!(
-                "failed to remove incomplete Python environment at {}",
-                install_root.display()
-            )
-        })?;
-    }
-    let args = uv_venv_args(python_launcher, install_root);
-    run_command_with_env(
-        uv,
-        args.iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice(),
-        &uv_command_env(paths),
-        "create managed TheRock runtime virtual environment",
-    )?;
-    if !env_python.is_file() {
-        bail!(
-            "managed Python environment did not create expected executable: {}",
-            env_python.display()
-        );
-    }
-    Ok(())
-}
-
-fn python_venv_args(install_root: &Path) -> Vec<String> {
-    vec![
-        "-m".to_owned(),
-        "venv".to_owned(),
-        install_root.to_string_lossy().to_string(),
-    ]
-}
-
-pub(crate) fn probe_rocm_sdk_runtime(python_executable: &Path) -> Result<RocmSdkPythonProbe> {
-    let text = capture_python_stdout(
-        python_executable,
-        ROCM_SDK_PROBE_SCRIPT,
-        "launch rocm_sdk probe",
-    )
-    .with_context(|| {
-        format!(
-            "failed to launch rocm_sdk probe via {}",
-            python_executable.display()
-        )
-    })?;
-    parse_rocm_sdk_probe(&text)
-}
-
-fn parse_rocm_sdk_probe(output: &str) -> Result<RocmSdkPythonProbe> {
-    serde_json::from_str(output.trim()).context("failed to parse rocm_sdk probe output")
-}
-
-pub(crate) fn validate_rocm_sdk_runtime_probe(probe: &RocmSdkPythonProbe) -> Result<()> {
-    if !probe.import_ok {
-        bail!(
-            "TheRock packages did not expose a usable rocm_sdk runtime: {}",
-            probe.error.as_deref().unwrap_or("<unknown error>")
-        );
-    }
-    let Some(rocm_sdk_root) = probe.root_path.as_ref() else {
-        bail!("TheRock packages exposed rocm_sdk but did not report a runtime root path");
-    };
-    if !rocm_sdk_root.is_dir() {
-        bail!(
-            "TheRock rocm_sdk runtime root path does not exist: {}",
-            rocm_sdk_root.display()
-        );
-    }
-    let Some(rocm_sdk_bin) = probe.bin_path.as_ref() else {
-        bail!("TheRock packages exposed rocm_sdk but did not report a runtime bin path");
-    };
-    if !rocm_sdk_bin.is_dir() {
-        bail!(
-            "TheRock rocm_sdk runtime bin path does not exist: {}",
-            rocm_sdk_bin.display()
-        );
-    }
-    if !probe_has_resolved_library(probe, "amdhip64") {
-        bail!("TheRock rocm_sdk runtime did not expose amdhip64 through rocm_sdk.find_libraries");
-    }
-    if !probe_has_resolved_library(probe, "hipblas") {
-        bail!("TheRock rocm_sdk runtime did not expose hipblas through rocm_sdk.find_libraries");
-    }
-    Ok(())
-}
-
-fn probe_has_resolved_library(probe: &RocmSdkPythonProbe, shortname: &str) -> bool {
-    probe.resolved_libraries.iter().any(|library| {
-        library.shortname == shortname && library.paths.iter().any(|path| path.is_file())
-    })
-}
-
-const ROCM_SDK_PROBE_SCRIPT: &str = r#"
-import importlib
-import importlib.metadata as md
-import json
-from pathlib import Path
-import sysconfig
-
-out = {
-    "import_ok": False,
-    "rocm_sdk_version": None,
-    "site_packages": sysconfig.get_paths().get("purelib"),
-    "root_path": None,
-    "bin_path": None,
-    "cmake_path": None,
-    "runtime_roots": [],
-    "bin_paths": [],
-    "library_paths": [],
-    "default_target_family": None,
-    "available_target_families": [],
-    "resolved_target_family": None,
-    "packages": [],
-    "library_shortnames": [],
-    "resolved_libraries": [],
-    "error": None,
-}
-
-def add_path(key, path):
-    if path is None:
-        return
-    value = str(path)
-    if value not in out[key]:
-        out[key].append(value)
-
-def package_root(package, target_family=None):
-    module_name = package.get_py_package_name(target_family)
-    module = importlib.import_module(module_name)
-    module_file = getattr(module, "__file__", None)
-    if module_file is None:
-        return None
-    return Path(module_file).parent
-
-def add_runtime_root(root):
-    if root is None:
-        return
-    add_path("runtime_roots", root)
-    for child in [root / "bin", root / "lib", root / "lib64", root / "lib" / "rocm_sysdeps" / "lib"]:
-        if child.is_dir():
-            if child.name == "bin":
-                add_path("bin_paths", child)
-            add_path("library_paths", child)
-
-try:
-    import rocm_sdk
-    from rocm_sdk import _dist_info as di
-
-    out["import_ok"] = True
-    out["rocm_sdk_version"] = getattr(rocm_sdk, "__version__", None)
-    out["default_target_family"] = getattr(di, "DEFAULT_TARGET_FAMILY", None)
-    out["available_target_families"] = list(getattr(di, "AVAILABLE_TARGET_FAMILIES", []))
-    try:
-        from rocm_sdk import _devel
-        root_path = _devel.get_devel_root()
-        out["root_path"] = str(root_path)
-        out["bin_path"] = str(root_path / "bin")
-        out["cmake_path"] = str(root_path / "lib" / "cmake")
-        add_runtime_root(root_path)
-    except Exception as exc:
-        out["root_path_error"] = type(exc).__name__ + ": " + str(exc)
-    try:
-        out["resolved_target_family"] = di.determine_target_family()
-    except Exception as exc:
-        out["resolved_target_family_error"] = type(exc).__name__ + ": " + str(exc)
-
-    target_family = out["resolved_target_family"] or out["default_target_family"]
-    for logical_name, target in [
-        ("core", None),
-        ("libraries", target_family),
-        ("device", target_family),
-        ("profiler", None),
-    ]:
-        try:
-            package = di.ALL_PACKAGES[logical_name]
-            if package.has_py_package(target):
-                add_runtime_root(package_root(package, target))
-        except Exception as exc:
-            out.setdefault("package_root_errors", {})[logical_name] = type(exc).__name__ + ": " + str(exc)
-
-    scripts_path = sysconfig.get_path("scripts")
-    if scripts_path:
-        scripts_path = Path(scripts_path)
-        if scripts_path.is_dir():
-            add_path("bin_paths", scripts_path)
-
-    if out["root_path"] is None and out["runtime_roots"]:
-        out["root_path"] = out["runtime_roots"][0]
-    if out["bin_path"] is None and out["bin_paths"]:
-        out["bin_path"] = out["bin_paths"][0]
-    if out["cmake_path"] is None and out["root_path"] is not None:
-        cmake_path = Path(out["root_path"]) / "lib" / "cmake"
-        if cmake_path.is_dir():
-            out["cmake_path"] = str(cmake_path)
-
-    out["library_shortnames"] = sorted(getattr(di, "ALL_LIBRARIES", {}).keys())
-    resolved_libraries = []
-    for shortname in out["library_shortnames"]:
-        try:
-            paths = [str(path) for path in rocm_sdk.find_libraries(shortname)]
-        except Exception:
-            paths = []
-        if paths:
-            resolved_libraries.append({"shortname": shortname, "paths": paths})
-    out["resolved_libraries"] = resolved_libraries
-
-    packages = []
-    for dist in md.distributions():
-        name = dist.metadata.get("Name")
-        if name and name.lower().startswith("rocm"):
-            packages.append({"name": name, "version": dist.version})
-    out["packages"] = sorted(packages, key=lambda item: item["name"].lower())
-except Exception as exc:
-    out["error"] = type(exc).__name__ + ": " + str(exc)
-
-print(json.dumps(out))
-"#;
-
-fn progress_line(message: impl AsRef<str>) {
-    println!("{}", message.as_ref());
-    let _ = std::io::stdout().flush();
-}
-
-fn capture_command_output(program: &Path, args: &[&str]) -> Result<Output> {
-    if runtime_is_windows() {
-        return capture_command_output_with_temp_files(program, args);
-    }
-    Command::new(program)
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to launch {}", program.display()))
-}
-
-fn capture_command_output_with_temp_files(program: &Path, args: &[&str]) -> Result<Output> {
-    let temp_dir = windows_temp_dir("rocm-cli-command")?;
-    let stdout_path = temp_dir.join("stdout.txt");
-    let stderr_path = temp_dir.join("stderr.txt");
-    let stdout_file = fs::File::create(&stdout_path)
-        .with_context(|| format!("failed to create {}", stdout_path.display()))?;
-    let stderr_file = fs::File::create(&stderr_path)
-        .with_context(|| format!("failed to create {}", stderr_path.display()))?;
-    let status = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
-        .status()
-        .with_context(|| format!("failed to launch {}", program.display()))?;
-    let stdout = fs::read(&stdout_path).unwrap_or_default();
-    let stderr = fs::read(&stderr_path).unwrap_or_default();
-    let _ = fs::remove_dir_all(&temp_dir);
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-fn capture_python_stdout(
-    python_executable: &Path,
-    script: &str,
-    context_text: &str,
-) -> Result<String> {
-    if !runtime_is_windows() {
-        let output = capture_command_output(python_executable, &["-c", script])?;
-        if !output.status.success() {
-            bail!(
-                "{context_text}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        return String::from_utf8(output.stdout)
-            .with_context(|| format!("{context_text}: failed to decode Python output"));
-    }
-
-    let temp_dir = windows_temp_dir("rocm-cli-python")?;
-    let script_path = temp_dir.join("probe.py");
-    let wrapper_path = temp_dir.join("wrapper.py");
-    let output_path = temp_dir.join("stdout.txt");
-    let stderr_path = temp_dir.join("stderr.txt");
-    fs::write(&script_path, script)
-        .with_context(|| format!("failed to write {}", script_path.display()))?;
-    fs::write(
-        &wrapper_path,
-        r#"import contextlib
-import pathlib
-import runpy
-import sys
-
-out = pathlib.Path(sys.argv[1])
-script = pathlib.Path(sys.argv[2])
-with out.open("w", encoding="utf-8") as f:
-    with contextlib.redirect_stdout(f):
-        runpy.run_path(str(script), run_name="__main__")
-"#,
-    )
-    .with_context(|| format!("failed to write {}", wrapper_path.display()))?;
-    let stderr_file = fs::File::create(&stderr_path)
-        .with_context(|| format!("failed to create {}", stderr_path.display()))?;
-    let status = Command::new(python_executable)
-        .arg(windows_child_path(&wrapper_path))
-        .arg(windows_child_path(&output_path))
-        .arg(windows_child_path(&script_path))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .status()
-        .with_context(|| format!("failed to launch {}", python_executable.display()))?;
-    let text = fs::read_to_string(&output_path).unwrap_or_default();
-    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
-    let _ = fs::remove_dir_all(&temp_dir);
-    if status.success() {
-        Ok(text)
-    } else {
-        let stderr = stderr.trim().to_owned();
-        let detail = if stderr.is_empty() {
-            format!("command exited with status {status}")
-        } else {
-            stderr
-        };
-        bail!("{context_text}: {detail}")
-    }
-}
-
-fn run_command(program: &Path, args: &[&str], context_text: &str) -> Result<()> {
-    if runtime_is_windows() {
-        let status = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .with_context(|| format!("failed to launch {}", program.display()))?;
-        if status.success() {
-            return Ok(());
-        }
-        bail!("{context_text}: command exited with status {status}");
-    }
-
-    let output = capture_command_output(program, args)?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let detail = if !stderr.is_empty() {
-        stderr
-    } else if !stdout.is_empty() {
-        stdout
-    } else {
-        format!("command exited with status {}", output.status)
-    };
-    bail!("{context_text}: {detail}")
-}
-
-#[allow(dead_code)]
-fn run_progress_command(program: &Path, args: &[&str], context_text: &str) -> Result<()> {
-    let status = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .with_context(|| format!("failed to launch {}", program.display()))?;
-    if status.success() {
-        return Ok(());
-    }
-    bail!("{context_text}: command exited with status {status}");
-}
-
-fn run_command_with_env(
-    program: &Path,
-    args: &[&str],
-    env: &[(String, String)],
-    context_text: &str,
-) -> Result<()> {
-    let mut command = Command::new(program);
-    command.args(args);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("failed to launch {}", program.display()))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    let detail = if stderr.is_empty() {
-        format!("command exited with status {}", output.status)
-    } else {
-        stderr
-    };
-    bail!("{context_text}: {detail}")
-}
-
-fn run_uv_progress_command(
-    paths: &AppPaths,
-    uv: &Path,
-    args: &[&str],
-    context_text: &str,
-) -> Result<()> {
-    let mut command = Command::new(uv);
-    command.args(args);
-    for (key, value) in &uv_command_env(paths) {
-        command.env(key, value);
-    }
-    let status = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .with_context(|| "failed to launch uv".to_string())?;
-    if status.success() {
-        return Ok(());
-    }
-    bail!("{context_text}: uv exited with status {status}");
-}
-
-fn managed_tools_root(paths: &AppPaths) -> PathBuf {
-    managed_tools_dir(&paths.data_dir)
-}
-
-fn managed_python_manifest_path(paths: &AppPaths) -> PathBuf {
-    managed_tools_root(paths)
-        .join("registry")
-        .join("python.json")
-}
-
-fn load_managed_python_manifest(paths: &AppPaths) -> Result<Option<ManagedPythonManifest>> {
-    let path = managed_python_manifest_path(paths);
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let bytes = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .with_context(|| format!("failed to parse {}", path.display()))
-}
-
-fn save_managed_python_manifest(paths: &AppPaths, manifest: &ManagedPythonManifest) -> Result<()> {
-    let path = managed_python_manifest_path(paths);
-    let parent = path
-        .parent()
-        .context("managed Python manifest path has no parent directory")?;
-    fs::create_dir_all(parent)?;
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(manifest)
-            .context("failed to serialize managed Python manifest")?,
-    )
-    .with_context(|| format!("failed to write {}", path.display()))
-}
-
-fn record_managed_python_config(paths: &AppPaths, python: &Path) -> Result<()> {
-    let mut config = RocmCliConfig::load(paths).unwrap_or_default();
-    config.tools.insert(
-        "python".to_owned(),
-        ManagedToolConfig {
-            path: Some(python.to_path_buf()),
-            managed: true,
-        },
-    );
-    config.save(paths)
-}
-
-fn managed_python_bootstrap_disabled() -> bool {
-    std::env::var("ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP")
-        .ok()
-        .is_some_and(|value| {
-            let value = value.trim().to_ascii_lowercase();
-            matches!(value.as_str(), "1" | "true" | "yes" | "on")
-        })
-}
-
-fn managed_python_version() -> String {
-    std::env::var("ROCM_CLI_MANAGED_PYTHON_VERSION")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MANAGED_PYTHON_VERSION.to_owned())
-}
-
-fn ensure_managed_python(paths: &AppPaths) -> Result<PythonLauncher> {
-    let version = managed_python_version();
-    progress_line(format!("Preparing Python {version}..."));
-
-    let uv = ensure_uv_binary(paths)?;
-
-    // Check the manifest first — if the recorded executable is still usable, skip the install.
-    if let Ok(Some(manifest)) = load_managed_python_manifest(paths)
-        && manifest.version == version
-        && manifest.executable.is_file()
-        && python_launcher_install_ready(&manifest.executable).is_ok()
-    {
-        progress_line(format!(
-            "Using existing Python {version} at {}.",
-            manifest.executable.display()
-        ));
-        let _ = record_managed_python_config(paths, &manifest.executable);
-        return Ok(PythonLauncher {
-            executable: manifest.executable,
-            source: "managed",
-        });
-    }
-
-    progress_line(format!("Installing Python {version} via uv..."));
-    let status = Command::new(&uv)
-        .args(["python", "install", &version])
-        .envs(uv_command_env(paths))
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .context("failed to launch uv python install")?;
-    if !status.success() {
-        bail!("uv python install {version} failed with {status}");
-    }
-
-    progress_line(format!("Finding Python {version}..."));
-    let output = Command::new(&uv)
-        .args(["python", "find", &version])
-        .envs(uv_command_env(paths))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .context("failed to launch uv python find")?;
-    if !output.status.success() {
-        bail!("uv python find {version} failed after install");
-    }
-    let executable = PathBuf::from(
-        String::from_utf8(output.stdout)
-            .context("uv python find output was not valid UTF-8")?
-            .trim(),
-    );
-    if !executable.is_file() {
-        bail!(
-            "uv python find returned a path that does not exist: {}",
-            executable.display()
-        );
-    }
-
-    python_launcher_install_ready(&executable).with_context(|| {
-        format!(
-            "Python {version} at {} could not create a virtual environment",
-            executable.display()
-        )
-    })?;
-
-    let manifest = ManagedPythonManifest {
-        executable: executable.clone(),
-        version: version.clone(),
-        installed_at_unix_ms: unix_time_millis(),
-    };
-    save_managed_python_manifest(paths, &manifest)?;
-    let _ = record_managed_python_config(paths, &executable);
-    progress_line(format!(
-        "Python {version} is ready at {}.",
-        executable.display()
-    ));
-    Ok(PythonLauncher {
-        executable,
-        source: "managed",
-    })
-}
-
-/// The environment inputs [`resolve_python_launcher`] reads.
-///
-/// Passed in rather than read at each use site so a caller can point the
-/// resolver somewhere else without touching the process environment. Tests need
-/// that: `cargo test` runs every test as a thread in one process, so a test that
-/// overwrote `PATH` to steer this resolver also hid every other PATH-resolved
-/// binary from unrelated tests running at the same moment.
-struct PythonResolverEnv {
-    /// `ROCM_CLI_PYTHON`: an explicit interpreter that wins over any search.
-    python_override: Option<String>,
-    /// The directories to search for an interpreter, in `PATH` order.
-    search_dirs: Vec<PathBuf>,
-}
-
-impl PythonResolverEnv {
-    fn from_process_env() -> Self {
-        Self {
-            python_override: std::env::var("ROCM_CLI_PYTHON").ok(),
-            search_dirs: std::env::var_os("PATH")
-                .map(|value| split_runtime_path(&value))
-                .unwrap_or_default(),
-        }
-    }
-}
-
-fn resolve_python_launcher(paths: &AppPaths) -> Result<PythonLauncher> {
-    resolve_python_launcher_in(paths, &PythonResolverEnv::from_process_env())
-}
-
-fn resolve_python_launcher_in(paths: &AppPaths, env: &PythonResolverEnv) -> Result<PythonLauncher> {
-    if let Some(value) = env.python_override.as_deref() {
-        python_launcher_install_ready(Path::new(value))
-            .with_context(|| format!("ROCM_CLI_PYTHON is not usable for ROCm setup: {value}"))?;
-        return Ok(PythonLauncher {
-            executable: PathBuf::from(value),
-            source: "env",
-        });
-    }
-
-    let mut skipped_path_python = false;
-    for candidate in python_path_candidates(&env.search_dirs) {
-        match python_launcher_install_ready(&candidate) {
-            Ok(()) => {
-                return Ok(PythonLauncher {
-                    executable: candidate,
-                    source: "path",
-                });
-            }
-            Err(_) => {
-                skipped_path_python = true;
-            }
-        }
-    }
-    if skipped_path_python {
-        progress_line(
-            "Python from PATH cannot create a virtual environment; using ROCm CLI's managed Python.",
-        );
-    }
-
-    if let Some(manifest) = load_managed_python_manifest(paths)?
-        && manifest.executable.is_file()
-    {
-        if python_launcher_install_ready(&manifest.executable).is_ok() {
-            return Ok(PythonLauncher {
-                executable: manifest.executable,
-                source: "managed",
-            });
-        }
-        progress_line(
-            "Saved managed Python cannot create a virtual environment; preparing Python again.",
-        );
-    }
-
-    if managed_python_bootstrap_disabled() {
-        bail!(
-            "unable to locate Python, and managed Python bootstrap is disabled by ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP"
-        );
-    }
-    ensure_managed_python(paths)
-}
-
-fn python_path_candidates(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let program_names: &[&str] = if runtime_is_windows() {
-        &["python", "python3", "py"]
-    } else {
-        &["python3", "python"]
-    };
-    program_names
-        .iter()
-        .flat_map(|program| resolve_program_on_path(program, search_dirs))
-        .collect()
-}
-
-fn resolve_program_on_path(program: &str, search_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let candidates = program_path_candidates(program);
-    search_dirs
-        .iter()
-        .flat_map(|dir| candidates.iter().map(move |candidate| dir.join(candidate)))
-        .filter(|path| path.is_file())
-        .map(|path| normalize_runtime_path_for_host(&path))
-        .collect()
-}
-
-fn split_runtime_path(value: &std::ffi::OsStr) -> Vec<PathBuf> {
-    runtime_path_list_split(value)
-}
-
-fn program_path_candidates(program: &str) -> Vec<String> {
-    let path = Path::new(program);
-    if !runtime_is_windows() || path.extension().is_some() {
-        return vec![program.to_owned()];
-    }
-    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    let mut names = vec![program.to_owned()];
-    for ext in pathext
-        .split(';')
-        .map(str::trim)
-        .filter(|ext| !ext.is_empty())
-    {
-        names.push(format!("{program}{ext}"));
-        names.push(format!("{program}{}", ext.to_ascii_lowercase()));
-    }
-    names.sort();
-    names.dedup();
-    names
-}
-
-fn python_launcher_install_ready(program: &Path) -> Result<()> {
-    let compatibility = wheel_compatibility_for_python(program)?;
-    if compatibility.python_tag != "cp312" {
-        bail!(
-            "Python wheel tag {} is not supported; cp312 is required",
-            compatibility.python_tag
-        );
-    }
-    verify_python_can_create_venv(program)
-}
-
-fn verify_python_can_create_venv(program: &Path) -> Result<()> {
-    let probe_root = python_venv_probe_temp_root()?;
-    let probe_dir = probe_root.join("env");
-    let args = python_venv_args(&probe_dir);
-    let result = run_command(
-        program,
-        args.iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice(),
-        "probe Python virtual environment support",
-    );
-    let _ = fs::remove_dir_all(&probe_root);
-    result
-}
-
-fn python_venv_probe_temp_root() -> Result<PathBuf> {
-    if runtime_is_windows() {
-        windows_temp_dir("rocm-cli-python-venv-probe")
-    } else {
-        linux_temp_dir("rocm-cli-python-venv-probe")
-    }
-}
-
-fn parse_tarball_index_html(html: &str) -> Result<Vec<TarballIndexFile>> {
-    let start = html
-        .find("const files = ")
-        .context("tarball index did not contain the embedded file list")?;
-    let json_start = start + "const files = ".len();
-    let rest = &html[json_start..];
-    let end = rest
-        .find("];")
-        .context("tarball index did not contain the end of the embedded file list")?;
-    let json = format!("{}]", &rest[..end]);
-    serde_json::from_str(&json).context("failed to parse TheRock tarball index file list")
-}
-
-fn compare_version_strings(left: &str, right: &str) -> Ordering {
-    match (parse_version(left), parse_version(right)) {
-        (Some(left_parsed), Some(right_parsed)) => {
-            left_parsed.cmp(&right_parsed).then_with(|| left.cmp(right))
-        }
-        _ => left.cmp(right),
-    }
-}
-
-fn parse_version(value: &str) -> Option<ParsedVersion> {
-    let value = value.split('+').next().unwrap_or(value);
-    let mut parts = value.splitn(3, '.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch_and_rest = parts.next()?;
-
-    let patch_len = patch_and_rest
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .count();
-    if patch_len == 0 {
-        return None;
-    }
-    let patch = patch_and_rest[..patch_len].parse().ok()?;
-    let suffix = &patch_and_rest[patch_len..];
-
-    let (stage, stage_number) = if suffix.is_empty() {
-        (VersionStage::Stable, 0)
-    } else if let Some(rest) = suffix.strip_prefix("rc") {
-        (VersionStage::Rc, rest.parse().ok()?)
-    } else if let Some(rest) = suffix.strip_prefix('a') {
-        (VersionStage::Alpha, rest.parse().ok()?)
-    } else {
-        return None;
-    };
-
-    Some(ParsedVersion {
-        major,
-        minor,
-        patch,
-        stage,
-        stage_number,
-    })
-}
-
-fn therock_index_urls(channel: TheRockChannel, family: &str) -> Vec<String> {
-    match channel {
-        TheRockChannel::Release => vec![
-            format!("{THEROCK_RELEASE_PIP_INDEX_BASE}/{family}"),
-            format!("{THEROCK_RELEASE_PIP_MULTI_ARCH_INDEX_BASE}/{family}"),
-        ],
-        TheRockChannel::Nightly => vec![format!("{THEROCK_NIGHTLY_PIP_INDEX_BASE}/{family}")],
-    }
-}
-
-/// Recovery guidance appended to family/index resolution failures so a clean
-/// first run can recover without the user having to guess a `--family`.
-///
-/// `source` is the [`FamilyResolution::source`] that produced `family`:
-/// auto-detected (`host`, `managed-runtime`) versus user-supplied (`manifest`
-/// from `--family`, `env` from `ROCM_CLI_THEROCK_FAMILY`). The wording differs
-/// so an auto-detected miss points the user at `--family`, while a user-supplied
-/// miss confirms the family they already named. Both point at the other channel
-/// and, where valid for the platform, the other install format.
-fn family_resolution_hint(
-    source: &str,
-    family: &str,
-    channel: TheRockChannel,
-    format: &str,
+    version: &str,
+    composition: &WheelRuntimeComposition,
 ) -> String {
-    let families = known_therock_families().join(", ");
-    let auto_detected = matches!(source, "host" | "managed-runtime");
-    let mut hint = String::new();
-
-    if auto_detected {
-        let _ = write!(
-            hint,
-            "no installable TheRock {} runtime was found for the auto-detected GPU family `{family}`.\n\
-             Re-run with an explicit package family: `rocm install sdk --family <FAMILY>`.\n\
-             Recognized families: {families}.",
-            channel.as_str()
-        );
-    } else {
-        let _ = write!(
-            hint,
-            "no installable TheRock {} runtime was found for the requested package family `{family}`.\n\
-             Recognized families: {families}.",
-            channel.as_str()
-        );
+    let mut hasher = Sha256::new();
+    hasher.update(composition.source_layout_generation.as_bytes());
+    for package_spec in &composition.package_specs {
+        hasher.update([0]);
+        hasher.update(package_spec.as_bytes());
     }
-
-    let other_channel = match channel {
-        TheRockChannel::Release => "nightly",
-        TheRockChannel::Nightly => "release",
-    };
-    let alternate_format = match format {
-        "wheel" if !runtime_is_windows() => Some("tarball"),
-        "tarball" => Some("wheel"),
-        _ => None,
-    };
-    match alternate_format {
-        Some(alternate_format) => {
-            let _ = write!(
-                hint,
-                "\nIf your GPU is newer than the {} packages, try `--channel {other_channel}` or `--format {alternate_format}`.",
-                channel.as_str()
-            );
-        }
-        None => {
-            let _ = write!(
-                hint,
-                "\nIf your GPU is newer than the {} packages, try `--channel {other_channel}`.",
-                channel.as_str()
-            );
-        }
+    hasher.update([0]);
+    hasher.update(b"rocm-sdk-target");
+    if let Some(target) = &composition.rocm_sdk_target {
+        hasher.update([0]);
+        hasher.update(target.as_bytes());
     }
-
-    hint
+    let fingerprint = hex_lower(&hasher.finalize());
+    slugify(&format!(
+        "{}-wheel-multi-arch-{version}-{}",
+        channel.as_str(),
+        &fingerprint[..16]
+    ))
 }
 
 const fn platform_tarball_token() -> &'static str {
@@ -3472,78 +1120,56 @@ fn managed_runtime_root(paths: &AppPaths, format: &str, runtime_key: &str) -> Pa
         .join(runtime_key)
 }
 
-fn runtime_registry_dir(paths: &AppPaths) -> PathBuf {
-    paths.data_dir.join("runtimes").join("registry")
+/// Where to build a runtime, resolved to its real location on disk first.
+///
+/// `install sdk` writes this path into three places that all outlive the command:
+/// the registry manifest, the sidecar beside the runtime, and — via `uv` — the
+/// `#!` line of every console script in the venv. So the path handed to the
+/// installer has to name where the files land, not the route taken to get there.
+/// Reaching `data/runtimes` through a symlink is enough to make those differ, and
+/// once the link goes the runtime reports itself installed at a folder that is not
+/// there while the files sit untouched next door.
+///
+/// Applies to `--prefix` too, which has the identical failure mode.
+///
+/// Only the root is resolved. `python_executable` is derived from it and must
+/// keep the venv's own `bin/python`, which is itself a symlink to the base
+/// interpreter — resolving that would record the system Python and break venv
+/// semantics. The adopt path already draws the line in the same place: see
+/// `runtime_adopt::adopt_runtime_from_probe`, which canonicalizes the install root next to
+/// `absolute_existing_file_path_preserving_symlink` for the interpreter.
+fn resolved_install_root(
+    paths: &AppPaths,
+    format: &str,
+    runtime_key: &str,
+    prefix: Option<PathBuf>,
+) -> PathBuf {
+    let requested = prefix.unwrap_or_else(|| managed_runtime_root(paths, format, runtime_key));
+    rocm_core::resolve_path_through_symlinks(&requested)
 }
 
-fn runtime_manifest_path(paths: &AppPaths, runtime_key: &str) -> PathBuf {
-    runtime_registry_dir(paths).join(format!("{runtime_key}.json"))
+/// The folders a tarball install writes to before it downloads: the TheRock
+/// download cache, and `install_root`, marked as ROCm CLI's own when this is
+/// what creates it (so `rocm uninstall` may remove it later) and refused when
+/// it already holds something.
+fn prepare_tarball_install_root(paths: &AppPaths, install_root: &Path) -> Result<()> {
+    fs::create_dir_all(paths.cache_dir.join("therock"))?;
+    rocm_core::create_marked_root(install_root)?;
+    ensure_tarball_install_target_is_clean(install_root)
 }
 
-fn save_runtime_manifest(paths: &AppPaths, manifest: &InstalledRuntimeManifest) -> Result<()> {
-    let manifest = manifest.clone().normalize_storage_paths();
-    let registry_path = runtime_manifest_path(paths, &manifest.runtime_key);
-    fs::create_dir_all(
-        registry_path
-            .parent()
-            .context("runtime manifest registry path has no parent directory")?,
-    )?;
-    fs::write(
-        &registry_path,
-        serde_json::to_vec_pretty(&manifest).context("failed to serialize runtime manifest")?,
-    )
-    .with_context(|| format!("failed to write {}", registry_path.display()))?;
-
-    let local_manifest_path = manifest.install_root.join(".rocm-cli-runtime.json");
-    fs::write(
-        &local_manifest_path,
-        serde_json::to_vec_pretty(&manifest)
-            .context("failed to serialize local runtime manifest")?,
-    )
-    .with_context(|| format!("failed to write {}", local_manifest_path.display()))?;
+/// Refuses to extract a tarball into a root that already holds a payload.
+///
+/// "Holds a payload" is [`rocm_core::install_root_has_payload`]: dot-entries (the
+/// runtime marker) do not count, so a root that has only been prepared passes.
+fn ensure_tarball_install_target_is_clean(install_root: &Path) -> Result<()> {
+    if rocm_core::install_root_has_payload(install_root)? {
+        bail!(
+            "tarball install target {} is not empty; choose a clean prefix or remove the old extraction first",
+            install_root.display()
+        );
+    }
     Ok(())
-}
-
-pub(crate) fn load_runtime_manifests(paths: &AppPaths) -> Result<Vec<InstalledRuntimeManifest>> {
-    let registry_dir = runtime_registry_dir(paths);
-    if !registry_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-
-    let mut manifests = Vec::new();
-    for entry in fs::read_dir(&registry_dir)
-        .with_context(|| format!("failed to read {}", registry_dir.display()))?
-    {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-        let bytes =
-            fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
-        if let Ok(manifest) = serde_json::from_slice::<InstalledRuntimeManifest>(&bytes) {
-            manifests.push(manifest.normalize_host_paths());
-        }
-    }
-    manifests.sort_by_key(|manifest| std::cmp::Reverse(manifest.installed_at_unix_ms));
-    Ok(manifests)
-}
-
-fn has_nontrivial_directory_contents(path: &Path) -> Result<bool> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    let entries =
-        fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?;
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 fn venv_python_path(install_root: &Path) -> PathBuf {
@@ -3562,19 +1188,83 @@ fn slugify(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{test_paths, test_runtime_manifest};
     use super::*;
 
-    static PYTHON_RESOLVER_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// The install report links the probe's library directories when the host is
+    /// WSL, and touches nothing otherwise. Driven with the gate supplied, so both
+    /// branches run on every Unix host; the real gate is tested in
+    /// `runtime_rocdxg::tests` through a simulated host root (hooks lane).
+    ///
+    /// Known gaps: no test fails when the `report_runtime_librocdxg_link` call
+    /// in `install_wheel_runtime` is deleted (only the compiler's `dead_code`
+    /// lint notices), and a different directory list passed to the core entry
+    /// from inside the wrapper is caught by nothing.
+    #[cfg(unix)]
     #[test]
-    fn tarball_space_preflight_skips_when_the_download_size_is_unknown() {
-        // No HEAD response (unroutable host) must not block an install.
-        let temp = std::env::temp_dir();
-        let warning = preflight_tarball_space("http://127.0.0.1:1/rocm.tar.gz", &temp, &temp)
-            .expect("an unknown download size must not fail the preflight");
-        assert_eq!(
-            warning, None,
-            "an unknown download size must not produce an extraction warning either"
+    fn the_install_report_links_only_the_probes_library_directories_when_wsl() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lib = dir.path().join("lib");
+        let elsewhere = dir.path().join("elsewhere");
+        for d in [&lib, &elsewhere] {
+            fs::create_dir_all(d).expect("dir");
+            fs::write(d.join("libhsa-runtime64.so.1"), "").expect("runtime");
+            fs::write(d.join("librocdxg.so.1"), "own").expect("copy");
+        }
+        let probe = RocmSdkPythonProbe {
+            library_paths: vec![lib.clone()],
+            root_path: Some(elsewhere.clone()),
+            ..RocmSdkPythonProbe::default()
+        };
+
+        let mut off = String::new();
+        report_runtime_librocdxg_link_when(&mut off, false, &probe);
+        assert!(off.is_empty(), "{off}");
+        assert!(lib.join("librocdxg.so").symlink_metadata().is_err());
+
+        let mut on = String::new();
+        report_runtime_librocdxg_link_when(&mut on, true, &probe);
+        // The whole line, indent included: a copy path or a lost indent changes it.
+        assert!(
+            on.starts_with(&format!(
+                "  librocdxg: linked {} to the runtime's own copy",
+                lib.join("librocdxg.so").display()
+            )) && on.ends_with('\n'),
+            "{on}"
+        );
+        assert_eq!(fs::read(lib.join("librocdxg.so")).expect("link"), b"own");
+        assert!(
+            elsewhere.join("librocdxg.so").symlink_metadata().is_err(),
+            "only the probe's library paths are linked"
+        );
+    }
+
+    /// `--format tarball` installs no Python, so a Python choice cannot be honoured
+    /// and is refused before anything is resolved or downloaded. The refusal comes
+    /// ahead of the platform's tarball check so it reads the same on every host.
+    #[test]
+    fn python_version_is_refused_for_a_tarball_install() {
+        let (_root, paths) = test_paths("tarball-python-version-refused");
+        let error = install_sdk(
+            &paths,
+            SdkInstallRequest {
+                channel: "release",
+                format: "tarball",
+                prefix: None,
+                version_selector: None,
+                family_override: None,
+                python_version: Some("3.12"),
+                dry_run: true,
+                include_devel: false,
+                consent: SdkInstallConsent::Ask,
+            },
+        )
+        .expect_err("a tarball install has no Python to choose");
+        assert!(
+            error
+                .to_string()
+                .contains("--python-version applies only to wheel installs"),
+            "{error}"
         );
     }
 
@@ -3600,394 +1290,6 @@ mod tests {
     }
 
     #[test]
-    fn write_file_atomically_reports_a_full_disk_clearly() {
-        // Exercise the mapping the write path uses, without filling a disk.
-        let error = disk_space::map_write_error(
-            std::io::Error::from(std::io::ErrorKind::StorageFull),
-            Path::new("/cache/rocm.tar.gz.tmp"),
-        );
-        let text = format!("{error:#}");
-        assert!(text.contains("ran out of disk space"), "{text}");
-    }
-
-    /// The temp name keeps every extension, so a cleanup sweep over a cache
-    /// directory can still tell what a leftover was going to be.
-    #[test]
-    fn temp_sibling_path_preserves_multi_dot_file_names() {
-        let temp = temp_sibling_path(
-            Path::new("/tmp/cache/sdk.tar.gz"),
-            std::ffi::OsStr::new("test"),
-        )
-        .unwrap();
-        let name = temp.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(name, "sdk.tar.gz.tmp-test");
-        assert_eq!(temp.parent().unwrap(), Path::new("/tmp/cache"));
-    }
-
-    #[test]
-    fn concurrent_atomic_writes_do_not_remove_a_published_destination() {
-        let root = std::env::temp_dir().join(format!(
-            "rocm-atomic-collision-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let destination = root.join("sdk.tar.gz");
-        let before_publish = std::sync::Arc::new(std::sync::Barrier::new(2));
-
-        let writers: Vec<_> = [b"first".as_slice(), b"second".as_slice()]
-            .into_iter()
-            .enumerate()
-            .map(|(writer, bytes)| {
-                let destination = destination.clone();
-                let before_publish = std::sync::Arc::clone(&before_publish);
-                std::thread::spawn(move || {
-                    write_file_atomically_with(
-                        &destination,
-                        bytes,
-                        |attempt| {
-                            if attempt == 0 {
-                                std::ffi::OsString::from("same-millisecond")
-                            } else {
-                                std::ffi::OsString::from(format!(
-                                    "same-millisecond-{writer}-{attempt}"
-                                ))
-                            }
-                        },
-                        || {
-                            before_publish.wait();
-                        },
-                    )
-                })
-            })
-            .collect();
-
-        for writer in writers {
-            writer.join().unwrap().unwrap();
-        }
-        let published = fs::read(&destination).expect("a writer must remain published");
-        let _ = fs::remove_dir_all(&root);
-        assert!(published == b"first" || published == b"second");
-    }
-
-    #[test]
-    fn concurrent_cached_publications_use_distinct_staging_files() {
-        let root = std::env::temp_dir().join(format!(
-            "rocm-cache-publish-collision-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let destination = root.join("index.body");
-        let before_publish = std::sync::Arc::new(std::sync::Barrier::new(2));
-
-        let writers: Vec<_> = [b"first".as_slice(), b"second".as_slice()]
-            .into_iter()
-            .map(|bytes| {
-                let destination = destination.clone();
-                let before_publish = std::sync::Arc::clone(&before_publish);
-                std::thread::spawn(move || {
-                    let staged = stage_file_for_atomic_publish(&destination, bytes)?;
-                    before_publish.wait();
-                    publish_staged_file(&staged, &destination)
-                })
-            })
-            .collect();
-
-        for writer in writers {
-            writer.join().unwrap().unwrap();
-        }
-        let published = fs::read(&destination).expect("a cache writer must remain published");
-        let leftovers: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| name.to_string_lossy().contains(".tmp-"))
-            .collect();
-        let _ = fs::remove_dir_all(&root);
-        assert!(published == b"first" || published == b"second");
-        assert!(
-            leftovers.is_empty(),
-            "staged cache files leaked: {leftovers:?}"
-        );
-    }
-
-    #[test]
-    fn failed_cached_publication_preserves_destination_and_cleans_staging_file() {
-        let root = std::env::temp_dir().join(format!(
-            "rocm-cache-publish-failure-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let destination = root.join("index.body");
-        fs::write(&destination, b"published").unwrap();
-        let staged = stage_file_for_atomic_publish(&destination, b"replacement").unwrap();
-
-        publish_staged_file_with(&staged, &destination, |_, _| {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "simulated cache publication failure",
-            ))
-        })
-        .expect_err("simulated cache publication failure must be returned");
-
-        assert_eq!(fs::read(&destination).unwrap(), b"published");
-        assert!(
-            !staged.exists(),
-            "failed publication leaked its staging file"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    fn cached_http_entry(generation: &str) -> CachedHttpCacheEntry {
-        CachedHttpCacheEntry {
-            metadata: CachedHttpMetadata {
-                url: format!("https://example.invalid/{generation}"),
-                etag: Some(format!("etag-{generation}")),
-                last_modified: None,
-                signature: Some(CachedHttpSignatureMetadata {
-                    url: format!("https://example.invalid/{generation}.sig"),
-                    verified_at_unix_ms: 1,
-                    public_key_source: generation.to_owned(),
-                }),
-                fetched_at_unix_ms: 2,
-            },
-            body: format!("body-{generation}"),
-            signature_bytes: Some(generation.as_bytes().to_vec()),
-        }
-    }
-
-    #[test]
-    fn concurrent_cached_http_commits_publish_one_complete_generation() {
-        let root = std::env::temp_dir().join(format!(
-            "rocm-cache-generation-collision-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let destination = root.join("index.json");
-        let before_publish = std::sync::Arc::new(std::sync::Barrier::new(2));
-
-        let writers: Vec<_> = ["first", "second"]
-            .into_iter()
-            .enumerate()
-            .map(|(writer, generation)| {
-                let destination = destination.clone();
-                let before_publish = std::sync::Arc::clone(&before_publish);
-                std::thread::spawn(move || {
-                    let entry = cached_http_entry(generation);
-                    write_cached_http_entry_with(
-                        &destination,
-                        &entry,
-                        |attempt| {
-                            if attempt == 0 {
-                                OsString::from("same-millisecond")
-                            } else {
-                                OsString::from(format!("same-millisecond-{writer}-{attempt}"))
-                            }
-                        },
-                        || {
-                            before_publish.wait();
-                        },
-                        publish_temp_file,
-                    )
-                })
-            })
-            .collect();
-
-        for writer in writers {
-            writer.join().unwrap().unwrap();
-        }
-        let published: CachedHttpCacheEntry =
-            serde_json::from_slice(&fs::read(&destination).unwrap()).unwrap();
-        let leftovers: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| name.to_string_lossy().contains(".tmp-"))
-            .collect();
-        let _ = fs::remove_dir_all(&root);
-
-        assert!(
-            published == cached_http_entry("first") || published == cached_http_entry("second"),
-            "published cache mixed generations: {published:?}"
-        );
-        assert!(leftovers.is_empty(), "cache commit leaked: {leftovers:?}");
-    }
-
-    #[test]
-    fn failed_cached_http_commit_preserves_previous_complete_generation() {
-        let root = std::env::temp_dir().join(format!(
-            "rocm-cache-generation-failure-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let destination = root.join("index.json");
-        let previous = cached_http_entry("previous");
-        write_cached_http_entry(&destination, &previous).unwrap();
-
-        write_cached_http_entry_with(
-            &destination,
-            &cached_http_entry("replacement"),
-            |attempt| OsString::from(format!("commit-failure-{attempt}")),
-            || {},
-            |tmp, path| {
-                let staged: CachedHttpCacheEntry =
-                    serde_json::from_slice(&fs::read(tmp).unwrap()).unwrap();
-                assert_eq!(staged, cached_http_entry("replacement"));
-                assert_eq!(path, destination);
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "simulated cache generation commit failure",
-                ))
-            },
-        )
-        .expect_err("simulated commit failure must be returned");
-
-        let preserved: CachedHttpCacheEntry =
-            serde_json::from_slice(&fs::read(&destination).unwrap()).unwrap();
-        let leftovers: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        let _ = fs::remove_dir_all(&root);
-
-        assert_eq!(preserved, previous);
-        assert_eq!(leftovers, vec![OsString::from("index.json")]);
-    }
-
-    #[test]
-    fn failed_atomic_replace_preserves_destination_and_cleans_temp() {
-        let root = std::env::temp_dir().join(format!(
-            "rocm-atomic-replace-failure-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let destination = root.join("sdk.tar.gz");
-        fs::write(&destination, b"published").unwrap();
-
-        write_file_atomically_with_publish(
-            &destination,
-            b"replacement",
-            |attempt| OsString::from(format!("replace-failure-{attempt}")),
-            || {},
-            |tmp, path| {
-                assert_eq!(fs::read(tmp).unwrap(), b"replacement");
-                assert_eq!(path, destination);
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "simulated atomic replacement failure",
-                ))
-            },
-        )
-        .expect_err("simulated replacement failure must be returned");
-
-        assert_eq!(fs::read(&destination).unwrap(), b"published");
-        let leftovers: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        let _ = fs::remove_dir_all(&root);
-        assert_eq!(leftovers, vec![OsString::from("sdk.tar.gz")]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn atomic_temp_name_preserves_non_unicode_file_name_bytes() {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
-        let file_name = std::ffi::OsString::from_vec(b"sdk-\xff.tar.gz".to_vec());
-        let destination = Path::new("/tmp").join(&file_name);
-        let temp = temp_sibling_path(&destination, std::ffi::OsStr::new("collision")).unwrap();
-
-        let mut expected = file_name.into_vec();
-        expected.extend_from_slice(b".tmp-collision");
-        assert_eq!(temp.file_name().unwrap().as_bytes(), expected);
-    }
-
-    /// Regression: a failed write must not leave a `.tmp-*` scratch file
-    /// behind. The name is unique per attempt, so before this an orphan
-    /// accumulated per retry — and when the failure is a full disk, those
-    /// orphans are exactly what keeps it full.
-    ///
-    /// Provokes the failure by pointing the destination at a non-empty
-    /// directory: the temp file is written, then neither the rename nor the
-    /// replace fallback can succeed. Portable, unlike an out-of-space test.
-    #[test]
-    fn write_file_atomically_cleans_up_temp_when_the_rename_fails() {
-        let root = std::env::temp_dir().join(format!(
-            "rocm-atomic-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        let occupied = root.join("sdk.tar.gz");
-        fs::create_dir_all(occupied.join("nested")).unwrap();
-        fs::write(occupied.join("nested").join("keep"), b"x").unwrap();
-
-        write_file_atomically(&occupied, b"payload")
-            .expect_err("renaming onto a non-empty directory should fail");
-
-        let leftovers: Vec<String> = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".tmp-"))
-            .collect();
-        let _ = fs::remove_dir_all(&root);
-        assert!(
-            leftovers.is_empty(),
-            "failed write left temp files behind: {leftovers:?}"
-        );
-    }
-
-    /// Mirrors the `/dev/shm` reproduction from the original report: a genuine
-    /// ENOSPC, not a rename failure standing in for one.
-    ///
-    /// Ignored by default because it fills `/dev/shm`, which is shared with
-    /// anything else on the host, so it is not safe to run concurrently. Run
-    /// with `cargo test -p rocm -- --ignored write_file_atomically_cleans_up`.
-    #[test]
-    #[ignore = "fills /dev/shm to provoke ENOSPC; not safe to run concurrently"]
-    fn write_file_atomically_cleans_up_temp_on_write_failure() {
-        let shm = Path::new("/dev/shm");
-        if !shm.is_dir() {
-            eprintln!("skipping: /dev/shm unavailable");
-            return;
-        }
-        let dir = shm.join(format!("rocm-enospc-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("artifact.tar.gz");
-        // Larger than the tmpfs, so the write is guaranteed to hit ENOSPC.
-        let payload = vec![0u8; 256 * 1024 * 1024];
-
-        let mut failures = Vec::new();
-        for _ in 0..2 {
-            write_file_atomically(&dest, &payload)
-                .expect_err("writing past the end of the filesystem should fail");
-            failures.push(
-                fs::read_dir(&dir)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let destination_exists = dest.exists();
-        let _ = fs::remove_dir_all(&dir);
-
-        for leftovers in &failures {
-            assert!(
-                leftovers.is_empty(),
-                "failed write left files behind: {leftovers:?}"
-            );
-        }
-        assert!(
-            !destination_exists,
-            "destination must not exist after failure"
-        );
-    }
-
-    #[test]
     fn normalize_therock_family_maps_gfx1103_to_gfx110x_all() {
         assert_eq!(
             normalize_therock_family("gfx1103"),
@@ -4004,259 +1306,228 @@ mod tests {
     }
 
     #[test]
-    fn release_channel_prefers_stable_versions() {
-        let versions = vec![
-            "7.11.0".to_owned(),
-            "7.12.0".to_owned(),
-            "7.13.0a20260326".to_owned(),
-        ];
-        assert_eq!(
-            select_latest_version(&versions, TheRockChannel::Release),
-            Some("7.12.0".to_owned())
-        );
+    fn gfx90c_resolves_to_no_family_instead_of_the_datacenter_one() {
+        // gfx90c is the Vega iGPU in Renoir/Cezanne APUs. It used to normalize to
+        // `gfx90X-dcgpu`, so a plain `rocm install sdk` targeted data-center
+        // packages and the error listed that family as a `--family` choice.
+        assert_eq!(normalize_therock_family("gfx90c"), None);
     }
 
     #[test]
-    fn release_channel_rejects_prerelease_only_versions() {
-        let versions = vec!["7.13.0a20260326".to_owned(), "7.14.0rc1".to_owned()];
+    fn canonical_channels_use_only_their_aggregate_streams() {
+        let release = resolve_source(TheRockChannel::Release, SourceLayout::Canonical);
         assert_eq!(
-            select_latest_version(&versions, TheRockChannel::Release),
-            None
+            release.wheel_index,
+            "https://repo.amd.com/rocm/whl-multi-arch"
         );
+        assert_eq!(
+            release.tarball_catalog,
+            "https://repo.amd.com/rocm/tarball/"
+        );
+        assert_eq!(release.layout.generation(), "multi-arch-v2");
+
+        let nightly = resolve_source(TheRockChannel::Nightly, SourceLayout::Canonical);
+        assert_eq!(
+            nightly.wheel_index,
+            "https://rocm.nightlies.amd.com/whl-multi-arch"
+        );
+        assert_eq!(
+            nightly.tarball_catalog,
+            "https://rocm.nightlies.amd.com/tarball/"
+        );
+        assert_eq!(nightly.layout.generation(), "multi-arch-v2");
     }
 
     #[test]
-    fn pip_runtime_installs_pinned_devel_and_torch_stack_from_therock_index() {
-        let package_versions = TheRockPipPackageVersions {
-            rocm: "7.13.0a20260513".to_owned(),
-            torch: "2.10.0+rocm7.13.0a20260513".to_owned(),
-            torchvision: "0.25.0+rocm7.13.0a20260513".to_owned(),
-            torchaudio: "2.10.0+rocm7.13.0a20260513".to_owned(),
-            compatibility_key: "7.13.0a20260513".to_owned(),
-        };
-        let package_specs = therock_pip_package_specs(&package_versions);
-
-        assert_eq!(
-            package_specs,
-            vec![
-                "rocm[libraries,devel]==7.13.0a20260513".to_owned(),
-                "torch==2.10.0+rocm7.13.0a20260513".to_owned(),
-                "torchvision==0.25.0+rocm7.13.0a20260513".to_owned(),
-                "torchaudio==2.10.0+rocm7.13.0a20260513".to_owned(),
-            ]
+    fn canonical_provenance_reports_required_dry_run_fields() {
+        let source = resolve_source(TheRockChannel::Nightly, SourceLayout::Canonical);
+        let mut output = String::new();
+        render_canonical_provenance(
+            &mut output,
+            TheRockChannel::Nightly,
+            &source.wheel_index,
+            source.layout.generation(),
+            "10.1.0a20260822",
         );
+
+        assert!(output.contains("channel: nightly"));
+        assert!(output.contains("canonical_source: https://rocm.nightlies.amd.com/whl-multi-arch"));
+        assert!(output.contains("selected_rocm_version: 10.1.0a20260822"));
+        assert!(output.contains("build_date: 2026-08-22"));
+        assert!(output.contains("source_layout_generation: multi-arch-v2"));
     }
 
-    /// The downloaded archive is removed once it has been unpacked; keeping it
-    /// would double the disk cost of every installed SDK version.
+    /// The registry load itself breaks install-time ties on the runtime key,
+    /// not only the sort helper it calls: the startup update check and
+    /// `runtimes_cmd::newest_installed_runtime_manifest` both take the first
+    /// entry `load_runtime_manifests` returns, and neither re-sorts.
+    ///
+    /// Both pairings of file name and runtime key are written, so whichever
+    /// file `read_dir` returns first holds `bbb` in one of them: a load that
+    /// kept the read order for a tie picks the wrong runtime there.
     #[test]
-    fn extracting_the_sdk_archive_removes_it() -> Result<()> {
-        let (root, _paths) = test_paths("discard-archive");
-        let cache = root.join("cache");
-        let payload_dir = root.join("payload");
-        fs::create_dir_all(&cache)?;
-        fs::create_dir_all(&payload_dir)?;
-        fs::write(payload_dir.join("marker.txt"), b"sdk")?;
+    fn registry_load_breaks_install_time_ties_on_the_runtime_key() -> Result<()> {
+        for (first_file_key, second_file_key) in [("aaa", "bbb"), ("bbb", "aaa")] {
+            let (root, paths) = test_paths("registry-load-tie");
+            let registry = runtime_registry_dir(&paths);
+            fs::create_dir_all(&registry)?;
+            for (file, key) in [("first", first_file_key), ("second", second_file_key)] {
+                fs::write(
+                    registry.join(format!("{file}.json")),
+                    serde_json::to_vec_pretty(&test_runtime_manifest(
+                        key,
+                        "therock-release:gfx120X-all",
+                        2_000,
+                    ))?,
+                )?;
+            }
+            let pairing = format!("files first={first_file_key}, second={second_file_key}");
 
-        let archive = cache.join("therock-sdk.tar.gz");
-        let tar = std::process::Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&payload_dir)
-            .arg("marker.txt")
-            .status()?;
-        if !tar.success() {
-            eprintln!("skipping: tar unavailable on this host");
+            let keys = load_runtime_manifests(&paths)?
+                .into_iter()
+                .map(|manifest| manifest.runtime_key)
+                .collect::<Vec<_>>();
+            assert_eq!(keys, ["aaa", "bbb"], "{pairing}");
+            assert_eq!(
+                crate::runtimes_cmd::newest_installed_runtime_manifest(&paths)?
+                    .map(|manifest| manifest.runtime_key)
+                    .as_deref(),
+                Some("aaa"),
+                "{pairing}"
+            );
+
             let _ = fs::remove_dir_all(&root);
-            return Ok(());
         }
-        assert!(archive.is_file(), "archive fixture should exist");
-
-        let target = root.join("install");
-        fs::create_dir_all(&target)?;
-        extract_tarball_and_discard_archive(&archive, &target)?;
-
-        assert!(
-            target.join("marker.txt").is_file(),
-            "the archive contents should have been extracted"
-        );
-        assert!(
-            !archive.exists(),
-            "the archive should be removed once unpacked, found {}",
-            archive.display()
-        );
-
-        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 
-    #[test]
-    fn pip_runtime_selects_latest_common_rocm_suffix_not_latest_rocm_package() {
-        let rocm_versions = vec![
-            "7.13.0".to_owned(),
-            "7.13.1".to_owned(),
-            "7.14.0".to_owned(),
-        ];
-        let torch_versions = vec![
-            "2.9.1+rocm7.13.1".to_owned(),
-            "2.10.0+rocm7.13.1".to_owned(),
-        ];
-        let torchvision_versions = vec![
-            "0.24.0+rocm7.13.1".to_owned(),
-            "0.25.0+rocm7.13.1".to_owned(),
-        ];
-        let torchaudio_versions = vec![
-            "2.9.0+rocm7.13.1".to_owned(),
-            "2.10.0+rocm7.13.1".to_owned(),
-        ];
-
-        let selected = select_matching_pip_package_versions(
-            TheRockChannel::Release,
-            &rocm_versions,
-            &torch_versions,
-            &torchvision_versions,
-            &torchaudio_versions,
-            None,
-        )
-        .expect("expected compatible package set");
-
-        assert_eq!(selected.rocm, "7.13.1");
-        assert_eq!(selected.torch, "2.10.0+rocm7.13.1");
-        assert_eq!(selected.torchvision, "0.25.0+rocm7.13.1");
-        assert_eq!(selected.torchaudio, "2.10.0+rocm7.13.1");
-    }
-
-    #[test]
-    fn pip_runtime_rejects_date_only_rocm_suffix_matches() {
-        let rocm_versions = vec!["7.14.0a20260602".to_owned()];
-        let torch_versions = vec!["2.10.0+rocm7.13.0a20260602".to_owned()];
-        let torchvision_versions = vec!["0.25.0+rocm7.13.0a20260602".to_owned()];
-        let torchaudio_versions = vec!["2.10.0+rocm7.13.0a20260602".to_owned()];
-
-        assert!(
-            select_matching_pip_package_versions(
-                TheRockChannel::Release,
-                &rocm_versions,
-                &torch_versions,
-                &torchvision_versions,
-                &torchaudio_versions,
-                None,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn pip_runtime_selects_requested_build_date_stack() -> Result<()> {
-        let rocm_versions = vec![
-            "7.13.0a20260604".to_owned(),
-            "7.13.0a20260605".to_owned(),
-            "7.13.0a20260606".to_owned(),
-        ];
-        let torch_versions = vec![
-            "2.10.0+rocm7.13.0a20260605".to_owned(),
-            "2.10.0+rocm7.13.0a20260606".to_owned(),
-        ];
-        let torchvision_versions = vec![
-            "0.25.0+rocm7.13.0a20260605".to_owned(),
-            "0.25.0+rocm7.13.0a20260606".to_owned(),
-        ];
-        let torchaudio_versions = vec![
-            "2.10.0+rocm7.13.0a20260605".to_owned(),
-            "2.10.0+rocm7.13.0a20260606".to_owned(),
-        ];
-        let selector = RuntimeVersionSelector::build_date("06052026")?;
-
-        let selected = select_matching_pip_package_versions(
-            TheRockChannel::Release,
-            &rocm_versions,
-            &torch_versions,
-            &torchvision_versions,
-            &torchaudio_versions,
-            Some(&selector),
-        )
-        .expect("expected requested build-date package set");
-
-        assert_eq!(selected.rocm, "7.13.0a20260605");
-        assert_eq!(selected.torch, "2.10.0+rocm7.13.0a20260605");
-        assert_eq!(
-            selector,
-            RuntimeVersionSelector::BuildDate("2026-06-05".to_owned())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn pip_runtime_rejects_requested_build_date_without_matching_stack() -> Result<()> {
-        let rocm_versions = vec!["7.13.0a20260605".to_owned()];
-        let torch_versions = vec!["2.10.0+rocm7.13.0a20260606".to_owned()];
-        let torchvision_versions = vec!["0.25.0+rocm7.13.0a20260606".to_owned()];
-        let torchaudio_versions = vec!["2.10.0+rocm7.13.0a20260606".to_owned()];
-        let selector = RuntimeVersionSelector::build_date("2026-06-05")?;
-
-        assert!(
-            select_matching_pip_package_versions(
-                TheRockChannel::Release,
-                &rocm_versions,
-                &torch_versions,
-                &torchvision_versions,
-                &torchaudio_versions,
-                Some(&selector),
-            )
-            .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn simple_index_parser_strips_wheel_tags_decodes_plus_and_filters_platform() {
-        let compatibility = WheelCompatibility {
-            python_tag: "cp312".to_owned(),
-            platform_tags: vec!["win_amd64".to_owned(), "any".to_owned()],
+    /// A data dir whose `runtimes` folder is a symlink to somewhere else, plus the
+    /// real folder it points at — both canonical, so an assertion cannot pass or
+    /// fail on whether the machine's temp dir is itself behind a link.
+    ///
+    /// Deliberately not `test_paths`: that builds paths by plain `join` and never
+    /// canonicalizes, which is exactly the property under test here.
+    #[cfg(unix)]
+    fn linked_runtimes_paths(name: &str) -> (PathBuf, AppPaths, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-linked-runtimes-{name}-{}",
+            crate::test_support::unique_suffix()
+        ));
+        fs::create_dir_all(root.join("data")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let real = root.join("data").join("real-runtimes");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("data").join("runtimes")).unwrap();
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
         };
-        let html = r#"
-            <a href="torch-2.10.0%2Brocm7.13.0a20260513-cp312-cp312-win_amd64.whl">torch-2.10.0%2Brocm7.13.0a20260513-cp312-cp312-win_amd64.whl</a>
-            <a href="torch-2.11.0%2Brocm7.13.0a20260514-cp313-cp313-win_amd64.whl">torch-2.11.0%2Brocm7.13.0a20260514-cp313-cp313-win_amd64.whl</a>
-            <a href="torch-2.12.0+rocm7.13.0a20260515-cp312-cp312-linux_x86_64.whl">torch-2.12.0+rocm7.13.0a20260515-cp312-cp312-linux_x86_64.whl</a>
-        "#;
+        (root, paths, real)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_runtimes_paths_gives_each_call_its_own_root_even_for_one_label() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| {
+            linked_runtimes_paths("same-label").0
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn install_root_resolves_a_symlinked_runtimes_folder() {
+        // The e2e harness points a scenario's `data/runtimes` at a shared tree this
+        // way. Recording the link's path made the runtime name a folder that
+        // vanished with the scenario, while the files stayed where they were
+        // written (rocm-cli#315).
+        let (root, paths, real) = linked_runtimes_paths("resolves");
+        let runtime_key = "release-wheel-gfx120x-all-7-14-0";
+
+        let resolved = resolved_install_root(&paths, "wheel", runtime_key, None);
+
+        assert_eq!(resolved, real.join("wheel").join(runtime_key));
+        assert!(
+            !resolved.starts_with(paths.data_dir.join("runtimes")),
+            "the recorded root must not be expressed through the link: {}",
+            resolved.display()
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn install_root_resolves_a_symlinked_prefix() {
+        // `--prefix` has the identical failure mode, so it gets the identical fix.
+        let (root, paths, real) = linked_runtimes_paths("prefix");
+        let prefix = paths.data_dir.join("runtimes").join("chosen-env");
+
+        let resolved = resolved_install_root(&paths, "wheel", "unused-key", Some(prefix));
+
+        assert_eq!(resolved, real.join("chosen-env"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn install_root_resolves_the_tarball_format_too() {
+        let (root, paths, real) = linked_runtimes_paths("tarball");
+        let runtime_key = "release-tarball-gfx120x-all-7-14-0";
+
+        let resolved = resolved_install_root(&paths, "tarball", runtime_key, None);
+
+        assert_eq!(resolved, real.join("tarball").join(runtime_key));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_root_is_unchanged_when_nothing_is_linked() {
+        // Guards against gratuitous rewriting: on an ordinary tree the recorded
+        // root must still be the plain layout path, so existing installs and the
+        // paths compared against them do not move.
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-plain-runtimes-{}-{}",
+            std::process::id(),
+            unix_time_millis()
+        ));
+        fs::create_dir_all(root.join("data")).unwrap();
+        // Resolved rather than canonicalized: on Windows `canonicalize` returns a
+        // verbatim `\\?\C:\…` path, so the expectation would carry a prefix the
+        // resolver deliberately strips and the test would fail on that rather than
+        // on whether the layout path moved.
+        let root = rocm_core::resolve_path_through_symlinks(&root);
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let runtime_key = "release-wheel-gfx120x-all-7-14-0";
 
         assert_eq!(
-            parse_simple_index_versions(html, "torch", Some(&compatibility)),
-            vec!["2.10.0+rocm7.13.0a20260513".to_owned()]
+            resolved_install_root(&paths, "wheel", runtime_key, None),
+            managed_runtime_root(&paths, "wheel", runtime_key)
         );
-    }
-
-    #[test]
-    fn python_venv_args_use_python_default_linking() {
-        let args = python_venv_args(Path::new("/mnt/d/path/to/rocm"));
-
-        assert!(!args.iter().any(|arg| arg == "--copies"));
-        assert_eq!(args.last().map(String::as_str), Some("/mnt/d/path/to/rocm"));
-    }
-
-    #[test]
-    fn python_venv_args_target_install_root() {
-        let args = python_venv_args(Path::new("/mnt/envs/my-env"));
-        assert_eq!(args, vec!["-m", "venv", "/mnt/envs/my-env"]);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
     fn managed_uv_cache_sits_under_the_data_dir_for_generated_runtime_folders() {
         let (_root, paths) = test_paths("managed-uv-cache");
-        let runtime_key = "release-wheel-gfx120x-all-7-14-0";
+        let runtime_key = "release-wheel-multi-arch-7-14-0";
         let install_root = managed_runtime_root(&paths, "wheel", runtime_key);
         assert!(install_root.starts_with(&paths.data_dir));
         // Without --prefix the generated runtime folder is itself under the data dir, so
-        // the uv cache shares a filesystem with the environment it populates.
+        // the uv cache is reachable from the environment it populates without crossing a
+        // mount point.
         assert!(managed_uv_cache_dir(&paths.data_dir).starts_with(&paths.data_dir));
     }
 
     #[test]
     fn uv_cache_does_not_follow_a_prefix_install_root() {
         // Documents a known gap rather than an intended behavior: `--prefix` relocates
-        // install_root only, while the uv cache stays keyed off the data dir. When the two
-        // land on different filesystems uv falls back to copying. Tracked separately; see
+        // install_root only, while the uv cache stays keyed off the data dir. When reaching
+        // one from the other crosses a mount point uv falls back to copying — it is the
+        // mount, not the filesystem, so a bind mount is enough. Tracked separately; see
         // the `--prefix` non-goal on the PR that introduced the colocation.
         let (_root, paths) = test_paths("prefix-uv-cache");
         let prefix_root = PathBuf::from("/mnt/elsewhere/envs/my-env");
@@ -4271,699 +1542,186 @@ mod tests {
     }
 
     #[test]
-    fn managed_python_defaults_to_312() {
-        assert_eq!(DEFAULT_MANAGED_PYTHON_VERSION, "3.12");
-    }
-
-    #[test]
-    fn managed_python_manifest_round_trips() -> Result<()> {
-        let (root, paths) = test_paths("managed-python-manifest");
-        let manifest = ManagedPythonManifest {
-            executable: paths
-                .data_dir
-                .join("tools")
-                .join("python")
-                .join("python.exe"),
-            version: "3.12".to_owned(),
-            installed_at_unix_ms: 123,
-        };
-
-        save_managed_python_manifest(&paths, &manifest)?;
-        let loaded = load_managed_python_manifest(&paths)?.expect("manifest should load");
-
-        fs::remove_dir_all(root).ok();
-        assert_eq!(loaded.executable, manifest.executable);
-        assert_eq!(loaded.version, "3.12");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn python_launcher_prefers_path_python_before_saved_managed_python() -> Result<()> {
-        if current_platform_wheel_tags().is_err() {
-            // No wheel platform tag for this host (e.g. macOS): every python fails
-            // the wheel-compatibility check, so resolution always falls through to
-            // the managed/uv path regardless of PATH. Nothing to assert here.
-            return Ok(());
-        }
-        let (root, paths) = test_paths("python-prefers-path");
-        let bin_dir = root.join("bin");
-        fs::create_dir_all(&bin_dir)?;
-        let path_python = write_fake_python_with_venv(&bin_dir, "python")?;
-        let managed_python = paths.data_dir.join("tools").join("python").join("python");
-        fs::create_dir_all(managed_python.parent().expect("managed python parent"))?;
-        fs::write(&managed_python, "not used")?;
-        let manifest = ManagedPythonManifest {
-            executable: managed_python,
-            version: "3.12".to_owned(),
-            installed_at_unix_ms: 123,
-        };
-        save_managed_python_manifest(&paths, &manifest)?;
-        // Keep the search hermetic: including the real PATH lets a genuine cp312
-        // python (present on CI) win over the fake one and breaks the
-        // executable assertion. The fake alone is all this test needs.
-        let launcher = resolve_python_launcher_in(
-            &paths,
-            &PythonResolverEnv {
-                python_override: None,
-                search_dirs: vec![bin_dir],
-            },
-        )?;
-        assert_eq!(launcher.source, "path");
-        assert!(
-            launcher.executable.is_absolute(),
-            "PATH launcher should resolve to an absolute executable: {}",
-            launcher.executable.display()
+    fn the_dry_run_quoter_quotes_package_extras() {
+        assert_eq!(shell_quote("package[extra]"), "'package[extra]'");
+        assert_eq!(
+            shell_quote("C:\\Program Files\\Python\\python.exe"),
+            "'C:\\Program Files\\Python\\python.exe'"
         );
-        let launcher_path = launcher
-            .executable
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        let expected_path = path_python
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        assert_eq!(launcher_path, expected_path);
-        assert!(path_python.exists());
-        fs::remove_dir_all(root).ok();
-        Ok(())
     }
 
-    #[test]
-    #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
-    fn python_venv_probe_temp_root_uses_windows_temp_env() -> Result<()> {
-        if !runtime_is_windows() {
-            return Ok(());
-        }
-        let _guard = PYTHON_RESOLVER_TEST_ENV_LOCK.lock().unwrap();
-        let (root, _paths) = test_paths("python-probe-temp-root");
-        let temp_root = root.join("Temp");
-        fs::create_dir_all(&temp_root)?;
-        let old_temp = std::env::var_os("TEMP");
-        let old_tmp = std::env::var_os("TMP");
-        let old_localappdata = std::env::var_os("LOCALAPPDATA");
-        unsafe {
-            std::env::set_var("TEMP", &temp_root);
-            std::env::remove_var("TMP");
-            std::env::remove_var("LOCALAPPDATA");
-        }
-        let probe_root = python_venv_probe_temp_root();
-        unsafe {
-            match old_temp {
-                Some(value) => std::env::set_var("TEMP", value),
-                None => std::env::remove_var("TEMP"),
-            }
-            match old_tmp {
-                Some(value) => std::env::set_var("TMP", value),
-                None => std::env::remove_var("TMP"),
-            }
-            match old_localappdata {
-                Some(value) => std::env::set_var("LOCALAPPDATA", value),
-                None => std::env::remove_var("LOCALAPPDATA"),
-            }
-        }
-        let probe_root = probe_root?;
-        assert!(
-            probe_root.starts_with(&temp_root),
-            "probe root should stay under TEMP: {} not under {}",
-            probe_root.display(),
-            temp_root.display()
-        );
-        assert!(
-            !probe_root.to_string_lossy().starts_with("/tmp/"),
-            "Windows probe root must not use Unix /tmp: {}",
-            probe_root.display()
-        );
-        fs::remove_dir_all(&probe_root).ok();
-        fs::remove_dir_all(root).ok();
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn python_launcher_prefers_path_python_over_managed_when_venv_capable() -> Result<()> {
-        if current_platform_wheel_tags().is_err() {
-            // No wheel platform tag for this host (e.g. macOS): every python fails
-            // the wheel-compatibility check, so resolution always falls through to
-            // the managed/uv path regardless of PATH. Nothing to assert here.
-            return Ok(());
-        }
-        let (root, paths) = test_paths("python-path-over-managed");
-        let bin_dir = root.join("bin");
-        fs::create_dir_all(&bin_dir)?;
-        let path_python = write_fake_python_with_venv(&bin_dir, "python3")?;
-        let managed_dir = paths.data_dir.join("tools").join("python");
-        fs::create_dir_all(&managed_dir)?;
-        let managed_python = write_fake_python_with_venv(&managed_dir, "python")?;
-        let manifest = ManagedPythonManifest {
-            executable: managed_python,
-            version: "3.12".to_owned(),
-            installed_at_unix_ms: 123,
-        };
-        save_managed_python_manifest(&paths, &manifest)?;
-        let launcher = resolve_python_launcher_in(
-            &paths,
-            &PythonResolverEnv {
-                python_override: None,
-                search_dirs: vec![bin_dir],
-            },
-        )?;
-
-        assert_eq!(launcher.source, "path");
-        assert!(path_python.exists());
-        fs::remove_dir_all(root).ok();
-        Ok(())
-    }
-
-    /// The interpreter search must look only where it is told to look.
+    /// The dry-run's `command:` line is printed as the command to run, and the
+    /// install root in it comes from a `--prefix` the local assistant can
+    /// choose (`install_sdk_dry_run` is model-callable). The double-quoting
+    /// helper that line used to be built with returned `` /tmp/`id` `` completely bare — no
+    /// trigger character in it — and wrapped `/tmp/$(id)` in double quotes,
+    /// where substitution still fires. Both ran on paste.
     ///
-    /// This is the property that keeps the resolver out of the process
-    /// environment. While it read `PATH` itself, the only way to steer it was to
-    /// overwrite `PATH` for the whole process — which, under `cargo test`, also
-    /// hid `tar` and every other PATH-resolved binary from the unrelated tests
-    /// sharing that process.
+    /// This asks the quoter the line is built with, `shell_quote`; scenario
+    /// therock-next-15 checks the rendered line itself end to end.
+    ///
+    /// Asked of a real `sh`, not of a word-splitter. That distinction is the
+    /// whole test: `shlex` is a *splitter*, so it hands back
+    /// `` /tmp/`id` `` unchanged and reports a clean round-trip for precisely
+    /// the value that executes. Only a shell models expansion, so only a shell
+    /// can answer "would this run something". Written with `shlex` first, this
+    /// test passed against the defect it exists to catch.
     #[cfg(unix)]
     #[test]
-    fn python_path_search_only_uses_the_given_directories() -> Result<()> {
-        let (root, _paths) = test_paths("python-search-scope");
-        let bin_dir = root.join("bin");
-        fs::create_dir_all(&bin_dir)?;
-        write_fake_python_with_venv(&bin_dir, "python3")?;
-
-        assert!(
-            python_path_candidates(&[]).is_empty(),
-            "an empty search list must yield no candidates even though the real PATH has a python"
-        );
-        let candidates = python_path_candidates(std::slice::from_ref(&bin_dir));
-        assert!(
-            candidates
-                .iter()
-                .all(|candidate| candidate.starts_with(&bin_dir)),
-            "the search must stay inside the given directories: {candidates:?}"
-        );
-        assert_eq!(candidates.len(), 1, "expected exactly the fixture python");
-
-        fs::remove_dir_all(root).ok();
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn write_fake_python_with_venv(dir: &Path, name: &str) -> Result<PathBuf> {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        let script = r#"#!/bin/sh
-if [ "$1" = "-c" ]; then
-  echo cp312
-  exit 0
-fi
-if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
-  /bin/mkdir -p "$3/bin"
-  /bin/cat > "$3/bin/python" <<'PY'
-#!/bin/sh
-echo Python 3.12.10
-PY
-  /bin/chmod +x "$3/bin/python"
-  exit 0
-fi
-echo Python 3.12.10
-"#;
-        fs::write(&path, script)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
-        Ok(path)
-    }
-
-    #[test]
-    fn display_command_quotes_package_extras() {
-        assert_eq!(quote_display_arg("package[extra]"), "\"package[extra]\"");
-        assert_eq!(
-            quote_display_arg("C:\\Program Files\\Python\\python.exe"),
-            "\"C:\\Program Files\\Python\\python.exe\""
-        );
-    }
-
-    #[test]
-    fn runtime_key_includes_version_for_side_by_side_installs() {
-        assert_eq!(
-            runtime_key(
-                TheRockChannel::Release,
-                "wheel",
-                "gfx120X-all",
-                Some("7.13.0a20260416")
-            ),
-            "release-wheel-gfx120x-all-7-13-0a20260416"
-        );
-    }
-
-    #[test]
-    fn metadata_cache_paths_stay_under_rocm_cli_cache() {
-        let (root, paths) = test_paths("metadata-cache-paths");
-        let (body, metadata) = metadata_cache_paths(&paths, "simple-index:https://example.invalid");
-
-        assert!(body.starts_with(paths.cache_dir.join("therock").join("metadata")));
-        assert_eq!(
-            body.extension().and_then(|value| value.to_str()),
-            Some("body")
-        );
-        assert_eq!(
-            metadata.extension().and_then(|value| value.to_str()),
-            Some("json")
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn metadata_signature_paths_are_sidecars() {
-        let (root, paths) = test_paths("metadata-signature-paths");
-        let (body, _) = metadata_cache_paths(&paths, "simple-index:https://example.invalid");
-
-        assert_eq!(
-            metadata_signature_url("https://example.invalid/index").as_str(),
-            "https://example.invalid/index.sig"
-        );
-        assert_eq!(
-            metadata_signature_path(&body)
-                .extension()
-                .and_then(|value| value.to_str()),
-            Some("sig")
-        );
-        assert!(metadata_signature_path(&body).starts_with(&paths.cache_dir));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn metadata_signature_policy_requires_public_key_when_enabled() {
-        let (root, paths) = test_paths("metadata-signature-requires-key");
-        let policy = MetadataSignaturePolicy {
-            required: true,
-            public_key_path: None,
-            public_key_pem: None,
-        };
-        let temp_key = paths.cache_dir.join("metadata-key.pem");
-
-        let error = with_metadata_public_key(&policy, &temp_key, |_path, _source| Ok(()))
-            .unwrap_err()
-            .to_string();
-
-        assert!(error.contains("ROCM_CLI_METADATA_PUBLIC_KEY_PATH"));
-        assert!(error.contains("ROCM_CLI_METADATA_PUBLIC_KEY_PEM"));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn metadata_signature_policy_writes_inline_public_key_temporarily() -> Result<()> {
-        let (root, paths) = test_paths("metadata-signature-inline-key");
-        let policy = MetadataSignaturePolicy {
-            required: true,
-            public_key_path: None,
-            public_key_pem: Some(
-                "-----BEGIN PUBLIC KEY-----\nunit-test\n-----END PUBLIC KEY-----\n".to_owned(),
-            ),
-        };
-        let temp_key = paths.cache_dir.join("metadata-key.pem");
-
-        let observed = with_metadata_public_key(&policy, &temp_key, |path, source| {
-            assert_eq!(source, "env-pem");
+    fn the_dry_run_quoter_cannot_run_a_second_command_on_paste() {
+        for hostile in [
+            "/tmp/`id`",
+            "/tmp/$(id)",
+            "/tmp/a'; id; echo '",
+            "/tmp/my folder",
+            "/tmp/$HOME",
+            "",
+        ] {
+            let quoted = shell_quote(hostile);
+            let output = std::process::Command::new(crate::shell_quote::TEST_SH)
+                .arg("-c")
+                .arg(format!("printf %s {quoted}"))
+                .output()
+                .expect("sh should run");
             assert_eq!(
-                fs::read_to_string(path)?,
-                "-----BEGIN PUBLIC KEY-----\nunit-test\n-----END PUBLIC KEY-----\n"
+                String::from_utf8_lossy(&output.stdout),
+                hostile,
+                "{hostile:?} rendered as {quoted:?}, which a shell did not read back literally"
             );
-            Ok(path.to_path_buf())
-        })?
-        .expect("inline key should be active");
-
-        assert_eq!(observed.parent(), temp_key.parent());
-        assert!(
-            observed
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("metadata-key.pem.tmp-")),
-            "inline key must use a reserved sibling path: {}",
-            observed.display()
-        );
-        assert!(!observed.exists());
-        assert!(!temp_key.exists());
-        let _ = fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[test]
-    fn metadata_policy_uses_pinned_key_and_requires_by_default() {
-        // A pinned trust root with no env inputs: verification becomes required
-        // by default and the pinned PEM is used.
-        let pinned = "-----BEGIN PUBLIC KEY-----\npinned\n-----END PUBLIC KEY-----\n";
-        let policy = MetadataSignaturePolicy::resolve(false, None, None, Some(pinned.to_owned()));
-        assert!(policy.required);
-        assert!(policy.active());
-        assert_eq!(policy.public_key_pem.as_deref(), Some(pinned));
-        assert!(policy.public_key_path.is_none());
-    }
-
-    #[test]
-    fn metadata_policy_env_key_overrides_pinned_key() {
-        // An explicit env PEM wins over the pinned root (escape hatch), and does
-        // not force `required` on its own.
-        let pinned = "-----BEGIN PUBLIC KEY-----\npinned\n-----END PUBLIC KEY-----\n";
-        let env_pem = "-----BEGIN PUBLIC KEY-----\nenv\n-----END PUBLIC KEY-----\n";
-        let policy = MetadataSignaturePolicy::resolve(
-            false,
-            None,
-            Some(env_pem.to_owned()),
-            Some(pinned.to_owned()),
-        );
-        assert_eq!(policy.public_key_pem.as_deref(), Some(env_pem));
-
-        let env_path = PathBuf::from("/keys/metadata.pem");
-        let policy = MetadataSignaturePolicy::resolve(
-            false,
-            Some(env_path.clone()),
-            None,
-            Some(pinned.to_owned()),
-        );
-        assert_eq!(policy.public_key_path, Some(env_path));
-        assert!(policy.public_key_pem.is_none());
-    }
-
-    #[test]
-    fn metadata_policy_without_pinned_key_preserves_optin_behavior() {
-        // Empty pinned sentinel + no env inputs: verification stays inactive,
-        // exactly as before pinning was introduced.
-        let policy = MetadataSignaturePolicy::resolve(false, None, None, None);
-        assert!(!policy.required);
-        assert!(!policy.active());
-
-        // `ROCM_CLI_REQUIRE_METADATA_SIGNATURE=1` alone still activates it.
-        let policy = MetadataSignaturePolicy::resolve(true, None, None, None);
-        assert!(policy.required);
-    }
-
-    #[test]
-    fn metadata_cache_revalidation_requires_cached_signature_when_policy_is_active() -> Result<()> {
-        let (root, paths) = test_paths("metadata-signature-revalidate");
-        fs::create_dir_all(&paths.cache_dir)?;
-        let signature_path = paths.cache_dir.join("index.sig");
-        let unsigned_metadata = CachedHttpMetadata {
-            url: "https://example.invalid/index".to_owned(),
-            etag: Some("etag".to_owned()),
-            last_modified: None,
-            signature: None,
-            fetched_at_unix_ms: 1,
-        };
-        let signed_metadata = CachedHttpMetadata {
-            signature: Some(CachedHttpSignatureMetadata {
-                url: "https://example.invalid/index.sig".to_owned(),
-                verified_at_unix_ms: 2,
-                public_key_source: "path".to_owned(),
-            }),
-            ..unsigned_metadata.clone()
-        };
-        let inactive_policy = MetadataSignaturePolicy::default();
-        let active_policy = MetadataSignaturePolicy {
-            required: true,
-            public_key_path: None,
-            public_key_pem: Some("key".to_owned()),
-        };
-
-        assert!(metadata_cache_can_revalidate(
-            &unsigned_metadata,
-            &inactive_policy,
-            &signature_path
-        ));
-        assert!(!metadata_cache_can_revalidate(
-            &unsigned_metadata,
-            &active_policy,
-            &signature_path
-        ));
-        assert!(!metadata_cache_can_revalidate(
-            &signed_metadata,
-            &active_policy,
-            &signature_path
-        ));
-
-        fs::write(&signature_path, "signature")?;
-        assert!(metadata_cache_can_revalidate(
-            &signed_metadata,
-            &active_policy,
-            &signature_path
-        ));
-        let _ = fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[test]
-    fn metadata_signature_verification_accepts_generated_key_and_rejects_tamper() -> Result<()> {
-        let (root, paths) = test_paths("metadata-signature-generated-key");
-        fs::create_dir_all(&paths.cache_dir)?;
-        let private_key = paths.cache_dir.join("metadata-private.pem");
-        let public_key = paths.cache_dir.join("metadata-public.pem");
-        let payload_path = paths.cache_dir.join("index.body");
-        let signature_path = paths.cache_dir.join("index.sig");
-        let temp_key = paths.cache_dir.join("metadata-public.tmp.pem");
-
-        generate_test_signing_key(&private_key, &public_key)?;
-        fs::write(&payload_path, "version = 1\n")?;
-        sign_test_payload(&private_key, &payload_path, &signature_path)?;
-
-        let policy = MetadataSignaturePolicy {
-            required: true,
-            public_key_path: Some(public_key),
-            public_key_pem: None,
-        };
-        verify_cached_metadata_signature(&policy, &payload_path, &signature_path, &temp_key)?;
-
-        fs::write(&payload_path, "version = 2\n")?;
-        let error =
-            verify_cached_metadata_signature(&policy, &payload_path, &signature_path, &temp_key)
-                .unwrap_err()
-                .to_string();
-
-        assert!(error.contains("metadata signature verification failed"));
-        let _ = fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[test]
-    fn http_header_value_uses_last_response_header_block() {
-        let headers =
-            "HTTP/2 302\r\netag: old\r\n\r\nHTTP/2 200\r\nETag: new\r\nLast-Modified: today\r\n";
-
-        assert_eq!(http_header_value(headers, "etag").as_deref(), Some("new"));
-        assert_eq!(
-            http_header_value(headers, "last-modified").as_deref(),
-            Some("today")
-        );
-    }
-
-    #[test]
-    fn windows_child_path_maps_ape_drive_paths() {
-        assert_eq!(
-            windows_child_path(Path::new("/D/path/to/rocm-cli/file.ps1")),
-            r"D:\path\to\rocm-cli\file.ps1"
-        );
-        assert_eq!(windows_child_path(Path::new("/c")), r"C:\");
-    }
-
-    #[test]
-    fn native_http_download_and_get_round_trip_without_powershell() -> Result<()> {
-        use std::net::TcpListener;
-        use std::thread;
-
-        // Serve a fixed body from a localhost HTTP/1.1 server so the request
-        // exercises the native `ureq` transport that `http_get`/`download_file`
-        // now use on every platform. This runs under `cargo test` on the
-        // windows-latest CI job, where `runtime_is_windows()` is true and the
-        // removed PowerShell/ExecutionPolicy-Bypass backend used to run — so it
-        // verifies the native replacement on real Windows.
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        let body = b"native-http-smoke-body".to_vec();
-        let served = body.clone();
-        // Two requests: one for download_file, one for http_get.
-        let server = thread::spawn(move || -> Result<()> {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept()?;
-                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 1024];
-                loop {
-                    let read = stream.read(&mut buffer)?;
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    served.len()
-                )?;
-                stream.write_all(&served)?;
-                stream.flush()?;
-            }
-            Ok(())
-        });
-
-        let url = format!("http://127.0.0.1:{port}/artifact.bin");
-
-        let temp = workspace_test_artifact_dir().join(format!(
-            "native-http-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&temp)?;
-        let destination = temp.join("artifact.bin");
-
-        download_file(&url, &destination)?;
-        assert_eq!(fs::read(&destination)?, body);
-
-        let response = http_get(&url, &[], Some(5))?;
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, body);
-
-        server.join().expect("localhost server thread panicked")?;
-        let _ = fs::remove_dir_all(&temp);
-        Ok(())
-    }
-
-    #[test]
-    fn update_report_policy_mentions_bounded_startup_check() -> Result<()> {
-        let (root, paths) = test_paths("update-report-policy");
-
-        let rendered = render_update_report(&paths)?;
-
-        assert!(rendered.contains("policy: bounded startup check, cached metadata"));
-        assert!(rendered.contains("prompt before mutating state"));
-        let _ = fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[test]
-    fn startup_update_check_skips_first_run_without_creating_cache() -> Result<()> {
-        let (root, paths) = test_paths("startup-no-runtime");
-
-        let record = maybe_refresh_startup_update_check_at(&paths, None, 1_000)?;
-
-        assert!(record.is_none());
-        assert!(!paths.cache_dir.exists());
-        let _ = fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[test]
-    fn startup_update_check_due_uses_bounded_interval() {
-        assert!(!startup_update_check_due(
-            1_000,
-            1_000 + STARTUP_UPDATE_CHECK_INTERVAL_MS - 1
-        ));
-        assert!(startup_update_check_due(
-            1_000,
-            1_000 + STARTUP_UPDATE_CHECK_INTERVAL_MS
-        ));
-    }
-
-    #[test]
-    fn startup_update_check_prefers_active_runtime_key() {
-        let newest = test_runtime_manifest("newer", "therock-release:gfx120X-all", 2);
-        let active = test_runtime_manifest("active", "therock-release:gfx110X-all", 1);
-        let manifests = vec![newest, active];
-
-        let selected = select_startup_update_manifest(&manifests, Some("active"))
-            .expect("active runtime should be selected");
-
-        assert_eq!(selected.runtime_key, "active");
-        assert_eq!(
-            select_startup_update_manifest(&manifests, None)
-                .expect("newest runtime should be selected")
-                .runtime_key,
-            "newer"
-        );
-    }
-
-    #[test]
-    fn startup_update_check_uses_recent_record_without_network() -> Result<()> {
-        let (root, paths) = test_paths("startup-recent-record");
-        let manifest = test_runtime_manifest("active", "therock-release:gfx120X-all", 1);
-        write_test_runtime_manifest(&paths, &manifest)?;
-        save_startup_update_check(
-            &paths,
-            &StartupUpdateCheckRecord {
-                runtime_key: "active".to_owned(),
-                runtime_id: manifest.runtime_id.clone(),
-                channel: manifest.channel.clone(),
-                format: manifest.format.clone(),
-                family: manifest.family.clone(),
-                installed_version: manifest.version.clone(),
-                latest_version: Some(manifest.version),
-                status: "up_to_date".to_owned(),
-                message: None,
-                checked_at_unix_ms: 2_000,
-            },
-        )?;
-
-        let record = maybe_refresh_startup_update_check_at(&paths, Some("active"), 2_001)?
-            .expect("recent check should be returned");
-
-        assert_eq!(record.status, "up_to_date");
-        assert!(!paths.cache_dir.join("therock").join("metadata").exists());
-        let _ = fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_family_uses_managed_runtime_before_host_detection() -> Result<()> {
-        if std::env::var("ROCM_CLI_THEROCK_FAMILY")
-            .ok()
-            .and_then(|value| normalize_therock_family(&value))
-            .is_some()
-        {
-            return Ok(());
         }
+    }
 
-        let (root, paths) = test_paths("resolve-family-managed-runtime");
-        let manifest = test_runtime_manifest("active", "therock-release:gfx120X-all", 1);
-        write_test_runtime_manifest(&paths, &manifest)?;
-
-        let resolution = resolve_family(&paths, None)?;
-
-        assert_eq!(resolution.family, "gfx120X-all");
-        assert_eq!(resolution.source, "managed-runtime");
-        let _ = fs::remove_dir_all(root);
-        Ok(())
+    /// Pins the production derivation to the literal keys of the side-by-side
+    /// e2e fixture, from the fixture's inputs. The fixture
+    /// (tests/e2e-cucumber/tests/e2e/runtime_side_by_side_steps.rs) re-derives
+    /// keys in `Role::key` to plant runtimes without installing them, and its
+    /// planting step checks those against the same literals in
+    /// `Role::expected_key`. So a change here fails this test, and a change to
+    /// the fixture fails the scenario's Given.
+    #[test]
+    fn wheel_runtime_key_matches_the_side_by_side_e2e_fixture() {
+        let composition = |generation: &str, specs: [&str; 4]| WheelRuntimeComposition {
+            source_layout_generation: generation.to_owned(),
+            package_specs: specs.iter().map(|spec| (*spec).to_owned()).collect(),
+            rocm_sdk_target: Some("gfx942".to_owned()),
+        };
+        let cases = [
+            (
+                TheRockChannel::Release,
+                "7.14.0",
+                composition(
+                    "multi-arch-v2",
+                    [
+                        "rocm[libraries,devel,device-gfx942]==7.14.0",
+                        "torch[device-gfx942]==2.11.0+rocm7.14.0",
+                        "torchvision[device-gfx942]==0.26.0+rocm7.14.0",
+                        "torchaudio==2.11.0+rocm7.14.0",
+                    ],
+                ),
+                "release-wheel-multi-arch-7-14-0-992a08553d8be8f0",
+            ),
+            (
+                TheRockChannel::Release,
+                "10.0.0",
+                composition(
+                    "next-v1",
+                    [
+                        "rocm[libraries,device-gfx942]==10.0.0",
+                        "torch[device-gfx942]==2.13.0+rocm10.0.0",
+                        "torchvision[device-gfx942]==0.28.0+rocm10.0.0",
+                        "torchaudio==2.11.0.2+rocm10.0.0",
+                    ],
+                ),
+                "release-wheel-multi-arch-10-0-0-3d0e256f664a960d",
+            ),
+            (
+                TheRockChannel::Nightly,
+                "10.1.0a20260822",
+                composition(
+                    "multi-arch-v2",
+                    [
+                        "rocm[libraries,device-gfx942]==10.1.0a20260822",
+                        "torch[device-gfx942]==2.12.0+rocm10.1.0a20260822",
+                        "torchvision[device-gfx942]==0.27.0+rocm10.1.0a20260822",
+                        "torchaudio==2.12.0+rocm10.1.0a20260822",
+                    ],
+                ),
+                "nightly-wheel-multi-arch-10-1-0a20260822-95e3a823499c530b",
+            ),
+        ];
+        for (channel, version, composition, expected) in cases {
+            assert_eq!(
+                wheel_runtime_key(channel, version, &composition),
+                expected,
+                "the production key derivation changed; update these literals, and `Role::key` \
+                 and `Role::expected_key` in runtime_side_by_side_steps.rs, together"
+            );
+        }
     }
 
     #[test]
-    fn family_resolution_hint_for_auto_detected_points_at_family_flag() {
-        let hint = family_resolution_hint("host", "gfx950-dcgpu", TheRockChannel::Release, "wheel");
+    fn aggregate_wheel_runtime_key_separates_device_payloads_at_one_version() {
+        let base = WheelRuntimeComposition {
+            source_layout_generation: "multi-arch-v2".to_owned(),
+            package_specs: vec!["rocm[libraries,devel,device-gfx942]==7.14.0".to_owned()],
+            rocm_sdk_target: Some("gfx942".to_owned()),
+        };
+        let other_payload = WheelRuntimeComposition {
+            source_layout_generation: "multi-arch-v2".to_owned(),
+            package_specs: vec!["rocm[libraries,devel,device-gfx950]==7.14.0".to_owned()],
+            rocm_sdk_target: Some("gfx950".to_owned()),
+        };
+        let other_generation = WheelRuntimeComposition {
+            source_layout_generation: "multi-arch-v3".to_owned(),
+            package_specs: base.package_specs.clone(),
+            rocm_sdk_target: base.rocm_sdk_target.clone(),
+        };
+        let mut legacy_probe_default = base.clone();
+        legacy_probe_default.rocm_sdk_target = None;
 
-        assert!(hint.contains("auto-detected GPU family `gfx950-dcgpu`"));
-        assert!(hint.contains("--family <FAMILY>"));
-        // Lists recognized families the user can pass instead.
-        assert!(hint.contains("gfx110X-all"));
-        // Points at the other channel as an escape hatch.
-        assert!(hint.contains("--channel nightly"));
+        let base_key = wheel_runtime_key(TheRockChannel::Release, "7.14.0", &base);
+
+        // Still names its channel and version: the retention policy and every
+        // human reading `runtimes list` group on that prefix.
+        assert!(
+            base_key.starts_with("release-wheel-multi-arch-7-14-0-"),
+            "{base_key}"
+        );
+        assert_eq!(
+            base_key,
+            wheel_runtime_key(TheRockChannel::Release, "7.14.0", &base),
+            "the same composition must always name the same runtime"
+        );
+        assert_ne!(
+            base_key,
+            wheel_runtime_key(TheRockChannel::Release, "7.14.0", &other_payload),
+            "a different device payload is a different runtime, not an overwrite"
+        );
+        assert_ne!(
+            base_key,
+            wheel_runtime_key(TheRockChannel::Release, "7.14.0", &legacy_probe_default,),
+            "a runtime probed without the exact SDK target must be repaired side by side"
+        );
+        assert_ne!(
+            base_key,
+            wheel_runtime_key(TheRockChannel::Release, "7.14.0", &other_generation),
+            "a source-layout generation change must not reuse the old tree"
+        );
     }
 
     #[test]
-    fn family_resolution_hint_for_user_supplied_frames_around_requested_family() {
-        let hint =
-            family_resolution_hint("manifest", "gfx110X-all", TheRockChannel::Release, "wheel");
-
-        assert!(hint.contains("requested package family `gfx110X-all`"));
-        // A family the user named themselves is not described as auto-detected.
-        assert!(!hint.contains("auto-detected"));
-        assert!(!hint.contains("--family <FAMILY>"));
-        assert!(hint.contains("--channel nightly"));
-    }
-
-    #[test]
-    fn family_resolution_hint_suggests_release_channel_from_nightly() {
-        let hint = family_resolution_hint("host", "gfx950-dcgpu", TheRockChannel::Nightly, "wheel");
-
-        assert!(hint.contains("--channel release"));
+    fn stable_provenance_uses_neutral_build_date_wording() {
+        let source = resolve_source(TheRockChannel::Release, SourceLayout::Canonical);
+        let mut output = String::new();
+        render_canonical_provenance(
+            &mut output,
+            TheRockChannel::Release,
+            &source.wheel_index,
+            source.layout.generation(),
+            "7.14.0",
+        );
+        assert!(output.contains("build_date: not encoded in stable version"));
+        assert!(!output.contains("not published"));
     }
 
     #[test]
@@ -4982,236 +1740,207 @@ echo Python 3.12.10
         ensure_install_format_supported_for_platform("tarball", false).unwrap();
     }
 
-    #[test]
-    fn parses_rocm_sdk_probe_contract() -> Result<()> {
-        let root_path = if cfg!(windows) {
-            PathBuf::from(r"C:\venv\Lib\site-packages\_rocm_sdk_devel")
-        } else {
-            PathBuf::from("/tmp/venv/lib/python3.12/site-packages/_rocm_sdk_devel")
-        };
-        let bin_path = root_path.join("bin");
-        let cmake_path = root_path.join("lib").join("cmake");
-        let site_packages = root_path
-            .parent()
-            .expect("test root has a parent")
-            .display()
-            .to_string();
-        let payload = serde_json::json!({
-            "import_ok": true,
-            "rocm_sdk_version": "7.13.0a20260423",
-            "site_packages": site_packages,
-            "root_path": root_path,
-            "bin_path": bin_path,
-            "cmake_path": cmake_path,
-            "runtime_roots": [root_path],
-            "bin_paths": [bin_path],
-            "library_paths": [root_path.join("lib")],
-            "default_target_family": "gfx1151",
-            "available_target_families": ["gfx1151"],
-            "resolved_target_family": "gfx1151",
-            "packages": [{"name": "rocm", "version": "7.13.0a20260423"}],
-            "library_shortnames": ["amdhip64", "hipblas"],
-            "resolved_libraries": [
-                {"shortname": "amdhip64", "paths": [root_path.join("bin").join("amdhip64_7.dll")]},
-                {"shortname": "hipblas", "paths": [root_path.join("bin").join("hipblas.dll")]}
-            ],
-            "error": null
-        })
-        .to_string();
-        let probe = parse_rocm_sdk_probe(&payload)?;
-
-        assert!(probe.import_ok);
-        assert_eq!(probe.rocm_sdk_version.as_deref(), Some("7.13.0a20260423"));
-        assert_eq!(probe.resolved_target_family.as_deref(), Some("gfx1151"));
-        assert_eq!(
-            probe
-                .root_path
-                .as_deref()
-                .and_then(Path::file_name)
-                .and_then(|value| value.to_str()),
-            Some("_rocm_sdk_devel")
-        );
-        assert_eq!(
-            probe
-                .bin_path
-                .as_deref()
-                .and_then(Path::file_name)
-                .and_then(|value| value.to_str()),
-            Some("bin")
-        );
-        assert_eq!(probe.available_target_families, vec!["gfx1151"]);
-        assert_eq!(probe.packages[0].name, "rocm");
-        assert!(probe.library_shortnames.contains(&"amdhip64".to_owned()));
-        assert_eq!(probe.resolved_libraries.len(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn runtime_only_rocm_sdk_probe_validates_without_devel_root() -> Result<()> {
-        let (root, _paths) = test_paths("runtime-only-probe");
-        let site_packages = root.join("venv").join("Lib").join("site-packages");
-        let core_root = site_packages.join("_rocm_sdk_core");
-        let core_bin = core_root.join("bin");
-        let libraries_root = site_packages.join("_rocm_sdk_libraries_gfx120X_all");
-        let libraries_bin = libraries_root.join("bin");
-        fs::create_dir_all(&core_bin)?;
-        fs::create_dir_all(&libraries_bin)?;
-        let amdhip = core_bin.join("amdhip64_7.dll");
-        let hipblas = libraries_bin.join("hipblas.dll");
-        fs::write(&amdhip, b"test")?;
-        fs::write(&hipblas, b"test")?;
-        let payload = serde_json::json!({
-            "import_ok": true,
-            "rocm_sdk_version": "7.13.0a20260416",
-            "site_packages": site_packages,
-            "root_path": core_root,
-            "bin_path": core_bin,
-            "cmake_path": null,
-            "runtime_roots": [core_root, libraries_root],
-            "bin_paths": [core_bin, libraries_bin],
-            "library_paths": [core_bin, libraries_bin],
-            "default_target_family": "gfx120X-all",
-            "available_target_families": ["gfx120X-all"],
-            "resolved_target_family": "gfx120X-all",
-            "root_path_error": "ModuleNotFoundError: rocm_sdk_devel is not installed",
-            "packages": [
-                {"name": "rocm", "version": "7.13.0a20260416"},
-                {"name": "rocm-sdk-core", "version": "7.13.0a20260416"},
-                {"name": "rocm-sdk-libraries-gfx120X-all", "version": "7.13.0a20260416"}
-            ],
-            "library_shortnames": ["amdhip64", "hipblas"],
-            "resolved_libraries": [
-                {"shortname": "amdhip64", "paths": [amdhip]},
-                {"shortname": "hipblas", "paths": [hipblas]}
-            ],
-            "error": null
-        })
-        .to_string();
-
-        let probe = parse_rocm_sdk_probe(&payload)?;
-        validate_rocm_sdk_runtime_probe(&probe)?;
-        let _ = fs::remove_dir_all(root);
-
-        assert!(probe.import_ok);
-        assert_eq!(probe.runtime_roots.len(), 2);
-        assert_eq!(probe.bin_paths.len(), 2);
-        assert_eq!(probe.resolved_target_family.as_deref(), Some("gfx120X-all"));
-        Ok(())
-    }
-
     #[cfg(windows)]
     #[test]
     fn install_sdk_rejects_tarball_on_windows_before_resolution() {
-        let root = workspace_test_artifact_dir()
-            .join(format!("rocm-cli-therock-test-{}", unix_time_millis()));
+        let root = crate::test_support::TestRoot::new("rocm-cli-therock-test");
         let paths = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
         };
 
-        let error = install_sdk(&paths, "release", "tarball", None, None, None, true)
-            .unwrap_err()
-            .to_string();
+        let error = install_sdk(
+            &paths,
+            SdkInstallRequest {
+                channel: "release",
+                format: "tarball",
+                dry_run: true,
+                consent: SdkInstallConsent::Preapproved(SdkInstallApprovalSource::AssumeYes),
+                ..SdkInstallRequest::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
 
         assert!(error.contains("tarball installs are not supported on Windows"));
         assert!(error.contains("rocm install sdk --format wheel"));
     }
 
-    fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = workspace_test_artifact_dir().join(format!(
-            "rocm-cli-therock-test-{name}-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
-    }
-
-    fn workspace_test_artifact_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("therock")
-    }
-
-    fn generate_test_signing_key(private_key: &Path, public_key: &Path) -> Result<()> {
-        let (private_pem, public_pem) = generate_rsa_signing_keypair()?;
-        fs::write(private_key, private_pem.as_bytes())?;
-        fs::write(public_key, public_pem.as_bytes())?;
-        Ok(())
-    }
-
-    fn sign_test_payload(private_key: &Path, payload: &Path, signature: &Path) -> Result<()> {
-        let private_pem = fs::read_to_string(private_key)?;
-        let payload_bytes = fs::read(payload)?;
-        let produced = sign_rsa_pkcs1_sha256_signature(&private_pem, &payload_bytes)?;
-        fs::write(signature, produced)?;
-        Ok(())
-    }
-
-    fn test_runtime_manifest(
-        runtime_key: &str,
-        runtime_id: &str,
-        installed_at_unix_ms: u128,
-    ) -> InstalledRuntimeManifest {
-        InstalledRuntimeManifest {
-            runtime_key: runtime_key.to_owned(),
-            runtime_id: runtime_id.to_owned(),
-            channel: "release".to_owned(),
-            format: "wheel".to_owned(),
-            family: runtime_id
-                .split_once(':')
-                .map_or_else(|| "gfx120X-all".to_owned(), |(_, family)| family.to_owned()),
-            family_source: "test".to_owned(),
-            version: "7.13.0a20260416".to_owned(),
-            install_root: PathBuf::from("runtime-root"),
-            selected_artifact_url: "https://example.invalid/rocm".to_owned(),
-            index_url: Some("https://example.invalid/simple".to_owned()),
-            tarball_file_name: None,
-            python_launcher: Some("python".to_owned()),
-            python_executable: Some("python".to_owned()),
-            pip_cache_dir: None,
-            rocm_sdk: None,
-            read_only: false,
-            imported_from: None,
-            installed_at_unix_ms,
-        }
-    }
-
-    fn write_test_runtime_manifest(
-        paths: &AppPaths,
-        manifest: &InstalledRuntimeManifest,
-    ) -> Result<()> {
-        let path = runtime_manifest_path(paths, &manifest.runtime_key);
-        fs::create_dir_all(path.parent().expect("manifest path should have parent"))?;
-        fs::write(path, serde_json::to_vec_pretty(manifest)?)?;
-        Ok(())
+    #[test]
+    fn repo_version_without_wheels_warns_only_when_newest_is_newer() {
+        // Newest repo version has no wheels (newer than the installable one) -> warn.
+        assert_eq!(
+            repo_version_without_wheels(Some("7.14.0"), "7.13.0").as_deref(),
+            Some("7.14.0")
+        );
+        // Newest repo version is the one being installed -> no warning.
+        assert!(repo_version_without_wheels(Some("7.13.0"), "7.13.0").is_none());
+        // A specific version was requested (no "newest" known) -> no warning.
+        assert!(repo_version_without_wheels(None, "7.13.0").is_none());
+        // Defensive: an older "newest" (should not happen) never warns.
+        assert!(repo_version_without_wheels(Some("7.12.0"), "7.13.0").is_none());
     }
 
     #[test]
-    fn runtime_version_display_mentions_embedded_build_date() {
+    fn host_version_newer_than_reports_only_a_strictly_newer_host() {
+        // Host ROCm is newer than the version being installed -> surface it.
         assert_eq!(
-            runtime_version_display("7.14.0a20260601"),
-            "7.14.0a20260601 (build 2026-06-01)"
+            host_version_newer_than(Some("7.14.0".to_owned()), "7.13.0").as_deref(),
+            Some("7.14.0")
         );
+        // Host ROCm matches the installed version -> nothing to explain.
+        assert!(host_version_newer_than(Some("7.13.0".to_owned()), "7.13.0").is_none());
+        // Host ROCm is older than the installed version -> nothing to explain.
+        assert!(host_version_newer_than(Some("7.12.0".to_owned()), "7.13.0").is_none());
+        // No legacy ROCm detected on the host -> nothing to explain.
+        assert!(host_version_newer_than(None, "7.13.0").is_none());
+
+        // A build-suffixed host version must not be lexicographically ranked
+        // above the resolved version: `7.2.4-98` is numerically OLDER than
+        // `7.13.0`, so no host-newer note. (This is the reported regression:
+        // char-compare put `7.2…` above `7.13…`.)
+        assert!(host_version_newer_than(Some("7.2.4-98".to_owned()), "7.13.0").is_none());
+        // Two-component host reports are parsed as `.0`; still older here.
+        assert!(host_version_newer_than(Some("7.4".to_owned()), "7.13.0").is_none());
+        assert!(host_version_newer_than(Some("7.9".to_owned()), "7.13.0").is_none());
+        // A build suffix on an equal version is not "newer".
+        assert!(host_version_newer_than(Some("7.13.0-56".to_owned()), "7.13.0").is_none());
+        // A genuinely newer build-suffixed host is surfaced, keeping the
+        // original reported string (suffix included) for the user-facing note.
         assert_eq!(
-            runtime_version_display("2.11.0+rocm7.13.0a20260416"),
-            "2.11.0+rocm7.13.0a20260416 (build 2026-04-16)"
+            host_version_newer_than(Some("7.20.1-33".to_owned()), "7.13.0").as_deref(),
+            Some("7.20.1-33")
         );
-        assert_eq!(runtime_version_display("7.14.0"), "7.14.0");
+        // A host string we cannot parse is "can't tell", never "newer".
+        assert!(host_version_newer_than(Some("unknown".to_owned()), "7.13.0").is_none());
+    }
+
+    #[test]
+    fn parse_host_version_drops_only_an_all_digit_build_suffix() {
+        // An all-digit tail is a packaging build number and is dropped.
         assert_eq!(
-            runtime_version_build_date("7.14.0a20260230"),
-            None,
-            "invalid calendar dates should not be displayed"
+            parse_host_version("7.2.4-98"),
+            parse_version_for_ordering("7.2.4")
+        );
+        assert!(parse_host_version("7.2.4-98").is_some());
+        // A PEP 440 pre-release spelled with `-` is kept and read as one.
+        assert_eq!(
+            parse_host_version("7.0.0-rc1"),
+            parse_version_for_ordering("7.0.0rc1")
+        );
+        // A tail that starts with a digit but is not all digits is neither a
+        // build number nor a PEP 440 stage. The whole string goes to the
+        // ordering parser, which cannot read it, so the host version is
+        // unreadable rather than silently read as `7.2.4`.
+        assert_eq!(parse_host_version("7.2.4-98rc1"), None);
+        assert_eq!(parse_version_for_ordering("7.2.4-98rc1"), None);
+        // What the user sees: an unreadable host version is "can't tell", so
+        // no host-newer note, even where the dropped-suffix reading (`7.20.1`)
+        // would have been newer than the version being installed.
+        assert!(host_version_newer_than(Some("7.20.1-33rc1".to_owned()), "7.13.0").is_none());
+        // An empty tail is not a build number: `.all()` holds vacuously on it,
+        // so without the emptiness guard `7.2.4-` would be read as `7.2.4`.
+        assert_eq!(parse_host_version("7.2.4-"), None);
+        // The rule is deliberately strict: only an all-digit tail is a build
+        // number, so distro-style packaging tails are unreadable too. The cost
+        // is a missing host-newer note for such a host, never a false one.
+        for distro_tail in [
+            "7.2.4-98.el9",
+            "6.4.1-120~22.04",
+            "7.2.4-98-1",
+            "7.2.4-98+local",
+        ] {
+            assert_eq!(parse_host_version(distro_tail), None, "{distro_tail}");
+        }
+    }
+
+    #[test]
+    fn host_version_notes_and_warning_render_the_expected_text() {
+        // Wheel path: the note names both versions and offers the --version override.
+        let wheel = wheel_host_version_note("7.14.0", "7.13.0");
+        assert_eq!(
+            wheel,
+            "this host reports ROCm 7.14.0, but 7.13.0 is the newest TheRock ROCm with a matching PyTorch stack, so it is selected; pass `--version <VERSION>` to override"
+        );
+
+        // Tarball path: same explanation, phrased for the GPU-family tarball.
+        let tarball = tarball_host_version_note("7.14.0", "7.13.0");
+        assert_eq!(
+            tarball,
+            "this host reports ROCm 7.14.0, but 7.13.0 is the newest TheRock ROCm tarball for this GPU family, so it is selected"
+        );
+
+        // The no-wheels warning names the repo-newest and the fallback it installs.
+        let warning = no_wheel_warning_message("7.14.0", "7.13.0");
+        assert_eq!(
+            warning,
+            "ROCm 7.14.0 is the newest version in this repository but has no installable PyTorch wheels for this Python and platform; installing ROCm 7.13.0 instead"
+        );
+    }
+
+    /// A tarball install marks the install folder as ROCm CLI's own when it
+    /// creates it, so `rocm uninstall` may remove it later, and leaves an
+    /// existing empty folder unmarked.
+    #[test]
+    fn a_tarball_install_marks_the_install_folder_it_creates_and_not_an_existing_one() {
+        let base = tempfile::tempdir().expect("scratch dir");
+        let paths = AppPaths {
+            config_dir: base.path().join("config"),
+            data_dir: base.path().join("data"),
+            cache_dir: base.path().join("cache"),
+        };
+        let fresh = base.path().join("new-prefix");
+        prepare_tarball_install_root(&paths, &fresh).expect("a new folder is prepared");
+        assert!(
+            fresh.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file(),
+            "the install folder it created is not marked"
+        );
+        assert!(paths.cache_dir.join("therock").is_dir());
+
+        let existing = base.path().join("existing-prefix");
+        fs::create_dir_all(&existing).unwrap();
+        prepare_tarball_install_root(&paths, &existing).expect("an empty folder is clean");
+        assert!(
+            !existing.join(rocm_core::ROCM_CLI_ROOT_MARKER).exists(),
+            "an existing install folder was marked"
+        );
+    }
+
+    /// The extraction guard refuses a root that holds a payload and says so, and
+    /// it follows `rocm_core::install_root_has_payload` for what that means: a
+    /// root that does not exist yet (the case `install_tarball_runtime` hits when
+    /// `--prefix` names a new folder) and one holding only dot-entries pass.
+    /// Refusing must leave the existing files where they were.
+    #[test]
+    fn the_tarball_install_guard_follows_the_shared_payload_rule() {
+        let base = tempfile::tempdir().expect("scratch dir");
+
+        ensure_tarball_install_target_is_clean(&base.path().join("not-created-yet"))
+            .expect("a missing root is clean");
+
+        let marker_only = base.path().join("marker-only");
+        fs::create_dir_all(&marker_only).unwrap();
+        fs::write(marker_only.join(".rocm-cli-runtime.json"), b"{}").unwrap();
+        ensure_tarball_install_target_is_clean(&marker_only)
+            .expect("a root with only the dot-marker is clean");
+
+        let populated = base.path().join("populated");
+        fs::create_dir_all(populated.join("bin")).unwrap();
+        fs::write(populated.join("bin").join("tool"), b"x").unwrap();
+        let error = ensure_tarball_install_target_is_clean(&populated)
+            .expect_err("a root with a payload is refused")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "tarball install target {} is not empty; choose a clean prefix or remove the old extraction first",
+                populated.display()
+            )
+        );
+        assert!(
+            populated.join("bin").join("tool").is_file(),
+            "the refusal must not touch what is already there"
         );
     }
 }

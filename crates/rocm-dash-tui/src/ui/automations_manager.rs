@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Automations manager overlay (Phase 3 Wave 3).
+//! Automations manager overlay.
 //!
 //! Lists the background checks ("watchers", plumbed in from the bin which owns
 //! `rocm-core`) and toggles them via the `rocm automations …` verbs:
@@ -28,10 +28,11 @@ use rocm_dash_core::state::{SideEffect, State, StateEvent};
 use crate::ui::approval::{
     ApprovalChoice, ApprovalRequest, ApprovalVerdict, approval_key, draw_approval,
 };
-use crate::ui::exec::{exe_label, resolve_exe};
+use crate::ui::exec::{display_args, exe_label, resolve_exe};
 use crate::ui::job_console::{ConsoleOutcome, on_console_key};
 use crate::ui::panel::{self, BoxRole};
 use crate::ui::theme::Theme;
+use crate::ui::widgets::shortcut_key;
 
 /// A flattened background-check entry for the list. Mirrors the bin's
 /// `BuiltinWatcherSpec` (+ enabled/mode from config) with no `rocm-core` dep.
@@ -132,10 +133,12 @@ pub fn on_key(
     }
 
     // 3) List navigation + actions.
-    match key.code {
+    match shortcut_key(key.code) {
         KeyCode::Esc | KeyCode::Char('q') => *am = None,
-        KeyCode::Up | KeyCode::Char('k') => a.selected = a.selected.saturating_sub(1),
-        KeyCode::Down | KeyCode::Char('j') if !automations.is_empty() => {
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::Left => {
+            a.selected = a.selected.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Right if !automations.is_empty() => {
             a.selected = (a.selected + 1).min(automations.len() - 1);
         }
         KeyCode::Char('l') => return spawn_refresh(a, jobs),
@@ -172,7 +175,7 @@ fn stage_approval(
     let request = ApprovalRequest::new(
         format!("{} background check “{}”", action.verb(), watcher_id),
         vec![
-            format!("{} {}", exe_label(&cmd), args.join(" ")),
+            format!("{} {}", exe_label(&cmd), display_args(&args)),
             String::new(),
             "This changes which background checks run on this machine.".to_string(),
         ],
@@ -315,7 +318,7 @@ pub fn draw_automations_manager(
 
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "↑↓ select · Enter/Space toggle (needs approval) · l refresh · Esc close",
+            "↑↓←→ select · Enter/Space toggle (needs approval) · l refresh · Esc close",
             Style::default().fg(theme.muted),
         ))),
         rows[2],
@@ -338,11 +341,8 @@ fn trunc(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    fn key(c: KeyCode) -> KeyEvent {
-        KeyEvent::new(c, KeyModifiers::NONE)
-    }
+    use crate::app::test_support::{caps, press as key};
+    use crossterm::event::KeyCode;
 
     fn automations() -> Vec<AutomationSummary> {
         vec![
@@ -455,12 +455,47 @@ mod tests {
     }
 
     #[test]
+    fn left_right_alias_up_down() {
+        let mut am = Some(AutomationsManagerState::default());
+        let mut jobs = State::default();
+        let ws = automations();
+        for _ in 0..10 {
+            on_key(&mut am, &ws, &mut jobs, key(KeyCode::Right));
+        }
+        assert_eq!(am.as_ref().unwrap().selected, ws.len() - 1);
+        for _ in 0..10 {
+            on_key(&mut am, &ws, &mut jobs, key(KeyCode::Left));
+        }
+        assert_eq!(am.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
     fn q_escapes_overlay_while_job_runs() {
         let mut am = Some(AutomationsManagerState::default());
         let mut jobs = State::default();
         on_key(&mut am, &[], &mut jobs, key(KeyCode::Char('l')));
         on_key(&mut am, &[], &mut jobs, key(KeyCode::Char('q')));
         assert!(am.is_none());
+    }
+
+    #[test]
+    fn caps_lock_letters_trigger_the_same_shortcuts() {
+        let ws = automations();
+        let mut jobs = State::default();
+        let mut am = Some(AutomationsManagerState::default());
+        on_key(&mut am, &ws, &mut jobs, caps('J'));
+        assert_eq!(am.as_ref().unwrap().selected, 1, "J must move down");
+        on_key(&mut am, &ws, &mut jobs, caps('K'));
+        assert_eq!(am.as_ref().unwrap().selected, 0, "K must move up");
+        on_key(&mut am, &ws, &mut jobs, caps('Q'));
+        assert!(am.is_none(), "Q must close the overlay");
+        let mut am = Some(AutomationsManagerState::default());
+        on_key(&mut am, &ws, &mut jobs, caps('L'));
+        assert_eq!(
+            am.as_ref().unwrap().active_job.as_deref(),
+            Some("automations-list"),
+            "L must refresh"
+        );
     }
 
     #[test]

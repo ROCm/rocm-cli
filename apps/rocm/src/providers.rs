@@ -2,15 +2,26 @@
 //
 // SPDX-License-Identifier: MIT
 
+mod local_http;
+mod tool_schema;
+mod wire;
+
+#[cfg(test)]
+use self::local_http::LOCAL_STREAM_TRUNCATED;
+use self::local_http::{post_json_to_local_endpoint, stream_json_from_local_endpoint};
+use self::wire::{
+    AnthropicSseEmitter, OpenAiSseEmitter, anthropic_chat_request_body,
+    anthropic_stream_chat_request_body, openai_chat_request_body, openai_local_chat_request_body,
+    openai_local_stream_chat_request_body, openai_stream_chat_request_body,
+    parse_anthropic_chat_message, parse_openai_chat_message,
+};
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, AuditEventRecord, EndpointReadiness, EndpointReadinessOutcome, ManagedServiceRecord,
-    RocmCliConfig, append_audit_event, connect_tcp_stream, format_host_port,
-    managed_service_endpoint_readiness, read_tcp_stream_to_string, unix_time_millis,
-    write_all_tcp_stream,
+    RocmCliConfig, append_audit_event, managed_service_endpoint_readiness, unix_time_millis,
 };
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::time::Duration;
 
 pub(crate) const ROCM_TOOL_SCHEMA_ID: &str = "rocm-tools-v0";
@@ -35,11 +46,13 @@ pub(crate) struct ChatMessage {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ChatRequest {
     pub model: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
     pub rocm_tools: bool,
 }
 
@@ -112,7 +125,7 @@ struct LocalProvider<'a> {
 
 struct RemoteProvider {
     provider: &'static str,
-    api_key_env: &'static str,
+    credential_env: &'static str,
     model_env: &'static str,
     endpoint_env: &'static str,
     default_endpoint: &'static str,
@@ -259,14 +272,14 @@ fn provider_adapter<'a>(
         "local" => Box::new(LocalProvider { paths }),
         "openai" => Box::new(RemoteProvider {
             provider: "openai",
-            api_key_env: "OPENAI_API_KEY",
+            credential_env: "OPENAI_API_KEY",
             model_env: "ROCM_CLI_OPENAI_MODEL",
             endpoint_env: "OPENAI_BASE_URL",
             default_endpoint: "https://api.openai.com/v1/chat/completions",
         }),
         "anthropic" => Box::new(RemoteProvider {
             provider: "anthropic",
-            api_key_env: "ANTHROPIC_API_KEY",
+            credential_env: "ANTHROPIC_API_KEY",
             model_env: "ROCM_CLI_ANTHROPIC_MODEL",
             endpoint_env: "ANTHROPIC_BASE_URL",
             default_endpoint: "https://api.anthropic.com/v1/messages",
@@ -281,7 +294,7 @@ impl ProviderAdapter for LocalProvider<'_> {
         let builtin_ready = services.iter().any(local_service_is_builtin_assistant);
         let mut models = services
             .into_iter()
-            .map(|record| record.canonical_model_id)
+            .map(|record| record.served_model_name().to_owned())
             .collect::<Vec<_>>();
         models.sort();
         models.dedup();
@@ -301,13 +314,7 @@ impl ProviderAdapter for LocalProvider<'_> {
 
     fn chat(&self, request: &ChatRequest) -> Result<ChatResponse> {
         let service = select_local_chat_service(self.paths, request.model.as_deref())?;
-        let body = openai_local_chat_request_body(
-            request
-                .model
-                .as_deref()
-                .unwrap_or(&service.canonical_model_id),
-            request,
-        );
+        let body = openai_local_chat_request_body(service.served_model_name(), request);
         let endpoint_api_key =
             crate::endpoint_keys::endpoint_api_key(self.paths, &service.service_id);
         let response = post_json_to_local_endpoint(
@@ -332,14 +339,8 @@ impl ProviderAdapter for LocalProvider<'_> {
         on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<()>,
     ) -> Result<ChatStreamSummary> {
         let service = select_local_chat_service(self.paths, request.model.as_deref())?;
-        let model = service.canonical_model_id.clone();
-        let body = openai_local_stream_chat_request_body(
-            request
-                .model
-                .as_deref()
-                .unwrap_or(&service.canonical_model_id),
-            request,
-        );
+        let model = service.served_model_name().to_owned();
+        let body = openai_local_stream_chat_request_body(service.served_model_name(), request);
         let endpoint_api_key =
             crate::endpoint_keys::endpoint_api_key(self.paths, &service.service_id);
         stream_json_from_local_endpoint(
@@ -364,7 +365,8 @@ impl ProviderAdapter for RemoteProvider {
             .filter(|value| !value.trim().is_empty())
             .into_iter()
             .collect::<Vec<_>>();
-        let key_status = crate::provider_keys::provider_key_status(self.provider, self.api_key_env);
+        let key_status =
+            crate::provider_keys::provider_key_status(self.provider, self.credential_env);
         Ok(ProviderStatus {
             provider: self.provider.to_owned(),
             auth_status: crate::provider_keys::provider_key_status_label(&key_status),
@@ -374,8 +376,8 @@ impl ProviderAdapter for RemoteProvider {
     }
 
     fn chat(&self, request: &ChatRequest) -> Result<ChatResponse> {
-        let api_key =
-            crate::provider_keys::resolve_provider_api_key(self.provider, self.api_key_env)?;
+        let credential =
+            crate::provider_keys::provider_credential(self.provider, self.credential_env)?;
         let model = resolve_remote_model(self.provider, self.model_env, request.model.as_deref())?;
         let endpoint = remote_endpoint(self.endpoint_env, self.default_endpoint);
         let (content, tool_calls) = match self.provider {
@@ -384,7 +386,7 @@ impl ProviderAdapter for RemoteProvider {
                 let json = post_json_with_headers(
                     &endpoint,
                     &[
-                        ("Authorization", format!("Bearer {}", api_key.value)),
+                        ("Authorization", format!("Bearer {}", credential.as_str())),
                         ("Content-Type", "application/json".to_owned()),
                     ],
                     &body,
@@ -396,7 +398,7 @@ impl ProviderAdapter for RemoteProvider {
                 let json = post_json_with_headers(
                     &endpoint,
                     &[
-                        ("x-api-key", api_key.value),
+                        ("x-api-key", credential.into_value()),
                         ("anthropic-version", "2023-06-01".to_owned()),
                         ("Content-Type", "application/json".to_owned()),
                     ],
@@ -419,8 +421,8 @@ impl ProviderAdapter for RemoteProvider {
         request: &ChatRequest,
         on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<()>,
     ) -> Result<ChatStreamSummary> {
-        let api_key =
-            crate::provider_keys::resolve_provider_api_key(self.provider, self.api_key_env)?;
+        let credential =
+            crate::provider_keys::provider_credential(self.provider, self.credential_env)?;
         let model = resolve_remote_model(self.provider, self.model_env, request.model.as_deref())?;
         let endpoint = remote_endpoint(self.endpoint_env, self.default_endpoint);
         match self.provider {
@@ -430,7 +432,7 @@ impl ProviderAdapter for RemoteProvider {
                 stream_json_with_headers(
                     &endpoint,
                     &[
-                        ("Authorization", format!("Bearer {}", api_key.value)),
+                        ("Authorization", format!("Bearer {}", credential.as_str())),
                         ("Content-Type", "application/json".to_owned()),
                         ("Accept", "text/event-stream".to_owned()),
                     ],
@@ -445,7 +447,7 @@ impl ProviderAdapter for RemoteProvider {
                 stream_json_with_headers(
                     &endpoint,
                     &[
-                        ("x-api-key", api_key.value),
+                        ("x-api-key", credential.into_value()),
                         ("anthropic-version", "2023-06-01".to_owned()),
                         ("Content-Type", "application/json".to_owned()),
                         ("Accept", "text/event-stream".to_owned()),
@@ -464,29 +466,81 @@ impl ProviderAdapter for RemoteProvider {
     }
 }
 
+/// No ready local service matches a chat request. It carries the names of the
+/// services that are ready, taken from the scan that found no match, so
+/// `chat::turn::render_chat_prompt_result_unsanitized` can list them without
+/// scanning again. A scan that fails is a different error and never this one:
+/// it propagates as itself.
+///
+/// The consumer finds this error by downcasting, so every layer between
+/// `select_local_chat_service` and that function must keep the error chain:
+/// no `advise`, and no re-wrapping as text.
+#[derive(Debug)]
+pub(crate) struct NoReadyLocalService {
+    message: String,
+    /// The name `--model` accepts for each ready local service, newest first
+    /// and without repeats. Empty when no local service is ready at all.
+    pub(crate) ready_model_names: Vec<String>,
+}
+
+impl std::fmt::Display for NoReadyLocalService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NoReadyLocalService {}
+
 fn select_local_chat_service(
     paths: &AppPaths,
     model: Option<&str>,
 ) -> Result<ManagedServiceRecord> {
     let mut services = ready_local_services(paths)?;
+    let ready_model_names = local_service_model_names(&services);
     if let Some(model) = model {
         services.retain(|service| {
             service.canonical_model_id.eq_ignore_ascii_case(model)
                 || service.model_ref.eq_ignore_ascii_case(model)
+                || service
+                    .served_model_id
+                    .as_deref()
+                    .is_some_and(|served| served.eq_ignore_ascii_case(model))
         });
-        return services
-            .into_iter()
-            .next()
-            .context("local provider has no ready managed service for this request");
+        return services.into_iter().next().ok_or_else(|| {
+            NoReadyLocalService {
+                message: "local provider has no ready managed service for this request".to_owned(),
+                ready_model_names,
+            }
+            .into()
+        });
     }
     services.retain(local_service_is_builtin_assistant);
     services.sort_by_key(local_service_priority);
-    services.into_iter().next()
-        .with_context(|| {
-            format!(
+    services.into_iter().next().ok_or_else(|| {
+        NoReadyLocalService {
+            message: format!(
                 "local provider has no ready managed service for the built-in assistant model {BUILTIN_ASSISTANT_MODEL_ID}; start `{BUILTIN_ASSISTANT_MODEL_ALIAS}` or pass --model for a custom/manual local service"
-            )
-        })
+            ),
+            ready_model_names,
+        }
+        .into()
+    })
+}
+
+/// The name `--model` accepts for each service, in the order given (newest
+/// first, from `ready_local_services`) and without repeats.
+/// `select_local_chat_service` matches the name a service serves
+/// (`served_model_name`) among others, so a listed name selects the newest
+/// ready service that matches it.
+fn local_service_model_names(services: &[ManagedServiceRecord]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for service in services {
+        let name = service.served_model_name();
+        if !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+            names.push(name.to_owned());
+        }
+    }
+    names
 }
 
 const fn local_service_is_builtin_assistant(service: &ManagedServiceRecord) -> bool {
@@ -562,333 +616,6 @@ fn ready_local_services(paths: &AppPaths) -> Result<Vec<ManagedServiceRecord>> {
     Ok(services)
 }
 
-fn post_json_to_local_endpoint(
-    endpoint_url: &str,
-    path: &str,
-    body: &serde_json::Value,
-    endpoint_api_key: Option<&str>,
-    timeout: Duration,
-) -> Result<serde_json::Value> {
-    let body =
-        post_json_to_local_endpoint_body(endpoint_url, path, body, endpoint_api_key, timeout)?;
-    serde_json::from_str(body.trim()).context("failed to parse local provider chat JSON")
-}
-
-/// `Authorization: Bearer` request-header line for a protected local endpoint, or
-/// an empty string for an unauthenticated (loopback) one.
-fn local_bearer_header(endpoint_api_key: Option<&str>) -> String {
-    match endpoint_api_key {
-        Some(key) => format!("Authorization: Bearer {key}\r\n"),
-        None => String::new(),
-    }
-}
-
-fn post_json_to_local_endpoint_body(
-    endpoint_url: &str,
-    path: &str,
-    body: &serde_json::Value,
-    endpoint_api_key: Option<&str>,
-    timeout: Duration,
-) -> Result<String> {
-    let (host, port) = parse_http_endpoint(endpoint_url)
-        .with_context(|| format!("unsupported local endpoint URL `{endpoint_url}`"))?;
-    let body = serde_json::to_string(body).context("failed to serialize chat request")?;
-    let mut stream = connect_tcp_stream(&host, port, timeout)?;
-    let host_header = format_host_port(&host, port);
-    let auth_header = local_bearer_header(endpoint_api_key);
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth_header}Connection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    write_all_tcp_stream(&mut stream, request.as_bytes())
-        .context("failed to write local provider chat request")?;
-
-    let response = read_tcp_stream_to_string(&mut stream)
-        .context("failed to read local provider chat response")?;
-    let (headers, body) = response
-        .split_once("\r\n\r\n")
-        .context("local provider response was missing HTTP body")?;
-    let status_line = headers.lines().next().unwrap_or_default();
-    if !status_line.contains(" 200 ") {
-        bail!("local provider returned {status_line}");
-    }
-    Ok(body.to_owned())
-}
-
-fn stream_json_from_local_endpoint(
-    endpoint_url: &str,
-    path: &str,
-    body: &serde_json::Value,
-    endpoint_api_key: Option<&str>,
-    timeout: Duration,
-    on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<()>,
-) -> Result<()> {
-    let (host, port) = parse_http_endpoint(endpoint_url)
-        .with_context(|| format!("unsupported local endpoint URL `{endpoint_url}`"))?;
-    let body = serde_json::to_string(body).context("failed to serialize chat request")?;
-    let mut stream = connect_tcp_stream(&host, port, timeout)?;
-    let host_header = format_host_port(&host, port);
-    let auth_header = local_bearer_header(endpoint_api_key);
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth_header}Connection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    write_all_tcp_stream(&mut stream, request.as_bytes())
-        .context("failed to write local provider chat request")?;
-
-    let mut reader = BufReader::new(stream);
-    let mut headers = String::new();
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .context("failed to read local provider response headers")?;
-        if read == 0 {
-            bail!("local provider response ended before headers completed");
-        }
-        headers.push_str(&line);
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    let status_line = headers.lines().next().unwrap_or_default();
-    if !status_line.contains(" 200 ") {
-        bail!("local provider returned {status_line}");
-    }
-
-    let transfer_encoding = header_value(&headers, "Transfer-Encoding");
-    let chunked = transfer_encoding
-        .as_deref()
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
-    let content_length = header_value(&headers, "Content-Length")
-        .and_then(|value| value.trim().parse::<usize>().ok());
-    let mut emitter = OpenAiSseEmitter::new(on_event);
-    if chunked {
-        read_chunked_sse_body(&mut reader, &mut emitter)?;
-    } else if let Some(length) = content_length {
-        read_fixed_sse_body(&mut reader, length, &mut emitter)?;
-    } else {
-        read_close_delimited_sse_body(&mut reader, &mut emitter)?;
-    }
-    emitter.finish()
-}
-
-fn header_value(headers: &str, name: &str) -> Option<String> {
-    headers.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.eq_ignore_ascii_case(name)
-            .then(|| value.trim().to_owned())
-    })
-}
-
-fn read_fixed_sse_body<R: Read>(
-    reader: &mut R,
-    mut remaining: usize,
-    emitter: &mut OpenAiSseEmitter<'_>,
-) -> Result<()> {
-    let mut buffer = [0_u8; 1024];
-    while remaining > 0 {
-        let read_len = remaining.min(buffer.len());
-        reader
-            .read_exact(&mut buffer[..read_len])
-            .context("failed to read local provider SSE body")?;
-        emitter.push_bytes(&buffer[..read_len])?;
-        remaining -= read_len;
-    }
-    Ok(())
-}
-
-fn read_close_delimited_sse_body<R: Read>(
-    reader: &mut R,
-    emitter: &mut OpenAiSseEmitter<'_>,
-) -> Result<()> {
-    let mut buffer = [0_u8; 1024];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .context("failed to read local provider SSE body")?;
-        if read == 0 {
-            break;
-        }
-        emitter.push_bytes(&buffer[..read])?;
-    }
-    Ok(())
-}
-
-fn read_chunked_sse_body<R: BufRead>(
-    reader: &mut R,
-    emitter: &mut OpenAiSseEmitter<'_>,
-) -> Result<()> {
-    loop {
-        let mut size_line = String::new();
-        reader
-            .read_line(&mut size_line)
-            .context("failed to read local provider chunk size")?;
-        if size_line.trim().is_empty() {
-            continue;
-        }
-        let size_text = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim();
-        let size = usize::from_str_radix(size_text, 16)
-            .with_context(|| format!("invalid local provider chunk size `{size_text}`"))?;
-        if size == 0 {
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
-            break;
-        }
-        read_fixed_sse_body(reader, size, emitter)?;
-        let mut crlf = [0_u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .context("failed to read local provider chunk terminator")?;
-        if crlf != *b"\r\n" {
-            bail!("invalid local provider chunk terminator");
-        }
-    }
-    Ok(())
-}
-
-fn parse_http_endpoint(endpoint_url: &str) -> Option<(String, u16)> {
-    let without_scheme = endpoint_url.trim().strip_prefix("http://")?;
-    let authority = without_scheme.split('/').next()?.trim();
-    if authority.is_empty() {
-        return None;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let host = rest[..end].to_owned();
-        let port = rest[end + 1..].strip_prefix(':')?.parse().ok()?;
-        return Some((host, port));
-    }
-    let (host, port) = authority.rsplit_once(':')?;
-    Some((host.to_owned(), port.parse().ok()?))
-}
-
-#[cfg(test)]
-fn parse_openai_chat_content(response: &serde_json::Value) -> Result<String> {
-    let (content, tool_calls) = parse_openai_chat_message(response)?;
-    if content.is_empty() && !tool_calls.is_empty() {
-        bail!("OpenAI-compatible response contained tool calls but no text content");
-    }
-    Ok(content)
-}
-
-fn parse_openai_chat_message(response: &serde_json::Value) -> Result<(String, Vec<ChatToolCall>)> {
-    let message = response
-        .get("choices")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("message"))
-        .context("OpenAI-compatible response did not include choices[0].message")?;
-    let content = message
-        .get("content")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_default();
-    let tool_calls = parse_openai_tool_calls(message)?;
-    if content.is_empty() && tool_calls.is_empty() {
-        bail!("OpenAI-compatible response did not include message content or tool calls");
-    }
-    Ok((content, tool_calls))
-}
-
-fn parse_openai_tool_calls(message: &serde_json::Value) -> Result<Vec<ChatToolCall>> {
-    let Some(items) = message
-        .get("tool_calls")
-        .and_then(serde_json::Value::as_array)
-    else {
-        return Ok(Vec::new());
-    };
-    let mut calls = Vec::new();
-    for item in items {
-        let function = item
-            .get("function")
-            .context("OpenAI-compatible tool call was missing function")?;
-        let name = function
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .context("OpenAI-compatible tool call was missing function.name")?;
-        let arguments = match function.get("arguments") {
-            Some(serde_json::Value::String(text)) if text.trim().is_empty() => {
-                serde_json::json!({})
-            }
-            Some(serde_json::Value::String(text)) => serde_json::from_str(text)
-                .with_context(|| format!("tool call `{name}` arguments were not valid JSON"))?,
-            Some(value) => value.clone(),
-            None => serde_json::json!({}),
-        };
-        calls.push(ChatToolCall {
-            id: item
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            name,
-            arguments,
-        });
-    }
-    Ok(calls)
-}
-
-#[cfg(test)]
-fn parse_anthropic_chat_content(response: &serde_json::Value) -> Result<String> {
-    let (content, tool_calls) = parse_anthropic_chat_message(response)?;
-    if content.is_empty() && !tool_calls.is_empty() {
-        bail!("anthropic provider response contained tool calls but no text content");
-    }
-    Ok(content)
-}
-
-fn parse_anthropic_chat_message(
-    response: &serde_json::Value,
-) -> Result<(String, Vec<ChatToolCall>)> {
-    let items = response
-        .get("content")
-        .and_then(serde_json::Value::as_array)
-        .context("anthropic provider response did not include content blocks")?;
-    let mut text = String::new();
-    let mut tool_calls = Vec::new();
-    for item in items {
-        match item.get("type").and_then(serde_json::Value::as_str) {
-            Some("text") => {
-                if let Some(chunk) = item.get("text").and_then(serde_json::Value::as_str) {
-                    text.push_str(chunk);
-                }
-            }
-            Some("tool_use") => {
-                let name = item
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .context("anthropic provider tool_use block was missing name")?;
-                let arguments = item
-                    .get("input")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
-                tool_calls.push(ChatToolCall {
-                    id: item
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                    name,
-                    arguments,
-                });
-            }
-            _ => {}
-        }
-    }
-    if text.is_empty() && tool_calls.is_empty() {
-        bail!("anthropic provider response did not include text content or tool calls");
-    }
-    Ok((text, tool_calls))
-}
-
 fn resolve_remote_model(
     provider: &str,
     model_env: &str,
@@ -913,326 +640,6 @@ fn remote_endpoint(endpoint_env: &str, default_endpoint: &str) -> String {
         .map(|value| value.trim().trim_end_matches('/').to_owned())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| default_endpoint.to_owned())
-}
-
-fn openai_chat_request_body(model: &str, request: &ChatRequest) -> serde_json::Value {
-    openai_chat_request_body_with_stream(model, request, false)
-}
-
-fn openai_stream_chat_request_body(model: &str, request: &ChatRequest) -> serde_json::Value {
-    openai_chat_request_body_with_stream(model, request, true)
-}
-
-fn openai_local_chat_request_body(model: &str, request: &ChatRequest) -> serde_json::Value {
-    let request = local_openai_compatible_request(request);
-    let mut body = openai_chat_request_body(model, &request);
-    apply_local_model_request_defaults(model, &mut body);
-    body
-}
-
-fn openai_local_stream_chat_request_body(model: &str, request: &ChatRequest) -> serde_json::Value {
-    let request = local_openai_compatible_request(request);
-    let mut body = openai_stream_chat_request_body(model, &request);
-    apply_local_model_request_defaults(model, &mut body);
-    body
-}
-
-fn apply_local_model_request_defaults(model: &str, body: &mut serde_json::Value) {
-    if local_model_should_disable_thinking(model) {
-        body["chat_template_kwargs"] = serde_json::json!({
-            "enable_thinking": false
-        });
-    }
-}
-
-fn local_model_should_disable_thinking(model: &str) -> bool {
-    let normalized = model.to_ascii_lowercase();
-    normalized.contains("qwen3") || normalized.contains("qwen/qwen3")
-}
-
-fn local_openai_compatible_request(request: &ChatRequest) -> ChatRequest {
-    let system = request
-        .messages
-        .iter()
-        .filter(|message| message.role == "system")
-        .map(|message| message.content.trim())
-        .filter(|content| !content.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let mut messages = request
-        .messages
-        .iter()
-        .filter(|message| message.role != "system")
-        .cloned()
-        .collect::<Vec<_>>();
-    if !system.is_empty() {
-        if let Some(first_user) = messages.iter_mut().find(|message| message.role == "user") {
-            first_user.content = format!(
-                "ROCm CLI guidance:\n{system}\n\nUser message:\n{}",
-                first_user.content
-            );
-        } else {
-            messages.insert(
-                0,
-                ChatMessage {
-                    role: "user".to_owned(),
-                    content: format!("ROCm CLI guidance:\n{system}"),
-                },
-            );
-        }
-    }
-    ChatRequest {
-        model: request.model.clone(),
-        messages,
-        max_tokens: request.max_tokens,
-        rocm_tools: request.rocm_tools,
-    }
-}
-
-fn openai_chat_request_body_with_stream(
-    model: &str,
-    request: &ChatRequest,
-    stream: bool,
-) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "model": model,
-        "messages": request.messages.iter().map(|message| {
-            serde_json::json!({
-                "role": message.role,
-                "content": message.content,
-            })
-        }).collect::<Vec<_>>(),
-        "stream": stream,
-        "max_tokens": request.max_tokens.unwrap_or(512),
-    });
-    if request.rocm_tools && !stream {
-        body["tools"] = serde_json::Value::Array(rocm_openai_tool_definitions());
-        body["tool_choice"] = serde_json::json!("auto");
-    }
-    body
-}
-
-fn rocm_openai_tool_definitions() -> Vec<serde_json::Value> {
-    vec![
-        rocm_openai_tool(
-            "examine",
-            "Read the current ROCm host, GPU, runtime, driver, and engine status.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "bridge_snapshot",
-            "Read a full ROCm snapshot including examine data, engines, services, automations, and GPU telemetry.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "gpu_snapshot",
-            "Read the current local AMD GPU telemetry snapshot when available.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "engines",
-            "List available ROCm serving engines and whether each is installed.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "services",
-            "List managed local model servers and their current status.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "service_logs",
-            "Read the recent log output for a managed local model server.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "service_id": { "type": "string" },
-                    "lines": { "type": "integer", "minimum": 1, "maximum": 500 }
-                },
-                "required": ["service_id"],
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "automations",
-            "List watcher and automation status plus recent automation events.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "event_limit": { "type": "integer", "minimum": 1, "maximum": 64 }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "natural_language_plan",
-            "Ask ROCm CLI to translate a natural-language ROCm request into a visible plan without executing it.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "request": { "type": "string" }
-                },
-                "required": ["request"],
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "path_exists",
-            "Read whether an exact local filesystem path exists and whether its parent folder exists. Use this only to check user-provided install folders before requesting a ROCm install.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "port_status",
-            "Read whether a local loopback TCP port is listening and whether a ROCm-managed service owns it. Use this for questions like whether something is running on port 8188 or the local model server port. Do not use it for non-local hosts.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "host": { "type": "string" },
-                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
-                },
-                "required": ["port"],
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "rocm_command",
-            "Run or request a supported ROCm CLI command with argv-style arguments. Known read-only inspection commands may run immediately. Commands that install, start, serve, stop, delete, or change ROCm state are paused for user review before they run. Use this tool for mutating TheRock setup, including --prefix PATH when the user gives an install folder, --build-date YYYY-MM-DD or --version VERSION, config changes, ComfyUI install/start, engine install, vLLM management, and local LLM serve actions; do not request shell commands, CPU execution, or public network binds.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "args": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "minItems": 1,
-                        "maxItems": 64
-                    },
-                    "reason": { "type": "string" }
-                },
-                "required": ["args"],
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "update_check",
-            "Check whether ROCm CLI knows about newer TheRock runtime versions.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-        ),
-        rocm_openai_tool(
-            "install_sdk_dry_run",
-            "Preview a TheRock SDK install without changing the machine.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "channel": { "type": "string", "enum": ["release", "nightly"] },
-                    "format": { "type": "string", "enum": ["wheel", "tarball"] },
-                    "prefix": { "type": "string" },
-                    "version": { "type": "string" },
-                    "build_date": { "type": "string" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-    ]
-}
-
-fn rocm_openai_tool(
-    name: &str,
-    description: &str,
-    parameters: serde_json::Value,
-) -> serde_json::Value {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": parameters,
-        }
-    })
-}
-
-fn rocm_anthropic_tool_definitions() -> Vec<serde_json::Value> {
-    rocm_openai_tool_definitions()
-        .into_iter()
-        .filter_map(|tool| {
-            let function = tool.get("function")?;
-            Some(serde_json::json!({
-                "name": function.get("name")?.clone(),
-                "description": function.get("description")?.clone(),
-                "input_schema": function.get("parameters")?.clone(),
-            }))
-        })
-        .collect()
-}
-
-fn anthropic_chat_request_body(model: &str, request: &ChatRequest) -> serde_json::Value {
-    anthropic_chat_request_body_with_stream(model, request, false)
-}
-
-fn anthropic_stream_chat_request_body(model: &str, request: &ChatRequest) -> serde_json::Value {
-    anthropic_chat_request_body_with_stream(model, request, true)
-}
-
-fn anthropic_chat_request_body_with_stream(
-    model: &str,
-    request: &ChatRequest,
-    stream: bool,
-) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "model": model,
-        "messages": request.messages.iter().filter(|message| message.role != "system").map(|message| {
-            serde_json::json!({
-                "role": if message.role == "assistant" { "assistant" } else { "user" },
-                "content": message.content,
-            })
-        }).collect::<Vec<_>>(),
-        "max_tokens": request.max_tokens.unwrap_or(512),
-        "stream": stream,
-    });
-    let system = request
-        .messages
-        .iter()
-        .filter(|message| message.role == "system")
-        .map(|message| message.content.trim())
-        .filter(|content| !content.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if !system.is_empty() {
-        body["system"] = serde_json::Value::String(system);
-    }
-    if request.rocm_tools && !stream {
-        body["tools"] = serde_json::Value::Array(rocm_anthropic_tool_definitions());
-    }
-    body
 }
 
 fn post_json_with_headers(
@@ -1313,252 +720,21 @@ fn stream_json_with_headers<E: SseBytesEmitter>(
     Ok(())
 }
 
-struct OpenAiSseEmitter<'a> {
-    pending: Vec<u8>,
-    done: bool,
-    on_event: &'a mut dyn FnMut(ProviderStreamEvent) -> Result<()>,
-}
-
-impl<'a> OpenAiSseEmitter<'a> {
-    fn new(on_event: &'a mut dyn FnMut(ProviderStreamEvent) -> Result<()>) -> Self {
-        Self {
-            pending: Vec::new(),
-            done: false,
-            on_event,
-        }
-    }
-
-    fn finish(mut self) -> Result<()> {
-        if !self.pending.is_empty() {
-            self.emit_pending_line()?;
-        }
-        if !self.done {
-            (self.on_event)(ProviderStreamEvent {
-                content: String::new(),
-                done: true,
-            })?;
-            self.done = true;
-        }
-        Ok(())
-    }
-
-    fn emit_pending_line(&mut self) -> Result<()> {
-        let line = String::from_utf8_lossy(&self.pending)
-            .trim_end_matches('\r')
-            .to_owned();
-        self.pending.clear();
-        self.emit_line(&line)
-    }
-
-    fn emit_line(&mut self, line: &str) -> Result<()> {
-        if self.done {
-            return Ok(());
-        }
-        let Some(event) = parse_openai_sse_line(line)? else {
-            return Ok(());
-        };
-        if event.done {
-            self.done = true;
-        }
-        (self.on_event)(event)
-    }
-}
-
-impl SseBytesEmitter for OpenAiSseEmitter<'_> {
-    fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        for byte in bytes {
-            if *byte == b'\n' {
-                self.emit_pending_line()?;
-            } else {
-                self.pending.push(*byte);
-            }
-        }
-        Ok(())
-    }
-}
-
-struct AnthropicSseEmitter<'a> {
-    pending: Vec<u8>,
-    done: bool,
-    on_event: &'a mut dyn FnMut(ProviderStreamEvent) -> Result<()>,
-}
-
-impl<'a> AnthropicSseEmitter<'a> {
-    fn new(on_event: &'a mut dyn FnMut(ProviderStreamEvent) -> Result<()>) -> Self {
-        Self {
-            pending: Vec::new(),
-            done: false,
-            on_event,
-        }
-    }
-
-    fn finish(mut self) -> Result<()> {
-        if !self.pending.is_empty() {
-            self.emit_pending_line()?;
-        }
-        if !self.done {
-            (self.on_event)(ProviderStreamEvent {
-                content: String::new(),
-                done: true,
-            })?;
-            self.done = true;
-        }
-        Ok(())
-    }
-
-    fn emit_pending_line(&mut self) -> Result<()> {
-        let line = String::from_utf8_lossy(&self.pending)
-            .trim_end_matches('\r')
-            .to_owned();
-        self.pending.clear();
-        self.emit_line(&line)
-    }
-
-    fn emit_line(&mut self, line: &str) -> Result<()> {
-        if self.done {
-            return Ok(());
-        }
-        let Some(event) = parse_anthropic_sse_line(line)? else {
-            return Ok(());
-        };
-        if event.done {
-            self.done = true;
-        }
-        (self.on_event)(event)
-    }
-}
-
-impl SseBytesEmitter for AnthropicSseEmitter<'_> {
-    fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        for byte in bytes {
-            if *byte == b'\n' {
-                self.emit_pending_line()?;
-            } else {
-                self.pending.push(*byte);
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
-fn parse_openai_sse_chat_events(body: &str) -> Result<Vec<ProviderStreamEvent>> {
-    let mut events = Vec::new();
-    for line in body.lines() {
-        let Some(event) = parse_openai_sse_line(line)? else {
-            continue;
-        };
-        events.push(event);
-    }
-    if !events.iter().any(|event| event.done) {
-        events.push(ProviderStreamEvent {
-            content: String::new(),
-            done: true,
-        });
-    }
-    Ok(events)
-}
-
-fn parse_openai_sse_line(line: &str) -> Result<Option<ProviderStreamEvent>> {
-    let line = line.trim();
-    let Some(data) = line.strip_prefix("data:") else {
-        return Ok(None);
-    };
-    let data = data.trim();
-    if data == "[DONE]" {
-        return Ok(Some(ProviderStreamEvent {
-            content: String::new(),
-            done: true,
-        }));
-    }
-    let payload = serde_json::from_str::<serde_json::Value>(data)
-        .context("failed to parse local provider SSE data")?;
-    let content = payload
-        .get("choices")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("delta"))
-        .and_then(|delta| delta.get("content"))
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            payload
-                .get("choices")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|choices| choices.first())
-                .and_then(|choice| choice.get("message"))
-                .and_then(|message| message.get("content"))
-                .and_then(serde_json::Value::as_str)
-        });
-    Ok(content.map(|content| ProviderStreamEvent {
-        content: content.to_owned(),
-        done: false,
-    }))
-}
-
-fn parse_anthropic_sse_line(line: &str) -> Result<Option<ProviderStreamEvent>> {
-    let line = line.trim();
-    let Some(data) = line.strip_prefix("data:") else {
-        return Ok(None);
-    };
-    let data = data.trim();
-    if data == "[DONE]" {
-        return Ok(Some(ProviderStreamEvent {
-            content: String::new(),
-            done: true,
-        }));
-    }
-    let payload = serde_json::from_str::<serde_json::Value>(data)
-        .context("failed to parse Anthropic provider SSE data")?;
-    match payload.get("type").and_then(serde_json::Value::as_str) {
-        Some("content_block_delta") => Ok(payload
-            .get("delta")
-            .and_then(|delta| delta.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .map(|content| ProviderStreamEvent {
-                content: content.to_owned(),
-                done: false,
-            })),
-        Some("content_block_start") => Ok(payload
-            .get("content_block")
-            .and_then(|block| block.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|content| !content.is_empty())
-            .map(|content| ProviderStreamEvent {
-                content: content.to_owned(),
-                done: false,
-            })),
-        Some("message_stop") => Ok(Some(ProviderStreamEvent {
-            content: String::new(),
-            done: true,
-        })),
-        Some("error") => {
-            let message = payload
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown Anthropic stream error");
-            bail!("Anthropic provider stream failed: {message}");
-        }
-        _ => Ok(None),
-    }
-}
-
-#[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use rocm_core::{AppPaths, ManagedServiceRecord, RocmCliConfig, unix_time_millis};
+    use rocm_core::{AppPaths, ManagedServiceRecord, RocmCliConfig};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
-    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
 
+    // The black-box e2e harness repeats this id as `BUILTIN_ASSISTANT_MODEL_ID` in
+    // `tests/e2e-cucumber/tests/e2e/planner_steps.rs`; the planted service must carry
+    // it or the CLI reports no ready service instead of calling the mock.
     #[test]
-    fn local_provider_endpoint_parser_supports_ipv6_loopback() {
-        assert_eq!(
-            parse_http_endpoint("http://[::1]:11435/v1"),
-            Some(("::1".to_owned(), 11435))
-        );
+    fn builtin_assistant_model_id_matches_the_e2e_harness() {
+        assert_eq!(BUILTIN_ASSISTANT_MODEL_ID, "Qwen3-4B-Instruct-2507-GGUF");
     }
 
     #[test]
@@ -1732,6 +908,11 @@ mod tests {
         Ok(())
     }
 
+    // A cloud provider stays off until `rocm config enable-provider`, and a
+    // prompt to it fails before any API-key lookup or network access. Once on,
+    // its requests go through ureq in this process (`post_json_with_headers` and
+    // its streaming sibling), never through `curl`, so a key never appears in a
+    // child's command line; no test pins that.
     #[test]
     fn remote_provider_chat_requires_config_opt_in_before_env_or_network() {
         let (_root, paths) = temp_app_paths("remote-provider-chat-disabled");
@@ -1747,6 +928,7 @@ mod tests {
                 }],
                 max_tokens: Some(1),
                 rocm_tools: false,
+                ..Default::default()
             },
         )
         .unwrap_err()
@@ -1772,289 +954,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_openai_chat_content() -> Result<()> {
-        let payload = serde_json::json!({
-            "choices": [
-                {
-                    "message": {
-                        "content": "hello from local"
-                    }
-                }
-            ]
-        });
-        assert_eq!(parse_openai_chat_content(&payload)?, "hello from local");
-        Ok(())
-    }
-
-    #[test]
-    fn parses_openai_chat_tool_calls_without_text() -> Result<()> {
-        let payload = serde_json::json!({
-            "choices": [
-                {
-                    "message": {
-                        "tool_calls": [
-                            {
-                                "id": "call-1",
-                                "type": "function",
-                                "function": {
-                                    "name": "install_sdk_dry_run",
-                                    "arguments": "{\"channel\":\"release\",\"format\":\"pip\"}"
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        });
-        let (content, calls) = parse_openai_chat_message(&payload)?;
-        assert!(content.is_empty());
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].id.as_deref(), Some("call-1"));
-        assert_eq!(calls[0].name, "install_sdk_dry_run");
-        assert_eq!(calls[0].arguments["channel"], "release");
-        let error = parse_openai_chat_content(&payload).unwrap_err().to_string();
-        assert!(error.contains("tool calls but no text content"));
-        Ok(())
-    }
-
-    #[test]
-    fn parses_anthropic_chat_content() -> Result<()> {
-        let payload = serde_json::json!({
-            "content": [
-                {"type": "text", "text": "hello "},
-                {"type": "text", "text": "from anthropic"}
-            ]
-        });
-        assert_eq!(
-            parse_anthropic_chat_content(&payload)?,
-            "hello from anthropic"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn parses_anthropic_tool_use_without_text() -> Result<()> {
-        let payload = serde_json::json!({
-            "content": [
-                {
-                    "type": "tool_use",
-                    "id": "toolu_1",
-                    "name": "install_sdk_dry_run",
-                    "input": {
-                        "channel": "release",
-                        "format": "wheel"
-                    }
-                }
-            ]
-        });
-
-        let (content, calls) = parse_anthropic_chat_message(&payload)?;
-
-        assert!(content.is_empty());
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].id.as_deref(), Some("toolu_1"));
-        assert_eq!(calls[0].name, "install_sdk_dry_run");
-        assert_eq!(calls[0].arguments["channel"], "release");
-        let error = parse_anthropic_chat_content(&payload)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("tool calls but no text content"));
-        Ok(())
-    }
-
-    #[test]
     fn remote_model_prefers_request_model() -> Result<()> {
         assert_eq!(
             resolve_remote_model("openai", "ROCM_CLI_TEST_MODEL", Some("gpt-test"))?,
             "gpt-test"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn openai_and_anthropic_request_bodies_include_model_and_messages() {
-        let request = ChatRequest {
-            model: Some("model-a".to_owned()),
-            messages: vec![ChatMessage {
-                role: "user".to_owned(),
-                content: "hello".to_owned(),
-            }],
-            max_tokens: Some(42),
-            rocm_tools: false,
-        };
-        let openai = openai_chat_request_body("model-a", &request);
-        assert_eq!(openai["model"], "model-a");
-        assert_eq!(openai["messages"][0]["content"], "hello");
-        assert_eq!(openai["stream"], false);
-        assert!(openai.get("tools").is_none());
-        let anthropic = anthropic_chat_request_body("claude-test", &request);
-        assert_eq!(anthropic["model"], "claude-test");
-        assert_eq!(anthropic["messages"][0]["role"], "user");
-        assert_eq!(anthropic["max_tokens"], 42);
-    }
-
-    #[test]
-    fn openai_local_qwen3_request_disables_thinking_for_visible_answers() {
-        let request = ChatRequest {
-            model: Some("Qwen3-0.6B-GGUF".to_owned()),
-            messages: vec![ChatMessage {
-                role: "user".to_owned(),
-                content: "hello".to_owned(),
-            }],
-            max_tokens: Some(16),
-            rocm_tools: false,
-        };
-
-        let body = openai_local_chat_request_body("Qwen3-0.6B-GGUF", &request);
-
-        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
-    }
-
-    #[test]
-    fn openai_request_body_includes_rocm_tools_only_for_non_streaming_tool_mode() {
-        let request = ChatRequest {
-            model: Some("model-a".to_owned()),
-            messages: vec![ChatMessage {
-                role: "user".to_owned(),
-                content: "check this host".to_owned(),
-            }],
-            max_tokens: Some(42),
-            rocm_tools: true,
-        };
-        let non_streaming = openai_chat_request_body("model-a", &request);
-        assert_eq!(non_streaming["tool_choice"], "auto");
-        let tools = non_streaming["tools"]
-            .as_array()
-            .expect("tools should be set");
-        let tool_names = tools
-            .iter()
-            .filter_map(|tool| {
-                tool.get("function")
-                    .and_then(|function| function.get("name"))
-                    .and_then(serde_json::Value::as_str)
-            })
-            .collect::<Vec<_>>();
-        for name in [
-            "bridge_snapshot",
-            "service_logs",
-            "natural_language_plan",
-            "path_exists",
-            "port_status",
-            "rocm_command",
-            "update_check",
-            "install_sdk_dry_run",
-        ] {
-            assert!(
-                tool_names.contains(&name),
-                "missing ROCm chat tool `{name}`"
-            );
-        }
-        for name in [
-            "install_sdk",
-            "install_engine",
-            "launch_server",
-            "stop_server",
-            "watcher_enable",
-            "watcher_disable",
-        ] {
-            assert!(
-                !tool_names.contains(&name),
-                "mutating ROCm chat tool `{name}` should be requested through rocm_command"
-            );
-        }
-
-        let streaming = openai_stream_chat_request_body("model-a", &request);
-        assert!(streaming.get("tools").is_none());
-        assert!(streaming.get("tool_choice").is_none());
-    }
-
-    #[test]
-    fn anthropic_request_body_includes_rocm_tools_and_system_only_for_non_streaming_tool_mode() {
-        let request = ChatRequest {
-            model: Some("model-a".to_owned()),
-            messages: vec![
-                ChatMessage {
-                    role: "system".to_owned(),
-                    content: "Use ROCm tools only when useful.".to_owned(),
-                },
-                ChatMessage {
-                    role: "user".to_owned(),
-                    content: "check this host".to_owned(),
-                },
-            ],
-            max_tokens: Some(42),
-            rocm_tools: true,
-        };
-
-        let non_streaming = anthropic_chat_request_body("claude-test", &request);
-
-        assert_eq!(non_streaming["system"], "Use ROCm tools only when useful.");
-        assert_eq!(non_streaming["messages"][0]["role"], "user");
-        assert_eq!(non_streaming["messages"][0]["content"], "check this host");
-        assert_eq!(non_streaming["messages"].as_array().unwrap().len(), 1);
-        let tools = non_streaming["tools"]
-            .as_array()
-            .expect("tools should be set");
-        let tool_names = tools
-            .iter()
-            .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
-            .collect::<Vec<_>>();
-        for name in [
-            "bridge_snapshot",
-            "service_logs",
-            "natural_language_plan",
-            "path_exists",
-            "port_status",
-            "rocm_command",
-            "update_check",
-            "install_sdk_dry_run",
-        ] {
-            assert!(
-                tool_names.contains(&name),
-                "missing ROCm chat tool `{name}`"
-            );
-        }
-        for name in [
-            "install_sdk",
-            "install_engine",
-            "launch_server",
-            "stop_server",
-            "watcher_enable",
-            "watcher_disable",
-        ] {
-            assert!(
-                !tool_names.contains(&name),
-                "mutating ROCm chat tool `{name}` should be requested through rocm_command"
-            );
-        }
-        assert!(tools.iter().any(|tool| {
-            tool.get("name").and_then(serde_json::Value::as_str) == Some("install_sdk_dry_run")
-                && tool
-                    .get("input_schema")
-                    .and_then(|schema| schema.get("type"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("object")
-                && tool
-                    .get("input_schema")
-                    .and_then(|schema| schema.get("properties"))
-                    .and_then(|properties| properties.get("build_date"))
-                    .is_some()
-        }));
-
-        let streaming = anthropic_stream_chat_request_body("claude-test", &request);
-        assert!(streaming.get("tools").is_none());
-        assert_eq!(streaming["system"], "Use ROCm tools only when useful.");
-    }
-
-    #[test]
-    fn parses_openai_sse_chat_events() -> Result<()> {
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n";
-        let events = parse_openai_sse_chat_events(body)?;
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[0].content, "hel");
-        assert!(!events[0].done);
-        assert_eq!(events[1].content, "lo");
-        assert!(events[2].done);
         Ok(())
     }
 
@@ -2116,6 +1020,7 @@ mod tests {
                 ],
                 max_tokens: Some(16),
                 rocm_tools: false,
+                ..Default::default()
             },
         )?;
         let request = server.join().expect("server thread should not panic")?;
@@ -2136,6 +1041,439 @@ mod tests {
         assert_eq!(audit.category, "provider");
         assert_eq!(audit.actor, "provider:local");
         assert_eq!(audit.action, "chat");
+        Ok(())
+    }
+
+    /// Serves one chat response per entry in `bodies`, in order, answering
+    /// `GET /v1/models` the same way [`spawn_local_provider_test_server`] does
+    /// so the local-provider readiness probe (which lists models before ever
+    /// posting a chat request) is satisfied without consuming a response.
+    /// Exits once every response has been served, so the returned count
+    /// proves exactly how many `/v1/chat/completions` requests landed --
+    /// which is what the ROCMAI-725 regression tests below check.
+    fn spawn_sequenced_local_provider_test_server(
+        listener: TcpListener,
+        model_id: impl Into<String>,
+        bodies: Vec<String>,
+    ) -> thread::JoinHandle<Result<usize>> {
+        let model_id = model_id.into();
+        thread::spawn(move || -> Result<usize> {
+            let mut served = 0;
+            while served < bodies.len() {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let request = read_http_request(&mut stream)?;
+                if request.starts_with("GET /v1/models ") {
+                    write_models_response(&mut stream, &model_id)?;
+                    continue;
+                }
+                let body = &bodies[served];
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )?;
+                served += 1;
+            }
+            Ok(served)
+        })
+    }
+
+    fn planner_chat_completion_body(content: &str) -> String {
+        serde_json::json!({
+            "choices": [{"message": {"content": content}}]
+        })
+        .to_string()
+    }
+
+    /// A completion whose message asks for `calls`, each `(tool, arguments)`.
+    fn tool_call_completion_body(calls: &[(&str, serde_json::Value)]) -> String {
+        let tool_calls = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| {
+                serde_json::json!({
+                    "id": format!("call-{index}"),
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments.to_string() },
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "choices": [{"message": {"content": "", "tool_calls": tool_calls}}]
+        })
+        .to_string()
+    }
+
+    /// A question none of the chat's own shortcuts answers, so the model is
+    /// asked and its tool calls are the ones that run.
+    const OPEN_CHAT_QUESTION: &str = "I would like some help figuring out what to do with my GPU";
+
+    /// What a one-shot chat turn left behind: what `rocm chat --prompt` would
+    /// print (it prints only an `Ok`), and the state the refusal message says
+    /// the turn did not change.
+    struct OneShotTurn {
+        rendered: Result<String>,
+        /// The install folder the model asked for, or its parent, exists
+        /// after the turn.
+        prefix_created: bool,
+        /// The managed services after the turn, by id; the planted assistant
+        /// is the only one before it.
+        service_ids: Vec<String>,
+        /// Runtimes registered after the turn; there are none before it.
+        registered_runtimes: usize,
+    }
+
+    /// Ask the one-shot chat, with ROCm tools, against a local model that
+    /// answers once with the body `make_body` builds from the folder the
+    /// model's calls name (inside this test's own root, so whether it was
+    /// created can be checked).
+    fn one_shot_chat_against(
+        name: &str,
+        make_body: impl FnOnce(&str) -> String,
+    ) -> Result<OneShotTurn> {
+        let (root, paths) = temp_app_paths(name);
+        paths.ensure()?;
+        let prefix = root.join("R&D").join("rocm");
+        let body = make_body(&prefix.to_string_lossy());
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let server = spawn_sequenced_local_provider_test_server(
+            listener,
+            LEMONADE_ASSISTANT_MODEL_ID,
+            vec![body],
+        );
+        ready_builtin_planner_service(&paths, port)?;
+        let rendered = crate::chat::render_chat_prompt_text(
+            &paths,
+            "local",
+            None,
+            OPEN_CHAT_QUESTION,
+            true,
+            crate::ChatInferenceParams::default(),
+        );
+        assert_eq!(
+            server.join().expect("server thread")?,
+            1,
+            "the model is asked once"
+        );
+        let registry = crate::runtime_registry::runtime_registry_dir(&paths);
+        let turn = OneShotTurn {
+            rendered,
+            prefix_created: prefix.exists() || prefix.parent().is_some_and(std::path::Path::exists),
+            service_ids: crate::managed_service_status::load_managed_services(&paths)?
+                .into_iter()
+                .map(|record| record.service_id)
+                .collect(),
+            registered_runtimes: fs::read_dir(&registry).map_or(0, Iterator::count),
+        };
+        let _ = fs::remove_dir_all(root);
+        Ok(turn)
+    }
+
+    /// The state a refused turn must leave: nothing printed (so no
+    /// `advanced manual command:` line and no approval reaches the user), no
+    /// folder created, no server started, no runtime registered.
+    fn assert_nothing_changed_and_nothing_offered(turn: &OneShotTurn) {
+        assert!(turn.rendered.is_err(), "a refused turn prints nothing");
+        assert!(!turn.prefix_created, "the folder must not be created");
+        assert_eq!(
+            turn.service_ids,
+            ["svc-qwen-planner"],
+            "no server may start"
+        );
+        assert_eq!(turn.registered_runtimes, 0, "no runtime may be registered");
+    }
+
+    fn install_into(prefix: &str) -> serde_json::Value {
+        serde_json::json!({ "channel": "release", "format": "wheel", "prefix": prefix })
+    }
+
+    /// The calls in the provider's reply are the model's, so the model-only
+    /// rules apply to them through the real turn: a folder with `&` is refused,
+    /// and the message's claim (nothing changed, nothing offered to paste) is
+    /// checked against the state the turn left. The same folder from the
+    /// user's own prompt is accepted:
+    /// `a_folder_the_user_typed_is_rendered_whatever_it_holds`.
+    #[test]
+    fn a_model_reply_asking_for_an_unsafe_folder_is_refused_through_the_chat_turn() -> Result<()> {
+        let turn = one_shot_chat_against("chat-model-unsafe-folder", |prefix| {
+            tool_call_completion_body(&[("install_sdk", install_into(prefix))])
+        })?;
+        assert_nothing_changed_and_nothing_offered(&turn);
+        let error = turn.rendered.expect_err("refused").to_string();
+        assert!(
+            error.contains("'&'")
+                && error.contains("supply it yourself by running `rocm install sdk`"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    /// A refusal after a read-only check and an approvable call the same reply
+    /// asked for: the check ran, and the approvable call's command line is not
+    /// printed either, so "nothing was changed, and no command was offered"
+    /// holds for the whole turn, not only for the refused call.
+    #[test]
+    fn a_refusal_after_earlier_calls_says_and_leaves_nothing_changed() -> Result<()> {
+        let turn = one_shot_chat_against("chat-model-refusal-after-check", |prefix| {
+            tool_call_completion_body(&[
+                ("path_exists", serde_json::json!({ "path": "/" })),
+                ("install_sdk", install_into(&prefix.replace("R&D", "plain"))),
+                ("install_sdk", install_into(prefix)),
+            ])
+        })?;
+        assert_nothing_changed_and_nothing_offered(&turn);
+        let error = turn
+            .rendered
+            .expect_err("the third call is refused")
+            .to_string();
+        assert!(
+            error.contains(
+                "Nothing was changed, and no command was offered to paste for this call."
+            ) && !error.contains("Nothing was run"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    /// A model's request handed to the planner comes back with the values it
+    /// chose on the plan's `tool_call:` lines; those are held to the same
+    /// rules before the plan is shown.
+    #[test]
+    fn a_plan_for_a_model_request_with_an_unsafe_folder_is_refused() -> Result<()> {
+        let turn = one_shot_chat_against("chat-model-unsafe-plan", |prefix| {
+            tool_call_completion_body(&[(
+                "natural_language_plan",
+                serde_json::json!({ "request": format!("install therock into {prefix}") }),
+            )])
+        })?;
+        assert_nothing_changed_and_nothing_offered(&turn);
+        let error = turn
+            .rendered
+            .expect_err("the plan's folder must be refused")
+            .to_string();
+        assert!(
+            error.starts_with("the plan for the local assistant's request")
+                && error.contains("'&'"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    fn ready_builtin_planner_service(paths: &AppPaths, port: u16) -> Result<()> {
+        let mut qwen = ManagedServiceRecord::new(
+            paths,
+            "svc-qwen-planner",
+            "lemonade",
+            BUILTIN_ASSISTANT_MODEL_ALIAS,
+            LEMONADE_ASSISTANT_MODEL_ID,
+            "127.0.0.1",
+            port,
+            "managed",
+            123,
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        qwen.status = "ready".to_owned();
+        // Already served inference, so readiness checks read the latch instead
+        // of probing this stub for a completion.
+        qwen.inference_verified_at_unix_ms = Some(1);
+        qwen.write()
+    }
+
+    // ROCMAI-725: `build_freeform_plan_with_context` can call out to a
+    // configured cloud `planner_provider` when a request is ambiguous, and
+    // that call is not guaranteed deterministic. Both freeform call sites used
+    // to build the plan twice per invocation -- once to render it, once to
+    // derive the next action -- so the plan shown to the operator and the
+    // plan actually reported as "next"/dispatched could silently describe two
+    // different commands. These two tests prove the fix: a single build is
+    // reused for both, at both call sites.
+
+    #[test]
+    fn freeform_plan_dedup_prevents_provider_assisted_divergence() -> Result<()> {
+        // Regression for the `chat/mcp_bridge.rs` `natural_language_plan` call site,
+        // which used to call `render_freeform_plan` and the now-removed
+        // `freeform_plan_next_action_with_context` independently -- each
+        // calling `build_freeform_plan_with_context` on its own.
+        let (root, paths) = temp_app_paths("freeform-plan-dedup");
+        paths.ensure()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        // Three responses: two for the "old pattern" demonstration below
+        // (which deliberately calls the planner twice, the way the pre-fix
+        // code did), one for the single-build helper the fix uses. A real
+        // cloud LLM is exactly this unreliable across calls -- nothing here
+        // is contrived beyond "the provider's two answers differ".
+        let bodies = vec![
+            planner_chat_completion_body(
+                r#"{"intent":"inspect","tool_call":{"tool":"rocm","args":["examine"]}}"#,
+            ),
+            planner_chat_completion_body(
+                r#"{"intent":"inspect","tool_call":{"tool":"rocm","args":["engines","list"]}}"#,
+            ),
+            planner_chat_completion_body(
+                r#"{"intent":"inspect","tool_call":{"tool":"rocm","args":["examine"]}}"#,
+            ),
+        ];
+        let server = spawn_sequenced_local_provider_test_server(
+            listener,
+            LEMONADE_ASSISTANT_MODEL_ID,
+            bodies,
+        );
+        ready_builtin_planner_service(&paths, port)?;
+
+        let config = RocmCliConfig {
+            planner_provider: Some("local".to_owned()),
+            ..Default::default()
+        };
+
+        // "serve" alone has no model, so confidence stays `medium` and the
+        // request is routed through the configured planner provider -- the
+        // same ambiguity trigger `freeform_execution_validation_rejects_placeholder_tool_calls`
+        // (freeform_execution.rs) uses for the deterministic case.
+        //
+        // The pre-fix shape: two independent builds.
+        let shown_plan =
+            crate::freeform_planner::build_freeform_plan_with_context("serve", &paths, &config);
+        let executed_plan =
+            crate::freeform_planner::build_freeform_plan_with_context("serve", &paths, &config);
+        let shown_text =
+            crate::freeform_planner::render_structured_request_plan(&shown_plan, &paths);
+        let executed_action = crate::freeform_planner::plan_next_action(executed_plan)
+            .expect("provider-resolved plan should produce a next action");
+        let executed_tool_call =
+            crate::freeform_planner::format_structured_tool_call("rocm", &executed_action.args);
+        assert!(
+            !shown_text.contains(&executed_tool_call),
+            "two independent builds against a non-deterministic provider should \
+             diverge -- if they don't, this test's mock isn't exercising the bug \
+             it's meant to catch: shown={shown_text:?} executed={executed_tool_call:?}"
+        );
+
+        // The fix: one build, reused for both the rendered text and the next
+        // action. This is exactly what `plan_freeform_request_with_context`
+        // (what `natural_language_plan` calls today) does.
+        let (text, action, _) =
+            crate::freeform_planner::plan_freeform_request_with_context("serve", &paths, &config);
+        let action = action.expect("provider-resolved plan should produce a next action");
+        assert!(
+            action.provider_assisted,
+            "request should have been resolved via the configured provider"
+        );
+        let tool_call = crate::freeform_planner::format_structured_tool_call("rocm", &action.args);
+        assert!(
+            text.contains(&tool_call),
+            "the rendered plan and the next action must describe the same \
+             command: text={text:?} tool_call={tool_call:?}"
+        );
+
+        let served = server.join().expect("server thread should not panic")?;
+        fs::remove_dir_all(root).ok();
+
+        assert_eq!(
+            served, 3,
+            "exactly three provider chat calls expected: two for the old-pattern \
+             demonstration above, one for the single-build helper"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn freeform_execution_reuses_the_rendered_plan_without_rebuilding() -> Result<()> {
+        // Regression for the `main.rs` `run_freeform` call site, which used
+        // to call `execute_freeform_next_action(request, paths, config)` --
+        // rebuilding the plan from scratch via the now-removed
+        // `freeform_plan_next_action_with_context` instead of reusing the
+        // plan `run_freeform` already built and rendered.
+        let (root, paths) = temp_app_paths("freeform-execution-no-rebuild");
+        paths.ensure()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        // Only one response: the server's accept loop exits and drops the
+        // listener as soon as it has served that one request, so if
+        // `prepare_freeform_execution` rebuilt the plan, that second
+        // `build_freeform_plan_with_context` call would hit a closed port and
+        // fail fast with a connection error -- surfacing as a different
+        // error than the "reviewed interactively" one asserted below, not as
+        // a hang.
+        let bodies = vec![planner_chat_completion_body(
+            r#"{"intent":"inspect","tool_call":{"tool":"rocm","args":["examine"]}}"#,
+        )];
+        let server = spawn_sequenced_local_provider_test_server(
+            listener,
+            LEMONADE_ASSISTANT_MODEL_ID,
+            bodies,
+        );
+        ready_builtin_planner_service(&paths, port)?;
+
+        let config = RocmCliConfig {
+            planner_provider: Some("local".to_owned()),
+            ..Default::default()
+        };
+
+        let plan =
+            crate::freeform_planner::build_freeform_plan_with_context("serve", &paths, &config);
+        let provider_assisted = crate::freeform_planner::plan_next_action(plan.clone())
+            .expect("provider-resolved plan should produce a next action")
+            .provider_assisted;
+        assert!(
+            provider_assisted,
+            "request should have been resolved via the configured provider"
+        );
+
+        // Provider-assisted plans still can't auto-execute (reviewed
+        // interactively only) -- that validation is unrelated to this fix and
+        // must still fire. What this proves is that reaching it took no
+        // second provider call.
+        let error = crate::prepare_freeform_execution(plan)
+            .expect_err("provider-assisted plans must still be refused for unattended execution")
+            .to_string();
+        assert!(error.contains("reviewed interactively"));
+
+        let served = server.join().expect("server thread should not panic")?;
+        fs::remove_dir_all(root).ok();
+
+        assert_eq!(
+            served, 1,
+            "prepare_freeform_execution must not rebuild the plan -- only the \
+             initial build above may call the provider"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_provider_selects_a_service_by_its_served_model_id() -> Result<()> {
+        let (root, paths) = temp_app_paths("local-provider-served-id");
+        paths.ensure()?;
+        let server = spawn_models_only_server("Org/Served")?;
+        let mut aim = ManagedServiceRecord::new(
+            &paths,
+            "svc-aim",
+            "aim",
+            "aim-qwen3.5-9b",
+            "docker.io/org/aim-image:1",
+            "127.0.0.1",
+            server.port(),
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        aim.status = "ready".to_owned();
+        aim.served_model_id = Some("Org/Served".to_owned());
+        aim.write()?;
+        let selected = select_local_chat_service(&paths, Some("org/served"))?;
+        let status = provider_status(&paths, "local")?;
+        fs::remove_dir_all(root).ok();
+        assert_eq!(selected.service_id, "svc-aim");
+        // Chat sends `served_model_name()`, so `status` must list that name too.
+        assert_eq!(status.models, vec!["Org/Served".to_owned()]);
+        assert_eq!(selected.served_model_name(), "Org/Served");
         Ok(())
     }
 
@@ -2163,12 +1501,22 @@ mod tests {
         custom.write()?;
 
         let error = select_local_chat_service(&paths, None)
-            .expect_err("default local assistant should not pick unvalidated services")
-            .to_string();
-        assert!(error.contains(BUILTIN_ASSISTANT_MODEL_ID));
+            .expect_err("default local assistant should not pick unvalidated services");
+        assert!(error.to_string().contains(BUILTIN_ASSISTANT_MODEL_ID));
         let status = provider_status(&paths, "local")?;
         assert_eq!(status.auth_status, "no_ready_builtin_assistant_service");
         assert_eq!(status.models, vec!["sshleifer/tiny-gpt2".to_owned()]);
+        // Each name listed for the user selects that service when passed as --model.
+        let names = error
+            .downcast_ref::<NoReadyLocalService>()
+            .expect("no match carries the ready names")
+            .ready_model_names
+            .clone();
+        assert_eq!(names, vec!["sshleifer/tiny-gpt2".to_owned()]);
+        assert_eq!(
+            select_local_chat_service(&paths, Some(&names[0]))?.service_id,
+            "svc-custom"
+        );
         assert_eq!(
             select_local_chat_service(&paths, Some("tiny-gpt2"))?.service_id,
             "svc-custom"
@@ -2203,6 +1551,57 @@ mod tests {
         assert_eq!(status.auth_status, "ready");
         assert!(custom_served > 0);
         assert!(qwen_served > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn local_provider_no_match_lists_ready_names_newest_first_without_repeats() -> Result<()> {
+        let (root, paths) = temp_app_paths("local-provider-ready-names");
+        paths.ensure()?;
+        // The oldest repeats the newest's name in another case, so it must
+        // drop out; the order must follow `created_at_unix_ms`, newest first.
+        let planted = [
+            ("svc-oldest", "ORG/NEWER", 100),
+            ("svc-newest", "org/newer", 300),
+            ("svc-middle", "org/older", 200),
+        ];
+        let mut servers = Vec::new();
+        for (service_id, model, created_at) in planted {
+            let server = spawn_models_only_server(model)?;
+            let mut record = ManagedServiceRecord::new(
+                &paths,
+                service_id,
+                "vllm",
+                model,
+                model,
+                "127.0.0.1",
+                server.port(),
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            record.status = "ready".to_owned();
+            record.created_at_unix_ms = created_at;
+            record.write()?;
+            servers.push(server);
+        }
+
+        let error = select_local_chat_service(&paths, Some("nobody/serves-this"))
+            .expect_err("no ready service serves that model");
+        for server in servers {
+            server.stop()?;
+        }
+        fs::remove_dir_all(root).ok();
+
+        let missing = error
+            .downcast_ref::<NoReadyLocalService>()
+            .expect("no match carries the ready names");
+        assert_eq!(
+            missing.ready_model_names,
+            vec!["org/newer".to_owned(), "org/older".to_owned()]
+        );
         Ok(())
     }
 
@@ -2347,6 +1746,7 @@ mod tests {
                 }],
                 max_tokens: Some(16),
                 rocm_tools: true,
+                ..Default::default()
             },
         )?;
         let request = server.join().expect("server thread should not panic")?;
@@ -2419,6 +1819,7 @@ mod tests {
                 ],
                 max_tokens: Some(16),
                 rocm_tools: false,
+                ..Default::default()
             },
         )?;
         let request = server.join().expect("server thread should not panic")?;
@@ -2520,6 +1921,7 @@ mod tests {
                 }],
                 max_tokens: Some(16),
                 rocm_tools: false,
+                ..Default::default()
             },
             &mut |event| {
                 if event.content == "hel" {
@@ -2559,22 +1961,16 @@ mod tests {
         paths.ensure()?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let server = spawn_local_provider_test_server(
-            listener,
-            "Qwen/Qwen3.5",
-            move |stream, _request| {
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-                )?;
+        let server =
+            spawn_local_provider_test_server(listener, "Qwen/Qwen3.5", move |stream, _request| {
+                write_chunked_sse_head(stream)?;
                 let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"chunk\"}}]}\n\n";
                 write!(stream, "{:X}\r\n{}\r\n", chunk.len(), chunk)?;
                 let done = "data: [DONE]\n\n";
                 write!(stream, "{:X}\r\n{}\r\n0\r\n\r\n", done.len(), done)?;
                 stream.flush()?;
                 Ok(())
-            },
-        );
+            });
 
         let mut ready = ManagedServiceRecord::new(
             &paths,
@@ -2607,6 +2003,7 @@ mod tests {
                 }],
                 max_tokens: Some(16),
                 rocm_tools: false,
+                ..Default::default()
             },
         )?;
         let request = server.join().expect("server thread should not panic")?;
@@ -2626,6 +2023,420 @@ mod tests {
                 }
             ]
         );
+        Ok(())
+    }
+
+    /// A ready local service whose engine sends one complete chunk of a chunked
+    /// streaming chat response and then closes the connection without the
+    /// terminating zero chunk — what a crashed, OOM-killed or stopped engine
+    /// leaves behind.
+    fn ready_service_that_dies_mid_chunked_stream(
+        name: &str,
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        thread::JoinHandle<Result<String>>,
+    )> {
+        ready_service_answering_chat_with(name, answer_then_die_on_a_chunk_boundary)
+    }
+
+    /// Sends the chunked SSE head and one content chunk, then returns, which
+    /// drops the stream: the client sees EOF on a chunk boundary.
+    fn answer_then_die_on_a_chunk_boundary(stream: &mut TcpStream) -> Result<()> {
+        write_chunked_sse_head(stream)?;
+        let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"chunk\"}}]}\n\n";
+        write!(stream, "{:X}\r\n{}\r\n", chunk.len(), chunk)?;
+        stream.flush()?;
+        Ok(())
+    }
+
+    fn write_chunked_sse_head(stream: &mut TcpStream) -> Result<()> {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )?;
+        Ok(())
+    }
+
+    /// A ready local service whose engine answers the chat request with
+    /// `respond` (after answering any `/v1/models` listing itself).
+    fn ready_service_answering_chat_with(
+        name: &str,
+        mut respond: impl FnMut(&mut TcpStream) -> Result<()> + Send + 'static,
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        thread::JoinHandle<Result<String>>,
+    )> {
+        let (root, paths) = temp_app_paths(name);
+        paths.ensure()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let server =
+            spawn_local_provider_test_server(listener, "Qwen/Qwen3.5", move |stream, _request| {
+                respond(stream)
+            });
+        let mut ready = ManagedServiceRecord::new(
+            &paths,
+            "svc-ready",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            port,
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        ready.status = "ready".to_owned();
+        ready.inference_verified_at_unix_ms = Some(1);
+        ready.write()?;
+        Ok((root, paths, server))
+    }
+
+    /// How long a client may take to notice the closed connection. A spinning
+    /// reader never returns, so the bound keeps a regression from hanging the
+    /// test run; a fixed reader returns as soon as it reads EOF.
+    const TRUNCATED_STREAM_BOUND: Duration = Duration::from_secs(10);
+
+    /// The test server's result, waiting at most `TRUNCATED_STREAM_BOUND` for
+    /// it. The server blocks in `accept` with no timeout, so a plain `join`
+    /// hangs whenever the client returned without connecting (say, it no
+    /// longer resolved the ready service); this turns that into a failure
+    /// that names it. The bound only bites in that case: the server returns
+    /// as soon as it has written its response, before the client reads EOF.
+    fn served_request_within_bound(server: thread::JoinHandle<Result<String>>) -> Result<String> {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(server.join());
+        });
+        match receiver.recv_timeout(TRUNCATED_STREAM_BOUND) {
+            Ok(Ok(served)) => served,
+            Ok(Err(_)) => bail!("the test server thread panicked"),
+            Err(_) => bail!("the client returned without ever sending the chat request"),
+        }
+    }
+
+    /// The client thread's result, waiting at most `TRUNCATED_STREAM_BOUND`
+    /// for it, and then the server's through [`served_request_within_bound`],
+    /// but only when the client returned. A client that never returned
+    /// already fails the test, so this does not spend a second bound waiting
+    /// on a server it may never have reached.
+    fn client_then_server<T>(
+        client: &mpsc::Receiver<T>,
+        server: thread::JoinHandle<Result<String>>,
+    ) -> (Result<T, mpsc::RecvTimeoutError>, Option<Result<String>>) {
+        let outcome = client.recv_timeout(TRUNCATED_STREAM_BOUND);
+        let served = outcome.is_ok().then(|| served_request_within_bound(server));
+        (outcome, served)
+    }
+
+    #[test]
+    fn local_provider_stream_chat_fails_when_engine_dies_mid_chunked_stream() -> Result<()> {
+        let (root, paths, server) =
+            ready_service_that_dies_mid_chunked_stream("local-provider-chunked-truncated")?;
+        let client_paths = paths.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let mut received = Vec::new();
+            let result = provider_stream_chat_with_callback(
+                &client_paths,
+                "local",
+                &ChatRequest {
+                    model: Some("Qwen/Qwen3.5".to_owned()),
+                    messages: vec![ChatMessage {
+                        role: "user".to_owned(),
+                        content: "hello".to_owned(),
+                    }],
+                    max_tokens: Some(16),
+                    rocm_tools: false,
+                    ..Default::default()
+                },
+                &mut |event| {
+                    received.push(event);
+                    Ok(())
+                },
+            );
+            let _ = sender.send((result.map_err(|error| format!("{error:#}")), received));
+        });
+        let (outcome, served) = client_then_server(&receiver, server);
+        let audit_text = fs::read_to_string(paths.audit_events_path()).unwrap_or_default();
+        fs::remove_dir_all(root).ok();
+
+        // A regressed (spinning) client thread cannot be stopped from here; it
+        // keeps spinning until the test binary exits. Under nextest, which CI
+        // uses on Linux, that is this test's own process.
+        let (result, received) = outcome.map_err(|_| {
+            anyhow::anyhow!("chat stream never returned after the engine closed the connection")
+        })?;
+        served.transpose()?;
+        let error = result.expect_err("a stream cut off before its final chunk is not a success");
+        assert!(
+            error.contains(LOCAL_STREAM_TRUNCATED),
+            "unexpected error: {error}"
+        );
+        // The text that did arrive was delivered, but the stream was never
+        // reported finished and no "completed" audit record was written.
+        assert_eq!(
+            received,
+            vec![ProviderStreamEvent {
+                content: "chunk".to_owned(),
+                done: false
+            }]
+        );
+        assert!(
+            !audit_text.contains("stream chat completed"),
+            "a truncated stream was audited as completed: {audit_text}"
+        );
+        Ok(())
+    }
+
+    // The `serve_smoke_test` tests below run the real smoke test against a
+    // local mock engine over a socket;
+    // `serve_smoke_test_fails_and_summary_says_so_when_engine_dies_mid_chunked_stream`
+    // also renders the summary from the outcome. What the smoke test detects
+    // and what it does not is stated in the docs of `run_smoke_test` and
+    // `SmokeOutcome` in serve_summary.rs, including the false pass that routing
+    // by model name allows.
+
+    /// `rocm serve`'s post-launch smoke test is the CLI's streaming consumer. An
+    /// engine that dies mid-answer must make the smoke test fail, and the
+    /// deployment summary built from that outcome must say so (heading, status
+    /// and reason, metrics `n/a`) instead of hanging the command, presenting the
+    /// service as ready, or reporting throughput for an answer that never
+    /// finished.
+    #[test]
+    fn serve_smoke_test_fails_and_summary_says_so_when_engine_dies_mid_chunked_stream() -> Result<()>
+    {
+        // `smoke_outcome_against` also checks the engine side served its
+        // request: a failed outcome is also what a smoke test that never reached
+        // the engine returns, so that is what makes the assertion below mean
+        // "the engine died mid-answer" rather than "nothing happened".
+        let smoke = smoke_outcome_against(
+            "serve-smoke-chunked-truncated",
+            answer_then_die_on_a_chunk_boundary,
+        )?;
+        // The asserts below do not interpolate the outcome or the rendered
+        // summary: `DeploymentSummary` carries an API key field, and echoing it
+        // trips CodeQL's `rust/cleartext-logging`.
+        let crate::serve_summary::SmokeOutcome::Failed(reason) = smoke.clone() else {
+            anyhow::bail!("a stream that died mid-answer was reported as measured");
+        };
+        // The reason is the provider's own truncation message, not just any text.
+        assert!(reason.contains(LOCAL_STREAM_TRUNCATED));
+        let (metrics, smoke_failure) = smoke.into_parts();
+        let rendered =
+            crate::serve_summary::render_summary(&crate::serve_summary::DeploymentSummary {
+                engine: "vllm".to_owned(),
+                requested_model: "Qwen/Qwen3.5".to_owned(),
+                api_model: "Qwen/Qwen3.5".to_owned(),
+                chat_endpoint: "http://127.0.0.1:8000/v1/chat/completions".to_owned(),
+                anthropic_endpoint: None,
+                service_id: "svc-ready".to_owned(),
+                status: "ready".to_owned(),
+                device: None,
+                already_running: false,
+                metrics,
+                smoke_failure,
+                api_key: None,
+                notes: Vec::new(),
+                ended_launch: None,
+            });
+        assert!(rendered.starts_with("Deployment summary (smoke test failed)\n"));
+        assert!(rendered.contains("started, smoke test failed"));
+        assert!(!rendered.contains("  ready\n"));
+        assert!(rendered.contains("time to first token  n/a"));
+        assert!(rendered.contains("throughput (approx)  n/a"));
+        assert!(rendered.contains(&reason));
+        assert!(rendered.contains("`rocm logs --service svc-ready`"));
+        Ok(())
+    }
+
+    /// Runs the smoke test against a ready service whose engine answers the chat
+    /// request with `respond`, and returns the outcome.
+    fn smoke_outcome_against(
+        name: &str,
+        respond: impl FnMut(&mut TcpStream) -> Result<()> + Send + 'static,
+    ) -> Result<crate::serve_summary::SmokeOutcome> {
+        let (root, paths, server) = ready_service_answering_chat_with(name, respond)?;
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(crate::serve_summary::run_smoke_test(&paths, "Qwen/Qwen3.5"));
+        });
+        let (outcome, served) = client_then_server(&receiver, server);
+        fs::remove_dir_all(root).ok();
+        let smoke = outcome.map_err(|_| anyhow::anyhow!("the smoke test never returned"))?;
+        served.transpose()?;
+        Ok(smoke)
+    }
+
+    /// A chat request that completes without error is not a failed smoke test
+    /// just because no `content` token arrived: a reasoning model can spend its
+    /// small token budget on `reasoning_content` first, and the readiness probe
+    /// (`openai_chat_completion_probe`) already treats such a server as serving.
+    /// The metrics stay empty (`n/a`) and no failure is recorded.
+    #[test]
+    fn serve_smoke_test_is_not_a_failure_when_a_complete_stream_carries_no_content() -> Result<()> {
+        for (name, body) in [
+            (
+                "serve-smoke-reasoning-only",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\ndata: [DONE]\n\n",
+            ),
+            ("serve-smoke-done-only", "data: [DONE]\n\n"),
+        ] {
+            let smoke = smoke_outcome_against(name, move |stream| {
+                write_chunked_sse_head(stream)?;
+                write!(stream, "{:X}\r\n{}\r\n0\r\n\r\n", body.len(), body)?;
+                stream.flush()?;
+                Ok(())
+            })?;
+            assert!(
+                smoke
+                    == crate::serve_summary::SmokeOutcome::Measured(
+                        crate::serve_summary::SmokeMetrics::default()
+                    ),
+                "a complete stream with no content token was not a measured, empty outcome"
+            );
+            let (metrics, smoke_failure) = smoke.into_parts();
+            assert!(smoke_failure.is_none());
+            assert!(metrics == crate::serve_summary::SmokeMetrics::default());
+        }
+        Ok(())
+    }
+
+    /// The reason in the summary is built from the engine's own words (here its
+    /// HTTP status line), so it must reach the terminal as one clean line: no
+    /// escape sequence, no control or format character, but still the status.
+    #[test]
+    fn serve_smoke_test_failure_reason_carries_no_terminal_control_sequences() -> Result<()> {
+        let smoke = smoke_outcome_against("serve-smoke-hostile-status", |stream| {
+            write!(
+                stream,
+                "HTTP/1.1 500 \u{1b}[31mBoom\u{7}\u{202e}x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            stream.flush()?;
+            Ok(())
+        })?;
+        let crate::serve_summary::SmokeOutcome::Failed(reason) = smoke else {
+            anyhow::bail!("an HTTP 500 was not reported as a failure");
+        };
+        assert!(reason.contains("500"));
+        assert!(reason.contains("Boom"));
+        assert!(
+            !reason
+                .chars()
+                .any(rocm_core::terminal::is_control_or_format),
+            "the failure reason still carries a control or format character"
+        );
+        Ok(())
+    }
+
+    /// An engine that dies *inside* a chunk leaves an error with a cause chain
+    /// (the truncation message wrapping the failed read). The summary's reason
+    /// must keep the cause, not just the outermost message.
+    #[test]
+    fn serve_smoke_test_failure_reason_keeps_the_cause_chain() -> Result<()> {
+        let smoke = smoke_outcome_against("serve-smoke-dies-inside-chunk", |stream| {
+            write_chunked_sse_head(stream)?;
+            // Promise 0x64 bytes, send three, close.
+            write!(stream, "64\r\nabc")?;
+            stream.flush()?;
+            Ok(())
+        })?;
+        let crate::serve_summary::SmokeOutcome::Failed(reason) = smoke else {
+            anyhow::bail!("an engine that died inside a chunk was not reported as a failure");
+        };
+        assert!(reason.contains(LOCAL_STREAM_TRUNCATED));
+        assert!(
+            reason.contains("failed to read local provider SSE body"),
+            "the reason lost the cause behind the truncation message"
+        );
+        Ok(())
+    }
+
+    /// Any HTTP error status from the engine is a failed smoke test, with the
+    /// status in the reason: the check is stricter than the readiness probe's
+    /// "anything below 500", so a 4xx fails here too.
+    #[test]
+    fn serve_smoke_test_fails_on_any_non_200_status() -> Result<()> {
+        for (name, status_line, code) in [
+            ("serve-smoke-http-500", "500 Internal Server Error", "500"),
+            ("serve-smoke-http-401", "401 Unauthorized", "401"),
+            ("serve-smoke-http-404", "404 Not Found", "404"),
+        ] {
+            let smoke = smoke_outcome_against(name, move |stream| {
+                write!(
+                    stream,
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )?;
+                stream.flush()?;
+                Ok(())
+            })?;
+            let crate::serve_summary::SmokeOutcome::Failed(reason) = smoke else {
+                anyhow::bail!("an HTTP error status was not reported as a failure");
+            };
+            assert!(reason.contains(code), "the reason lost the status code");
+        }
+        Ok(())
+    }
+
+    /// An engine that reports a failure in-band, as a `data:` error payload in a
+    /// 200 stream followed by `[DONE]`, must fail the smoke test with the
+    /// engine's own message, whether it comes before or after content tokens.
+    /// Pins `run_smoke_test`'s doc comment and `parse_openai_sse_line`.
+    #[test]
+    fn serve_smoke_test_fails_on_an_in_band_error_payload_in_a_200_stream() -> Result<()> {
+        for (name, body) in [
+            (
+                "serve-smoke-in-band-error",
+                "data: {\"error\":{\"message\":\"CUDA out of memory\",\"type\":\"InternalServerError\"}}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                "serve-smoke-in-band-error-after-content",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"object\":\"error\",\"message\":\"CUDA out of memory\"}\n\ndata: [DONE]\n\n",
+            ),
+        ] {
+            let smoke = smoke_outcome_against(name, move |stream| {
+                write_chunked_sse_head(stream)?;
+                write!(stream, "{:X}\r\n{}\r\n0\r\n\r\n", body.len(), body)?;
+                stream.flush()?;
+                Ok(())
+            })?;
+            let crate::serve_summary::SmokeOutcome::Failed(reason) = smoke else {
+                anyhow::bail!("{name}: an in-band error payload was reported as measured");
+            };
+            assert!(
+                reason.contains("CUDA out of memory"),
+                "{name}: the reason dropped the engine's message"
+            );
+        }
+        Ok(())
+    }
+
+    /// A close-delimited stream (no chunking, no `Content-Length`) that ends
+    /// after some tokens is deliberately `Measured`: it has no framing to cut
+    /// short, so a clean close is indistinguishable from completion (see
+    /// `read_close_delimited_sse_body`). Pins `run_smoke_test`'s doc comment.
+    #[test]
+    fn serve_smoke_test_measures_a_close_delimited_stream_cut_after_a_token() -> Result<()> {
+        let smoke = smoke_outcome_against("serve-smoke-close-delimited", |stream| {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )?;
+            write!(
+                stream,
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}}}}]}}\n\n"
+            )?;
+            stream.flush()?;
+            Ok(())
+        })?;
+        let crate::serve_summary::SmokeOutcome::Measured(metrics) = smoke else {
+            anyhow::bail!("a close-delimited stream cut after a token was reported as failed");
+        };
+        assert!(metrics.ttft.is_some());
         Ok(())
     }
 
@@ -2680,6 +2491,7 @@ mod tests {
             }],
             max_tokens: Some(16),
             rocm_tools: false,
+            ..Default::default()
         };
         let body = openai_stream_chat_request_body("gpt-test", &chat_request);
         let mut events = Vec::new();
@@ -2781,6 +2593,7 @@ mod tests {
             }],
             max_tokens: Some(16),
             rocm_tools: false,
+            ..Default::default()
         };
         let body = anthropic_stream_chat_request_body("claude-test", &chat_request);
         let mut events = Vec::new();
@@ -2833,18 +2646,18 @@ mod tests {
         Ok(())
     }
 
-    struct ModelsOnlyServer {
+    pub(crate) struct ModelsOnlyServer {
         port: u16,
         stop_tx: mpsc::Sender<()>,
         handle: thread::JoinHandle<Result<usize>>,
     }
 
     impl ModelsOnlyServer {
-        fn port(&self) -> u16 {
+        pub(crate) fn port(&self) -> u16 {
             self.port
         }
 
-        fn stop(self) -> Result<usize> {
+        pub(crate) fn stop(self) -> Result<usize> {
             let _ = self.stop_tx.send(());
             match self.handle.join() {
                 Ok(result) => result,
@@ -2854,6 +2667,24 @@ mod tests {
     }
 
     fn spawn_models_only_server(model_id: impl Into<String>) -> Result<ModelsOnlyServer> {
+        spawn_models_server_answering(model_id, usize::MAX)
+    }
+
+    /// A server that lists `model_id` on `GET /v1/models` the first
+    /// `models_answers` times and answers 404 after that, so a service backed
+    /// by it is ready to one readiness scan and gone for the next.
+    ///
+    /// One answer per scan holds because
+    /// `rocm_core::endpoint_readiness::managed_service_endpoint_readiness`
+    /// sends one listing `GET` per service per scan, and its chat probe
+    /// (`openai_chat_completion_probe`) counts this server's 404 on the `POST`
+    /// as serving (any status below 500). That is the count for a chat without
+    /// `--tools`; with `--tools`, `chat::turn::local_assistant_service_ready_for_chat`
+    /// probes once more first.
+    pub(crate) fn spawn_models_server_answering(
+        model_id: impl Into<String>,
+        models_answers: usize,
+    ) -> Result<ModelsOnlyServer> {
         let model_id = model_id.into();
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
@@ -2861,6 +2692,7 @@ mod tests {
         let (stop_tx, stop_rx) = mpsc::channel();
         let handle = thread::spawn(move || -> Result<usize> {
             let mut served = 0;
+            let mut models_answered = 0;
             loop {
                 if stop_rx.try_recv().is_ok() {
                     return Ok(served);
@@ -2876,7 +2708,10 @@ mod tests {
                         stream.set_nonblocking(false)?;
                         stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
                         let request = read_http_request(&mut stream)?;
-                        if request.starts_with("GET /v1/models ") {
+                        if request.starts_with("GET /v1/models ")
+                            && models_answered < models_answers
+                        {
+                            models_answered += 1;
                             write_models_response(&mut stream, &model_id)?;
                         } else {
                             write_not_found_response(&mut stream)?;
@@ -2976,26 +2811,18 @@ mod tests {
         body.len() >= content_length
     }
 
-    fn temp_app_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("providers")
-            .join(format!(
-                "rocm-provider-{name}-{}-{}",
-                std::process::id(),
-                unix_time_millis()
-            ));
-        let _ = fs::remove_dir_all(&root);
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn temp_app_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-provider-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
+    }
+
+    #[test]
+    fn temp_app_paths_gives_each_call_its_own_root_even_for_one_label() {
+        crate::test_support::assert_each_call_gets_its_own_root(|| temp_app_paths("same-label").0);
     }
 }

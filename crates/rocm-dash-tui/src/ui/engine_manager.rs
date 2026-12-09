@@ -2,13 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Engine manager overlay (Phase 3 Wave 1).
+//! Engine manager overlay.
 //!
 //! Lists the serving engines ROCm CLI knows about and runs use/install/reinstall
 //! **through the approval gate and the job-bridge** — never inline. Installs
-//! stream their output into the shared job console (the Wave-0 `running_job`
-//! replacement). This is the third operational screen on the proven primitives;
-//! it feeds the serve wizard (which engine to launch a model with).
+//! stream their output into the shared job console. It feeds the serve wizard
+//! (which engine to launch a model with).
 //!
 //! The approval *decision* is the user's, captured by the render+event seam; the
 //! CLI owns the actual mutation (`rocm config set-default-engine` /
@@ -26,10 +25,11 @@ use rocm_dash_core::state::{SideEffect, State, StateEvent};
 use crate::ui::approval::{
     ApprovalChoice, ApprovalRequest, ApprovalVerdict, approval_key, draw_approval,
 };
-use crate::ui::exec::{exe_label, resolve_exe};
+use crate::ui::exec::{display_args, exe_label, resolve_exe};
 use crate::ui::job_console::{ConsoleOutcome, on_console_key};
 use crate::ui::panel::{self, BoxRole};
 use crate::ui::theme::Theme;
+use crate::ui::widgets::shortcut_key;
 
 /// Engine catalog — names + descriptions mirror `apps/rocm` `engine_inventory()`.
 /// Kept TUI-local (a stable, small list) so this layer needs no `rocm-core` dep.
@@ -145,10 +145,12 @@ pub fn on_key(
     }
 
     // 3) List navigation + action requests.
-    match key.code {
+    match shortcut_key(key.code) {
         KeyCode::Esc | KeyCode::Char('q') => *engines = None,
-        KeyCode::Up | KeyCode::Char('k') => em.selected = em.selected.saturating_sub(1),
-        KeyCode::Down | KeyCode::Char('j') => {
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::Left => {
+            em.selected = em.selected.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Right => {
             em.selected = (em.selected + 1).min(ENGINE_CATALOG.len() - 1);
         }
         KeyCode::Char('u') => request_op(em, EngineAction::Use),
@@ -174,7 +176,7 @@ fn request_op(em: &mut EngineManagerState, action: EngineAction) {
     let request = ApprovalRequest::new(
         format!("{} engine “{}”", action.verb(), name),
         vec![
-            format!("{} {}", exe_label(&cmd), args.join(" ")),
+            format!("{} {}", exe_label(&cmd), display_args(&args)),
             String::new(),
             explain.to_string(),
         ],
@@ -285,7 +287,7 @@ pub fn draw_engine_manager(
 
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "↑↓ select · u use · i install · r reinstall · Esc close",
+            "↑↓←→ select · u use · i install · r reinstall · Esc close",
             Style::default().fg(theme.muted),
         ))),
         body[2],
@@ -299,11 +301,8 @@ pub fn draw_engine_manager(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    fn key(c: KeyCode) -> KeyEvent {
-        KeyEvent::new(c, KeyModifiers::NONE)
-    }
+    use crate::app::test_support::{caps, press as key};
+    use crossterm::event::KeyCode;
 
     #[test]
     fn use_action_builds_config_set_default_engine() {
@@ -335,6 +334,45 @@ mod tests {
         assert_eq!(em.as_ref().unwrap().selected, ENGINE_CATALOG.len() - 1);
         for _ in 0..ENGINE_CATALOG.len() + 3 {
             on_key(&mut em, &mut jobs, key(KeyCode::Up));
+        }
+        assert_eq!(em.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn caps_lock_letters_trigger_the_same_shortcuts() {
+        let mut jobs = State::default();
+        for (letter, expected) in [
+            ('U', EngineAction::Use),
+            ('I', EngineAction::Install),
+            ('R', EngineAction::Reinstall),
+        ] {
+            let mut em = Some(EngineManagerState::default());
+            on_key(&mut em, &mut jobs, caps(letter));
+            let pending = em.as_ref().unwrap().approval.as_ref();
+            assert!(
+                pending.is_some_and(|p| p.action == expected),
+                "Caps Lock {letter} must stage {expected:?}"
+            );
+        }
+        let mut em = Some(EngineManagerState::default());
+        on_key(&mut em, &mut jobs, caps('J'));
+        assert_eq!(em.as_ref().unwrap().selected, 1, "J must move down");
+        on_key(&mut em, &mut jobs, caps('K'));
+        assert_eq!(em.as_ref().unwrap().selected, 0, "K must move up");
+        on_key(&mut em, &mut jobs, caps('Q'));
+        assert!(em.is_none(), "Q must close the overlay");
+    }
+
+    #[test]
+    fn left_right_alias_up_down() {
+        let mut em = Some(EngineManagerState::default());
+        let mut jobs = State::default();
+        for _ in 0..ENGINE_CATALOG.len() + 3 {
+            on_key(&mut em, &mut jobs, key(KeyCode::Right));
+        }
+        assert_eq!(em.as_ref().unwrap().selected, ENGINE_CATALOG.len() - 1);
+        for _ in 0..ENGINE_CATALOG.len() + 3 {
+            on_key(&mut em, &mut jobs, key(KeyCode::Left));
         }
         assert_eq!(em.as_ref().unwrap().selected, 0);
     }

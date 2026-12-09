@@ -7,9 +7,9 @@
 //! The provider→agent factory ([`build_chat_agent`]), the local-engine probe
 //! ([`detect_local_chat`] + [`fetch_first_model`]), and the config persistence
 //! for an accepted endpoint ([`persist_chat_endpoint`] + [`config_with_chat`]).
-//! Split out of `app/mod.rs` to keep the core reducer + event loop focused. The
-//! one reducer method here, [`AppState::set_chat_config`], lives with the rest
-//! of the chat-backend resolution group it configures.
+//! Split out of `app/mod.rs` to keep the core reducer focused. The one
+//! reducer method here, [`AppState::set_chat_config`], lives with the rest of
+//! the chat-backend resolution group it configures.
 
 use tokio::sync::mpsc;
 
@@ -22,6 +22,9 @@ const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const OPENAI_DEFAULT_MODEL: &str = "gpt-5";
 
 impl AppState {
+    /// Install the resolved chat endpoint and set the initial consent state.
+    /// `None` → `Unavailable`; `Some` → `Accepted` when pre-consented (e.g.
+    /// `--chat-yes`), otherwise `Pending` (the one-time in-TUI prompt).
     pub fn set_chat_config(&mut self, llm: Option<crate::llm::LlmConfig>, pre_consent: bool) {
         self.chat_consent = match (&llm, pre_consent) {
             (None, _) => ChatConsent::Unavailable,
@@ -29,6 +32,9 @@ impl AppState {
             (Some(_), false) => ChatConsent::Pending,
         };
         self.chat_llm = llm;
+        // A new endpoint has its own liveness history; carrying the old latch
+        // over would report the new one stopped before it is seen.
+        self.chat_endpoint_managed = false;
     }
 }
 
@@ -64,12 +70,20 @@ pub(super) fn build_chat_agent(
                     .clone()
                     .filter(|m| !m.is_empty())
                     .unwrap_or_else(|| OPENAI_DEFAULT_MODEL.to_string()),
+                // Configured, or OpenAI's own real default — never a stand-in.
+                model_named: true,
                 api_key: Some(api_key),
                 auth_header: None,
             };
-            crate::agent::RigAgentClient::new(cfg, executor, Some(approval_tx))
-                .ok()
-                .map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn crate::agent::AgentClient>)
+            crate::agent::RigAgentClient::new(
+                cfg,
+                args.inference_params(),
+                executor,
+                Some(approval_tx),
+            )
+            .ok()
+            .map(|c| c.with_preamble(args.chat_system_prompt.clone()))
+            .map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn crate::agent::AgentClient>)
         }
         ChatProvider::Anthropic => {
             // Leave base_url empty → the Anthropic backend uses rig's default
@@ -77,12 +91,23 @@ pub(super) fn build_chat_agent(
             let cfg = crate::llm::LlmConfig {
                 base_url: String::new(),
                 model: args.chat_model.clone().unwrap_or_default(),
+                // Inert on this path: the Anthropic backend reads neither this
+                // nor `model`'s emptiness, resolving its own default and
+                // reporting it as named. Set truthfully anyway, so a future
+                // refactor that does read it does not inherit a wrong value.
+                model_named: true,
                 api_key: args.anthropic_api_key.clone(),
                 auth_header: None,
             };
-            crate::agent::AnthropicAgentClient::new(cfg, executor, Some(approval_tx))
-                .ok()
-                .map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn crate::agent::AgentClient>)
+            crate::agent::AnthropicAgentClient::new(
+                cfg,
+                args.inference_params(),
+                executor,
+                Some(approval_tx),
+            )
+            .ok()
+            .map(|c| c.with_preamble(args.chat_system_prompt.clone()))
+            .map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn crate::agent::AgentClient>)
         }
     }
 }
@@ -95,19 +120,27 @@ pub(super) fn build_chat_agent(
 /// no network I/O. Returns the [`AgentError`](crate::agent::AgentError) so the
 /// caller can either discard it (`.ok()` at startup) or surface it as an error
 /// turn (the rebuild drain).
+///
+/// `system_prompt` is the bin-composed, host-grounded prompt from
+/// `ResolvedArgs`; `None` (demo/replay/mock) keeps the agent's default preamble.
+/// Both call sites must pass it — the rebuild drain included, or accepting the
+/// detected local endpoint would silently drop the grounding mid-session.
 pub(super) fn build_local_agent(
     cfg: crate::llm::LlmConfig,
+    params: crate::agent::InferenceParams,
     executor: Option<crate::tool_exec::SharedRocmToolExecutor>,
     approval_tx: mpsc::UnboundedSender<ClientMsg>,
+    system_prompt: Option<String>,
 ) -> Result<std::sync::Arc<dyn crate::agent::AgentClient>, crate::agent::AgentError> {
-    crate::agent::RigAgentClient::new(cfg, executor, Some(approval_tx))
+    crate::agent::RigAgentClient::new(cfg, params, executor, Some(approval_tx))
+        .map(|c| c.with_preamble(system_prompt))
         .map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn crate::agent::AgentClient>)
 }
 
 /// Local engines that expose an OpenAI-compatible `/v1` surface the dash chat
 /// can talk to directly. A managed service running one of these is a valid
 /// auto-detected chat endpoint regardless of which port it bound.
-const OPENAI_COMPATIBLE_ENGINES: &[&str] = &["vllm", "lemonade"];
+const OPENAI_COMPATIBLE_ENGINES: &[&str] = &["vllm", "lemonade", "aim"];
 
 /// A managed-service endpoint the dash chat can route to, picked from the
 /// read-only `services` tool payload.
@@ -212,12 +245,25 @@ pub(super) async fn detect_managed_chat(
         return None;
     };
     let picked = pick_managed_chat_endpoint(&value)?;
-    match fetch_first_model(&picked.base_url).await {
-        Some(model) => Some(crate::llm::detected_llm_config(&picked.base_url, &model)),
-        None => picked
-            .model
-            .map(|model| crate::llm::detected_llm_config(&picked.base_url, &model)),
-    }
+    managed_chat_config(&picked).await
+}
+
+/// The [`LlmConfig`] for a picked managed endpoint.
+///
+/// The model is the one the service was launched with whenever `/v1/models`
+/// lists it, not the first id listed: Lemonade lists every downloaded model, so
+/// the first id can be a different one, and requesting it makes Lemonade evict
+/// the served model and load that one with its own default context window
+/// (4096 tokens on an integrated GPU, smaller than the chat prompt). Only when
+/// the registry's model is not listed does the first listed id stand in, and
+/// when the fetch fails the registry's model is used as-is.
+async fn managed_chat_config(picked: &ManagedChatEndpoint) -> Option<crate::llm::LlmConfig> {
+    let served = fetch_models_json(&picked.base_url)
+        .await
+        .and_then(|models| crate::llm::pick_served_model(&models, picked.model.as_deref()));
+    served
+        .or_else(|| picked.model.clone())
+        .map(|model| crate::llm::detected_llm_config(&picked.base_url, Some(&model)))
 }
 
 /// Probe for a local chat engine, returning a ready [`LlmConfig`] or `None`.
@@ -248,10 +294,20 @@ async fn detect_local_chat_with_probe(
     let base = tokio::task::spawn_blocking(probe).await.ok().flatten()?;
 
     // Best-effort model query; fall back to the neutral default on any failure.
-    let model = fetch_first_model(base)
-        .await
-        .unwrap_or_else(|| crate::llm::DEFAULT_CHAT_MODEL.to_string());
-    Some(crate::llm::detected_llm_config(base, &model))
+    //
+    // This stays on `fetch_first_model` where `managed_chat_config` prefers the
+    // served model via `crate::llm::pick_served_model`, because that preference
+    // needs a model to prefer and there is none here: this branch is reached only
+    // when `detect_managed_chat` found no managed service, so nothing records what
+    // the server on this well-known port was launched with. Recovering it would
+    // mean asking the server what it has loaded rather than what it lists, which
+    // is per-engine; for Lemonade `rocm_dash_collectors::lemonade::LemonadeHealth`
+    // already parses that, but nothing here identifies which engine answered the
+    // probe, so wiring it in needs an engine-identification step this does not have.
+    // `None` here is the endpoint declining to say what it serves, which the
+    // config records rather than papering over with the stand-in.
+    let model = fetch_first_model(base).await;
+    Some(crate::llm::detected_llm_config(base, model.as_deref()))
 }
 
 /// Whether startup should run the local-engine auto-detection swap.
@@ -344,20 +400,26 @@ pub(super) fn with_discovered_model(
         && let Some(model) = discovered
     {
         llm.model = model;
+        // The endpoint named it, even though no flag did.
+        llm.model_named = true;
     }
     llm
 }
 
-/// GET `{base}/models` and return the first served model id, or `None`.
-pub(super) async fn fetch_first_model(base_url: &str) -> Option<String> {
+/// GET `{base}/models` and return the parsed body, or `None`.
+async fn fetch_models_json(base_url: &str) -> Option<serde_json::Value> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .ok()?;
     let resp = client.get(&url).send().await.ok()?;
-    let json: serde_json::Value = resp.json().await.ok()?;
-    crate::llm::pick_first_model(&json)
+    resp.json().await.ok()
+}
+
+/// GET `{base}/models` and return the first served model id, or `None`.
+pub(super) async fn fetch_first_model(base_url: &str) -> Option<String> {
+    crate::llm::pick_first_model(&fetch_models_json(base_url).await?)
 }
 
 /// Startup served-model discovery for a *configured* chat endpoint (an explicit
@@ -368,11 +430,15 @@ pub(super) async fn fetch_first_model(base_url: &str) -> Option<String> {
 /// placeholder, which 404s on servers that register the model under its real id
 /// (`The model 'local-model' does not exist`). When the endpoint is reachable
 /// (`probe_ok`) and the user set no explicit model, query `/v1/models` and adopt
-/// the served id — mirroring the discovery [`detect_local_chat`] already does
-/// for the auto-detected path. Otherwise the config is returned untouched: an
-/// explicit model always wins, and an unreachable endpoint is never probed
-/// (no fetch timeout) nor silently replaced. The `/v1/models` fold is delegated
-/// to the pure [`with_discovered_model`].
+/// the first id listed — the same discovery [`detect_local_chat`] does on its
+/// well-known-port branch, and not the served-model preference
+/// [`managed_chat_config`] applies through [`crate::llm::pick_served_model`]:
+/// the endpoint here is one the user named, so nothing records what it was
+/// launched with and there is no model to prefer. A user who needs a specific one
+/// passes it explicitly, which wins below. Otherwise the config is returned
+/// untouched: an explicit model always wins, and an unreachable endpoint is never
+/// probed (no fetch timeout) nor silently replaced. The `/v1/models` fold is
+/// delegated to the pure [`with_discovered_model`].
 pub(super) async fn discover_configured_chat_model(
     cfg: crate::llm::LlmConfig,
     explicit_model: Option<&str>,
@@ -391,6 +457,7 @@ pub(super) async fn discover_configured_chat_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::test_support::args_with_anthropic_key;
 
     /// Wrap service records in the `services` tool's success envelope shape
     /// (`structuredContent.services`), matching `internal_mcp_tool_success`.
@@ -504,32 +571,46 @@ mod tests {
     }
 
     fn placeholder_config() -> crate::llm::LlmConfig {
-        crate::llm::detected_llm_config("http://127.0.0.1:11435/v1", crate::llm::DEFAULT_CHAT_MODEL)
+        crate::llm::detected_llm_config("http://127.0.0.1:11435/v1", None)
     }
 
     #[test]
     fn discovered_model_replaces_placeholder_when_none_configured() {
         // The 404 regression: no explicit model → the served id must be adopted.
-        let out = with_discovered_model(
-            placeholder_config(),
-            None,
-            Some("Qwen/Qwen2.5-1.5B-Instruct".to_string()),
-        );
+        let before = placeholder_config();
+        assert!(!before.model_named, "premise: the stand-in is unnamed");
+        let out =
+            with_discovered_model(before, None, Some("Qwen/Qwen2.5-1.5B-Instruct".to_string()));
         assert_eq!(out.model, "Qwen/Qwen2.5-1.5B-Instruct");
+        // Adopting the id must also set the flag the config carries, or the
+        // model assertion above passes while the config still reports that
+        // nothing named this model.
+        assert!(out.model_named, "an adopted served id counts as named");
     }
 
+    /// The fixture is the realistic one: an explicit model always reaches this
+    /// function already marked named, because `crate::llm::resolve_llm_config`
+    /// sets the flag from whether anything named the model. Asserting the flag
+    /// survives is what catches this branch unmarking a model somebody named —
+    /// and only this test can, because `discover_configured_chat_model` returns
+    /// at its own guard before ever calling here with an explicit model.
     #[test]
     fn explicit_model_is_never_overridden() {
-        let mut cfg = placeholder_config();
-        cfg.model = "my-model".to_string();
+        let cfg = crate::llm::detected_llm_config("http://127.0.0.1:11435/v1", Some("my-model"));
+        assert!(cfg.model_named, "premise: an explicit model arrives named");
         let out = with_discovered_model(cfg, Some("my-model"), Some("served-id".to_string()));
         assert_eq!(out.model, "my-model");
+        assert!(out.model_named, "an explicit model stays named");
     }
 
     #[test]
     fn failed_discovery_keeps_placeholder() {
         let out = with_discovered_model(placeholder_config(), None, None);
         assert_eq!(out.model, crate::llm::DEFAULT_CHAT_MODEL);
+        assert!(
+            !out.model_named,
+            "a failed discovery leaves the stand-in unnamed"
+        );
     }
 
     /// One-shot HTTP server on an ephemeral loopback port that answers a single
@@ -558,6 +639,60 @@ mod tests {
         format!("http://127.0.0.1:{port}/v1")
     }
 
+    /// A Lemonade server lists every downloaded model, the served one not first.
+    /// The chat must ask for the model the service was launched with: asking for
+    /// the first listed makes Lemonade evict the served model and reload another
+    /// with its default 4096-token window. Fails when the first listed id wins.
+    ///
+    /// The registry is given the id in a different case from the one the server
+    /// lists, so only the lookup can produce the expected value: the registry
+    /// fallback in [`managed_chat_config`] would answer with the lowercase form,
+    /// and the first-listed fallback with the other model. Spelling both the same
+    /// way would let a lookup that returned nothing at all still pass here.
+    #[tokio::test]
+    async fn managed_endpoint_chats_with_the_launched_model_not_the_first_listed() {
+        let base = spawn_models_server(
+            r#"{"data":[{"id":"Qwen3-0.6B-GGUF"},{"id":"Qwen3-4B-Instruct-2507-GGUF"}]}"#,
+        );
+        let picked = ManagedChatEndpoint {
+            base_url: base.clone(),
+            model: Some("qwen3-4b-instruct-2507-gguf".to_string()),
+        };
+        let cfg = managed_chat_config(&picked).await.expect("endpoint config");
+        assert_eq!(cfg.base_url, base);
+        assert_eq!(cfg.model, "Qwen3-4B-Instruct-2507-GGUF");
+    }
+
+    /// The registry's model is not listed (or the service records none): the
+    /// first listed id stands in, as before.
+    #[tokio::test]
+    async fn managed_endpoint_falls_back_to_the_first_listed_model() {
+        let base = spawn_models_server(r#"{"data":[{"id":"served-a"},{"id":"served-b"}]}"#);
+        let picked = ManagedChatEndpoint {
+            base_url: base,
+            model: Some("org/not-listed".to_string()),
+        };
+        let cfg = managed_chat_config(&picked).await.expect("endpoint config");
+        assert_eq!(cfg.model, "served-a");
+    }
+
+    /// The listing cannot be fetched: the registry's model is used as-is, and
+    /// with none there is no config to offer.
+    #[tokio::test]
+    async fn managed_endpoint_uses_the_registry_model_when_the_listing_fails() {
+        let picked = ManagedChatEndpoint {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            model: Some("from-registry".to_string()),
+        };
+        let cfg = managed_chat_config(&picked).await.expect("endpoint config");
+        assert_eq!(cfg.model, "from-registry");
+        let none = ManagedChatEndpoint {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            model: None,
+        };
+        assert_eq!(managed_chat_config(&none).await, None);
+    }
+
     /// Matrix (configured URL + no model + reachable): the startup path queries
     /// `/v1/models` and adopts the first served id. Fails on merged-main, whose
     /// configured-endpoint path leaves the `DEFAULT_CHAT_MODEL` placeholder in
@@ -565,9 +700,12 @@ mod tests {
     #[tokio::test]
     async fn configured_endpoint_adopts_served_model_when_no_model_set() {
         let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
-        let cfg = crate::llm::detected_llm_config(&base, crate::llm::DEFAULT_CHAT_MODEL);
+        let cfg = crate::llm::detected_llm_config(&base, None);
         let out = discover_configured_chat_model(cfg, None, true).await;
         assert_eq!(out.model, "served-model-id");
+        // Through the real `/v1/models` fetch: the config the caller returns
+        // carries the flag too, not only the id.
+        assert!(out.model_named, "an adopted served id counts as named");
     }
 
     /// Matrix (configured URL + explicit model + reachable): discovery must not
@@ -576,24 +714,41 @@ mod tests {
     #[tokio::test]
     async fn configured_endpoint_preserves_explicit_model() {
         let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
-        let cfg = crate::llm::detected_llm_config(&base, "user-model");
+        let cfg = crate::llm::detected_llm_config(&base, Some("user-model"));
         let out = discover_configured_chat_model(cfg, Some("user-model"), true).await;
         assert_eq!(out.model, "user-model");
+        // This is the only test that carries a named model through this
+        // function's own early return, so it is the only one that catches that
+        // return clearing the flag.
+        assert!(out.model_named, "a model the user named stays named");
     }
 
-    /// Matrix (configured URL + no model + unreachable): fail honestly — the
-    /// configured endpoint is never swapped and no `/v1/models` fetch is even
-    /// attempted (`probe_ok == false` gates it out, so startup pays no fetch
-    /// timeout). base_url and the placeholder model are left untouched.
+    /// Matrix (configured URL + no model + probe says unreachable): fail
+    /// honestly — the endpoint is never swapped and no `/v1/models` fetch is
+    /// attempted, so startup pays no fetch timeout. base_url and the
+    /// placeholder model are left untouched, and the placeholder stays unnamed.
+    ///
+    /// The server here is deliberately LIVE while `probe_ok` is `false`.
+    /// Production probes the same URL it resolves the config from, so against a
+    /// server that would answer, the one way `probe_endpoint` still reports
+    /// `false` is the TCP connect not completing inside the timeout its caller
+    /// hands it — `crate::llm::PROBE_TIMEOUT`, which the const owns and the
+    /// probe takes as a parameter. A lossy link, or a full accept backlog, does
+    /// that. The pairing is chosen because a dead port cannot tell "never
+    /// probed" from "probed in vain": both yield nothing, so the test would
+    /// hold whatever the gate did. Against a server that *would* answer, the
+    /// placeholder surviving is only possible if the gate stopped the fetch.
     #[tokio::test]
     async fn configured_endpoint_unreachable_is_never_replaced() {
-        let cfg = crate::llm::detected_llm_config(
-            "http://127.0.0.1:9/v1",
-            crate::llm::DEFAULT_CHAT_MODEL,
-        );
+        let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
+        let cfg = crate::llm::detected_llm_config(&base, None);
         let out = discover_configured_chat_model(cfg.clone(), None, false).await;
         assert_eq!(out.base_url, cfg.base_url);
         assert_eq!(out.model, crate::llm::DEFAULT_CHAT_MODEL);
+        assert!(
+            !out.model_named,
+            "an endpoint the probe called unreachable names no model"
+        );
     }
 
     /// EAI-7347: startup now reuses `detect_local_chat` (the same detection the
@@ -616,6 +771,11 @@ mod tests {
             .await
             .expect("local server detected");
         assert_eq!(cfg.base_url, PROBED);
+        // Port 1 answers nothing, so the listing fetch finds no id and the
+        // stand-in goes on the wire. Marking it named here is what the flag
+        // exists to prevent, and nothing else in the suite covers this path.
+        assert_eq!(cfg.model, crate::llm::DEFAULT_CHAT_MODEL);
+        assert!(!cfg.model_named, "a stand-in nobody named is not named");
     }
 
     #[test]
@@ -653,6 +813,68 @@ mod tests {
         assert_eq!(
             startup_chat_outcome(false, false),
             StartupChatOutcome::Configured
+        );
+    }
+
+    #[test]
+    fn build_chat_agent_anthropic_with_key() {
+        // The factory returns Some for Anthropic when a key is present in args
+        // (carried in-process — never argv). Construction only, no network.
+        let (tx, _rx) = mpsc::unbounded_channel::<ClientMsg>();
+        let args = args_with_anthropic_key(Some("dummy-anthropic-key"));
+        let agent = build_chat_agent(ChatProvider::Anthropic, &args, None, tx);
+        assert!(agent.is_some(), "anthropic builds with a key");
+    }
+
+    #[test]
+    fn build_chat_agent_anthropic_without_key_is_none() {
+        // No key → None (the event loop reverts to local + an error turn).
+        let (tx, _rx) = mpsc::unbounded_channel::<ClientMsg>();
+        let args = args_with_anthropic_key(None);
+        let agent = build_chat_agent(ChatProvider::Anthropic, &args, None, tx);
+        assert!(agent.is_none(), "anthropic without a key does not build");
+    }
+
+    #[test]
+    fn build_chat_agent_openai_requires_key() {
+        // No OpenAI key → None. Without this gate the factory would build a dummy
+        // `sk-no-key` backend that 401s at request time, so the switch reports
+        // success then fails. With a key → Some (construction only, no network).
+        let (tx, _rx) = mpsc::unbounded_channel::<ClientMsg>();
+        let mut args = args_with_anthropic_key(None);
+        assert!(
+            build_chat_agent(ChatProvider::Openai, &args, None, tx.clone()).is_none(),
+            "openai without a key must not build a dead backend"
+        );
+        args.chat_api_key = Some("sk-real-key".to_string());
+        assert!(
+            build_chat_agent(ChatProvider::Openai, &args, None, tx).is_some(),
+            "openai builds with a key"
+        );
+    }
+
+    #[test]
+    fn build_chat_agent_local_defers_to_inline_build() {
+        // Local is owned by the inline auto-detect path, so the factory returns
+        // None for it (the caller keeps the existing agent).
+        let (tx, _rx) = mpsc::unbounded_channel::<ClientMsg>();
+        let args = args_with_anthropic_key(Some("k"));
+        assert!(build_chat_agent(ChatProvider::Local, &args, None, tx).is_none());
+    }
+
+    #[test]
+    fn config_with_chat_sets_local_endpoint_and_clears_auth() {
+        let mut cfg = rocm_dash_core::config::Config::default();
+        cfg.tui.chat_auth_header = Some("Ocp-Apim-Subscription-Key".into());
+        let next = config_with_chat(cfg, "http://localhost:8000/v1", "qwen");
+        assert_eq!(
+            next.tui.chat_url.as_deref(),
+            Some("http://localhost:8000/v1")
+        );
+        assert_eq!(next.tui.chat_model.as_deref(), Some("qwen"));
+        assert_eq!(
+            next.tui.chat_auth_header, None,
+            "local needs no gateway auth"
         );
     }
 }

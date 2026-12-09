@@ -1,0 +1,23 @@
+root: index
+subtrees:
+  - entries:
+      - file: release-notes
+        title: Release notes
+  - caption: Get started
+    entries:
+      - file: install/installation
+      - file: install/wsl
+        title: ROCm CLI on WSL2
+      - file: compatibility
+        title: Compatibility matrix
+      - file: getting-started
+  - caption: Reference
+    entries:
+      - file: commands
+        title: Command reference
+      - file: engines/vllm
+        title: vLLM adapter
+  - caption: About
+    entries:
+      - file: about/contributing
+      - file: about/license

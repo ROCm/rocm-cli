@@ -14,15 +14,100 @@
 //! invented at runtime. Keyword tables, thresholds, and tracker URLs are the
 //! data; the per-check logic mirrors `diagnose.py` field-for-field so the two
 //! stay behaviorally identical.
+//!
+//! This file keeps the public types, the two score thresholds, [`diagnose`]
+//! itself and the `vllm_*_symptom_is_diagnosable` classifiers that run the
+//! whole catalog. The rest is in child modules: `catalog` holds the `CHECKERS` table,
+//! `scoring` the keyword tables and scoring helpers, `report` the routing and the
+//! text report, and `linux`, `windows`, `wsl`, `host` and `engine` the checks.
 
 use crate::examine::Examination;
-use regex::Regex;
+use catalog::{
+    platform_family, reads_engine_here, run_all_checks, take_applicability_from_the_catalog,
+    uncovered_platform_message,
+};
+use engine::scores_on_every_engine_host;
+use report::route_when_no_match;
 use serde::{Deserialize, Serialize};
+
+mod catalog;
+mod engine;
+mod host;
+mod linux;
+mod report;
+mod scoring;
+#[cfg(test)]
+mod test_support;
+mod windows;
+mod wsl;
+
+pub use engine::{
+    VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM, VLLM_IMPORT_CANONICAL_SYMPTOM,
+    VLLM_OOM_CANONICAL_SYMPTOM,
+};
+pub use linux::{AMDGPU_MISSING_EVIDENCE, dkms_driver_plan_is_supported};
+pub use report::{
+    SYMPTOM_DID_NOT_CONTRIBUTE_NOTE, render_report_json, render_report_text, upstream_route,
+};
 
 /// At/above this score a diagnosis is treated as a real match.
 pub const MIN_SCORE_FOR_MATCH: i32 = 50;
+
 /// At/above this score the agent may propose the fix immediately.
 pub const HIGH_CONFIDENCE: i32 = 75;
+
+/// The engine a `--symptom` came from, when the user says so.
+///
+/// Engine-specific catalog entries must not claim a generic framework error for
+/// their engine, so they look for the engine's name in the pasted text (see
+/// `check_16_vllm_oom`). A paste that is the engine's own error line often does
+/// not carry the name, and editing the user's text to add one -- what the
+/// rocm-doctor skill tells an agent to do today, with a `vllm: ` prefix --
+/// changes what the user said. Naming the engine instead states where the text
+/// came from and leaves the text alone; the skill is to move to `--engine` in a
+/// later change.
+///
+/// Only the engines the catalog tells apart are listed: naming one changes
+/// matching, so a value that changed nothing would read as if it had been
+/// taken into account. The serialized names are the ones `rocm serve --engine`
+/// takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SymptomEngine {
+    /// The vLLM serving engine.
+    Vllm,
+}
+
+impl SymptomEngine {
+    /// The name `--engine` takes and the JSON report records.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Vllm => "vllm",
+        }
+    }
+}
+
+/// Where a diagnosed symptom came from: the engine the user named, and the
+/// text they passed, exactly as given.
+///
+/// Recorded so a reader of the report can see that the engine was stated by
+/// the user rather than found in the text, and that the text was not edited
+/// to make it match.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SymptomProvenance {
+    pub engine: SymptomEngine,
+    pub symptom: String,
+    /// Whether an entry that ran on the examined platform reads `engine`, that
+    /// is, whether naming it could change anything. The text report says so
+    /// when it could not (native Windows has no vLLM entry today), so the flag
+    /// is not silently ignored.
+    ///
+    /// Not serialized, so it adds nothing to the JSON report; `None` for a report
+    /// read back from JSON, where it is not known.
+    #[serde(skip)]
+    pub read_here: Option<bool>,
+}
 
 /// A proposed remediation for a [`Diagnosis`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,9 +118,33 @@ pub struct Fix {
     pub needs_reboot: bool,
     pub needs_relogin: bool,
     pub fix_id: String,
+    /// Whether `rocm fix <fix_id>`, run with no extra arguments, will change
+    /// the machine.
+    ///
+    /// Kept alongside [`Fix::class`], which it is derived from, because it is
+    /// the field published consumers already read. It is not redundant detail
+    /// so much as a narrower question: `class` says *what* the CLI will do,
+    /// this says only whether the machine is about to change.
     pub auto_applicable: bool,
+    /// What the CLI will do with this entry on the examined machine.
+    ///
+    /// `#[serde(default)]` so a payload written before this field existed still
+    /// deserializes; the default understates rather than overstates.
+    #[serde(default)]
+    pub class: crate::fix::FixClass,
+    /// The argument this entry is waiting for, when `class` is
+    /// [`crate::fix::FixClass::NeedsArgument`]. Read from the catalog beside
+    /// `class` so the flags line renders identically from `rocm fix` and here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
     pub notes: Vec<String>,
     pub verify: String,
+    /// The host cannot take this fix as it stands, so `rocm fix <fix_id>` will
+    /// say why and change nothing (fix-4 when no group can be named). Not
+    /// serialized: it only steers `take_applicability_from_the_catalog`, which
+    /// then reports the class and `auto_applicable` the CLI will honour.
+    #[serde(skip)]
+    pub unavailable_here: bool,
 }
 
 /// A single scored match against the failure-mode catalog.
@@ -46,6 +155,25 @@ pub struct Diagnosis {
     pub score: i32,
     pub evidence: Vec<String>,
     pub fix: Option<Fix>,
+    /// Whether the symptom text the user supplied contributed to this entry.
+    ///
+    /// `true` when, without the symptom, this entry would have a different score
+    /// or different evidence, or would not be listed at all; `false` when it
+    /// comes from the examined host's state alone. A host-state finding can
+    /// outrank the entry the symptom added to, so a reader asking "did the text
+    /// I pasted contribute to this entry?" reads this rather than the ranking.
+    ///
+    /// It records a contribution, not a verdict that the entry explains the
+    /// error: any keyword hit counts, however weak. Read `score` and `evidence`
+    /// for how much the text added.
+    ///
+    /// Always serialized, and `false` when no symptom was given: nothing was
+    /// pasted, so nothing in it contributed. Omitting it in that case would make
+    /// "no symptom" indistinguishable from "a CLI too old to report this field".
+    /// `#[serde(default)]` so a payload written before the field existed still
+    /// deserializes. Set by [`diagnose`], never by a checker.
+    #[serde(default)]
+    pub symptom_matched: bool,
 }
 
 /// Where to send a report when no catalog entry matches.
@@ -58,7 +186,11 @@ pub struct Route {
 /// The full diagnosis output (mirrors `diagnose.py --json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnoseReport {
-    /// All nonzero-score diagnoses, highest score first.
+    /// All nonzero-score diagnoses, ranked: those that cleared
+    /// [`MIN_SCORE_FOR_MATCH`] first, a finding that the process has no working
+    /// path to the GPU ahead of the others, each group by score descending; then
+    /// the rest by score descending. `run_all_checks` in `diagnose/catalog.rs`
+    /// sorts it, from each entry's `Precedence` there.
     ///
     /// Every checker that fired at all lands here, including ones scoring below
     /// [`MIN_SCORE_FOR_MATCH`] — so a non-empty `matched` does NOT mean a cause
@@ -82,11 +214,35 @@ pub struct DiagnoseReport {
     pub min_score_for_match: i32,
     pub high_confidence_threshold: i32,
     pub route_when_no_match: Route,
-    /// Set when the host is out of scope for this catalog (e.g. WSL2). When
-    /// present, `matched` is empty — the catalog is deliberately not run, to
-    /// avoid emitting bare-metal-Linux diagnoses that don't apply.
+    /// Set when the catalog has no entries at all for the running platform, and
+    /// carrying the routing note that says so.
+    ///
+    /// Decided purely by whether the catalog covers the running platform — never
+    /// by a score. When this is `Some`, no checker ran, so `matched` is empty and
+    /// `has_match` is false; a consumer must not wait for sub-threshold rows
+    /// alongside it. Pinned by
+    /// `an_out_of_scope_report_never_carries_matched_entries`.
     #[serde(default)]
     pub out_of_scope: Option<String>,
+    /// The verdict on a model, when `--model` named one.
+    ///
+    /// Attached by the caller after the fact rather than produced by
+    /// [`diagnose`]: answering it needs the host's GPU memory and the engine
+    /// `serve` would select, neither of which an [`Examination`] carries. It
+    /// rides on this report rather than replacing it because the environment
+    /// answer stays true and useful either way — a blocked model on a host whose
+    /// driver is also misconfigured is two findings, not one.
+    #[serde(default)]
+    pub model: Option<crate::model_readiness::ModelReadiness>,
+    /// The engine the symptom came from and the symptom itself, verbatim, when
+    /// the caller named an engine (`rocm diagnose --engine`).
+    ///
+    /// Absent otherwise, so a report diagnosed without an engine is unchanged.
+    /// Additive and optional: a consumer that does not know the field ignores
+    /// it, and `#[serde(default)]` lets a payload written before it existed
+    /// still deserialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SymptomProvenance>,
 }
 
 /// Whether any diagnosis cleared [`MIN_SCORE_FOR_MATCH`].
@@ -105,1237 +261,148 @@ impl DiagnoseReport {
     }
 }
 
-/// Upstream tracker for a framework key.
-fn upstream_tracker(target: &str) -> &'static str {
-    match target {
-        "pytorch" => "https://github.com/pytorch/pytorch/issues  (tag with rocm label)",
-        "llama-cpp" => "https://github.com/ggml-org/llama.cpp/issues",
-        "lemonade" => "https://github.com/lemonade-sdk/lemonade/issues",
-        "ollama" => "https://github.com/ollama/ollama/issues",
-        "lm-studio" => "https://lmstudio.ai/docs/app  (use in-app support; no public repo)",
-        "amdgpu-install" => "https://repo.radeon.com  (raise via your AMD support contact)",
-        _ => "https://github.com/ROCm/ROCm/issues",
-    }
+/// Whether `symptom` clears [`MIN_SCORE_FOR_MATCH`] for the vLLM-OOM failure
+/// mode.
+///
+/// This is the OOM *classifier* the whole stack scores against. It is not what
+/// the engine calls directly any more: `rocm_core::vllm_oom_diagnose_symptom`
+/// owns line selection for both surfaces and reaches this per rendered row, and
+/// what those surfaces then branch on before printing is
+/// `quotable_in_single_quotes` — a line this function accepts is still replaced
+/// by [`VLLM_OOM_CANONICAL_SYMPTOM`] when it cannot be rendered as one intact
+/// single-quoted argument. Scoring here and admissibility there are deliberately
+/// separate questions; keeping them straight is what stops a colourised line
+/// being printed as a runnable lookalike of the user's error.
+#[must_use]
+pub fn vllm_oom_symptom_is_diagnosable(symptom: &str) -> bool {
+    scores_on_every_engine_host(symptom, "fix-16-vllm-oom", |e, s| {
+        run_all_checks(e, s, None)
+    })
 }
 
-// ---------------------------------------------------------------------------
-// Symptom keyword tables: (regex, weight, evidence-label). Patterns are
-// lowercase and matched against the lowercased symptom.
-// ---------------------------------------------------------------------------
+/// Whether `symptom` clears [`MIN_SCORE_FOR_MATCH`] for the engine-startup
+/// import failure.
+///
+/// The vLLM engine calls this to decide whether the user's actual failing line
+/// is worth routing into a `--symptom` example, or whether to fall back to
+/// [`VLLM_IMPORT_CANONICAL_SYMPTOM`] so the printed command is guaranteed to
+/// report a cause rather than reading as "the tool checked and found nothing".
+///
+/// The hint fires on every host the vLLM engine runs on, which is Linux and
+/// WSL2. The symptom therefore has to clear the threshold on each of those
+/// families, run through the same registry `rocm diagnose` uses, so a check
+/// that is registered for one family and not the other cannot make the engine
+/// name a command that finds nothing.
+#[must_use]
+pub fn vllm_import_symptom_is_diagnosable(symptom: &str) -> bool {
+    scores_on_every_engine_host(symptom, "fix-17-torch-dlpack", |e, s| {
+        run_all_checks(e, s, None)
+    })
+}
 
-type KeywordTable = &'static [(&'static str, i32, &'static str)];
+/// Whether `symptom` clears [`MIN_SCORE_FOR_MATCH`] for a vLLM compiled
+/// extension that failed to load, on every host family the vLLM engine runs on.
+///
+/// The engine's hint for that failure calls this the way the import hint calls
+/// [`vllm_import_symptom_is_diagnosable`], and falls back to
+/// [`VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM`] when the user's line does not pass.
+#[must_use]
+pub fn vllm_extension_load_symptom_is_diagnosable(symptom: &str) -> bool {
+    scores_on_every_engine_host(symptom, "fix-23-vllm-extension-load", |e, s| {
+        run_all_checks(e, s, None)
+    })
+}
 
-const KEYWORDS_INVALID_ISA: KeywordTable = &[
-    (
-        "hiperrornobinaryforgpu",
-        45,
-        "error mentions hipErrorNoBinaryForGpu",
-    ),
-    (
-        "hsa_status_error_invalid_isa",
-        50,
-        "error mentions HSA_STATUS_ERROR_INVALID_ISA",
-    ),
-    (
-        "invalid device function",
-        40,
-        "error mentions 'invalid device function'",
-    ),
-    (
-        "no kernel image is available",
-        35,
-        "error mentions 'no kernel image is available'",
-    ),
-    (
-        r"gfx\d{3,4}.* not (?:in|on) .*arch",
-        35,
-        "error names a missing gfx in arch list",
-    ),
-];
-
-const KEYWORDS_KFD_PERMISSION: KeywordTable = &[
-    (
-        "unable to open /dev/kfd",
-        50,
-        "error mentions /dev/kfd open failure",
-    ),
-    (
-        r"/dev/kfd.*permission denied",
-        45,
-        "error mentions /dev/kfd permission denied",
-    ),
-    (
-        "hsa_status_error_out_of_resources",
-        25,
-        "HSA out-of-resources (often perms)",
-    ),
-    ("failed to open kfd", 35, "error mentions kfd open failure"),
-];
-
-const KEYWORDS_MODULE_NOT_LOADED: KeywordTable = &[
-    (
-        "rock module is not loaded",
-        50,
-        "rocminfo says ROCk module is NOT loaded",
-    ),
-    ("no devices? found", 20, "vague 'no devices found'"),
-    ("hsa_status_error", 10, "HSA error (broad)"),
-];
-
-const KEYWORDS_PATH_MISSING: KeywordTable = &[
-    ("rocminfo: command not found", 50, "rocminfo not on PATH"),
-    ("command not found.*hipcc", 40, "hipcc not on PATH"),
-    ("/opt/rocm/bin", 15, "user mentions /opt/rocm/bin"),
-];
-
-const KEYWORDS_LIB_MISMATCH: KeywordTable = &[
-    (r"libamdhip64\.so", 50, "error mentions libamdhip64.so"),
-    ("libhsa-runtime", 45, "error mentions libhsa-runtime"),
-    ("libhipblas", 40, "error mentions libhipblas"),
-    (
-        r"amdhip64_\d+\.dll",
-        50,
-        "error mentions amdhip64_X.dll (Windows)",
-    ),
-    (r"hipblas\.dll", 40, "error mentions hipblas.dll (Windows)"),
-    ("cannot open shared object file", 25, "ldopen failure"),
-    ("dll load failed", 25, "Windows DLL load failure"),
-    ("version `?glibc", 5, "tangential glibc version error"),
-];
-
-const KEYWORDS_HIP_SDK_MISSING: KeywordTable = &[
-    ("amdhip64.*not found", 50, "error names amdhip64 missing"),
-    ("could not find hip", 40, "error mentions HIP not found"),
-    ("hip_path.*not set", 35, "user mentions HIP_PATH unset"),
-    (
-        "hipinfo.*not recognized",
-        45,
-        "Windows says hipInfo is not a command",
-    ),
-];
-
-const KEYWORDS_MSVC_REDIST: KeywordTable = &[
-    (
-        r"vcruntime140(?:_1)?\.dll",
-        50,
-        "error mentions vcruntime140 / vcruntime140_1",
-    ),
-    (
-        r"api-ms-win-crt-.*\.dll",
-        35,
-        "error mentions api-ms-win-crt-* DLL",
-    ),
-    (
-        "the (program|application) can't start because",
-        25,
-        "Windows missing-DLL dialog text",
-    ),
-    (r"msvcp140\.dll", 30, "error mentions msvcp140.dll"),
-];
-
-const KEYWORDS_REPO_BROKEN: KeywordTable = &[
-    (r"404.*repo\.radeon\.com", 50, "404 against repo.radeon.com"),
-    (
-        "release file (is )?not (yet )?valid",
-        30,
-        "apt 'release file not valid'",
-    ),
-    (
-        "the following packages have unmet dependencies",
-        25,
-        "apt unmet dependencies",
-    ),
-    (
-        "unable to locate package rocm",
-        35,
-        "apt cannot find ROCm package",
-    ),
-];
-
-const KEYWORDS_CONTAINER: KeywordTable = &[
-    (
-        "hsa_status_error.*permission",
-        20,
-        "HSA permission error (often container)",
-    ),
-    (r"/dev/dri.*permission", 30, "/dev/dri permission failure"),
-    ("failed to open device", 25, "device open failure"),
-];
-
-const KEYWORDS_IOMMU_HANG: KeywordTable = &[
-    ("hang", 20, "user mentions 'hang'"),
-    ("deadlock", 20, "user mentions deadlock"),
-    ("timed out waiting", 25, "ring/queue timeout"),
-    ("iommu", 30, "user mentions iommu"),
-];
-
-const KEYWORDS_DPKG_BROKEN: KeywordTable = &[
-    ("half[- ]configured", 50, "dpkg 'half-configured'"),
-    ("dkms .*failed", 45, "DKMS build failure"),
-    ("dpkg: error", 25, "generic dpkg error"),
-    (
-        "sub-process /usr/bin/dpkg returned",
-        25,
-        "apt mentions dpkg failure",
-    ),
-    ("--accept-eula", 40, "user mentions --accept-eula"),
-];
-
-const KEYWORDS_PAGE_FAULT: KeywordTable = &[
-    ("page fault", 40, "user mentions page fault"),
-    ("vm_fault", 35, "kernel vm_fault"),
-    ("hw_fault", 30, "amdgpu HW fault"),
-    ("out_of_registers", 30, "compiler OUT_OF_REGISTERS"),
-];
-
-/// Score the strongest (top-2) keyword matches in `table` against `symptom`.
-fn keyword_score(symptom: &str, table: KeywordTable) -> (i32, Vec<String>) {
+/// Set [`Diagnosis::symptom_matched`] on every entry in `matched`.
+///
+/// Decided by running the same catalog again on the same machine with no
+/// symptom and comparing, rather than by each checker reporting what it read.
+/// Checkers fold the symptom in several ways (keyword tables, single patterns,
+/// a keyword whose own weight is replaced by a fixed one, a symptom that lifts a
+/// negative host score above zero), and a flag each of them had to set by hand
+/// is one a new checker can forget. The comparison asks the question itself:
+/// would this entry look the same without the text? Evidence is compared as
+/// well as the score because a score is capped at 100, so a keyword hit on an
+/// entry already at the cap changes its evidence and not its number.
+///
+/// The checkers are pure functions of the examination and the symptom, so the
+/// second run reads no more of the machine than the first.
+fn mark_symptom_contribution(matched: &mut [Diagnosis], e: &Examination, symptom: &str) {
     if symptom.is_empty() {
-        return (0, Vec::new());
+        return;
     }
-    let sym = symptom.to_lowercase();
-    let mut hits: Vec<(i32, &'static str)> = Vec::new();
-    for (pattern, weight, label) in table {
-        if Regex::new(pattern).is_ok_and(|re| re.is_match(&sym)) {
-            hits.push((*weight, label));
-        }
+    // No symptom, so no engine either: with nothing pasted the engine has
+    // nothing to read, and the run must be the host-only baseline.
+    let host_only = run_all_checks(e, "", None);
+    for d in matched {
+        d.symptom_matched = contributed(d, &host_only);
     }
-    if hits.is_empty() {
-        return (0, Vec::new());
-    }
-    // Mirror diagnose.py's `hits.sort(reverse=True)`: weight desc, then label desc.
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
-    hits.truncate(2);
-    let score = hits.iter().map(|(w, _)| *w).sum();
-    let labels = hits.iter().map(|(_, l)| (*l).to_owned()).collect();
-    (score, labels)
 }
 
-/// Whether `symptom` (lowercased) matches `pattern`.
-fn symptom_matches(symptom: &str, pattern: &str) -> bool {
-    !symptom.is_empty() && Regex::new(pattern).is_ok_and(|re| re.is_match(&symptom.to_lowercase()))
-}
-
-// ---------------------------------------------------------------------------
-// Examination accessors
-// ---------------------------------------------------------------------------
-
-fn amd_gfx_targets(e: &Examination) -> Vec<String> {
-    e.gpus
+/// Whether the symptom contributed to `d`, given `host_only`, the same catalog
+/// run on the same host with no symptom.
+///
+/// It did when `d` is absent from that run, or present with a different score
+/// or different evidence. Either difference alone is enough: a keyword hit on
+/// an entry already at the 100 cap changes only its evidence.
+fn contributed(d: &Diagnosis, host_only: &[Diagnosis]) -> bool {
+    host_only
         .iter()
-        .filter(|g| g.is_amd && !g.gfx_target.is_empty())
-        .map(|g| g.gfx_target.clone())
-        .collect()
-}
-
-fn amd_gpu_count(e: &Examination) -> usize {
-    e.gpus.iter().filter(|g| g.is_amd).count()
-}
-
-fn zero(id: &str, title: &str) -> Diagnosis {
-    Diagnosis {
-        id: id.to_owned(),
-        title: title.to_owned(),
-        ..Diagnosis::default()
-    }
-}
-
-fn finalize(id: &str, title: &str, score: i32, evidence: Vec<String>, fix: Fix) -> Diagnosis {
-    Diagnosis {
-        id: id.to_owned(),
-        title: title.to_owned(),
-        score: score.min(100),
-        evidence,
-        fix: Some(fix),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Per-misconfiguration checkers (1:1 with diagnose.py)
-// ---------------------------------------------------------------------------
-
-fn check_1_arch_not_in_wheel(e: &Examination, symptom: &str) -> Diagnosis {
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_INVALID_ISA);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    let framework_arch = &e.framework_arch_list;
-    let gfx_targets = amd_gfx_targets(e);
-    if !framework_arch.is_empty() && !gfx_targets.is_empty() {
-        let missing: Vec<String> = gfx_targets
-            .iter()
-            .filter(|t| !framework_arch.contains(t))
-            .cloned()
-            .collect();
-        if missing.is_empty() {
-            score -= 30;
-            evidence.push(format!(
-                "framework arch list {framework_arch:?} already includes GPU target(s) {gfx_targets:?}"
-            ));
-        } else {
-            score += 55;
-            evidence.push(format!(
-                "GPU gfx target(s) {missing:?} not in framework arch list {framework_arch:?}"
-            ));
-        }
-    }
-
-    if matches!(e.framework.as_str(), "pytorch" | "llama-cpp")
-        && framework_arch.is_empty()
-        && !gfx_targets.is_empty()
-    {
-        evidence.push(
-            "Framework arch list unknown -- cannot confirm without `python -c 'import torch; print(torch.cuda.get_arch_list())'`."
-                .to_owned(),
-        );
-    }
-
-    if score <= 0 {
-        return zero("fix-1-arch", "GPU gfx not in framework arch list");
-    }
-    let fix = Fix {
-        summary: "Reinstall the framework from a wheel index that includes this GPU's gfx target. Use HSA_OVERRIDE_GFX_VERSION ONLY as a temporary workaround when no native wheel exists.".to_owned(),
-        commands: vec![
-            "# Recommended: PyTorch ROCm nightly that ships the gfx115x kernels.".to_owned(),
-            "pip uninstall -y torch torchvision torchaudio".to_owned(),
-            "pip install --pre torch torchvision torchaudio \\\n  --index-url https://download.pytorch.org/whl/nightly/rocm6.4".to_owned(),
-            "# llama.cpp: rebuild with AMDGPU_TARGETS set to this GPU's gfx.".to_owned(),
-            "# cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=<gfx_target>".to_owned(),
-        ],
-        fix_id: "fix-1-arch".to_owned(),
-        auto_applicable: false,
-        verify: "python -c \"import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())\"".to_owned(),
-        notes: vec![
-            "TheRock (rocm/TheRock) ships nightly per-gfx wheels and is the preferred fallback when the official pytorch wheel index does not yet cover your gfx target.".to_owned(),
-        ],
-        ..Fix::default()
-    };
-    finalize(
-        "fix-1-arch",
-        "GPU gfx target not in framework's build arch list",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_2_hsa_override_unneeded(e: &Examination, symptom: &str) -> Diagnosis {
-    let override_val = e
-        .env
-        .get("HSA_OVERRIDE_GFX_VERSION")
-        .cloned()
-        .unwrap_or_default();
-    if override_val.is_empty() {
-        return zero(
-            "fix-2-unset-override",
-            "HSA_OVERRIDE_GFX_VERSION set unnecessarily",
-        );
-    }
-    let mut score = 30;
-    let mut evidence = vec![format!(
-        "HSA_OVERRIDE_GFX_VERSION={override_val} is set in the current shell"
-    )];
-
-    let (pf_score, pf_ev) = keyword_score(symptom, KEYWORDS_PAGE_FAULT);
-    score += pf_score;
-    evidence.extend(pf_ev);
-    if e.dmesg_amdgpu_tail
-        .iter()
-        .any(|l| l.to_lowercase().contains("page fault"))
-    {
-        score += 20;
-        evidence.push("kernel ring shows amdgpu page faults".to_owned());
-    }
-
-    let framework_arch = &e.framework_arch_list;
-    let gfx_targets = amd_gfx_targets(e);
-    if !framework_arch.is_empty()
-        && !gfx_targets.is_empty()
-        && gfx_targets.iter().all(|t| framework_arch.contains(t))
-    {
-        score += 25;
-        evidence.push(format!(
-            "every detected GPU target ({gfx_targets:?}) is in the framework arch list ({framework_arch:?}); the override is hiding the native gfx."
-        ));
-    }
-
-    let fix = if e.os_family == "windows" {
-        Fix {
-            summary: "Clear HSA_OVERRIDE_GFX_VERSION (Windows) and use the native HIP SDK / wheel.".to_owned(),
-            commands: vec![
-                "# Inspect the User and Machine env scopes:".to_owned(),
-                "[Environment]::GetEnvironmentVariable('HSA_OVERRIDE_GFX_VERSION','User')".to_owned(),
-                "[Environment]::GetEnvironmentVariable('HSA_OVERRIDE_GFX_VERSION','Machine')".to_owned(),
-                "# Clear from the User scope (does NOT affect already-open shells):".to_owned(),
-                "setx HSA_OVERRIDE_GFX_VERSION \"\"".to_owned(),
-                "# Or remove via System Properties -> Environment Variables.".to_owned(),
-            ],
-            fix_id: "fix-2-unset-override".to_owned(),
-            auto_applicable: true,
-            verify: "powershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('HSA_OVERRIDE_GFX_VERSION','User')\"".to_owned(),
-            ..Fix::default()
-        }
-    } else {
-        Fix {
-            summary: "Unset HSA_OVERRIDE_GFX_VERSION and use the native wheel.".to_owned(),
-            commands: vec![
-                "unset HSA_OVERRIDE_GFX_VERSION".to_owned(),
-                "# Also remove it from ~/.bashrc / ~/.zshrc / ~/.profile if persisted.".to_owned(),
-            ],
-            fix_id: "fix-2-unset-override".to_owned(),
-            auto_applicable: true,
-            verify: "env | grep HSA_OVERRIDE_GFX_VERSION || echo OK_UNSET; python -c \"import torch; print(torch.cuda.is_available())\"".to_owned(),
-            ..Fix::default()
-        }
-    };
-    finalize(
-        "fix-2-unset-override",
-        "HSA_OVERRIDE_GFX_VERSION set on a GPU that has a native wheel",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_3_rocm_kernel_unsupported(e: &Examination, symptom: &str) -> Diagnosis {
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    let kernel = &e.kernel_release;
-    let distro = &e.distro_id;
-    let distro_v = &e.distro_version;
-    let rocm_version = &e.rocm_version;
-
-    if !rocm_version.is_empty() && e.amdgpu_loaded == Some(false) {
-        score += 30;
-        evidence.push(format!(
-            "ROCm {rocm_version} is installed but the amdgpu kernel module is not loaded; this is typical when DKMS failed against an unsupported kernel."
-        ));
-    }
-
-    let (_kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_DPKG_BROKEN);
-    if kw_ev.iter().any(|l| l.to_lowercase().contains("dkms")) {
-        score += 30;
-        evidence.extend(kw_ev);
-    }
-
-    if score <= 0 {
-        return zero("fix-3-rocm-kernel", "ROCm/distro/kernel triple unsupported");
-    }
-    let fix = Fix {
-        summary: "Cross-check your kernel/distro against the live AMD compatibility matrix before reinstalling.".to_owned(),
-        commands: vec![
-            format!("# Current: kernel={kernel} distro={distro} {distro_v} rocm={rocm_version}"),
-            "# Compare to the live AMD matrix:".to_owned(),
-            "#   https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html".to_owned(),
-            "# If your kernel is above the supported range, install the HWE".to_owned(),
-            "# kernel that matches ROCm, or rerun amdgpu-install with --no-dkms.".to_owned(),
-        ],
-        fix_id: "fix-3-rocm-kernel".to_owned(),
-        auto_applicable: false,
-        needs_reboot: true,
-        verify: "lsmod | grep amdgpu && rocminfo | head -n 20".to_owned(),
-        ..Fix::default()
-    };
-    finalize(
-        "fix-3-rocm-kernel",
-        "ROCm version + distro/kernel form an unsupported triple",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_4_render_group(e: &Examination, symptom: &str) -> Diagnosis {
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    if e.in_render_group == Some(false) {
-        score += 35;
-        evidence.push("user is NOT in the 'render' group".to_owned());
-    }
-    if e.in_video_group == Some(false) {
-        score += 10;
-        evidence.push("user is NOT in the 'video' group".to_owned());
-    }
-    if let Some(kfd) = &e.kfd
-        && kfd.exists
-        && kfd.user_can_write == Some(false)
-    {
-        score += 25;
-        evidence.push(format!(
-            "/dev/kfd exists (mode {}, group {}) but the current user can't write to it",
-            kfd.mode, kfd.owner_group
-        ));
-    }
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_KFD_PERMISSION);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    if score <= 0 {
-        return zero("fix-4-render-group", "User missing render/video group");
-    }
-    let kfd_group = e
-        .kfd
-        .as_ref()
-        .map(|k| k.owner_group.clone())
-        .filter(|g| !g.is_empty())
-        .unwrap_or_else(|| "render".to_owned());
-    let fix = Fix {
-        summary: format!("Add the current user to '{kfd_group}' (and 'video' for safety) and log out/in."),
-        commands: vec![format!("sudo usermod -a -G {kfd_group},video \"$USER\"")],
-        needs_sudo: true,
-        needs_relogin: true,
-        fix_id: "fix-4-render-group".to_owned(),
-        auto_applicable: true,
-        verify: "groups | tr ' ' '\\n' | grep -E '^(render|video)$' && ls -l /dev/kfd && rocminfo | head -n 5".to_owned(),
-        notes: vec![
-            "Group membership only takes effect after a full re-login (or reboot). `newgrp render` will give the current shell access but not other terminals or services.".to_owned(),
-        ],
-        ..Fix::default()
-    };
-    finalize(
-        "fix-4-render-group",
-        "User not in render/video group (or /dev/kfd owned by the other group)",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_5_amdgpu_blacklisted(e: &Examination, symptom: &str) -> Diagnosis {
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    let blacklisted = &e.amdgpu_blacklisted_in;
-    if !blacklisted.is_empty() {
-        score += 55;
-        evidence.push(format!("amdgpu is blacklisted in: {blacklisted:?}"));
-    }
-    if e.amdgpu_loaded == Some(false) {
-        score += 35;
-        evidence.push("amdgpu module is not loaded".to_owned());
-    }
-    if e.rocminfo_status == "not-loaded" {
-        score += 25;
-        evidence.push("rocminfo says 'ROCk module is NOT loaded'".to_owned());
-    }
-    if e.secure_boot == "enabled" && e.amdgpu_loaded == Some(false) {
-        score += 10;
-        evidence.push("Secure Boot is enabled and amdgpu didn't load -- DKMS modules are often blocked until you sign them or disable Secure Boot.".to_owned());
-    }
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_MODULE_NOT_LOADED);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    if score <= 0 {
-        return zero("fix-5-amdgpu-load", "amdgpu not loaded");
-    }
-    let mut commands = Vec::new();
-    if !blacklisted.is_empty() {
-        for f in blacklisted {
-            commands.push(format!(
-                "# Inspect & remove the blacklist line: sudo $EDITOR {f}"
-            ));
-        }
-        commands.push("sudo update-initramfs -u   # Debian/Ubuntu".to_owned());
-        commands.push("sudo dracut -f             # Fedora/RHEL".to_owned());
-    }
-    commands.push("sudo modprobe amdgpu".to_owned());
-    if e.secure_boot == "enabled" {
-        commands.push("# Secure Boot is on; if amdgpu still won't load, the DKMS module isn't signed. Sign it (mokutil) or disable Secure Boot.".to_owned());
-    }
-    let fix = Fix {
-        summary: "Remove amdgpu from any modprobe blacklist and load it.".to_owned(),
-        commands,
-        needs_sudo: true,
-        needs_reboot: !blacklisted.is_empty(),
-        fix_id: "fix-5-amdgpu-load".to_owned(),
-        auto_applicable: false,
-        verify: "lsmod | grep amdgpu && rocminfo | head -n 5".to_owned(),
-        ..Fix::default()
-    };
-    finalize(
-        "fix-5-amdgpu-load",
-        "amdgpu kernel module not loaded (or blacklisted)",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_6_path_missing(e: &Examination, symptom: &str) -> Diagnosis {
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    let env_path = e.env.get("PATH").cloned().unwrap_or_default();
-    let windows = e.os_family == "windows";
-    let bin_dir;
-
-    if windows {
-        let sdk_path = &e.hip_sdk_path;
-        bin_dir = if sdk_path.is_empty() {
-            r"C:\Program Files\AMD\ROCm\<version>\bin".to_owned()
-        } else {
-            format!("{sdk_path}\\bin")
-        };
-        if !sdk_path.is_empty() && !e.hipinfo_present {
-            score += 50;
-            evidence.push(format!(
-                "{sdk_path} exists but hipInfo.exe wasn't found in its bin directory"
-            ));
-        }
-        if !sdk_path.is_empty()
-            && !env_path.is_empty()
-            && !env_path.to_lowercase().contains(&bin_dir.to_lowercase())
-        {
-            score += 20;
-            evidence.push(format!("{bin_dir} is not in PATH"));
-        }
-    } else {
-        let rocm_path = &e.rocm_path;
-        bin_dir = if rocm_path.is_empty() {
-            "/opt/rocm/bin".to_owned()
-        } else {
-            format!("{rocm_path}/bin")
-        };
-        if !rocm_path.is_empty() && !e.rocminfo_present {
-            score += 50;
-            evidence.push(format!("{rocm_path} exists but `rocminfo` is not on PATH"));
-        }
-        if !rocm_path.is_empty() && !env_path.is_empty() && !env_path.contains(&bin_dir) {
-            score += 20;
-            evidence.push(format!("{bin_dir} is not in $PATH"));
-        }
-    }
-
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_PATH_MISSING);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    if score <= 0 {
-        return zero("fix-6-path", "ROCm not on PATH");
-    }
-    let fix = if windows {
-        Fix {
-            summary: format!("Add {bin_dir} to your User PATH and reopen the shell."),
-            commands: vec![
-                format!("setx PATH \"%PATH%;{bin_dir}\""),
-                "# Or: System Properties -> Environment Variables -> Path -> Edit -> New."
-                    .to_owned(),
-                "# `setx` only affects NEW shells; close and reopen this terminal afterwards."
-                    .to_owned(),
-            ],
-            fix_id: "fix-6-path".to_owned(),
-            auto_applicable: true,
-            verify: format!(
-                "powershell -NoProfile -Command \"& \\\"{bin_dir}\\hipInfo.exe\\\" | Select-Object -First 5\""
-            ),
-            ..Fix::default()
-        }
-    } else {
-        Fix {
-            summary: format!("Add {bin_dir} to PATH for this shell and persist in your shell rc."),
-            commands: vec![
-                format!("export PATH={bin_dir}:$PATH"),
-                format!("echo 'export PATH={bin_dir}:$PATH' >> ~/.bashrc   # or ~/.zshrc"),
-            ],
-            fix_id: "fix-6-path".to_owned(),
-            auto_applicable: true,
-            verify: "rocminfo | head -n 5 && hipcc --version".to_owned(),
-            ..Fix::default()
-        }
-    };
-    finalize(
-        "fix-6-path",
-        "ROCm/HIP binaries not on PATH after install",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_7_stale_repos(e: &Examination, symptom: &str) -> Diagnosis {
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    let repos = &e.rocm_repos_seen;
-    if repos.len() >= 2 {
-        score += 40;
-        evidence.push(format!(
-            "{} ROCm/AMDGPU repo files present: {repos:?}",
-            repos.len()
-        ));
-    }
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_REPO_BROKEN);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    if score <= 0 {
-        return zero("fix-7-stale-repos", "Stale ROCm repos");
-    }
-    let mut commands =
-        vec!["ls /etc/apt/sources.list.d/ | grep -iE 'rocm|amdgpu|radeon' || true".to_owned()];
-    for r in repos {
-        commands.push(format!(
-            "# sudo mv {r} {r}.bak     # quarantine, do not delete yet"
-        ));
-    }
-    commands.push("sudo apt update".to_owned());
-    commands.push("# If apt now resolves, reinstall via the correct method only:".to_owned());
-    commands.push(
-        "#   amdgpu-install --usecase=rocm,hip --no-dkms   # if you want amdgpu-install".to_owned(),
-    );
-    commands.push("#   or use the distro packages exclusively".to_owned());
-    let fix = Fix {
-        summary: "Quarantine duplicate ROCm/AMDGPU repo files and resolve apt before re-running any installer.".to_owned(),
-        commands,
-        needs_sudo: true,
-        fix_id: "fix-7-stale-repos".to_owned(),
-        auto_applicable: false,
-        verify: "sudo apt update 2>&1 | tail -n 20".to_owned(),
-        ..Fix::default()
-    };
-    finalize(
-        "fix-7-stale-repos",
-        "Stale or conflicting APT/DNF repos from prior installer runs",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_8_wheel_rocm_mismatch(e: &Examination, symptom: &str) -> Diagnosis {
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    let windows = e.os_family == "windows";
-    let fw_rocm = &e.framework_rocm_version;
-    let sys_rocm = if windows {
-        &e.hip_sdk_version
-    } else {
-        &e.rocm_version
-    };
-
-    let fw_major = major_version(fw_rocm);
-    let sys_major = major_version(sys_rocm);
-    if let (Some(fw), Some(sys)) = (&fw_major, &sys_major)
-        && fw != sys
-    {
-        score += 50;
-        let runtime = if windows { "HIP SDK" } else { "ROCm" };
-        evidence.push(format!(
-            "Framework links HIP {fw} but system {runtime} is {sys}"
-        ));
-    }
-
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_LIB_MISMATCH);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    if score <= 0 {
-        return zero("fix-8-wheel-rocm", "Wheel/ROCm mismatch");
-    }
-    let fix = if windows {
-        Fix {
-            summary: "Reinstall the framework against the HIP SDK major you have installed (or install the HIP SDK major the wheel needs).".to_owned(),
-            commands: vec![
-                "pip uninstall -y torch torchvision torchaudio".to_owned(),
-                "# TheRock publishes Windows ROCm wheels per HIP SDK release:".to_owned(),
-                "#   https://github.com/ROCm/TheRock".to_owned(),
-                "# Match the wheel index to the HIP SDK major you have on disk.".to_owned(),
-                "python -c \"import torch; print(torch.__version__, torch.version.hip)\"".to_owned(),
-            ],
-            fix_id: "fix-8-wheel-rocm".to_owned(),
-            auto_applicable: false,
-            verify: "python -c \"import torch; print(torch.cuda.is_available(), torch.version.hip)\"".to_owned(),
-            ..Fix::default()
-        }
-    } else {
-        Fix {
-            summary: "Reinstall the framework from the wheel index that matches the system ROCm major (or upgrade the system ROCm to match the wheel).".to_owned(),
-            commands: vec![
-                "pip uninstall -y torch torchvision torchaudio".to_owned(),
-                "# Pick the index that matches your system ROCm major. Examples:".to_owned(),
-                "pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/rocm6.4".to_owned(),
-                "pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/rocm6.3".to_owned(),
-                "# Then re-check:".to_owned(),
-                "python -c \"import torch; print(torch.__version__, torch.version.hip)\"".to_owned(),
-            ],
-            fix_id: "fix-8-wheel-rocm".to_owned(),
-            auto_applicable: false,
-            verify: "python -c \"import torch; print(torch.cuda.is_available(), torch.version.hip)\"".to_owned(),
-            ..Fix::default()
-        }
-    };
-    finalize(
-        "fix-8-wheel-rocm",
-        "Framework wheel built for a different ROCm major than the system",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-/// Extract `X.Y` from a version-ish string.
-fn major_version(s: &str) -> Option<String> {
-    let re = Regex::new(r"(\d+)\.(\d+)").ok()?;
-    let caps = re.captures(s)?;
-    Some(format!("{}.{}", &caps[1], &caps[2]))
-}
-
-fn check_9_igpu_dgpu_collision(e: &Examination, symptom: &str) -> Diagnosis {
-    if !(e.has_apu && e.has_discrete_amd) {
-        return zero("fix-9-igpu-dgpu", "iGPU+dGPU collision");
-    }
-    let visible = e
-        .env
-        .get("HIP_VISIBLE_DEVICES")
-        .or_else(|| e.env.get("ROCR_VISIBLE_DEVICES"))
-        .filter(|v| !v.is_empty());
-    let mut score = 40;
-    let mut evidence = vec!["machine has both an AMD APU and an AMD discrete GPU".to_owned()];
-    if visible.is_none() {
-        score += 25;
-        evidence.push("HIP_VISIBLE_DEVICES is unset; runtime sees BOTH GPUs".to_owned());
-    }
-    if symptom_matches(symptom, r"(crash|segfault|signal 11)") {
-        score += 15;
-        evidence.push("user mentions a crash / segfault".to_owned());
-    }
-
-    let gfx_targets = amd_gfx_targets(e);
-    // Name the discrete GPU explicitly instead of guessing by gfx number: on
-    // RDNA3 the integrated APU (gfx1103 / gfx115x) can outrank its discrete
-    // neighbor (gfx1100/1101/1102), so "the higher-numbered target is the dGPU"
-    // is actively wrong for exactly the APU+dGPU pairing this check fires on.
-    let discrete_targets: Vec<String> = e
-        .gpus
-        .iter()
-        .filter(|g| g.is_amd && g.is_apu == Some(false) && !g.gfx_target.is_empty())
-        .map(|g| g.gfx_target.clone())
-        .collect();
-    let apu_targets: Vec<String> = e
-        .gpus
-        .iter()
-        .filter(|g| g.is_amd && g.is_apu == Some(true) && !g.gfx_target.is_empty())
-        .map(|g| g.gfx_target.clone())
-        .collect();
-    let note = if discrete_targets.is_empty() {
-        format!(
-            "Detected gfx targets: {gfx_targets:?}. Pin HIP_VISIBLE_DEVICES to the discrete GPU so the integrated APU is hidden."
-        )
-    } else {
-        format!(
-            "Detected gfx targets: {gfx_targets:?}. Discrete GPU(s): {discrete_targets:?}; integrated APU(s): {apu_targets:?}. Pin HIP_VISIBLE_DEVICES to the discrete GPU — do not assume the higher-numbered gfx target is the dGPU (on RDNA3 the APU can be higher)."
-        )
-    };
-    let fix = if e.os_family == "windows" {
-        Fix {
-            summary: "Pin the HIP runtime to the discrete GPU with HIP_VISIBLE_DEVICES so the iGPU is hidden.".to_owned(),
-            commands: vec![
-                "# Confirm which index is the dGPU (hipInfo.exe output order):".to_owned(),
-                "& \"$env:HIP_PATH\\bin\\hipInfo.exe\" | Select-String \"device#|Name|gcnArchName\"".to_owned(),
-                "# Then persist HIP_VISIBLE_DEVICES in the User environment:".to_owned(),
-                "setx HIP_VISIBLE_DEVICES 1".to_owned(),
-                "# `setx` only takes effect in NEW shells; reopen the terminal.".to_owned(),
-            ],
-            fix_id: "fix-9-igpu-dgpu".to_owned(),
-            auto_applicable: true,
-            verify: "powershell -NoProfile -Command \"$env:HIP_VISIBLE_DEVICES=1; python -c \\\"import torch; print(torch.cuda.device_count())\\\"\"".to_owned(),
-            notes: vec![note],
-            ..Fix::default()
-        }
-    } else {
-        Fix {
-            summary: "Pin the runtime to the discrete GPU with HIP_VISIBLE_DEVICES so the iGPU is hidden.".to_owned(),
-            commands: vec![
-                "# Confirm which index is the dGPU (`rocminfo` output order):".to_owned(),
-                "rocminfo | grep -E 'Agent |gfx|Marketing'".to_owned(),
-                "# Then pin HIP to the dGPU (typically index 1 when an APU is index 0):".to_owned(),
-                "export HIP_VISIBLE_DEVICES=1".to_owned(),
-                "# Persist in your shell rc or your launch script.".to_owned(),
-            ],
-            fix_id: "fix-9-igpu-dgpu".to_owned(),
-            auto_applicable: false,
-            verify: "HIP_VISIBLE_DEVICES=1 python -c \"import torch; print(torch.cuda.device_count())\"".to_owned(),
-            notes: vec![note],
-            ..Fix::default()
-        }
-    };
-    finalize(
-        "fix-9-igpu-dgpu",
-        "iGPU enumerated alongside dGPU and destabilising the runtime",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_10_container_devices(e: &Examination, symptom: &str) -> Diagnosis {
-    if !e.in_container {
-        return zero("fix-10-container", "Container missing devices");
-    }
-    let kind = if e.container_kind.is_empty() {
-        "container".to_owned()
-    } else {
-        e.container_kind.clone()
-    };
-    let mut score = 25;
-    let mut evidence = vec![format!("running inside a {kind}")];
-    // Mirror diagnose.py: a null kfd contributes 0 (the script reads
-    // `kfd.get("exists") is False`, which is not True for a missing key). The
-    // probe always populates kfd, so this only matters for hand-built exams.
-    if let Some(kfd) = &e.kfd {
-        if !kfd.exists {
-            score += 40;
-            evidence.push("/dev/kfd is not present in the container".to_owned());
-        } else if kfd.user_can_write == Some(false) {
-            score += 30;
-            evidence.push("/dev/kfd is present but not writable by the container user".to_owned());
-        }
-    }
-    if e.render_devices.is_empty() {
-        score += 20;
-        evidence.push("no /dev/dri/renderD* visible in the container".to_owned());
-    }
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_CONTAINER);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    let fix = Fix {
-        summary: "Re-launch the container with the AMD devices and the render group passed through.".to_owned(),
-        commands: vec![
-            "# Docker / Podman flags AMD-recommends:".to_owned(),
-            "docker run --rm -it \\".to_owned(),
-            "  --device=/dev/kfd \\".to_owned(),
-            "  --device=/dev/dri \\".to_owned(),
-            "  --group-add render \\".to_owned(),
-            "  --security-opt seccomp=unconfined \\".to_owned(),
-            "  --shm-size=8g \\".to_owned(),
-            "  rocm/pytorch:latest".to_owned(),
-            "# Rootless podman: also pass `--userns=keep-id` and ensure the".to_owned(),
-            "# host user is in the render group; podman maps it through.".to_owned(),
-        ],
-        fix_id: "fix-10-container".to_owned(),
-        auto_applicable: false,
-        verify: "rocminfo | head -n 5".to_owned(),
-        notes: vec!["Use rocm/pytorch or rocm/dev-ubuntu-22.04 as a known-good image. Mixing host ROCm + container ROCm versions is a separate footgun.".to_owned()],
-        ..Fix::default()
-    };
-    finalize(
-        "fix-10-container",
-        "Container can't see /dev/kfd or /dev/dri/renderD*",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_11_iommu_hang(e: &Examination, symptom: &str) -> Diagnosis {
-    if amd_gpu_count(e) < 2 {
-        return zero("fix-11-iommu", "Multi-GPU IOMMU hang");
-    }
-    let mut score = 0;
-    let mut evidence = vec![format!("{} AMD GPUs detected", amd_gpu_count(e))];
-    let iommu = &e.iommu_kernel_param;
-    if !iommu.is_empty() && iommu != "pt" {
-        score += 25;
-        evidence.push(format!("kernel cmdline has iommu={iommu} (not 'pt')"));
-    }
-    if iommu.is_empty() {
-        score += 10;
-        evidence.push("no iommu= flag on kernel cmdline (default may be 'on')".to_owned());
-    }
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_IOMMU_HANG);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    if score < 25 {
-        return zero("fix-11-iommu", "Multi-GPU IOMMU hang");
-    }
-    let fix = Fix {
-        summary: "Add `iommu=pt` to the kernel command line so DMA goes through pass-through mode. This requires editing GRUB and rebooting.".to_owned(),
-        commands: vec![
-            "# Inspect the current cmdline:".to_owned(),
-            "cat /proc/cmdline".to_owned(),
-            "# Edit /etc/default/grub and add iommu=pt to GRUB_CMDLINE_LINUX_DEFAULT:".to_owned(),
-            "sudo $EDITOR /etc/default/grub".to_owned(),
-            "sudo update-grub                # Debian/Ubuntu".to_owned(),
-            "sudo grub2-mkconfig -o /boot/grub2/grub.cfg   # Fedora/RHEL".to_owned(),
-            "# Reboot for the change to take effect, then retry the multi-GPU job.".to_owned(),
-        ],
-        needs_sudo: true,
-        needs_reboot: true,
-        fix_id: "fix-11-iommu".to_owned(),
-        auto_applicable: false,
-        verify: "cat /proc/cmdline | grep -o 'iommu=\\w*'".to_owned(),
-        ..Fix::default()
-    };
-    finalize(
-        "fix-11-iommu",
-        "Multi-GPU hang on systems with IOMMU enabled",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_12_amdgpu_install_broken(e: &Examination, symptom: &str) -> Diagnosis {
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    let method = &e.rocm_install_method;
-    if method == "amdgpu-install" {
-        evidence.push("ROCm was installed via amdgpu-install".to_owned());
-    }
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_DPKG_BROKEN);
-    score += kw_score;
-    evidence.extend(kw_ev);
-    if method == "amdgpu-install" && kw_score > 0 {
-        score += 20;
-    }
-
-    if score <= 0 {
-        return zero("fix-12-installer", "amdgpu-install broken state");
-    }
-    let fix = Fix {
-        summary: "Run amdgpu-install's documented uninstall sequence to clear the half-configured state, THEN reinstall without the flag that broke it.".to_owned(),
-        commands: vec![
-            "sudo amdgpu-install --uninstall".to_owned(),
-            "sudo apt autoremove --purge -y".to_owned(),
-            "sudo apt update".to_owned(),
-            "# Reinstall. Drop --accept-eula if you used it previously; the".to_owned(),
-            "# newer installer rejects it and leaves a half-configured repo.".to_owned(),
-            "sudo amdgpu-install --usecase=rocm,hip".to_owned(),
-        ],
-        needs_sudo: true,
-        needs_reboot: true,
-        fix_id: "fix-12-installer".to_owned(),
-        auto_applicable: false,
-        verify: "dpkg -l | grep -E 'rocm|amdgpu' | head -n 20 && rocminfo | head -n 5".to_owned(),
-        notes: vec!["If `apt autoremove` warns it will remove unrelated packages, stop and resolve those by hand before continuing.".to_owned()],
-        ..Fix::default()
-    };
-    finalize(
-        "fix-12-installer",
-        "amdgpu-install left a broken state (repo regression / partial DKMS)",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_13_hip_sdk_missing(e: &Examination, symptom: &str) -> Diagnosis {
-    if e.os_family != "windows" {
-        return zero("fix-13-hip-sdk-missing", "HIP SDK not installed");
-    }
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    let sdk_path = &e.hip_sdk_path;
-    if sdk_path.is_empty() {
-        score += 35;
-        evidence.push("No HIP SDK install found under C:\\Program Files\\AMD\\ROCm".to_owned());
-    } else if !e.hipinfo_present {
-        score += 30;
-        evidence.push(format!(
-            "HIP SDK at {sdk_path} but hipInfo.exe is missing from its bin directory"
-        ));
-    }
-    if e.has_amd_gpu && e.framework == "pytorch" && e.framework_rocm_version.starts_with("hip=") {
-        score += 25;
-        evidence
-            .push("PyTorch is a HIP build but the HIP SDK is not present on this host".to_owned());
-    }
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_HIP_SDK_MISSING);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    if score <= 0 {
-        return zero("fix-13-hip-sdk-missing", "HIP SDK not installed");
-    }
-    let fix = Fix {
-        summary: "Install the AMD HIP SDK for Windows; the HIP runtime DLLs and hipInfo.exe come from there.".to_owned(),
-        commands: vec![
-            "# Download and install the HIP SDK (matched to your framework's HIP major):".to_owned(),
-            "#   https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html".to_owned(),
-            "# After install, reopen the shell so HIP_PATH and PATH pick up the new install.".to_owned(),
-        ],
-        fix_id: "fix-13-hip-sdk-missing".to_owned(),
-        auto_applicable: false,
-        verify: "powershell -NoProfile -Command \"& \\\"$env:HIP_PATH\\bin\\hipInfo.exe\\\" | Select-Object -First 5\"".to_owned(),
-        notes: vec!["If you only need PyTorch on Windows AMD and don't need the C/C++ HIP toolchain, the TheRock wheels bundle their own HIP runtime and may not require a system HIP SDK install.".to_owned()],
-        ..Fix::default()
-    };
-    finalize(
-        "fix-13-hip-sdk-missing",
-        "HIP SDK not installed (Windows)",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_14_adrenalin_too_old(e: &Examination, symptom: &str) -> Diagnosis {
-    if e.os_family != "windows" {
-        return zero("fix-14-adrenalin-too-old", "Adrenalin driver too old");
-    }
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    let sdk_path = &e.hip_sdk_path;
-    if !sdk_path.is_empty() && e.hipinfo_present && !matches!(e.hipinfo_status.as_str(), "ok" | "")
-    {
-        score += 35;
-        evidence.push(format!(
-            "HIP SDK at {sdk_path} is installed but hipInfo.exe reports {:?}; this typically means the kernel-mode driver doesn't match the SDK.",
-            e.hipinfo_status
-        ));
-    }
-    if !e.adrenalin_version.is_empty() {
-        evidence.push(format!(
-            "Adrenalin / kernel-mode driver version: {}",
-            e.adrenalin_version
-        ));
-    }
-    if symptom_matches(symptom, r"driver.*(too old|out of date|unsupported)") {
-        score += 35;
-        evidence.push("error mentions 'driver too old / out of date / unsupported'".to_owned());
-    }
-    if symptom_matches(symptom, r"hsa.*invalid agent|no agents (were )?found") {
-        score += 25;
-        evidence.push("HSA error suggests driver/runtime can't enumerate the GPU".to_owned());
-    }
-
-    if score <= 0 {
-        return zero("fix-14-adrenalin-too-old", "Adrenalin driver too old");
-    }
-    let fix = Fix {
-        summary: "Update the AMD Adrenalin (or PRO) graphics driver to the version the HIP SDK release notes call out as the supported pairing.".to_owned(),
-        commands: vec![
-            "# Cross-check the HIP SDK release notes for the exact driver pairing:".to_owned(),
-            "#   https://rocm.docs.amd.com/projects/install-on-windows/en/latest/install/install.html".to_owned(),
-            "# Then download the matching driver from:".to_owned(),
-            "#   https://www.amd.com/en/support".to_owned(),
-            "# Reboot after the install for the kernel-mode driver to take effect.".to_owned(),
-        ],
-        needs_reboot: true,
-        fix_id: "fix-14-adrenalin-too-old".to_owned(),
-        auto_applicable: false,
-        verify: "powershell -NoProfile -Command \"(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -like '*AMD*' -or $_.Name -like '*Radeon*' } | Select-Object -First 1).DriverVersion\"".to_owned(),
-        ..Fix::default()
-    };
-    finalize(
-        "fix-14-adrenalin-too-old",
-        "Adrenalin / kernel-mode driver too old for the installed HIP SDK",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-fn check_15_msvc_redist(e: &Examination, symptom: &str) -> Diagnosis {
-    if e.os_family != "windows" {
-        return zero("fix-15-msvc-redist", "MSVC runtime missing");
-    }
-    let mut score = 0;
-    let mut evidence = Vec::new();
-    if e.msvc_redist_present == Some(false) {
-        score += 45;
-        evidence.push("vcruntime140.dll / vcruntime140_1.dll not resolvable on PATH".to_owned());
-    }
-    let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_MSVC_REDIST);
-    score += kw_score;
-    evidence.extend(kw_ev);
-
-    if score <= 0 {
-        return zero("fix-15-msvc-redist", "MSVC runtime missing");
-    }
-    let fix = Fix {
-        summary: "Install the Microsoft Visual C++ 2015-2022 redistributable so the HIP SDK's amdhip64_*.dll can load.".to_owned(),
-        commands: vec![
-            "# Download & install (x64):".to_owned(),
-            "#   https://aka.ms/vs/17/release/vc_redist.x64.exe".to_owned(),
-            "# After the install, reopen the shell and re-run your import / hipInfo check.".to_owned(),
-        ],
-        fix_id: "fix-15-msvc-redist".to_owned(),
-        auto_applicable: false,
-        verify: "where vcruntime140.dll && where vcruntime140_1.dll".to_owned(),
-        notes: vec!["If installing the redistributable still leaves a missing-DLL error, the failing DLL is probably amdhip64_X.dll itself; that points at fix-13-hip-sdk-missing (the HIP SDK install) rather than this fix.".to_owned()],
-        ..Fix::default()
-    };
-    finalize(
-        "fix-15-msvc-redist",
-        "MSVC runtime missing (HIP DLLs cannot load)",
-        score,
-        evidence,
-        fix,
-    )
-}
-
-/// A checker plus the OS families it applies to.
-type Checker = (fn(&Examination, &str) -> Diagnosis, &'static [&'static str]);
-
-const CHECKERS: &[Checker] = &[
-    (check_1_arch_not_in_wheel, &["linux", "windows"]),
-    (check_2_hsa_override_unneeded, &["linux", "windows"]),
-    (check_3_rocm_kernel_unsupported, &["linux"]),
-    (check_4_render_group, &["linux"]),
-    (check_5_amdgpu_blacklisted, &["linux"]),
-    (check_6_path_missing, &["linux", "windows"]),
-    (check_7_stale_repos, &["linux"]),
-    (check_8_wheel_rocm_mismatch, &["linux", "windows"]),
-    (check_9_igpu_dgpu_collision, &["linux", "windows"]),
-    (check_10_container_devices, &["linux"]),
-    (check_11_iommu_hang, &["linux"]),
-    (check_12_amdgpu_install_broken, &["linux"]),
-    (check_13_hip_sdk_missing, &["windows"]),
-    (check_14_adrenalin_too_old, &["windows"]),
-    (check_15_msvc_redist, &["windows"]),
-];
-
-/// Run every applicable checker, drop zero-score results, sort by score
-/// descending (stable, so ties keep catalog order).
-fn run_all_checks(e: &Examination, symptom: &str) -> Vec<Diagnosis> {
-    let os_family = if e.os_family.is_empty() {
-        "linux"
-    } else {
-        e.os_family.as_str()
-    };
-    let mut results: Vec<Diagnosis> = CHECKERS
-        .iter()
-        .filter(|(_, applicable)| applicable.contains(&os_family))
-        .map(|(check, _)| check(e, symptom))
-        .filter(|d| d.score > 0)
-        .collect();
-    // Stable sort by score descending: ties keep catalog order.
-    results.sort_by_key(|d| std::cmp::Reverse(d.score));
-    results
-}
-
-fn route_when_no_match(e: &Examination) -> Route {
-    let target = match e.framework.as_str() {
-        "pytorch" => "pytorch",
-        "llama-cpp" => "llama-cpp",
-        "lemonade" => "lemonade",
-        "ollama" => "ollama",
-        "lm-studio" => "lm-studio",
-        _ => "rocm-core",
-    };
-    Route {
-        target: target.to_owned(),
-        url: upstream_tracker(target).to_owned(),
-    }
+        .find(|h| h.id == d.id)
+        .is_none_or(|h| h.score != d.score || h.evidence != d.evidence)
 }
 
 /// Diagnose an examination against the closed catalog.
 #[must_use]
 pub fn diagnose(e: &Examination, symptom: &str) -> DiagnoseReport {
-    // WSL2 is a distinct platform (it uses /dev/dxg + the Windows host driver,
-    // not the in-tree amdgpu module or /dev/kfd), and `examine` already treats
-    // it as out of scope (exit_code() == 2). Mirror that here: skip the
-    // bare-metal Linux catalog entirely so we don't emit false positives like
-    // fix-4-render-group / fix-5-amdgpu-load on a healthy WSL2 box.
-    let out_of_scope = wsl_out_of_scope_message(e);
-    let matched = if out_of_scope.is_some() {
+    diagnose_with_engine(e, symptom, None)
+}
+
+/// [`diagnose`], with the engine the symptom came from when the user named it.
+///
+/// `engine` changes only what an engine-specific entry may score, and only
+/// entries that take it (`Check::WithEngine`, `reads_engine_here`). With
+/// [`SymptomEngine::Vllm`], `fix-16-vllm-oom` counts every non-blank line of
+/// `symptom` as vLLM's, as if each of those lines carried the word `vllm` (a
+/// blank line is dropped, where a prefix would keep it; it scores nothing
+/// either way), while `fix-24-vllm-gpu-memory-fault` drops its requirement that
+/// the text name vLLM and scores the symptom as given. The symptom itself is
+/// never edited, and it is recorded verbatim in [`DiagnoseReport::provenance`]
+/// beside the engine.
+#[must_use]
+pub fn diagnose_with_engine(
+    e: &Examination,
+    symptom: &str,
+    engine: Option<SymptomEngine>,
+) -> DiagnoseReport {
+    // WSL2 used to be short-circuited here as out of scope. It is a real platform
+    // in the catalog now, with its own entries; what keeps the bare-metal checks
+    // off it is `platform_family`, not a special case at this level.
+    //
+    // `fix-16-vllm-oom`, `fix-17-torch-dlpack`, `fix-23-vllm-extension-load` and
+    // `fix-24-vllm-gpu-memory-fault` opt into `wsl` in CHECKERS for that reason: they are keyword-only checks
+    // whose failure modes are just as real under WSL2, so they still answer
+    // there alongside the WSL entries.
+    //
+    // `out_of_scope` still exists, for the platforms that genuinely have no
+    // entries. That case used to fall through to an empty catalog and report "no
+    // known misconfiguration", which reads as "your machine looks fine" when the
+    // truth is that nothing was ever checked.
+    let out_of_scope = uncovered_platform_message(e);
+    let mut matched = if out_of_scope.is_some() {
         Vec::new()
     } else {
-        run_all_checks(e, symptom)
+        run_all_checks(e, symptom, engine)
     };
+    mark_symptom_contribution(&mut matched, e, symptom);
+    take_applicability_from_the_catalog(&mut matched, platform_family(e));
+    // An out-of-scope platform ran nothing, so nothing read the engine either.
+    let engine_read_here = |engine| out_of_scope.is_none() && reads_engine_here(e, engine);
+    let provenance = engine.map(|engine| SymptomProvenance {
+        engine,
+        symptom: symptom.to_owned(),
+        read_here: Some(engine_read_here(engine)),
+    });
     DiagnoseReport {
         has_match: any_cleared_threshold(&matched),
         matched,
@@ -1343,453 +410,108 @@ pub fn diagnose(e: &Examination, symptom: &str) -> DiagnoseReport {
         high_confidence_threshold: HIGH_CONFIDENCE,
         route_when_no_match: route_when_no_match(e),
         out_of_scope,
+        model: None,
+        provenance,
     }
-}
-
-/// ROCm-on-WSL2 setup guidance (distinct from the bare-metal catalog).
-const WSL_DOCS_URL: &str = "https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/wsl/howto_wsl.html";
-
-fn wsl_out_of_scope_message(e: &Examination) -> Option<String> {
-    e.is_wsl.then(|| {
-        format!(
-            "ROCm on WSL2 is a distinct platform: it uses /dev/dxg and the Windows host \
-             driver (dxgkrnl), not the in-tree amdgpu kernel module or /dev/kfd. This catalog \
-             targets bare-metal Linux, so its checks (render group, /dev/kfd, modprobe amdgpu) \
-             do not apply here. For ROCm-on-WSL2 setup, see {WSL_DOCS_URL}"
-        )
-    })
-}
-
-/// Render the human-facing diagnosis view (mirrors `diagnose.py`'s text output).
-#[must_use]
-pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    if let Some(reason) = &report.out_of_scope {
-        out.push_str("rocm diagnose: out of scope for this platform.\n\n");
-        out.push_str(reason);
-        out.push('\n');
-        return out;
-    }
-    if report.matched.is_empty() {
-        let route = &report.route_when_no_match;
-        out.push_str("rocm diagnose: no known misconfiguration matched.\n\n");
-        out.push_str("This is the explicit 'I don't recognise this failure mode' case. Do not speculate; file the symptom + this examination output upstream:\n");
-        let _ = writeln!(out, "  {:>12}: {}", route.target, route.url);
-        out.push('\n');
-        out.push_str("Include the JSON from `rocm examine --json` in your report.\n");
-        return out;
-    }
-    for (i, d) in report.matched.iter().take(top).enumerate() {
-        let tier = if d.score >= HIGH_CONFIDENCE {
-            "HIGH"
-        } else if d.score >= MIN_SCORE_FOR_MATCH {
-            "LIKELY"
-        } else {
-            "WEAK"
-        };
-        // The ordinal is a ranking position, not a handle -- naming the fix-id on
-        // the same line stops it reading like something `rocm fix` would accept.
-        // Users were typing `rocm fix #1` because the two were shown apart, with
-        // only the ordinal looking like an identifier.
-        let _ = writeln!(
-            out,
-            "#{} ({}) [{tier} score={}/100] {}",
-            i + 1,
-            d.id,
-            d.score,
-            d.title
-        );
-        let _ = writeln!(out, "   id: {}", d.id);
-        for ev in &d.evidence {
-            let _ = writeln!(out, "   - {ev}");
-        }
-        if let Some(fix) = &d.fix {
-            let _ = writeln!(out, "   plan: {}", fix.summary);
-            for c in &fix.commands {
-                let _ = writeln!(out, "     $ {c}");
-            }
-            let mut flags = Vec::new();
-            if fix.needs_sudo {
-                flags.push("sudo");
-            }
-            if fix.needs_reboot {
-                flags.push("reboot required");
-            }
-            if fix.needs_relogin {
-                flags.push("re-login required");
-            }
-            if fix.auto_applicable {
-                flags.push("rocm fix can run it");
-            }
-            if !flags.is_empty() {
-                let _ = writeln!(out, "   flags: {}", flags.join(", "));
-            }
-            for n in &fix.notes {
-                let _ = writeln!(out, "   note: {n}");
-            }
-            if !fix.verify.is_empty() {
-                let _ = writeln!(out, "   verify after fix: {}", fix.verify);
-            }
-        }
-        // Every finding carries the command that acts on it. Previously only the
-        // summary at the end named one, and only when some match cleared
-        // HIGH_CONFIDENCE -- so a report of low-confidence matches showed ids but
-        // never said what to run, which is what sent users guessing at the
-        // ordinal.
-        let _ = writeln!(out, "   apply with: rocm fix {}", d.id);
-        out.push('\n');
-    }
-
-    // A truncated list must say so: otherwise the matches shown read as
-    // everything the CLI found.
-    let shown = report.matched.len().min(top);
-    if report.matched.len() > shown {
-        let _ = writeln!(
-            out,
-            "Showing {shown} of {} matches; pass `--top {}` to see the rest.\n",
-            report.matched.len(),
-            report.matched.len()
-        );
-    }
-
-    if let Some(high) = report.matched.iter().find(|d| d.score >= HIGH_CONFIDENCE) {
-        let _ = writeln!(out, "Next step: run `rocm fix {}`.", high.id);
-    } else if let Some(best) = report.matched.first() {
-        // Below the threshold the caution still stands, but it is advice about
-        // confidence -- not a reason to withhold the command. Ending here was the
-        // bug: the user was told to confirm more evidence and given nothing to
-        // run once they had.
-        out.push_str(
-            "Highest-scoring match is below the HIGH_CONFIDENCE threshold. Confirm one more piece of evidence before applying.\n",
-        );
-        let _ = writeln!(
-            out,
-            "When you are ready, run `rocm fix {}` (the highest-scoring match), or use the `apply with:` line of whichever cause fits.",
-            best.id
-        );
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::linux_base;
     use super::*;
-    use crate::examine::{Device, Examination, Gpu};
 
-    fn linux_base() -> Examination {
-        Examination {
-            os_family: "linux".to_owned(),
-            ..Examination::default()
+    /// `take_applicability_from_the_catalog` is the only place that may fill in
+    /// `Fix::auto_applicable`. Every checker used to set it by hand instead --
+    /// twenty of them were converted to leave it at `Fix::default()` and let the
+    /// catalog fill it in, but the shared-memory and WSL checkers kept the
+    /// inline `auto_applicable: false,` a while longer. It never produced wrong
+    /// output, because the catalog pass overwrites whatever a checker sets --
+    /// which is exactly the problem: a checker disagreeing with the catalog
+    /// again (the way `fix-9-igpu-dgpu` once did) would be silently masked
+    /// rather than caught. A behavioral test can't see this, since the output
+    /// is correct either way; this reads the checkers' own source instead, so a
+    /// hand-set boolean is caught before it can start drifting unnoticed.
+    #[test]
+    fn no_checker_hand_sets_auto_applicable() {
+        // The checkers live in this file and in the modules under `diagnose/`.
+        // The directory is walked recursively rather than listed, so a new child
+        // module, nested or not, is scanned without anyone remembering to add it
+        // here. Only the test-only `test_support.rs` is skipped: it builds
+        // `Examination` fixtures and no `Fix`.
+        fn collect(dir: &std::path::Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("a readable directory") {
+                let path = entry.expect("a readable directory entry").path();
+                if path.is_dir() {
+                    collect(&path, out);
+                    continue;
+                }
+                let is_rust = path.extension().is_some_and(|ext| ext == "rs");
+                let is_test_support = path
+                    .file_name()
+                    .is_some_and(|name| name == "test_support.rs");
+                if is_rust && !is_test_support {
+                    out.push(std::fs::read_to_string(&path).expect("a readable source file"));
+                }
+            }
         }
-    }
-
-    #[test]
-    fn render_group_missing_is_diagnosed() {
-        let mut e = linux_base();
-        e.in_render_group = Some(false);
-        e.in_video_group = Some(false);
-        let report = diagnose(&e, "");
-        let top = &report.matched[0];
-        assert_eq!(top.id, "fix-4-render-group");
-        assert_eq!(top.score, 45); // 35 render + 10 video
-        assert!(top.fix.as_ref().unwrap().auto_applicable);
-    }
-
-    #[test]
-    fn a_low_confidence_report_still_names_a_command_to_run() {
-        // The reported case: every match below HIGH_CONFIDENCE. The report used
-        // to end at "confirm one more piece of evidence" and never say what to
-        // run, so users guessed at the `#1` ordinal.
-        let mut e = linux_base();
-        e.in_render_group = Some(false);
-        e.in_video_group = Some(false);
-        let report = diagnose(&e, "");
+        let mut sources = vec![include_str!("diagnose.rs").to_owned()];
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/diagnose");
+        let mut children = Vec::new();
+        collect(std::path::Path::new(dir), &mut children);
+        let scanned_children = children.len();
+        sources.extend(children);
         assert!(
-            report.matched.iter().all(|d| d.score < HIGH_CONFIDENCE),
-            "fixture must stay below the threshold for this test to mean anything"
+            scanned_children > 0,
+            "no module under {dir} was scanned, so this guard would pass vacuously"
         );
-
-        let out = render_report_text(&report, 5);
-        assert!(
-            out.contains("below the HIGH_CONFIDENCE threshold"),
-            "the confidence caution must survive:\n{out}"
-        );
-        assert!(
-            out.contains("rocm fix fix-4-render-group"),
-            "a below-threshold report must still name a runnable command:\n{out}"
-        );
-    }
-
-    #[test]
-    fn every_reported_cause_carries_its_own_apply_command() {
-        let mut e = linux_base();
-        e.in_render_group = Some(false);
-        e.in_video_group = Some(false);
-        let report = diagnose(&e, "");
-        let out = render_report_text(&report, 5);
-
-        let applies = out.matches("apply with: rocm fix ").count();
-        let shown = report.matched.len().min(5);
-        assert_eq!(
-            applies, shown,
-            "each of the {shown} shown causes needs its own command:\n{out}"
-        );
-        for d in report.matched.iter().take(shown) {
-            assert!(
-                out.contains(&format!("apply with: rocm fix {}", d.id)),
-                "no command for {}:\n{out}",
-                d.id
-            );
-        }
-    }
-
-    #[test]
-    fn the_ranking_position_is_shown_with_the_id_it_stands_for() {
-        // `#1` alone looked like a handle `rocm fix` would take. Pairing it with
-        // the id on the same line is what stops that read.
-        let mut e = linux_base();
-        e.in_render_group = Some(false);
-        let report = diagnose(&e, "");
-        let out = render_report_text(&report, 5);
-        let top = &report.matched[0];
-        assert!(
-            out.contains(&format!("#1 ({})", top.id)),
-            "the ordinal must name the id it refers to:\n{out}"
-        );
-    }
-
-    #[test]
-    fn a_truncated_report_says_it_was_truncated() {
-        let mut e = linux_base();
-        e.in_render_group = Some(false);
-        e.in_video_group = Some(false);
-        let report = diagnose(&e, "");
-        if report.matched.len() < 2 {
-            return; // nothing to truncate on this fixture
-        }
-        let out = render_report_text(&report, 1);
-        assert!(
-            out.contains("Showing 1 of"),
-            "a truncated list must not read as the complete set:\n{out}"
-        );
-    }
-
-    #[test]
-    fn render_group_with_symptom_is_high_confidence() {
-        let mut e = linux_base();
-        e.in_render_group = Some(false);
-        let report = diagnose(&e, "RuntimeError: unable to open /dev/kfd");
-        let top = &report.matched[0];
-        assert_eq!(top.id, "fix-4-render-group");
-        assert!(top.score >= HIGH_CONFIDENCE, "score was {}", top.score);
-        assert!(report.has_match());
-    }
-
-    #[test]
-    fn kfd_not_writable_adds_score() {
-        let mut e = linux_base();
-        e.in_render_group = Some(false);
-        e.kfd = Some(Device {
-            path: "/dev/kfd".to_owned(),
-            exists: true,
-            mode: "crw-rw----".to_owned(),
-            owner_group: "render".to_owned(),
-            user_can_write: Some(false),
-            ..Device::default()
-        });
-        let report = diagnose(&e, "");
-        let top = &report.matched[0];
-        assert_eq!(top.id, "fix-4-render-group");
-        assert_eq!(top.score, 60); // 35 render + 25 kfd
-    }
-
-    #[test]
-    fn arch_not_in_wheel_strong_signal() {
-        let mut e = linux_base();
-        e.framework = "pytorch".to_owned();
-        e.framework_arch_list = vec!["gfx1100".to_owned()];
-        e.gpus = vec![Gpu {
-            gfx_target: "gfx1151".to_owned(),
-            is_amd: true,
-            ..Gpu::default()
-        }];
-        let report = diagnose(&e, "HSA_STATUS_ERROR_INVALID_ISA");
-        let top = &report.matched[0];
-        assert_eq!(top.id, "fix-1-arch");
-        // 50 (keyword) + 55 (missing arch), clamped to 100.
-        assert_eq!(top.score, 100);
-    }
-
-    #[test]
-    fn path_missing_names_the_versioned_rocm_root() {
-        // A box whose only ROCm is a versioned root used to report an empty
-        // rocm_path, so both structural signals here scored zero and the fix
-        // could only fire on symptom keywords -- and then named /opt/rocm/bin,
-        // which does not exist on that machine.
-        //
-        // Drive the real resolver rather than hand-setting rocm_path, so this
-        // fails if versioned discovery regresses and not just if the check does.
-        let root = std::env::temp_dir().join(format!(
-            "rocm-core-diagnose-versioned-{}-{}",
-            std::process::id(),
-            crate::unix_time_millis()
-        ));
-        let opt = root.join("opt");
-        let install = opt.join("rocm-6.4.1");
-        std::fs::create_dir_all(install.join("bin")).expect("plant a fake versioned install");
-        std::fs::write(install.join("bin").join("rocminfo"), "").expect("plant the install marker");
-
-        let discovered = crate::discover_rocm_installs_in(std::slice::from_ref(&opt), None);
-        let found = discovered
-            .first()
-            .expect("the resolver must find a versioned-only install");
-
-        let mut e = linux_base();
-        e.rocm_path = found.path.to_string_lossy().into_owned();
-        e.rocminfo_present = false;
-        e.env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
-
-        let report = diagnose(&e, "");
-        let top = &report.matched[0];
-
-        assert_eq!(top.id, "fix-6-path");
-        assert_eq!(top.score, 70, "50 (rocminfo absent) + 20 (bin not on PATH)");
-        let fix = top.fix.as_ref().expect("fix-6 carries a fix");
-        assert!(
-            fix.summary.contains("rocm-6.4.1/bin"),
-            "guidance must name the versioned root the resolver found: {}",
-            fix.summary
-        );
-        assert!(
-            !fix.summary.contains("/opt/rocm/bin"),
-            "guidance must not name the conventional root that is absent here: {}",
-            fix.summary
-        );
-
-        std::fs::remove_dir_all(root).ok();
-    }
-
-    #[test]
-    fn igpu_dgpu_collision_fires_for_rdna3_apu_plus_discrete() {
-        // End-to-end guard for EAI-7412: a gfx1103 (Phoenix APU) + gfx1100
-        // (Navi 31 dGPU) box must now trigger the iGPU+dGPU collision fix,
-        // which was silently suppressed while gfx1100 was misclassified as an
-        // APU. The note must name the discrete target rather than telling the
-        // user the higher-numbered gfx target is the dGPU (false here).
-        let mut e = linux_base();
-        e.has_apu = true;
-        e.has_discrete_amd = true;
-        e.gpus = vec![
-            Gpu {
-                gfx_target: "gfx1103".to_owned(),
-                is_amd: true,
-                is_apu: Some(true),
-                ..Gpu::default()
-            },
-            Gpu {
-                gfx_target: "gfx1100".to_owned(),
-                is_amd: true,
-                is_apu: Some(false),
-                ..Gpu::default()
-            },
-        ];
-        let report = diagnose(&e, "torch crashes with a segfault");
-        let hit = report
-            .matched
+        let offenders: Vec<&str> = sources
             .iter()
-            .find(|d| d.id == "fix-9-igpu-dgpu")
-            .expect("iGPU+dGPU collision should be diagnosed");
-        let note = hit.fix.as_ref().unwrap().notes.join(" ");
-        assert!(note.contains("gfx1100"), "note must name the dGPU: {note}");
+            .flat_map(|source| source.lines())
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with("auto_applicable: true")
+                    || trimmed.starts_with("auto_applicable: false")
+            })
+            .collect();
         assert!(
-            !note.contains("usually the higher-numbered"),
-            "note must not repeat the old wrong gfx-number heuristic: {note}"
+            offenders.is_empty(),
+            "a Fix literal is hand-setting `auto_applicable` again -- only \
+             `take_applicability_from_the_catalog` may set this field; every checker must \
+             leave it at `Fix::default()` and let the catalog fill it in, or the catalog and \
+             the checker can silently drift the way fix-9-igpu-dgpu once did:\n{offenders:#?}"
         );
     }
 
+    /// The gate the rocm-doctor skill tells an agent to read, and the reason it
+    /// is not "is `matched` empty?".
+    ///
+    /// This cannot be asserted from the e2e suite: `diagnose` scores several
+    /// checkers from host state alone, with no symptom keyword involved, so on a
+    /// runner that happens to have (say) `amdgpu` blacklisted the catalog
+    /// explains the host no matter what symptom is passed. Constructing the
+    /// `Examination` is the only way to hold the premise still.
     #[test]
-    fn arch_covered_is_negative_and_filtered() {
+    fn sub_threshold_causes_leave_has_match_false_and_route_upstream() {
+        // Missing both groups scores 45 -- worth listing, not enough to
+        // establish. `matched` is NOT empty here, which is the whole point: an
+        // agent gating on emptiness would propose this fix for a host where
+        // nothing was established, and never route the user anywhere.
         let mut e = linux_base();
-        e.framework = "pytorch".to_owned();
-        e.framework_arch_list = vec!["gfx1151".to_owned()];
-        e.gpus = vec![Gpu {
-            gfx_target: "gfx1151".to_owned(),
-            is_amd: true,
-            ..Gpu::default()
-        }];
-        // No symptom: -30 from covered arch => score <= 0 => not reported.
-        let report = diagnose(&e, "");
-        assert!(report.matched.iter().all(|d| d.id != "fix-1-arch"));
-    }
-
-    #[test]
-    fn wsl2_is_out_of_scope_and_emits_no_false_positives() {
-        let mut e = linux_base();
-        e.is_wsl = true;
-        // Signals that WOULD fire fix-4/fix-5/fix-3/fix-6 on bare-metal Linux —
-        // all normal/irrelevant on WSL2, so none must surface.
         e.in_render_group = Some(false);
         e.in_video_group = Some(false);
-        e.amdgpu_loaded = Some(false);
-        e.rocm_version = "6.4.1".to_owned();
-        e.rocm_path = "/opt/rocm".to_owned();
-        e.rocminfo_present = false;
-        let report = diagnose(&e, "unable to open /dev/kfd permission denied");
-        assert!(
-            report.matched.is_empty(),
-            "WSL2 must not run the bare-metal catalog"
-        );
-        assert!(
-            report.out_of_scope.is_some(),
-            "WSL2 should be flagged out of scope"
-        );
-        assert!(!report.has_match());
-        assert!(report.out_of_scope.as_deref().unwrap().contains("WSL2"));
-    }
-
-    #[test]
-    fn non_wsl_still_diagnoses_normally() {
-        let mut e = linux_base();
-        e.in_render_group = Some(false);
-        let report = diagnose(&e, "");
-        assert!(report.out_of_scope.is_none());
-        assert_eq!(report.matched[0].id, "fix-4-render-group");
-    }
-
-    #[test]
-    fn no_match_routes_upstream() {
-        let mut e = linux_base();
-        e.framework = "pytorch".to_owned();
-        let report = diagnose(&e, "");
-        assert!(report.matched.is_empty());
-        assert!(!report.has_match());
-        assert_eq!(report.route_when_no_match.target, "pytorch");
-        assert!(report.route_when_no_match.url.contains("pytorch/pytorch"));
-    }
-
-    #[test]
-    fn a_healthy_container_reports_no_match_despite_a_nonempty_list() {
-        // The case `has_match` exists for. `check_10_container_devices` opens at
-        // 25 for merely being in a container, before it has looked at anything,
-        // and this fixture adds the 20 for no visible render device (a probe
-        // that found nothing, not a device that is missing) -- 45, short of the
-        // threshold and still in `matched`. A caller reading "is `matched`
-        // empty?" as "did anything match?" would propose re-launching a
-        // container over what is only a thin probe, and would never route the
-        // user upstream.
-        let mut e = linux_base();
-        e.in_container = true;
-        e.container_kind = "docker".to_owned();
-        let report = diagnose(&e, "");
+        let report = diagnose(&e, "the office printer keeps jamming on page three");
 
         assert!(
             !report.matched.is_empty(),
-            "fixture must produce an entry for this test to mean anything"
+            "this test is pointless unless something sub-threshold was listed"
         );
         assert!(
-            report.matched.iter().all(|d| d.score < MIN_SCORE_FOR_MATCH),
-            "fixture must stay below the threshold; got {:?}",
+            report
+                .matched
+                .iter()
+                .all(|d| d.score < report.min_score_for_match),
+            "expected every cause below {}, got {:?}",
+            report.min_score_for_match,
             report
                 .matched
                 .iter()
@@ -1798,7 +520,32 @@ mod tests {
         );
         assert!(
             !report.has_match,
-            "a list of sub-threshold entries is not a match"
+            "nothing cleared the threshold, so has_match must be false -- \
+             skills/rocm-doctor/ tells an agent to route upstream on exactly this"
+        );
+        assert!(
+            report.route_when_no_match.url.starts_with("http"),
+            "the skill's rule is to hand over this tracker when nothing was \
+             established, so it must name somewhere to go: {:?}",
+            report.route_when_no_match
+        );
+    }
+
+    /// The other half: the flag has to discriminate, or asserting it is free.
+    #[test]
+    fn an_established_cause_sets_has_match() {
+        let mut e = linux_base();
+        e.in_render_group = Some(false);
+        e.in_video_group = Some(false);
+        let report = diagnose(&e, "cannot open /dev/kfd: permission denied");
+        assert!(
+            report.has_match,
+            "a symptom that matches the catalog must set has_match: {:?}",
+            report
+                .matched
+                .iter()
+                .map(|d| (&d.id, d.score))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1854,78 +601,6 @@ mod tests {
     }
 
     #[test]
-    fn no_match_default_route_is_rocm_core() {
-        let e = linux_base();
-        let report = diagnose(&e, "");
-        assert_eq!(report.route_when_no_match.target, "rocm-core");
-    }
-
-    #[test]
-    fn windows_only_checks_skipped_on_linux() {
-        let e = linux_base();
-        let report = diagnose(&e, "vcruntime140.dll is missing");
-        // fix-15 is windows-only; must not appear on a linux exam.
-        assert!(report.matched.iter().all(|d| d.id != "fix-15-msvc-redist"));
-    }
-
-    #[test]
-    fn msvc_redist_diagnosed_on_windows() {
-        let mut e = Examination {
-            os_family: "windows".to_owned(),
-            ..Examination::default()
-        };
-        e.msvc_redist_present = Some(false);
-        let report = diagnose(
-            &e,
-            "The program can't start because vcruntime140.dll is missing",
-        );
-        let top = &report.matched[0];
-        assert_eq!(top.id, "fix-15-msvc-redist");
-        assert!(top.score >= MIN_SCORE_FOR_MATCH);
-    }
-
-    #[test]
-    fn iommu_requires_two_gpus_and_min_score() {
-        // Single GPU: never fires.
-        let mut e = linux_base();
-        e.gpus = vec![Gpu {
-            is_amd: true,
-            ..Gpu::default()
-        }];
-        e.iommu_kernel_param = "on".to_owned();
-        assert!(
-            diagnose(&e, "hang")
-                .matched
-                .iter()
-                .all(|d| d.id != "fix-11-iommu")
-        );
-        // Two GPUs + iommu=on (25) clears the per-rule >=25 gate.
-        e.gpus = vec![
-            Gpu {
-                is_amd: true,
-                ..Gpu::default()
-            },
-            Gpu {
-                is_amd: true,
-                ..Gpu::default()
-            },
-        ];
-        let report = diagnose(&e, "");
-        assert!(report.matched.iter().any(|d| d.id == "fix-11-iommu"));
-    }
-
-    #[test]
-    fn keyword_score_takes_top_two() {
-        // INVALID_ISA: two hits (50 + 40) -> 90, not the sum of all.
-        let (score, labels) = keyword_score(
-            "HSA_STATUS_ERROR_INVALID_ISA and invalid device function and no kernel image is available",
-            KEYWORDS_INVALID_ISA,
-        );
-        assert_eq!(score, 90);
-        assert_eq!(labels.len(), 2);
-    }
-
-    #[test]
     fn report_serializes_expected_shape() {
         let report = diagnose(&linux_base(), "");
         let v = serde_json::to_value(&report).unwrap();
@@ -1940,5 +615,261 @@ mod tests {
         }
         assert_eq!(v["min_score_for_match"], 50);
         assert_eq!(v["high_confidence_threshold"], 75);
+    }
+
+    #[test]
+    fn canonical_vllm_import_symptom_is_diagnosable() {
+        // The engine's fallback symptom must always clear the threshold, so the
+        // `rocm diagnose` command it prints never reports nothing.
+        assert!(vllm_import_symptom_is_diagnosable(
+            VLLM_IMPORT_CANONICAL_SYMPTOM
+        ));
+        // A frame that names only the shim's module, and not the missing library,
+        // is not enough on its own, and the engine has to know that.
+        assert!(!vllm_import_symptom_is_diagnosable(
+            "File \"tvm_ffi/_optional_torch_c_dlpack.py\", line 42, in <module>"
+        ));
+        assert!(!vllm_import_symptom_is_diagnosable("an ordinary failure"));
+    }
+
+    #[test]
+    fn canonical_vllm_extension_load_symptom_is_diagnosable() {
+        // The engine always falls back to this constant for the extension-load
+        // hint, so it has to clear the threshold on Linux and on WSL2.
+        assert!(vllm_extension_load_symptom_is_diagnosable(
+            VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM
+        ));
+        // And it has to stay a valid single-quoted shell argument.
+        assert!(crate::quotable_in_single_quotes(
+            VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM
+        ));
+        // The import failure's symptom belongs to its own entry, not to this one.
+        assert!(!vllm_extension_load_symptom_is_diagnosable(
+            VLLM_IMPORT_CANONICAL_SYMPTOM
+        ));
+        assert!(!vllm_extension_load_symptom_is_diagnosable(
+            "an ordinary failure"
+        ));
+    }
+
+    #[test]
+    fn the_engine_host_guard_requires_the_entry_to_score_on_every_host_family() {
+        // A registry stand-in: `listed_on` says which hosts list the entry.
+        fn registry(
+            id: &'static str,
+            listed_on_wsl: bool,
+            listed_on_linux: bool,
+        ) -> impl Fn(&Examination, &str) -> Vec<Diagnosis> {
+            move |host, _symptom| {
+                let listed = if host.is_wsl {
+                    listed_on_wsl
+                } else {
+                    listed_on_linux
+                };
+                if !listed {
+                    return Vec::new();
+                }
+                vec![Diagnosis {
+                    id: id.to_owned(),
+                    score: 100,
+                    ..Diagnosis::default()
+                }]
+            }
+        }
+        let guard = |run| scores_on_every_engine_host("x", "fix-17-torch-dlpack", run);
+        assert!(guard(registry("fix-17-torch-dlpack", true, true)));
+        assert!(
+            !guard(registry("fix-17-torch-dlpack", false, true)),
+            "an entry missing on WSL must not count"
+        );
+        assert!(
+            !guard(registry("fix-17-torch-dlpack", true, false)),
+            "an entry missing on Linux must not count"
+        );
+        assert!(
+            !guard(registry("fix-16-vllm-oom", true, true)),
+            "a different entry scoring is not this entry scoring"
+        );
+        // And the real registry lists both entries on both families.
+        assert!(vllm_import_symptom_is_diagnosable(
+            VLLM_IMPORT_CANONICAL_SYMPTOM
+        ));
+        assert!(vllm_oom_symptom_is_diagnosable(VLLM_OOM_CANONICAL_SYMPTOM));
+        // An ISA error scores on another check, not on this one.
+        assert!(!vllm_import_symptom_is_diagnosable(
+            "hipErrorNoBinaryForGpu: Unable to find code object for all current devices"
+        ));
+    }
+
+    #[test]
+    fn canonical_vllm_oom_symptom_is_diagnosable() {
+        // The engine's fallback symptom must always clear the threshold, so the
+        // `rocm diagnose` command it prints never reports nothing.
+        assert!(vllm_oom_symptom_is_diagnosable(VLLM_OOM_CANONICAL_SYMPTOM));
+        // And a bare framework mention the engine would reject is not diagnosable.
+        assert!(!vllm_oom_symptom_is_diagnosable("vllm: out of memory"));
+    }
+
+    /// The entry with `id` in `report`, or a panic naming what was listed.
+    fn entry<'a>(report: &'a DiagnoseReport, id: &str) -> &'a Diagnosis {
+        report
+            .matched
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{id} was not listed: {:?}",
+                    report
+                        .matched
+                        .iter()
+                        .map(|d| (&d.id, d.score))
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn with_gpu_override() -> Examination {
+        let mut e = linux_base();
+        e.env
+            .insert("HSA_OVERRIDE_GFX_VERSION".to_owned(), "11.0.0".to_owned());
+        e
+    }
+
+    const ISA_PASTE: &str = "hipErrorNoBinaryForGpu: HSA_STATUS_ERROR_INVALID_ISA";
+
+    /// The case the field exists for: a finding about the machine sits beside
+    /// the entry the paste scores, and the paste contributed to only one of them.
+    #[test]
+    fn a_host_state_finding_is_not_credited_to_a_paste_about_something_else() {
+        let report = diagnose(&with_gpu_override(), ISA_PASTE);
+
+        let host = entry(&report, "fix-2-unset-override");
+        assert!(
+            !host.symptom_matched,
+            "the override finding comes from the environment alone: {host:?}"
+        );
+        let pasted = entry(&report, "fix-1-arch");
+        assert!(
+            pasted.symptom_matched,
+            "the ISA entry is scored from the paste: {pasted:?}"
+        );
+
+        // And both answers reach the document a consumer reads.
+        let json = serde_json::to_value(&report).unwrap();
+        let field = |id: &str| {
+            json["matched"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["id"] == id)
+                .map(|d| d["symptom_matched"].clone())
+        };
+        assert_eq!(field("fix-2-unset-override"), Some(false.into()));
+        assert_eq!(field("fix-1-arch"), Some(true.into()));
+    }
+
+    #[test]
+    fn a_paste_that_raises_a_host_finding_is_credited() {
+        // The override alone scores 30; a page fault in the paste adds to it.
+        let report = diagnose(&with_gpu_override(), "memory access page fault");
+        let raised = entry(&report, "fix-2-unset-override");
+        assert!(
+            raised.score > 30,
+            "the paste must have raised it: {raised:?}"
+        );
+        assert!(raised.symptom_matched, "{raised:?}");
+    }
+
+    #[test]
+    fn a_paste_that_lifts_an_entry_the_host_alone_ruled_out_is_credited() {
+        // The framework already carries this GPU's target, which pulls the
+        // arch entry below zero on its own, so it is not listed without the
+        // paste at all. With it, the entry is listed, and only because of it.
+        let mut e = linux_base();
+        e.gpus = vec![crate::examine::Gpu {
+            gfx_target: "gfx1100".to_owned(),
+            is_amd: true,
+            ..crate::examine::Gpu::default()
+        }];
+        e.framework_arch_list = vec!["gfx1100".to_owned()];
+        assert!(
+            diagnose(&e, "")
+                .matched
+                .iter()
+                .all(|d| d.id != "fix-1-arch"),
+            "the premise: without the paste this entry is not listed"
+        );
+        let report = diagnose(&e, ISA_PASTE);
+        assert!(entry(&report, "fix-1-arch").symptom_matched);
+    }
+
+    #[test]
+    fn with_no_symptom_every_entry_says_so_and_the_field_is_still_written() {
+        for symptom in ["", "   "] {
+            let report = diagnose(&with_gpu_override(), symptom);
+            assert!(
+                !report.matched.is_empty(),
+                "this test is pointless unless something was listed"
+            );
+            assert!(
+                report.matched.iter().all(|d| !d.symptom_matched),
+                "nothing was pasted for {symptom:?}, so nothing in it contributed: {:?}",
+                report.matched
+            );
+            let json = serde_json::to_value(&report).unwrap();
+            for d in json["matched"].as_array().unwrap() {
+                assert_eq!(
+                    d.get("symptom_matched"),
+                    Some(&serde_json::Value::Bool(false)),
+                    "the field is written, not omitted, when no symptom was given: {d}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_payload_written_before_the_field_existed_still_reads() {
+        let old =
+            r#"{"id":"fix-2-unset-override","title":"t","score":30,"evidence":[],"fix":null}"#;
+        let d: Diagnosis = serde_json::from_str(old).expect("an older payload deserializes");
+        assert!(!d.symptom_matched);
+    }
+
+    fn finding(id: &str, score: i32, evidence: &[&str]) -> Diagnosis {
+        Diagnosis {
+            id: id.to_owned(),
+            score,
+            evidence: evidence.iter().map(|&e| e.to_owned()).collect(),
+            ..Diagnosis::default()
+        }
+    }
+
+    /// The three ways the symptom can show in an entry, one at a time, so each
+    /// half of the comparison has a case that only it decides.
+    #[test]
+    fn contribution_is_any_difference_from_the_run_without_the_symptom() {
+        let host_only = [finding("fix-a", 30, &["host fact"])];
+
+        // Same entry, same evidence, higher score: the score alone differs.
+        assert!(contributed(
+            &finding("fix-a", 55, &["host fact"]),
+            &host_only
+        ));
+        // Same score, extra evidence: what a keyword hit does to an entry
+        // already at the 100 cap. The evidence alone differs.
+        assert!(contributed(
+            &finding("fix-a", 30, &["host fact", "error mentions X"]),
+            &host_only
+        ));
+        // Not listed at all without the symptom.
+        assert!(contributed(
+            &finding("fix-b", 50, &["error mentions Y"]),
+            &host_only
+        ));
+        // Identical to the run without it: nothing contributed.
+        assert!(!contributed(
+            &finding("fix-a", 30, &["host fact"]),
+            &host_only
+        ));
     }
 }

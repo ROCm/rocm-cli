@@ -2,55 +2,25 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Instances Observe sub-panel — full-screen instance grid with kv-cache / requests / args,
-//! plus a detail modal showing model / partition / launch_args / env / log.
+//! Instances Observe sub-panel — the per-instance metrics table. The detail
+//! modal (model / partition / launch_args / env / log) lives in
+//! `ui/instance_detail.rs`.
 
-use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 
-use rocm_dash_core::metrics::{Instance, InstanceStatus};
+use rocm_dash_core::metrics::{
+    Instance, InstanceStatus, ObservationFreshness, ObservationMetadata,
+};
 
-use crate::app::{AppState, ConnState, KeyAction};
+use crate::app::{AppState, ConnState};
 use crate::ui::format;
-use crate::ui::modal::{centered_rect, draw_popup_frame};
 use crate::ui::panel::{self, BoxRole};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::trunc;
-
-pub fn draw(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    if state.instances.is_empty() {
-        draw_empty(f, area, state, theme);
-        return;
-    }
-
-    let instances = sorted_instances(&state.instances);
-    let sel = clamp_sel(state.instance_sel, instances.len());
-
-    // When we have ≥2 instances AND ≥3 snapshots in history, surface a
-    // kv-cache × time heatmap above the card grid. Single-instance / cold-
-    // start cases skip the heatmap so we don't waste rows on something
-    // tautological.
-    let show_heatmap = instances.len() >= 2 && state.history.len() >= 3;
-    let (heatmap_area, grid_area) = if show_heatmap {
-        let heatmap_rows = compute_heatmap_height(instances.len(), area.height);
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(heatmap_rows), Constraint::Min(0)])
-            .split(area);
-        (Some(split[0]), split[1])
-    } else {
-        (None, area)
-    };
-
-    if let Some(heat_area) = heatmap_area {
-        draw_kv_heatmap(f, heat_area, state, &instances, theme);
-    }
-    draw_card_grid(f, grid_area, &instances, sel, theme);
-}
 
 /// AI-serving per-instance table (Phase 5 Observe view).
 ///
@@ -65,8 +35,6 @@ pub fn draw_table(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     }
     let instances = sorted_instances(&state.instances);
     let sel = clamp_sel(state.instance_sel, instances.len());
-    let gpus: &[rocm_dash_core::metrics::GpuMetrics] =
-        state.latest.as_ref().map_or(&[], |s| s.gpus.as_slice());
 
     let inner = panel::bento(
         f,
@@ -79,6 +47,62 @@ pub fn draw_table(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if inner.height == 0 {
         return;
     }
+
+    // Show HELD_LEGEND only when at least one *displayed* row would actually
+    // render a held marker. `Table` (no scroll state) draws rows from the
+    // start of `instances` until the area runs out of height, one row per
+    // instance after the header — so anything at or past `visible_rows`
+    // never reaches the screen and must not be allowed to conjure a legend.
+    // `inner.height - 1` (header only, legend not yet subtracted) is used as
+    // an upper bound. This can overcount by exactly the one row the legend
+    // itself claims: if the *only* held row sits at that last scanned index,
+    // showing the legend consumes a row and pushes that exact row off-screen,
+    // so the legend ends up explaining a marker that is no longer visible
+    // (see `table_held_legend_shown_even_when_boundary_row_scrolls_off`).
+    // That is intentional and the safe direction: the alternative (scanning
+    // a tighter bound that already accounts for the legend's own row) can
+    // never overcount, but can then *undercount* instead — a genuinely
+    // visible marker with no legend at all, which is the failure mode this
+    // mechanism exists to prevent. Overcounting by one boundary row is the
+    // accepted cost of never doing that.
+    // The finite checks mirror `gen_tps_cell`/`tokens_per_watt_cell`, which
+    // never print a marker for `None`/non-finite values regardless of
+    // freshness metadata. Both cells key off the same `gen_tps_observation`
+    // (tok/W derives from the same per-tick `gen_tps` sample), but each
+    // gates independently on its *own* value's finiteness — an instance can
+    // have non-finite/missing `gen_tps` (no marker on TOK/S) while
+    // `tokens_per_watt` is still finite and held (marker on TOK/W), so the
+    // row needs the legend even though the `gen_tps` half of this check
+    // alone would say no.
+    let visible_rows = inner.height.saturating_sub(1) as usize;
+    let any_held = instances.iter().take(visible_rows).any(|inst| {
+        let held = inst
+            .gen_tps_observation
+            .as_ref()
+            .is_some_and(|m| m.freshness == ObservationFreshness::Held);
+        let is_held = |m: &Option<ObservationMetadata>| {
+            m.as_ref()
+                .is_some_and(|m| m.freshness == ObservationFreshness::Held)
+        };
+        (held
+            && (inst.gen_tps.is_some_and(f64::is_finite)
+                || inst.tokens_per_watt.is_some_and(f64::is_finite)))
+            || (is_held(&inst.ttft_observation) && inst.ttft_ms.is_some_and(f64::is_finite))
+            || (is_held(&inst.tpot_observation) && inst.tpot_ms.is_some_and(f64::is_finite))
+    });
+    let any_last_req = instances
+        .iter()
+        .take(visible_rows)
+        .any(|inst| inst.gen_tps_last_request && inst.gen_tps.is_some_and(f64::is_finite));
+    let (table_area, legend_area) = if any_held || any_last_req {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(1)])
+            .split(inner);
+        (split[0], Some(split[1]))
+    } else {
+        (inner, None)
+    };
 
     let header = Row::new([
         "MODEL", "TOK/S", "TOK/W", "TTFT", "TPOT", "POWER", "QUEUE", "KV%",
@@ -93,19 +117,17 @@ pub fn draw_table(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let rows = instances.iter().enumerate().map(|(i, inst)| {
         let model = trunc(&inst.model_name, 22);
         let tps = format::gen_tps_cell(inst.gen_tps, inst.gen_tps_observation.as_ref());
-        let tpw = inst
-            .tokens_per_watt
-            .filter(|v| v.is_finite())
-            .map_or_else(|| dash.to_string(), |v| format!("{v:.2}"));
-        let ttft = inst
-            .ttft_ms
-            .filter(|v| v.is_finite())
-            .map_or_else(|| dash.to_string(), |v| format!("{v:.0}ms"));
-        let tpot = inst
-            .tpot_ms
-            .filter(|v| v.is_finite())
-            .map_or_else(|| dash.to_string(), |v| format!("{v:.0}ms"));
-        let power = rocm_dash_core::efficiency::instance_power_w(&inst.gpu_ids, gpus)
+        // A last-request rate has no efficiency to show: the figure beside it
+        // is idle board power over a finished request, not a current rate.
+        let tpw = format::tokens_per_watt_cell(
+            inst.live_tokens_per_watt(),
+            inst.gen_tps_observation.as_ref(),
+        );
+        let ttft = format::latency_cell(inst.ttft_ms, inst.ttft_observation.as_ref());
+        let tpot = format::latency_cell(inst.tpot_ms, inst.tpot_observation.as_ref());
+        let power = inst
+            .power_w
+            .filter(|w| w.is_finite())
             .map_or_else(|| dash.to_string(), |w| format!("{w:.0}W"));
         let queue = match (inst.running_reqs, inst.waiting_reqs) {
             (None, None) => dash.to_string(),
@@ -141,647 +163,105 @@ pub fn draw_table(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let widths = [
         Constraint::Min(12),
         Constraint::Length(7),
-        Constraint::Length(7),
-        Constraint::Length(7),
-        Constraint::Length(7),
+        // Wide enough for "{v:.2} tok/W*" (tokens_per_watt_cell's longest
+        // rendering) so the held marker never gets clipped mid-unit.
+        Constraint::Length(12),
+        // Wide enough for a held 5-digit latency ("10000ms*") so the marker is
+        // never the part that gets clipped.
+        Constraint::Length(8),
+        Constraint::Length(8),
         Constraint::Length(7),
         Constraint::Length(7),
         Constraint::Length(5),
     ];
     let table = Table::new(rows, widths).header(header).column_spacing(1);
-    f.render_widget(table, inner);
-}
-
-/// How tall to make the heatmap block.
-/// Each row of the table = one instance; +2 for borders + 1 for footer hint.
-fn compute_heatmap_height(n_instances: usize, total_height: u16) -> u16 {
-    // Cap at total/2 so the card grid still gets meaningful space.
-    let max = (total_height / 2).max(5);
-    (n_instances as u16 + 3).min(max).max(5)
-}
-
-fn draw_card_grid(f: &mut Frame, area: Rect, instances: &[&Instance], sel: usize, theme: &Theme) {
-    let cols = pick_cols(area.width);
-    let rows = instances.len().div_ceil(cols);
-    if rows == 0 {
-        return;
-    }
-    let row_constraints: Vec<Constraint> = (0..rows)
-        .map(|_| Constraint::Ratio(1, rows as u32))
-        .collect();
-    let row_slots = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(row_constraints)
-        .split(area);
-
-    for (row_idx, row_slot) in row_slots.iter().enumerate() {
-        let col_constraints: Vec<Constraint> = (0..cols)
-            .map(|_| Constraint::Ratio(1, cols as u32))
-            .collect();
-        let col_slots = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(col_constraints)
-            .split(*row_slot);
-        for (col_idx, cell) in col_slots.iter().enumerate() {
-            let idx = row_idx * cols + col_idx;
-            if let Some(inst) = instances.get(idx) {
-                draw_card(f, *cell, inst, theme, idx == sel);
-            }
-        }
-    }
-}
-
-fn draw_kv_heatmap(
-    f: &mut Frame,
-    area: Rect,
-    state: &AppState,
-    instances: &[&Instance],
-    theme: &Theme,
-) {
-    use crate::ui::heatmap::Heatmap;
-
-    let title = format!(
-        "kv-cache % · {} instances · last {} ticks",
-        instances.len(),
-        state.history.len(),
-    );
-    let inner = panel::bento(f, area, Some(&title), BoxRole::Secondary, false, theme);
-    if inner.height == 0 {
-        return;
-    }
-
-    let rows = build_kv_heatmap_rows(&state.history, instances);
-    if rows.is_empty() {
+    f.render_widget(table, table_area);
+    if let Some(legend_area) = legend_area {
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "no kv-cache samples yet — start a vLLM container and wait a tick",
+                match (any_held, any_last_req) {
+                    (true, true) => {
+                        format!("{}  ·  {}", format::HELD_LEGEND, format::LAST_REQ_LEGEND)
+                    }
+                    (true, false) => format::HELD_LEGEND.to_owned(),
+                    _ => format::LAST_REQ_LEGEND.to_owned(),
+                },
                 Style::default().fg(theme.muted),
             ))),
-            inner,
+            legend_area,
         );
-        return;
-    }
-
-    let heat = Heatmap::new(&rows)
-        .stops(theme.ok, theme.warn, theme.err)
-        .track_bg(theme.surface_2)
-        .label_style(Style::default().fg(theme.muted))
-        .label_width(label_width_for(instances));
-    f.render_widget(heat, inner);
-}
-
-/// Width budget for instance labels in the heatmap, capped so the data
-/// region stays usable on narrow terminals.
-fn label_width_for(instances: &[&Instance]) -> u16 {
-    instances
-        .iter()
-        .map(|i| i.container_name.chars().count() as u16)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-        .clamp(8, 20)
-}
-
-/// Build one heatmap row per instance: kv-cache % over each snapshot in
-/// history. Instances missing from a given snapshot contribute 0 at that
-/// column (renders as `track_bg` because of the zero-value guard).
-/// Pure — exposed for tests.
-pub(crate) fn build_kv_heatmap_rows(
-    history: &std::collections::VecDeque<rocm_dash_core::metrics::Snapshot>,
-    instances: &[&Instance],
-) -> Vec<crate::ui::heatmap::HeatmapRow> {
-    use crate::ui::heatmap::HeatmapRow;
-
-    let mut out = Vec::with_capacity(instances.len());
-    for inst in instances {
-        let id = &inst.container_id;
-        let label = inst.container_name.clone();
-        let data: Vec<f64> = history
-            .iter()
-            .map(|snap| {
-                snap.instances
-                    .iter()
-                    .find(|i| &i.container_id == id)
-                    .and_then(|i| i.kv_cache_usage_pct.map(f64::from))
-                    .unwrap_or(0.0)
-            })
-            .collect();
-        out.push(HeatmapRow::new(label, data, 100.0));
-    }
-    out
-}
-
-const fn pick_cols(width: u16) -> usize {
-    if width >= 160 {
-        3
-    } else if width >= 100 {
-        2
-    } else {
-        1
     }
 }
 
-/// Sort instances deterministically by container_name so that an index from
-/// AppState always maps to the same card in the grid.
-fn sorted_instances(instances: &std::collections::HashMap<String, Instance>) -> Vec<&Instance> {
+/// Sort instances deterministically by container_name, then container_id, so
+/// that an index from AppState always maps to the same row in the table. The id
+/// matters: every external Lemonade model shares the name `lemonade`.
+pub(in crate::ui) fn sorted_instances(
+    instances: &std::collections::HashMap<String, Instance>,
+) -> Vec<&Instance> {
     let mut v: Vec<&Instance> = instances.values().collect();
-    v.sort_by(|a, b| a.container_name.cmp(&b.container_name));
+    v.sort_by(|a, b| {
+        (&a.container_name, &a.container_id).cmp(&(&b.container_name, &b.container_id))
+    });
     v
 }
 
 /// Clamp a selection index into `[0, len)`. Returns 0 for an empty list.
-fn clamp_sel(sel: usize, len: usize) -> usize {
+pub(in crate::ui) fn clamp_sel(sel: usize, len: usize) -> usize {
     if len == 0 { 0 } else { sel.min(len - 1) }
 }
 
-const fn status_meta(
+pub(in crate::ui) const fn status_meta(
     status: InstanceStatus,
     theme: &Theme,
 ) -> (ratatui::style::Color, &'static str) {
     // The text label (incl. the DOWNLOADING/LOADING/WARMUP startup phases) is
-    // owned by `InstanceStatus::label`; only the color is chosen here.
-    let color = match status {
-        InstanceStatus::Ready | InstanceStatus::Running => theme.ok,
-        InstanceStatus::Starting { .. } => theme.warn,
-        InstanceStatus::Stopped | InstanceStatus::Error => theme.err,
-        InstanceStatus::Unknown => theme.muted,
-    };
-    (color, status.label())
-}
-
-/// Map an instance status to a bento box role so unselected cards take a
-/// health-driven border color.
-const fn status_role(status: InstanceStatus) -> BoxRole {
-    match status {
-        InstanceStatus::Running | InstanceStatus::Ready => BoxRole::Success,
-        InstanceStatus::Starting { .. } => BoxRole::Warning,
-        InstanceStatus::Stopped | InstanceStatus::Error => BoxRole::Danger,
-        InstanceStatus::Unknown => BoxRole::Muted,
-    }
+    // owned by `InstanceStatus::label`; the color by the shared
+    // `Theme::instance_status_color`, so every screen agrees on it.
+    (theme.instance_status_color(status), status.label())
 }
 
 fn draw_empty(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let body = match &state.conn {
-        ConnState::Connected { .. } => {
-            "no instances · start daemon with --enable-docker on a host with vLLM containers"
+    let body = if state.conn.is_in_process() {
+        "no managed services running · serve one from 3 Serving · vLLM containers aren't available here"
+    } else {
+        match &state.conn {
+            ConnState::Connected { .. } => {
+                "no serving models discovered · open Serving to launch a managed model or check an external endpoint"
+            }
+            _ => "waiting for daemon…",
         }
-        _ => "waiting for daemon…",
     };
     let inner = panel::bento(f, area, Some("Instances"), BoxRole::Neutral, false, theme);
+    // Wrapped, not one clipped line. An unwrapped `Paragraph` truncates at the
+    // panel's right edge rather than wrapping, and the longer branches here
+    // outrun the columns an 80-column terminal leaves usable inside this
+    // border: the in-process one (94 chars) stopped dead at
+    // "· vLLM containers ar", and the `Connected` one (99) runs well past the
+    // same cliff, losing the half that names the external-endpoint path. The
+    // narrower the pane, the more of the remedy goes too.
+    // `Wrap { trim: false }` is what every other prose paragraph in this UI
+    // uses (`ui/tabs/pane.rs`, `ui/tabs/hardware.rs`, `ui/help_modal.rs`,
+    // `ui/warnings_modal.rs`, `ui/approval.rs`), so the empty state now
+    // behaves like the rest of them; shortening the string instead would have
+    // had to drop either the remedy or the vLLM explanation, and would only
+    // move the width at which the clipping returns.
     let p = Paragraph::new(Line::from(Span::styled(
         body,
         Style::default().fg(theme.muted),
-    )));
+    )))
+    .wrap(Wrap { trim: false });
     f.render_widget(p, inner);
 }
 
-fn draw_card(f: &mut Frame, area: Rect, inst: &Instance, theme: &Theme, selected: bool) {
-    let (_, status_text) = status_meta(inst.status, theme);
-    let name = trunc(&inst.container_name, 24);
-    let title = format!("{name} · {status_text}");
-
-    // Selected card reads as the primary/actionable surface; others take a
-    // status-driven role so the grid varies by health.
-    let role = if selected {
-        BoxRole::Primary
-    } else {
-        status_role(inst.status)
-    };
-
-    let inner = panel::bento(f, area, Some(&title), role, false, theme);
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-
-    let inner_w = inner.width as usize;
-
-    // Too short -> compact one-liner. Highlight still flows through the border.
-    if inner.height < 5 {
-        let line = compact_line(inst, theme, inner_w);
-        f.render_widget(Paragraph::new(line), inner);
-        return;
-    }
-
-    let port_str = inst.port.map_or_else(|| "-".into(), |p| p.to_string());
-    let gpus_str = if inst.gpu_ids.is_empty() {
-        "-".to_string()
-    } else if inst.gpu_ids.len() == 1 {
-        inst.gpu_ids[0].clone()
-    } else {
-        inst.gpu_ids.join(",")
-    };
-
-    let kv = format::pct_opt(inst.kv_cache_usage_pct);
-    let run = format::reqs_opt(inst.running_reqs);
-    let wait = format::reqs_opt(inst.waiting_reqs);
-
-    let mut lines: Vec<Line> = Vec::with_capacity(8);
-
-    // 1. model
-    lines.push(Line::from(vec![
-        Span::styled("model ", Style::default().fg(theme.muted)),
-        Span::styled(
-            trunc(&inst.model_name, inner_w.saturating_sub(6).max(1)),
-            Style::default().fg(theme.fg),
-        ),
-    ]));
-
-    // 2. port · tp · gpus
-    lines.push(Line::from(vec![
-        Span::styled(format!("port {port_str}"), Style::default().fg(theme.fg)),
-        Span::styled(" · ", Style::default().fg(theme.muted)),
-        Span::styled(
-            format!("tp {}", inst.tensor_parallel_size),
-            Style::default().fg(theme.fg),
-        ),
-        Span::styled(" · ", Style::default().fg(theme.muted)),
-        Span::styled(
-            format!("gpus {}", trunc(&gpus_str, 20)),
-            Style::default().fg(theme.accent),
-        ),
-    ]));
-
-    // 3. kv_cache / run / wait
-    lines.push(Line::from(vec![
-        Span::styled("kv_cache ", Style::default().fg(theme.muted)),
-        Span::styled(kv, Style::default().fg(theme.fg)),
-        Span::styled(" · run ", Style::default().fg(theme.muted)),
-        Span::styled(run, Style::default().fg(theme.fg)),
-        Span::styled(" · wait ", Style::default().fg(theme.muted)),
-        Span::styled(wait, Style::default().fg(theme.fg)),
-    ]));
-
-    // 4. efficiency: tok/W · gen throughput
-    lines.push(Line::from(vec![
-        Span::styled("tok/W ", Style::default().fg(theme.muted)),
-        Span::styled(
-            format::tokens_per_watt(inst.tokens_per_watt),
-            Style::default().fg(theme.accent),
-        ),
-        Span::styled(" · gen ", Style::default().fg(theme.muted)),
-        Span::styled(
-            format::gen_tps_compact(inst.gen_tps, inst.gen_tps_observation.as_ref()),
-            Style::default().fg(theme.fg),
-        ),
-    ]));
-
-    // 5. vram (only if total > 0)
-    if inst.vram_total_mb > 0 {
-        lines.push(Line::from(vec![
-            Span::styled("vram ", Style::default().fg(theme.muted)),
-            Span::styled(
-                format::mib_pair(inst.vram_used_mb, inst.vram_total_mb),
-                Style::default().fg(theme.fg),
-            ),
-        ]));
-    }
-
-    // 5. args
-    let args_joined = inst
-        .launch_args
-        .iter()
-        .take(4)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let args_display = if args_joined.is_empty() {
-        "(none)".to_string()
-    } else {
-        trunc(&args_joined, inner_w.saturating_sub(6).max(1))
-    };
-    lines.push(Line::from(vec![
-        Span::styled("args: ", Style::default().fg(theme.muted)),
-        Span::styled(args_display, Style::default().fg(theme.muted)),
-    ]));
-
-    // 6. env count
-    lines.push(Line::from(vec![
-        Span::styled("env: ", Style::default().fg(theme.muted)),
-        Span::styled(
-            format!("{} vars", inst.env_vars.len()),
-            Style::default().fg(theme.muted),
-        ),
-    ]));
-
-    // 7. log file (optional)
-    if let Some(log) = inst.log_file.as_deref() {
-        lines.push(Line::from(vec![
-            Span::styled("log: ", Style::default().fg(theme.muted)),
-            Span::styled(
-                trunc(log, inner_w.saturating_sub(5).max(1)),
-                Style::default().fg(theme.muted),
-            ),
-        ]));
-    }
-
-    f.render_widget(Paragraph::new(lines), inner);
-}
-
-fn compact_line<'a>(inst: &'a Instance, theme: &Theme, max_w: usize) -> Line<'a> {
-    let (status_color, _) = status_meta(inst.status, theme);
-    let port = inst.port.map_or_else(|| "-".into(), |p| p.to_string());
-    let gpus = if inst.gpu_ids.is_empty() {
-        "-".to_string()
-    } else {
-        inst.gpu_ids.join(",")
-    };
-    let raw = format!(
-        "{} · {} · :{} · tp{} · gpus {}",
-        inst.container_name, inst.model_name, port, inst.tensor_parallel_size, gpus
-    );
-    Line::from(Span::styled(
-        trunc(&raw, max_w),
-        Style::default().fg(status_color),
-    ))
-}
-
-/// Detail modal: summary + launch_args + env_vars + log footer.
-///
-/// Resolve a click at `(x, y)` inside the Instances Observe sub-panel body. Returns a
-/// `KeyAction` to dispatch, or `None` when the click misses everything
-/// actionable.
-///
-/// Re-runs the same Layout split as `draw` so card rects line up exactly with
-/// what the user sees. Clicking the already-selected card opens the detail
-/// modal (acts as a double-click affordance); clicking any other card moves
-/// the selection cursor by the delta to that card.
-pub fn hit_test(area: Rect, x: u16, y: u16, state: &AppState) -> Option<KeyAction> {
-    if state.instances.is_empty() {
-        return None;
-    }
-    if x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height {
-        return None;
-    }
-
-    let instances = sorted_instances(&state.instances);
-    let cols = pick_cols(area.width);
-    let rows = instances.len().div_ceil(cols);
-    if rows == 0 || cols == 0 {
-        return None;
-    }
-
-    let sel = clamp_sel(state.instance_sel, instances.len());
-
-    let row_constraints: Vec<Constraint> = (0..rows)
-        .map(|_| Constraint::Ratio(1, rows as u32))
-        .collect();
-    let row_slots = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(row_constraints)
-        .split(area);
-
-    for (row_idx, row_slot) in row_slots.iter().enumerate() {
-        let col_constraints: Vec<Constraint> = (0..cols)
-            .map(|_| Constraint::Ratio(1, cols as u32))
-            .collect();
-        let col_slots = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(col_constraints)
-            .split(*row_slot);
-        for (col_idx, cell) in col_slots.iter().enumerate() {
-            let idx = row_idx * cols + col_idx;
-            if idx >= instances.len() {
-                continue;
-            }
-            if point_in_rect(*cell, x, y) {
-                if idx == sel {
-                    return Some(KeyAction::OpenDetail);
-                }
-                let delta = idx.cast_signed() - sel.cast_signed();
-                return Some(KeyAction::Move(delta));
-            }
-        }
-    }
-    None
-}
-
-/// Pure point-in-rect check using half-open coordinates (right/bottom edges
-/// are exclusive), matching ratatui's own rect semantics.
-const fn point_in_rect(r: Rect, x: u16, y: u16) -> bool {
-    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
-}
-
-pub fn draw_detail(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let popup = centered_rect(85, 85, 120, 36, area);
-
-    if state.instances.is_empty() {
-        let inner = draw_popup_frame(f, popup, " Instance · (no selection) ", theme);
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no instances to show",
-            Style::default().fg(theme.muted),
-        )));
-        f.render_widget(p, inner);
-        return;
-    }
-
-    let instances = sorted_instances(&state.instances);
-    let sel = clamp_sel(state.instance_sel, instances.len());
-    let Some(inst) = instances.get(sel) else {
-        let inner = draw_popup_frame(f, popup, " Instance · (no selection) ", theme);
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no selection",
-            Style::default().fg(theme.muted),
-        )));
-        f.render_widget(p, inner);
-        return;
-    };
-
-    let title = format!(" Instance · {} ", inst.container_name);
-    let inner = draw_popup_frame(f, popup, &title, theme);
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-
-    // Vertical: summary (4 lines: status/id/port/tp · model/gpus/tpw/gen · partition/quant/vram · freshness)
-    // | body (min) | footer (1)
-    let snap_ts = state.latest.as_ref().map(|s| s.timestamp);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(4),
-            Constraint::Min(0),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    render_summary(f, chunks[0], inst, snap_ts, theme);
-    render_body(f, chunks[1], inst, theme);
-    render_footer(f, chunks[2], inst, theme);
-}
-
-fn render_summary(
-    f: &mut Frame,
-    area: Rect,
-    inst: &Instance,
-    snap_ts: Option<DateTime<Utc>>,
-    theme: &Theme,
-) {
-    let (status_color, status_text) = status_meta(inst.status, theme);
-    let muted = Style::default().fg(theme.muted);
-    let fg = Style::default().fg(theme.fg);
-
-    let id_w = (area.width as usize).saturating_sub(16).max(8);
-    let container_id = trunc(&inst.container_id, id_w);
-    let partition = inst.partition_info.as_deref().unwrap_or("-");
-    let quant = inst.quantization.as_deref().unwrap_or("-");
-    let port = inst.port.map_or_else(|| "-".into(), |p| p.to_string());
-    let gpus = if inst.gpu_ids.is_empty() {
-        "-".to_string()
-    } else {
-        inst.gpu_ids.join(",")
-    };
-
-    // Freshness label: age = snapshot_ts − observed_at (never wall-clock).
-    let freshness_str =
-        format::gen_tps_detail_freshness(inst.gen_tps_observation.as_ref(), snap_ts);
-    let observed_str = inst.gen_tps_observation.as_ref().map_or_else(
-        || "-".to_string(),
-        |m| m.observed_at.format("%H:%M:%S UTC").to_string(),
-    );
-
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!(" {status_text} "),
-                Style::default()
-                    .fg(theme.bg)
-                    .bg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled("id: ", muted),
-            Span::styled(container_id, fg),
-            Span::raw("  "),
-            Span::styled("port: ", muted),
-            Span::styled(port, fg),
-            Span::raw("  "),
-            Span::styled("tp: ", muted),
-            Span::styled(inst.tensor_parallel_size.to_string(), fg),
-        ]),
-        Line::from(vec![
-            Span::styled("model: ", muted),
-            Span::styled(inst.model_name.clone(), fg),
-            Span::raw("  "),
-            Span::styled("gpus: ", muted),
-            Span::styled(gpus, Style::default().fg(theme.accent)),
-            Span::raw("  "),
-            Span::styled("tok/W: ", muted),
-            Span::styled(
-                format::tokens_per_watt(inst.tokens_per_watt),
-                Style::default().fg(theme.accent),
-            ),
-            Span::raw("  "),
-            Span::styled("gen: ", muted),
-            Span::styled(
-                format::gen_tps_compact(inst.gen_tps, inst.gen_tps_observation.as_ref()),
-                fg,
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("partition: ", muted),
-            Span::styled(partition.to_string(), fg),
-            Span::raw("  "),
-            Span::styled("quantization: ", muted),
-            Span::styled(quant.to_string(), fg),
-            Span::raw("  "),
-            Span::styled("vram: ", muted),
-            Span::styled(format::mib_pair(inst.vram_used_mb, inst.vram_total_mb), fg),
-        ]),
-        // 4th line: gen_tps freshness and deterministic age (snapshot-time, never wall-clock).
-        Line::from(vec![
-            Span::styled("gen freshness: ", muted),
-            Span::styled(freshness_str, fg),
-            Span::raw("  "),
-            Span::styled("observed: ", muted),
-            Span::styled(observed_str, Style::default().fg(theme.muted)),
-        ]),
-    ];
-
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-    f.render_widget(p, area);
-}
-
-fn render_body(f: &mut Frame, area: Rect, inst: &Instance, theme: &Theme) {
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
-        .split(area);
-
-    // launch_args (left)
-    let args_inner = panel::bento(
-        f,
-        chunks[0],
-        Some("launch_args"),
-        BoxRole::Secondary,
-        false,
-        theme,
-    );
-
-    let args_lines: Vec<Line> = if inst.launch_args.is_empty() {
-        vec![Line::from(Span::styled(
-            "(none)",
-            Style::default().fg(theme.muted),
-        ))]
-    } else {
-        inst.launch_args
-            .iter()
-            .map(|a| Line::from(Span::styled(a.clone(), Style::default().fg(theme.fg))))
-            .collect()
-    };
-    f.render_widget(
-        Paragraph::new(args_lines).wrap(Wrap { trim: false }),
-        args_inner,
-    );
-
-    // env_vars (right). BTreeMap iterates sorted by key.
-    let env_inner = panel::bento(
-        f,
-        chunks[1],
-        Some("env_vars"),
-        BoxRole::Primary,
-        false,
-        theme,
-    );
-
-    let env_lines: Vec<Line> = if inst.env_vars.is_empty() {
-        vec![Line::from(Span::styled(
-            "(none)",
-            Style::default().fg(theme.muted),
-        ))]
-    } else {
-        inst.env_vars
-            .iter()
-            .map(|(k, v)| {
-                Line::from(vec![
-                    Span::styled(k.clone(), Style::default().fg(theme.accent)),
-                    Span::styled("=", Style::default().fg(theme.muted)),
-                    Span::styled(v.clone(), Style::default().fg(theme.fg)),
-                ])
-            })
-            .collect()
-    };
-    f.render_widget(
-        Paragraph::new(env_lines).wrap(Wrap { trim: false }),
-        env_inner,
-    );
-}
-
-fn render_footer(f: &mut Frame, area: Rect, inst: &Instance, theme: &Theme) {
-    let log = inst.log_file.as_deref().unwrap_or("-");
-    let p = Paragraph::new(Line::from(vec![
-        Span::styled("log: ", Style::default().fg(theme.muted)),
-        Span::styled(log.to_string(), Style::default().fg(theme.muted)),
-    ]));
-    f.render_widget(p, area);
-}
-
 #[cfg(test)]
-mod tests {
+pub(in crate::ui) mod tests {
     use super::*;
     use std::collections::{BTreeMap, HashMap};
 
-    fn mk_inst(name: &str) -> Instance {
+    pub(in crate::ui) fn mk_inst(name: &str) -> Instance {
         Instance {
+            managed: false,
             container_id: format!("id-{name}"),
             container_name: name.to_string(),
             status: InstanceStatus::Running,
@@ -798,9 +278,13 @@ mod tests {
             waiting_reqs: None,
             gen_tps: None,
             gen_tps_observation: None,
+            gen_tps_last_request: false,
             tokens_per_watt: None,
+            power_w: None,
             ttft_ms: None,
+            ttft_observation: None,
             tpot_ms: None,
+            tpot_observation: None,
             launch_args: vec![],
             env_vars: BTreeMap::new(),
             log_file: None,
@@ -817,13 +301,73 @@ mod tests {
     }
 
     #[test]
-    fn pick_cols_scales_with_width() {
-        assert_eq!(pick_cols(60), 1);
-        assert_eq!(pick_cols(99), 1);
-        assert_eq!(pick_cols(100), 2);
-        assert_eq!(pick_cols(159), 2);
-        assert_eq!(pick_cols(160), 3);
-        assert_eq!(pick_cols(300), 3);
+    fn draw_empty_names_the_platform_reason_for_the_in_process_collector() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // The Windows in-process collector (see `ConnState::is_in_process`)
+        // has no daemon: its instances come only from the managed-service
+        // registry, so an empty list means nothing is served — distinct from
+        // "a real daemon is connected but nothing is running" or "still
+        // connecting".
+        let mut state = mk_state(HashMap::new(), 0);
+        state.conn = ConnState::Connected {
+            host: "localhost".into(),
+            version: ConnState::in_process_version("0.0.0"),
+        };
+        // 80 columns — a realistic terminal, the same width
+        // `ui/tabs/mod.rs`'s panel test uses — NOT a width picked to make the
+        // assertion pass. The message is 94 chars and the panel's border and
+        // padding narrow that further, so at 80 columns it survives only
+        // because `draw_empty` wraps: unwrapped, the render stops dead at
+        // "· vLLM containers ar" and the user is never told why the vLLM
+        // containers they are looking for cannot appear here.
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let grid = buffer_text(&term);
+        // Asserted whole, tab digit included. `ActiveTab::from_digit` maps '3'
+        // to Serving today; a tab reorder that left this line behind would send
+        // the user to the wrong tab, and nothing else here would catch it.
+        // Read back through `flatten_wrapped_prose` because the message now
+        // occupies more than one row: asserting only the first row's worth
+        // would be the same mistake as widening the backend.
+        let flat = flatten_wrapped_prose(&grid);
+        assert!(
+            flat.contains(
+                "no managed services running · serve one from 3 Serving · vLLM containers aren't available here"
+            ),
+            "should say nothing is served AND where to serve one from instead, not claim a daemon could be started; got:\n{grid}"
+        );
+        assert!(
+            !grid.contains("start daemon"),
+            "must not suggest starting a daemon that doesn't exist on this platform; got:\n{grid}"
+        );
+    }
+
+    /// Read a rendered panel back as the one sentence the user reads.
+    ///
+    /// A wrapped `Paragraph` lays its prose across several buffer rows, each
+    /// padded to the terminal's width and fenced by the panel's box-drawing
+    /// border. Treating every border glyph and every run of blanks as a single
+    /// space rejoins the rows at exactly the single spaces the source string
+    /// had, so a wrapped message can still be asserted verbatim — and a
+    /// *clipped* one still cannot, because the clipped characters are simply
+    /// not in the buffer to rejoin. Only U+2500–U+257F (box drawing) is
+    /// blanked, so the message's own `·` (U+00B7) survives.
+    fn flatten_wrapped_prose(grid: &str) -> String {
+        grid.chars()
+            .map(|c| {
+                if matches!(u32::from(c), 0x2500..=0x257F) {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     #[test]
@@ -871,6 +415,28 @@ mod tests {
         );
     }
 
+    /// Every external Lemonade model on an endpoint shares the container name
+    /// `lemonade`, so the name alone leaves their order to the map's hash order,
+    /// and the selection index would land on a different model from one frame
+    /// to the next. The id breaks the tie.
+    #[test]
+    fn sorted_instances_breaks_a_name_tie_by_id() {
+        for _ in 0..32 {
+            // A fresh map each pass: each one gets its own hash seed.
+            let mut m = HashMap::new();
+            for id in ["lemonade-m-c", "lemonade-m-a", "lemonade-m-b"] {
+                let mut inst = mk_inst("lemonade");
+                inst.container_id = id.into();
+                m.insert(inst.container_id.clone(), inst);
+            }
+            let ids: Vec<&str> = sorted_instances(&m)
+                .iter()
+                .map(|i| i.container_id.as_str())
+                .collect();
+            assert_eq!(ids, ["lemonade-m-a", "lemonade-m-b", "lemonade-m-c"]);
+        }
+    }
+
     #[test]
     fn selected_instance_lookup_by_sorted_index() {
         // HashMap insertion order is irrelevant — sorted_instances orders by name.
@@ -884,27 +450,23 @@ mod tests {
         assert_eq!(v[sel].container_name, "zeta");
     }
 
-    #[test]
-    fn point_in_rect_uses_half_open_semantics() {
-        let r = Rect::new(10, 5, 4, 3);
-        assert!(point_in_rect(r, 10, 5));
-        assert!(point_in_rect(r, 13, 7));
-        // Right and bottom edges are exclusive.
-        assert!(!point_in_rect(r, 14, 5));
-        assert!(!point_in_rect(r, 10, 8));
-        // Outside.
-        assert!(!point_in_rect(r, 9, 5));
-        assert!(!point_in_rect(r, 10, 4));
-    }
-
-    fn mk_state(instances: HashMap<String, Instance>, sel: usize) -> AppState {
+    pub(in crate::ui) fn mk_state(instances: HashMap<String, Instance>, sel: usize) -> AppState {
         AppState {
+            quit_confirm_scroll: 0,
+            quit_confirm_max_scroll: std::cell::Cell::new(0),
+            services_past_attempts: 0,
+            unavailable_engines: Vec::new(),
+            managed_registry_probe: None,
+            launcher_hosted: false,
+            lemonade_managed_installed: None,
             connect: "test".into(),
             conn: ConnState::Initial,
             latest: None,
             history: std::collections::VecDeque::new(),
             bench_rows: std::collections::VecDeque::new(),
             instances,
+            has_received_snapshot: false,
+            has_received_gpu_snapshot: false,
             active_tab: crate::app::ActiveTab::Observe,
             modal: crate::app::Modal::None,
             menu_sel: 0,
@@ -920,9 +482,13 @@ mod tests {
             theme_name: "default-dark".into(),
             theme: Theme::default_dark(),
             theme_picker_sel: 0,
-            bench_detail_scroll: 0,
+            instance_detail_scroll: 0,
+            instance_detail_max_scroll: 0,
             console_scroll: 0,
             console_hscroll: 0,
+            console_max_scroll: 0,
+            console_follow: true,
+            console_job: None,
             tick_count: 0,
             dock_logs_scroll: 0,
             last_dock_area: None,
@@ -938,6 +504,9 @@ mod tests {
             chat_max_scroll: 0,
             chat_follow: true,
             chat_llm: None,
+            chat_active_model: None,
+            chat_model_is_placeholder: false,
+            chat_endpoint_managed: false,
             chat_consent: crate::app::ChatConsent::Unavailable,
             chat_detect_offer: None,
             chat_detecting: false,
@@ -948,6 +517,7 @@ mod tests {
             simulated: false,
             last_body_area: None,
             last_tab_bar_area: None,
+            last_header_badge: None,
             last_footer_chips: Vec::new(),
             jobs: rocm_dash_core::state::State::default(),
             services: None,
@@ -972,175 +542,20 @@ mod tests {
             slash_tool: None,
             plan_request: None,
             approval: None,
+            quit_confirm: None,
             active_provider: crate::app::ChatProvider::default(),
             provider_switch: None,
+            update_status: crate::app::UpdateStatus::Unknown,
+            update_status_pending: false,
+            update_check_due_at: std::time::Instant::now(),
         }
-    }
-
-    fn mk_state_with(names: &[&str], sel: usize) -> AppState {
-        mk_state(map_with(names), sel)
-    }
-
-    #[test]
-    fn hit_test_returns_none_when_empty() {
-        let s = mk_state(HashMap::new(), 0);
-        let area = Rect::new(0, 0, 80, 20);
-        assert_eq!(hit_test(area, 5, 5, &s), None);
-    }
-
-    #[test]
-    fn hit_test_returns_none_when_outside_area() {
-        let s = mk_state_with(&["a", "b"], 0);
-        let area = Rect::new(10, 5, 80, 20);
-        // Above area.
-        assert_eq!(hit_test(area, 50, 4, &s), None);
-        // Left of area.
-        assert_eq!(hit_test(area, 9, 10, &s), None);
-        // Right edge exclusive.
-        assert_eq!(hit_test(area, 90, 10, &s), None);
-        // Bottom edge exclusive.
-        assert_eq!(hit_test(area, 50, 25, &s), None);
-    }
-
-    #[test]
-    fn hit_test_on_selected_card_opens_detail() {
-        // Narrow width forces 1 col; two cards stack vertically.
-        // sel = 0 → click the first (top) card.
-        let s = mk_state_with(&["alpha", "bravo"], 0);
-        let area = Rect::new(0, 0, 60, 20); // width 60 → cols=1, rows=2
-        let action = hit_test(area, 10, 2, &s);
-        assert_eq!(action, Some(KeyAction::OpenDetail));
-    }
-
-    #[test]
-    fn hit_test_on_other_card_returns_move_with_delta() {
-        // Two cards stacked vertically; sel=0 → clicking bottom card moves +1.
-        let s = mk_state_with(&["alpha", "bravo"], 0);
-        let area = Rect::new(0, 0, 60, 20); // cols=1, rows=2 → each row ~10 tall
-        let action = hit_test(area, 10, 15, &s);
-        assert_eq!(action, Some(KeyAction::Move(1)));
-    }
-
-    #[test]
-    fn hit_test_returns_negative_delta_when_clicking_earlier_card() {
-        // sel=1 (bravo) → clicking alpha at top yields delta -1.
-        let s = mk_state_with(&["alpha", "bravo"], 1);
-        let area = Rect::new(0, 0, 60, 20);
-        let action = hit_test(area, 10, 2, &s);
-        assert_eq!(action, Some(KeyAction::Move(-1)));
-    }
-
-    #[test]
-    fn hit_test_grid_layout_2_cols_picks_correct_card() {
-        // width 120 → cols=2; 4 instances → rows=2.
-        let s = mk_state_with(&["a", "b", "c", "d"], 0);
-        let area = Rect::new(0, 0, 120, 20);
-        // Top-right card is index 1 → delta +1 from sel=0.
-        let action = hit_test(area, 90, 2, &s);
-        assert_eq!(action, Some(KeyAction::Move(1)));
-        // Bottom-left card is index 2 → delta +2.
-        let action = hit_test(area, 10, 15, &s);
-        assert_eq!(action, Some(KeyAction::Move(2)));
-        // Bottom-right card is index 3 → delta +3.
-        let action = hit_test(area, 90, 15, &s);
-        assert_eq!(action, Some(KeyAction::Move(3)));
-    }
-
-    fn mk_inst_kv(id: &str, name: &str, kv: Option<f32>) -> Instance {
-        Instance {
-            container_id: id.into(),
-            container_name: name.into(),
-            kv_cache_usage_pct: kv,
-            ..Default::default()
-        }
-    }
-
-    fn mk_snap(insts: Vec<Instance>) -> rocm_dash_core::metrics::Snapshot {
-        rocm_dash_core::metrics::Snapshot {
-            instances: insts,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn heatmap_rows_track_kv_cache_per_snapshot() {
-        let i_a = mk_inst_kv("a", "alpha", Some(10.0));
-        let i_b = mk_inst_kv("b", "beta", Some(20.0));
-        let history: std::collections::VecDeque<_> = vec![
-            mk_snap(vec![
-                mk_inst_kv("a", "alpha", Some(5.0)),
-                mk_inst_kv("b", "beta", Some(15.0)),
-            ]),
-            mk_snap(vec![
-                mk_inst_kv("a", "alpha", Some(50.0)),
-                mk_inst_kv("b", "beta", Some(80.0)),
-            ]),
-        ]
-        .into_iter()
-        .collect();
-        let live = vec![&i_a, &i_b];
-        let rows = build_kv_heatmap_rows(&history, &live);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].label, "alpha");
-        assert_eq!(rows[0].data, vec![5.0, 50.0]);
-        assert_eq!(rows[1].label, "beta");
-        assert_eq!(rows[1].data, vec![15.0, 80.0]);
-        // Max is fixed at 100 — kv-cache is already a percentage.
-        assert_eq!(rows[0].max, 100.0);
-    }
-
-    #[test]
-    fn heatmap_row_missing_instance_in_snap_yields_zero() {
-        // Instance b only existed in the second snapshot.
-        let i_a = mk_inst_kv("a", "alpha", Some(0.0));
-        let i_b = mk_inst_kv("b", "beta", Some(0.0));
-        let history: std::collections::VecDeque<_> = vec![
-            mk_snap(vec![mk_inst_kv("a", "alpha", Some(10.0))]),
-            mk_snap(vec![
-                mk_inst_kv("a", "alpha", Some(20.0)),
-                mk_inst_kv("b", "beta", Some(30.0)),
-            ]),
-        ]
-        .into_iter()
-        .collect();
-        let live = vec![&i_a, &i_b];
-        let rows = build_kv_heatmap_rows(&history, &live);
-        assert_eq!(rows[0].data, vec![10.0, 20.0]);
-        // b is missing from snap[0] → 0.0 padding.
-        assert_eq!(rows[1].data, vec![0.0, 30.0]);
-    }
-
-    #[test]
-    fn heatmap_row_none_kv_cache_yields_zero() {
-        let i_a = mk_inst_kv("a", "alpha", None);
-        let history: std::collections::VecDeque<_> =
-            vec![mk_snap(vec![mk_inst_kv("a", "alpha", None)])]
-                .into_iter()
-                .collect();
-        let live = vec![&i_a];
-        let rows = build_kv_heatmap_rows(&history, &live);
-        assert_eq!(rows[0].data, vec![0.0]);
-    }
-
-    #[test]
-    fn label_width_caps_to_useful_range() {
-        let short_id = mk_inst_kv("a", "x", None);
-        let long_id = mk_inst_kv("b", "this-is-a-very-long-container-name", None);
-        assert_eq!(label_width_for(&[&short_id]), 8);
-        assert_eq!(label_width_for(&[&long_id]), 20);
-    }
-
-    #[test]
-    fn heatmap_height_caps_to_half_panel() {
-        assert_eq!(compute_heatmap_height(4, 30), 7); // 4+3
-        assert_eq!(compute_heatmap_height(20, 16), 8); // capped at half
-        assert_eq!(compute_heatmap_height(1, 30), 5); // floor at 5
     }
 
     /// Flatten a rendered TestBackend buffer into one newline-joined string so
     /// substring assertions can confirm what reached the screen.
-    fn buffer_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+    pub(in crate::ui) fn buffer_text(
+        term: &ratatui::Terminal<ratatui::backend::TestBackend>,
+    ) -> String {
         let buf = term.backend().buffer();
         let area = buf.area;
         let mut out = String::new();
@@ -1151,48 +566,6 @@ mod tests {
             out.push('\n');
         }
         out
-    }
-
-    #[test]
-    fn render_shows_quantization_and_vram_for_populated_instance() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-
-        // Populate the previously-dead fields: quantization + per-instance VRAM.
-        let mut inst = mk_inst("vllm");
-        inst.quantization = Some("fp8".into());
-        inst.vram_used_mb = 49152;
-        inst.vram_total_mb = 196_608; // mib_pair → "48.0 / 192.0 GiB"
-        let vram = format::mib_pair(inst.vram_used_mb, inst.vram_total_mb);
-        assert_eq!(vram, "48.0 / 192.0 GiB"); // sanity on the expected string
-
-        let mut m = HashMap::new();
-        m.insert(inst.container_id.clone(), inst);
-        let state = mk_state(m, 0);
-
-        // Card grid: the VRAM line fires only because vram_total_mb > 0.
-        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
-        term.draw(|f| draw(f, f.area(), &state, &state.theme))
-            .unwrap();
-        let grid = buffer_text(&term);
-        assert!(
-            grid.contains(&vram),
-            "card grid must render the used / total MiB VRAM string; got:\n{grid}"
-        );
-
-        // Detail modal: shows the quantization value and the VRAM pair.
-        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
-        term.draw(|f| draw_detail(f, f.area(), &state, &state.theme))
-            .unwrap();
-        let detail = buffer_text(&term);
-        assert!(
-            detail.contains("fp8"),
-            "detail modal must render the quantization value; got:\n{detail}"
-        );
-        assert!(
-            detail.contains(&vram),
-            "detail modal must render the used / total MiB VRAM string; got:\n{detail}"
-        );
     }
 
     #[test]
@@ -1223,21 +596,28 @@ mod tests {
     }
 
     // ── EAI-7960: observation-aware renderer tests ───────────────────────────
-    // RED: assert held marker "*" in table/card output, freshness in detail.
-    // These fail until draw_table / draw_card / render_summary use the new
+    // RED: assert held marker "*" in table output, freshness in detail.
+    // These fail until draw_table / render_summary use the new
     // gen_tps_cell / gen_tps_compact / gen_tps_detail_freshness formatters.
 
     use chrono::{TimeZone, Utc};
     use rocm_dash_core::metrics::{ObservationFreshness, ObservationMetadata};
 
-    fn mk_inst_obs(name: &str, gen_tps: Option<f64>, obs: Option<ObservationMetadata>) -> Instance {
+    pub(in crate::ui) fn mk_inst_obs(
+        name: &str,
+        gen_tps: Option<f64>,
+        obs: Option<ObservationMetadata>,
+    ) -> Instance {
         let mut i = mk_inst(name);
         i.gen_tps = gen_tps;
         i.gen_tps_observation = obs;
         i
     }
 
-    fn obs(freshness: ObservationFreshness, secs_before_snap: i64) -> ObservationMetadata {
+    pub(in crate::ui) fn obs(
+        freshness: ObservationFreshness,
+        secs_before_snap: i64,
+    ) -> ObservationMetadata {
         // snap_ts will be SNAP_TS; this obs was secs_before_snap seconds earlier.
         let snap_secs = 1_700_000_060_i64;
         ObservationMetadata {
@@ -1246,9 +626,16 @@ mod tests {
         }
     }
 
-    const SNAP_SECS: i64 = 1_700_000_060;
+    pub(in crate::ui) fn mk_snap(insts: Vec<Instance>) -> rocm_dash_core::metrics::Snapshot {
+        rocm_dash_core::metrics::Snapshot {
+            instances: insts,
+            ..Default::default()
+        }
+    }
 
-    fn state_with_snap(inst: Instance) -> AppState {
+    pub(in crate::ui) const SNAP_SECS: i64 = 1_700_000_060;
+
+    pub(in crate::ui) fn state_with_snap(inst: Instance) -> AppState {
         let mut m = HashMap::new();
         m.insert(inst.container_id.clone(), inst.clone());
         let mut state = mk_state(m, 0);
@@ -1279,6 +666,89 @@ mod tests {
         assert!(
             out.contains("123*"),
             "held gen_tps must show '123*' in table; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn table_held_gen_tps_shows_held_marker_on_tok_w_too() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut inst = mk_inst_obs(
+            "held-tpw",
+            Some(123.0),
+            Some(obs(ObservationFreshness::Held, 30)),
+        );
+        inst.tokens_per_watt = Some(0.42);
+        let state = state_with_snap(inst);
+        let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            out.contains("0.42 tok/W*"),
+            "held tok/W must carry the held marker in the table; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn table_shows_held_legend_for_tok_w_even_when_gen_tps_is_missing() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // gen_tps itself is None (so TOK/S renders no marker at all), but
+        // tokens_per_watt is finite and held — the legend must still appear
+        // because the TOK/W cell independently prints a marker for it.
+        let mut inst = mk_inst_obs(
+            "held-tpw-only",
+            None,
+            Some(obs(ObservationFreshness::Held, 30)),
+        );
+        inst.tokens_per_watt = Some(0.42);
+        let state = state_with_snap(inst);
+        let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            out.contains("0.42 tok/W*"),
+            "held tok/W must carry the held marker even without gen_tps; got:\n{out}"
+        );
+        assert!(
+            out.contains(format::HELD_LEGEND),
+            "HELD_LEGEND must appear when only the tok/W cell shows a held marker; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn table_at_80_columns_keeps_tok_w_marker_and_model_readable() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // TOK/W was widened to Length(12) to fit its longest rendering
+        // ("{v:.2} tok/W*") without clipping the held marker — at the cost
+        // of MODEL's headroom above its Min(12) floor. Every other render
+        // test in this file uses a 160-column backend; cover the narrow
+        // 80-column case where that headroom is tightest.
+        let mut inst = mk_inst_obs(
+            "narrow",
+            Some(123.0),
+            Some(obs(ObservationFreshness::Held, 30)),
+        );
+        inst.model_name = "llama-3.1-8b-instruct".into();
+        inst.tokens_per_watt = Some(0.42);
+        let state = state_with_snap(inst);
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            out.contains("0.42 tok/W*"),
+            "held tok/W marker must not be clipped at 80 columns; got:\n{out}"
+        );
+        assert!(
+            out.contains("llama-3.1-8b"),
+            "MODEL must stay readable above its Min(12) floor at 80 columns; got:\n{out}"
         );
     }
 
@@ -1325,6 +795,262 @@ mod tests {
     }
 
     #[test]
+    fn table_held_legend_visible_when_gen_tps_held() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let inst = mk_inst_obs(
+            "held",
+            Some(123.0),
+            Some(obs(ObservationFreshness::Held, 30)),
+        );
+        let state = state_with_snap(inst);
+        let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            out.contains(format::HELD_LEGEND),
+            "HELD_LEGEND must appear when a shown gen_tps is held; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn table_held_ttft_shows_marker_and_legend_even_with_fresh_gen_tps() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut inst = mk_inst_obs(
+            "idle",
+            Some(456.0),
+            Some(obs(ObservationFreshness::Fresh, 5)),
+        );
+        inst.ttft_ms = Some(150.0);
+        inst.ttft_observation = Some(obs(ObservationFreshness::Held, 30));
+        let state = state_with_snap(inst);
+        let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            out.contains("150ms*"),
+            "held TTFT must be marked; got:
+{out}"
+        );
+        assert!(
+            out.contains(format::HELD_LEGEND),
+            "legend must explain a held TTFT marker; got:
+{out}"
+        );
+    }
+
+    #[test]
+    fn table_power_shows_attributed_share_not_board_power() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // The GPU board may report far more than this instance's share; the
+        // POWER column must show the attributed figure carried on the instance.
+        let mut inst = mk_inst_obs("shared", Some(10.0), None);
+        inst.power_w = Some(123.0);
+        let mut state = state_with_snap(inst);
+        if let Some(snap) = state.latest.as_mut() {
+            snap.gpus = vec![rocm_dash_core::metrics::GpuMetrics {
+                device_id: "gpu-0".into(),
+                power_w: 999.0,
+                ..Default::default()
+            }];
+        }
+        let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            out.contains("123W"),
+            "attributed power missing; got:
+{out}"
+        );
+        assert!(
+            !out.contains("999W"),
+            "board power leaked into row; got:
+{out}"
+        );
+    }
+
+    #[test]
+    fn table_held_tpot_shows_marker_and_legend_and_five_digit_latency_is_not_clipped() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut inst = mk_inst_obs(
+            "idle",
+            Some(456.0),
+            Some(obs(ObservationFreshness::Fresh, 5)),
+        );
+        // TPOT alone is held, and long enough that a 7-wide column would clip
+        // the trailing marker.
+        inst.tpot_ms = Some(12345.0);
+        inst.tpot_observation = Some(obs(ObservationFreshness::Held, 30));
+        let state = state_with_snap(inst);
+        let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            out.contains("12345ms*"),
+            "held TPOT marker missing or clipped; got:\n{out}"
+        );
+        assert!(
+            out.contains(format::HELD_LEGEND),
+            "legend must explain a held TPOT marker; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn table_held_legend_absent_when_all_fresh() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let inst = mk_inst_obs(
+            "fresh",
+            Some(456.0),
+            Some(obs(ObservationFreshness::Fresh, 5)),
+        );
+        let state = state_with_snap(inst);
+        let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            !out.contains(format::HELD_LEGEND),
+            "HELD_LEGEND must not appear when all shown gen_tps are fresh; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn table_held_legend_absent_for_legacy_none_metadata() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let inst = mk_inst_obs("legacy", Some(789.0), None);
+        let state = state_with_snap(inst);
+        let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            !out.contains(format::HELD_LEGEND),
+            "HELD_LEGEND must not appear for legacy None metadata; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn table_held_legend_absent_for_non_finite_gen_tps() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // gen_tps_cell never prints HELD_MARKER for a non-finite value (it
+        // renders "—" instead), so held metadata here must not conjure a
+        // legend either.
+        let inst = mk_inst_obs(
+            "nonfinite",
+            Some(f64::NAN),
+            Some(obs(ObservationFreshness::Held, 30)),
+        );
+        let state = state_with_snap(inst);
+        let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            !out.contains(format::HELD_LEGEND),
+            "HELD_LEGEND must not appear for a non-finite gen_tps; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn table_held_legend_absent_when_held_row_is_off_screen() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // Twenty instances, sorted by (zero-padded) name; only the very last
+        // one is held. A short viewport only fits a few rows, so that held
+        // row never reaches the screen and must not add a legend.
+        let mut m = HashMap::new();
+        for n in 0..20 {
+            let name = format!("n{n:02}");
+            let held = n == 19;
+            let inst = mk_inst_obs(
+                &name,
+                Some(1.0),
+                if held {
+                    Some(obs(ObservationFreshness::Held, 30))
+                } else {
+                    Some(obs(ObservationFreshness::Fresh, 5))
+                },
+            );
+            m.insert(inst.container_id.clone(), inst);
+        }
+        let state = mk_state(m, 0);
+        let mut term = Terminal::new(TestBackend::new(160, 8)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            !out.contains("n19"),
+            "test setup assumption broken: the held row must be off-screen; got:\n{out}"
+        );
+        assert!(
+            !out.contains(format::HELD_LEGEND),
+            "HELD_LEGEND must not appear when the only held row is off-screen; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn table_held_legend_shown_even_when_boundary_row_scrolls_off() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // Nine instances in a viewport sized so the any_held scan bound
+        // (`inner.height - 1`) is exactly 9, i.e. its last scanned index is
+        // 8 — the *only* held row. The scan finds it and shows the legend,
+        // but showing the legend claims a row, shrinking the actual visible
+        // data rows to 8 (indices 0..=7) and pushing this row off-screen.
+        // This is the documented, accepted trade-off (see the comment above
+        // `visible_rows` in `draw_table`): never hide a legend a visible
+        // marker needs, even if that means occasionally showing one whose
+        // triggering row is no longer on screen.
+        let mut m = HashMap::new();
+        for n in 0..9 {
+            let name = format!("n{n:02}");
+            let held = n == 8;
+            let inst = mk_inst_obs(
+                &name,
+                Some(1.0),
+                if held {
+                    Some(obs(ObservationFreshness::Held, 30))
+                } else {
+                    Some(obs(ObservationFreshness::Fresh, 5))
+                },
+            );
+            m.insert(inst.container_id.clone(), inst);
+        }
+        let state = mk_state(m, 0);
+        let mut term = Terminal::new(TestBackend::new(160, 13)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+            .unwrap();
+        let out = buffer_text(&term);
+        assert!(
+            !out.contains("n08"),
+            "test setup assumption broken: the boundary row must scroll off once the legend claims its row; got:\n{out}"
+        );
+        assert!(
+            out.contains(format::HELD_LEGEND),
+            "HELD_LEGEND must still show for a boundary-row match, even though that row is no longer visible; got:\n{out}"
+        );
+    }
+
+    #[test]
     fn table_none_gen_tps_shows_em_dash() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
@@ -1361,62 +1087,126 @@ mod tests {
         );
     }
 
+    pub(in crate::ui) fn last_req_inst(name: &str, last_request: bool) -> Instance {
+        let mut inst = mk_inst_obs(name, Some(37.5), Some(obs(ObservationFreshness::Fresh, 0)));
+        inst.gen_tps_last_request = last_request;
+        inst
+    }
+
     #[test]
-    fn detail_held_shows_held_freshness_label() {
+    fn table_labels_a_last_request_rate_and_only_then() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        let inst = mk_inst_obs(
-            "held-detail",
-            Some(100.0),
+        for (last_request, expect_legend) in [(true, true), (false, false)] {
+            let state = state_with_snap(last_req_inst("rate", last_request));
+            let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+            term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+                .unwrap();
+            let out = buffer_text(&term);
+            assert!(out.contains("38"), "the value itself still shows:\n{out}");
+            assert_eq!(
+                out.contains(format::LAST_REQ_LEGEND),
+                expect_legend,
+                "last_request={last_request}:\n{out}"
+            );
+        }
+    }
+
+    /// The legend explains a rate that is on screen: a last-request flag on a row
+    /// with no finite rate has nothing to explain.
+    #[test]
+    fn table_has_no_last_request_legend_without_a_rate_to_explain() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        for gen_tps in [None, Some(f64::NAN)] {
+            let mut inst = last_req_inst("rate", true);
+            inst.gen_tps = gen_tps;
+            let state = state_with_snap(inst);
+            let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+            term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+                .unwrap();
+            let out = buffer_text(&term);
+            assert!(
+                !out.contains(format::LAST_REQ_LEGEND),
+                "gen_tps={gen_tps:?}:
+{out}"
+            );
+        }
+    }
+
+    /// A held rate that is also a last-request rate shows both legends, joined.
+    #[test]
+    fn table_shows_the_held_and_last_request_legends_together() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut inst = mk_inst_obs(
+            "both",
+            Some(37.5),
             Some(obs(ObservationFreshness::Held, 30)),
         );
+        inst.gen_tps_last_request = true;
         let state = state_with_snap(inst);
-        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
-        term.draw(|f| draw_detail(f, f.area(), &state, &state.theme))
+        // 80 columns is the width that matters: the joined legend must fit.
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
             .unwrap();
         let out = buffer_text(&term);
-        assert!(
-            out.contains("held"),
-            "detail for held instance must show 'held' freshness; got:\n{out}"
+        let both = format!("{}  ·  {}", format::HELD_LEGEND, format::LAST_REQ_LEGEND);
+        assert!(out.contains(&both), "{out}");
+    }
+
+    /// The legend wording is what the user reads (and what the e2e screen
+    /// scenario looks for): it must name Lemonade and the last-request rate.
+    #[test]
+    fn the_last_request_legend_names_what_it_explains() {
+        assert_eq!(
+            format::LAST_REQ_LEGEND,
+            "Lemonade: last req tok/s, not live"
         );
     }
 
+    /// An efficiency derived from a last-request rate is not shown on the row,
+    /// whether or not the rate itself is (replayed recordings can carry one).
     #[test]
-    fn detail_fresh_shows_fresh_label() {
+    fn table_leaves_out_an_efficiency_derived_from_a_last_request_rate() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        let inst = mk_inst_obs(
-            "fresh-detail",
-            Some(100.0),
-            Some(obs(ObservationFreshness::Fresh, 0)),
-        );
-        let state = state_with_snap(inst);
-        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
-        term.draw(|f| draw_detail(f, f.area(), &state, &state.theme))
-            .unwrap();
-        let out = buffer_text(&term);
-        assert!(
-            out.contains("fresh"),
-            "detail for fresh instance must show 'fresh'; got:\n{out}"
-        );
+        for gen_tps in [Some(37.5), None] {
+            let mut inst = last_req_inst("rate", true);
+            inst.gen_tps = gen_tps;
+            inst.tokens_per_watt = Some(0.12);
+            let state = state_with_snap(inst);
+            let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
+            term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
+                .unwrap();
+            let out = buffer_text(&term);
+            assert!(
+                !out.contains("0.12"),
+                "gen_tps={gen_tps:?}:
+{out}"
+            );
+        }
     }
 
     #[test]
-    fn detail_legacy_meta_none_shows_unknown() {
+    fn the_connected_empty_state_names_the_external_endpoint_path_at_80_columns() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        let inst = mk_inst_obs("legacy-detail", Some(100.0), None);
-        let state = state_with_snap(inst);
-        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
-        term.draw(|f| draw_detail(f, f.area(), &state, &state.theme))
+        let mut state = mk_state(HashMap::new(), 0);
+        state.conn = ConnState::Connected {
+            host: "localhost".into(),
+            version: "0.0.0".into(),
+        };
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        term.draw(|f| draw_table(f, f.area(), &state, &state.theme))
             .unwrap();
-        let out = buffer_text(&term);
-        assert!(
-            out.contains("unknown"),
-            "detail for legacy (None metadata) must say 'unknown'; got:\n{out}"
-        );
+        let grid = buffer_text(&term);
+        assert!(grid.contains("external"), "{grid}");
+        assert!(grid.contains("endpoint"), "{grid}");
     }
 }

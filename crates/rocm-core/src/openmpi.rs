@@ -26,12 +26,29 @@
 //! run it through their normal privileged-command flow (mirroring the native
 //! driver-install plan). Detection is Linux/WSL only — native Windows vLLM is
 //! unsupported, so the caller skips this path there.
+//!
+//! The distro-generic half of that planning — the package-manager model, the
+//! plan and command types, reading os-release to plan with a builder, install
+//! hints, the root/`sudo` checks and the `apt-get -s` helpers — lives in
+//! `package_plan.rs` and is re-exported from here. This module keeps the
+//! per-library detection, the builders (`build_openmpi_install_plan`,
+//! `build_libatomic_install_plan`, `build_libnuma_install_plan`) and the hints
+//! that name each runtime.
 
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
+use std::process::Command;
+
+// The generic package-manager planning lives in `package_plan.rs`. The public
+// names are re-exported so `rocm_core::openmpi::...` paths keep resolving.
+#[cfg(any(target_os = "linux", test))]
+use crate::package_plan::install_hint_for_read;
+pub use crate::package_plan::{
+    InstallCommand, InstallHint, InstallPlanBuilder, SystemPackageInstallPlan, apt_simulate_argv,
+    can_autoinstall, is_protected_rocm_package, parse_apt_simulate_removals,
+    plan_for_os_release_at, plan_for_os_release_read, running_as_root,
+};
+pub(crate) use crate::package_plan::{PackageManager, resolve_package_manager};
 
 /// Result of probing the host for an OpenMPI runtime.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,76 +63,6 @@ pub struct OpenMpiStatus {
     pub libmpi_path: Option<PathBuf>,
     /// Path to the discovered `mpirun` launcher, when known.
     pub mpirun_path: Option<PathBuf>,
-}
-
-/// A single system-package install step, modeled as an argv vector rather than a
-/// shell line.
-///
-/// Keeping the program and its arguments as separate tokens lets the runner
-/// execute the command without a shell and decide *structurally* whether to
-/// prepend `sudo` (see [`InstallCommand::resolved_argv`]) instead of
-/// string-munging a `"sudo "` prefix. Every command and package name is a
-/// hardcoded constant; nothing user-controlled is interpolated.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstallCommand {
-    /// Program followed by its arguments, e.g.
-    /// `["apt-get", "install", "-y", "libatomic1"]`.
-    pub argv: Vec<String>,
-    /// Whether the command must run as root. When the current process is not
-    /// already root, the runner prepends `sudo`.
-    pub needs_root: bool,
-}
-
-impl InstallCommand {
-    /// Build a root-requiring command from borrowed argv tokens.
-    fn sudo(argv: &[&str]) -> Self {
-        Self {
-            argv: argv.iter().map(|token| (*token).to_owned()).collect(),
-            needs_root: true,
-        }
-    }
-
-    /// The argv to execute, given whether the current process is already root.
-    /// Prepends `sudo` only when the command needs root and we are not root (so
-    /// it does not assume `sudo` exists when already running as root).
-    pub fn resolved_argv(&self, root: bool) -> Vec<String> {
-        if self.needs_root && !root {
-            std::iter::once("sudo".to_owned())
-                .chain(self.argv.iter().cloned())
-                .collect()
-        } else {
-            self.argv.clone()
-        }
-    }
-}
-
-impl std::fmt::Display for InstallCommand {
-    /// Render the command as it would run on a non-root host (with `sudo`), for
-    /// display in plans, install hints, and error context.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.resolved_argv(false).join(" "))
-    }
-}
-
-/// Cross-distro plan for installing a system package via the system package
-/// manager.
-///
-/// Used for the OpenMPI runtime, libatomic, and libnuma. Commands are advisory
-/// until explicitly approved and executed by the caller.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SystemPackageInstallPlan {
-    /// Whether the host distribution maps to a known package manager.
-    pub supported: bool,
-    /// Detected package manager (`apt`, `dnf`, `zypper`, `pacman`), when known.
-    pub package_manager: Option<String>,
-    /// System packages the plan installs.
-    pub packages: Vec<String>,
-    /// Ordered install commands to run (each requires root).
-    pub commands: Vec<InstallCommand>,
-    /// Human-readable preconditions to verify before approving execution.
-    pub preflight_checks: Vec<String>,
-    /// Explanation of what the plan does and any distro-specific caveats.
-    pub reason: String,
 }
 
 /// Candidate directories that hold OpenMPI shared libraries.
@@ -169,48 +116,6 @@ pub(crate) const fn runtime_present(
 #[cfg(not(target_os = "linux"))]
 pub fn detect_openmpi() -> OpenMpiStatus {
     OpenMpiStatus::default()
-}
-
-/// Whether the current process is running as root (effective UID 0).
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)] // libc FFI
-pub fn running_as_root() -> bool {
-    // SAFETY: `geteuid` takes no arguments and is always safe to call.
-    unsafe { libc::geteuid() == 0 }
-}
-
-/// Whether the current process is running as root. Always false off Linux.
-#[cfg(not(target_os = "linux"))]
-pub const fn running_as_root() -> bool {
-    false
-}
-
-/// Whether privileged package installs can run without an interactive prompt:
-/// either the process is already root, or passwordless `sudo` is configured.
-///
-/// Used to decide whether the OpenMPI install can proceed automatically without
-/// an explicit `--yes` approval (which exists to authorize an interactive sudo
-/// password prompt).
-#[cfg(target_os = "linux")]
-pub fn can_autoinstall() -> bool {
-    running_as_root() || sudo_noninteractive_available()
-}
-
-/// Privileged auto-install is never attempted off Linux.
-#[cfg(not(target_os = "linux"))]
-pub const fn can_autoinstall() -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn sudo_noninteractive_available() -> bool {
-    Command::new("sudo")
-        .args(["-n", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 #[cfg(target_os = "linux")]
@@ -340,6 +245,10 @@ fn symlink_points_to(link: &Path, target: &Path) -> bool {
     std::fs::read_link(link).is_ok_and(|dest| dest == target)
 }
 
+/// File name of the `libmpi_cxx` stub [`ensure_mpi_cxx_compat`] writes into a compat
+/// directory.
+pub const MPI_CXX_STUB_NAME: &str = "libmpi_cxx.so.40";
+
 /// Prebuilt `libmpi_cxx.so.40` stub defining the legacy OpenMPI C++ binding
 /// symbols PyTorch references (see `build.rs`). Empty when the build host had no
 /// C compiler, in which case the shim is disabled.
@@ -406,7 +315,48 @@ pub fn ensure_mpi_cxx_compat(compat_dir: &Path) -> Option<PathBuf> {
     if MPI_CXX_STUB.is_empty() {
         return None;
     }
-    write_compat_file(compat_dir, "libmpi_cxx.so.40", MPI_CXX_STUB)
+    write_compat_file(compat_dir, MPI_CXX_STUB_NAME, MPI_CXX_STUB)
+}
+
+/// Whether the host has a real `libmpi_cxx.so*`.
+///
+/// That makes the stub [`ensure_mpi_cxx_compat`] writes unnecessary. It tells that
+/// case apart from the other reasons that function answers `None` (no stub
+/// embedded, stub not writable), where an existing stub may still be in use.
+#[cfg(target_os = "linux")]
+pub fn real_libmpi_cxx_present() -> bool {
+    find_libmpi_cxx().is_some()
+}
+
+/// Whether `compat_dir` holds a `libmpi_cxx.so.40` stub that shadows a real library.
+///
+/// That is a stub an earlier run wrote, on a host that has since gained a real
+/// `libmpi_cxx`. The caller passes whether the host has one, from
+/// [`real_libmpi_cxx_present`]. For a caller that puts `compat_dir` on a loader
+/// path and may not write.
+pub fn mpi_cxx_stub_shadows_real_library(compat_dir: &Path, real_libmpi_cxx_present: bool) -> bool {
+    real_libmpi_cxx_present
+        && compat_dir
+            .join(MPI_CXX_STUB_NAME)
+            .symlink_metadata()
+            .is_ok()
+}
+
+/// Remove the stub [`mpi_cxx_stub_shadows_real_library`] describes.
+///
+/// A no-op when the host has no real `libmpi_cxx`, because then the stub may be the
+/// library torch is loading (see [`real_libmpi_cxx_present`]), and when no stub is
+/// there. For a caller that is about to put `compat_dir` on a loader path.
+pub fn remove_stale_mpi_cxx_stub(compat_dir: &Path, real_libmpi_cxx_present: bool) {
+    if real_libmpi_cxx_present {
+        let _ = std::fs::remove_file(compat_dir.join(MPI_CXX_STUB_NAME));
+    }
+}
+
+/// Non-Linux hosts have no stub to tell apart.
+#[cfg(not(target_os = "linux"))]
+pub const fn real_libmpi_cxx_present() -> bool {
+    false
 }
 
 /// Non-Linux hosts never need the OpenMPI C++ bindings shim.
@@ -419,10 +369,11 @@ pub const fn ensure_mpi_cxx_compat(_compat_dir: &std::path::Path) -> Option<Path
 /// `target`, returning `compat_dir` on success.
 ///
 /// This is a generic symlink-based shim helper for managed-runtime libraries on
-/// hosts whose system or bundled library uses a different soname. Note that the
-/// OpenMPI C++ bindings shim no longer uses this path (it materializes a compiled
-/// `libmpi_cxx.so.40` stub via [`ensure_mpi_cxx_compat`]), and libnuma is
-/// deliberately *not* shimmed — the real numactl runtime is installed instead.
+/// hosts whose system or bundled library uses a different soname. It is used for
+/// the amd-smi link (see `ensure_amd_smi_compat`). The OpenMPI C++ bindings shim
+/// no longer uses this path (it materializes a compiled `libmpi_cxx.so.40` stub
+/// via [`ensure_mpi_cxx_compat`]), and libnuma is deliberately *not* shimmed —
+/// the real numactl runtime is installed instead.
 /// Returns `None` when `target` does not exist or the symlink cannot be created.
 #[cfg(target_os = "linux")]
 pub fn ensure_compat_symlink(compat_dir: &Path, link_name: &str, target: &Path) -> Option<PathBuf> {
@@ -539,25 +490,6 @@ pub const fn libnuma_present() -> bool {
 #[cfg(target_os = "linux")]
 fn scan_libnuma_path() -> Option<PathBuf> {
     scan_dirs_for_prefix(STANDARD_LIB_DIRS, "libnuma.so.1")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PackageManager {
-    Apt,
-    Dnf,
-    Zypper,
-    Pacman,
-}
-
-impl PackageManager {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Apt => "apt",
-            Self::Dnf => "dnf",
-            Self::Zypper => "zypper",
-            Self::Pacman => "pacman",
-        }
-    }
 }
 
 /// Build an approval-gated OpenMPI install plan for a distribution identity.
@@ -819,145 +751,91 @@ pub fn build_libnuma_install_plan(os_id: &str, id_like: &str) -> SystemPackageIn
     }
 }
 
+const OPENMPI_MANUAL_HINT: &str = "install your distribution's OpenMPI runtime package (providing libmpi.so / libmpi_cxx.so and mpirun)";
+const LIBATOMIC_MANUAL_HINT: &str =
+    "install your distribution's libatomic runtime package (providing libatomic.so.1)";
+const LIBNUMA_MANUAL_HINT: &str =
+    "install your distribution's numactl runtime package (providing libnuma.so.1)";
+
+/// Build a short, distro-aware hint describing how to install the OpenMPI
 /// runtime that vLLM requires, for embedding in user-facing error messages.
 ///
-/// On Linux it reads `/etc/os-release` and returns the package-manager command
+/// On Linux it reads `/etc/os-release` (falling back to `/usr/lib/os-release`
+/// per `os-release(5)`) and returns the package-manager command
 /// from [`build_openmpi_install_plan`] when the distribution is recognized,
 /// otherwise a generic instruction. Off Linux it returns a generic message,
 /// since the OpenMPI path is not exercised there.
-pub fn install_hint() -> String {
+/// [`InstallHint::or`] offers an automatic install only when that plan
+/// installs something.
+pub fn install_hint() -> InstallHint {
     #[cfg(target_os = "linux")]
     {
-        let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-        let field = |key: &str| parse_os_release_field(&os_release, key).unwrap_or_default();
-        let plan = build_openmpi_install_plan(&field("ID"), &field("ID_LIKE"));
-        if plan.supported && !plan.commands.is_empty() {
-            let rendered = plan
-                .commands
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" && ");
-            return format!("install it with `{rendered}`");
+        install_hint_for_read(
+            &crate::hardware_root::real_os_release(),
+            build_openmpi_install_plan,
+            OPENMPI_MANUAL_HINT,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        InstallHint {
+            text: OPENMPI_MANUAL_HINT.to_owned(),
+            plan_installs: false,
         }
     }
-    "install your distribution's OpenMPI runtime package (providing libmpi.so / libmpi_cxx.so and mpirun)".to_owned()
 }
 
 /// Build a short, distro-aware hint describing how to install the `libatomic`
 /// runtime that vLLM requires, for embedding in user-facing error messages.
 ///
-/// On Linux it reads `/etc/os-release` and returns the package-manager command
+/// On Linux it reads `/etc/os-release` (falling back to `/usr/lib/os-release`
+/// per `os-release(5)`) and returns the package-manager command
 /// from [`build_libatomic_install_plan`] when the distribution is recognized,
 /// otherwise a generic instruction. Off Linux it returns a generic message.
-pub fn libatomic_install_hint() -> String {
+/// [`InstallHint::or`] offers an automatic install only when that plan
+/// installs something.
+pub fn libatomic_install_hint() -> InstallHint {
     #[cfg(target_os = "linux")]
     {
-        let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-        let field = |key: &str| parse_os_release_field(&os_release, key).unwrap_or_default();
-        let plan = build_libatomic_install_plan(&field("ID"), &field("ID_LIKE"));
-        if plan.supported && !plan.commands.is_empty() {
-            let rendered = plan
-                .commands
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" && ");
-            return format!("install it with `{rendered}`");
+        install_hint_for_read(
+            &crate::hardware_root::real_os_release(),
+            build_libatomic_install_plan,
+            LIBATOMIC_MANUAL_HINT,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        InstallHint {
+            text: LIBATOMIC_MANUAL_HINT.to_owned(),
+            plan_installs: false,
         }
     }
-    "install your distribution's libatomic runtime package (providing libatomic.so.1)".to_owned()
 }
 
 /// Build a short, distro-aware hint describing how to install the real `libnuma`
 /// runtime that PyTorch requires, for embedding in user-facing error messages.
 ///
-/// On Linux it reads `/etc/os-release` and returns the package-manager command
+/// On Linux it reads `/etc/os-release` (falling back to `/usr/lib/os-release`
+/// per `os-release(5)`) and returns the package-manager command
 /// from [`build_libnuma_install_plan`] when the distribution is recognized,
 /// otherwise a generic instruction. Off Linux it returns a generic message.
-pub fn libnuma_install_hint() -> String {
+/// [`InstallHint::or`] offers an automatic install only when that plan
+/// installs something.
+pub fn libnuma_install_hint() -> InstallHint {
     #[cfg(target_os = "linux")]
     {
-        let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-        let field = |key: &str| parse_os_release_field(&os_release, key).unwrap_or_default();
-        let plan = build_libnuma_install_plan(&field("ID"), &field("ID_LIKE"));
-        if plan.supported && !plan.commands.is_empty() {
-            let rendered = plan
-                .commands
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" && ");
-            return format!("install it with `{rendered}`");
-        }
+        install_hint_for_read(
+            &crate::hardware_root::real_os_release(),
+            build_libnuma_install_plan,
+            LIBNUMA_MANUAL_HINT,
+        )
     }
-    "install your distribution's numactl runtime package (providing libnuma.so.1)".to_owned()
-}
-
-/// Parse a single `KEY=VALUE` field from `/etc/os-release` contents, stripping
-/// optional surrounding quotes. Returns `None` when the key is absent.
-// Only the Linux `install_hint` path calls this at runtime; off Linux it is
-// exercised solely by cross-platform unit tests.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_os_release_field(text: &str, key: &str) -> Option<String> {
-    for line in text.lines() {
-        let line = line.trim();
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        if name.trim() != key {
-            continue;
+    #[cfg(not(target_os = "linux"))]
+    {
+        InstallHint {
+            text: LIBNUMA_MANUAL_HINT.to_owned(),
+            plan_installs: false,
         }
-        let value = value.trim().trim_matches('"').trim_matches('\'');
-        return Some(value.to_owned());
-    }
-    None
-}
-
-fn resolve_package_manager(os_id: &str, id_like: &str) -> Option<PackageManager> {
-    const APT: &[&str] = &[
-        "ubuntu",
-        "debian",
-        "linuxmint",
-        "pop",
-        "raspbian",
-        "elementary",
-    ];
-    const DNF: &[&str] = &[
-        "rhel",
-        "centos",
-        "fedora",
-        "rocky",
-        "almalinux",
-        "ol",
-        "oracle",
-        "amzn",
-    ];
-    const ZYPPER: &[&str] = &[
-        "sles",
-        "sle",
-        "opensuse",
-        "opensuse-leap",
-        "opensuse-tumbleweed",
-    ];
-    const PACMAN: &[&str] = &["arch", "manjaro", "endeavouros", "arcolinux"];
-
-    let matches = |ids: &[&str]| {
-        ids.iter().any(|candidate| {
-            os_id == *candidate || id_like.split_whitespace().any(|like| like == *candidate)
-        })
-    };
-
-    if matches(APT) {
-        Some(PackageManager::Apt)
-    } else if matches(DNF) {
-        Some(PackageManager::Dnf)
-    } else if matches(ZYPPER) {
-        Some(PackageManager::Zypper)
-    } else if matches(PACMAN) {
-        Some(PackageManager::Pacman)
-    } else {
-        None
     }
 }
 
@@ -989,28 +867,351 @@ mod tests {
     }
 
     #[test]
-    fn parses_os_release_fields_with_and_without_quotes() {
-        let text =
-            "NAME=\"Red Hat Enterprise Linux\"\nID=rhel\nID_LIKE=fedora\nVERSION_ID=\"9.4\"\n";
-        assert_eq!(parse_os_release_field(text, "ID").as_deref(), Some("rhel"));
-        assert_eq!(
-            parse_os_release_field(text, "ID_LIKE").as_deref(),
-            Some("fedora")
-        );
-        assert_eq!(
-            parse_os_release_field(text, "VERSION_ID").as_deref(),
-            Some("9.4")
-        );
-        assert_eq!(parse_os_release_field(text, "MISSING"), None);
-    }
-
-    #[test]
     fn install_hint_is_non_empty_and_actionable() {
         // The hint is embedded in the serve preflight error, so it must always
         // give the user something to act on regardless of host distribution.
-        let hint = install_hint();
+        let hint = install_hint().text;
         assert!(!hint.trim().is_empty());
         assert!(hint.to_ascii_lowercase().contains("install"));
+    }
+
+    /// Every builder, as the package plans and hints call it.
+    const BUILDERS: [(&str, InstallPlanBuilder, &str); 3] = [
+        ("openmpi", build_openmpi_install_plan, OPENMPI_MANUAL_HINT),
+        (
+            "libatomic",
+            build_libatomic_install_plan,
+            LIBATOMIC_MANUAL_HINT,
+        ),
+        ("libnuma", build_libnuma_install_plan, LIBNUMA_MANUAL_HINT),
+    ];
+
+    /// The commands a hint names, joined as the hint joins them.
+    fn joined_commands(plan: &SystemPackageInstallPlan) -> String {
+        plan.commands
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" && ")
+    }
+
+    /// The plan comes from the file's `ID` — and from `ID_LIKE` when `ID` names
+    /// a derivative — read as `sh` reads them: single quotes, and the last of
+    /// a duplicated key. The derivatives include a multi-word `ID_LIKE`, which
+    /// only resolves when `ID` and `ID_LIKE` reach the builder in that order.
+    #[test]
+    fn a_plan_is_built_for_the_distribution_the_file_declares() {
+        for (label, build, _) in BUILDERS {
+            let apt = build("ubuntu", "");
+            let dnf = build("fedora", "");
+            assert_ne!(apt.package_manager, dnf.package_manager, "{label}");
+            assert!(dnf.supported && !dnf.commands.is_empty(), "{label}");
+            for (text, expected) in [
+                ("ID='ubuntu'\n", &apt),
+                ("ID=fedora\nID=ubuntu\n", &apt),
+                // A derivative `ID` resolves through `ID_LIKE`.
+                ("ID=derivative\nID_LIKE='fedora'\n", &dnf),
+                ("ID=derivative\nID_LIKE=\"rhel fedora\"\n", &dnf),
+            ] {
+                assert_eq!(
+                    &plan_for_os_release_read(&crate::hardware_root::OsRelease::found(text), build),
+                    expected,
+                    "{label}: {text:?}"
+                );
+                // And the hint names exactly the commands the plan would run.
+                assert_eq!(
+                    install_hint_for_read(
+                        &crate::hardware_root::OsRelease::found(text),
+                        build,
+                        "manual"
+                    ),
+                    InstallHint {
+                        text: format!("install it with `{}`", joined_commands(expected)),
+                        plan_installs: true,
+                    },
+                    "{label}: {text:?}"
+                );
+            }
+            assert_eq!(
+                install_hint_for_read(
+                    &crate::hardware_root::OsRelease::found("ID=plan9\n"),
+                    build,
+                    "manual"
+                ),
+                InstallHint {
+                    text: "manual".to_owned(),
+                    plan_installs: false,
+                },
+                "{label}"
+            );
+        }
+    }
+
+    /// Each public hint uses its own runtime's builder and manual advice,
+    /// against fixed text rather than the host's file.
+    #[test]
+    fn each_hint_names_its_own_runtime() {
+        let apt = |packages: &str| {
+            format!("install it with `sudo apt-get update && sudo apt-get install -y {packages}`")
+        };
+        assert_eq!(
+            install_hint_for_read(
+                &crate::hardware_root::OsRelease::found("ID=ubuntu\n"),
+                build_openmpi_install_plan,
+                OPENMPI_MANUAL_HINT
+            )
+            .text,
+            apt("openmpi-bin libopenmpi-dev")
+        );
+        assert_eq!(
+            install_hint_for_read(
+                &crate::hardware_root::OsRelease::found("ID=ubuntu\n"),
+                build_libatomic_install_plan,
+                LIBATOMIC_MANUAL_HINT
+            )
+            .text,
+            apt("libatomic1")
+        );
+        assert_eq!(
+            install_hint_for_read(
+                &crate::hardware_root::OsRelease::found("ID=ubuntu\n"),
+                build_libnuma_install_plan,
+                LIBNUMA_MANUAL_HINT
+            )
+            .text,
+            apt("libnuma1")
+        );
+        // And each one's own manual advice for a distribution it cannot map.
+        assert_eq!(
+            install_hint_for_read(
+                &crate::hardware_root::OsRelease::found("ID=plan9\n"),
+                build_openmpi_install_plan,
+                OPENMPI_MANUAL_HINT
+            )
+            .text,
+            "install your distribution's OpenMPI runtime package \
+             (providing libmpi.so / libmpi_cxx.so and mpirun)"
+        );
+        assert_eq!(
+            install_hint_for_read(
+                &crate::hardware_root::OsRelease::found("ID=plan9\n"),
+                build_libatomic_install_plan,
+                LIBATOMIC_MANUAL_HINT
+            )
+            .text,
+            "install your distribution's libatomic runtime package (providing libatomic.so.1)"
+        );
+        assert_eq!(
+            install_hint_for_read(
+                &crate::hardware_root::OsRelease::found("ID=plan9\n"),
+                build_libnuma_install_plan,
+                LIBNUMA_MANUAL_HINT
+            )
+            .text,
+            "install your distribution's numactl runtime package (providing libnuma.so.1)"
+        );
+    }
+
+    /// [`install_hint_for_read`] and [`plan_for_os_release_read`] report a
+    /// file that exists but could not be read as itself, not as an unknown
+    /// distribution — the gap `install_hint_for_at`/`plan_for_os_release_at`
+    /// alone cannot close, since by the time they see `text` the distinction
+    /// between "absent" and "unreadable" is already lost.
+    #[test]
+    fn an_unreadable_file_is_reported_as_itself_not_an_unknown_distribution() {
+        let read = crate::hardware_root::OsRelease::Unreadable {
+            path: "/usr/lib/os-release",
+            error: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        let hint = install_hint_for_read(&read, build_openmpi_install_plan, OPENMPI_MANUAL_HINT);
+        assert_eq!(
+            hint.text,
+            format!(
+                "{OPENMPI_MANUAL_HINT}; /usr/lib/os-release could not be read: denied, so the \
+                 distribution cannot be read"
+            )
+        );
+        assert!(!hint.plan_installs);
+
+        let plan = plan_for_os_release_read(&read, build_openmpi_install_plan);
+        assert!(!plan.supported);
+        assert!(plan.commands.is_empty());
+        assert!(
+            plan.reason
+                .starts_with("/usr/lib/os-release could not be read: denied"),
+            "{}",
+            plan.reason
+        );
+    }
+
+    /// `install_hint_for_read`/`plan_for_os_release_read` are the one seam
+    /// `hardware_root::real_os_release()` hands its result to, from here and
+    /// from every caller in the `rocm` binary, so reverting any of them back to
+    /// a raw `/etc/os-release` read is a type error, not a silent regression.
+    /// This still pins the behaviour at the seam itself: an `OsRelease` that
+    /// says the fallback path was read produces the same plan and hint a
+    /// primary-path read with the same content would.
+    #[test]
+    fn a_fallback_read_plans_and_hints_exactly_like_a_primary_read() {
+        let fallback = crate::hardware_root::OsRelease::Found {
+            path: "/usr/lib/os-release",
+            text: "ID=ubuntu\n".to_owned(),
+        };
+        let primary = crate::hardware_root::OsRelease::found("ID=ubuntu\n");
+
+        assert_eq!(
+            plan_for_os_release_read(&fallback, build_openmpi_install_plan),
+            plan_for_os_release_read(&primary, build_openmpi_install_plan),
+        );
+        assert_eq!(
+            install_hint_for_read(&fallback, build_openmpi_install_plan, OPENMPI_MANUAL_HINT),
+            install_hint_for_read(&primary, build_openmpi_install_plan, OPENMPI_MANUAL_HINT),
+        );
+        assert_eq!(
+            install_hint_for_read(&fallback, build_openmpi_install_plan, OPENMPI_MANUAL_HINT).text,
+            "install it with `sudo apt-get update && sudo apt-get install -y openmpi-bin libopenmpi-dev`"
+        );
+    }
+
+    /// The message and the plan it describes, together: an unreadable file
+    /// plans nothing, and both the plan's reason and the hint name the line
+    /// and what to change on it, rather than blaming an unknown distribution.
+    /// The hint does not offer the automatic install, because the plan that
+    /// install runs is this one, and it has no commands.
+    #[test]
+    fn an_unreadable_file_plans_nothing_and_names_its_line() {
+        let text = "ID=ubuntu\nexport ID=debian\n";
+        for (label, build, manual) in BUILDERS {
+            let plan =
+                plan_for_os_release_read(&crate::hardware_root::OsRelease::found(text), build);
+            assert!(!plan.supported, "{label}");
+            assert_eq!(plan.package_manager, None, "{label}");
+            assert!(plan.commands.is_empty(), "{label}");
+            assert!(plan.packages.is_empty(), "{label}");
+            assert!(
+                plan.reason.starts_with(
+                    "/etc/os-release line 2 is not a plain assignment: \"export ID=debian\", \
+                     so the distribution cannot be read; to fix it, remove that line or \
+                     rewrite it as NAME=value. Could not map distribution"
+                ),
+                "{label}: {}",
+                plan.reason
+            );
+            let hint =
+                install_hint_for_read(&crate::hardware_root::OsRelease::found(text), build, manual);
+            assert_eq!(
+                hint,
+                InstallHint {
+                    text: format!(
+                        "{manual}; /etc/os-release line 2 is not a plain assignment: \
+                         \"export ID=debian\", so the distribution cannot be read; to fix it, \
+                         remove that line or rewrite it as NAME=value"
+                    ),
+                    plan_installs: false,
+                },
+                "{label}"
+            );
+            assert_eq!(hint.or("rerun with --yes"), hint.text, "{label}");
+        }
+    }
+
+    /// The same malformed line as
+    /// [`an_unreadable_file_plans_nothing_and_names_its_line`], but read
+    /// through the fallback path: both the plan's reason and the hint must
+    /// name `/usr/lib/os-release`, not `/etc/os-release`. Every malformed-line
+    /// test before this one went through either the bare, hardcoded-`/etc`
+    /// functions or [`crate::hardware_root::OsRelease::found`] (which also
+    /// hardcodes `/etc/os-release`), so a regression that hardcoded the path
+    /// back into `plan_for_os_release_read`/`install_hint_for_read` would
+    /// have passed every one of them.
+    #[test]
+    fn a_fallback_reads_malformed_line_names_the_fallback_path() {
+        let read = crate::hardware_root::OsRelease::Found {
+            path: "/usr/lib/os-release",
+            text: "ID=ubuntu\nexport ID=debian\n".to_owned(),
+        };
+        for (label, build, manual) in BUILDERS {
+            let plan = plan_for_os_release_read(&read, build);
+            assert!(!plan.supported, "{label}");
+            assert!(
+                plan.reason.starts_with(
+                    "/usr/lib/os-release line 2 is not a plain assignment: \
+                     \"export ID=debian\", so the distribution cannot be read; to fix \
+                     it, remove that line or rewrite it as NAME=value. Could not map \
+                     distribution"
+                ),
+                "{label}: {}",
+                plan.reason
+            );
+
+            let hint = install_hint_for_read(&read, build, manual);
+            assert_eq!(
+                hint.text,
+                format!(
+                    "{manual}; /usr/lib/os-release line 2 is not a plain assignment: \
+                     \"export ID=debian\", so the distribution cannot be read; to fix it, \
+                     remove that line or rewrite it as NAME=value"
+                ),
+                "{label}"
+            );
+            assert!(!hint.plan_installs, "{label}");
+        }
+    }
+
+    /// An automatic install is offered exactly when the plan it would run
+    /// installs something: for a recognised distribution, and not for an
+    /// unknown one or an unreadable file.
+    #[test]
+    fn the_automatic_install_is_offered_only_when_its_plan_installs() {
+        for (label, build, manual) in BUILDERS {
+            for text in [
+                "ID=ubuntu\n",
+                "ID=plan9\n",
+                "ID=ubuntu\nNAME=a b\n",
+                "ID=ubuntu\r\n",
+            ] {
+                let plan =
+                    plan_for_os_release_read(&crate::hardware_root::OsRelease::found(text), build);
+                let hint = install_hint_for_read(
+                    &crate::hardware_root::OsRelease::found(text),
+                    build,
+                    manual,
+                );
+                let offered = hint.or("rerun with --yes");
+                let installs = plan.supported && !plan.commands.is_empty();
+                assert_eq!(
+                    offered.ends_with(", or rerun with --yes"),
+                    installs,
+                    "{label}: {text:?}: {offered}"
+                );
+                assert_eq!(hint.plan_installs, installs, "{label}: {text:?}");
+            }
+        }
+        // The unreadable cases say what to change on the line.
+        let crlf = install_hint_for_read(
+            &crate::hardware_root::OsRelease::found("ID=ubuntu\r\n"),
+            build_openmpi_install_plan,
+            "manual",
+        );
+        assert!(
+            crlf.text.ends_with(
+                "to fix it, save the file with LF line endings and no control characters"
+            ),
+            "{}",
+            crlf.text
+        );
+        let unquoted = install_hint_for_read(
+            &crate::hardware_root::OsRelease::found("NAME=a b\n"),
+            build_openmpi_install_plan,
+            "manual",
+        );
+        assert!(
+            unquoted
+                .text
+                .ends_with("to fix it, put that line's value in single quotes"),
+            "{}",
+            unquoted.text
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1297,21 +1498,5 @@ mod tests {
         assert!(plan.package_manager.is_none());
         assert!(plan.commands.is_empty());
         assert!(plan.reason.contains("manually"));
-    }
-
-    #[test]
-    fn install_command_prepends_sudo_only_when_not_root() {
-        let command = InstallCommand::sudo(&["dnf", "install", "-y", "openmpi"]);
-        // Non-root: sudo is prepended, both in the executed argv and the display.
-        assert_eq!(
-            command.resolved_argv(false),
-            vec!["sudo", "dnf", "install", "-y", "openmpi"]
-        );
-        assert_eq!(command.to_string(), "sudo dnf install -y openmpi");
-        // Root: sudo (which may be absent) is dropped from the executed argv.
-        assert_eq!(
-            command.resolved_argv(true),
-            vec!["dnf", "install", "-y", "openmpi"]
-        );
     }
 }

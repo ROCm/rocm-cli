@@ -6,9 +6,9 @@
 //! helpers that derive artifact names and URLs from them.
 //!
 //! The pins live in the workspace-root `runtime-deps.toml` and are turned into
-//! the constants below by `build.rs`. Every consumer — the engine adapters and
-//! the dashboard TUI alike — derives what it needs from those constants, so a
-//! runtime version is spelled exactly once in the repository and two crates
+//! the constants below by `build.rs`. Every consumer — the `rocm` binary and
+//! the Lemonade engine adapter — derives what it needs from those constants, so
+//! a runtime version is spelled exactly once in the repository and two crates
 //! cannot disagree about it.
 
 // `pub const LEMONADE_VERSION: &str = "..."`, one per `runtime-deps.toml` field.
@@ -17,14 +17,14 @@ include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 /// GitHub repository publishing the Lemonade embeddable release archives.
 pub const LEMONADE_GITHUB_REPO: &str = "lemonade-sdk/lemonade";
 
-/// Strip a leading `v` from a release tag (`v11.5.1` -> `11.5.1`).
+/// Strip a leading `v` from a release tag (`v2026.44.1` -> `2026.44.1`).
 #[must_use]
 pub fn strip_v(tag: &str) -> &str {
     tag.strip_prefix('v').unwrap_or(tag)
 }
 
 /// Name of the Lemonade embeddable archive for a host token and extension,
-/// e.g. `lemonade-embeddable-11.5.1-ubuntu-x64.tar.gz`.
+/// e.g. `lemonade-embeddable-2026.44.1-ubuntu-x64.tar.gz`.
 #[must_use]
 pub fn lemonade_archive_name(version: &str, os_arch: &str, extension: &str) -> String {
     format!(
