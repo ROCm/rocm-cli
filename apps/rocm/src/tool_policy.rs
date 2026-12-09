@@ -477,12 +477,39 @@ fn command_head(args: &[String]) -> String {
     head.join(" ")
 }
 
-/// Whether `name` is a subcommand of `rocm config` in the real clap tree, so an
-/// approval card is never offered for a `config` call clap would reject.
-fn is_config_subcommand(name: &str) -> bool {
-    <crate::Cli as clap::CommandFactory>::command()
-        .find_subcommand("config")
-        .is_some_and(|config| config.find_subcommand(name).is_some())
+/// Whether `name`, spelled exactly as the model wrote it, is a subcommand of
+/// `rocm <parent>` in the real clap tree. clap matches subcommand names
+/// case-sensitively and the call runs with the model's spelling, so an approval
+/// card is offered only for a spelling clap accepts. It judges the subcommand
+/// word alone, not the flags or values after it.
+fn is_subcommand_of(parent: &str, name: Option<&String>) -> bool {
+    name.is_some_and(|name| {
+        <crate::Cli as clap::CommandFactory>::command()
+            .find_subcommand(parent)
+            .is_some_and(|parent| parent.find_subcommand(name).is_some())
+    })
+}
+
+/// The refusal for a `rocm <parent>` call whose second word is missing or is
+/// not one of its subcommands, naming the ones it has. The model's own word is
+/// not echoed, as in [`command_head`].
+fn subcommand_refusal(parent: &str) -> String {
+    let cli = <crate::Cli as clap::CommandFactory>::command();
+    let names = cli
+        .find_subcommand(parent)
+        .map(|parent| {
+            parent
+                .get_subcommands()
+                .filter(|subcommand| !subcommand.is_hide_set())
+                .map(|subcommand| subcommand.get_name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    format!(
+        "local assistant cannot use this form of the {parent} command; it needs one of its \
+         subcommands: {names}"
+    )
 }
 
 /// How every model-only refusal ends. "Nothing was changed" rather than
@@ -1043,11 +1070,13 @@ pub(crate) fn chat_rocm_command_action_from_args(
                 command_title: "Runtimes".to_owned(),
             })
         }
-        Some("runtimes") => Ok(ChatRocmCommandAction::Approval {
-            args,
-            pending_title: "Change ROCm runtime".to_owned(),
-            command_title: "Runtimes".to_owned(),
-        }),
+        Some("runtimes") if is_subcommand_of("runtimes", args.get(1)) => {
+            Ok(ChatRocmCommandAction::Approval {
+                args,
+                pending_title: "Change ROCm runtime".to_owned(),
+                command_title: "Runtimes".to_owned(),
+            })
+        }
         Some("engines") if second.as_deref() == Some("install") => {
             Ok(ChatRocmCommandAction::Approval {
                 args,
@@ -1083,7 +1112,7 @@ pub(crate) fn chat_rocm_command_action_from_args(
                 command_title: "Automations".to_owned(),
             })
         }
-        Some("config") if second.as_deref().is_some_and(is_config_subcommand) => {
+        Some("config") if is_subcommand_of("config", args.get(1)) => {
             Ok(ChatRocmCommandAction::Approval {
                 args,
                 pending_title: "Change settings".to_owned(),
@@ -1107,7 +1136,7 @@ pub(crate) fn chat_rocm_command_action_from_args(
         Some("storage") if second.as_deref().is_none_or(|value| value == "report") => {
             Ok(ChatRocmCommandAction::ReadOnly(args))
         }
-        Some("storage") => {
+        Some("storage") if is_subcommand_of("storage", args.get(1)) => {
             ensure_flag(&mut args, "--yes");
             Ok(ChatRocmCommandAction::Approval {
                 args,
@@ -1176,6 +1205,9 @@ pub(crate) fn chat_rocm_command_action_from_args(
                 pending_title: format!("Remote {verb}"),
                 command_title: "Remote".to_owned(),
             })
+        }
+        Some(command @ ("config" | "runtimes" | "storage")) => {
+            bail!("{}", subcommand_refusal(command))
         }
         Some(command) => bail!("local assistant cannot use unsupported rocm command `{command}`"),
         None => bail!("rocm_command requires at least one argument"),
@@ -2387,7 +2419,7 @@ mod tests {
     #[test]
     fn config_set_permissions_classifies_as_approval() {
         // Permission escalation MUST route through approval — the classifier
-        // routes any `config <sub>` (catch-all) to Approval. Verify both modes.
+        // routes every real `config` subcommand to Approval. Verify both modes.
         for mode in ["full_access", "ask"] {
             let action = chat_rocm_command_action_from_args(vec![
                 "config".to_owned(),
@@ -2801,28 +2833,50 @@ mod tests {
         assert!(problems.is_empty(), "\n{}", problems.join("\n"));
     }
 
-    /// `rocm config` takes a subcommand, so a call whose second word is not one
-    /// fails in clap after approval. The table test above asks only about the
-    /// bare path and the real subcommands, so the unknown words are held here.
+    /// `rocm config`, `runtimes` and `storage` take a subcommand, so a call whose
+    /// second word is not one, in the spelling the call runs with, fails in clap
+    /// after approval. The table test above asks only about the real paths, so
+    /// the unknown words are held here, with the refusal that names the
+    /// subcommands the model may use instead.
     #[test]
-    fn config_is_offered_only_with_a_config_subcommand() {
+    fn approval_is_offered_only_for_a_real_subcommand() {
         use crate::test_support::owned_argv;
-        for argv in [
-            vec!["config"],
-            vec!["config", "bogus"],
-            vec!["config", "--json"],
+        for (argv, offered) in [
+            (vec!["config"], "show"),
+            (vec!["config", "bogus"], "show"),
+            (vec!["config", "--json"], "show"),
+            (vec!["config", "SET-TELEMETRY", "off"], "set-telemetry"),
+            (vec!["runtimes", "bogus"], "activate"),
+            (vec!["storage", "bogus"], "remove-downloads"),
         ] {
-            let argv = owned_argv(&argv);
+            let error = chat_rocm_command_action_from_args(owned_argv(&argv))
+                .expect_err(&format!("`rocm {}` fails in clap", argv.join(" ")))
+                .to_string();
             assert!(
-                chat_rocm_command_action_from_args(argv.clone()).is_err(),
-                "`rocm {}` fails in clap, so the assistant must not offer it",
+                error.contains("needs one of its subcommands") && error.contains(offered),
+                "`rocm {}` is refused with the subcommands it has, got: {error}",
                 argv.join(" ")
             );
+            assert!(
+                !error.contains("bogus"),
+                "the model's own word is not echoed: {error}"
+            );
         }
-        assert!(matches!(
-            chat_rocm_command_action_from_args(owned_argv(&["config", "set-telemetry", "off"])),
-            Ok(ChatRocmCommandAction::Approval { .. })
-        ));
+        for (argv, title) in [
+            (vec!["config", "set-telemetry", "off"], "Config"),
+            (vec!["runtimes", "activate", "a-runtime"], "Runtimes"),
+            (vec!["storage", "remove-downloads"], "Storage"),
+        ] {
+            match chat_rocm_command_action_from_args(owned_argv(&argv)) {
+                Ok(ChatRocmCommandAction::Approval { command_title, .. }) => {
+                    assert_eq!(command_title, title);
+                }
+                other => panic!(
+                    "`rocm {}` is offered for approval: {other:?}",
+                    argv.join(" ")
+                ),
+            }
+        }
         assert!(matches!(
             chat_rocm_command_action_from_args(owned_argv(&["config", "show"])),
             Ok(ChatRocmCommandAction::ReadOnly(_))
