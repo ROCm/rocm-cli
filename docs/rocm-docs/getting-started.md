@@ -30,8 +30,8 @@ Before you start, you need:
     Applying the plan needs `sudo`.
   - WSL2: Windows 11 with the AMD Adrenalin driver that supports WSL, Ubuntu
     24.04 or newer inside WSL, and ROCDXG installed in WSL. `rocm install driver`
-    plans the ROCDXG install and applies it with `--yes`. See
-    [ROCm CLI on WSL2](install/wsl.md).
+    plans the ROCDXG install and applies it with `--yes`, which needs `sudo`.
+    See [ROCm CLI on WSL2](install/wsl.md).
   - Windows: the AMD display driver. `rocm install driver` reports its version
     and age and installs nothing.
 - **A network connection.** The ROCm runtime, the serving engine, and the model
