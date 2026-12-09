@@ -38,9 +38,9 @@
 
 use base64::Engine as _;
 use chrono::DateTime;
+use rocm_core::crypto::sha256_hex;
 use rocm_core::report_delivery::SUBJECT_TAG;
 use rocm_core::{ReadOutcome, ReportWeek};
-use sha2::{Digest, Sha256};
 
 /// The earliest day a report can have been sent, as days since 1970-01-01:
 /// 2026-10-05, the day the code that writes reports first landed in this
@@ -150,7 +150,7 @@ pub(crate) fn parse_eml(bytes: &[u8], today: i64) -> Message {
         id_digest: headers
             .message_id
             .as_deref()
-            .map(|id| format!("{:x}", Sha256::digest(id.trim().as_bytes()))),
+            .map(|id| sha256_hex(id.trim().as_bytes())),
         week: headers
             .date
             .as_deref()

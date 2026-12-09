@@ -693,8 +693,13 @@ rocm serve qwen --verbose --device gpu_required")]
         tool_call_parser: Option<String>,
         /// Fraction of each GPU's TOTAL VRAM that vLLM may claim for weights and
         /// KV cache (`0.0 < value <= 1.0`). Omitted by default, so vLLM applies
-        /// its own default. Lower it when a small model should not reserve most
-        /// of a large card. Applies to vLLM only.
+        /// its own default, except on a GPU that shares system memory (an APU),
+        /// where 0.3 is used and the serve output says so (not on a host with more
+        /// than one usable GPU, nor when `HIP_VISIBLE_DEVICES` or
+        /// `ROCR_VISIBLE_DEVICES` is set; a host whose usable GPUs cannot be read
+        /// counts as having one, so the default still applies there). Lower it when
+        /// a small model should not reserve most of a large card. Applies to vLLM
+        /// only.
         // Taken as a string with `allow_hyphen_values` rather than a clap `f64` so a
         // negative fraction reaches `parse_gpu_memory_utilization` and gets the domain
         // error naming the valid range, instead of clap rejecting `-0.2` as an unknown
@@ -913,6 +918,28 @@ mod tests {
     #[test]
     fn cli_command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// The `--gpu-memory-utilization` help says what `rocm serve` applies on a GPU
+    /// that shares system memory. A doc comment cannot be built from a constant,
+    /// so the figure in it is tied to the one the serve transform uses here.
+    #[test]
+    fn the_memory_flag_help_names_the_fraction_rocm_serve_applies() {
+        let command = Cli::command();
+        let serve = command
+            .find_subcommand("serve")
+            .expect("`rocm serve` is a subcommand");
+        let help = serve
+            .get_arguments()
+            .find(|arg| arg.get_id() == "gpu_memory_utilization")
+            .and_then(|arg| arg.get_long_help().or_else(|| arg.get_help()))
+            .expect("the flag has help")
+            .to_string();
+        let applied = format!(
+            "where {} is used",
+            rocm_core::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION
+        );
+        assert!(help.contains(&applied), "{help}");
     }
 
     /// The serve wizard in the dashboard lists "automatic" followed by the

@@ -6069,12 +6069,7 @@ fn carve_out_as_rendered() -> String {
 
 #[given("a machine whose only GPU shares system memory, with the pool it may use readable")]
 async fn machine_with_a_readable_shared_pool(world: &mut E2eWorld) {
-    plant_single_gpu_with_memory(
-        world,
-        GFX1151_TARGET_VERSION,
-        Some(CARVE_OUT_BYTES),
-        Some(APERTURE_BYTES),
-    );
+    plant_the_shared_pool_apu(world);
 }
 
 #[given("a machine whose only GPU shares system memory, with the pool it may use unreadable")]
@@ -6135,6 +6130,79 @@ async fn machine_with_two_amd_cards(world: &mut E2eWorld) {
     plant_amd_smi_reporting_one_gpu(world, CARVE_OUT_BYTES);
 }
 
+/// A KFD compute node for a discrete card (gfx1100) beside the APU
+/// [`plant_single_gpu_with_memory`] planted as node `1`: the second usable GPU.
+fn plant_second_kfd_gpu(world: &E2eWorld) {
+    let node = simulated_host_root(world).join("sys/class/kfd/kfd/topology/nodes/2");
+    std::fs::create_dir_all(&node).expect("failed to create the planted second KFD node");
+    std::fs::write(
+        node.join("properties"),
+        format!("cpu_cores_count 0\nsimd_count 96\ngfx_target_version {GFX1100_TARGET_VERSION}\n"),
+    )
+    .expect("failed to write the planted second KFD node properties");
+}
+
+/// The APU every scenario of this cluster plants, with the pool it may use
+/// readable.
+fn plant_the_shared_pool_apu(world: &mut E2eWorld) {
+    plant_single_gpu_with_memory(
+        world,
+        GFX1151_TARGET_VERSION,
+        Some(CARVE_OUT_BYTES),
+        Some(APERTURE_BYTES),
+    );
+}
+
+#[given(
+    "a machine whose only GPU shares system memory, and whose GPU visibility mask names a GPU by UUID"
+)]
+async fn machine_whose_gpu_mask_names_a_uuid(world: &mut E2eWorld) {
+    // Any visibility mask is declined (the host's gfx target is read without it,
+    // so one GPU after the mask is not necessarily the one the target names), and
+    // one naming a GPU by UUID is also one the ordinal-only usable-GPU probe
+    // cannot interpret (`rocm_core::usable_amd_gpu_indices` answers "unknown").
+    // The host has a single GPU, so this is the APU-only host that pays for the
+    // rule, as the module comment above serve-80 says.
+    plant_the_shared_pool_apu(world);
+    world.command_env.push((
+        "HIP_VISIBLE_DEVICES",
+        "GPU-0123456789abcdef0123456789abcdef".into(),
+    ));
+}
+
+#[given("a machine whose integrated GPU shares system memory, beside a second GPU it can use")]
+async fn machine_with_a_second_usable_gpu(world: &mut E2eWorld) {
+    // The APU of `plant_the_shared_pool_apu` and a discrete card in the KFD
+    // topology. The host's single gfx target names a part, and with two usable
+    // GPUs nothing says it is the one the server will use.
+    plant_the_shared_pool_apu(world);
+    plant_second_kfd_gpu(world);
+}
+
+#[given(
+    "a machine whose integrated GPU shares system memory, beside a second GPU, with a visibility mask keeping only the integrated one"
+)]
+async fn machine_with_a_mask_keeping_only_the_apu(world: &mut E2eWorld) {
+    // The same two GPUs, with `HIP_VISIBLE_DEVICES` leaving the APU (ordinal 0,
+    // the first KFD node) as the only one this launch can use, which is the one
+    // way a user pins a launch to the APU on such a host.
+    plant_the_shared_pool_apu(world);
+    plant_second_kfd_gpu(world);
+    world.command_env.push(("HIP_VISIBLE_DEVICES", "0".into()));
+}
+
+#[given(
+    "a machine whose integrated GPU shares system memory, beside a second GPU, with a visibility mask keeping only the second one"
+)]
+async fn machine_with_a_mask_keeping_only_the_second_gpu(world: &mut E2eWorld) {
+    // The same two GPUs, with `HIP_VISIBLE_DEVICES` leaving the discrete card
+    // (ordinal 1, the second KFD node) as the only usable GPU. The host-wide gfx
+    // target still names the APU, which is the mismatch a one-GPU count cannot see.
+    plant_the_shared_pool_apu(world);
+    plant_second_kfd_gpu(world);
+    world.command_env.push(("HIP_VISIBLE_DEVICES", "1".into()));
+}
+
 /// Put an `amd-smi` on PATH that reports exactly one GPU of `total_vram_bytes`,
 /// and let the pre-flight launch it.
 ///
@@ -6168,9 +6236,16 @@ fn plant_amd_smi_reporting_one_gpu(world: &mut E2eWorld, total_vram_bytes: u64) 
         "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = metric ]; then\n    printf '%s' \
          '{payload}'\n    exit 0\n  fi\ndone\nexit 1\n"
     );
+    install_amd_smi(world, &script);
+}
+
+/// Install `script` as the one `amd-smi` in reach of the launched CLI, and let
+/// the KFD pre-flight launch it. [`plant_amd_smi_reporting_one_gpu`] documents
+/// why each of the two seams below is needed.
+fn install_amd_smi(world: &mut E2eWorld, script: &str) {
     rocm_core::fake_executable::write_fake_executable(
         &shared_pool_bin_dir(world).join("amd-smi"),
-        &script,
+        script,
     )
     .expect("failed to write the fake amd-smi");
 

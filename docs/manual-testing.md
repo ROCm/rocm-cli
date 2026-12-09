@@ -213,8 +213,9 @@ Expected result:
   `--approve-replacing-active-default` as the flag to add.
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
-- `rocm install sdk ... --dry-run` never prompts or refuses, whatever the
-  active default is: the preview stops before the gate.
+- `rocm install sdk ... --dry-run` never prompts, whatever the active default
+  is: the preview stops before the consent gate. It does refuse what the install
+  would refuse before that gate: see the no-GPU line below.
 - Which source a preview reads follows the request, and the plan's
   `canonical_source:`, `index_url:` and `source_layout_generation:` lines say so.
   With no pin, `--channel release --family gfx1200` reads
@@ -294,8 +295,11 @@ Expected result:
   hardware-verified build for the ROCm line (the vLLM ROCm 10.x row's exact
   torchaudio pin, when that row has one) or the newest published one, which it
   marks as not hardware-verified (a real install also logs that as a `Note:`).
-  On a host with no detectable AMD GPU the preview reports `device_target: undetermined` and a real install refuses
-  rather than pulling every published device payload.
+  On a host with no detectable AMD GPU the preview prints its plan with
+  `device_target: undetermined`, adds a `dry_run_refusal: a real install would
+  fail: ...` line, and exits non-zero, because the real install refuses there
+  rather than pulling every published device payload. Scenario `runtime-34`
+  covers it; neither refusal tells you to use `--dry-run`.
 - rocm-cli chooses the newest exact ROCm build suffix common to the SDK package
   and the PyTorch stack for the current Python/platform wheel tags, then pins
   all four packages in one pip transaction.
@@ -497,6 +501,36 @@ A negative device index depends on how it is written. The parser accepts
 `3`, which the `not_applicable` description covers. With a space,
 `--device-index -1` is read as an unknown option and exits `2` like any other
 usage error, which the `unknown_id` description covers.
+
+## 2d. Integrated or discrete
+
+On a machine with an AMD integrated GPU, check what `rocm examine --json`
+reports for it under `gpus`:
+
+```bash
+rocm examine --framework skip --json
+```
+
+Expected result:
+
+- Each AMD GPU carries a `gfx_target`, and an integrated one carries
+  `is_apu: true`. On a Ryzen 7000 desktop without a `G` suffix (Raphael) the
+  iGPU is `gfx1036`; on a Ryzen 8000G desktop or a Ryzen 7040 or 8040 laptop
+  (Phoenix, Hawk Point) `gfx1103`; on a Ryzen 6000 laptop `gfx1035`; on a
+  Krackan Point laptop (Radeon 860M or 840M) `gfx1152`, never `gfx1150`; on a
+  Ryzen 4000 or 5000 machine `gfx90c`; on a Ryzen 2000 or 3000 laptop (Raven
+  Ridge or Picasso) `gfx902` or `gfx909`,
+  which today only the kernel reports, so an `is_apu: false` there means the
+  topology's target did not reach the verdict. With `amdgpu` not loaded such a
+  laptop still reports an empty `gfx_target` and `is_apu: false`: no lookup
+  table names Raven or Picasso, which is a known gap rather than a regression.
+- A discrete card beside it carries `is_apu: false`, and `has_apu` and
+  `has_discrete_amd` are both `true`. An iGPU reported with `is_apu: false`, or
+  an iGPU-only machine with `has_discrete_amd: true`, is a regression unless
+  the GPU's `gfx_target` is empty (an unidentified row is reported as discrete
+  on purpose).
+- On a machine whose only GPU is the iGPU, `rocm serve` does not warn about low
+  VRAM.
 
 ## 3. Lemonade GPU Verification
 
@@ -1953,8 +1987,10 @@ Expected result:
 
 - The summary reports the server did not become ready, and carries a `note:`
   saying the serve attempt ran out of GPU memory.
-- The note names both knobs: `--gpu-memory-utilization` (with its `(0, 1]`
-  domain spelled out) and `--gpu <index>`.
+- The note names both knobs: `--gpu-memory-utilization` and `--gpu <index>`. This
+  launch passed `--gpu-memory-utilization 1`, so the advice names that fraction
+  and says to go below it; on a launch that passed no value it is vLLM's own
+  default advice, with the `(0, 1]` domain spelled out and a worked `0.5`.
 - It states that lowering the reservation will not help if the model simply does
   not fit, and points at a smaller or quantized model instead.
 - It ends with a runnable `rocm diagnose --symptom '…'`. Paste that line
@@ -2141,6 +2177,70 @@ plain Python traceback) it is the same line and no vLLM cause follows. On native
 Windows it reads `Engine: vllm (named with --engine; no entry for vllm exists
 on this OS, so the flag changed nothing).`, and the rest of the report is the
 same as without `--engine`.
+
+### 6f. The APU memory default
+
+Needs an APU host (for example Strix Halo, native or WSL2) with no discrete GPU
+beside it and neither `HIP_VISIBLE_DEVICES` nor `ROCR_VISIBLE_DEVICES` set. Run
+without `--gpu-memory-utilization`:
+
+```bash
+rocm serve <small model> --engine vllm
+```
+
+Expected result:
+
+- The serve prints a `note:` saying vLLM was given a smaller memory reservation,
+  and the service record the launch wrote, `<data>/services/<service-id>.json`,
+  carries `--gpu-memory-utilization 0.3` among the `required_flags` of its
+  `engine_recipe_json`. Do not look for it on the plain form's
+  `engine_recipe_required_flags:` line: that line prints the recipe as requested,
+  before the launch decides the default under the launch lock, so it does not
+  show the 0.3.
+- With that server still running, run the same plain `rocm serve <small model>
+  --engine vllm` again: it reuses that server, because the server was started with
+  exactly the recipe this request produces (the default included), and the output
+  still carries the `note:` about the 0.3 reservation. The exemption that lets a
+  server started *without* the default be reused as it is needs one started by a
+  build that predates the default, so it has no manual step on a current build;
+  serve-79 and the unit tests in
+  [`launch_recipe.rs`](../apps/rocm/src/service_launch/launch_recipe.rs) cover it.
+- Still with that server running, run `rocm serve <small model> --engine vllm
+  --gpu-memory-utilization 0.8`: it is refused over "different serve options",
+  because the running server's recipe carries 0.3 and this request's carries 0.8.
+- Stop that server (`rocm services stop <service id> --yes`) and run the 0.8
+  command again: it launches a new server, whose recipe carries 0.8, and no
+  default note is printed.
+- The same note is printed on the other outputs. Piped (`rocm serve ... | cat`) it
+  is a `note:` line in the plain output; with `--verbose` (or `--foreground`) it
+  is printed before the engine log starts streaming; and `rocm serve <small model>
+  --engine vllm --verbose` against the server still running from above says the
+  model is already being served and notes the reservation it runs with.
+  Scenarios serve-84, serve-85 and serve-86 (respectively) cover these; this step
+  is for a real host.
+- On a host with more than one usable GPU (a discrete one beside the APU), no
+  default is applied and no note is printed. Neither is it when
+  `HIP_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` is set, whatever the mask leaves:
+  the APU's ordinal alone, the discrete card's alone, a UUID. An APU-only host
+  that sets a mask keeps vLLM's own default too; that is the cost of not guessing
+  which GPU a mask leaves. If the usable set cannot be read and no mask is set it
+  counts as one GPU and the default is applied. Scenarios serve-81 (two usable
+  GPUs), serve-82 (a mask keeping the APU), serve-87 (a mask keeping the discrete
+  card) and serve-80 (a UUID mask on an APU-only host) cover these against a
+  planted kernel topology (they are in
+  [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature),
+  where the comment above serve-80 says why); this step is for a real host.
+- A model whose catalog recipe already sets `--gpu-memory-utilization` keeps
+  that value and prints no default note. No recipe in
+  [model_catalog.json](../crates/rocm-core/src/model_catalog.json) sets one today,
+  so there is no manual step; the unit test
+  `the_default_never_overrides_a_value_the_user_or_recipe_chose` covers it.
+- A model larger than 0.3 of the machine's memory fails to start under the
+  default; the `note:` printed with the default says a larger value is needed.
+  The out-of-memory note that follows does not repeat that announcement as advice,
+  and does not say that vLLM reserves ~90%: the `note:` is the one place the
+  summary says `rocm-cli` limited the reservation to 0.3. The engine's own failure
+  message in the service log states the 0.3 and suggests a value below it.
 
 ## 7. vLLM Endpoint Key Coverage
 
@@ -3182,7 +3282,7 @@ ROCM_CLI_CACHE_DIR=$SANDBOX/rocm-cache/ \
 Expected result: exit 0, `removed cache <sandbox>/rocm-cache`, the link is
 gone, and `real-cache/keep` is still there.
 
-## 22. vLLM SDK 10.1 Retained Stack
+## 22. vLLM SDK 10.1 Retained Stack and 10.2 Discovery
 
 On a Linux or WSL host with a supported AMD GPU and an installed ROCm 10.1
 wheel runtime, record that runtime's exact `torch`, `torchvision`, and
@@ -3203,6 +3303,14 @@ runtime and confirm GPU inference succeeds. The offline checks are the
 scenarios in
 [vllm_companion.feature](../tests/e2e-cucumber/features/vllm_companion.feature);
 they do not replace this live GPU acceptance check.
+
+Where a ROCm 10.2 wheel runtime is also installed, and the highest `0.32` vLLM
+build on the 10.2 row's `vllm_index_url` (in
+[discover_builds.rs](../engines/vllm/src/discover_builds.rs)) is a `.rocm103`
+one, run the same reinstall with that runtime's key. Check that the install
+output notes the skipped `.rocm103` builds, and that
+`<runtime>/bin/python -c "import importlib.metadata as m; print(m.version('vllm'))"`
+prints a version that does not end in `.rocm103`.
 
 ## 23. One-Shot Local Chat With No Built-In Assistant Running
 
