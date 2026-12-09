@@ -601,12 +601,12 @@ mod tests {
     const CLI_B: &str = "apps/rocm/src/b.rs";
 
     /// A free function with `statements` lines in its body, plus the lines that
-    /// open and close it. `salt` changes the body, so two functions with
-    /// different salts are not clones.
-    fn function(visibility: &str, name: &str, statements: usize, salt: u32) -> String {
+    /// open and close it. `variant` changes the body, so two functions with
+    /// different variants are not clones.
+    fn function(visibility: &str, name: &str, statements: usize, variant: u32) -> String {
         let mut body = String::new();
         for i in 0..statements {
-            let _ = writeln!(body, "    let v{i} = value + {};", i as u32 + salt);
+            let _ = writeln!(body, "    let v{i} = value + {};", i as u32 + variant);
         }
         format!("{visibility}fn {name}(value: u32) -> u32 {{\n{body}    value\n}}\n")
     }
