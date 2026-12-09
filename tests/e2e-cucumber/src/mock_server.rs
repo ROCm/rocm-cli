@@ -1088,6 +1088,12 @@ pub struct ServiceRecordOptions {
     /// that probe, so the first scripted reply goes to the request the scenario
     /// is about instead of being consumed by readiness.
     pub inference_verified: bool,
+    /// The engine recipe the service recorded when it was launched, as the JSON
+    /// string `rocm serve` writes (`engine_recipe_json`). `None` (the default)
+    /// keeps the historical `null`, a service launched with no recipe. Reuse
+    /// requires it to equal the requested recipe, so a scenario about reusing a
+    /// server started with a recipe sets it.
+    pub engine_recipe_json: Option<&'static str>,
 }
 
 impl Default for ServiceRecordOptions {
@@ -1102,6 +1108,7 @@ impl Default for ServiceRecordOptions {
             runtime_id: None,
             host: None,
             inference_verified: false,
+            engine_recipe_json: None,
         }
     }
 }
@@ -1157,7 +1164,7 @@ pub fn write_service_record_with(
         "env_id": null,
         "device_policy": null,
         "gpu_indices": [],
-        "engine_recipe_json": null,
+        "engine_recipe_json": options.engine_recipe_json,
         "restart_count": 0,
         "last_restart_unix_ms": null,
         "manifest_path": services_dir.join("e2e-mock.json"),

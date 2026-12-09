@@ -38,6 +38,8 @@
 //! one calls it.
 //!
 //! - `endpoint_auth`: bind-host validation and the endpoint API key checks.
+//! - `launch_recipe`: the recipe a launch asks for, with the shared-memory
+//!   default settled from the live services the transaction reads under the lock.
 //! - `launch_transaction`: the locked port allocation decision, the cleanup of a
 //!   failed launch, the reuse refusals, and the guarded read-modify-write
 //!   (`update_managed_record_on_disk`) every launch write after the claim goes
@@ -55,6 +57,7 @@
 mod attach;
 mod endpoint_auth;
 mod helper_autostart;
+mod launch_recipe;
 mod launch_transaction;
 mod readiness;
 mod spawn;
@@ -70,7 +73,8 @@ pub(crate) use endpoint_auth::{
 pub(crate) use helper_autostart::{
     ensure_background_helper_running, ensure_background_helper_running_quiet,
 };
-pub(crate) use launch_transaction::{managed_service_reuse_refusal, no_usable_gpu_refusal};
+pub(crate) use launch_recipe::RequestedRecipe;
+pub(crate) use launch_transaction::no_usable_gpu_refusal;
 pub(crate) use readiness::{
     StopWatch, e2e_simulate_oom_launch, e2e_simulate_startup_exit,
     managed_engine_exit_failure_detail, managed_service_stop_marker_present,

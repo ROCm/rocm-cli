@@ -1987,8 +1987,10 @@ Expected result:
 
 - The summary reports the server did not become ready, and carries a `note:`
   saying the serve attempt ran out of GPU memory.
-- The note names both knobs: `--gpu-memory-utilization` (with its `(0, 1]`
-  domain spelled out) and `--gpu <index>`.
+- The note names both knobs: `--gpu-memory-utilization` and `--gpu <index>`. This
+  launch passed `--gpu-memory-utilization 1`, so the advice names that fraction
+  and says to go below it; on a launch that passed no value it is vLLM's own
+  default advice, with the `(0, 1]` domain spelled out and a worked `0.5`.
 - It states that lowering the reservation will not help if the model simply does
   not fit, and points at a smaller or quantized model instead.
 - It ends with a runnable `rocm diagnose --symptom '…'`. Paste that line
@@ -2175,6 +2177,70 @@ plain Python traceback) it is the same line and no vLLM cause follows. On native
 Windows it reads `Engine: vllm (named with --engine; no entry for vllm exists
 on this OS, so the flag changed nothing).`, and the rest of the report is the
 same as without `--engine`.
+
+### 6f. The APU memory default
+
+Needs an APU host (for example Strix Halo, native or WSL2) with no discrete GPU
+beside it and neither `HIP_VISIBLE_DEVICES` nor `ROCR_VISIBLE_DEVICES` set. Run
+without `--gpu-memory-utilization`:
+
+```bash
+rocm serve <small model> --engine vllm
+```
+
+Expected result:
+
+- The serve prints a `note:` saying vLLM was given a smaller memory reservation,
+  and the service record the launch wrote, `<data>/services/<service-id>.json`,
+  carries `--gpu-memory-utilization 0.3` among the `required_flags` of its
+  `engine_recipe_json`. Do not look for it on the plain form's
+  `engine_recipe_required_flags:` line: that line prints the recipe as requested,
+  before the launch decides the default under the launch lock, so it does not
+  show the 0.3.
+- With that server still running, run the same plain `rocm serve <small model>
+  --engine vllm` again: it reuses that server, because the server was started with
+  exactly the recipe this request produces (the default included), and the output
+  still carries the `note:` about the 0.3 reservation. The exemption that lets a
+  server started *without* the default be reused as it is needs one started by a
+  build that predates the default, so it has no manual step on a current build;
+  serve-79 and the unit tests in
+  [`launch_recipe.rs`](../apps/rocm/src/service_launch/launch_recipe.rs) cover it.
+- Still with that server running, run `rocm serve <small model> --engine vllm
+  --gpu-memory-utilization 0.8`: it is refused over "different serve options",
+  because the running server's recipe carries 0.3 and this request's carries 0.8.
+- Stop that server (`rocm services stop <service id> --yes`) and run the 0.8
+  command again: it launches a new server, whose recipe carries 0.8, and no
+  default note is printed.
+- The same note is printed on the other outputs. Piped (`rocm serve ... | cat`) it
+  is a `note:` line in the plain output; with `--verbose` (or `--foreground`) it
+  is printed before the engine log starts streaming; and `rocm serve <small model>
+  --engine vllm --verbose` against the server still running from above says the
+  model is already being served and notes the reservation it runs with.
+  Scenarios serve-84, serve-85 and serve-86 (respectively) cover these; this step
+  is for a real host.
+- On a host with more than one usable GPU (a discrete one beside the APU), no
+  default is applied and no note is printed. Neither is it when
+  `HIP_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` is set, whatever the mask leaves:
+  the APU's ordinal alone, the discrete card's alone, a UUID. An APU-only host
+  that sets a mask keeps vLLM's own default too; that is the cost of not guessing
+  which GPU a mask leaves. If the usable set cannot be read and no mask is set it
+  counts as one GPU and the default is applied. Scenarios serve-81 (two usable
+  GPUs), serve-82 (a mask keeping the APU), serve-87 (a mask keeping the discrete
+  card) and serve-80 (a UUID mask on an APU-only host) cover these against a
+  planted kernel topology (they are in
+  [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature),
+  where the comment above serve-80 says why); this step is for a real host.
+- A model whose catalog recipe already sets `--gpu-memory-utilization` keeps
+  that value and prints no default note. No recipe in
+  [model_catalog.json](../crates/rocm-core/src/model_catalog.json) sets one today,
+  so there is no manual step; the unit test
+  `the_default_never_overrides_a_value_the_user_or_recipe_chose` covers it.
+- A model larger than 0.3 of the machine's memory fails to start under the
+  default; the `note:` printed with the default says a larger value is needed.
+  The out-of-memory note that follows does not repeat that announcement as advice,
+  and does not say that vLLM reserves ~90%: the `note:` is the one place the
+  summary says `rocm-cli` limited the reservation to 0.3. The engine's own failure
+  message in the service log states the 0.3 and suggests a value below it.
 
 ## 7. vLLM Endpoint Key Coverage
 

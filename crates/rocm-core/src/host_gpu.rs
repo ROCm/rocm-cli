@@ -644,8 +644,14 @@ fn host_primary_gpu_name(windows_inventory: Option<&WindowsExamineInventory>) ->
 
 /// Whether a GPU visibility mask is narrowing what the engine can see, so a
 /// HIP ordinal no longer indexes the host's own device order.
+///
+/// Read by [`pinned_gpu_name`] and by `rocm serve`'s APU memory default: both
+/// answer from a host-wide fact (the primary adapter's name, the lowest-numbered
+/// KFD node's gfx target) that a mask can make describe a GPU the launch does not
+/// use, so both decline while one is set.
 #[cfg(target_os = "linux")]
-fn gpu_visibility_mask_in_effect() -> bool {
+#[must_use]
+pub fn gpu_visibility_mask_in_effect() -> bool {
     gpu_visibility::visibility_mask_in_effect()
 }
 
@@ -653,7 +659,8 @@ fn gpu_visibility_mask_in_effect() -> bool {
 /// [`visibility_mask_from_env`]), so nothing here can observe a mask. A mask
 /// reader for another platform must extend this rather than leave it `false`.
 #[cfg(not(target_os = "linux"))]
-const fn gpu_visibility_mask_in_effect() -> bool {
+#[must_use]
+pub const fn gpu_visibility_mask_in_effect() -> bool {
     false
 }
 
