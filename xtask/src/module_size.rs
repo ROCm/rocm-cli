@@ -171,11 +171,27 @@ fn evaluate() -> Result<Outcome> {
 /// The whole check on one `cargo metadata --no-deps` document, so a test can feed
 /// it the output for a workspace of its own.
 fn evaluate_metadata(stdout: &[u8]) -> Result<Outcome> {
+    let (_, files) = counted_files(stdout)?;
+    outcome_of(&files, MAX_PRODUCTION_LINES)
+}
+
+/// The workspace root and the production line count of every source file the
+/// size check counts, keyed by path relative to the root with `/` separators.
+fn counted_files(stdout: &[u8]) -> Result<(PathBuf, Vec<(String, usize)>)> {
     let metadata: Metadata =
         serde_json::from_slice(stdout).context("failed to parse `cargo metadata` output")?;
     let packages: Vec<Package> = metadata.packages.iter().map(Package::from).collect();
     let files = collect(&metadata.workspace_root, &packages)?;
-    outcome_of(&files, MAX_PRODUCTION_LINES)
+    Ok((metadata.workspace_root, files))
+}
+
+/// The workspace root and every source file the size check counts (not
+/// test-gated, not under a `tests`, `benches` or `examples` directory), as
+/// paths relative to the root with `/` separators. The duplicate-helper check
+/// reads these files, so it scans the same set the size check measures.
+pub(crate) fn production_source_files() -> Result<(PathBuf, Vec<String>)> {
+    let (root, files) = counted_files(&paths::run_cargo_metadata(&["--no-deps"])?)?;
+    Ok((root, files.into_iter().map(|(path, _)| path).collect()))
 }
 
 /// Checking no files at all means the walk is broken, not that the tree is

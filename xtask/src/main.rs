@@ -21,6 +21,7 @@ mod crate_edges;
 mod cross_crate_reads;
 mod dash_text_edit_contract;
 mod demos;
+mod duplicate_helpers;
 mod e2e;
 mod e2e_prewarm;
 mod e2e_prewarm_vision;
@@ -167,6 +168,12 @@ pub(crate) enum Command {
     /// is one limit for every file and no way to exempt one; the definition is
     /// in `xtask/src/module_size.rs`.
     CheckModuleSize,
+    /// Fail if a helper function was copied into a second file, or a function
+    /// reuses the name of a public helper in `rocm-core` or
+    /// `rocm-engine-protocol`, and the group is not listed with a reason in
+    /// `duplicate-helpers.toml`; also fail on a listed group that is gone. The
+    /// rules are in `xtask/src/duplicate_helpers.rs`.
+    CheckDuplicateHelpers,
     /// Fail if a production source file (a `.rs` file under `apps/*/src`,
     /// `crates/*/src` or `engines/*/src`), or a `.rs` file under `xtask/src`,
     /// `tests/e2e-cucumber/src` or `tests/e2e-cucumber/tests`, has no entry in
@@ -463,6 +470,7 @@ fn run() -> Result<()> {
         command @ Command::PrePushCheck { .. } => run_pre_push_check(command, prepush::run)?,
         Command::CheckCrateEdges => crate_edges::run()?,
         Command::CheckModuleSize => module_size::run()?,
+        Command::CheckDuplicateHelpers => duplicate_helpers::run()?,
         Command::CheckArchitectureDoc => architecture_doc::run()?,
         Command::Catalog { check } => catalog::run(check)?,
         Command::EvalFixtures { check } => eval_fixtures::run(check)?,
