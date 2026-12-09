@@ -34,6 +34,11 @@ Keep this link above the marker. -->
 For the full documentation, see the
 [ROCm CLI documentation](https://rocm.docs.amd.com/projects/rocm-cli/en/latest/).
 
+> [!IMPORTANT]
+> **Tech Preview:** This software is provided as-is, without warranty or
+> guarantee of stability. APIs, commands, and behavior might change without
+> notice. Intended for experimentation and early feedback only.
+
 <!-- platform-support-table-start -->
 | Platform | Prebuilt binary | Notes |
 |---|---|---|
@@ -72,11 +77,6 @@ The check reads the `ldconfig` cache. A host that provides these libraries some
 other way (`LD_LIBRARY_PATH`, a Nix or Guix profile) can set
 `ROCM_CLI_DISABLE_LEMONADE_HOST_LIBRARY_CHECK=1`: the shortfall is then printed
 as a warning and Lemonade goes ahead.
-
-> [!IMPORTANT]
-> **Tech Preview:** This software is provided as-is, without warranty or
-> guarantee of stability. APIs, commands, and behavior might change without
-> notice. Intended for experimentation and early feedback only.
 
 ## Manifesto
 
@@ -507,7 +507,8 @@ anywhere without a GPU or daemon.
 
 On Linux and WSL, the embedded daemon also discovers loaded models from a
 separately running local Lemonade server at `127.0.0.1:13305`. Native Windows
-has no live dashboard telemetry, so it has no external discovery.
+runs no embedded daemon (the dashboard collects its GPU, CPU and memory figures
+itself), so it has no external discovery.
 
 To use another endpoint, set `dashboard.daemon.lemonade_host` and
 `dashboard.daemon.lemonade_port` in `config.json`. To disable external
@@ -607,6 +608,9 @@ form works depends on the engine your GPU selects.
 
 ## Quick reference
 
+Commands marked [preview] work but are outside the Tech Preview's supported
+scope: treat them as unfinished and do not depend on their behavior yet.
+
 | Command | Description |
 |---|---|
 | `rocm` | Open the launcher menu (setup, serve, diagnose, chat, dashboard) |
@@ -617,10 +621,23 @@ form works depends on the engine your GPU selects.
 | `rocm fix [<fix-id>]` | Apply a fix reported by `rocm diagnose` |
 | `rocm install sdk` | Install TheRock ROCm wheels into a managed Python environment |
 | `rocm install driver` | Install the AMD kernel driver on Linux; on Windows, report the display driver version and age (installs nothing) |
+| `rocm update` | Check for a newer ROCm package; `rocm update --apply` installs it |
+| `rocm runtimes list` | List the ROCm runtimes ROCm CLI knows about; the same command group activates, rolls back, uninstalls, imports and adopts them |
+| `rocm engines list` | List the local inference engines; the same command group installs an engine and opens a shell in its environment |
+| `rocm model` | Show recommended local models and what this machine can run |
 | `rocm serve <model>` | Start a local OpenAI-compatible model server (plus an Anthropic `/v1/messages` endpoint, streaming or not) |
-| `rocm remote serve <machine> <model>` | Serve a model on another GPU machine over your private network |
+| `rocm services list` | Show the running model servers; the same command group shows their logs and stops, restarts, removes and prunes them |
+| `rocm logs` | Browse and search recent ROCm CLI logs, or follow one server's log with `rocm logs --service <service-id> --follow` |
+| `rocm remote serve <machine> <model>` | [preview] Serve a model on another GPU machine over your private network |
 | `rocm dash` | Open the full-screen telemetry dashboard |
 | `rocm bench load --endpoint <url>` | Load-test a local OpenAI-compatible endpoint |
+| `rocm chat` | [preview] Chat with a configured assistant provider |
+| `rocm comfyui status` | [preview] Show whether ComfyUI is installed and running; the same command group installs, starts and stops it |
+| `rocm automations list` | [preview] List the optional background checks (watchers) and their IDs; the same command group enables and disables them |
+| `rocm daemon` | Run the background supervisor that runs enabled automation watchers; it is started for you when a watcher is enabled |
+| `rocm storage` | Show what ROCm CLI is storing on disk, and free space it no longer needs |
+| `rocm config show` | Show saved settings; the same command group changes them |
+| `rocm uninstall` | Remove ROCm CLI-managed files from this computer; it lists them and asks first unless you pass `--yes` |
 | `rocm setup status` | Show first-time setup state |
 | `rocm version` | Print the ROCm CLI version, release tag or branch, and commit hash (a release `vX.Y.Z` reports `X.Y.Z`; a branch, including `main`, reports `0.0.0-dev`), plus the ROCm SDK and GPU driver in use |
 | `rocm completions <shell>` | Print a shell completion script (bash, zsh, fish, elvish, powershell) |
@@ -1193,6 +1210,13 @@ which plans the DKMS install; add `--yes` to apply it. On WSL2 there is no
 DKMS flow: the command plans the ROCDXG install instead, and `--yes` applies it
 without `--dkms` (see [Install ROCDXG in WSL](https://github.com/ROCm/rocm-cli/blob/main/docs/wsl.md#install-rocdxg-in-wsl)).
 
+The DKMS plan covers the Ubuntu, Debian, RHEL, Oracle Linux, Rocky Linux and
+SLES releases AMD documents for its driver. That list is wider than the Linux
+releases ROCm CLI supports, which are Ubuntu 24.04 or newer (see the platform
+table): a plan for another release installs the kernel driver only and does not
+mean the rest of ROCm CLI runs there. Ubuntu 22.04, for one, ships a glibc that
+is too old for the Lemonade engine.
+
 On bare metal it defaults to the floating `latest` amdgpu release; set
 `ROCM_CLI_AMDGPU_DRIVER_VERSION` to pin a specific one. This replaces the older
 `ROCM_CLI_AMDGPU_VERSION`/`ROCM_CLI_AMDGPU_PACKAGE_RELEASE` pair, which pinned a
@@ -1376,6 +1400,14 @@ Outside an interactive terminal it prints the plan and refuses with exit code 1,
 removing nothing, so `--yes` is required there. `--dry-run` prints the plan and
 exits without prompting or making changes.
 
+`import` registers a runtime from a runtime manifest file, the JSON record
+ROCm CLI keeps for a runtime, without installing or copying anything. The
+manifest must name a runtime key and a runtime id, and describe a runtime that
+can be activated, or the import fails. The runtime is recorded as read-only, so
+`rocm runtimes uninstall` only unregisters it, and `--replace` overwrites an
+existing record with the same key. Activate it afterwards with
+`rocm runtimes activate <runtime-key>`.
+
 `adopt` registers an existing TheRock-based Python environment as a managed
 runtime. It does not work with standard ROCm package installs (for example,
 `/opt/rocm`); use `rocm install sdk` instead. Without `--root`, the environment
@@ -1467,6 +1499,18 @@ rocm engines shell <engine>   [--runtime-id KEY | --env-id ID] [--shell PATH]
 ```
 
 Supported engines: `lemonade`, `vllm`, `aim`.
+
+`shell` opens an interactive shell with an engine's Python environment
+activated: `VIRTUAL_ENV` is set and the environment's `bin` folder (`Scripts`
+on Windows) comes first on `PATH`. Use it to inspect or debug an engine
+install. It needs an interactive terminal, starts the shell named by `SHELL`
+(`COMSPEC` on Windows) unless `--shell` names another, and `exit` or Ctrl-D
+leaves it. The environment comes from `--env-id`, an existing environment that
+is opened as it is, or from a runtime: `--runtime-id`, else the active runtime,
+else the engine's configured preference, else the default runtime. Choosing a
+runtime runs the same engine install as `engines install` first, so the engine
+is set up there if it was not already. `--runtime-id` and `--env-id` cannot be
+combined.
 
 `rocm engines install lemonade` also keeps Lemonade's llama.cpp backend paired
 with the ROCm SDK in use, and rewrites the two pins it owns
@@ -2408,9 +2452,11 @@ machines instead of only the one that started it.
 
 ```console
 rocm remote targets [--tag <tag>]
-rocm remote doctor <machine> [--symptom <text>]
+rocm remote doctor <machine> [--symptom <text>] [--top <n>] [--ssh-port <port>]
 rocm remote serve <machine> <model> [--engine <engine>] [--gpu <index>]
-                                    [--tailnet-port <port>] [--install-rocm]
+                                    [--ssh-port <port>] [--remote-port <port>]
+                                    [--tailnet-port <port>] [--channel <channel>]
+                                    [--install-rocm]
 rocm remote status [<session>]
 rocm remote attach <session>
 rocm remote stop <session> [--force]
@@ -2420,6 +2466,22 @@ rocm remote stop <session> [--force]
 actually serve, which is what `doctor` is for. `serve` prepares the machine
 (installing the CLI if it is missing), starts the model, publishes the endpoint
 and prints the address together with an API key.
+
+Options of `serve`, besides the engine and GPU choice:
+
+- `--ssh-port` is the SSH port for the control channel. `doctor` takes it too.
+- `--remote-port` is the loopback port the model server binds on the remote
+  machine (default 11434).
+- `--tailnet-port` is the port the remote machine publishes to your network
+  (default 8000).
+- `--channel` is the release channel to install the CLI from when the remote
+  machine does not have it (default `release`). It is not matched to the
+  channel of this CLI, so name it if your machines should track something other
+  than release.
+- `--install-rocm` installs ROCm on the remote machine if it has none. Without
+  it, `serve` stops and says to install ROCm there first.
+
+`doctor` shows at most `--top` findings (default 5).
 
 **The endpoint is reachable by every machine on your network that your network's
 access rules allow**, not just yours. That API key is what stops anyone else
@@ -2514,7 +2576,7 @@ Flags and output for `rocm bench load`:
   `bench_results_dir` config has been customized, confirm that they still point
   at the same file.
 
-### Chat
+### Chat (preview)
 
 ```
 rocm chat [--provider local|openai|anthropic] [--model NAME] [--prompt TEXT] [--tools]
@@ -2601,7 +2663,7 @@ the commands behave when ROCm CLI's saved record of a running ComfyUI cannot be
 read are described in the
 [ComfyUI reference](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/commands/comfyui.md).
 
-### Automations
+### Automations (preview)
 
 ```
 rocm automations list
