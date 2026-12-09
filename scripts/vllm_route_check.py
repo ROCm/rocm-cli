@@ -23,9 +23,9 @@ and this reports that too, because that wheel is not built for the SDK.
 Nothing is installed and no GPU is needed.
 
 It resolves the live indexes, so it can report a gap with no change in the PR:
-an index that moved on to an SDK vLLM has no wheels for. A finding exits 1 and
-the workflow that runs it turns that into a warning, for that reason. Add the
-missing row, or wait for the wheels. A check that could not run (a dry run that
+an index that moved on to an SDK the vLLM engine has no install route for. A
+finding exits 1 and the workflow that runs it turns that into a warning, for
+that reason. Add the missing row, or wait for wheels to add it for. A check that could not run (a dry run that
 times out, fails or prints no usable version, an unreadable table, a missing
 ``rocm``) exits 2, which fails the job.
 """
@@ -80,7 +80,7 @@ def read_routes(discover_text: str, static_text: str) -> dict[str, set]:
 
 
 def route_problem(version: str, routes: dict[str, set]) -> str | None:
-    """Why vLLM has no build for ``version``; ``None`` when it has one."""
+    """Why vLLM has no install route for ``version``; ``None`` when it has one."""
     found = re.match(r"^(\d+)\.(\d+)\.(\d+)", version)
     if not found:
         return f"selected version {version!r} is not a ROCm release version"
@@ -94,7 +94,7 @@ def route_problem(version: str, routes: dict[str, set]) -> str | None:
         "a wheel built for another ROCm"
     )
     return (
-        f"vLLM has no build for ROCm SDK {version}: no discovery row for "
+        f"vLLM has no install route for ROCm SDK {version}: no discovery row for "
         f"{triple[0]}.{triple[1]} and no static pin for "
         f"{triple[0]}.{triple[1]}.{triple[2]}, so {outcome}"
     )

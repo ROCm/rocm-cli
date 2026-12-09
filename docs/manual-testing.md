@@ -3182,7 +3182,7 @@ ROCM_CLI_CACHE_DIR=$SANDBOX/rocm-cache/ \
 Expected result: exit 0, `removed cache <sandbox>/rocm-cache`, the link is
 gone, and `real-cache/keep` is still there.
 
-## 22. vLLM SDK 10.1 Retained Stack
+## 22. vLLM SDK 10.1 Retained Stack and 10.2 Discovery
 
 On a Linux or WSL host with a supported AMD GPU and an installed ROCm 10.1
 wheel runtime, record that runtime's exact `torch`, `torchvision`, and
@@ -3203,6 +3203,14 @@ runtime and confirm GPU inference succeeds. The offline checks are the
 scenarios in
 [vllm_companion.feature](../tests/e2e-cucumber/features/vllm_companion.feature);
 they do not replace this live GPU acceptance check.
+
+Where a ROCm 10.2 wheel runtime is also installed, and the highest `0.32` vLLM
+build on the 10.2 row's `vllm_index_url` (in
+[discover_builds.rs](../engines/vllm/src/discover_builds.rs)) is a `.rocm103`
+one, run the same reinstall with that runtime's key. Check that the install
+output notes the skipped `.rocm103` builds, and that
+`<runtime>/bin/python -c "import importlib.metadata as m; print(m.version('vllm'))"`
+prints a version that does not end in `.rocm103`.
 
 ## 23. One-Shot Local Chat With No Built-In Assistant Running
 

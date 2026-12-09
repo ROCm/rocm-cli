@@ -587,7 +587,7 @@ pub struct Included {
 ///    `@requires-os:<os>` scenario on a different OS, a
 ///    `@requires-case-sensitive-fs` scenario whose temp root folds letter case,
 ///    a scenario whose effective engine can't start, or a vLLM-serving scenario
-///    on a lane whose pre-warm recorded that vLLM has no build for its SDK
+///    on a lane whose pre-warm recorded that vLLM has no install route for its SDK
 ///    ([`HostCapability::engine_not_applicable`]).
 /// 2. First `expectations.toml` row that applies ([`Expectations::applicable_entries`])
 ///    → `ExpectXfail`.
@@ -3121,7 +3121,7 @@ flaky = true
     }
 
     /// The pre-warm recorded that vLLM cannot be installed into the runtime
-    /// (the unpinned nightly SDK has no vLLM wheels yet): the scenarios that
+    /// (the unpinned nightly SDK has no vLLM install route yet): the scenarios that
     /// would serve with vLLM are not applicable, and nothing else changes.
     #[test]
     fn an_engine_the_prewarm_could_not_install_makes_its_scenarios_not_applicable() {

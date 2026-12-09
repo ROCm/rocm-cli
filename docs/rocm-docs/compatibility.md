@@ -76,8 +76,8 @@ needs, see [Installing ROCm CLI](install/installation.md). For WSL2 setup, see
 - **ROCm 10.2**: vLLM installs and imports against a ROCm 10.2 SDK. It has
   served a model on a GPU under WSL2 only, not yet with a release SDK.
 - **Nightly**: `rocm install sdk --channel nightly` installs the newest nightly
-  build. The current nightly builds have no vLLM build, so the install stops
-  instead of using a build made for another ROCm version.
+  build. vLLM has no install route for the current nightly builds yet, so the
+  install stops instead of using a build made for another ROCm version.
 - **Python on ROCm 10 and newer**: vLLM needs Python 3.14. If you don't need
   vLLM, you can pick Python 3.10 through 3.14 with
   `rocm install sdk --python-version`. For
