@@ -477,6 +477,14 @@ fn command_head(args: &[String]) -> String {
     head.join(" ")
 }
 
+/// Whether `name` is a subcommand of `rocm config` in the real clap tree, so an
+/// approval card is never offered for a `config` call clap would reject.
+fn is_config_subcommand(name: &str) -> bool {
+    <crate::Cli as clap::CommandFactory>::command()
+        .find_subcommand("config")
+        .is_some_and(|config| config.find_subcommand(name).is_some())
+}
+
 /// How every model-only refusal ends. "Nothing was changed" rather than
 /// "nothing was run": the refusal can follow a read-only check the same reply
 /// asked for, which did run, but nothing that changes the machine runs from a
@@ -1075,11 +1083,13 @@ pub(crate) fn chat_rocm_command_action_from_args(
                 command_title: "Automations".to_owned(),
             })
         }
-        Some("config") if second.is_some() => Ok(ChatRocmCommandAction::Approval {
-            args,
-            pending_title: "Change settings".to_owned(),
-            command_title: "Config".to_owned(),
-        }),
+        Some("config") if second.as_deref().is_some_and(is_config_subcommand) => {
+            Ok(ChatRocmCommandAction::Approval {
+                args,
+                pending_title: "Change settings".to_owned(),
+                command_title: "Config".to_owned(),
+            })
+        }
         Some("uninstall") if args.iter().any(|arg| arg == "--dry-run") => {
             Ok(ChatRocmCommandAction::ReadOnly(args))
         }
@@ -2789,6 +2799,34 @@ mod tests {
         }
 
         assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    }
+
+    /// `rocm config` takes a subcommand, so a call whose second word is not one
+    /// fails in clap after approval. The table test above asks only about the
+    /// bare path and the real subcommands, so the unknown words are held here.
+    #[test]
+    fn config_is_offered_only_with_a_config_subcommand() {
+        use crate::test_support::owned_argv;
+        for argv in [
+            vec!["config"],
+            vec!["config", "bogus"],
+            vec!["config", "--json"],
+        ] {
+            let argv = owned_argv(&argv);
+            assert!(
+                chat_rocm_command_action_from_args(argv.clone()).is_err(),
+                "`rocm {}` fails in clap, so the assistant must not offer it",
+                argv.join(" ")
+            );
+        }
+        assert!(matches!(
+            chat_rocm_command_action_from_args(owned_argv(&["config", "set-telemetry", "off"])),
+            Ok(ChatRocmCommandAction::Approval { .. })
+        ));
+        assert!(matches!(
+            chat_rocm_command_action_from_args(owned_argv(&["config", "show"])),
+            Ok(ChatRocmCommandAction::ReadOnly(_))
+        ));
     }
 
     #[test]
