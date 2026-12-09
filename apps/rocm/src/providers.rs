@@ -1385,8 +1385,8 @@ pub(crate) mod tests {
 
     /// The buffered funnel — the one `rocm chat --prompt` takes — must handle a
     /// `Transfer-Encoding: chunked` refusal exactly as the streamed one does.
-    /// `read_http_response_bounded` judges such a response complete by its
-    /// terminal chunk marker and returns the accumulated bytes verbatim, so
+    /// `read_http_response_bounded_bytes` judges such a response complete by
+    /// its terminal chunk marker and returns the accumulated bytes verbatim, so
     /// before this was routed through `read_refusal_body` the chunk-size lines
     /// reached the user inside the sentence, uncapped. Worse than cosmetic: a
     /// size line between `"type":` and its value splits the key/value pair the
@@ -1513,6 +1513,124 @@ pub(crate) mod tests {
         assert!(
             !oversized.contains(marker),
             "nothing past the cap may reach the message: {oversized}"
+        );
+        Ok(())
+    }
+
+    /// A multi-byte character the chunk framing interrupts must reach the user
+    /// whole on the buffered funnel, as it already does on the streamed one.
+    ///
+    /// The hazard is a layer below `read_refusal_body`'s own boundary-safe cut,
+    /// which is why that reader's tests cannot see it: the buffered path used
+    /// to take `read_http_response_bounded`, whose string is
+    /// `from_utf8_lossy` over the *entire* wire buffer — headers, chunk-size
+    /// lines and body still interleaved. A character split across a chunk
+    /// boundary has ASCII framing sitting between its lead byte and its
+    /// continuation bytes, so that one pass decodes each side as its own
+    /// invalid sequence and replaces both with U+FFFD before any de-framing
+    /// happens. `read_refusal_body` then gets corruption rather than bytes and
+    /// has nothing left to protect. Reading raw bytes and converting only
+    /// after de-framing is what makes the guarantee the reader is tested for
+    /// ("never a replacement character ... whatever the framing") true of this
+    /// funnel too (ROCMAI-1407).
+    ///
+    /// Non-ASCII refusal text is the ordinary case this protects, not an
+    /// exotic one: an engine reports in whatever language it was built to
+    /// report in, and a proxy is free to re-chunk a body at any byte.
+    #[test]
+    fn a_multi_byte_character_split_across_chunks_reaches_the_user_whole() -> Result<()> {
+        let buffered_refusal = |wire: Vec<u8>| -> Result<String> {
+            let (root, paths) = temp_app_paths("local-provider-split-character-refusal");
+            paths.ensure()?;
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let server = spawn_local_provider_test_server(
+                listener,
+                "Qwen/Qwen3.5",
+                move |stream, _request| {
+                    stream.write_all(&wire)?;
+                    Ok(())
+                },
+            );
+            let mut ready = ManagedServiceRecord::new(
+                &paths,
+                "svc-ready",
+                "vllm",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            ready.status = "ready".to_owned();
+            ready.inference_verified_at_unix_ms = Some(1);
+            ready.write()?;
+
+            let error = provider_chat(
+                &paths,
+                "local",
+                &ChatRequest {
+                    model: Some("Qwen/Qwen3.5".to_owned()),
+                    messages: vec![ChatMessage {
+                        role: "user".to_owned(),
+                        content: "hello".to_owned(),
+                    }],
+                    max_tokens: Some(16),
+                    rocm_tools: false,
+                    ..Default::default()
+                },
+            )
+            .expect_err("a 400 must fail the turn");
+            server.join().expect("server thread should not panic")?;
+            fs::remove_dir_all(root).ok();
+            Ok(error.to_string())
+        };
+
+        // An engine refusing in its own language, which is what makes this the
+        // ordinary case rather than a contrived one.
+        let body = r#"{"error":{"message":"モデルが読み込まれていません"}}"#;
+        // One byte into the first multi-byte character, so the chunk framing
+        // falls between its lead byte and its continuation bytes. Located
+        // rather than hard-coded because it is an offset into the fixture, and
+        // then asserted to be a genuine mid-character split so the test cannot
+        // quietly stop discriminating if the fixture is ever reworded.
+        let split = body
+            .char_indices()
+            .find(|(_, character)| character.len_utf8() > 1)
+            .map(|(at, _)| at + 1)
+            .expect("the fixture must carry a multi-byte character");
+        assert!(
+            !body.is_char_boundary(split),
+            "the split must fall inside a character or this test pins nothing"
+        );
+        let raw = body.as_bytes();
+        let mut wire = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+             Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_vec();
+        for chunk in [&raw[..split], &raw[split..]] {
+            wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+
+        let refusal = buffered_refusal(wire)?;
+        assert_eq!(
+            refusal,
+            format!("local provider returned HTTP/1.1 400 Bad Request: {body}"),
+            "the engine's own body must arrive byte for byte, not re-encoded"
+        );
+        // Written as the literal replacement character rather than read back
+        // from the message: this is the symptom the whole-buffer lossy decode
+        // produced, and naming it directly is what makes a regression here
+        // readable rather than just a failed string comparison.
+        assert!(
+            !refusal.contains('\u{FFFD}'),
+            "a character the framing split must not reach the user as U+FFFD: {refusal}"
         );
         Ok(())
     }

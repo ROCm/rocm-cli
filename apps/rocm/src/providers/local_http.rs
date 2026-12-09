@@ -24,7 +24,7 @@ use super::wire::OpenAiSseEmitter;
 use super::{ProviderStreamEvent, SseBytesEmitter};
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    connect_tcp_stream, format_host_port, read_http_response_bounded, write_all_tcp_stream,
+    connect_tcp_stream, format_host_port, read_http_response_bounded_bytes, write_all_tcp_stream,
 };
 use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
@@ -72,15 +72,29 @@ fn post_json_to_local_endpoint_body(
     write_all_tcp_stream(&mut stream, request.as_bytes())
         .context("failed to write local provider chat request")?;
 
-    let response = read_http_response_bounded(&mut stream, deadline)
+    // Raw bytes, not `read_http_response_bounded`'s string. That convenience
+    // lossily decodes the *whole* wire buffer in one pass, framing included,
+    // and a chunk-size line sits between a split character's lead byte and its
+    // continuation bytes — so each half decodes as its own invalid sequence and
+    // becomes U+FFFD before anything here can de-frame. The body is therefore
+    // split out and de-framed first and converted afterwards, which keeps
+    // [`read_refusal_body`] the only place refusal text is ever decoded, and
+    // keeps the character-boundary guarantee it is tested for true of the
+    // buffered funnel too (ROCMAI-1407).
+    let response = read_http_response_bounded_bytes(&mut stream, deadline)
         .context("failed to read local provider chat response")?;
-    let (headers, body) = response
-        .split_once("\r\n\r\n")
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
         .context("local provider response was missing HTTP body")?;
+    // Headers are ASCII by the HTTP spec, so decoding just that slice is safe
+    // — the same argument `http_response_is_complete` makes for parsing them.
+    let headers = String::from_utf8_lossy(&response[..header_end]).into_owned();
+    let body = &response[header_end + 4..];
     let status_line = headers.lines().next().unwrap_or_default();
     if !status_line.contains(" 200 ") {
         // `body` here has already been read whole, but it is still raw wire
-        // bytes: `read_http_response_bounded` judges a chunked response
+        // bytes: `read_http_response_bounded_bytes` judges a chunked response
         // complete once it ends with the terminal chunk marker and returns
         // what it accumulated, chunk-size lines and CRLFs included — it never
         // de-frames. Handed straight to the refusal, that framing would land
@@ -95,11 +109,11 @@ fn post_json_to_local_endpoint_body(
         // off the socket: that read is `rocm-core`'s shared bounded reader and
         // its only bound is this call's deadline, which was equally true of
         // this path before the body was shown at all.
-        let refusal_body = read_refusal_body(&mut std::io::Cursor::new(body.as_bytes()), headers);
+        let refusal_body = read_refusal_body(&mut std::io::Cursor::new(body), &headers);
         let refusal = local_endpoint_refusal(status_line, &refusal_body);
         bail!("{refusal}");
     }
-    Ok(body.to_owned())
+    Ok(String::from_utf8_lossy(body).into_owned())
 }
 
 /// What a local endpoint's refusal says, in the shape the remote provider path
@@ -128,8 +142,11 @@ const LOCAL_REFUSAL_BODY_CAP: u64 = 4096;
 /// Both funnels read through this, over whatever `BufRead` each has: the
 /// streamed path passes the socket reader, with only the headers consumed so
 /// far; the buffered path passes a cursor over the body
-/// `read_http_response_bounded` already returned, which is raw wire bytes and
-/// no more de-framed than the socket's.
+/// `read_http_response_bounded_bytes` already returned, which is raw wire bytes
+/// and no more de-framed than the socket's — and, because that reader hands
+/// back bytes rather than a lossily decoded string, still carries whatever
+/// multi-byte characters the engine sent intact for the boundary-safe cut
+/// below.
 ///
 /// `headers` chooses the framing the same way [`read_sse_body`] does for a
 /// 200: an engine that answers a non-200 with `Transfer-Encoding: chunked` is
