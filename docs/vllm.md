@@ -178,7 +178,9 @@ The row has been installed and imported (`import vllm._C`) against a 10.2 SDK.
 A GPU serve has been run on WSL2 only, with the runtime linked to its own
 `librocdxg.so`, and never against a release SDK. The 10.2 vLLM wheel is
 published for `linux_x86_64` only. The nightly channel resolves to ROCm 10.3,
-which has no vLLM build and no row.
+which has no row, so vLLM does not install on it. The staging host does publish
+10.3 vLLM builds (`.rocm103`), in the same `0.32` series as the 10.2 ones
+(`.rocm102`).
 
 One value flows the other way. A row's exact torchaudio pin, where it has one
 instead of a series, is also the hardware-verified build `rocm install sdk` pins
@@ -201,6 +203,17 @@ Every resolved pin that carries a `+rocmX.Y` local version is checked against
 the SDK's own major.minor before installing, so an index that happens to serve
 more than one ROCm line at once cannot silently install the wrong line's wheel
 onto this SDK.
+
+For `vllm`, the series match takes the highest version in the series, which
+can be a build for another ROCm line when one index serves two lines in one
+series. When the build that discovery finds names another ROCm line, the
+installer excludes that exact build (`vllm==<series>.*,!=<version>+<local>`)
+and asks again, until it finds a build for the SDK's own line. A plain build
+found that way is installed as `vllm===<release>`, so the excluded local build
+of the same release cannot come back. The install output notes the builds it
+skipped. Past a fixed number of exclusions it stops, and the error still names
+the cross-line build. When nothing for the SDK's line is left in the series,
+the error lists the builds it excluded, followed by `uv`'s own error.
 
 For `flash-attn` and `amd-aiter`, when discovery sees a pin whose
 `+rocmX.Y` local tag names another ROCm line but the same index also serves a

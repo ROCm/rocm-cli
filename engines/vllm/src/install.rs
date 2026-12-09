@@ -418,8 +418,10 @@ fn ensure_runtime_tensorizer_with(
 }
 
 /// What a vLLM install route resolved: the pins worth surfacing as an install
-/// warning, and a note for each place the route fell back to a weaker choice
-/// than the one it prefers. Both are empty for the static-pin route.
+/// warning, and a note for each place the route fell back from its first choice:
+/// a weaker companion build, or a lower vLLM build than the series' highest
+/// because the higher ones were for another ROCm line. Both are empty for the
+/// static-pin route.
 #[derive(Debug, Default)]
 struct VllmInstallOutcome {
     pins: Vec<String>,
@@ -832,6 +834,99 @@ fn recover_cross_line_local_pin(
     Ok((requirement, note))
 }
 
+/// How many vLLM builds whose local version names another ROCm line
+/// [`discover_vllm_pin_for_line`] steps past before it gives up. Each step is one
+/// more `--no-deps` dry-run, and so one more request for the index page:
+/// [`discover_pinned_requirement_for`] passes `--reinstall`, which makes `uv`
+/// revalidate the page rather than reuse a cached copy.
+const MAX_CROSS_LINE_VLLM_BUILDS: usize = 64;
+
+/// Discovers the highest vLLM version of `build`'s series that
+/// [`ensure_rocm_local_version_matches`] accepts for `build`'s ROCm line, stepping
+/// past higher builds whose local version names another line. Returns the pin,
+/// and one note naming the builds it stepped past when there were any.
+///
+/// One index can publish two ROCm lines inside one vLLM series: the staging host
+/// publishes `.rocm103` builds (`0.32.1.devN+g<sha>.d<date>.rocm103`) beside the
+/// 10.2 row's `.rocm102` ones, and the series match (`vllm==0.32.*`) takes the
+/// highest version of them. PEP 440 has no local-version wildcard, but `!=` with
+/// a local version excludes exactly that build, so each such build found is
+/// excluded and the series asked again. A pin with no local version at all is
+/// returned as `vllm===<release>` once anything was excluded: the dependency
+/// probe ([`resolve_vllm_dependencies`]) and the real install
+/// ([`vllm_rocm10_discover_remaining_install_args`]) receive only the pin, and
+/// `==<release>` would also match an excluded `<release>+<local>` build there.
+/// The guard still checks every pin before the install.
+///
+/// Errors carry `uv`'s cause and the excluded builds in their own message, not as
+/// an `anyhow` context: the engine sends an error to the CLI with plain `{}`,
+/// which shows only the outermost context.
+fn discover_vllm_pin_for_line(
+    uv: &Path,
+    paths: &AppPaths,
+    python: &Path,
+    build: &VllmRocmDiscoverBuild,
+) -> Result<(String, Option<String>)> {
+    let mut requirement = DiscoverVersion::Series(build.vllm_version_prefix).requirement("vllm");
+    let mut skipped: Vec<String> = Vec::new();
+    loop {
+        let pin = match discover_pinned_requirement_for(
+            uv,
+            paths,
+            python,
+            build.vllm_index_url,
+            "vllm",
+            &requirement,
+        ) {
+            Ok(pin) => pin,
+            Err(err) if skipped.is_empty() => return Err(err),
+            Err(err) => bail!(
+                "after excluding the vLLM builds whose local version does not name ROCm {} \
+                 ({}), looking for one that does failed: {err:#}",
+                build.rocm_sdk_version,
+                skipped.join(", ")
+            ),
+        };
+        let Err(err) = ensure_rocm_local_version_matches(&pin, build.rocm_sdk_version) else {
+            if skipped.is_empty() {
+                return Ok((pin, None));
+            }
+            let pin = match pin.split_once("==") {
+                Some((name, version)) if split_local_version(version).1.is_none() => {
+                    format!("{name}==={version}")
+                }
+                _ => pin,
+            };
+            let note = format!(
+                "Skipped vLLM {}, whose local version does not name ROCm {}; installing \
+                 `{pin}`.",
+                skipped.join(", "),
+                build.rocm_sdk_version
+            );
+            return Ok((pin, Some(note)));
+        };
+        let quoted = format!("`{pin}`");
+        if skipped.contains(&quoted) {
+            bail!("`uv` resolved {quoted} again although `{requirement}` excludes it: {err:#}");
+        }
+        if skipped.len() == MAX_CROSS_LINE_VLLM_BUILDS {
+            bail!(
+                "stopped after excluding {} vLLM builds whose local version does not name \
+                 ROCm {}: {err:#}",
+                skipped.len(),
+                build.rocm_sdk_version
+            );
+        }
+        // The guard refuses only a pin it could split at `==`, so this always splits.
+        let Some((_, version)) = pin.split_once("==") else {
+            return Err(err);
+        };
+        requirement.push_str(",!=");
+        requirement.push_str(version);
+        skipped.push(quoted);
+    }
+}
+
 /// For a `name==release+local` pin whose local `rocm` tag names another SDK
 /// line, returns `(name, name===release)` as a candidate recovery requirement.
 fn strict_no_local_requirement_for_cross_line(
@@ -1044,11 +1139,13 @@ fn run_uv_pip_install(uv: &Path, paths: &AppPaths, python: &Path, args: Vec<Stri
 /// Rejects a discovered pin whose `+rocm<version>` local version names a
 /// different ROCm line than the SDK being installed for.
 ///
-/// Discovery constrains the *release* (`vllm==0.29.*`) but cannot constrain the
+/// Discovery constrains the *release* (`vllm==0.29.*`) but cannot ask for a
 /// local version, because PEP 440 has no local-version wildcard. Both discovery
-/// indexes serve more than one ROCm line at once (staging carries 10.0 and 10.1
-/// vLLM side by side), so without this a mis-stocked or re-pointed index could
-/// resolve a 10.0 wheel onto a 10.1 SDK and only fail at import time.
+/// indexes serve more than one ROCm line at once (staging carries several ROCm
+/// lines' vLLM side by side), so without this a mis-stocked or re-pointed index
+/// could resolve another line's wheel onto this SDK and only fail at import time.
+/// vLLM discovery steps past such builds first ([`discover_vllm_pin_for_line`]);
+/// this is the check every pin still passes before the install.
 /// `flash-attn` and `amd-aiter` publish no rocm local version at all, so a pin
 /// without one passes.
 fn ensure_rocm_local_version_matches(pin: &str, rocm_sdk_version: &str) -> Result<()> {
@@ -1177,7 +1274,7 @@ fn is_amd_device_package_for(name: &str, base_pkg: &str) -> bool {
 /// [`VllmRocmDiscoverBuild`] row, pinning each to the exact version `uv pip
 /// install --dry-run` resolved so the real install can never silently drift
 /// to a different (or non-ROCm) build. Returns the pins actually installed,
-/// and a note for each companion pin that fell back to the series match.
+/// and the notes [`install_vllm_rocm10_discover_collecting`] gathered on the way.
 fn install_vllm_rocm10_discover(
     uv: &Path,
     paths: &AppPaths,
@@ -1216,14 +1313,8 @@ fn install_vllm_rocm10_discover_collecting(
         torch_stack.next().context("torchvision pin")?,
         torch_stack.next().context("torchaudio pin")?,
     );
-    let vllm = discover_pinned_requirement(
-        uv,
-        paths,
-        python,
-        build.vllm_index_url,
-        "vllm",
-        DiscoverVersion::Series(build.vllm_version_prefix),
-    )?;
+    let (vllm, vllm_note) = discover_vllm_pin_for_line(uv, paths, python, build)?;
+    notes.extend(vllm_note);
     let config_file = write_vllm_index_uv_config(paths, build)?;
     // The probe only improves on the series match, so a probe that fails does
     // not fail the install: the real install below is the authority, and it
@@ -2222,6 +2313,13 @@ exit 0
     ) -> Result<(Result<VllmInstallOutcome>, Vec<String>)> {
         run_discover_row_with_fake_uv("10.2.0", None, prepare)
     }
+    /// A file `prepare` may write in the parent of `AppPaths::config_dir`: a shell
+    /// snippet the fake `uv` of [`run_discover_row_with_fake_uv`] runs, with the
+    /// requirement in `$last`, to answer vLLM's discovery `--dry-run` in place of
+    /// its default (the dependency probe's `--config-file` dry-run is answered
+    /// before it).
+    #[cfg(unix)]
+    const VLLM_DRY_RUN_ANSWER: &str = "vllm-dry-run";
     /// [`run_ten_two_discover_with_fake_uv`] for any row, optionally failing the
     /// `fail_install`th real `uv pip install` (1 torch, 2 remaining deps, 3 trio
     /// realign, 4 device realign; the dry-runs and `pip freeze` are not counted).
@@ -2272,10 +2370,14 @@ case "$*" in
     ;;
   *--dry-run*)
     pkg=${{last%%==*}}
-    case "$last" in
-      *'*'*) echo " + ${{pkg}}==9.9.9" >&2 ;;
-      *) echo " + ${{last}}" >&2 ;;
-    esac
+    if [ "$pkg" = vllm ] && [ -f "{vllm_answer}" ]; then
+      . "{vllm_answer}"
+    else
+      case "$last" in
+        *'*'*) echo " + ${{pkg}}==9.9.9" >&2 ;;
+        *) echo " + ${{last}}" >&2 ;;
+      esac
+    fi
     ;;
   *"pip freeze"*)
             printf '%s' '{stack}'
@@ -2284,6 +2386,7 @@ esac
 exit 0
 "#,
                 log = log.display(),
+                vllm_answer = root.path().join(VLLM_DRY_RUN_ANSWER).display(),
                 count = root.path().join("uv.count").display(),
                 fail_at = fail_install.unwrap_or(0)
             ),
@@ -2730,6 +2833,202 @@ fi
             "amd_torch_device_gfx1151",
             "torch"
         ));
+    }
+    /// What [`discover_vllm_pin_for_line`] returned: the pin and its note.
+    #[cfg(unix)]
+    type DiscoveredVllm = Result<(String, Option<String>)>;
+    /// Runs [`discover_vllm_pin_for_line`] on the 10.2 row against a fake `uv`
+    /// whose `--dry-run` answer is `answer`, a shell snippet that reads the
+    /// requirement in `$last`. Returns the outcome and every requirement asked.
+    #[cfg(unix)]
+    fn discover_ten_two_vllm_with_fake_uv(answer: &str) -> Result<(DiscoveredVllm, Vec<String>)> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+        };
+        let log = root.path().join("uv.log");
+        let uv = root.path().join("uv");
+        write_fake_executable(
+            &uv,
+            format!(
+                "#!/bin/sh\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\n\
+                 echo \"$last\" >> \"{log}\"\n{answer}\n",
+                log = log.display()
+            ),
+        )?;
+        let build = vllm_rocm_discover_build("10.2.0").expect("10.2.0 has a discover row");
+        let outcome = discover_vllm_pin_for_line(&uv, &paths, &root.path().join("python"), build);
+        let asked = std::fs::read_to_string(&log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        Ok((outcome, asked))
+    }
+
+    /// The install itself, not only discovery, lands on the 10.2 build when the
+    /// index's newest vLLM of the series is a 10.3 one, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_ten_two_install_steps_past_a_newer_ten_three_vllm_build() -> Result<()> {
+        let (outcome, calls) = run_ten_two_discover_with_fake_uv(|paths, _| {
+            let root = paths.config_dir.parent().expect("config dir has a parent");
+            std::fs::write(
+                root.join(VLLM_DRY_RUN_ANSWER),
+                r#"case "$last" in
+  *'!=0.32.1.dev1+g25f4ec829.d20261208.rocm103'*)
+    echo ' + vllm==0.32.1.dev0+g5df63a720.d20261204.rocm102' >&2 ;;
+  *) echo ' + vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103' >&2 ;;
+esac
+"#,
+            )?;
+            Ok(())
+        })?;
+        let notes = outcome?.notes;
+        let installs: Vec<&String> = calls
+            .iter()
+            .filter(|call| !call.contains("--dry-run") && !call.contains("pip freeze"))
+            .collect();
+        assert!(
+            installs
+                .iter()
+                .any(|call| call.contains("vllm==0.32.1.dev0+g5df63a720.d20261204.rocm102")),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .filter(|call| !call.contains("vllm==0.32.*"))
+                .all(|call| !call.contains("rocm103")),
+            "only discovery may name the 10.3 build: {calls:?}"
+        );
+        assert!(
+            notes.iter().any(|note| note.contains("Skipped vLLM")
+                && note.contains("vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103")),
+            "{notes:?}"
+        );
+        Ok(())
+    }
+
+    /// The staging index published a 10.3 vLLM build inside the 10.2 row's
+    /// `0.32` series, newer than every 10.2 build, so the series match took it
+    /// and the local-version guard refused the install. Discovery steps past it
+    /// to the newest 10.2 build instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_vllm_build_for_another_rocm_line_is_stepped_past() -> Result<()> {
+        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
+            r#"case "$last" in
+  *'!=0.32.1.dev1+g25f4ec829.d20261208.rocm103'*)
+    echo ' + vllm==0.32.1.dev0+g5df63a720.d20261204.rocm102' >&2 ;;
+  *) echo ' + vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103' >&2 ;;
+esac"#,
+        )?;
+        let (pin, note) = outcome?;
+        assert_eq!(pin, "vllm==0.32.1.dev0+g5df63a720.d20261204.rocm102");
+        let note = note.expect("stepping past a build is reported");
+        assert!(
+            note.contains("`vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103`")
+                && note.contains(&pin),
+            "{note}"
+        );
+        assert_eq!(
+            asked,
+            [
+                "vllm==0.32.*",
+                "vllm==0.32.*,!=0.32.1.dev1+g25f4ec829.d20261208.rocm103",
+            ]
+        );
+        Ok(())
+    }
+
+    /// A plain build found once another line's build of the same release was
+    /// excluded is pinned with `===`, so the probe and the install cannot match
+    /// the excluded `+rocm103` build through `==`.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_vllm_found_after_a_skip_is_pinned_without_its_local_builds() -> Result<()> {
+        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
+            r#"case "$last" in
+  *'!='*) echo ' + vllm==0.32.1' >&2 ;;
+  *) echo ' + vllm==0.32.1+rocm103' >&2 ;;
+esac"#,
+        )?;
+        let (pin, note) = outcome?;
+        assert_eq!(pin, "vllm===0.32.1");
+        assert!(note.is_some_and(|note| note.contains("`vllm==0.32.1+rocm103`")));
+        assert_eq!(asked, ["vllm==0.32.*", "vllm==0.32.*,!=0.32.1+rocm103"]);
+        Ok(())
+    }
+
+    /// With nothing but another line's builds in the series, the error names
+    /// the builds it excluded rather than only `uv`'s empty resolution.
+    #[cfg(unix)]
+    #[test]
+    fn a_series_with_only_another_rocm_lines_vllm_builds_names_them() -> Result<()> {
+        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
+            r#"case "$last" in
+  *'!='*) echo 'No solution found when resolving dependencies' >&2; exit 1 ;;
+  *) echo ' + vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103' >&2 ;;
+esac"#,
+        )?;
+        // Plain `{}`, as the engine sends it to the CLI: the cause from `uv` is in the
+        // message itself, so a network failure is not read as an empty index.
+        let rendered = outcome.expect_err("no 10.2 build is left").to_string();
+        assert!(rendered.contains("No solution found"), "{rendered}");
+        assert!(
+            rendered.contains("does not name ROCm 10.2.0") && rendered.contains("that does failed"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103"),
+            "{rendered}"
+        );
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        Ok(())
+    }
+
+    /// Stepping past cross-line builds is bounded, and the error at the bound
+    /// still carries the local-version guard's own explanation.
+    #[cfg(unix)]
+    #[test]
+    fn stepping_past_another_rocm_lines_vllm_builds_stops_at_its_bound() -> Result<()> {
+        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
+            r#"n=$(printf '%s' "$last" | tr -cd '!' | wc -c | tr -d ' ')
+echo " + vllm==0.32.1.dev1+g25f4ec829.d2026120${n}x.rocm103" >&2"#,
+        )?;
+        let rendered = outcome.expect_err("every build is 10.3").to_string();
+        assert!(
+            rendered.contains(&format!(
+                "stopped after excluding {MAX_CROSS_LINE_VLLM_BUILDS} vLLM builds"
+            )),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("targets a different ROCm release"),
+            "{rendered}"
+        );
+        assert_eq!(asked.len(), MAX_CROSS_LINE_VLLM_BUILDS + 1, "{asked:?}");
+        Ok(())
+    }
+
+    /// A resolver that ignores the exclusion and answers the same build again
+    /// fails at once, rather than counting one build up to the bound.
+    #[cfg(unix)]
+    #[test]
+    fn a_vllm_build_resolved_again_despite_its_exclusion_fails_at_once() -> Result<()> {
+        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
+            "echo ' + vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103' >&2",
+        )?;
+        let rendered = outcome.expect_err("the exclusion was ignored").to_string();
+        assert!(
+            rendered.contains("resolved `vllm==0.32.1.dev1+g25f4ec829.d20261208.rocm103` again"),
+            "{rendered}"
+        );
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        Ok(())
     }
     #[test]
     fn rocm_local_version_guard_rejects_another_lines_wheel() {
