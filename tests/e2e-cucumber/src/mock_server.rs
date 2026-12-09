@@ -714,20 +714,46 @@ impl MockServer {
         let last_chat_request = Arc::new(Mutex::new(None));
         let chat_paths = Arc::new(Mutex::new(Vec::new()));
         let completion_requests = Arc::new(Mutex::new(Vec::new()));
+        let app = Self::router(
+            model_name,
+            models_listed_before,
+            with_metrics,
+            Arc::clone(&last_chat_request),
+            Arc::clone(&chat_paths),
+            Arc::clone(&completion_requests),
+            tool_call,
+        );
+        Self {
+            server: http_server::spawn(app).await,
+            scripted: None,
+            last_chat_request,
+            chat_paths,
+            completion_requests,
+        }
+    }
+
+    fn router(
+        model_name: &str,
+        models_listed_before: Vec<String>,
+        with_metrics: bool,
+        last_chat_request: Arc<Mutex<Option<Value>>>,
+        chat_paths: Arc<Mutex<Vec<String>>>,
+        completion_requests: Arc<Mutex<Vec<Value>>>,
+        tool_call: Option<Arc<ScriptedToolCall>>,
+    ) -> Router {
         let state = ServerState {
             model_name: model_name.to_string(),
             models_listed_before,
             metrics: with_metrics.then(|| Arc::new(MetricsCounter::new())),
             scripted_metrics: None,
-            last_chat_request: Arc::clone(&last_chat_request),
-            chat_paths: Arc::clone(&chat_paths),
-            completion_requests: Arc::clone(&completion_requests),
+            last_chat_request,
+            chat_paths,
+            completion_requests,
             chat_script: None,
             tool_call,
             chat_refusal: None,
             models_hidden: false,
         };
-
         let mut app = Router::new()
             .route("/v1/models", get(handle_models))
             .route("/models", get(handle_models))
@@ -736,15 +762,7 @@ impl MockServer {
         if with_metrics {
             app = app.route("/metrics", get(handle_metrics));
         }
-        let app = app.with_state(state);
-
-        Self {
-            server: http_server::spawn(app).await,
-            scripted: None,
-            last_chat_request,
-            chat_paths,
-            completion_requests,
-        }
+        app.with_state(state)
     }
 
     /// Like [`Self::start`], but chat completions are answered from `script`
@@ -791,6 +809,30 @@ impl MockServer {
             completion_requests,
             scripted: None,
         }
+    }
+
+    /// Serve the OpenAI-compatible routes for `model_name` on `listener` until
+    /// the process is killed — what the `fake-vllm` stand-in runs, since a real
+    /// engine is launched on the host and port the CLI chose rather than an
+    /// ephemeral one.
+    ///
+    /// # Errors
+    ///
+    /// The server's own I/O error, if it stops serving.
+    pub async fn serve_until_killed(
+        model_name: &str,
+        listener: tokio::net::TcpListener,
+    ) -> std::io::Result<()> {
+        let app = Self::router(
+            model_name,
+            Vec::new(),
+            true,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+            None,
+        );
+        axum::serve(listener, app).await
     }
 
     /// Every URI path a chat request has arrived on, in order.

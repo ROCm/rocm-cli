@@ -9,7 +9,7 @@
 //! was skipped, or none was selected, has no failure to report and passes.
 //! That is what a GPU lane does when its probe cannot read the binary under
 //! test, or when the GPU is not visible: every GPU scenario (`@requires-gpu` or
-//! `@requires-multi-gpu`) resolves to skip, and the lane is green without
+//! `@requires-real-gpu`) resolves to skip, and the lane is green without
 //! having tested a GPU.
 //!
 //! Two checks close that gap, both pure so every row of their state matrix is a
@@ -20,7 +20,7 @@
 //!   [`EXPECT_GPU_ENV`]) where the probe found none.
 //! - [`post_run_verdict`], after the run: a run that executed no scenario is
 //!   fatal on every lane, and so is a GPU-declaring lane on which no GPU
-//!   scenario (`@requires-gpu` or `@requires-multi-gpu`) executed.
+//!   scenario (`@requires-gpu` or `@requires-real-gpu`) executed.
 //!
 //! The module also holds the decisions `tests/e2e.rs` takes around those two
 //! checks, so they are unit-tested too: [`preflight`] (the declaration plus
@@ -124,11 +124,11 @@ pub fn preflight_verdict(
     verdict
 }
 
-/// How many GPU scenarios (`@requires-gpu` or `@requires-multi-gpu`) the run
+/// How many GPU scenarios (`@requires-gpu` or `@requires-real-gpu`) the run
 /// resolved and how many of those executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuScenarioCounts {
-    /// Scenarios tagged `@requires-gpu` or `@requires-multi-gpu` that the
+    /// Scenarios tagged `@requires-gpu` or `@requires-real-gpu` that the
     /// harness resolved, whether or not they ran.
     pub resolved: usize,
     /// Of those, how many reached `report.json`.
@@ -163,12 +163,12 @@ pub fn post_run_verdict(
         GpuDeclaration::Expected if gpu.executed == 0 => {
             verdict.fatal = Some(format!(
                 "this lane declares a GPU ({EXPECT_GPU_ENV}=1) but no @requires-gpu (or \
-                 @requires-multi-gpu) scenario executed ({} resolved, none ran)",
+                 @requires-real-gpu) scenario executed ({} resolved, none ran)",
                 gpu.resolved
             ));
         }
         GpuDeclaration::NotExpected => verdict.notes.push(format!(
-            "{} of {} GPU scenario(s) (@requires-gpu or @requires-multi-gpu) did not run on this \
+            "{} of {} GPU scenario(s) (@requires-gpu or @requires-real-gpu) did not run on this \
              lane ({EXPECT_GPU_ENV}=0)",
             gpu.resolved.saturating_sub(gpu.executed),
             gpu.resolved
@@ -212,11 +212,16 @@ pub fn preflight(
 
 /// Whether a scenario counts toward the post-run GPU check.
 ///
-/// It does when tagged `@requires-gpu` or `@requires-multi-gpu`. `@requires-gfx-target` does not
-/// count, since such a scenario reads the chip name without using the GPU.
+/// It does when tagged `@requires-gpu` or `@requires-real-gpu`: the same set
+/// the expectation gates treat as needing a GPU ([`ScenarioDecl::needs_gpu`]).
+/// `@requires-gfx-target` does not count, since such a scenario reads the chip
+/// name without using the GPU. A scenario that plants a simulated machine
+/// carries neither, so it does not count either: it runs on every lane.
+///
+/// [`ScenarioDecl::needs_gpu`]: crate::expectation::ScenarioDecl::needs_gpu
 #[must_use]
 pub const fn needs_gpu(decl: &crate::expectation::ScenarioDecl) -> bool {
-    decl.requires_gpu || decl.requires_multi_gpu
+    decl.needs_gpu()
 }
 
 /// Count the GPU scenarios the harness resolved and how many of them executed.
@@ -532,7 +537,7 @@ mod tests {
             verdict.fatal.as_deref(),
             Some(
                 "this lane declares a GPU (E2E_EXPECT_GPU=1) but no @requires-gpu (or \
-                 @requires-multi-gpu) scenario executed (7 resolved, none ran)"
+                 @requires-real-gpu) scenario executed (7 resolved, none ran)"
             )
         );
     }
@@ -555,7 +560,7 @@ mod tests {
             Verdict {
                 fatal: Some(
                     "this lane declares a GPU (E2E_EXPECT_GPU=1) but no @requires-gpu (or \
-                     @requires-multi-gpu) scenario executed (0 resolved, none ran)"
+                     @requires-real-gpu) scenario executed (0 resolved, none ran)"
                         .to_owned()
                 ),
                 notes: vec![],
@@ -605,7 +610,7 @@ mod tests {
         assert_eq!(
             verdict.notes,
             [
-                "7 of 7 GPU scenario(s) (@requires-gpu or @requires-multi-gpu) did not run on \
+                "7 of 7 GPU scenario(s) (@requires-gpu or @requires-real-gpu) did not run on \
                  this lane (E2E_EXPECT_GPU=0)"
             ]
         );
@@ -621,7 +626,7 @@ mod tests {
         assert_eq!(
             verdict.notes,
             [
-                "4 of 7 GPU scenario(s) (@requires-gpu or @requires-multi-gpu) did not run on \
+                "4 of 7 GPU scenario(s) (@requires-gpu or @requires-real-gpu) did not run on \
                  this lane (E2E_EXPECT_GPU=0)"
             ]
         );
@@ -698,10 +703,10 @@ mod tests {
     }
 
     #[test]
-    fn gpu_and_multi_gpu_scenarios_need_a_gpu_and_a_gfx_target_one_does_not() {
+    fn gpu_and_real_gpu_scenarios_need_a_gpu_and_a_gfx_target_one_does_not() {
         let decl = crate::expectation::ScenarioDecl::from_tags;
         assert!(needs_gpu(&decl(&["id:a", "requires-gpu"])));
-        assert!(needs_gpu(&decl(&["id:b", "requires-multi-gpu"])));
+        assert!(needs_gpu(&decl(&["id:b", "requires-real-gpu"])));
         assert!(!needs_gpu(&decl(&["id:c", "requires-gfx-target"])));
         assert!(!needs_gpu(&decl(&["id:d"])));
     }
@@ -715,13 +720,13 @@ mod tests {
     fn gpu_counts_take_resolved_from_the_filter_and_executed_from_the_report() {
         let resolved = [
             ("gpu-ran", true),
-            ("multi-gpu-only", true),
+            ("real-gpu-only", true),
             ("gpu-skipped", true),
             ("cpu-ran", false),
         ];
         // `cpu-ran` executed but is not a GPU scenario, and `untagged` was
         // never resolved: neither counts as an executed GPU scenario.
-        let executed = ["gpu-ran", "multi-gpu-only", "cpu-ran", "untagged"];
+        let executed = ["gpu-ran", "real-gpu-only", "cpu-ran", "untagged"];
         assert_eq!(
             gpu_scenario_counts(resolved, executed),
             Some(GpuScenarioCounts {
@@ -809,7 +814,6 @@ mod tests {
             is_wsl: false,
             gfx_target: Some("gfx1151".into()),
             has_amd_gpu: true,
-            amd_gpu_count: Some(1),
             available_engines: vec!["lemonade".into()],
             effective_serve_engine: "lemonade".into(),
             platform_slug: "strix-halo-linux".into(),
@@ -909,7 +913,7 @@ mod tests {
         // Every cell is pass or skip, so only the recorded lane failure can
         // make this row FAIL.
         let reason = "this lane declares a GPU (E2E_EXPECT_GPU=1) but no @requires-gpu (or \
-                      @requires-multi-gpu) scenario executed (1 resolved, none ran)";
+                      @requires-real-gpu) scenario executed (1 resolved, none ran)";
         let (verdict, failed, mapping) = status_of(&resolved_with(&skip), &["examine-version"]);
         assert_eq!(verdict.fatal.as_deref(), Some(reason));
         assert_eq!(

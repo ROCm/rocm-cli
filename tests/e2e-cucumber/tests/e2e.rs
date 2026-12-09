@@ -20,6 +20,7 @@ use e2e_cucumber::cli_failure_report;
 use e2e_cucumber::loopback_http::LoopbackServer;
 use e2e_cucumber::mock_server::{MockServer, ServiceRecordOptions, write_service_record_with};
 use e2e_cucumber::paced_download::PacedDownloadServer;
+use e2e_cucumber::simulated_host::SimulatedHost;
 use tempfile::TempDir;
 
 mod e2e {
@@ -50,6 +51,7 @@ mod e2e {
     pub mod service_stop_steps;
     pub mod service_unknown_id_steps;
     pub mod serving_steps;
+    pub mod simulated_host_steps;
     pub mod skill_steps;
     pub mod storage_steps;
     pub mod symptom_file_steps;
@@ -180,6 +182,17 @@ pub struct E2eWorld {
     /// holds its path; `isolate_cmd` then exports it as `ROCM_PATH` so `rocm
     /// examine` detects unmanaged ROCm on any platform (see `plant_unmanaged_rocm`).
     pub legacy_rocm_path: Option<PathBuf>,
+    /// The machine this scenario describes, when it planted one (see
+    /// `plant_simulated_host`): its root directory, exported to every `rocm`
+    /// invocation as `ROCM_CLI_TEST_HOST_ROOT`, and the directory of tool
+    /// stand-ins put at the front of `PATH`. `None` means the real host.
+    pub simulated_host: Option<SimulatedHostRoot>,
+    /// How a simulated machine differs from the real one this scenario runs
+    /// on, for the real-hardware check that keeps the fixtures honest.
+    pub layout_drift: Option<Vec<String>>,
+    /// The free port a serve on a simulated machine was given with `--port`, so
+    /// the scenario can check the engine was launched on it.
+    pub simulated_serve_port: Option<u16>,
     /// Per-scenario serve-readiness timeout override (seconds), set by the
     /// `before` hook from `expectations.toml` when this scenario is a known bug
     /// with a `serve_timeout_secs` (which wins over a `@serve-timeout` tag), else
@@ -318,6 +331,44 @@ pub struct E2eWorld {
     pub shm_allowance_before: Option<u64>,
 }
 
+/// A simulated machine planted for one scenario; see
+/// [`E2eWorld::plant_simulated_host`].
+#[derive(Debug)]
+pub struct SimulatedHostRoot {
+    /// What was planted, so steps can state expectations about it.
+    pub host: SimulatedHost,
+    /// The directory standing in for `/`.
+    pub root: PathBuf,
+    /// Every command's `PATH`: the tool stand-ins, then the real `PATH` with
+    /// the hardware tools filtered out.
+    pub path: Vec<PathBuf>,
+}
+
+/// Inherited variables that would let the runner's own GPU setup reach a
+/// simulated machine: device visibility masks and target overrides that a GPU
+/// runner may export, and the ROCm install the runner points at — the GPU
+/// half of what `rocm examine` reports from the environment. A step that needs
+/// one sets it explicitly for its own command, as the mask scenarios do.
+///
+/// `LD_LIBRARY_PATH` stays: the commands the CLI runs may need it to start at
+/// all. `examine` scans it for HIP libraries, which no simulated scenario
+/// asserts on.
+const HOST_GPU_ENV: &[&str] = &[
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "HSA_ENABLE_DXG_DETECTION",
+    "HIP_PLATFORM",
+    "PYTORCH_ROCM_ARCH",
+    "HCC_AMDGPU_TARGET",
+    "AMDGPU_TARGETS",
+    "HIP_PATH",
+    "ROCM_PATH",
+    "ROCM_HOME",
+];
+
 /// One scenario's resolved expectation plus the identity needed to report it.
 ///
 /// Recorded by `filter_run`, which sees every scenario — including the ones it
@@ -329,7 +380,7 @@ struct Resolution {
     engine: String,
     feature: String,
     scenario: String,
-    /// Tagged `@requires-gpu` or `@requires-multi-gpu`, for the post-run check
+    /// Tagged `@requires-gpu` or `@requires-real-gpu`, for the post-run check
     /// that a GPU-declaring lane executed at least one of them.
     requires_gpu: bool,
 }
@@ -473,6 +524,9 @@ impl Default for E2eWorld {
             current_scenario: None,
             isolated_root: Some(root),
             legacy_rocm_path: None,
+            simulated_host: None,
+            layout_drift: None,
+            simulated_serve_port: None,
             serve_timeout_override: None,
             expect_xfail: false,
             listing_gpu_memory_kind: None,
@@ -595,6 +649,29 @@ impl E2eWorld {
         if let Some(path) = &self.legacy_rocm_path {
             env.push(("ROCM_PATH", path.clone().into_os_string()));
         }
+        // A scenario that planted a simulated machine points the hardware probes
+        // at it, runs with the simulated machine's PATH so the real host's
+        // `lspci`/`rocminfo`/`powershell.exe` cannot answer for it, and gets a
+        // HOME of its own so nothing installed under the runner's (an `amd-smi`
+        // in `~/.rocm/bin`, say) is found either. It also turns off the startup
+        // update check: with the planted runtime active, every `rocm` would
+        // otherwise ask the channel index online whether that runtime has a
+        // newer build, and a simulated machine has to answer from the planted
+        // state alone.
+        if let Some(host) = &self.simulated_host {
+            env.push(("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", "1".into()));
+            env.push((
+                e2e_cucumber::simulated_host::TEST_HOST_ROOT_ENV,
+                host.root.clone().into_os_string(),
+            ));
+            env.push((
+                "PATH",
+                std::env::join_paths(&host.path).expect("PATH entries contain no separator"),
+            ));
+            let home = host.root.join("home");
+            std::fs::create_dir_all(&home).expect("failed to create the simulated HOME");
+            env.push(("HOME", home.into_os_string()));
+        }
         // When a scenario declares a serve-readiness window (via a
         // `@serve-timeout:<secs>` tag, or a matching xfail row's
         // `serve_timeout_secs`, which wins over the tag and can be shorter →
@@ -634,8 +711,22 @@ impl E2eWorld {
     }
 
     pub fn isolate_cmd(&self, cmd: &mut std::process::Command) {
+        for key in self.isolate_env_removals() {
+            cmd.env_remove(key);
+        }
         for (key, value) in self.isolate_env() {
             cmd.env(key, value);
+        }
+    }
+
+    /// Inherited variables a command must NOT see: on a simulated machine, the
+    /// runner's own GPU scoping (see [`HOST_GPU_ENV`]). A planted legacy ROCm
+    /// install is re-added by `isolate_env`, which is applied after this.
+    pub const fn isolate_env_removals(&self) -> &'static [&'static str] {
+        if self.simulated_host.is_some() {
+            HOST_GPU_ENV
+        } else {
+            &[]
         }
     }
 
@@ -831,6 +922,48 @@ impl E2eWorld {
         std::fs::write(rocm.join(".info").join("version"), format!("{version}\n"))
             .expect("failed to write legacy rocm marker");
         self.legacy_rocm_path = Some(rocm);
+    }
+
+    /// Make every later `rocm` invocation in this scenario see `host` instead of
+    /// the machine the suite is running on (see `e2e_cucumber::simulated_host`).
+    ///
+    /// # Panics
+    ///
+    /// A scenario describes one machine: a second call — two "Given a machine
+    /// ..." steps in one scenario — fails, naming both machines, rather than
+    /// planting one tree over the other.
+    pub fn plant_simulated_host(&mut self, host: SimulatedHost) {
+        if let Some(planted) = &self.simulated_host {
+            panic!(
+                "this scenario already describes a simulated machine ({:?}); a second Given \
+                 step cannot also plant {host:?} — a scenario describes one machine",
+                planted.host
+            );
+        }
+        let root = self
+            .isolated_root
+            .as_ref()
+            .expect("no isolated root")
+            .path()
+            .join("simulated-host");
+        let path = host
+            .plant(
+                &root,
+                &e2e_cucumber::fixture_binary::fixture_binary("fake-host-tool"),
+                &std::env::var_os("PATH").unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| panic!("failed to plant the simulated host: {e}"));
+        self.simulated_host = Some(SimulatedHostRoot { host, root, path });
+    }
+
+    /// Where `path` (an absolute host path such as `/sys/class/kfd`) is read on
+    /// the machine this scenario runs against: under the simulated root when the
+    /// scenario planted one, else the real path.
+    pub fn host_path(&self, path: &str) -> PathBuf {
+        match &self.simulated_host {
+            Some(host) => host.root.join(path.trim_start_matches('/')),
+            None => PathBuf::from(path),
+        }
     }
 
     /// Register the running mock server with the CLI by writing a managed-service
@@ -1040,6 +1173,17 @@ fn stop_managed_services(
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────
+
+/// Whether a step may use the runner's own GPU.
+///
+/// True when the run opted into real hardware (`E2E_HARDWARE=real`) and this
+/// host has a usable AMD GPU. A simulated run on a GPU box takes the same GPU-less path a GitHub-hosted
+/// runner does, so the GPU it happens to sit on cannot change what it checks.
+pub fn real_gpu_host() -> bool {
+    e2e_cucumber::expectation::HardwareMode::from_env()
+        == e2e_cucumber::expectation::HardwareMode::Real
+        && e2e_cucumber::capability::host_capability().has_amd_gpu
+}
 
 /// The suite's artifact directory.
 ///
@@ -1792,9 +1936,17 @@ async fn run_suite() {
     // per-engine canary covers them on the PR fast path); set by
     // e2e-selfhosted.yml on the `merge_group` event.
     let include_merge_queue = std::env::var_os("E2E_MERGE_QUEUE").is_some_and(|v| v == "1");
+    // `@requires-real-gpu` scenarios run only where a lane on real hardware opts
+    // in; everywhere else GPU behaviour is exercised against a simulated host.
+    // An unrecognised value aborts the run instead of silently skipping them.
+    let hardware = e2e_cucumber::expectation::HardwareMode::from_env();
     eprintln!(
-        "Host capability: platform={} os={} gpu={} effective_engine={}",
-        cap.platform_slug, cap.os_family, cap.has_amd_gpu, cap.effective_serve_engine,
+        "Host capability: platform={} os={} gpu={} effective_engine={} hardware={}",
+        cap.platform_slug,
+        cap.os_family,
+        cap.has_amd_gpu,
+        cap.effective_serve_engine,
+        hardware.as_str(),
     );
 
     // Refuse to run when the result could not mean anything: a probe that could
@@ -1876,8 +2028,8 @@ async fn run_suite() {
                 // serve) takes precedence; otherwise a `@serve-timeout:<secs>` tag
                 // (a genuinely slow serve, e.g. a large model) applies. Absent
                 // both → the step default.
-                world.serve_timeout_override = matrix.serve_timeout_override(&decl, cap);
-                world.expect_xfail = matrix.is_xfail(&decl, cap);
+                world.serve_timeout_override = matrix.serve_timeout_override(&decl, cap, hardware);
+                world.expect_xfail = matrix.is_xfail(&decl, cap, hardware);
             }
             Box::pin(async {})
         })
@@ -1918,6 +2070,7 @@ async fn run_suite() {
                         lifecycle: include_lifecycle,
                         docker: include_docker,
                         merge_queue: include_merge_queue,
+                        hardware,
                     },
                 );
                 let run = (!only_lifecycle || lifecycle_lane_includes(&decl, &also_run_ids))

@@ -58,12 +58,12 @@ Feature: Chat and endpoint detection
     When the user lists running services
     Then the served model endpoint is listed
 
-  # Runs on every lane: `a model is served in the background` does a real
-  # `rocm serve` on a GPU host, and is backed by MockServer where
-  # `HostCapability::backs_background_model_with_mock` holds (no GPU, or the
-  # lane's engine not applicable). The
+  # Runs on every lane: on a real-hardware run (`E2E_HARDWARE=real`) on a GPU host
+  # `a model is served in the background` does a real `rocm serve`; otherwise it
+  # is backed by MockServer, where `background_model_is_mock` holds (a simulated
+  # run, no GPU, or the lane's engine not applicable). The
   # assertion (a tools-bearing request is accepted) is engine-agnostic, so no GPU
-  # is required — dropping @requires-gpu gives this per-PR mock-lane coverage.
+  # is required — dropping @requires-gpu gave this per-PR mock-lane coverage.
   @id:chat-tool-definitions-accepted
   Scenario: chat-06 - Chat requests that include tool definitions are accepted
     Given a managed runtime is active
@@ -71,10 +71,10 @@ Feature: Chat and endpoint detection
     When a chat request with tool definitions is sent
     Then the chat response is successful
 
-  # Runs on every lane (see chat-06): real serve on a GPU host, MockServer where
-  # the background model is mock-backed. Asserts only that a served model returns a non-empty
-  # reply, which is engine-agnostic — real generation is covered by the
-  # @requires-gpu serve-*-inference scenarios.
+  # Runs on every lane (see chat-06): real serve on a real-hardware GPU run,
+  # MockServer where the background model is mock-backed. Asserts only that a
+  # served model returns a non-empty reply, which is engine-agnostic — real generation is covered by the
+  # @requires-real-gpu serve-*-inference scenarios.
   @id:chat-end-to-end-local-model
   Scenario: chat-07 - End-to-end chat through a locally served model
     Given a managed runtime is active

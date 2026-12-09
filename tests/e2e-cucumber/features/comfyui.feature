@@ -314,7 +314,7 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # multi-GiB SDK install) and mutates it, so it runs ONLY on a GPU host, behind
   # @nightly, against this scenario's own isolated runtime prefix (it must never
   # share a runtime tree with other scenarios — it may corrupt it). Gated
-  # @requires-gpu @nightly, like runtime-install-sdk-active, which also does a
+  # @requires-real-gpu @nightly, like runtime-install-sdk-active, which also does a
   # real `install sdk`. NOT @lifecycle: that tag is for OS-mutating
   # release scenarios and no lane sets E2E_INCLUDE_LIFECYCLE on a GPU host, so
   # combining it with @nightly would make this scenario unreachable on every lane;
@@ -335,9 +335,10 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # Never select it with `-n`/`--name` or the self-hosted dispatch's
   # `name_filter`: either bypasses every gate above, so on WSL2, Windows or a
   # host with no GPU it would still run the real install. Run it through the
-  # nightly opt-in (`E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e`) on a bare-metal
+  # nightly and real-hardware opt-ins
+  # (`E2E_INCLUDE_NIGHTLY=1 E2E_HARDWARE=real cargo xtask e2e`) on a bare-metal
   # Linux AMD GPU host.
-  @id:comfyui-install-preserves-the-rocm-runtime @requires-gpu @nightly @requires-os:linux @requires-bare-metal
+  @id:comfyui-install-preserves-the-rocm-runtime @requires-real-gpu @nightly @requires-os:linux @requires-bare-metal
   Scenario: comfyui-14 - Installing ComfyUI does not replace the ROCm runtime with a CUDA one
     Given a machine with a managed ROCm runtime
     And the runtime has torch

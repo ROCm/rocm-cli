@@ -985,13 +985,13 @@ mod tests {
     }
 
     /// The regression: a GPU lane on which every scenario resolved to skip
-    /// was failed by the harness ("no @requires-gpu (or @requires-multi-gpu)
+    /// was failed by the harness ("no @requires-gpu (or @requires-real-gpu)
     /// scenario executed"), yet
     /// its row read PASS, since a skip cell is not a problem.
     #[test]
     fn an_all_skip_lane_the_harness_failed_reads_fail_with_its_reason() {
         let reason = "this lane declares a GPU (E2E_EXPECT_GPU=1) but no @requires-gpu (or \
-                      @requires-multi-gpu) scenario executed (1 resolved, none ran)";
+                      @requires-real-gpu) scenario executed (1 resolved, none ran)";
         let (_dir, report) = write_platform("[]", &all_skip_platform(Some(reason)));
         let r = PlatformReport::load("e2e-gpu-report".into(), &report);
         assert!(!r.ok());
@@ -1132,7 +1132,7 @@ mod tests {
     #[test]
     fn a_lane_that_ran_scenarios_and_was_failed_reads_fail_with_zero_failed_cells() {
         let reason = "this lane declares a GPU (E2E_EXPECT_GPU=1) but no @requires-gpu (or \
-                      @requires-multi-gpu) scenario executed (3 resolved, none ran)";
+                      @requires-real-gpu) scenario executed (3 resolved, none ran)";
         let platform = format!(
             r#"{{"platform_slug":"mi300x","lane_failure":{},"expectations":[
                 {{"id":"examine-a","feature":"F","expected":"pass"}}]}}"#,
