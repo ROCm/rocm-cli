@@ -8,9 +8,17 @@
 //! engine's launch recipe hint: mapping the catalog's engine record onto the
 //! protocol hint, then layering the explicit `--tool-call-parser`,
 //! `--gpu-memory-utilization`, `--temperature`/`--top-p`/`--max-tokens` and
-//! `--engine-env` controls on top, and last the one default rocm-cli chooses
-//! (a smaller vLLM memory reservation on a GPU that shares system memory).
-//! `serve()` is the only production caller; nothing here calls back into it.
+//! `--engine-env` controls on top. `serve()` is the only production caller of
+//! those.
+//!
+//! The one default rocm-cli chooses (a smaller vLLM memory reservation on a GPU
+//! that shares system memory) is not applied by `serve()`. Whether it applies
+//! depends on whether a matching server is live, which is decided under the
+//! launch lock, so `service_launch/launch_recipe.rs` calls
+//! [`engine_recipe_with_shared_memory_default`] from inside the launch
+//! transaction; `serve()` only asks [`shared_memory_default_can_apply`] for the
+//! part that does not change while a launch waits. Nothing here calls back into
+//! either.
 
 use std::fmt::Write as _;
 

@@ -434,7 +434,8 @@ the error line no vLLM entry can match; step 2 judges what comes back.
   only on a shared or busy GPU, and a model that does not fit needs a smaller or
   quantized model. On a GPU that shares system memory (an APU such as Strix Halo)
   `rocm serve` already applies 0.3 when no value was chosen, so there "lower" means
-  below 0.3, or freeing memory other applications hold, not the plan's 0.5.
+  below 0.3, or freeing memory other applications hold, which is what the plan's
+  `<fraction below 0.3>` command asks for, not its 0.5.
 - **OSError or ImportError at engine start** (`fix-17-torch-dlpack`, Linux and
   WSL2). Pass the exact error line, for example one naming `libtorch_cuda.so`; no
   `vllm` mention is needed. Relay the confidence the CLI reports: a paste of only

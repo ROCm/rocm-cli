@@ -464,7 +464,7 @@ the default is not added to the request, so it cannot make `rocm serve` refuse
 the running server over "different serve options". Whether the default is added
 is settled from the matching server the launch finds while it holds the launch
 lock, in the same step that decides between reusing a server and spawning one
-(`service_launch/launch_recipe.rs`), and not from an earlier look: a server that
+([`launch_recipe.rs`](../apps/rocm/src/service_launch/launch_recipe.rs)), and not from an earlier look: a server that
 exits after `rocm serve` starts but before the lock is taken does not cost the
 new launch its default.
 
