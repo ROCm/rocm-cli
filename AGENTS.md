@@ -296,7 +296,7 @@ Current workspace members:
 - shared crates: `crates/rocm-core`, `crates/rocm-engine-protocol`
 - engine crates: `engines/lemonade`, `engines/vllm`, `engines/aim`
 
-Shared UI components — reuse rather than hand-rolling new ones. The CLI (`apps/rocm`) and the dash-TUI (`crates/rocm-dash-tui`) each have their own set; they are not interchangeable (see the naming-collision warning below). A few primitives live in `crates/rocm-core` instead, since more than `apps/rocm` needs them: the CLI and `rocm-core`'s own [`fix.rs`](crates/rocm-core/src/fix.rs) share the first three entries below, and the last is there for the engine crates, which cannot depend on `apps/rocm`.
+Shared UI components — reuse rather than hand-rolling new ones. The CLI (`apps/rocm`) and the dash-TUI (`crates/rocm-dash-tui`) each have their own set; they are not interchangeable (see the naming-collision warning below). A few primitives live in `crates/rocm-core` instead of `apps/rocm`: `print_prompt`/`read_answer` are shared by the CLI and `rocm-core`'s own [`fix/consent.rs`](crates/rocm-core/src/fix/consent.rs), `require_yes_or_interactive` and the `recovery_hint.rs` helpers are used by the CLI, and `step_progress.rs` is there for the engine crates, which cannot depend on `apps/rocm`.
 
 Shared (`crates/rocm-core`):
 
