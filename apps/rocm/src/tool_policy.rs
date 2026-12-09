@@ -1075,7 +1075,7 @@ pub(crate) fn chat_rocm_command_action_from_args(
                 command_title: "Automations".to_owned(),
             })
         }
-        Some("config") => Ok(ChatRocmCommandAction::Approval {
+        Some("config") if second.is_some() => Ok(ChatRocmCommandAction::Approval {
             args,
             pending_title: "Change settings".to_owned(),
             command_title: "Config".to_owned(),
@@ -2555,7 +2555,7 @@ mod tests {
         ("automations list", ReadOnly),
         ("automations enable", Approval),
         ("automations disable", Approval),
-        ("config", Approval),
+        ("config", Unavailable(NEEDS_A_SUBCOMMAND)),
         ("config show", ReadOnly),
         ("config set-engine", Approval),
         ("config set-default-engine", Approval),
