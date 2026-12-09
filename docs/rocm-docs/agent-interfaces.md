@@ -30,7 +30,8 @@ The arguments are treated as a request when the first word is not the name of a
 `rocm` command and does not start with `-`. Quote the whole request so that your
 shell passes it as one argument. `rocm "serve qwen"` plans a launch, while
 `rocm serve qwen` runs the `serve` command. A mistyped command name, such as
-`rocm instal`, gets the usual "did you mean" usage error and is not planned.
+`instal` for `install`, gets the usual "did you mean" usage error and is not
+planned.
 
 The built-in matching looks for keywords. It recognizes requests to:
 
@@ -42,15 +43,24 @@ The built-in matching looks for keywords. It recognizes requests to:
 - check for updates, or apply them when the request says `apply` or `upgrade`;
 - uninstall;
 - check ComfyUI status or logs, start ComfyUI, or install it;
-- inspect or report the status of ROCm, the GPU, the driver, or this machine.
+- inspect or report the status of ROCm, the GPU, or this machine.
+
+Any request that mentions the driver is planned as a driver request, even one
+that only asks for its status. On Linux that plan ends with
+`rocm install driver --yes`, which installs the driver. To read the driver's
+state, run `rocm examine`.
 
 ### What you get back
 
-A question that only reads state is answered directly. The ComfyUI example above
-ends with `Nothing was changed.`
+Only two kinds of request are answered directly, without a plan: a request to
+inspect or report the status of ROCm, the GPU, or this machine, which prints a
+status summary, and a request for ComfyUI's status or logs. The ComfyUI example
+above ends with `Nothing was changed.`
 
-Any other request prints a request plan. Printing a plan changes nothing. This
-is the plan for `rocm "serve qwen"`, shortened:
+Every other request prints a request plan, including a request that only reads
+state. A request to check for updates, for example, prints a plan whose one step
+is `rocm update`, and does not run it. Printing a plan changes nothing. This is
+the plan for `rocm "serve qwen"`, shortened:
 
 ```
 request plan
@@ -163,6 +173,11 @@ given two minutes to finish.
 
 ### Tools
 
+Ten of the tools below run a `rocm` command, and they currently fail when the
+server is started as the standalone `rocmd`. See
+[the known issue](#known-issue-tools-that-run-a-rocm-command) before relying on
+them.
+
 Eleven tools only read:
 
 | Tool | What it does |
@@ -174,7 +189,7 @@ Eleven tools only read:
 | `services` | List the managed model servers and their status. |
 | `service_logs` | Read the tail of a managed server's log (`service_id`, and `lines` up to 500). |
 | `automations` | Read the automation status and recent events (`event_limit` up to 64). |
-| `natural_language_plan` | Turn a plain-language request into a plan, the same text `rocm "<request>"` prints. It does not run the plan. |
+| `natural_language_plan` | Turn a plain-language request into a plan, the same text that `rocm` prints for a quoted request. It does not run the plan. |
 | `rocm_command` | Run a read-only `rocm` command given as arguments. A command that changes state is refused. |
 | `update_check` | Run `rocm update` to check for updates. |
 | `install_sdk_dry_run` | Run `rocm install sdk --dry-run`. |
@@ -239,25 +254,38 @@ command's help describes the two values like this:
   device.
 - `off`: disable telemetry collection entirely.
 
-Today the setting controls the GPU data in the snapshots that the agent
-interfaces return: the `gpu_snapshot` and `bridge_snapshot` tools of
-`rocmd mcp-server`, and the same tools in `rocm chat`. With `local`, `rocmd`
-runs `amd-smi` on this machine to fill the GPU part of a snapshot when a client
-asks for it. With `off`, the GPU part is replaced by a note that GPU telemetry
-is disabled by the configuration, and `amd-smi` is not run.
+Today the setting controls the GPU data in two places:
+
+- the snapshots that the agent interfaces return: the `gpu_snapshot` and
+  `bridge_snapshot` tools of `rocmd mcp-server`, and the same tools in
+  `rocm chat`;
+- the automation watchers that `rocmd` runs: `gpu-metrics` and
+  `gpu-thermal-protect` read the same GPU snapshot each time an enabled one of
+  them is due.
+
+With `local`, `rocmd` runs `amd-smi` on this machine to fill the GPU part of a
+snapshot, whether a client asks for it or a watcher is due. With `off`, the GPU
+part is replaced by a note that GPU telemetry is disabled by the configuration,
+and `amd-smi` is not run. The `gpu-metrics` watcher then raises a
+`gpu.metrics_unavailable` event that carries that note, and `gpu-thermal-protect`
+has no readings, so it raises no thermal or memory pressure events. Turning
+telemetry off therefore also stops those two watchers from acting on GPU data.
 
 `rocm config show` and `rocm config set-telemetry` print what the mode means:
 
 - `local`: `local amd-smi inspection only; no external reporting is implemented`
 - `off`: `disabled; no local polling or external reporting is implemented`
 
-A value other than `local` or `off`, for example from a hand edit of
-`config.json`, is treated as disabled.
+The stored value is read with surrounding whitespace removed, and an empty value
+counts as `local`. Hand edits of `config.json` such as `""`, `"   "`, or
+`"LOCAL"` therefore still leave telemetry on. `local` and `off` are matched
+without regard to case. Any other value, such as `"on"`, is treated as
+disabled, and `rocm config show` says so.
 
-The setting does not control anything else. `rocm examine`, `rocm dash` and its
-daemon (configured under `dashboard.daemon` in `config.json`), downloads, the
-update check, and the requests `rocm chat` sends to a provider you configured do
-not read it.
+Nothing else reads the setting. `rocm examine`, `rocm dash` and its daemon
+(configured under `dashboard.daemon` in `config.json`), downloads, the update
+check, and the requests `rocm chat` sends to a provider you configured do not
+read it.
 
 `rocm diagnose --report` shows what this machine would contribute to a problem
 report and sends nothing. `rocm diagnose --report --send` opens a prefilled mail
