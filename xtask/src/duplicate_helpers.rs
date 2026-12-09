@@ -26,6 +26,12 @@
 //! does not look for; the helpers the shared-component rule is about are free
 //! functions.
 //!
+//! Not seen at all: methods, nested functions, functions under
+//! [`MIN_BODY_LINES`], copies inside one file, a copy whose parameter names or
+//! types or body differ (a near-copy), and every file outside `apps/`,
+//! `crates/` and `engines/`. The search before adding a helper (AGENTS.md
+//! section 6) and review cover those.
+//!
 //! # The two rules
 //!
 //! * `clone`: free functions in different files whose normalized tokens are
@@ -41,10 +47,16 @@
 //!
 //! Groups that exist today are listed in `duplicate-helpers.toml` at the
 //! repository root, each with a reason. The check fails on a group that is not
-//! listed, on a listed group that no longer exists (so the baseline only
-//! shrinks), and on an entry without a reason. There is no bless flag: an entry
-//! is a reviewed edit to that file. A group is identified by its kind, name and
-//! the set of files it spans, so a group that gains a file is a new group.
+//! listed, on a listed group that no longer exists, and on an entry without a
+//! reason. There is no bless flag: adding an entry is a reviewed edit to that
+//! file. The entries that exist today are acknowledged debt waiting to be
+//! merged; a new entry should meet the bar of a copy that has to stay, with its
+//! comment and a test holding it equal to its original (AGENTS.md section 6).
+//!
+//! A group is identified by its kind, name and the set of files it spans, so a
+//! group that moves, loses a file or is renamed is a new group and its old entry
+//! is stale. The failure pairs the two (same kind and name, or same kind and
+//! files) and says to edit the old entry in place, keeping its reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -68,7 +80,9 @@ const COMPARED_TREES: &[&str] = &["apps/", "crates/", "engines/"];
 /// A function with a body shorter than this many lines is never reported.
 const MIN_BODY_LINES: usize = 5;
 
-/// The crates a helper is moved to so that every other crate may use it.
+/// The crates whose public helpers the other crates reuse where the layering
+/// rules allow the dependency. `rocm-dash-tui` may not depend on `rocm-core`
+/// (`xtask/src/crate_edges.rs`), so it cannot reuse a helper moved there.
 const SHARED_CRATES: &[&str] = &["crates/rocm-core/", "crates/rocm-engine-protocol/"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -108,9 +122,9 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    /// The `duplicate-helpers.toml` entry that would list this group, with the
-    /// reason left for the reviewer to write.
-    fn entry_text(&self) -> String {
+    /// The `duplicate-helpers.toml` entry that would list this group, with
+    /// `reason` (empty where the reviewer has to write one).
+    fn entry_text(&self, reason: &str) -> String {
         let mut text = format!(
             "[[group]]\nkind = \"{}\"\nname = {:?}\nlocations = [\n",
             self.kind.as_str(),
@@ -119,9 +133,33 @@ impl Group {
         for location in &self.locations {
             let _ = writeln!(text, "  {location:?},");
         }
-        text.push_str("]\nreason = \"\"\n");
+        let _ = writeln!(text, "]\nreason = {}", toml_string(reason));
         text
     }
+
+    fn describe(&self) -> String {
+        format!(
+            "{} `{}` in:\n    {}",
+            self.kind.as_str(),
+            self.name,
+            self.locations.join("\n    ")
+        )
+    }
+}
+
+/// `value` as a TOML basic string.
+fn toml_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// One entry of the baseline file.
@@ -144,11 +182,23 @@ struct Baseline {
 /// What one run found.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Outcome {
-    functions: usize,
+    /// Functions of at least [`MIN_BODY_LINES`] body lines, the ones compared.
+    compared: usize,
     files: usize,
     listed: usize,
     new_groups: Vec<Group>,
     stale: Vec<Group>,
+    /// New groups that are a listed group after a move, a merge of some of its
+    /// copies or a rename, each with the listed group's reason.
+    successors: Vec<Successor>,
+}
+
+/// A listed group that changed: its entry is edited, and its reason stays.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Successor {
+    old: Group,
+    new: Group,
+    reason: String,
 }
 
 /// `cargo xtask check-duplicate-helpers`: fail, naming every location, if a
@@ -157,7 +207,7 @@ pub(crate) struct Outcome {
 pub fn run() -> Result<()> {
     let (root, files) = production_source_files()?;
     let mut sources = Vec::new();
-    for file in files.into_iter().filter(|file| is_compared(file)) {
+    for file in compared_files(files) {
         let text = fs::read_to_string(root.join(&file))
             .with_context(|| format!("failed to read {file}"))?;
         sources.push((file, text));
@@ -168,9 +218,13 @@ pub fn run() -> Result<()> {
     verdict(&evaluate(&sources, &baseline)?)
 }
 
-/// Whether a root-relative `/` path is in a tree this check compares.
-fn is_compared(file: &str) -> bool {
-    COMPARED_TREES.iter().any(|tree| file.starts_with(tree))
+/// The root-relative `/` paths among `files` that are in a tree this check
+/// compares.
+fn compared_files(files: Vec<String>) -> Vec<String> {
+    files
+        .into_iter()
+        .filter(|file| COMPARED_TREES.iter().any(|tree| file.starts_with(tree)))
+        .collect()
 }
 
 /// The whole check on `sources` (root-relative path and text) and the baseline
@@ -186,75 +240,167 @@ fn evaluate(sources: &[(String, String)], baseline: &str) -> Result<Outcome> {
     }
     let found: BTreeSet<Group> = detect(&helpers, MIN_BODY_LINES).into_iter().collect();
     let listed_groups: BTreeSet<Group> = listed.iter().map(|(group, _)| group.clone()).collect();
+    let new_groups: Vec<Group> = found.difference(&listed_groups).cloned().collect();
+    let stale: Vec<Group> = listed_groups.difference(&found).cloned().collect();
+    let successors = pair_successors(&new_groups, &stale, &listed);
     Ok(Outcome {
-        functions: helpers.len(),
+        compared: helpers
+            .iter()
+            .filter(|helper| helper.body_lines >= MIN_BODY_LINES)
+            .count(),
         files: sources.len(),
         listed: listed_groups.len(),
-        new_groups: found.difference(&listed_groups).cloned().collect(),
-        stale: listed_groups.difference(&found).cloned().collect(),
+        new_groups,
+        stale,
+        successors,
     })
+}
+
+/// Pair each new group with the stale entry it most likely is: the same kind and
+/// either the same name (a move, or a merge of some of the copies) or the same
+/// files (a rename), preferring the same name and then the most files in common.
+/// A stale entry is paired at most once.
+fn pair_successors(
+    new_groups: &[Group],
+    stale: &[Group],
+    listed: &[(Group, String)],
+) -> Vec<Successor> {
+    let mut taken: BTreeSet<&Group> = BTreeSet::new();
+    let mut pairs = Vec::new();
+    for new in new_groups {
+        let best = stale
+            .iter()
+            .filter(|old| !taken.contains(old) && old.kind == new.kind)
+            .filter(|old| old.name == new.name || old.locations == new.locations)
+            .max_by_key(|old| {
+                let shared = old
+                    .locations
+                    .iter()
+                    .filter(|file| new.locations.contains(file))
+                    .count();
+                (old.name == new.name, shared)
+            });
+        let Some(old) = best else { continue };
+        let Some((_, reason)) = listed.iter().find(|(group, _)| group == old) else {
+            continue;
+        };
+        taken.insert(old);
+        pairs.push(Successor {
+            old: old.clone(),
+            new: new.clone(),
+            reason: reason.clone(),
+        });
+    }
+    pairs
 }
 
 fn verdict(outcome: &Outcome) -> Result<()> {
     if outcome.new_groups.is_empty() && outcome.stale.is_empty() {
         println!(
-            "duplicate-helpers: {} functions in {} files compared; the {} listed group(s) are all current",
-            outcome.functions, outcome.files, outcome.listed
+            "duplicate-helpers: {} functions of at least {MIN_BODY_LINES} body lines compared across {} files; the {} listed group(s) are all current",
+            outcome.compared, outcome.files, outcome.listed
         );
         return Ok(());
     }
     bail!("{}", failed_text(outcome))
 }
 
+/// The failure: new groups, listed groups that changed, and listed groups that
+/// are gone, each with the edit that clears it. The printed entries come last in
+/// their section so a contributor can paste them.
 fn failed_text(outcome: &Outcome) -> String {
-    let mut text = String::new();
-    if !outcome.new_groups.is_empty() {
-        let _ = write!(
-            text,
-            "{} group(s) of duplicated helpers that {BASELINE_FILE} does not list:",
-            outcome.new_groups.len()
-        );
-        for group in &outcome.new_groups {
-            let _ = write!(
-                text,
-                "\n  {} `{}` in:\n    {}",
-                group.kind.as_str(),
-                group.name,
-                group.locations.join("\n    ")
-            );
-        }
-        let _ = write!(
-            text,
-            "\nto fix: move the helper to the lowest crate both callers may depend on, normally \
-             crates/rocm-core, and call it from each place; the group then no longer exists. \
-             A copy that has to stay is a reviewed entry in {BASELINE_FILE} that says why; \
-             write the reason into the entry:\n"
-        );
-        for group in &outcome.new_groups {
-            let _ = write!(text, "\n{}", group.entry_text());
-        }
+    let changed: Vec<&Group> = outcome.successors.iter().map(|s| &s.new).collect();
+    let fresh: Vec<&Group> = outcome
+        .new_groups
+        .iter()
+        .filter(|group| !changed.contains(group))
+        .collect();
+    let gone: Vec<&Group> = outcome
+        .stale
+        .iter()
+        .filter(|group| !outcome.successors.iter().any(|s| &s.old == *group))
+        .collect();
+    let mut sections = Vec::new();
+    if !fresh.is_empty() {
+        sections.push(fresh_text(&fresh));
     }
-    if !outcome.stale.is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
+    if !outcome.successors.is_empty() {
+        sections.push(changed_text(&outcome.successors));
+    }
+    if !gone.is_empty() {
+        sections.push(gone_text(&gone));
+    }
+    sections.join("\n\n")
+}
+
+fn fresh_text(groups: &[&Group]) -> String {
+    let mut text = format!(
+        "{} group(s) of duplicated helpers that {BASELINE_FILE} does not list:",
+        groups.len()
+    );
+    for group in groups {
+        let _ = write!(text, "\n  {}", group.describe());
+    }
+    if groups.iter().any(|group| group.kind == Kind::Clone) {
+        text.push_str(
+            "\nto fix a clone: move the helper to the lowest crate both callers may depend on, \
+             normally crates/rocm-core, and call it from each place; the group then no longer \
+             exists.",
+        );
+    }
+    if groups.iter().any(|group| group.kind == Kind::Shadow) {
+        text.push_str(
+            "\nto fix a shadow: call the shared function of that name, or rename the local one \
+             if the two do different jobs; the group then no longer exists.",
+        );
+    }
+    let _ = write!(
+        text,
+        "\nA group that has to stay is a reviewed entry in {BASELINE_FILE} that says why; \
+         write the reason into the entry:\n"
+    );
+    for group in groups {
+        let _ = write!(text, "\n{}", group.entry_text(""));
+    }
+    text
+}
+
+fn changed_text(successors: &[Successor]) -> String {
+    let mut text = format!(
+        "{} listed group(s) of {BASELINE_FILE} changed (a helper moved, some of its copies were \
+         merged, or one was renamed):",
+        successors.len()
+    );
+    for successor in successors {
         let _ = write!(
             text,
-            "{} entry(ies) in {BASELINE_FILE} match no group in the tree. If the copies were \
-             merged, delete the entry (the baseline only shrinks). If a copy was added or moved, \
-             the changed group is listed above as a new one and its old entry stays here until \
-             that is resolved:",
-            outcome.stale.len()
+            "\n  {} `{}` in {} is now `{}` in {}",
+            successor.old.kind.as_str(),
+            successor.old.name,
+            successor.old.locations.join(", "),
+            successor.new.name,
+            successor.new.locations.join(", ")
         );
-        for group in &outcome.stale {
-            let _ = write!(
-                text,
-                "\n  {} `{}` in:\n    {}",
-                group.kind.as_str(),
-                group.name,
-                group.locations.join("\n    ")
-            );
-        }
+    }
+    text.push_str(
+        "\nedit each of those entries in place so that it reads as printed below, keep its \
+         reason and check that the reason is still true of the new files; do not add a second \
+         entry:\n",
+    );
+    for successor in successors {
+        let _ = write!(text, "\n{}", successor.new.entry_text(&successor.reason));
+    }
+    text
+}
+
+fn gone_text(groups: &[&Group]) -> String {
+    let mut text = format!(
+        "{} entry(ies) in {BASELINE_FILE} match no group in the tree, so their copies are gone \
+         or no longer match: delete each entry:",
+        groups.len()
+    );
+    for group in groups {
+        let _ = write!(text, "\n  {}", group.describe());
     }
     text
 }
@@ -273,7 +419,7 @@ fn parse_baseline(text: &str) -> Result<Vec<(Group, String)>> {
             bail!("{BASELINE_FILE}: an entry has an empty name");
         }
         if entry.reason.trim().is_empty() {
-            bail!("{what} has no reason; say why the copy has to stay");
+            bail!("{what} has no reason; say why the group is listed");
         }
         let mut locations = entry.locations;
         locations.sort();
@@ -491,7 +637,10 @@ mod tests {
         );
         let error = verdict(&outcome).expect_err("a new clone fails the check");
         let text = error.to_string();
-        assert!(text.contains(CLI_A) && text.contains(CLI_B), "{text}");
+        assert!(
+            text.contains(&format!("in:\n    {CLI_A}\n    {CLI_B}")),
+            "the failure lists every location: {text}"
+        );
     }
 
     #[test]
@@ -623,12 +772,37 @@ mod tests {
 
     #[test]
     fn only_the_product_trees_are_compared() {
-        assert!(is_compared("apps/rocm/src/main.rs"));
-        assert!(is_compared("crates/rocm-core/src/lib.rs"));
-        assert!(is_compared("engines/vllm/src/state.rs"));
-        for skipped in ["xtask/src/main.rs", "tests/e2e-cucumber/src/world.rs"] {
-            assert!(!is_compared(skipped), "{skipped}");
+        let walked = [
+            "apps/rocm/src/main.rs",
+            "xtask/src/main.rs",
+            "crates/rocm-core/src/lib.rs",
+            "tests/e2e-cucumber/src/world.rs",
+            "engines/vllm/src/state.rs",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(
+            compared_files(walked),
+            [
+                "apps/rocm/src/main.rs",
+                "crates/rocm-core/src/lib.rs",
+                "engines/vllm/src/state.rs"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_copy_whose_parameter_types_differ_is_not_a_clone() {
+        let body = "    let a = value + 1;\n    let b = a + 1;\n    let c = b + 1;\n    let d = c + 1;\n    d\n";
+        let first = format!("fn helper(value: u32) -> u32 {{\n{body}}}\n");
+        let wider = format!("fn helper(value: u64) -> u32 {{\n{body}}}\n");
+        let returning = format!("fn helper(value: u32) -> u64 {{\n{body}}}\n");
+        for other in [wider, returning] {
+            let outcome = found(&[(CLI_A, first.clone()), (CLI_B, other.clone())], "");
+            assert!(outcome.new_groups.is_empty(), "{other}");
         }
+        let outcome = found(&[(CLI_A, first.clone()), (CLI_B, first)], "");
+        assert_eq!(outcome.new_groups.len(), 1, "the same signature is a clone");
     }
 
     // --- the baseline -------------------------------------------------------
@@ -645,7 +819,10 @@ mod tests {
         verdict(&outcome).expect("a listed group passes");
 
         let outcome = found(
-            &[(CLI_A, long("helper")), (CLI_B, long("different"))],
+            &[
+                (CLI_A, long("helper")),
+                (CLI_B, function("", "different", MIN_BODY_LINES, 1)),
+            ],
             &baseline,
         );
         assert_eq!(
@@ -668,19 +845,127 @@ mod tests {
             (CLI_A, long("helper")),
             (CLI_B, "use shared::helper;\n".to_owned()),
         ];
-        verdict(&found(&merged, &baseline)).expect_err("the entry is stale once merged");
+        let outcome = found(&merged, &baseline);
+        assert!(outcome.successors.is_empty(), "nothing took its place");
+        let text = verdict(&outcome)
+            .expect_err("the entry is stale once merged")
+            .to_string();
+        assert!(text.contains("delete each entry"), "{text}");
         verdict(&found(&merged, "")).expect("with the entry deleted nothing is left to report");
     }
 
+    // --- a listed group that changed: the advice is to edit its entry -------
+
+    const THIRD: &str = "apps/rocm/src/c.rs";
+    const REASON: &str = "kept until the shared home exists";
+
+    /// The `[[group]]` entries the failure prints, which are its last lines.
+    fn printed_entries(text: &str) -> &str {
+        &text[text.find("[[group]]").expect("the failure prints an entry")..]
+    }
+
+    /// Apply the advice for a changed group: the baseline becomes the printed
+    /// entries, and the tree passes with them. Returns the failure text.
+    fn follow_the_advice_for_a_changed_group(
+        tree: &[(&str, String)],
+        baseline: &str,
+        old_name: &str,
+    ) -> String {
+        let outcome = found(tree, baseline);
+        assert_eq!(outcome.successors.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.successors[0].old.name, old_name);
+        assert!(outcome.stale.len() == 1 && outcome.new_groups.len() == 1);
+        let text = verdict(&outcome).expect_err("fails").to_string();
+        assert!(
+            text.contains("edit each of those entries in place"),
+            "the failure says to edit the entry: {text}"
+        );
+        assert!(
+            !text.contains("delete each entry") && !text.contains("does not list"),
+            "a changed group is not reported as new and gone: {text}"
+        );
+        let printed = printed_entries(&text);
+        assert!(
+            printed.contains(&format!("reason = {REASON:?}")),
+            "the old reason is printed with the entry: {text}"
+        );
+        verdict(&found(tree, printed)).expect("the edited entry clears the failure");
+        text
+    }
+
     #[test]
-    fn a_listed_group_that_gained_a_file_is_a_new_group() {
-        let baseline = listing("clone", "helper", &[CLI_A, CLI_B], "kept on purpose");
-        let third = "apps/rocm/src/c.rs";
-        let mut sources = clone_pair();
-        sources.push((third, long("helper")));
-        let outcome = found(&sources, &baseline);
-        assert_eq!(outcome.new_groups.len(), 1);
-        assert_eq!(outcome.stale.len(), 1);
+    fn a_group_that_gained_a_file_is_cleared_by_editing_its_entry() {
+        let baseline = listing("clone", "helper", &[CLI_A, CLI_B], REASON);
+        let mut tree = clone_pair();
+        tree.push((THIRD, long("helper")));
+        follow_the_advice_for_a_changed_group(&tree, &baseline, "helper");
+    }
+
+    #[test]
+    fn a_helper_moved_to_another_file_is_cleared_by_editing_its_entry() {
+        let baseline = listing("clone", "helper", &[CLI_A, CLI_B], REASON);
+        let tree = [(CLI_A, long("helper")), (THIRD, long("helper"))];
+        let text = follow_the_advice_for_a_changed_group(&tree, &baseline, "helper");
+        assert!(
+            text.contains(&format!(
+                "in {CLI_A}, {CLI_B} is now `helper` in {CLI_A}, {THIRD}"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_group_that_lost_a_copy_to_a_merge_is_cleared_by_editing_its_entry() {
+        let baseline = listing("clone", "helper", &[CLI_A, CLI_B, THIRD], REASON);
+        let tree = [
+            (CLI_A, long("helper")),
+            (CLI_B, long("helper")),
+            (THIRD, "use shared::helper;\n".to_owned()),
+        ];
+        follow_the_advice_for_a_changed_group(&tree, &baseline, "helper");
+    }
+
+    #[test]
+    fn a_renamed_copy_is_cleared_by_editing_its_entry() {
+        let baseline = listing("clone", "helper", &[CLI_A, CLI_B], REASON);
+        let tree = [(CLI_A, long("helper")), (CLI_B, long("renamed"))];
+        let text = follow_the_advice_for_a_changed_group(&tree, &baseline, "helper");
+        assert!(text.contains("name = \"helper, renamed\""), "{text}");
+    }
+
+    #[test]
+    fn a_shadow_is_cleared_by_calling_the_shared_function_or_renaming_the_local_one() {
+        let shared = function("pub ", "helper", MIN_BODY_LINES, 0);
+        let shadowing = function("", "helper", MIN_BODY_LINES, 7);
+        let outcome = found(&[(CORE, shared.clone()), (CLI_A, shadowing)], "");
+        let text = verdict(&outcome)
+            .expect_err("a new shadow fails")
+            .to_string();
+        assert!(
+            text.contains("to fix a shadow: call the shared function")
+                && !text.contains("to fix a clone"),
+            "{text}"
+        );
+
+        let renamed = function("", "local_helper", MIN_BODY_LINES, 7);
+        verdict(&found(&[(CORE, shared.clone()), (CLI_A, renamed)], ""))
+            .expect("renaming the local function leaves nothing to report");
+        let calling = "use rocm_core::helper;\n".to_owned();
+        verdict(&found(&[(CORE, shared), (CLI_A, calling)], ""))
+            .expect("calling the shared function leaves nothing to report");
+    }
+
+    #[test]
+    fn renaming_a_listed_shadow_leaves_its_entry_to_be_deleted() {
+        let baseline = listing("shadow", "helper", &[CORE, CLI_A], "different jobs");
+        let shared = function("pub ", "helper", MIN_BODY_LINES, 0);
+        let renamed = function("", "local_helper", MIN_BODY_LINES, 7);
+        let tree = [(CORE, shared), (CLI_A, renamed)];
+        let outcome = found(&tree, &baseline);
+        assert!(outcome.successors.is_empty());
+        let text = verdict(&outcome).expect_err("stale").to_string();
+        assert!(text.contains("delete each entry"), "{text}");
+        verdict(&found(&tree, "")).expect("with the entry deleted nothing is left to report");
     }
 
     #[test]
@@ -705,6 +990,11 @@ mod tests {
                 &listing("clone", "h", &[CLI_A], "r"),
                 "fewer than two files",
             ),
+            (
+                &listing("clone", "h", &[CLI_A, CLI_A], "r"),
+                "fewer than two files",
+            ),
+            ("version = 1\n", "malformed"),
             (&listing("clone", " ", &[CLI_A, CLI_B], "r"), "empty name"),
         ];
         for (baseline, expected) in cases {
@@ -739,7 +1029,7 @@ mod tests {
     fn writing_the_printed_entry_with_a_reason_clears_the_failure() {
         let outcome = found(&clone_pair(), "");
         let text = verdict(&outcome).expect_err("fails").to_string();
-        let entry = outcome.new_groups[0].entry_text();
+        let entry = outcome.new_groups[0].entry_text("");
         assert!(
             text.contains(&entry),
             "the failure prints the entry it asks for"

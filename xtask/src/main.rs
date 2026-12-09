@@ -168,11 +168,13 @@ pub(crate) enum Command {
     /// is one limit for every file and no way to exempt one; the definition is
     /// in `xtask/src/module_size.rs`.
     CheckModuleSize,
-    /// Fail if a helper function was copied into a second file, or a function
-    /// reuses the name of a public helper in `rocm-core` or
+    /// Fail if, under `apps/`, `crates/` or `engines/`, a free function of at
+    /// least five body lines is token-identical to one in another file, or
+    /// reuses the name of a public function in `rocm-core` or
     /// `rocm-engine-protocol`, and the group is not listed with a reason in
-    /// `duplicate-helpers.toml`; also fail on a listed group that is gone. The
-    /// rules are in `xtask/src/duplicate_helpers.rs`.
+    /// `duplicate-helpers.toml`; also fail on a listed group that is gone.
+    /// Methods, shorter functions, copies inside one file and near-copies are
+    /// not seen. The rules are in `xtask/src/duplicate_helpers.rs`.
     CheckDuplicateHelpers,
     /// Fail if a production source file (a `.rs` file under `apps/*/src`,
     /// `crates/*/src` or `engines/*/src`), or a `.rs` file under `xtask/src`,

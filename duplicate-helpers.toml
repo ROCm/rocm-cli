@@ -2,9 +2,12 @@
 # `cargo xtask check-duplicate-helpers` (see xtask/src/duplicate_helpers.rs).
 #
 # A group that is not listed here fails the check, and so does a listed group
-# that no longer exists, so this file only shrinks. Remove an entry when its
-# copies are merged into one definition. Add one only for a copy that has to
-# stay, and say why in `reason`; an entry without a reason is refused. The
+# that no longer exists or has changed: remove the entry when its copies are
+# merged into one definition, and edit it in place when the group moved, lost a
+# copy or was renamed. An entry without a reason is refused. Adding an entry is a
+# reviewed edit. The entries below are acknowledged debt waiting to be merged; a
+# new entry should be a copy that has to stay, with a comment saying why and a
+# test holding it equal to its original, as AGENTS.md section 6 sets out. The
 # crates a shared helper may live in are the ones with a declared edge in
 # xtask/src/crate_edges.rs.
 #
@@ -29,7 +32,7 @@ locations = [
   "engines/lemonade/src/lib.rs",
   "engines/vllm/src/state.rs",
 ]
-reason = "rocm-core exports unix_time_millis; the lemonade and vllm engine crates have a declared dependency on rocm-core and each keep a private copy as current_unix_millis."
+reason = "rocm-core exports unix_time_millis; the lemonade and vllm engine crates have a declared dependency on rocm-core and each keep a private copy as current_unix_millis. The aim engine crate's current_unix_millis in state.rs is not token-identical and is not listed."
 
 [[group]]
 kind = "clone"
@@ -83,7 +86,7 @@ locations = [
   "engines/lemonade/src/state.rs",
   "engines/vllm/src/process.rs",
 ]
-reason = "Both engine crates depend on rocm-engine-protocol and rocm-core (xtask/src/crate_edges.rs); the recipe-hint parser is still copied between them."
+reason = "The lemonade and vllm engine crates depend on rocm-engine-protocol and rocm-core (xtask/src/crate_edges.rs); the recipe-hint parser is still copied between them. The aim engine crate's parse_engine_recipe_json in process.rs is not token-identical and is not listed."
 
 [[group]]
 kind = "clone"
@@ -93,7 +96,7 @@ locations = [
   "engines/lemonade/src/device_policy.rs",
   "engines/vllm/src/process.rs",
 ]
-reason = "All three engine crates depend on rocm-engine-protocol, whose launch_gpu_indices the copies call; the wrapper is still copied into each."
+reason = "Every engine crate depends on rocm-engine-protocol, whose launch_gpu_indices the copies call; the wrapper is still copied into each."
 
 [[group]]
 kind = "clone"
@@ -103,7 +106,7 @@ locations = [
   "engines/lemonade/src/device_policy.rs",
   "engines/vllm/src/process.rs",
 ]
-reason = "All three engine crates depend on rocm-engine-protocol; the --gpu value parser is still copied into each."
+reason = "Every engine crate depends on rocm-engine-protocol; the --gpu value parser is still copied into each."
 
 [[group]]
 kind = "clone"
@@ -148,7 +151,7 @@ locations = [
   "engines/aim/src/state.rs",
   "engines/vllm/src/state.rs",
 ]
-reason = "Both engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the probe is still copied between them."
+reason = "The aim and vllm engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the probe is still copied between them."
 
 [[group]]
 kind = "clone"
@@ -157,7 +160,7 @@ locations = [
   "engines/aim/src/state.rs",
   "engines/vllm/src/state.rs",
 ]
-reason = "Both engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the query is still copied between them."
+reason = "The aim and vllm engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the query is still copied between them. The lemonade engine crate's query_loaded_model_endpoint in process.rs takes a backend argument, is not token-identical and is not listed."
 
 [[group]]
 kind = "clone"
@@ -166,7 +169,7 @@ locations = [
   "crates/rocm-dash-daemon/src/transport.rs",
   "crates/rocm-dash-tui/src/transport.rs",
 ]
-reason = "The module doc of crates/rocm-dash-tui/src/transport.rs says it mirrors the daemon's transport module so as not to add a circular dependency on the daemon crate, and names a shared crate as the later refactor."
+reason = "rocm-dash-tui and rocm-dash-daemon each keep this async helper. Neither may take it from rocm-core: crates/rocm-dash-tui must not depend on it and rocm-dash-daemon has no normal edge to it (xtask/src/crate_edges.rs; the daemon lists rocm-core as a dev-dependency only). The one crate both depend on, rocm-dash-core, has no tokio dependency (crates/rocm-dash-core/Cargo.toml), and these functions use tokio. The module doc of crates/rocm-dash-tui/src/transport.rs names a shared crate as the later refactor."
 
 [[group]]
 kind = "clone"
@@ -175,7 +178,7 @@ locations = [
   "engines/lemonade/src/lib.rs",
   "engines/vllm/src/lib.rs",
 ]
-reason = "Both engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the reader of the engine request from stdin is still copied between them."
+reason = "The lemonade and vllm engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the reader of the engine request from stdin is still copied between them. The aim engine crate's read_request in lib.rs does the same job with different variable names and error text, so it is not token-identical and is not listed."
 
 [[group]]
 kind = "clone"
@@ -185,7 +188,7 @@ locations = [
   "engines/lemonade/src/state.rs",
   "engines/vllm/src/state.rs",
 ]
-reason = "All three engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the state reader is still copied into each."
+reason = "Every engine crate has declared dependencies on rocm-core and rocm-engine-protocol; the state reader is still copied into each."
 
 [[group]]
 kind = "clone"
@@ -205,7 +208,7 @@ locations = [
   "crates/rocm-dash-tui/src/ui/runtime_manager.rs",
   "crates/rocm-dash-tui/src/ui/services_manager.rs",
 ]
-reason = "Four private copies inside rocm-dash-tui, whose ui/widgets.rs holds shared widget helpers. These end a cut string with an ellipsis and widgets.rs's trunc does not, so merging them changes what the managers show."
+reason = "Private copies in four manager files of rocm-dash-tui, whose ui/widgets.rs holds shared widget helpers. These end a cut string with an ellipsis and widgets.rs's trunc does not, so merging them changes what the managers show."
 
 [[group]]
 kind = "clone"
@@ -223,7 +226,7 @@ locations = [
   "crates/rocm-dash-daemon/src/transport.rs",
   "crates/rocm-dash-tui/src/transport.rs",
 ]
-reason = "The module doc of crates/rocm-dash-tui/src/transport.rs says it mirrors the daemon's transport module so as not to add a circular dependency on the daemon crate, and names a shared crate as the later refactor."
+reason = "rocm-dash-tui and rocm-dash-daemon each keep this async helper. Neither may take it from rocm-core: crates/rocm-dash-tui must not depend on it and rocm-dash-daemon has no normal edge to it (xtask/src/crate_edges.rs; the daemon lists rocm-core as a dev-dependency only). The one crate both depend on, rocm-dash-core, has no tokio dependency (crates/rocm-dash-core/Cargo.toml), and these functions use tokio. The module doc of crates/rocm-dash-tui/src/transport.rs names a shared crate as the later refactor."
 
 [[group]]
 kind = "shadow"
@@ -268,4 +271,4 @@ locations = [
   "apps/rocm/src/comfyui/process.rs",
   "crates/rocm-core/src/process.rs",
 ]
-reason = "Separate implementations of one job: the ComfyUI version goes through terminate_windows_process_tree and terminate_unix_process, rocm-core's signals every process of the tree it collects. They are not interchangeable until their behavior is compared."
+reason = "Separate implementations of one job that differ per platform in opposite directions. On Windows the ComfyUI version runs taskkill /T /F on the whole tree, while rocm-core's terminate_process terminates one process; on Linux rocm-core signals every process it collects with collect_process_tree, while the ComfyUI version runs kill on the root only. They are not interchangeable until their behavior is compared."
