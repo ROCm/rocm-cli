@@ -311,9 +311,13 @@ failed by either check: the router path serves through `lemond` and never
 touches one.
 
 `rocm serve` records what the run found in the service state, as
-`backend_state` (`verified`, `skipped` or `unusable`) and `backend_test_run`,
-so a service that never reached `ready` can be told apart from one whose
-backend was never checked.
+`backend_state` and `backend_test_run`, so a service that never reached `ready`
+can be told apart from one whose backend was never checked. The four states are
+`verified` (it ran and listed a GPU), `skipped` (the opt-out below), `unusable`
+(it was run and would not serve), and `uncheckable` — the check itself could
+not be carried out, a `TMPDIR` that is full or read-only being the case to
+picture. The last is deliberately not `unusable`: the backend was never run, so
+nothing is known about it, and the refusal says so and names no fix.
 
 Set `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` to skip both runs — any value
 works, including an empty one, since the variable being set is the signal:
