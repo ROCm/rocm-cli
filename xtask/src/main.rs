@@ -168,8 +168,8 @@ pub(crate) enum Command {
     /// is one limit for every file and no way to exempt one; the definition is
     /// in `xtask/src/module_size.rs`.
     CheckModuleSize,
-    /// Fail if, under `apps/`, `crates/` or `engines/`, a free function of at
-    /// least five body lines is token-identical to one in another file, or
+    /// Fail if, under `apps/`, `crates/` or `engines/`, a free function whose
+    /// body spans at least five lines is token-identical to one in another file, or
     /// reuses the name of a public function in `rocm-core` or
     /// `rocm-engine-protocol`, and the group is not listed with a reason in
     /// `duplicate-helpers.toml`; also fail on a listed group that is gone.

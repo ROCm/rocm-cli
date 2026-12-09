@@ -17,9 +17,9 @@
 //! which leaves out every file the size check treats as test-only (a module
 //! declared under `#[cfg(test)]`, such as `test_support` or a proptest file). A
 //! function is skipped when it, or a `mod` around it, is test-gated by the same
-//! rules the size check uses. Functions with fewer than [`MIN_BODY_LINES`] lines
-//! in their body are skipped, so accessors and one-line wrappers are not
-//! reported.
+//! rules the size check uses. A function whose body spans fewer than
+//! [`MIN_BODY_LINES`] lines, the lines of the opening and closing braces
+//! included, is skipped, so accessors and one-line wrappers are not reported.
 //!
 //! Methods and functions nested in another function are not compared. A method
 //! belongs to a type, so a copy of one means a copied type, which this check
@@ -35,13 +35,16 @@
 //! # The two rules
 //!
 //! * `clone`: free functions in different files whose normalized tokens are
-//!   identical. Normalizing drops the function's name, visibility, attributes
-//!   and the source's whitespace and comments; it keeps the signature and the
-//!   body, so a copy with renamed parameters or a changed body is not a clone.
+//!   identical. Normalizing leaves out the name in the declaration, the
+//!   visibility, the function's own attributes, comments, and the layout of the
+//!   source outside macro calls (inside one the spacing of tokens is kept). It
+//!   keeps the signature, parameter attributes included, and the body, so a copy
+//!   with renamed parameters, a changed body or a recursive call to its own name
+//!   is not a clone.
 //! * `shadow`: a function in a crate other than `rocm-core` and
 //!   `rocm-engine-protocol` with the name of a `pub` function in one of those
-//!   two. A shadow whose body equals the shared function's is reported as a
-//!   clone instead, once.
+//!   two. A shadow whose signature and body equal the shared function's are
+//!   reported as a clone instead, once.
 //!
 //! # The baseline
 //!
@@ -77,7 +80,9 @@ const BASELINE_FILE: &str = "duplicate-helpers.toml";
 /// The trees whose production code is compared.
 const COMPARED_TREES: &[&str] = &["apps/", "crates/", "engines/"];
 
-/// A function with a body shorter than this many lines is never reported.
+/// A function whose body spans fewer lines than this is never reported. The
+/// span runs from the line of the opening brace to the line of the closing one,
+/// both included (`helper_of`).
 const MIN_BODY_LINES: usize = 5;
 
 /// The crates whose public helpers the other crates reuse where the layering
@@ -126,12 +131,12 @@ impl Group {
     /// `reason` (empty where the reviewer has to write one).
     fn entry_text(&self, reason: &str) -> String {
         let mut text = format!(
-            "[[group]]\nkind = \"{}\"\nname = {:?}\nlocations = [\n",
+            "[[group]]\nkind = \"{}\"\nname = {}\nlocations = [\n",
             self.kind.as_str(),
-            self.name
+            toml_string(&self.name)
         );
         for location in &self.locations {
-            let _ = writeln!(text, "  {location:?},");
+            let _ = writeln!(text, "  {},", toml_string(location));
         }
         let _ = writeln!(text, "]\nreason = {}", toml_string(reason));
         text
@@ -148,7 +153,9 @@ impl Group {
 }
 
 /// `value` as a TOML basic string: the quote and the backslash are escaped, and
-/// so is every control character, which a basic string may not hold literally.
+/// so is every control character (Unicode category Cc). That covers each
+/// character TOML forbids in a basic string (U+0000 to U+0008, U+000A to U+001F
+/// and U+007F) and also the tab and U+0080 to U+009F, which it allows.
 fn toml_string(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
@@ -188,7 +195,7 @@ struct Baseline {
 /// What one run found.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Outcome {
-    /// Functions of at least [`MIN_BODY_LINES`] body lines, the ones compared.
+    /// Functions whose body spans at least [`MIN_BODY_LINES`] lines, the ones compared.
     compared: usize,
     files: usize,
     listed: usize,
@@ -303,7 +310,7 @@ fn pair_successors(
 fn verdict(outcome: &Outcome) -> Result<()> {
     if outcome.new_groups.is_empty() && outcome.stale.is_empty() {
         println!(
-            "duplicate-helpers: {} functions of at least {MIN_BODY_LINES} body lines compared across {} files; the {} listed group(s) are all current",
+            "duplicate-helpers: {} functions whose body spans at least {MIN_BODY_LINES} lines compared across {} files; the {} listed group(s) are all current",
             outcome.compared, outcome.files, outcome.listed
         );
         return Ok(());
@@ -490,7 +497,7 @@ fn helper_of(file: &str, function: &ItemFn) -> Helper {
 
 /// The signature's tokens with the function's name left out, then the body's:
 /// what two copies of a helper have in common, whatever they are called, whether
-/// they are `pub`, and however the source was formatted.
+/// they are `pub`, and however the source was laid out outside macro calls.
 fn shape_of(function: &ItemFn) -> String {
     let mut shape = String::new();
     let mut declaration_seen = false;
@@ -829,6 +836,20 @@ mod tests {
         assert_eq!(outcome.new_groups.len(), 1, "the same signature is a clone");
     }
 
+    #[test]
+    fn a_declaration_with_qualifiers_loses_only_its_name() {
+        let body = "    let a = value + 1;\n    let b = a + 1;\n    let c = b + 1;\n    let d = c + 1;\n    d\n";
+        let first =
+            format!("pub const unsafe extern \"C\" fn one(value: u32) -> u32 {{\n{body}}}\n");
+        let second =
+            format!("pub const unsafe extern \"C\" fn two(value: u32) -> u32 {{\n{body}}}\n");
+        let safe = format!("pub const fn two(value: u32) -> u32 {{\n{body}}}\n");
+        let outcome = found(&[(CLI_A, first.clone()), (CLI_B, second)], "");
+        assert_eq!(outcome.new_groups.len(), 1, "only the name differs");
+        let outcome = found(&[(CLI_A, first), (CLI_B, safe)], "");
+        assert!(outcome.new_groups.is_empty(), "the qualifiers are compared");
+    }
+
     // --- the baseline -------------------------------------------------------
 
     fn clone_pair() -> Vec<(&'static str, String)> {
@@ -951,9 +972,9 @@ mod tests {
 
     #[test]
     fn a_reason_with_control_characters_survives_the_printed_entry() {
-        let reason = "one\r\ntwo\tthree\u{1}four\u{7f}five";
+        let reason = "one\r\ntwo\tthree\u{1}four\u{7f}five\u{85}six";
         let baseline = format!(
-            "[[group]]\nkind = \"clone\"\nname = \"helper\"\nlocations = [{CLI_A:?}, {CLI_B:?}]\nreason = \"one\\r\\ntwo\\tthree\\u0001four\\u007Ffive\"\n"
+            "[[group]]\nkind = \"clone\"\nname = \"helper\"\nlocations = [{CLI_A:?}, {CLI_B:?}]\nreason = \"one\\r\\ntwo\\tthree\\u0001four\\u007Ffive\\u0085six\"\n"
         );
         let tree = [(CLI_A, long("helper")), (THIRD, long("helper"))];
         let text = verdict(&found(&tree, &baseline))
@@ -962,11 +983,31 @@ mod tests {
         let printed = printed_entries(&text);
         assert!(
             !printed.chars().any(|c| c.is_control() && c != '\n'),
-            "TOML wants every control character but a tab escaped: {printed:?}"
+            "no control character but the newlines between lines is written literally: {printed:?}"
         );
+        for escape in ["\\r\\n", "\\t", "\\u0001", "\\u007F", "\\u0085"] {
+            assert!(printed.contains(escape), "{escape} is written: {printed:?}");
+        }
         let entries = parse_baseline(printed).expect("the printed entry is valid TOML");
         assert_eq!(entries[0].1, reason);
         verdict(&found(&tree, printed)).expect("the printed entry clears the failure");
+    }
+
+    #[test]
+    fn a_name_and_locations_with_unusual_characters_survive_the_printed_entry() {
+        let moved = group(
+            Kind::Clone,
+            "he\u{301}l\u{1}per",
+            &["apps/rocm/src/a\u{301}.rs", "apps/rocm/src/b\u{7f}.rs"],
+        );
+        let printed = moved.entry_text("why");
+        assert!(
+            !printed.chars().any(|c| c.is_control() && c != '\n'),
+            "{printed:?}"
+        );
+        let entries = parse_baseline(&printed).expect("the printed entry is valid TOML");
+        assert_eq!(entries[0].0, moved);
+        assert_eq!(entries[0].1, "why");
     }
 
     #[test]
