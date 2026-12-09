@@ -1514,13 +1514,22 @@ mod tests {
             return;
         }
         let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
-        let (data, shared) = scenario_whose_runtimes_is_the_tree(tmp.path());
+        // Built under the temp dir's REAL location, because the two sides answer
+        // differently for a route: `managed_python_dir` in `crates/rocm-core/src/uv.rs`
+        // resolves the folder it hands `uv` through symlinks (ROCMAI-1591), and this
+        // function deliberately does not — it returns the spelling the lanes export.
+        // With no link anywhere in the fixture the comparison turns on the folder the
+        // two name rather than on whether this host's temp dir happens to be reached
+        // through one (macOS's is: `/var` -> `/private/var`; most Linux runners' is not).
+        let root =
+            rocm_core::canonicalize_for_compare(tmp.path()).expect("canonicalize the temp dir");
+        let (data, shared) = scenario_whose_runtimes_is_the_tree(&root);
         let (name, dir) = python_install_dir_env(&data, Some(&shared), None)
             .expect("a scenario sharing the tree names a folder");
         let paths = rocm_core::AppPaths {
-            config_dir: tmp.path().join("config"),
+            config_dir: root.join("config"),
             data_dir: data,
-            cache_dir: tmp.path().join("cache"),
+            cache_dir: root.join("cache"),
         };
 
         let cli = rocm_core::uv::uv_command_env(&paths)
