@@ -1533,6 +1533,33 @@ async fn press_escape(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to send Escape: {e}"));
 }
 
+#[when("the user toggles mouse capture")]
+async fn toggle_mouse_capture(world: &mut E2eWorld) {
+    session(world)
+        .send("m")
+        .unwrap_or_else(|e| panic!("failed to send m: {e}"));
+}
+
+#[then("the terminal's mouse-tracking mode is on")]
+async fn mouse_tracking_mode_is_on(world: &mut E2eWorld) {
+    // Polls rather than reading `mouse_capture_active()` immediately: a
+    // keystroke just sent races the reader thread actually processing the
+    // response bytes, the same reason every other emitted-state read in this
+    // driver waits first (`wait_for_screen`, `wait_for_refusal`).
+    session(world)
+        .wait_for_mouse_capture(true, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("mouse-tracking mode never turned on: {e}"));
+}
+
+#[then("the terminal's mouse-tracking mode is off")]
+async fn mouse_tracking_mode_is_off(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_mouse_capture(false, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("mouse-tracking mode never turned off: {e}"));
+}
+
 #[when("the user opens dashboard help")]
 async fn open_dashboard_help(world: &mut E2eWorld) {
     session(world)

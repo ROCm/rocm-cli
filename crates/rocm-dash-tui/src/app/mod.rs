@@ -267,6 +267,15 @@ pub struct AppState {
     /// On rebuild failure the drain reverts `active_provider` to `previous` so
     /// the displayed provider stays honest. Keeps `apply_action` I/O-free.
     pub(crate) chat_endpoint_rebuild: Option<ChatProvider>,
+    /// Whether the TUI currently holds terminal mouse capture. `true` is the
+    /// default/current behavior (mouse-driven scrollbar drag, tab/footer chip
+    /// clicks); `false` releases it so the terminal's own native text
+    /// selection works, for copying logs/output out of the window (ROCMAI-405).
+    pub mouse_capture_enabled: bool,
+    /// Edge flag: set whenever `mouse_capture_enabled` is flipped, consumed
+    /// once by `event_loop` to emit the matching `EnableMouseCapture` /
+    /// `DisableMouseCapture` escape sequence. Keeps `apply_action` I/O-free.
+    pub mouse_capture_dispatch: bool,
     /// Replay scrubber state. `None` when running against a live daemon.
     pub replay: Option<ReplayState>,
     /// Data-honesty flag: `true` when the displayed telemetry is NOT from a live
@@ -480,6 +489,8 @@ impl AppState {
             chat_detect_msg: None,
             chat_persist_dispatch: false,
             chat_endpoint_rebuild: None,
+            mouse_capture_enabled: true,
+            mouse_capture_dispatch: false,
             replay: None,
             simulated: false,
             services_past_attempts: 0,

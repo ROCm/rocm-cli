@@ -254,11 +254,38 @@ pub(super) fn draw_footer(
     }
     if overlay_or_approval {
         segs.push(Seg::Key("q", None));
-        segs.push(Seg::Sep(" close"));
+        // Trailing double space matches every other chip boundary in this
+        // function (e.g. " help  ", " theme  ") — `q`/quit used to be last
+        // and needed none; ROCMAI-405's `m` chip now always follows it.
+        segs.push(Seg::Sep(" close  "));
     } else {
         segs.push(Seg::Key("q", (!chat_typing).then_some(KeyAction::Quit)));
-        segs.push(Seg::Sep(" quit"));
+        segs.push(Seg::Sep(" quit  "));
     }
+    // ROCMAI-405: release/restore terminal mouse capture. Pushed LAST, after
+    // `q`/quit — every segment before this one was already part of the
+    // footer's existing budget on every tab, so this chip can only ever cost
+    // *itself* to the layout loop's silent overflow drop, never bump an
+    // existing chip (most importantly `q`) out of a row it used to fit in.
+    // The label reflects `state.mouse_capture_enabled` unconditionally — it
+    // is a claim about the terminal's real state, not about whether a click
+    // can reach the action right now, so it must stay accurate even while an
+    // overlay, approval or focused chat input owns the keyboard (e.g.
+    // opening `?` help right after releasing capture must not read back
+    // "mouse" as if it were still on). Clickability still gates on
+    // `hotkeys_owned_elsewhere` like every other global chip; once capture is
+    // actually released, the chip is moot rather than misleading either way,
+    // since no mouse event reaches the app at all and only the `m` key can
+    // turn it back on.
+    segs.push(Seg::Key(
+        "m",
+        (!hotkeys_owned_elsewhere).then_some(KeyAction::ToggleMouseCapture),
+    ));
+    segs.push(Seg::Sep(if state.mouse_capture_enabled {
+        " mouse  "
+    } else {
+        " mouse off  "
+    }));
 
     // Lay out left-to-right, rendering each segment in its own cell span so the
     // recorded chip geometry matches the painted columns exactly.
@@ -360,6 +387,95 @@ mod tests {
         (0..90)
             .map(|x| term.backend().buffer().cell((x, 0)).unwrap().symbol())
             .collect()
+    }
+
+    /// ROCMAI-405 regression: the mouse-capture chip must never push the
+    /// trailing `q`/quit chip out of a row it used to fit in — the layout
+    /// loop drops trailing segments silently once a row overflows (`if cx >=
+    /// max_x { break; }`), with no truncation marker, unlike `help_title`'s.
+    /// An earlier version of this chip was inserted *before* `q`/quit, so any
+    /// text it added shifted the width `quit` needed by that much — verified
+    /// to regress Home/Chat at 80/90 cols (their own long-standing minimum)
+    /// and Rocm/Serving in the 93–107 column band that `main` itself already
+    /// shows `quit` in. The chip is now pushed last, after `q`/quit, so it
+    /// can only ever cost *itself* to the overflow drop, never an existing
+    /// chip. Each tab is checked at its own `main`-measured minimum width
+    /// (below which `quit` is absent on `main` regardless of this change, so
+    /// asserting there would test something this change isn't responsible
+    /// for), in both capture states.
+    ///
+    /// Observe is excluded entirely: it needs 200+ columns for its own chips
+    /// regardless of mouse state (pre-existing, unrelated to this change).
+    #[test]
+    fn quit_chip_survives_every_mouse_capture_state_at_each_tabs_minimum_width() {
+        use crate::ui::theme::Theme;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let theme = Theme::from_name("default-dark");
+        // (tab, narrowest width at which `main` itself already shows `quit`)
+        let cases = [
+            (ActiveTab::Home, 80u16),
+            (ActiveTab::Chat, 80u16),
+            (ActiveTab::Rocm, 93u16),
+            (ActiveTab::Serving, 93u16),
+        ];
+        for (tab, width) in cases {
+            for mouse_capture_enabled in [true, false] {
+                let mut state = AppState::new("t".into(), "default-dark".into());
+                state.active_tab = tab;
+                state.mouse_capture_enabled = mouse_capture_enabled;
+                let backend = TestBackend::new(width, 1);
+                let mut term = Terminal::new(backend).unwrap();
+                let mut chips = Vec::new();
+                term.draw(|f| chips = draw_footer(f, f.area(), &state, &theme))
+                    .unwrap();
+                let row: String = (0..width)
+                    .map(|x| term.backend().buffer().cell((x, 0)).unwrap().symbol())
+                    .collect();
+                assert!(
+                    chips.iter().any(|c| c.action == KeyAction::Quit),
+                    "quit chip missing from footer at width {width}, tab={tab:?}, \
+                     mouse_capture_enabled={mouse_capture_enabled}: {row:?}"
+                );
+                assert!(
+                    row.contains("quit"),
+                    "quit text missing from footer row at width {width}, tab={tab:?}, \
+                     mouse_capture_enabled={mouse_capture_enabled}: {row:?}"
+                );
+            }
+        }
+    }
+
+    /// ROCMAI-405 regression: the mouse-capture label is a claim about the
+    /// terminal's real state and must stay accurate even while something
+    /// else owns the keyboard (an open overlay, a pending approval, or
+    /// focused chat text entry) — only the chip's *clickability* may gate on
+    /// that. A version that read the label from `hotkeys_owned_elsewhere`
+    /// instead of `state.mouse_capture_enabled` always said "mouse" (the "on"
+    /// label) whenever anything else owned the keyboard, even with capture
+    /// released — so opening `?` help right after pressing `m` silently told
+    /// the user capture was still on.
+    #[test]
+    fn mouse_label_reflects_real_state_even_while_something_else_owns_the_keyboard() {
+        let mut state = AppState::new("t".into(), "default-dark".into());
+        state.mouse_capture_enabled = false;
+        state.modal = Modal::Help;
+        assert!(
+            !state.global_hotkeys_reachable(),
+            "test setup: a plain modal must own the keyboard here"
+        );
+        let row = footer_row(&state);
+        assert!(
+            row.contains("mouse off"),
+            "footer must still say mouse capture is off while a modal owns \
+             the keyboard: {row:?}"
+        );
+        assert!(
+            !row.contains(" mouse  "),
+            "footer must not fall back to the \"on\" label just because \
+             nothing can click it right now: {row:?}"
+        );
     }
 
     /// The e2e dashboard steps wait for the literal `Esc  menu` (two spaces) to
@@ -721,6 +837,11 @@ mod tests {
                 KeyAction::ToggleHelp,
                 "no chip may dispatch ToggleHelp while a manager overlay owns `?`"
             );
+            assert_ne!(
+                chip.action,
+                KeyAction::ToggleMouseCapture,
+                "no chip may dispatch ToggleMouseCapture while a manager overlay owns `m`"
+            );
         }
         let row: String = (0..90)
             .map(|x| term.backend().buffer().cell((x, 0)).unwrap().symbol())
@@ -782,6 +903,11 @@ mod tests {
                 chip.action,
                 KeyAction::ToggleHelp,
                 "no chip may dispatch ToggleHelp while an approval is pending"
+            );
+            assert_ne!(
+                chip.action,
+                KeyAction::ToggleMouseCapture,
+                "no chip may dispatch ToggleMouseCapture while an approval is pending"
             );
         }
     }
@@ -898,6 +1024,11 @@ mod tests {
                 KeyAction::ToggleHelp,
                 "no chip may dispatch ToggleHelp while a plain modal is open"
             );
+            assert_ne!(
+                chip.action,
+                KeyAction::ToggleMouseCapture,
+                "no chip may dispatch ToggleMouseCapture while a plain modal is open"
+            );
             assert!(
                 !matches!(chip.action, KeyAction::SwitchTab(_)),
                 "no chip may dispatch SwitchTab while a plain modal is open \
@@ -991,6 +1122,7 @@ mod tests {
                         | KeyAction::OpenThemePicker
                         | KeyAction::ToggleHelp
                         | KeyAction::Quit
+                        | KeyAction::ToggleMouseCapture
                 ),
                 "no chip may dispatch {:?} while chat is focused",
                 chip.action

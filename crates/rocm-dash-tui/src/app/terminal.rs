@@ -21,7 +21,7 @@ use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crossterm::event::{DisableMouseCapture, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{LeaveAlternateScreen, disable_raw_mode};
 
@@ -132,8 +132,10 @@ pub(crate) fn restore_terminal() {
 }
 
 /// Serialises everything that writes to the process's one stdout while the TUI
-/// owns it: one whole frame from either render loop, and one whole teardown in
-/// [`restore_terminal`].
+/// owns it: one whole frame from either render loop, one whole teardown in
+/// [`restore_terminal`], and a mouse-capture toggle write mid-session
+/// (ROCMAI-405) — the last of these is neither a frame nor a teardown, but
+/// needs the same exclusion against both.
 ///
 /// Distinct from [`SHUTTING_DOWN`], and deliberately so: the latch answers "is
 /// the process exiting" (one-shot, never released), this answers "is someone
@@ -148,10 +150,10 @@ pub(crate) fn restore_terminal() {
 /// on [`restore_terminal`].
 static TERMINAL_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Take exclusive ownership of the terminal for the length of one frame or one
-/// teardown. Poisoning is recovered from rather than propagated: a teardown or a
-/// frame skipped because some *other* thread panicked while holding the lock is
-/// strictly worse than doing it anyway.
+/// Take exclusive ownership of the terminal for the length of one frame, one
+/// teardown, or one mouse-capture toggle write. Poisoning is recovered from
+/// rather than propagated: a write skipped because some *other* thread
+/// panicked while holding the lock is strictly worse than doing it anyway.
 ///
 /// `pub(crate)` so the launcher's menu loop — the crate's other render loop —
 /// can take the same lock around its own frame.
@@ -173,6 +175,23 @@ pub(super) fn write_restore_sequences<W: io::Write>(out: &mut W) -> io::Result<(
         DisableMouseCapture,
         crossterm::cursor::Show
     )
+}
+
+/// Write the escape sequence that enables or releases terminal mouse capture
+/// (ROCMAI-405), to `out`. Split out the same way as [`write_restore_sequences`]
+/// so a unit test can assert the emitted bytes against an in-memory sink.
+///
+/// Callers must hold [`lock_terminal_writer`] for the duration of the call, the
+/// same as every other write to the shared stdout while the TUI owns it.
+pub(super) fn write_mouse_capture_sequence<W: io::Write>(
+    out: &mut W,
+    enabled: bool,
+) -> io::Result<()> {
+    if enabled {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
+    }
 }
 
 /// Register the termination-signal listeners on the current Tokio runtime and
@@ -834,6 +853,39 @@ mod tests {
         assert!(
             emitted.contains("\x1b[?25h"),
             "expected the show-cursor sequence in {emitted:?}"
+        );
+    }
+
+    // Unix-only for the same reason as the restore-sequences test above:
+    // `execute!` to a `Vec` has no console to configure on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn write_mouse_capture_sequence_enables_and_disables() {
+        // ROCMAI-405's toggle: `EnableMouseCapture`/`DisableMouseCapture` are
+        // each one crossterm command expanding to five terminal modes
+        // (SGR/urxvt encoding, any-motion, button-event, normal tracking).
+        // Assert the whole block, not a single mode — mirrors
+        // `write_restore_sequences_leaves_alt_screen_disables_mouse_and_shows_cursor`,
+        // so dropping the command from `write_mouse_capture_sequence` cannot
+        // leave this test green. If a crossterm bump changes the expansion,
+        // re-derive it from a sink run rather than weakening the assertion.
+        let mut enable_sink: Vec<u8> = Vec::new();
+        write_mouse_capture_sequence(&mut enable_sink, true).expect("writing to a Vec cannot fail");
+        let enabled = String::from_utf8(enable_sink).expect("mouse sequences are ASCII escapes");
+        let enable_mouse = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h";
+        assert!(
+            enabled.contains(enable_mouse),
+            "expected the enable-mouse-capture sequences {enable_mouse:?} in {enabled:?}"
+        );
+
+        let mut disable_sink: Vec<u8> = Vec::new();
+        write_mouse_capture_sequence(&mut disable_sink, false)
+            .expect("writing to a Vec cannot fail");
+        let disabled = String::from_utf8(disable_sink).expect("mouse sequences are ASCII escapes");
+        let disable_mouse = "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+        assert!(
+            disabled.contains(disable_mouse),
+            "expected the disable-mouse-capture sequences {disable_mouse:?} in {disabled:?}"
         );
     }
 

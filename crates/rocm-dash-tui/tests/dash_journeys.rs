@@ -2,16 +2,19 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! User-journey coverage for the `rocm dash` TUI.
+//! User-journey coverage for the `rocm dash` TUI, driven through the public
+//! `AppState` API rather than a real terminal: drive real state transitions,
+//! then render with ratatui's `TestBackend` and assert on the painted screen.
+//! This exercises the journeys a user actually performs (navigate tabs,
+//! receive live telemetry, pick a theme, hold a chat exchange) rather than a
+//! single static frame, complementing the render-only characterization in
+//! `dash_characterization.rs`.
 //!
-//! The E2E cucumber suite is black-box over the `rocm` *CLI* and can't drive an
-//! interactive terminal, so `dash` gets its coverage here instead — at the same
-//! seam the dash crate already tests: drive real state transitions through the
-//! public `AppState` API, then render with ratatui's `TestBackend` and assert on
-//! the painted screen. This exercises the journeys a user actually performs
-//! (navigate tabs, receive live telemetry, pick a theme, hold a chat exchange)
-//! rather than a single static frame, complementing the render-only
-//! characterization in `dash_characterization.rs`.
+//! The e2e-cucumber suite's `tui_driver.rs` *does* drive a real PTY session
+//! (`tests/e2e-cucumber/features/dash.feature`, 20+ scenarios) — this file is
+//! the cheaper, non-interactive complement to that, not a substitute for it:
+//! real terminal-mode facts (raw mode, alt-screen, signals) are that suite's
+//! job, while state-transition journeys are faster to drive and assert here.
 //!
 //! Note: the key→action reducer (`handle_key`/`apply_action`) is module-private,
 //! so its keystroke-level tests live in-module (`src/app/actions.rs`); here we
@@ -173,6 +176,48 @@ fn journey_chat_exchange() {
     assert_eq!(s.chat[1].content, "You have an Instinct MI300X.");
     let out = render(&mut s, 160, 44);
     assert!(!out.is_empty(), "chat tab renders after a reply turn");
+}
+
+/// Journey: a user releases terminal mouse capture to select/copy text, then
+/// restores it — the footer must say which state is active, since nothing
+/// else in the TUI tells the user why clicks stopped working (ROCMAI-405).
+///
+/// The toggle is listed in the Esc-menu's global keyboard reference
+/// (`help_modal.rs::draw_global_help`), but deliberately **not** in the
+/// per-tab `?` overlay (`draw_help`): on the Chat tab (the longest per-tab
+/// hint list) at the smallest supported terminal height, that overlay's
+/// shared prefix already uses every row the content-sized modal has —
+/// `help_modal_fills_every_available_row_when_the_content_cannot_fit` pins
+/// that exact row budget, and adding one more hint there pushes `!` off
+/// screen (confirmed by re-adding the line and re-running that test, not by
+/// inference from a doc comment). The footer is still the only *always
+/// visible* documentation of the toggle's current state, which is what this
+/// journey checks.
+#[test]
+fn journey_mouse_capture_toggle_is_reflected_in_the_footer() {
+    let mut s = connected();
+    assert!(s.mouse_capture_enabled, "mouse capture starts on");
+
+    let on_screen = render(&mut s, 160, 44);
+    assert!(
+        on_screen.contains("mouse"),
+        "footer should hint the mouse-capture key while it's on:\n{on_screen}"
+    );
+    assert!(
+        !on_screen.contains("mouse off"),
+        "footer shouldn't claim mouse capture is off while it's on:\n{on_screen}"
+    );
+
+    // The toggle itself is driven through `apply_action`/`handle_key`, which
+    // are crate-private (tested at the keystroke level in `src/app/actions.rs`);
+    // here we drive the public state it mutates, same as every other journey
+    // in this file.
+    s.mouse_capture_enabled = false;
+    let off_screen = render(&mut s, 160, 44);
+    assert!(
+        off_screen.contains("mouse off"),
+        "footer should say mouse capture is off once it's released:\n{off_screen}"
+    );
 }
 
 /// Journey: a chat error is surfaced as a turn, not a panic or silent drop.
