@@ -664,7 +664,7 @@ fn finish_actions(plan: &mut UninstallPlan, shared: &[SharedCache]) {
 /// resolved location, or for a link or file the resolved folder holding it with
 /// its name. `None` where the review recorded none. The one place both the
 /// review (`leave_entries_behind_planned_links`) and the run
-/// (`still_present_elsewhere` in `uninstall.rs`) read it from.
+/// (`recorded_place` in `uninstall.rs`) read it from.
 pub(crate) fn real_location(entry: &UninstallPlanEntry) -> Option<PathBuf> {
     match &entry.planned {
         PlannedAs::Dir(real) => Some(real.clone()),

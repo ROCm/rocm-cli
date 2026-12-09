@@ -256,7 +256,7 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
     let is_binary = |kind: &str| kind == "binary";
     let non_binaries = plan.actions.iter().filter(|entry| !is_binary(entry.kind));
     let binaries = plan.actions.iter().filter(|entry| is_binary(entry.kind));
-    let mut cut_off: Vec<(&UninstallPlanEntry, PathBuf)> = Vec::new();
+    let mut cut_off: Vec<&UninstallPlanEntry> = Vec::new();
     for entry in non_binaries.chain(binaries) {
         // A fish completion script keeps its own, softer check: the review may
         // have sat at a prompt, so it is looked at again, only the regular file
@@ -295,9 +295,11 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
             // Said only once every entry has had its turn, because a later entry
             // can still remove the place it is at: a data folder set to the
             // link's target does.
-            match still_present_elsewhere(entry) {
-                Some(real) => cut_off.push((entry, real)),
-                None => report(format!("removed {} {}", entry.kind, entry.path.display())),
+            match recorded_place(entry) {
+                RecordedPlace::Present(_) | RecordedPlace::Unverified(..) => cut_off.push(entry),
+                RecordedPlace::Gone | RecordedPlace::NotRecorded => {
+                    report(format!("removed {} {}", entry.kind, entry.path.display()));
+                }
             }
             continue;
         };
@@ -305,17 +307,25 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
             .with_context(|| format!("failed to remove {}", entry.path.display()))?;
         report(format!("removed {} {}", entry.kind, entry.path.display()));
     }
-    for (entry, real) in cut_off {
-        if std::fs::symlink_metadata(&real).is_ok() {
-            report(format!(
+    for entry in cut_off {
+        match recorded_place(entry) {
+            RecordedPlace::Present(real) => report(format!(
                 "warning: left {} {} in place: it can no longer be reached by that path, \
                  and is still at {}",
                 entry.kind,
                 entry.path.display(),
                 real.display()
-            ));
-        } else {
-            report(format!("removed {} {}", entry.kind, entry.path.display()));
+            )),
+            RecordedPlace::Unverified(real, error) => report(format!(
+                "warning: could not check whether {} {} was removed: {error} (it is recorded \
+                 at {})",
+                entry.kind,
+                entry.path.display(),
+                real.display()
+            )),
+            RecordedPlace::Gone | RecordedPlace::NotRecorded => {
+                report(format!("removed {} {}", entry.kind, entry.path.display()));
+            }
         }
     }
     if let Some(record) = &plan.path_record {
@@ -329,22 +339,48 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
     Ok(())
 }
 
-/// Where `entry` still is, for an entry whose spelled path no longer names
-/// anything, when the place the review recorded for it
-/// (`uninstall_plan::real_location`) is still there: it was cut off from its
-/// spelling, not removed. `None` where that place is gone too, was never
-/// recorded, or cannot be read. `execute_plan` reports from this value, but only
-/// after every entry has had its turn, since a later entry can remove that place;
-/// it then says removed.
-fn still_present_elsewhere(entry: &UninstallPlanEntry) -> Option<PathBuf> {
-    let real = crate::uninstall_plan::real_location(entry)?;
-    std::fs::symlink_metadata(&real).is_ok().then_some(real)
+/// What is known of the place the review recorded for an entry whose spelled
+/// path no longer names anything.
+enum RecordedPlace {
+    /// The place is there: the entry was cut off from its spelling, not removed.
+    Present(PathBuf),
+    /// Looking the place up says nothing is there (not found, or a folder on the
+    /// way is not one).
+    Gone,
+    /// The review recorded no place, so nothing says it is still there.
+    NotRecorded,
+    /// Looking the place up failed some other way, so it is neither confirmed
+    /// present nor confirmed gone.
+    Unverified(PathBuf, std::io::Error),
+}
+
+/// [`RecordedPlace`] of `entry`, from the place `uninstall_plan::real_location`
+/// recorded. Only a confirmed "not found" is `Gone`, the rule `existing_entry`
+/// in `uninstall_plan.rs` applies to a path it cannot look at. `execute_plan`
+/// reports from this value, but only after every entry has had its turn, since a
+/// later entry can remove that place; it then says removed.
+fn recorded_place(entry: &UninstallPlanEntry) -> RecordedPlace {
+    let Some(real) = crate::uninstall_plan::real_location(entry) else {
+        return RecordedPlace::NotRecorded;
+    };
+    match std::fs::symlink_metadata(&real) {
+        Ok(_) => RecordedPlace::Present(real),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            RecordedPlace::Gone
+        }
+        Err(error) => RecordedPlace::Unverified(real, error),
+    }
 }
 
 /// Check `entry` again against what the review saw, and return what to
 /// remove: `None` when its spelled path no longer names anything (for example
 /// inside a folder removed earlier in the plan, or behind a link unlinked
-/// earlier in it; `still_present_elsewhere` tells the two apart).
+/// earlier in it; `recorded_place` tells the two apart).
 ///
 /// Check, then act on what was checked. The review judged where a real
 /// directory resolved to when it was made; a parent swapped for a
@@ -367,7 +403,7 @@ fn recheck(entry: &UninstallPlanEntry) -> Result<Option<PathBuf>> {
             ),
             // Names nothing now: gone, e.g. inside a folder removed earlier in the
             // plan, or cut off by a link an earlier entry unlinked
-            // (`still_present_elsewhere` tells the two apart).
+            // (`recorded_place` tells the two apart).
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -1525,6 +1561,56 @@ mod tests {
                 ]
             );
             assert!(cache_real.join("blob").is_file(), "the cache was removed");
+            Ok(())
+        }
+
+        /// A recorded location that cannot be read is neither confirmed present
+        /// nor confirmed gone, so the run says it could not check, never
+        /// `removed`: only a confirmed "not found" selects `removed`. The location
+        /// here sits behind a symbolic link that points at itself, so looking it
+        /// up fails with a loop error whoever runs the test.
+        #[test]
+        #[cfg(unix)]
+        fn an_entry_whose_recorded_location_cannot_be_read_is_not_reported_removed() -> Result<()> {
+            let layout = layout()?;
+            let looping = layout.home.join("loop");
+            std::os::unix::fs::symlink(&looping, &looping)?;
+            let link = layout.home.join(".rocm");
+            std::os::unix::fs::symlink(layout.home.join("elsewhere"), &link)?;
+            let spelled = link.join("cache");
+            let plan = UninstallPlan {
+                actions: vec![
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "config",
+                        path: link.clone(),
+                        planned: PlannedAs::Link {
+                            parent: Some(rocm_core::canonicalize_for_compare(&layout.home)?),
+                        },
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "cache",
+                        path: spelled.clone(),
+                        planned: PlannedAs::Dir(looping.join("cache")),
+                    },
+                ],
+                ..UninstallPlan::default()
+            };
+
+            let (lines, result) = run(&plan);
+            result?;
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(lines[0], format!("removed config {}", link.display()));
+            assert!(
+                lines[1].starts_with(&format!(
+                    "warning: could not check whether cache {} was removed: ",
+                    spelled.display()
+                )),
+                "{lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.starts_with("removed cache")),
+                "{lines:?}"
+            );
             Ok(())
         }
 
