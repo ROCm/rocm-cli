@@ -707,6 +707,67 @@ async fn cli_fails_with_empty_stdout(world: &mut E2eWorld) {
     );
 }
 
+#[when("the user sends a one-shot chat prompt through the CLI to the refusing model")]
+async fn user_sends_oneshot_chat_to_the_refusing_model(world: &mut E2eWorld) {
+    // The served model id is passed for the reason `user_sends_oneshot_chat`
+    // gives: no dependence on default-model resolution. Unlike that step this
+    // one must not assert success — the turn is refused, which is the point —
+    // so it goes through `run_local_chat_for_failure` and the `Then` steps
+    // read the exit code and stderr.
+    let model = world.model_name.clone().expect("no model name set");
+    run_local_chat_for_failure(world, &["--model", &model]);
+}
+
+/// Collapse runs of whitespace so a marker that the CLI's own line wrapping
+/// broke across two lines still matches. The CLI wraps its error to the
+/// terminal width, and the width a test process sees is not fixed.
+fn squash_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[then(
+    "the one-shot chat error says the request is larger than the model's context window and what counts toward it"
+)]
+async fn oneshot_chat_error_explains_the_overflow(world: &mut E2eWorld) {
+    use crate::e2e::dash_steps::{
+        CONTEXT_OVERFLOW_CAUSES, CONTEXT_OVERFLOW_REMEDY, CONTEXT_OVERFLOW_SENTENCE,
+        OVERFLOW_COUNTS_AS_SHOWN,
+    };
+    let stderr = squash_whitespace(chat_stderr(world));
+    for marker in [
+        CONTEXT_OVERFLOW_SENTENCE,
+        OVERFLOW_COUNTS_AS_SHOWN,
+        CONTEXT_OVERFLOW_CAUSES,
+        CONTEXT_OVERFLOW_REMEDY,
+    ] {
+        assert!(
+            stderr.contains(&squash_whitespace(marker)),
+            "the one-shot CLI must explain the overflow in the same words the Chat tab does; \
+             `{marker}` is missing from:\n{stderr}"
+        );
+    }
+}
+
+#[then("the one-shot chat error shows none of the provider's wire detail")]
+async fn oneshot_chat_error_hides_the_wire_detail(world: &mut E2eWorld) {
+    use crate::e2e::dash_steps::PROVIDER_WIRE_DETAIL;
+    let stderr = squash_whitespace(chat_stderr(world));
+    for noise in PROVIDER_WIRE_DETAIL {
+        assert!(
+            !stderr.contains(&squash_whitespace(noise)),
+            "`{noise}` leaked into the CLI's error:\n{stderr}"
+        );
+    }
+    // The bare status line is what the user used to get instead of the
+    // sentence, so its absence is the regression this scenario exists for —
+    // and it is the one marker `PROVIDER_WIRE_DETAIL` deliberately leaves out,
+    // being too generic for a TUI screen but exact enough for a CLI message.
+    assert!(
+        !stderr.contains("local provider returned"),
+        "the raw transport refusal must not reach the user:\n{stderr}"
+    );
+}
+
 #[then("the CLI says a local server is running and prints the chat command naming that model")]
 async fn cli_names_the_ready_server(world: &mut E2eWorld) {
     let model = world.model_name.clone().expect("no model name set");

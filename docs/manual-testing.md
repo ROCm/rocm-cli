@@ -2801,6 +2801,11 @@ Expected result:
   body is the part that used to be dropped, so whatever an endpoint refuses
   with here, the status line must never be the whole message.
 
+  Both front ends are automated against a mock — `chat-24` drives the Chat tab
+  and `chat-33` the one-shot CLI, asserting the same markers from the same
+  constants — so what is left to check by hand here is that a real engine's
+  refusal is recognised at all, not that the sentence is worded right.
+
 - To see the context chosen on an integrated GPU (a Ryzen 4000/5000 laptop on
   Windows, whose Vega iGPU has no ROCm build, is the case it was written for),
   serve the built-in assistant (`rocm serve Qwen3-4B-Instruct-2507-GGUF`) and
