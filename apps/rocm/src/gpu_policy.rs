@@ -1051,11 +1051,16 @@ pub(crate) fn vram_capacity_is_meaningful(gfx_target: Option<&str>, gpu_count: u
 ///   a reservation there.
 ///
 /// `visible_gpu_indices` is [`rocm_core::usable_amd_gpu_indices`], which `serve`
-/// computes anyway, so this spawns no `amd-smi`. `None` is an availability the
-/// probe could not read (a non-Linux target, or KFD and DRM both unreadable); with
-/// no mask it is treated as one GPU, since the APU target is then the only
-/// evidence. (A mask it cannot interpret, such as one naming UUIDs, is a mask, and
-/// is declined above.) A wrong "true" caps the whole reservation (weights plus KV
+/// computes anyway, so this spawns no `amd-smi`. `None` is a set the probe could
+/// not read. With no mask it is treated as one GPU, so the answer is then decided
+/// by the APU target alone: this fails open on purpose, because the target is the
+/// only evidence there is. A host that answers `None` with the default wanted is a
+/// Linux one whose KFD and DRM are both unreadable: native Windows, the other
+/// target where the probe has no answer, never reaches this decision, since
+/// `serve` refuses vLLM there in `ensure_engine_allowed_on_os`
+/// (`serve_cmd.rs`, before `usable_amd_gpu_indices` is read), and WSL answers
+/// authoritatively through `detect_wsl_summary`. (A mask it cannot interpret, such
+/// as one naming UUIDs, is a mask, and is declined above.) A wrong "true" caps the whole reservation (weights plus KV
 /// cache) at that share, so a model that does not fit in it fails to start rather
 /// than getting a smaller cache; the serve output names the value and
 /// `--gpu-memory-utilization` overrides it.
@@ -1099,7 +1104,10 @@ fn apu_target_shares_system_memory(
 /// The GPU-selection half of [`host_gpu_shares_system_memory`]: no visibility
 /// mask, and one usable GPU or a set that could not be read, leave the host's
 /// single gfx target attributable to the GPU the server uses; a mask, or two or
-/// more usable GPUs, do not.
+/// more usable GPUs, do not. A set that could not be read (`None`) is treated as
+/// one GPU, which fails open and which only a Linux host with KFD and DRM both
+/// unreadable reaches with the default wanted, because `serve` refuses vLLM on
+/// native Windows before this is asked (see [`host_gpu_shares_system_memory`]).
 fn gpu_selection_leaves_target_attributable(
     visible_gpu_indices: Option<&[u32]>,
     mask_in_effect: bool,

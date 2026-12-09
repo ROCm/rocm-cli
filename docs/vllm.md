@@ -502,9 +502,13 @@ either of these cases:
   APU-only host that sets a mask keeps vLLM's default too; pass
   `--gpu-memory-utilization` there to choose a value.
 
-When the usable set cannot be read at all (a platform without the topology, or the
-topology unreadable) and no mask is set, it counts as one GPU and the default is
-applied.
+When the usable set cannot be read at all and no mask is set, it counts as one GPU
+and the default is applied: `rocm serve` fails open there, because the APU target
+is then the only evidence it has. In practice that is a Linux host whose kernel
+compute topology and DRM devices are both unreadable. Native Windows, the other
+platform without the topology, does not reach this decision: `rocm serve` refuses
+vLLM there before the usable GPUs are read, and WSL2 reads them through its own
+probe.
 
 The default is also not added when the model's catalog recipe already sets
 `--gpu-memory-utilization`: the recipe's value is kept, as an explicit flag's is.

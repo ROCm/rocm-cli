@@ -650,7 +650,10 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     //
     // On native Windows `visible_gpu_indices` is always `None` and amd-smi is
     // usually missing or unusable, so the index had nothing to be checked
-    // against and `--gpu 7` on a one-GPU machine was accepted (ROCMAI-824).
+    // against and `--gpu 7` on a one-GPU machine was accepted (ROCMAI-824). That
+    // is about the engines native Windows serves (vLLM is refused there at
+    // `ensure_engine_allowed_on_os` above), so it says nothing about the vLLM
+    // memory default, which is never decided on that platform.
     // There the AMD display adapters Windows lists bound the index instead.
     // That listing is only queried here, for an explicit index: it can count an
     // adapter HIP does not support, so it may refuse an index but must not pick

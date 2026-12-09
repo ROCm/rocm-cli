@@ -696,8 +696,10 @@ rocm serve qwen --verbose --device gpu_required")]
         /// its own default, except on a GPU that shares system memory (an APU),
         /// where 0.3 is used and the serve output says so (not on a host with more
         /// than one usable GPU, nor when `HIP_VISIBLE_DEVICES` or
-        /// `ROCR_VISIBLE_DEVICES` is set). Lower it when a small
-        /// model should not reserve most of a large card. Applies to vLLM only.
+        /// `ROCR_VISIBLE_DEVICES` is set; a host whose usable GPUs cannot be read
+        /// counts as having one, so the default still applies there). Lower it when
+        /// a small model should not reserve most of a large card. Applies to vLLM
+        /// only.
         // Taken as a string with `allow_hyphen_values` rather than a clap `f64` so a
         // negative fraction reaches `parse_gpu_memory_utilization` and gets the domain
         // error naming the valid range, instead of clap rejecting `-0.2` as an unknown
