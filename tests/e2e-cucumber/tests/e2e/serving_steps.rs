@@ -84,12 +84,16 @@ pub(crate) fn serve_timeout_for(world: &E2eWorld) -> u64 {
 }
 
 /// Wait for `<endpoint>/models` to return 200. When `expect_model` is given,
-/// wait until that model id actually appears in the listing — not merely any
-/// 200. This defends against a leaked serve from a prior scenario still
-/// answering on the shared port (11435): scenarios run in isolated data dirs, so
-/// scenario A's `rocm` has no record of scenario B's managed service and can't
-/// stop it; a plain 200 check would then proceed against the WRONG model. Wait
-/// for the expected model so the readiness signal reflects this scenario's serve.
+/// wait until that model appears in the listing as loaded (see
+/// [`e2e_cucumber::model_listing::listing_has_loaded_model`]) — not merely any
+/// 200, and not merely a name the listing mentions. This defends against a leaked
+/// serve from a prior scenario still answering on the shared port (11435):
+/// scenarios run in isolated data dirs, so scenario A's `rocm` has no record of
+/// scenario B's managed service and can't stop it; a plain 200 check would then
+/// proceed against the WRONG model. A Lemonade router also lists models it has
+/// registered but not loaded, so a name match alone can pass while the router
+/// still answers `model_not_loaded` for the model. Wait for the expected model
+/// to be loaded so the readiness signal reflects this scenario's serve.
 pub(crate) async fn model_is_ready(
     models_url: &str,
     expect_model: Option<&str>,
@@ -120,7 +124,7 @@ async fn model_is_ready_with_key(
                 None => return true,
                 Some(model) => {
                     if let Ok(body) = resp.text().await
-                        && body.contains(model)
+                        && e2e_cucumber::model_listing::listing_has_loaded_model(&body, model)
                     {
                         return true;
                     }
