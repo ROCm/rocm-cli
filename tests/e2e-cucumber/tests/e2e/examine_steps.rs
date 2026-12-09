@@ -1537,7 +1537,7 @@ const RUNS_A_COMMAND_ON_LINE_3: &str =
 
 /// Writes each `(name, script)` as an executable in the isolated root's
 /// `fake-bin` and puts that directory first on the scenario's `PATH`.
-fn put_fake_executables_on_path(world: &mut E2eWorld, executables: &[(&str, &str)]) {
+pub(crate) fn put_fake_executables_on_path(world: &mut E2eWorld, executables: &[(&str, &str)]) {
     let bin = world
         .isolated_root
         .as_ref()
@@ -3510,7 +3510,7 @@ const VISIBLE_GPU_MODEL: &str = "AMD Radeon RX 7800 XT";
 /// the runtime is started in (`examine-56` uses that for
 /// `HSA_OVERRIDE_GFX_VERSION`). The listing holds no other `$`, backtick or
 /// backslash for the shell to read.
-fn plant_native_gpus_and_runtime(
+pub(crate) fn plant_native_gpus_and_runtime(
     world: &mut E2eWorld,
     lspci_lines: &[&str],
     kfd_gpus: &[(u32, u32)],

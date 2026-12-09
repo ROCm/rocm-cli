@@ -178,14 +178,14 @@ pub use gfx_target::{
 pub use hardware_root::host_path;
 pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice, VulkanEvidence, VulkanStatus,
-    VulkanSupport, WSL_ROCDXG_READY, WindowsGpuListing, WslHostDriverProbe, WslSummary,
-    default_engine_for_host, default_engine_for_platform, detect_gpu_driver_version,
-    detect_host_gfx_target, detect_host_gpu_diagnostics, detect_host_gpu_summary,
-    detect_host_unified_memory_gib, detect_system_ram_gib, detect_vulkan_support,
-    gpu_visibility_mask_in_effect, has_usable_amd_gpu, is_amdgpu_device, is_wsl_host,
-    pinned_gpu_name, preferred_serve_engine_for_host_gpu_summary, usable_amd_gpu_indices,
-    windows_amd_gpu_listing,
+    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice,
+    VulkanEvidence, VulkanStatus, VulkanSupport, WSL_ROCDXG_READY, WindowsGpuListing,
+    WslHostDriverProbe, WslSummary, default_engine_for_host, default_engine_for_platform,
+    detect_gpu_driver_version, detect_host_gfx_target, detect_host_gpu_diagnostics,
+    detect_host_gpu_summary, detect_host_unified_memory_gib, detect_system_ram_gib,
+    detect_vulkan_support, gpu_visibility_mask_in_effect, has_usable_amd_gpu, is_amdgpu_device,
+    is_wsl_host, pinned_gpu_name, preferred_serve_engine_for_host_gpu_summary,
+    usable_amd_gpu_indices, windows_amd_gpu_listing,
 };
 #[cfg(any(target_os = "linux", test))]
 use host_gpu::{KfdGpuNode, kfd_gpu_nodes_in};

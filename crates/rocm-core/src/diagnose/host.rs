@@ -9,7 +9,8 @@
 
 use super::scoring::{
     KEYWORDS_INVALID_ISA, KEYWORDS_LIB_MISMATCH, KEYWORDS_PAGE_FAULT, KEYWORDS_PATH_MISSING,
-    amd_gfx_targets, amd_gpu_count, finalize, keyword_score, symptom_matches, zero,
+    amd_gfx_targets, amd_gpu_count, device_mask_is_set, device_mask_names, empty_device_mask,
+    finalize, keyword_score, serving_gfx_targets, symptom_matches, zero,
 };
 use super::{Diagnosis, Fix};
 use crate::examine::Examination;
@@ -23,13 +24,24 @@ pub(super) fn check_1_arch_not_in_wheel(e: &Examination, symptom: &str) -> Diagn
     evidence.extend(kw_ev);
 
     let framework_arch = &e.framework_arch_list;
-    let gfx_targets = amd_gfx_targets(e);
+    let gfx_targets = serving_gfx_targets(e);
+    let mut missing: Vec<String> = Vec::new();
     if !framework_arch.is_empty() && !gfx_targets.is_empty() {
-        let missing: Vec<String> = gfx_targets
+        missing = gfx_targets
             .iter()
             .filter(|t| !framework_arch.contains(t))
             .cloned()
             .collect();
+        let left_out: Vec<String> = amd_gfx_targets(e)
+            .into_iter()
+            .filter(|t| !gfx_targets.contains(t) && !framework_arch.contains(t))
+            .collect();
+        if !left_out.is_empty() {
+            evidence.push(format!(
+                "integrated GPU target(s) {left_out:?} not judged: a discrete AMD GPU is beside it and no {} is set, which is the pairing fix-9-igpu-dgpu advises hiding the integrated GPU on",
+                device_mask_names(e, "or")
+            ));
+        }
         if missing.is_empty() {
             score -= 30;
             evidence.push(format!(
@@ -53,23 +65,39 @@ pub(super) fn check_1_arch_not_in_wheel(e: &Examination, symptom: &str) -> Diagn
         );
     }
 
-    if score <= 0 {
+    // The build covers every GPU judged, and the one it lacks is the integrated
+    // GPU fix-9-igpu-dgpu advises hiding. An ISA error then comes from that
+    // GPU, and hiding it is the remedy, which fix-9 gives and credits the
+    // paste to (`set_aside_targets_the_paste_points_at`); this cause would only
+    // rank a "nothing to reinstall" plan beside it.
+    if score <= 0 || !set_aside_targets_the_paste_points_at(e, symptom).is_empty() {
         return zero("fix-1-arch", "GPU gfx not in framework arch list");
     }
+    let remedy = if gfx_targets.is_empty() {
+        Remedy1::Unknown
+    } else if framework_arch.is_empty() {
+        Remedy1::missing(e, &gfx_targets)
+    } else if missing.is_empty() {
+        Remedy1::Covered
+    } else {
+        Remedy1::missing(e, &missing)
+    };
+    let plan = plan_1_arch(e, &remedy);
     let fix = Fix {
-        summary: "Reinstall the framework from a wheel index that includes this GPU's gfx target. Use HSA_OVERRIDE_GFX_VERSION ONLY as a temporary workaround when no native wheel exists.".to_owned(),
-        commands: vec![
-            "# Recommended: a PyTorch ROCm nightly, which often carries kernels a".to_owned(),
-            "# release has not shipped yet. Pick the nightly for the ROCm X.Y release".to_owned(),
-            "# you have, not an older one.".to_owned(),
-            "pip uninstall -y torch torchvision torchaudio".to_owned(),
-            "pip install --pre torch torchvision torchaudio \\\n  --index-url https://download.pytorch.org/whl/nightly/rocm7.14".to_owned(),
-            "# llama.cpp: rebuild with AMDGPU_TARGETS set to this GPU's gfx.".to_owned(),
-            "# cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=<gfx_target>".to_owned(),
-        ],
+        summary: plan.summary.to_owned(),
+        commands: plan.commands,
         fix_id: "fix-1-arch".to_owned(),
-        verify: "python -c \"import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())\"".to_owned(),
-        notes: notes_1_arch(e),
+        // `rocm examine` reads the active managed runtime's torch
+        // (`probe_pytorch_in_runtime` in examine/framework.rs): the one torch
+        // came from, and the one a `rocm install sdk` line, which only a
+        // managed runtime's torch is given to run, would make.
+        verify: if e.framework_source == "managed-runtime" && e.framework != "llama-cpp" {
+            crate::fix::ARCH_SDK_VERIFY
+        } else {
+            crate::fix::ARCH_TORCH_VERIFY
+        }
+        .to_owned(),
+        notes: plan.notes,
         ..Fix::default()
     };
     finalize(
@@ -81,22 +109,459 @@ pub(super) fn check_1_arch_not_in_wheel(e: &Examination, symptom: &str) -> Diagn
     )
 }
 
-/// The arch-list evidence this checker reads can now come from a managed
-/// runtime's torch, which the bare `pip` commands above would not touch — they
-/// resolve against whatever interpreter is on `PATH`, a different environment.
-/// Say which one the evidence describes rather than letting the commands imply
-/// it.
-fn notes_1_arch(e: &Examination) -> Vec<String> {
+/// The integrated GPU targets an ISA error in `symptom` is taken to be about:
+/// [`set_aside_targets_lacking`], unless `symptom` names the gfx target of a
+/// GPU [`serving_gfx_targets`] keeps and none of those integrated targets. A
+/// paste naming only a served target (a TensileLibrary file for it) is that
+/// GPU's error, and hiding the integrated one does not answer it. One naming a
+/// set-aside target is that GPU's, even beside a served one: rocBLAS follows
+/// its failure with the list of library files it has, which names the
+/// discrete GPU's. Where this is not empty, fix-1 steps back and fix-9 takes
+/// the ISA error as its own.
+fn set_aside_targets_the_paste_points_at(e: &Examination, symptom: &str) -> Vec<String> {
+    let set_aside = set_aside_targets_lacking(e);
+    if set_aside.is_empty() {
+        return set_aside;
+    }
+    let named: Vec<String> = Regex::new(r"gfx[0-9a-f]{3,4}")
+        .map(|re| {
+            re.find_iter(&symptom.to_lowercase())
+                .map(|m| m.as_str().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let names = |targets: &[String]| {
+        targets
+            .iter()
+            .any(|t| named.iter().any(|n| t.eq_ignore_ascii_case(n)))
+    };
+    if names(&serving_gfx_targets(e)) && !names(&set_aside) {
+        Vec::new()
+    } else {
+        set_aside
+    }
+}
+
+/// The integrated GPU targets the framework build lacks, on a host where it
+/// covers every GPU [`serving_gfx_targets`] keeps: the integrated GPUs set
+/// aside on the pairing fix-9-igpu-dgpu advises hiding them on. Empty when the
+/// arch list is unknown, when a served GPU is missing too, or when none was set
+/// aside.
+fn set_aside_targets_lacking(e: &Examination) -> Vec<String> {
+    let arch = &e.framework_arch_list;
+    let served = serving_gfx_targets(e);
+    if arch.is_empty() || served.is_empty() || !served.iter().all(|t| arch.contains(t)) {
+        return Vec::new();
+    }
+    let mut lacking: Vec<String> = Vec::new();
+    for target in amd_gfx_targets(e) {
+        if !served.contains(&target) && !arch.contains(&target) && !lacking.contains(&target) {
+            lacking.push(target);
+        }
+    }
+    lacking
+}
+
+/// What `fix-1-arch` knows about the GPU targets it judged, which decides its
+/// remedy.
+enum Remedy1<'a> {
+    /// No GPU target is known.
+    Unknown,
+    /// The known arch list covers every target judged.
+    Covered,
+    /// The targets the remedy is for: the ones the arch list lacks, or every
+    /// target judged when the list is unknown.
+    Missing(&'a [String]),
+    /// The same, on a host with more than one AMD GPU target and a device mask
+    /// set ([`device_mask_is_set`]): torch runs on whichever GPU the mask leaves
+    /// visible, which cannot be read here, so no install is keyed on it.
+    MissingBehindMask(&'a [String]),
+}
+
+impl<'a> Remedy1<'a> {
+    fn missing(e: &Examination, targets: &'a [String]) -> Self {
+        let mut distinct = amd_gfx_targets(e);
+        distinct.sort();
+        distinct.dedup();
+        if device_mask_is_set(e) && distinct.len() > 1 {
+            Self::MissingBehindMask(targets)
+        } else {
+            Self::Missing(targets)
+        }
+    }
+}
+
+/// The note on a plan that differs from the catalog recipe: `rocm diagnose`
+/// prints `apply with: rocm fix fix-1-arch` beside every cause, and that recipe
+/// is the general one, a `pip` reinstall checked with `python`.
+const GENERAL_RECIPE_NOTE: &str = "`rocm fix fix-1-arch` prints the general recipe for this cause; on this host the plan above applies instead.";
+
+/// `fix-1-arch`'s summary, commands and notes, built together so that what the
+/// summary and notes say matches the lines printed. Alternatives (the managed
+/// runtime beside a `pip` reinstall, a llama.cpp rebuild) are comments.
+struct Plan1 {
+    summary: &'static str,
+    commands: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// The GPU targets a remedy is for, sorted by what can be installed for them,
+/// each named once.
+#[derive(Default)]
+struct Targets1<'a> {
+    /// A TheRock family is known: `rocm install sdk --family` takes it.
+    installable: Vec<&'a str>,
+    /// rocm-cli has no ROCm build for it (`gfx_target_has_no_rocm_build`).
+    no_build: Vec<&'a str>,
+    /// Neither: no family is known, so only a wheel index can cover it.
+    no_family: Vec<&'a str>,
+}
+
+impl<'a> Targets1<'a> {
+    fn of(targets: &'a [String]) -> Self {
+        let mut sorted = Self::default();
+        for target in targets {
+            let list = if crate::gfx_target::gfx_target_has_no_rocm_build(target) {
+                &mut sorted.no_build
+            } else if crate::gfx_target::normalize_therock_family(target).is_some() {
+                &mut sorted.installable
+            } else {
+                &mut sorted.no_family
+            };
+            if !list.contains(&target.as_str()) {
+                list.push(target);
+            }
+        }
+        sorted
+    }
+
+    /// The targets a build could add: the installable ones, then those with no
+    /// family, each in the order found.
+    fn buildable(&self) -> Vec<&'a str> {
+        self.installable
+            .iter()
+            .chain(&self.no_family)
+            .copied()
+            .collect()
+    }
+
+    /// One comment line per target with no ROCm build.
+    fn no_build_lines(&self) -> Vec<String> {
+        self.no_build
+            .iter()
+            .map(|t| {
+                format!(
+                    "# {t}: rocm-cli installs no ROCm build for this GPU, so no install adds it."
+                )
+            })
+            .collect()
+    }
+}
+
+/// The `rocm install sdk` line for `target`, the catalog's
+/// `rocm install sdk --family <gfx_target>` with the target filled in.
+fn sdk_install_line(target: &str) -> String {
+    format!("rocm install sdk --family {target}")
+}
+
+fn plan_1_arch(e: &Examination, remedy: &Remedy1<'_>) -> Plan1 {
+    let targets = match remedy {
+        Remedy1::Missing(t) | Remedy1::MissingBehindMask(t) => Targets1::of(t),
+        Remedy1::Unknown | Remedy1::Covered => Targets1::default(),
+    };
+    // A mask set to nothing leaves no GPU for any install or rebuild to serve.
+    if let Some(empty) = empty_device_mask(e)
+        && matches!(remedy, Remedy1::Missing(_) | Remedy1::MissingBehindMask(_))
+    {
+        return empty_mask_plan(empty);
+    }
+    if e.framework == "llama-cpp" {
+        return llama_cpp_plan(remedy, &targets);
+    }
+    let mut plan = match remedy {
+        Remedy1::Unknown => pip_plan(e, Vec::new()),
+        Remedy1::Covered => Plan1 {
+            summary: "No reinstall: the framework's build already includes the gfx target of the GPU it runs on.",
+            commands: vec![
+                "# The framework's arch list already includes the GPU it runs on, so no reinstall adds kernels for it."
+                    .to_owned(),
+            ],
+            notes: vec![GENERAL_RECIPE_NOTE.to_owned()],
+        },
+        Remedy1::Missing(_) => missing_plan(e, &targets),
+        Remedy1::MissingBehindMask(_) => masked_plan(e, &targets, !e.framework_arch_list.is_empty()),
+    };
+    // Where no build adds kernels for any target, a rebuild would not either.
+    let no_build_only = targets.buildable().is_empty() && !targets.no_build.is_empty();
+    if !matches!(remedy, Remedy1::Covered) && !no_build_only {
+        // Behind a mask the GPU to build for is not known, as for an install.
+        let unknown = Targets1::default();
+        let rebuild_targets = if matches!(remedy, Remedy1::MissingBehindMask(_)) {
+            &unknown
+        } else {
+            &targets
+        };
+        plan.commands
+            .push("# llama.cpp: rebuild with AMDGPU_TARGETS set to this GPU's gfx.".to_owned());
+        plan.commands
+            .push(format!("# {}", llama_cpp_rebuild_line(rebuild_targets)));
+    }
+    plan
+}
+
+/// The plan for targets the build lacks, where the GPU torch runs on is known.
+///
+/// Where the torch judged is a managed runtime's, importable or not (that
+/// runtime is rocm-cli's own to replace), each target with a TheRock
+/// family gets its own `rocm install sdk --family <gfx>`, a line to run on a
+/// host with one GPU target and a comment on one with more (see `runnable`): ROCm 10 installs one
+/// exact target's device payload, so a line per target is the only way every
+/// GPU is named, and each install becomes the active runtime, so the lines are
+/// alternatives. The command installs no runtime for a target the index
+/// publishes no payload for (`AggregateDeviceTarget::resolve` in the TheRock
+/// wheel resolver), which a comment after the lines says too.
+///
+/// Any other torch -- one on `PATH`, one in a venv not activated here that the
+/// `PATH` probe could not import, or one whose source is not known -- is fixed
+/// only by reinstalling it where it is, so
+/// the `pip` reinstall leads and the managed runtime is named as an
+/// alternative that leaves it as it is: run as advice, it would make a second
+/// torch that `rocm examine` then reads, and the verify line would pass while
+/// the one that failed still lacks the GPU.
+fn missing_plan(e: &Examination, targets: &Targets1<'_>) -> Plan1 {
+    let no_build = targets.no_build_lines();
+    if targets.installable.is_empty() {
+        if targets.no_family.is_empty() {
+            return Plan1 {
+                summary: "No ROCm build exists for this GPU's gfx target, so no reinstall adds kernels for it.",
+                commands: no_build,
+                notes: vec![GENERAL_RECIPE_NOTE.to_owned()],
+            };
+        }
+        return pip_plan(e, no_build);
+    }
+    let alternatives = targets.installable.len() > 1;
+    if e.framework_source != "managed-runtime" {
+        let mut plan = pip_plan(e, no_build);
+        plan.commands.push(
+            if alternatives {
+                "# Or PyTorch built for the GPU in a managed runtime, which leaves the environment above as it is (one line per GPU; run the one for the GPU you use):"
+            } else {
+                "# Or PyTorch built for the GPU in a managed runtime, which leaves the environment above as it is:"
+            }
+            .to_owned(),
+        );
+        plan.commands.extend(
+            targets
+                .installable
+                .iter()
+                .map(|t| format!("#   {}", sdk_install_line(t))),
+        );
+        plan.notes
+            .push(crate::fix::ARCH_SDK_INSTALL_NOTE.to_owned());
+        return plan;
+    }
+    // `rocm install sdk` installs for the GPU it detects on the host
+    // (`detect_host_gfx_target`, which the TheRock wheel resolver pins), not
+    // for the target `--family` names. With one GPU target those agree; with
+    // more, the line could install for another GPU or be refused, so it is a
+    // comment that says so.
+    let mut host_targets = amd_gfx_targets(e);
+    host_targets.sort();
+    host_targets.dedup();
+    let runnable = host_targets.len() <= 1;
+    let mut commands = no_build;
+    commands.push(
+        "# Recommended: PyTorch built for the GPU, from TheRock's wheels, in a managed runtime."
+            .to_owned(),
+    );
+    if !runnable {
+        commands.push(
+            "# `rocm install sdk` installs for the GPU it detects, which on a host with more than one GPU may not be the one named; check which with `rocm examine` first:"
+                .to_owned(),
+        );
+    }
+    if alternatives {
+        commands.push(
+            "# One line per GPU: run the one for the GPU you use; each install becomes the active runtime."
+                .to_owned(),
+        );
+    }
+    commands.extend(targets.installable.iter().map(|t| {
+        if runnable {
+            sdk_install_line(t)
+        } else {
+            format!("#   {}", sdk_install_line(t))
+        }
+    }));
+    commands.push("# If ROCm publishes no build for that GPU, it installs no runtime.".to_owned());
+    let mut served = serving_gfx_targets(e);
+    served.sort();
+    served.dedup();
+    let judged = targets.installable.len() + targets.no_build.len() + targets.no_family.len();
+    if served.len() > judged {
+        commands.push(
+            "# The install replaces the active runtime with one built for that GPU alone, so a GPU the current build covers loses its kernels."
+                .to_owned(),
+        );
+    }
+    for target in &targets.no_family {
+        commands.push(format!(
+            "# {target}: no TheRock family is known for this GPU; a PyTorch ROCm nightly may cover it."
+        ));
+    }
+    Plan1 {
+        summary: "Install PyTorch built for this GPU's gfx target. Use HSA_OVERRIDE_GFX_VERSION ONLY as a temporary workaround when no native build exists.",
+        commands,
+        notes: vec![
+            crate::fix::ARCH_SDK_INSTALL_NOTE.to_owned(),
+            GENERAL_RECIPE_NOTE.to_owned(),
+        ],
+    }
+}
+
+/// The plan on a host with more than one distinct AMD GPU target and a device
+/// mask set: every line is a comment, since the GPU torch runs on is not
+/// known. Where the arch list was not read (`arch_known` false), the targets
+/// are every GPU's, not ones the build is known to lack, and the lines say so.
+fn masked_plan(e: &Examination, targets: &Targets1<'_>, arch_known: bool) -> Plan1 {
+    let mut commands = vec![format!(
+        "# {} picks the GPU torch runs on, and which one is not read here.",
+        device_mask_names(e, "or")
+    )];
+    let buildable = targets.buildable();
+    if !buildable.is_empty() {
+        commands.push(if arch_known {
+            format!(
+                "# The build lacks {}. If the visible GPU is one of them, reinstall torch for it:",
+                buildable.join(", ")
+            )
+        } else {
+            format!(
+                "# The build's arch list was not read. If it lacks the visible GPU's target (one of {}), reinstall torch for it:",
+                buildable.join(", ")
+            )
+        });
+        // A torch of the user's own is reinstalled where it is, as in
+        // `missing_plan`; a managed runtime's is replaced.
+        let managed = e.framework_source == "managed-runtime";
+        if !managed || !targets.no_family.is_empty() {
+            commands.push(
+                "#   where it is, from a PyTorch ROCm nightly that covers it (the pip lines `rocm fix fix-1-arch` prints)"
+                    .to_owned(),
+            );
+        }
+        if !targets.installable.is_empty() {
+            commands.push(if managed {
+                "#   rocm install sdk --family <its gfx target>".to_owned()
+            } else {
+                "#   or in a managed runtime, which leaves that torch as it is: rocm install sdk --family <its gfx target>".to_owned()
+            });
+        }
+    }
+    commands.extend(targets.no_build_lines());
+    let mut notes = vec![GENERAL_RECIPE_NOTE.to_owned()];
+    if !targets.installable.is_empty() {
+        notes.push(crate::fix::ARCH_SDK_INSTALL_NOTE.to_owned());
+    }
+    Plan1 {
+        summary: if arch_known {
+            "The framework's build lacks the gfx target of a GPU on this host, and a device mask decides which GPU it runs on: reinstall only if the visible GPU is one it lacks."
+        } else {
+            "A device mask decides which GPU the framework runs on, and its build's arch list was not read: reinstall only if the build lacks the visible GPU's target."
+        },
+        commands,
+        notes,
+    }
+}
+
+/// The plan where `empty`, a device mask set to nothing, hides every GPU.
+fn empty_mask_plan(empty: &str) -> Plan1 {
+    Plan1 {
+        summary: "A device mask set to nothing hides every GPU from the runtime: set it to the GPU the framework should use, or unset it, before judging the build.",
+        commands: vec![format!(
+            "# {empty} is set to nothing, which hides every GPU: set it to the GPU the framework should use, or unset it."
+        )],
+        notes: vec![GENERAL_RECIPE_NOTE.to_owned()],
+    }
+}
+
+/// The `pip` reinstall from the generic nightly index, after `first`.
+///
+/// Where the arch-list evidence came from a managed runtime's torch, which a
+/// bare `pip` resolving against the `PATH` interpreter would not touch, the
+/// note says so.
+fn pip_plan(e: &Examination, first: Vec<String>) -> Plan1 {
+    let mut commands = first;
+    commands.extend([
+        "# Recommended: a PyTorch ROCm nightly, which often carries kernels a".to_owned(),
+        "# release has not shipped yet. Pick the nightly for the ROCm X.Y release".to_owned(),
+        "# you have, not an older one.".to_owned(),
+        "pip uninstall -y torch torchvision torchaudio".to_owned(),
+        "pip install --pre torch torchvision torchaudio \\\n  --index-url https://download.pytorch.org/whl/nightly/rocm7.14".to_owned(),
+    ]);
     let mut notes = vec![
         "TheRock (rocm/TheRock) ships nightly per-gfx wheels and is the preferred fallback when the official pytorch wheel index does not yet cover your gfx target.".to_owned(),
     ];
     if e.framework_source == "managed-runtime" {
+        notes.push(GENERAL_RECIPE_NOTE.to_owned());
         notes.push(
             "This host's torch was read from the active managed runtime, not from `PATH`. Run the commands above against that runtime's own interpreter -- `rocm examine --json` names it under framework_notes -- or a bare `pip` will change a different environment and leave this unfixed."
                 .to_owned(),
         );
     }
-    notes
+    Plan1 {
+        summary: "Reinstall the framework from a wheel index that includes this GPU's gfx target. Use HSA_OVERRIDE_GFX_VERSION ONLY as a temporary workaround when no native wheel exists.",
+        commands,
+        notes,
+    }
+}
+
+/// The llama.cpp rebuild, never a PyTorch install.
+fn llama_cpp_plan(remedy: &Remedy1<'_>, targets: &Targets1<'_>) -> Plan1 {
+    if matches!(remedy, Remedy1::Covered) {
+        return Plan1 {
+            summary: "No rebuild: llama.cpp's build already includes the gfx target of the GPU it runs on.",
+            commands: Vec::new(),
+            notes: vec![GENERAL_RECIPE_NOTE.to_owned()],
+        };
+    }
+    let mut commands = targets.no_build_lines();
+    let summary = if targets.buildable().is_empty() && !targets.no_build.is_empty() {
+        "No ROCm build exists for this GPU's gfx target, so no rebuild adds kernels for it."
+    } else {
+        // Behind a mask the GPU to build for is not known.
+        let unknown = Targets1::default();
+        let rebuild_targets = if matches!(remedy, Remedy1::MissingBehindMask(_)) {
+            &unknown
+        } else {
+            targets
+        };
+        commands.push("# llama.cpp: rebuild with AMDGPU_TARGETS set to this GPU's gfx.".to_owned());
+        commands.push(format!("# {}", llama_cpp_rebuild_line(rebuild_targets)));
+        commands.push("# cmake --build build -j".to_owned());
+        "Rebuild llama.cpp with AMDGPU_TARGETS set to this GPU's gfx target."
+    };
+    // The catalog recipe leads with a PyTorch reinstall, which no llama.cpp
+    // plan is.
+    Plan1 {
+        summary,
+        commands,
+        notes: vec![GENERAL_RECIPE_NOTE.to_owned()],
+    }
+}
+
+/// The llama.cpp configure line for the targets a build could add, quoted so
+/// that the `;` between two targets reaches cmake rather than ending the
+/// command.
+fn llama_cpp_rebuild_line(targets: &Targets1<'_>) -> String {
+    let buildable = targets.buildable();
+    let gfx = if buildable.is_empty() {
+        "<gfx_target>".to_owned()
+    } else {
+        buildable.join(";")
+    };
+    format!("cmake -B build -DGGML_HIP=ON \"-DAMDGPU_TARGETS={gfx}\"")
 }
 
 pub(super) fn check_2_hsa_override_unneeded(e: &Examination, symptom: &str) -> Diagnosis {
@@ -128,6 +593,9 @@ pub(super) fn check_2_hsa_override_unneeded(e: &Examination, symptom: &str) -> D
     }
 
     let framework_arch = &e.framework_arch_list;
+    // Every target, not only `serving_gfx_targets`: the override reaches every
+    // GPU the runtime sees, so beside an integrated GPU the build lacks it is
+    // that GPU the override serves, and calling it unneeded would be wrong.
     let gfx_targets = amd_gfx_targets(e);
     if !framework_arch.is_empty()
         && !gfx_targets.is_empty()
@@ -397,16 +865,28 @@ pub(super) fn check_9_igpu_dgpu_collision(e: &Examination, symptom: &str) -> Dia
     if !(e.has_apu && e.has_discrete_amd) {
         return zero("fix-9-igpu-dgpu", "iGPU+dGPU collision");
     }
-    let visible = e
-        .env
-        .get("HIP_VISIBLE_DEVICES")
-        .or_else(|| e.env.get("ROCR_VISIBLE_DEVICES"))
-        .filter(|v| !v.is_empty());
     let mut score = 40;
     let mut evidence = vec!["machine has both an AMD APU and an AMD discrete GPU".to_owned()];
-    if visible.is_none() {
+    if !device_mask_is_set(e) {
         score += 25;
-        evidence.push("HIP_VISIBLE_DEVICES is unset; runtime sees BOTH GPUs".to_owned());
+        evidence.push(format!(
+            "no {} is set; runtime sees BOTH GPUs",
+            device_mask_names(e, "or")
+        ));
+    }
+    // On a host whose framework build covers the discrete GPU and lacks only
+    // the integrated one, an ISA error is the integrated GPU's, and hiding it
+    // is the remedy: fix-1-arch steps back there, and the paste counts here.
+    let set_aside = set_aside_targets_the_paste_points_at(e, symptom);
+    if !set_aside.is_empty() {
+        let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_INVALID_ISA);
+        if kw_score > 0 {
+            score += kw_score;
+            evidence.extend(kw_ev);
+            evidence.push(format!(
+                "the framework build covers the discrete GPU but not integrated GPU target(s) {set_aside:?}, so the pasted error points at the integrated GPU"
+            ));
+        }
     }
     if symptom_matches(symptom, r"(crash|segfault|signal 11)") {
         score += 15;
@@ -1565,5 +2045,988 @@ mod tests {
         // The control: calling `python` on this PATH is what the reviewer saw.
         let (old_ok, _, old_err) = run_in_sh("python -c 'print(1)'", bin.path(), &[]);
         assert!(!old_ok && old_err.contains("python"), "{old_err}");
+    }
+
+    /// A wheel arch list shaped like an upstream PyTorch ROCm build: it covers
+    /// the discrete RDNA3 cards and no integrated GPU.
+    fn upstream_like_arch_list() -> Vec<String> {
+        [
+            "gfx900", "gfx906", "gfx908", "gfx90a", "gfx942", "gfx1030", "gfx1100", "gfx1101",
+            "gfx1102",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    /// An APU (gfx1103) + discrete GPU (gfx1100) desktop running a torch whose
+    /// arch list is `arch_list`.
+    fn igpu_dgpu_host_with_torch(arch_list: Vec<String>) -> Examination {
+        let mut e = igpu_dgpu_host("linux");
+        e.framework = "pytorch".to_owned();
+        e.framework_arch_list = arch_list;
+        e
+    }
+
+    #[test]
+    fn arch_check_does_not_fire_on_an_uncovered_igpu_beside_a_covered_dgpu() {
+        // The integrated gfx1103 is the GPU fix-9 advises hiding, so a wheel
+        // that leaves it out is not a fault. Judging it used to score +55 with
+        // nothing pasted and rank "reinstall torch" first on a host whose torch
+        // covers the discrete card.
+        let e = igpu_dgpu_host_with_torch(upstream_like_arch_list());
+        let hit = check_1_arch_not_in_wheel(&e, "");
+        assert!(hit.score <= 0, "fix-1 fired with no symptom: {hit:?}");
+        let report = diagnose(&e, "");
+        assert!(
+            report.matched.iter().all(|d| d.id != "fix-1-arch"),
+            "{:?}",
+            report.matched
+        );
+    }
+
+    #[test]
+    fn arch_check_names_the_integrated_target_it_left_out() {
+        // The discrete gfx1100 is missing as well, so the cause fires, and says
+        // why the integrated gfx1103 is not among the targets it names.
+        let e = igpu_dgpu_host_with_torch(vec!["gfx900".to_owned()]);
+        let hit = check_1_arch_not_in_wheel(&e, "");
+        assert_eq!(hit.score, 55, "{hit:?}");
+        assert!(
+            hit.evidence
+                .iter()
+                .any(|l| l.contains("\"gfx1103\"") && l.contains("not judged")),
+            "{:?}",
+            hit.evidence
+        );
+    }
+
+    #[test]
+    fn arch_check_still_fires_when_the_discrete_gpu_is_the_missing_target() {
+        let e = igpu_dgpu_host_with_torch(vec!["gfx1103".to_owned()]);
+        let hit = check_1_arch_not_in_wheel(&e, "");
+        assert_eq!(hit.score, 55, "{hit:?}");
+        assert!(
+            hit.evidence
+                .iter()
+                .any(|l| l.starts_with("GPU gfx target(s) [\"gfx1100\"] not in")),
+            "{:?}",
+            hit.evidence
+        );
+    }
+
+    #[test]
+    fn arch_check_judges_every_target_when_the_discrete_target_is_unknown() {
+        // Nothing to judge in the integrated GPU's place, so it is not dropped.
+        let mut e = igpu_dgpu_host_with_torch(upstream_like_arch_list());
+        e.gpus[1].gfx_target.clear();
+        let hit = check_1_arch_not_in_wheel(&e, "");
+        assert_eq!(hit.score, 55, "{hit:?}");
+    }
+
+    #[test]
+    fn arch_fix_notes_follow_the_commands_they_describe() {
+        // The managed-runtime note tells a user to run `pip` against that
+        // runtime's interpreter; it only belongs beside `pip` lines.
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_source = "managed-runtime".to_owned();
+        e.framework_arch_list = vec!["gfx1100".to_owned()];
+        e.gpus = vec![Gpu {
+            gfx_target: "gfx1151".to_owned(),
+            is_amd: true,
+            ..Gpu::default()
+        }];
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(
+            fix.notes
+                .iter()
+                .any(|n| n.contains("`rocm install sdk` installs into a new managed runtime")),
+            "{:?}",
+            fix.notes
+        );
+        assert!(
+            fix.notes.iter().all(|n| !n.contains("bare `pip`")),
+            "{:?}",
+            fix.notes
+        );
+
+        e.gpus.clear();
+        let fix = check_1_arch_not_in_wheel(&e, "hipErrorNoBinaryForGpu")
+            .fix
+            .expect("fix-1 fires on the keyword");
+        assert!(
+            fix.notes.iter().any(|n| n.contains("bare `pip`")),
+            "{:?}",
+            fix.notes
+        );
+        assert!(
+            fix.notes.iter().all(|n| !n.contains("rocm install sdk")),
+            "{:?}",
+            fix.notes
+        );
+    }
+
+    #[test]
+    fn arch_fix_falls_back_to_the_nightly_index_when_no_family_is_known() {
+        // Keyword-only hit on a host with no identified GPU: nothing says which
+        // family to install for.
+        let fix = check_1_arch_not_in_wheel(&linux_base(), "hipErrorNoBinaryForGpu")
+            .fix
+            .expect("fix-1 fires on the keyword");
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.contains("download.pytorch.org/whl/nightly/rocm")),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.commands.iter().all(|c| !c.contains("rocm install sdk")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn arch_fix_without_an_arch_list_installs_for_the_served_gpu() {
+        // The error text alone scored it, so the remedy is for the GPU torch
+        // runs on: the discrete card, not the integrated one beside it.
+        let mut e = igpu_dgpu_host("linux");
+        e.framework = "pytorch".to_owned();
+        e.framework_source = "managed-runtime".to_owned();
+        let fix = check_1_arch_not_in_wheel(&e, "hipErrorInvalidKernelFile")
+            .fix
+            .expect("fix-1 fires on the keyword");
+        // Named for the discrete GPU, and a comment: with two GPU targets
+        // `rocm install sdk` may detect the other one.
+        assert!(run_lines(&fix).is_empty(), "{:?}", fix.commands);
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c == "#   rocm install sdk --family gfx1100"),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.commands.iter().all(|c| !c.contains("gfx1103")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    /// The executable lines of a fix, comment lines dropped.
+    fn run_lines(fix: &Fix) -> Vec<&str> {
+        fix.commands
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !c.starts_with('#'))
+            .collect()
+    }
+
+    #[test]
+    fn arch_check_judges_the_integrated_gpu_once_a_device_mask_is_set() {
+        // With a mask set the user has chosen a GPU, and which one cannot be
+        // read off the index, so an arch fault on the integrated GPU must
+        // still be found. The HIP runtime honours CUDA_VISIBLE_DEVICES too, so
+        // it counts. (A mask set to nothing has its own test.)
+        for (var, value) in [
+            ("HIP_VISIBLE_DEVICES", "0"),
+            ("ROCR_VISIBLE_DEVICES", "0"),
+            ("CUDA_VISIBLE_DEVICES", "1"),
+        ] {
+            let mut e = igpu_dgpu_host_with_torch(upstream_like_arch_list());
+            e.env.insert(var.to_owned(), value.to_owned());
+            let hit = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA");
+            assert_eq!(hit.score, 100, "{var}={value:?}: {hit:?}");
+            assert!(
+                hit.evidence
+                    .iter()
+                    .any(|l| l.starts_with("GPU gfx target(s) [\"gfx1103\"] not in")),
+                "{var}={value:?}: {:?}",
+                hit.evidence
+            );
+            // The mask's value is not read, so the GPU torch runs on is not
+            // known, and no install is keyed on the integrated GPU: following
+            // one would leave a discrete GPU the user chose without kernels.
+            // The summary, verify line and notes say the same.
+            let fix = hit.fix.expect("fix-1 fires");
+            assert!(run_lines(&fix).is_empty(), "{var}: {:?}", fix.commands);
+            assert!(
+                fix.commands
+                    .iter()
+                    .any(|c| c.contains("The build lacks gfx1103. If the visible GPU")),
+                "{var}: {:?}",
+                fix.commands
+            );
+            assert!(
+                fix.summary.contains("a device mask decides which GPU"),
+                "{}",
+                fix.summary
+            );
+            // The visible GPU is not known, so neither is the one to rebuild
+            // llama.cpp for.
+            assert!(
+                fix.commands
+                    .iter()
+                    .any(|c| c.ends_with("\"-DAMDGPU_TARGETS=<gfx_target>\"")),
+                "{var}: {:?}",
+                fix.commands
+            );
+            // A torch that is not a managed runtime's is reinstalled where it
+            // is; the managed runtime is the alternative.
+            assert!(
+                fix.commands
+                    .iter()
+                    .any(|c| c.starts_with("#   where it is, from a PyTorch ROCm nightly")),
+                "{var}: {:?}",
+                fix.commands
+            );
+            assert!(
+                fix.commands.iter().any(|c| c
+                    .starts_with("#   or in a managed runtime, which leaves that torch as it is")),
+                "{var}: {:?}",
+                fix.commands
+            );
+            assert_eq!(fix.verify, crate::fix::ARCH_TORCH_VERIFY);
+            assert_eq!(
+                fix.notes,
+                [GENERAL_RECIPE_NOTE, crate::fix::ARCH_SDK_INSTALL_NOTE]
+            );
+        }
+    }
+
+    #[test]
+    fn a_mask_set_to_nothing_is_named_as_hiding_every_gpu() {
+        // An empty mask counts as set, as the runtime reads it, but it leaves no
+        // GPU visible, so there is no "visible GPU" to reinstall for.
+        let mut e = igpu_dgpu_host_with_torch(upstream_like_arch_list());
+        e.env
+            .insert("HIP_VISIBLE_DEVICES".to_owned(), String::new());
+        let hit = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA");
+        assert_eq!(hit.score, 100, "{hit:?}");
+        let fix = hit.fix.expect("fix-1 fires");
+        assert_eq!(
+            fix.commands,
+            [
+                "# HIP_VISIBLE_DEVICES is set to nothing, which hides every GPU: set it to the GPU the framework should use, or unset it."
+            ]
+        );
+        assert!(fix.summary.contains("hides every GPU"), "{}", fix.summary);
+    }
+
+    #[test]
+    fn a_mask_set_to_nothing_stops_any_install_or_rebuild() {
+        // One GPU and a managed runtime: without the mask this is a runnable
+        // install. llama.cpp on the desktop: without it, a rebuild.
+        let mut one = linux_base();
+        one.framework = "pytorch".to_owned();
+        one.framework_source = "managed-runtime".to_owned();
+        one.framework_arch_list = vec!["gfx1100".to_owned()];
+        one.gpus = vec![Gpu {
+            gfx_target: "gfx1151".to_owned(),
+            is_amd: true,
+            ..Gpu::default()
+        }];
+        let mut llama = igpu_dgpu_host("linux");
+        llama.framework = "llama-cpp".to_owned();
+        for mut e in [one, llama] {
+            e.env
+                .insert("HIP_VISIBLE_DEVICES".to_owned(), String::new());
+            let fix = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA")
+                .fix
+                .expect("fix-1 fires");
+            assert_eq!(
+                fix.commands,
+                [
+                    "# HIP_VISIBLE_DEVICES is set to nothing, which hides every GPU: set it to the GPU the framework should use, or unset it."
+                ],
+                "{}",
+                e.framework
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_cuda_mask_beside_a_hip_one_hides_nothing() {
+        // HIP reads CUDA_VISIBLE_DEVICES only where HIP_VISIBLE_DEVICES is
+        // unset, so GPU 1 stays visible here.
+        let mut e = igpu_dgpu_host_with_torch(upstream_like_arch_list());
+        e.env
+            .insert("HIP_VISIBLE_DEVICES".to_owned(), "1".to_owned());
+        e.env
+            .insert("CUDA_VISIBLE_DEVICES".to_owned(), String::new());
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(
+            fix.commands.iter().all(|c| !c.contains("hides every GPU")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn an_empty_mask_is_left_unresolved_on_native_windows() {
+        // Nothing verifies what Windows HIP does with an empty value, so it is
+        // neither a mask nor said to hide every GPU there.
+        let mut e = igpu_dgpu_host("windows");
+        e.env
+            .insert("HIP_VISIBLE_DEVICES".to_owned(), String::new());
+        assert_eq!(check_9_igpu_dgpu_collision(&e, "").score, 65);
+        e.framework = "pytorch".to_owned();
+        e.framework_arch_list = vec!["gfx900".to_owned()];
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(
+            fix.commands.iter().all(|c| !c.contains("hides every GPU")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn a_device_mask_silences_the_unpinned_evidence_of_fix_9() {
+        for (var, value) in [("CUDA_VISIBLE_DEVICES", "1"), ("HIP_VISIBLE_DEVICES", "")] {
+            let mut e = igpu_dgpu_host("linux");
+            e.env.insert(var.to_owned(), value.to_owned());
+            let hit = check_9_igpu_dgpu_collision(&e, "");
+            assert_eq!(hit.score, 40, "{var}={value:?}: {hit:?}");
+        }
+    }
+
+    #[test]
+    fn a_masked_host_offers_no_install_for_a_gpu_with_no_rocm_build() {
+        let mut e = igpu_dgpu_host_with_torch(vec!["gfx1030".to_owned()]);
+        e.gpus[0].gfx_target = "gfx90c".to_owned();
+        e.env
+            .insert("HIP_VISIBLE_DEVICES".to_owned(), "1".to_owned());
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.contains("The build lacks gfx1100. If the visible GPU")),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.starts_with("# gfx90c: rocm-cli installs no ROCm build")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn an_integrated_gpu_the_build_covers_is_not_reported_as_left_out() {
+        let mut arch = upstream_like_arch_list();
+        arch.push("gfx1103".to_owned());
+        let e = igpu_dgpu_host_with_torch(arch);
+        let hit = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA");
+        assert!(
+            hit.evidence.iter().all(|l| !l.contains("not judged")),
+            "{:?}",
+            hit.evidence
+        );
+    }
+
+    #[test]
+    fn arch_fix_installs_for_the_missing_gpu_and_verifies_the_managed_runtime() {
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_source = "managed-runtime".to_owned();
+        e.framework_arch_list = vec!["gfx1100".to_owned()];
+        e.gpus = vec![Gpu {
+            gfx_target: "gfx1151".to_owned(),
+            is_amd: true,
+            ..Gpu::default()
+        }];
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert_eq!(run_lines(&fix), ["rocm install sdk --family gfx1151"]);
+        // The install leaves the `PATH` interpreter alone, so the verify line
+        // must read the managed runtime the install made.
+        assert_eq!(fix.verify, "rocm examine --json");
+        assert!(
+            fix.commands.iter().all(|c| !c.contains("One line per GPU")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn arch_fix_reinstalls_a_torch_of_the_users_own_where_it_is() {
+        // A venv, conda or ComfyUI torch is fixed only by reinstalling it there:
+        // `rocm install sdk` makes a separate runtime and the verify line would
+        // then read that one, passing while this torch still lacks the GPU. A
+        // torch the probe could not import (a venv not activated) is the same,
+        // and so is one whose source is not known at all.
+        for (framework, source) in [("pytorch", "path"), ("", "path"), ("", "")] {
+            let mut e = linux_base();
+            e.framework = framework.to_owned();
+            e.framework_source = source.to_owned();
+            e.framework_arch_list = if framework.is_empty() {
+                Vec::new()
+            } else {
+                vec!["gfx1100".to_owned()]
+            };
+            e.gpus = vec![Gpu {
+                gfx_target: "gfx1151".to_owned(),
+                is_amd: true,
+                ..Gpu::default()
+            }];
+            let fix = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA")
+                .fix
+                .expect("fix-1 fires");
+            let run = run_lines(&fix);
+            assert_eq!(
+                run[0], "pip uninstall -y torch torchvision torchaudio",
+                "{source:?}: {run:?}"
+            );
+            assert!(
+                run.iter().all(|c| !c.contains("rocm install sdk")),
+                "{run:?}"
+            );
+            assert!(
+                fix.commands
+                    .iter()
+                    .any(|c| c == "#   rocm install sdk --family gfx1151"),
+                "{:?}",
+                fix.commands
+            );
+            assert_eq!(fix.verify, crate::fix::ARCH_TORCH_VERIFY);
+            assert!(
+                fix.notes
+                    .contains(&crate::fix::ARCH_SDK_INSTALL_NOTE.to_owned()),
+                "{:?}",
+                fix.notes
+            );
+        }
+    }
+
+    #[test]
+    fn a_masked_host_with_an_unread_arch_list_claims_nothing_about_the_build() {
+        // Nothing read the build, so no GPU is said to be missing from it.
+        let mut e = igpu_dgpu_host("linux");
+        e.framework = "pytorch".to_owned();
+        e.env
+            .insert("HIP_VISIBLE_DEVICES".to_owned(), "1".to_owned());
+        let fix = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA")
+            .fix
+            .expect("fix-1 fires on the keyword");
+        assert!(run_lines(&fix).is_empty(), "{:?}", fix.commands);
+        assert!(
+            fix.commands.iter().all(|c| !c.contains("The build lacks")),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.starts_with("# The build's arch list was not read.")),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.summary.contains("arch list was not read"),
+            "{}",
+            fix.summary
+        );
+    }
+
+    #[test]
+    fn a_paste_naming_the_discrete_gpu_is_not_put_on_the_integrated_one() {
+        // The TensileLibrary file named is the discrete GPU's, so hiding the
+        // integrated GPU cannot answer it, and fix-9 does not take it.
+        let e = igpu_dgpu_host_with_torch(upstream_like_arch_list());
+        let paste = "Cannot read /opt/rocm/lib/rocblas/library/TensileLibrary_lazy_gfx1100.dat: \
+                     No such file or directory";
+        assert!(check_1_arch_not_in_wheel(&e, paste).score > 0);
+        let fix_9 = check_9_igpu_dgpu_collision(&e, paste);
+        assert_eq!(fix_9.score, 65, "{fix_9:?}");
+    }
+
+    #[test]
+    fn an_install_for_one_of_two_gpus_says_it_replaces_the_active_runtime() {
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_source = "managed-runtime".to_owned();
+        e.framework_arch_list = vec!["gfx1100".to_owned()];
+        e.gpus = ["gfx1100", "gfx1201"]
+            .map(|gfx| Gpu {
+                gfx_target: gfx.to_owned(),
+                is_amd: true,
+                is_apu: Some(false),
+                ..Gpu::default()
+            })
+            .to_vec();
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(run_lines(&fix).is_empty(), "{:?}", fix.commands);
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c == "#   rocm install sdk --family gfx1201"),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.contains("a GPU the current build covers loses its kernels")),
+            "{:?}",
+            fix.commands
+        );
+        // With one GPU, nothing is lost.
+        e.gpus.truncate(1);
+        e.gpus[0].gfx_target = "gfx1201".to_owned();
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(
+            fix.commands
+                .iter()
+                .all(|c| !c.contains("loses its kernels")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn a_device_mask_on_two_discrete_gpus_offers_no_install_to_run() {
+        // Which GPU the mask leaves visible is not read on any host with more
+        // than one GPU, not only beside an integrated one.
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_source = "managed-runtime".to_owned();
+        e.framework_arch_list = vec!["gfx1100".to_owned()];
+        e.gpus = ["gfx1100", "gfx1201"]
+            .map(|gfx| Gpu {
+                gfx_target: gfx.to_owned(),
+                is_amd: true,
+                is_apu: Some(false),
+                ..Gpu::default()
+            })
+            .to_vec();
+        e.env
+            .insert("HIP_VISIBLE_DEVICES".to_owned(), "0".to_owned());
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(run_lines(&fix).is_empty(), "{:?}", fix.commands);
+    }
+
+    #[test]
+    fn rocr_visible_devices_is_no_mask_on_native_windows() {
+        // Windows HIP has no ROCr layer.
+        let mut e = igpu_dgpu_host("windows");
+        e.env
+            .insert("ROCR_VISIBLE_DEVICES".to_owned(), "1".to_owned());
+        assert_eq!(check_9_igpu_dgpu_collision(&e, "").score, 65);
+        let mut e = igpu_dgpu_host("linux");
+        e.env
+            .insert("ROCR_VISIBLE_DEVICES".to_owned(), "1".to_owned());
+        assert_eq!(check_9_igpu_dgpu_collision(&e, "").score, 40);
+    }
+
+    #[test]
+    fn arch_fix_names_a_target_with_no_family_beside_an_installable_one() {
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_source = "managed-runtime".to_owned();
+        e.framework_arch_list = vec!["gfx942".to_owned()];
+        e.gpus = ["gfx1100", "gfx803"]
+            .map(|gfx| Gpu {
+                gfx_target: gfx.to_owned(),
+                is_amd: true,
+                is_apu: Some(false),
+                ..Gpu::default()
+            })
+            .to_vec();
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c == "#   rocm install sdk --family gfx1100"),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.starts_with("# gfx803: no TheRock family is known")),
+            "{:?}",
+            fix.commands
+        );
+
+        // With no installable target the nightly index is what is left.
+        e.gpus.truncate(0);
+        e.gpus.push(Gpu {
+            gfx_target: "gfx803".to_owned(),
+            is_amd: true,
+            ..Gpu::default()
+        });
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(
+            run_lines(&fix)
+                .iter()
+                .any(|c| c.contains("download.pytorch.org/whl/nightly/rocm")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn arch_fix_names_one_install_per_missing_target_as_alternatives() {
+        // ROCm 10 installs one exact target's payload, so gfx1100 and gfx1101
+        // need a line each even though they share a family.
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_source = "managed-runtime".to_owned();
+        e.framework_arch_list = vec!["gfx942".to_owned()];
+        e.gpus = ["gfx1100", "gfx1101", "gfx1201", "gfx1100"]
+            .map(|gfx| Gpu {
+                gfx_target: gfx.to_owned(),
+                is_amd: true,
+                is_apu: Some(false),
+                ..Gpu::default()
+            })
+            .to_vec();
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        // Comments, as `rocm install sdk` installs for the GPU it detects.
+        assert!(run_lines(&fix).is_empty(), "{:?}", fix.commands);
+        let named: Vec<&str> = fix
+            .commands
+            .iter()
+            .filter_map(|c| c.strip_prefix("#   rocm install sdk --family "))
+            .collect();
+        assert_eq!(named, ["gfx1100", "gfx1101", "gfx1201"]);
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.contains("installs for the GPU it detects")),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.commands.iter().any(|c| c.contains("One line per GPU")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn arch_fix_offers_no_install_for_a_gpu_with_no_rocm_build() {
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_arch_list = vec!["gfx1100".to_owned()];
+        e.gpus = vec![Gpu {
+            gfx_target: "gfx90c".to_owned(),
+            is_amd: true,
+            ..Gpu::default()
+        }];
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(run_lines(&fix).is_empty(), "{:?}", fix.commands);
+        assert!(
+            fix.summary.starts_with("No ROCm build exists"),
+            "{}",
+            fix.summary
+        );
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.starts_with("# gfx90c: rocm-cli installs no ROCm build")),
+            "{:?}",
+            fix.commands
+        );
+        // No rebuild adds kernels either, and `rocm fix`'s general recipe is
+        // named as not applying.
+        assert!(
+            fix.commands.iter().all(|c| !c.contains("AMDGPU_TARGETS")),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.notes.contains(&GENERAL_RECIPE_NOTE.to_owned()),
+            "{:?}",
+            fix.notes
+        );
+    }
+
+    #[test]
+    fn a_missing_tensile_library_alone_names_the_arch_cause() {
+        // Each failure form of the pattern on its own, a Windows path with a
+        // space in it included.
+        for paste in [
+            "rocBLAS error: Cannot read /opt/rocm/lib/rocblas/library/TensileLibrary.dat: \
+             Illegal seek for GPU arch : gfx1036",
+            "could not load TensileLibrary_lazy_gfx1103.dat",
+            "TensileLibrary_lazy_gfx1030.dat: No such file or directory",
+            "TensileLibrary_lazy_gfx1151.dat not found",
+            "TensileLibrary_lazy_gfx1151.dat (No such file or directory)",
+            "TensileLibrary_lazy_gfx1151.dat - No such file or directory\r",
+            // Only the read-of-a-path form matches these: no failure words
+            // follow the file name.
+            "could not load /opt/rocm/lib/rocblas/library/TensileLibrary_lazy_gfx1103.dat",
+            "rocBLAS error: Cannot read \"C:\\Program Files\\AMD\\ROCm\\6.2\\bin\\rocblas\\library\\TensileLibrary.dat\"",
+            "rocBLAS error: Cannot read C:\\Program Files\\AMD\\ROCm\\6.2\\bin\\/rocblas/library/\
+             TensileLibrary.dat: Illegal seek for GPU arch : gfx1036",
+        ] {
+            let hit = check_1_arch_not_in_wheel(&linux_base(), paste);
+            assert!(hit.score >= MIN_SCORE_FOR_MATCH, "{paste:?}: {hit:?}");
+            assert!(
+                hit.evidence
+                    .contains(&"error names a missing TensileLibrary kernel file".to_owned()),
+                "{paste:?}: {hit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tensile_library_that_loaded_is_not_a_missing_kernel_file() {
+        for paste in [
+            "rocBLAS info: loaded /opt/rocm/lib/rocblas/library/TensileLibrary_gfx1100.dat",
+            "TensileLibrary_gfx1100.dat loaded; model file not found",
+            "could not open model.gguf; using TensileLibrary_gfx1100.dat",
+            "could not find a solution in TensileLibrary_gfx1100 for this GEMM size",
+            "Cannot read config.json. Loaded TensileLibrary_gfx1100.dat",
+            "could not open /models/m.gguf; loaded TensileLibrary_gfx1100.dat",
+            "Cannot read /etc/app.conf and loaded /opt/rocm/lib/rocblas/library/TensileLibrary_gfx1100.dat",
+            "could not open model.gguf and loaded TensileLibrary_gfx1100.dat",
+        ] {
+            let hit = check_1_arch_not_in_wheel(&linux_base(), paste);
+            assert_eq!(hit.score, 0, "{paste:?}: {hit:?}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_kernel_image_error_raises_the_arch_cause() {
+        // Each scores on its own, below the match bar as `hipErrorNoBinaryForGpu`
+        // does, so host evidence or a second signal decides the match.
+        for (paste, label) in [
+            (
+                "RuntimeError: HIP error: hipErrorInvalidKernelFile",
+                "error mentions hipErrorInvalidKernelFile ('invalid kernel file')",
+            ),
+            (
+                "RuntimeError: HIP error: invalid kernel file",
+                "error mentions hipErrorInvalidKernelFile ('invalid kernel file')",
+            ),
+            (
+                "hipModuleLoad returned hipErrorInvalidKernelFile (invalid kernel file)",
+                "error mentions hipErrorInvalidKernelFile ('invalid kernel file')",
+            ),
+            (
+                "RuntimeError: HIP error: device kernel image is invalid",
+                "error mentions 'device kernel image is invalid'",
+            ),
+        ] {
+            let hit = check_1_arch_not_in_wheel(&linux_base(), paste);
+            assert!(hit.score > 0, "{paste:?}: {hit:?}");
+            assert!(hit.score < MIN_SCORE_FOR_MATCH, "{paste:?}: {hit:?}");
+            assert_eq!(hit.evidence, [label], "{paste:?}");
+        }
+    }
+
+    #[test]
+    fn override_check_does_not_call_the_override_unneeded_beside_an_uncovered_igpu() {
+        // The override reaches every GPU, and beside a covered discrete card
+        // the one it serves is the integrated GPU the build lacks.
+        for pin in [None, Some("0")] {
+            let mut e = igpu_dgpu_host_with_torch(upstream_like_arch_list());
+            e.env
+                .insert("HSA_OVERRIDE_GFX_VERSION".to_owned(), "11.0.0".to_owned());
+            if let Some(pin) = pin {
+                e.env
+                    .insert("HIP_VISIBLE_DEVICES".to_owned(), pin.to_owned());
+            }
+            let hit = check_2_hsa_override_unneeded(&e, "");
+            assert_eq!(hit.score, 30, "{pin:?}: {hit:?}");
+        }
+    }
+
+    #[test]
+    fn arch_fix_reinstalls_nothing_when_the_build_covers_the_gpu() {
+        // A keyword hit on a host whose torch covers its GPU: no reinstall,
+        // pip or SDK, adds kernels the build already has.
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_arch_list = vec!["gfx1100".to_owned()];
+        e.gpus = vec![Gpu {
+            gfx_target: "gfx1100".to_owned(),
+            is_amd: true,
+            ..Gpu::default()
+        }];
+        let fix =
+            check_1_arch_not_in_wheel(&e, "hipErrorNoBinaryForGpu HSA_STATUS_ERROR_INVALID_ISA")
+                .fix
+                .expect("fix-1 fires on the keywords");
+        assert!(run_lines(&fix).is_empty(), "{:?}", fix.commands);
+        assert!(fix.summary.starts_with("No reinstall"), "{}", fix.summary);
+        assert!(
+            fix.notes.contains(&GENERAL_RECIPE_NOTE.to_owned()),
+            "{:?}",
+            fix.notes
+        );
+        assert!(
+            fix.commands.iter().all(|c| !c.contains("fix-9-igpu-dgpu")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn an_isa_error_beside_a_set_aside_igpu_ranks_fix_9_not_fix_1() {
+        // The build covers the discrete GPU and lacks only the integrated one
+        // fix-9 advises hiding, so an ISA error is that GPU's, and hiding it is
+        // the remedy.
+        let e = igpu_dgpu_host_with_torch(upstream_like_arch_list());
+        for paste in [
+            "hipErrorNoBinaryForGpu HSA_STATUS_ERROR_INVALID_ISA",
+            "HSA_STATUS_ERROR_INVALID_ISA TensileLibrary_lazy_gfx1103.dat: No such file",
+            // rocBLAS follows its failure with the files it has, which name the
+            // discrete GPU's target.
+            "rocBLAS error: Cannot read /opt/rocm/lib/rocblas/library/TensileLibrary.dat: \
+             Illegal seek for GPU arch : gfx1103\n\
+             List of available TensileLibrary Files :\n\
+             \"/opt/rocm/lib/rocblas/library/TensileLibrary_lazy_gfx1100.dat\"",
+        ] {
+            assert_eq!(check_1_arch_not_in_wheel(&e, paste).score, 0, "{paste:?}");
+            let report = diagnose(&e, paste);
+            assert_eq!(
+                report.matched.first().map(|d| d.id.as_str()),
+                Some("fix-9-igpu-dgpu"),
+                "{paste:?}: {:?}",
+                report.matched
+            );
+            assert!(
+                report.matched.iter().all(|d| d.id != "fix-1-arch"),
+                "{paste:?}: {:?}",
+                report.matched
+            );
+            assert!(
+                report.matched[0].symptom_matched,
+                "{paste:?}: {:?}",
+                report.matched[0]
+            );
+        }
+        // With nothing pasted fix-9 scores as it always has.
+        assert_eq!(check_9_igpu_dgpu_collision(&e, "").score, 65);
+    }
+
+    #[test]
+    fn arch_fix_for_llama_cpp_rebuilds_it_for_the_gpu_and_installs_no_torch() {
+        let mut e = linux_base();
+        e.framework = "llama-cpp".to_owned();
+        e.gpus = vec![Gpu {
+            gfx_target: "gfx1151".to_owned(),
+            is_amd: true,
+            ..Gpu::default()
+        }];
+        let fix =
+            check_1_arch_not_in_wheel(&e, "hipErrorNoBinaryForGpu HSA_STATUS_ERROR_INVALID_ISA")
+                .fix
+                .expect("fix-1 fires on the keywords");
+        assert!(run_lines(&fix).is_empty(), "{:?}", fix.commands);
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.ends_with("\"-DAMDGPU_TARGETS=gfx1151\"")),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.summary.starts_with("Rebuild llama.cpp"),
+            "{}",
+            fix.summary
+        );
+        // `rocm fix fix-1-arch` prints a PyTorch reinstall, which this is not.
+        assert!(
+            fix.notes.contains(&GENERAL_RECIPE_NOTE.to_owned()),
+            "{:?}",
+            fix.notes
+        );
+        assert_ne!(fix.verify, crate::fix::ARCH_SDK_VERIFY);
+        // The Auto probe falls through to llama.cpp when a managed runtime's
+        // torch does not import, leaving the runtime as the source.
+        e.framework_source = "managed-runtime".to_owned();
+        let fix =
+            check_1_arch_not_in_wheel(&e, "hipErrorNoBinaryForGpu HSA_STATUS_ERROR_INVALID_ISA")
+                .fix
+                .expect("fix-1 fires on the keywords");
+        assert_ne!(fix.verify, crate::fix::ARCH_SDK_VERIFY);
+    }
+
+    #[test]
+    fn the_llama_cpp_rebuild_line_names_each_buildable_target_once_and_quoted() {
+        // Unquoted, sh and PowerShell end the command at the `;`.
+        let mut e = linux_base();
+        e.framework = "llama-cpp".to_owned();
+        e.gpus = ["gfx1100", "gfx90c", "gfx1101", "gfx1100"]
+            .map(|gfx| Gpu {
+                gfx_target: gfx.to_owned(),
+                is_amd: true,
+                ..Gpu::default()
+            })
+            .to_vec();
+        let fix = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA")
+            .fix
+            .expect("fix-1 fires on the keyword");
+        assert!(
+            fix.commands.iter().any(
+                |c| c == "# cmake -B build -DGGML_HIP=ON \"-DAMDGPU_TARGETS=gfx1100;gfx1101\""
+            ),
+            "{:?}",
+            fix.commands
+        );
+        assert!(
+            fix.commands
+                .iter()
+                .any(|c| c.starts_with("# gfx90c: rocm-cli installs no ROCm build")),
+            "{:?}",
+            fix.commands
+        );
+    }
+
+    #[test]
+    fn the_sdk_route_matches_the_catalog_copy_of_fix_1() {
+        // `rocm diagnose` prints `apply with: rocm fix fix-1-arch`, which shows
+        // the catalog's copy: it names the same install, with a placeholder
+        // for the target, and the same note on what that install changes.
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_source = "managed-runtime".to_owned();
+        e.gpus = vec![Gpu {
+            gfx_target: "gfx1151".to_owned(),
+            is_amd: true,
+            ..Gpu::default()
+        }];
+        let fix = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA")
+            .fix
+            .expect("fix-1 fires");
+        let catalog = crate::fix::recipe_commands("fix-1-arch").expect("fix-1 is in the catalog");
+        let catalog_installs: Vec<String> = catalog
+            .iter()
+            .filter_map(|c| {
+                c.trim_start_matches(['#', ' '])
+                    .strip_prefix("rocm install sdk ")
+            })
+            .map(|rest| {
+                format!(
+                    "rocm install sdk {}",
+                    rest.replace("<gfx_target>", "gfx1151")
+                )
+            })
+            .collect();
+        assert_eq!(catalog_installs, run_lines(&fix));
+        let (_, catalog_notes, _) = crate::fix::recipe_verify_notes_and_run_commands("fix-1-arch")
+            .expect("fix-1 is in the catalog");
+        assert!(catalog_notes.contains(&crate::fix::ARCH_SDK_INSTALL_NOTE));
+        // The llama.cpp configure line too, as diagnose prints it with no target
+        // known.
+        let unknown = check_1_arch_not_in_wheel(&linux_base(), "HSA_STATUS_ERROR_INVALID_ISA")
+            .fix
+            .expect("fix-1 fires on the keyword");
+        let cmake = unknown
+            .commands
+            .iter()
+            .find(|c| c.contains("cmake -B build"))
+            .expect("a configure line");
+        assert!(catalog.contains(&cmake.as_str()), "{cmake}");
+        assert!(
+            fix.notes
+                .contains(&crate::fix::ARCH_SDK_INSTALL_NOTE.to_owned())
+        );
     }
 }
