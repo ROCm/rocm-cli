@@ -811,12 +811,11 @@ mod tests {
                 is_wsl: false,
                 gfx_target: Some("gfx942".into()),
                 has_amd_gpu: true,
-                // A job reaching all eight of an MI300X host's GPUs. This is
-                // not the (retired) self-hosted MI300X lane, whose job had seen one KFD GPU
-                // node (docs/ci-hardware-testing.md, "GPU visibility on the
-                // hardware pool"), so a test resolving `ExpectPass` for a
-                // `@requires-multi-gpu` scenario here does not mean that lane
-                // runs it.
+                // A job reaching all eight of an MI300X host's GPUs. A real
+                // lane's job can reach fewer (the `w7900` arm below records a
+                // count that differs between runs), so a test resolving
+                // `ExpectPass` for a `@requires-multi-gpu` scenario here does
+                // not mean any lane runs it.
                 amd_gpu_count: Some(8),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "vllm".into(),
