@@ -2326,9 +2326,12 @@ no `device` line rather than holding up the rest of the list. That cap is not
 universal: an external plugin engine is run as a child process and waited on
 without a deadline, so one that never exits can hold the listing indefinitely.
 Only the engines shipped here are bounded. The same applies to asking about servers in
-`rocm chat`, which prints the same list. `list --json` asks no server anything:
-it emits the stored service records, which have no `device` field, so it
-returns immediately.
+`rocm chat`, which prints the same list. `list --json` does not ask each server
+which backend and GPU it is on: it emits the stored service records, which have
+no `device` field. It still refreshes each record's status first, so for a ready
+or running service it can query the server's model list and, when no inference
+check has been recorded for that service yet, send one small inference request
+(capped at 8 seconds). It is not instant on a host with servers running.
 
 `restart` starts a server again only once its stop has confirmed that every
 recorded process is gone; if the stop cannot confirm that, it says so, starts
