@@ -10,6 +10,8 @@ SPDX-License-Identifier: MIT
 supported scope, so treat it as unfinished and do not depend on its behavior
 yet.
 
+<!-- The sentence and synopsis block below are a deliberate copy of the README
+     "ComfyUI (preview)" section; edit it and the README together. -->
 Install and manage ComfyUI for image generation (alias: `rocm comfy`):
 
 ```
