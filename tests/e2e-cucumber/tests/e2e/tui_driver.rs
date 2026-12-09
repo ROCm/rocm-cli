@@ -312,8 +312,10 @@ impl TuiSession {
         // Inherit the parent environment first, then overlay the isolation and
         // deterministic-terminal vars — mirroring how the piped `run_rocm` path
         // (`std::process::Command`, which inherits by default) resolves PATH and
-        // shared libraries. One deliberate difference: this path drops the
-        // caller's `RUST_LOG`, which piped runs still inherit.
+        // shared libraries. Deliberate differences: this path drops the
+        // caller's Rust log and backtrace variables and the provider
+        // credentials (each removal below says why), which piped runs still
+        // inherit.
         for (key, value) in std::env::vars_os() {
             cmd.env(key, value);
         }
@@ -323,6 +325,19 @@ impl TuiSession {
         // Removed before the overlays below, so a scenario that sets its own
         // filter still can.
         cmd.env_remove("RUST_LOG");
+        // The `actions-rust-lang/setup-rust-toolchain` step of the `e2e` job in
+        // `.github/workflows/ci.yml` exports `RUST_BACKTRACE=short`. With
+        // either variable set to anything but `0` (`RUST_LIB_BACKTRACE` wins
+        // when both are), `rocm`'s `render_error_for_terminal`
+        // (`apps/rocm/src/main.rs`) prints the error's backtrace after it, from
+        // `BACKTRACE_SECTION_START` (`crates/rocm-core/src/recovery_hint.rs`)
+        // on. On the `ROWS`-row screen that block can scroll the error line
+        // above it out of view of a step that reads the visible screen, which
+        // is what a user sees, and a user's shell sets neither variable by
+        // default. Removed before the overlays below, so a scenario that wants
+        // a backtrace can still set one.
+        cmd.env_remove("RUST_BACKTRACE");
+        cmd.env_remove("RUST_LIB_BACKTRACE");
         for (key, value) in world.isolate_env().into_iter().chain(world.pty_env()) {
             cmd.env(key, value);
         }
