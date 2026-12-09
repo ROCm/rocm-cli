@@ -1055,6 +1055,26 @@ async fn preview_ok(world: &mut E2eWorld, args: &[&str]) {
     );
 }
 
+/// A preview of the canonical (earlier) layout takes its exact GPU target from
+/// the host, not from `--family`, so on a host with no matching GPU it prints its
+/// whole plan and then fails with `dry_run_refusal:`, the refusal a real install
+/// makes (scenario runtime-34 asserts that on its own). The scenarios that use
+/// this helper are about what the plan resolved, so that refusal is the only
+/// failure they let through; any other failure still fails them.
+async fn preview_plan(world: &mut E2eWorld, args: &[&str]) {
+    let rc = preview(world, args).await;
+    assert!(
+        rc == 0 || stdout(world).contains("\n  dry_run_refusal:"),
+        "{}",
+        cli_failure_report(
+            args,
+            rc,
+            world.cli_output.as_deref().unwrap_or_default(),
+            world.cli_stderr.as_deref().unwrap_or_default(),
+        )
+    );
+}
+
 #[when("the user previews a wheel SDK install for arch gfx1200 with no version pin")]
 async fn preview_unpinned_wheel_install(world: &mut E2eWorld) {
     preview_ok(
@@ -1082,7 +1102,7 @@ async fn preview_unpinned_wheel_install(world: &mut E2eWorld) {
     "the user previews a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release"
 )]
 async fn preview_earlier_release_wheel_install(world: &mut E2eWorld) {
-    preview_ok(
+    preview_plan(
         world,
         &[
             "install",
@@ -1317,7 +1337,7 @@ async fn try_preview_unpinned_wheel_install_with_group_family(world: &mut E2eWor
 )]
 async fn preview_earlier_release_wheel_install_with_group_family(world: &mut E2eWorld) {
     arm_pip_fixture_env(world);
-    preview_ok(
+    preview_plan(
         world,
         &[
             "install",
@@ -1334,6 +1354,55 @@ async fn preview_earlier_release_wheel_install_with_group_family(world: &mut E2e
         ],
     )
     .await;
+}
+
+#[when(
+    "the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release"
+)]
+async fn try_preview_earlier_release_wheel_install_with_group_family(world: &mut E2eWorld) {
+    arm_pip_fixture_env(world);
+    preview(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            "release",
+            "--format",
+            "wheel",
+            "--family",
+            GROUP_FAMILY,
+            "--version",
+            CURRENT_ROCM_VERSION,
+            "--dry-run",
+        ],
+    )
+    .await;
+}
+
+#[then(
+    "the preview says a real install would fail for want of a GPU target, and still shows the plan"
+)]
+async fn preview_reports_the_refusal_with_its_plan(world: &mut E2eWorld) {
+    let out = stdout(world);
+    // The plan is whole: it got as far as the command line and the specs.
+    assert!(out.contains("\n  mode: dry-run"), "no plan in:\n{out}");
+    // Whatever the reason: a host with no GPU has no target, and a WSL host whose
+    // passthrough is not ready reports one of another family. Both are refused,
+    // and the plan's own line and the error must give the same one.
+    let reason = out
+        .lines()
+        .find_map(|line| line.strip_prefix("  dry_run_refusal: a real install would fail: "))
+        .unwrap_or_else(|| panic!("the plan does not say a real install would fail:\n{out}"));
+    let err = world.cli_stderr.as_deref().unwrap_or_default();
+    assert!(
+        err.contains("dry-run: a real install would fail") && err.contains(reason),
+        "the error does not give the plan's reason `{reason}`:\n{err}"
+    );
+    assert!(
+        !err.contains("preview the plan with `--dry-run`"),
+        "the refusal still sends the user to --dry-run:\n{err}"
+    );
 }
 
 #[when("the user previews a wheel SDK install for family gfx120X-all pinned to ROCm 10.0.0")]
@@ -1458,7 +1527,7 @@ async fn failure_points_to_a_wheel_install(world: &mut E2eWorld) {
     // The command it points to must itself work: the same pin as a wheel
     // install resolves from the earlier stream.
     arm_pip_fixture_env(world);
-    let rc = preview(
+    preview_plan(
         world,
         &[
             "install",
@@ -1475,12 +1544,6 @@ async fn failure_points_to_a_wheel_install(world: &mut E2eWorld) {
         ],
     )
     .await;
-    assert_eq!(
-        rc,
-        0,
-        "the wheel install the refusal points to failed:\n{}",
-        stdout(world)
-    );
     assert_contains(
         world,
         &format!("selected_rocm_version: {CURRENT_ROCM_VERSION}"),
@@ -2654,17 +2717,11 @@ async fn failure_points_to_a_wheel_install_for_the_earlier_nightly(world: &mut E
         "the refusal did not name the first build date of the newer layout:\n{reported}"
     );
     arm_nightly_fixture_env(world);
-    let rc = preview(
+    preview_plan(
         world,
         &nightly_wheel_preview_args(&["--build-date", "2026-08-22"]),
     )
     .await;
-    assert_eq!(
-        rc,
-        0,
-        "the wheel install the refusal points to failed:\n{}",
-        stdout(world)
-    );
     assert_contains(
         world,
         &format!("selected_rocm_version: {EARLIER_NIGHTLY_ROCM_VERSION}"),
@@ -2697,7 +2754,7 @@ async fn preview_unpinned_nightly_wheel_install(world: &mut E2eWorld) {
     "the user previews a nightly wheel SDK install for arch gfx1200 pinned to the earlier stream's last build date"
 )]
 async fn preview_earlier_nightly_wheel_install(world: &mut E2eWorld) {
-    preview_ok(
+    preview_plan(
         world,
         &nightly_wheel_preview_args(&["--build-date", "2026-08-22"]),
     )

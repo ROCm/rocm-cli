@@ -479,7 +479,7 @@ jobs:
 
       - name: Install cargo-nextest
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: nextest
 
@@ -1235,7 +1235,7 @@ jobs:
       # commit whose checksum map already has an entry for the prek version below
       # — an earlier commit lacking that entry would make the action skip the
       # check instead of failing closed.
-      - uses: j178/prek-action@7b101f8338a08d2bd6fdb3625e4e7692428763a3 # v3.1.1
+      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           prek-version: 0.4.5
           extra-args: --all-files --no-group local-tools
@@ -1532,7 +1532,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-llvm-cov
 
@@ -1643,8 +1643,8 @@ jobs:
       # third skills/<name>/ folder added later would pass this job green
       # while never being graded -- the same silent-non-grading failure this
       # job exists to catch, just one level deeper. Fail loudly instead: any
-      # directory under skills/ that isn't graded above or excluded by design
-      # (rocm-cli-assistant -- see AGENTS.md #7) forces a deliberate edit here.
+      # directory under skills/ that isn't graded or excluded by design
+      # (rocm-cli-assistant -- see the job comment above) forces a deliberate edit here.
       - name: Guard against an ungraded skills/ directory
         run: |
           set -euo pipefail
@@ -1668,18 +1668,24 @@ jobs:
             esac
           done
 
-      # The action is only a launcher: it sets up Python and uv, resolves which
-      # build of the harness to run, and execs it. It imports nothing from
-      # skillgauge, so pinning it to a release SHA cannot break on a payload
-      # version it predates. What the pin does NOT cover: the composite's own
-      # steps (setup-python, setup-uv, setup-node) are on their own moving
-      # tags, and the harness itself is resolved at runtime via
-      # `uvx --from git+.../skillgauge@<ref>` with no lockfile. Unlike this
-      # repo's usual SHA pin (AGENTS.md #6), this one does not reach the code
-      # that actually runs. install-claude stays off; structural needs no
-      # agent.
+      # The action is a launcher: it installs the harness and runs it. Nothing
+      # in this step names a harness version, so the launcher installs the
+      # harness at the action's own ref, and the SHA below pins the harness as
+      # well as the launcher (`SKILLSCOPE_DEFAULT` in the action's action.yml
+      # is the action's own ref, which resolve() in its
+      # bootstrap/resolve_version.py takes last). The pin does not reach the
+      # composite action's own steps (setup-python, setup-uv) or the
+      # harness's dependencies, which resolve with no lockfile.
+      # install-claude stays off; structural needs no agent.
+      #
+      # To reproduce this check locally, run the `uvx` command line the action
+      # prints in this step's log, from the repository root, with `--skills-dir`
+      # added and set to the `skills:` input below: that input reaches the
+      # harness as an environment variable, which the printed line does not
+      # show. Add `--external` to check outbound URLs too; CI leaves it off
+      # because a rate-limited host is not a broken link.
       - name: Check skill structure, dataset, and references
-        uses: amd/skillgauge@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
+        uses: amd/skillgauge@c526ceac7b9490718b7eb2a4c35c7d236ac4611d # v0.2.0
         with:
           command: structural
           skills: skills/rocm-doctor

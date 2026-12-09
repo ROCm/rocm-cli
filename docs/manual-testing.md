@@ -213,8 +213,9 @@ Expected result:
   `--approve-replacing-active-default` as the flag to add.
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
-- `rocm install sdk ... --dry-run` never prompts or refuses, whatever the
-  active default is: the preview stops before the gate.
+- `rocm install sdk ... --dry-run` never prompts, whatever the active default
+  is: the preview stops before the consent gate. It does refuse what the install
+  would refuse before that gate: see the no-GPU line below.
 - Which source a preview reads follows the request, and the plan's
   `canonical_source:`, `index_url:` and `source_layout_generation:` lines say so.
   With no pin, `--channel release --family gfx1200` reads
@@ -294,8 +295,11 @@ Expected result:
   hardware-verified build for the ROCm line (the vLLM ROCm 10.x row's exact
   torchaudio pin, when that row has one) or the newest published one, which it
   marks as not hardware-verified (a real install also logs that as a `Note:`).
-  On a host with no detectable AMD GPU the preview reports `device_target: undetermined` and a real install refuses
-  rather than pulling every published device payload.
+  On a host with no detectable AMD GPU the preview prints its plan with
+  `device_target: undetermined`, adds a `dry_run_refusal: a real install would
+  fail: ...` line, and exits non-zero, because the real install refuses there
+  rather than pulling every published device payload. Scenario `runtime-34`
+  covers it; neither refusal tells you to use `--dry-run`.
 - rocm-cli chooses the newest exact ROCm build suffix common to the SDK package
   and the PyTorch stack for the current Python/platform wheel tags, then pins
   all four packages in one pip transaction.
@@ -497,6 +501,36 @@ A negative device index depends on how it is written. The parser accepts
 `3`, which the `not_applicable` description covers. With a space,
 `--device-index -1` is read as an unknown option and exits `2` like any other
 usage error, which the `unknown_id` description covers.
+
+## 2d. Integrated or discrete
+
+On a machine with an AMD integrated GPU, check what `rocm examine --json`
+reports for it under `gpus`:
+
+```bash
+rocm examine --framework skip --json
+```
+
+Expected result:
+
+- Each AMD GPU carries a `gfx_target`, and an integrated one carries
+  `is_apu: true`. On a Ryzen 7000 desktop without a `G` suffix (Raphael) the
+  iGPU is `gfx1036`; on a Ryzen 8000G desktop or a Ryzen 7040 or 8040 laptop
+  (Phoenix, Hawk Point) `gfx1103`; on a Ryzen 6000 laptop `gfx1035`; on a
+  Krackan Point laptop (Radeon 860M or 840M) `gfx1152`, never `gfx1150`; on a
+  Ryzen 4000 or 5000 machine `gfx90c`; on a Ryzen 2000 or 3000 laptop (Raven
+  Ridge or Picasso) `gfx902` or `gfx909`,
+  which today only the kernel reports, so an `is_apu: false` there means the
+  topology's target did not reach the verdict. With `amdgpu` not loaded such a
+  laptop still reports an empty `gfx_target` and `is_apu: false`: no lookup
+  table names Raven or Picasso, which is a known gap rather than a regression.
+- A discrete card beside it carries `is_apu: false`, and `has_apu` and
+  `has_discrete_amd` are both `true`. An iGPU reported with `is_apu: false`, or
+  an iGPU-only machine with `has_discrete_amd: true`, is a regression unless
+  the GPU's `gfx_target` is empty (an unidentified row is reported as discrete
+  on purpose).
+- On a machine whose only GPU is the iGPU, `rocm serve` does not warn about low
+  VRAM.
 
 ## 3. Lemonade GPU Verification
 
@@ -3182,7 +3216,7 @@ ROCM_CLI_CACHE_DIR=$SANDBOX/rocm-cache/ \
 Expected result: exit 0, `removed cache <sandbox>/rocm-cache`, the link is
 gone, and `real-cache/keep` is still there.
 
-## 22. vLLM SDK 10.1 Retained Stack
+## 22. vLLM SDK 10.1 Retained Stack and 10.2 Discovery
 
 On a Linux or WSL host with a supported AMD GPU and an installed ROCm 10.1
 wheel runtime, record that runtime's exact `torch`, `torchvision`, and
@@ -3203,6 +3237,14 @@ runtime and confirm GPU inference succeeds. The offline checks are the
 scenarios in
 [vllm_companion.feature](../tests/e2e-cucumber/features/vllm_companion.feature);
 they do not replace this live GPU acceptance check.
+
+Where a ROCm 10.2 wheel runtime is also installed, and the highest `0.32` vLLM
+build on the 10.2 row's `vllm_index_url` (in
+[discover_builds.rs](../engines/vllm/src/discover_builds.rs)) is a `.rocm103`
+one, run the same reinstall with that runtime's key. Check that the install
+output notes the skipped `.rocm103` builds, and that
+`<runtime>/bin/python -c "import importlib.metadata as m; print(m.version('vllm'))"`
+prints a version that does not end in `.rocm103`.
 
 ## 23. One-Shot Local Chat With No Built-In Assistant Running
 

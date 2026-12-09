@@ -132,10 +132,10 @@ red X on every pull request that touches those paths. The self-test, the build
 and a check that cannot run at all still fail the job: the build tables no
 longer parse, or a `rocm install sdk --dry-run` times out, fails or prints no
 usable version. It resolves the live indexes, so it can warn on a pull request
-that changed nothing, when an index moves to an SDK vLLM has no wheels for;
+that changed nothing, when an index moves to an SDK vLLM has no install route for;
 required, that would block unrelated merges. Read a warning
-as "the default SDK has no vLLM build yet": add the discovery row once the
-wheels are published, or wait for them. Locally, with a built `rocm`:
+as "the default SDK has no vLLM install route yet": add the discovery row once
+wheels for it are published and verified, or wait for them. Locally, with a built `rocm`:
 `python scripts/vllm_route_check.py --rocm target/release/rocm`.
 
 ## Nightly stream canary
@@ -871,8 +871,7 @@ Two failures of the pre-warm's installs are not the lane's failure:
   records the reason in `e2e-engine-not-applicable.txt` in the runtimes directory,
   and the suite reports the `@requires-gpu` scenarios that serve with vLLM (serve, bench and chat scenarios, and any that pin the engine) as not applicable
   instead of running each into the refusal; the chat scenarios without `@requires-gpu` (chat-06, chat-07) run against the mock server, and an expected-failure row keyed on the engine (chat-06's) is ignored for them. A pinned nightly, the release channel
-  and every other engine's failure stay fatal. This is temporary: once vLLM wheels
-  for the 10.3 SDK exist and the discover table in
+  and every other engine's failure stay fatal. This is temporary: once the discover table in
   [`discover_builds.rs`](../engines/vllm/src/discover_builds.rs) has a 10.3 row,
   remove the marker file, `HostCapability::engine_not_applicable` and its two
   clauses in the harness: the not-applicable skip in `resolve` and the
