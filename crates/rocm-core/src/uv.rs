@@ -85,9 +85,9 @@ pub const UV_PYTHON_INSTALL_DIR_ENV: &str = "UV_PYTHON_INSTALL_DIR";
 /// version-alias symlink (e.g. `cpython-3.14 -> cpython-3.14.10-...`), so a
 /// root reached through a link leaves that symlink naming the route taken to
 /// get there rather than the place the interpreter actually lives. Once the
-/// link goes — a scenario's `TempDir` dropping, in the E2E harness — every
-/// venv created with this interpreter as its base is left with a `bin/python`
-/// that resolves nowhere. See ROCMAI-1591.
+/// link goes — a data directory moved onto another volume and linked back, or a
+/// `$TMPDIR` that is itself a link — every venv created with this interpreter as
+/// its base is left with a `bin/python` that resolves nowhere. See ROCMAI-1591.
 fn managed_python_dir(root: &Path) -> PathBuf {
     let dir = crate::runtime::normalize_runtime_path_for_host(root).join("python");
     crate::runtime::resolve_path_through_symlinks(&dir)
@@ -813,6 +813,13 @@ fn uv_binary_is_usable(path: &Path) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Record where the managed `uv` was installed, under `<data dir>/tools/registry`.
+///
+/// Deliberately NOT resolved through symlinks the way [`managed_python_dir`] is,
+/// even though this is a path being persisted. Nothing in the repository reads
+/// `uv.json` back (grep `uv.json`: this write is the only reference), so a route
+/// baked in here names nothing and misleads nobody. Resolve it if that changes —
+/// the hazard is the same one ROCMAI-1591 fixed for the interpreter folder.
 fn write_uv_manifest(paths: &AppPaths, manifest: &ManagedUvManifest) {
     let registry = managed_tools_dir(&paths.data_dir).join("registry");
     if std::fs::create_dir_all(&registry).is_err() {
@@ -1128,14 +1135,14 @@ All installed packages are compatible
     #[test]
     #[cfg(unix)]
     fn command_env_hands_uv_the_real_folder_a_linked_python_dir_points_at() {
-        // The E2E harness points a scenario's `data/python` at a shared, pre-warmed
-        // tree this way (`use_shared_runtimes`), exactly as it already does for
-        // `data/runtimes`. `uv python install` bakes the folder it is given into its
-        // own version-alias symlink, so handing it the link spells the interpreter's
-        // home as a route rather than a place: the venvs built from it keep a
-        // `bin/python` that resolves nowhere the moment the scenario's `TempDir`
-        // goes. Same failure, and so the same fix, as
-        // `install_root_resolves_a_symlinked_runtimes_folder` in
+        // A data dir reached through a link is an ordinary end-user shape — a home
+        // directory moved onto another volume and linked back, or a `$TMPDIR` that
+        // is itself a link. `uv python install` bakes the folder it is given into
+        // its own version-alias symlink (`cpython-3.14 -> cpython-3.14.10-…`), so
+        // handing it the link spells the interpreter's home as a route rather than
+        // a place: every venv built from that interpreter keeps a `bin/python`
+        // resolving nowhere the moment the link goes. Same failure, and so the same
+        // fix, as `install_root_resolves_a_symlinked_runtimes_folder` in
         // `apps/rocm/src/therock.rs` (ROCMAI-1591, rocm-cli#315).
         let root = python_scratch_dir("linked");
         let data = root.join("data");

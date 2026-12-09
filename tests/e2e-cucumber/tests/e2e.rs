@@ -680,18 +680,19 @@ impl E2eWorld {
     /// directory link to the shared dir, so an `install sdk` here populates the
     /// shared tree once and later scenarios find the runtime already present.
     ///
-    /// `data/python` — the managed, portable Python interpreter `install sdk`
-    /// downloads before it can run `uv` at all — is linked to the shared tree's
-    /// own `python` folder the same way, and for the same reason. `uv venv
-    /// --python <launcher>` makes a venv's `bin/python` a symlink to that
-    /// launcher, not a copy, so a venv `install sdk` writes into the shared
-    /// `runtimes` folder still depends on wherever this scenario's `data/python`
-    /// was. Left isolated, every scenario downloaded its own private copy, and
-    /// the shared venv's `bin/python` kept pointing at whichever scenario's copy
-    /// happened to install it — which vanished with that scenario's `TempDir`,
-    /// leaving the shared runtime registered but unusable
-    /// (`runtime Python executable is missing`) for every scenario after it. See
-    /// ROCMAI-1591.
+    /// `data/python` — the managed, portable interpreter `install sdk` downloads
+    /// before it can run `uv` at all — is NOT linked here, deliberately. The venv
+    /// `install sdk` writes into the shared `runtimes` folder keeps a `bin/python`
+    /// that is a link to that interpreter, so an isolated `data/python` leaves the
+    /// shared runtime unusable (`runtime Python executable is missing`) for every
+    /// scenario after the one that installed it — but the fix for that is
+    /// [`e2e_cucumber::shared_runtime::python_install_dir_env`], which hands `uv`
+    /// the pre-warm's own folder through `UV_PYTHON_INSTALL_DIR` in
+    /// [`E2eWorld::isolate_env`] (rocm-cli#1260). Linking `data/python` as well
+    /// would be a second, redundant route to the same folder, and the link is made
+    /// before anything has created the shared tree's `python` folder — a dangling
+    /// link `uv` then fails to `mkdir` over (`os error 183` on the Windows lane).
+    /// See ROCMAI-1591.
     ///
     /// No-op when `E2E_SHARED_RUNTIMES_DIR` is unset (local runs stay fully
     /// isolated) or when a link can't be created (falls back to an isolated
@@ -712,19 +713,6 @@ impl E2eWorld {
         let _ = std::fs::remove_dir_all(&link);
         if Self::link_directory(&shared, &link).is_err() {
             let _ = std::fs::create_dir_all(&link);
-        }
-
-        // A sibling of the shared runtimes dir, not a folder inside it: both
-        // `xtask e2e-prewarm` and every scenario that reaches this line point
-        // `ROCM_CLI_DATA_DIR` at a `data` folder of their own, and `runtimes` and
-        // `python` are two folders under that same root — never one inside the
-        // other.
-        if let Some(shared_data) = shared.parent() {
-            let python_link = data.join("python");
-            let _ = std::fs::remove_dir_all(&python_link);
-            if Self::link_directory(&shared_data.join("python"), &python_link).is_err() {
-                let _ = std::fs::create_dir_all(&python_link);
-            }
         }
     }
 
