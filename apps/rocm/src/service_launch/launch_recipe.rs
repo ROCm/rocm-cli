@@ -151,6 +151,12 @@ impl LaunchRecipes {
                 device_policy,
             )
         };
+        // The defaulted recipe is retried only after a `RecipeMismatch`. That is
+        // correct because `managed_service_reuse_refusal` checks the recipe first
+        // and the other two refusals (`MissingApiKey`, `DevicePolicyTooWeak`)
+        // read the record, `require_api_key` and the policy, never the recipe's
+        // content, so the other recipe could not change them. A refusal that
+        // starts to depend on the recipe has to be retried here as well.
         match refusal(&self.plain) {
             None => Ok(&self.plain),
             Some(ManagedReuseRefusal::RecipeMismatch) => match &self.defaulted {

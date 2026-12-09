@@ -2157,9 +2157,12 @@ rocm serve <small model> --engine vllm
 Expected result:
 
 - The serve prints a `note:` saying vLLM was given a smaller memory reservation,
-  and the engine recipe the launch uses carries `--gpu-memory-utilization 0.3`
-  (pipe the serve through `cat` for the plain form, whose
-  `engine_recipe_required_flags:` line lists it).
+  and the service record the launch wrote, `<data>/services/<service-id>.json`,
+  carries `--gpu-memory-utilization 0.3` among the `required_flags` of its
+  `engine_recipe_json`. Do not look for it on the plain form's
+  `engine_recipe_required_flags:` line: that line prints the recipe as requested,
+  before the launch decides the default under the launch lock, so it does not
+  show the 0.3.
 - With that server still running, run the same plain `rocm serve <small model>
   --engine vllm` again: it reuses that server, because the server was started with
   exactly the recipe this request produces (the default included), and the output

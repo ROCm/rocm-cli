@@ -453,14 +453,17 @@ pub(crate) fn command_failure_detail_or_else(
 /// The `--gpu-memory-utilization` workaround for a shared/busy GPU, for a launch
 /// that ran with vLLM's own default reservation.
 ///
-/// Shared by the `rocm` CLI (pre-launch low-VRAM note and post-failure summary),
-/// the vLLM engine adapter (post-failure OOM hint) and the `fix-16-vllm-oom`
-/// diagnosis summary, so those surfaces never drift into different wording for
-/// the same fix. It is the [`VllmMemoryReservation::VllmDefault`] case of
-/// [`VllmMemoryReservation::oom_hint`], which every surface that knows what the
-/// launch was given asks instead; a surface that cannot know (`rocm diagnose`
-/// reads a pasted error) appends [`VLLM_SHARED_MEMORY_DEFAULT_CAVEAT`] through
-/// [`vllm_oom_hint_without_launch_context`]. The
+/// Shared so these surfaces never drift into different wording for the same fix:
+/// the `rocm` CLI's pre-launch low-VRAM note, which prints it as it is; the vLLM
+/// engine adapter and the CLI's post-failure summary, which know what the launch
+/// was given and ask [`VllmMemoryReservation::oom_hint`] (this text is its
+/// [`VllmMemoryReservation::VllmDefault`] case); and the `fix-16-vllm-oom`
+/// diagnosis summary, which cannot know (`rocm diagnose` reads a pasted error)
+/// and appends [`VLLM_SHARED_MEMORY_DEFAULT_CAVEAT`] through
+/// [`vllm_oom_hint_without_launch_context`]. The pre-launch warning in
+/// `serve_cmd.rs` (and its copy in `collect_serve_notes`) runs before any launch
+/// exists, so it prints this flat hint; it is withheld on a single-GPU APU host
+/// (`vram_capacity_is_meaningful`), the host where the default applies. The
 /// `rocm fix fix-16-vllm-oom` catalog rationale is deliberately NOT this text —
 /// it frames the same fault for a different reader — but its worked value is
 /// pinned to this one (see below). vLLM reserves a fixed fraction of each

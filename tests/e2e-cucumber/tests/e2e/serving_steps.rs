@@ -2910,8 +2910,11 @@ async fn user_serves_live_model_requiring_a_key(world: &mut E2eWorld) {
 /// null against null: the bypass is granted, the run reaches
 /// `spawn_managed_engine_child`, and that caller's own recipe-mismatch refusal
 /// replaces the no-GPU one — which `the user is told no AMD GPU was detected`
-/// sees. Every other scenario plants a null recipe against a serve that
-/// requests none, so none of them can tell the two apart. `--env-id` satisfies
+/// sees. Every other scenario that plants its server with
+/// `plant_live_managed_serve` plants a null recipe against a serve that
+/// requests none, so none of them can tell the two apart (the one planted by
+/// `plant_live_managed_serve_with_the_default` carries a recipe, for the attach
+/// to a server that was started with the APU memory default). `--env-id` satisfies
 /// model resolution without installing a runtime, the same way serve-28 and
 /// serve-30 do; captured pipe output rather than a PTY, because the expected
 /// outcome is a refusal on stderr.

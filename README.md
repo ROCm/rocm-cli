@@ -2215,8 +2215,8 @@ model does not fit, and printing a
 busy-GPU-versus-model-too-large breakdown. That advice follows what the launch
 ran with. It is written for vLLM's own default reservation (about 90% of the
 GPU's memory); for a launch that carried a `--gpu-memory-utilization`, including
-the 0.3 `rocm serve` applies on a GPU that shares system memory, it names that
-fraction and points below it instead (the summary also says when `rocm serve` chose
+the 0.3 `rocm serve` applies on a GPU that shares system memory, the advice names
+that fraction and points below it instead (the summary also says when `rocm serve` chose
 it; the engine's own failure message cannot tell, so it only states the fraction). A failing line that cannot be placed
 in a shell-quoted argument intact (one containing an apostrophe, for instance)
 is replaced by a canonical vLLM OOM symptom, which reports the same cause.
