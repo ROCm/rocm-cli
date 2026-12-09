@@ -3549,7 +3549,7 @@ async fn chat_names_a_shortened_model(world: &mut E2eWorld) {
 /// depend on `rocm-dash-core`. Change them together. Squashed before matching: it wraps
 /// across transcript rows, possibly at a space (see [`squash`]).
 ///
-/// `chat_steps.rs` reads the same three for the one-shot CLI (chat-26). One
+/// `chat_steps.rs` reads the same three for the one-shot CLI (chat-36). One
 /// copy, deliberately: the whole point of the shared rewrite is that both front
 /// ends say the identical thing, so two scenarios asserting two copies of the
 /// sentence could pass while the front ends disagreed.

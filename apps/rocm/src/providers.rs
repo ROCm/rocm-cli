@@ -243,6 +243,33 @@ pub(crate) fn provider_stream_chat_with_callback(
 /// The `warn!` mirrors `chat_error_message` in the dashboard's
 /// `app/chat_runtime.rs`, so on both front ends the raw body still reaches
 /// `rocm-cli.log` even though the user no longer sees it.
+///
+/// **The tradeoff the two call sites point at: this matches on
+/// `error.to_string()`, which is anyhow's OUTERMOST message only, not the
+/// error chain.** It is deliberate — the dashboard's `chat_error_message`
+/// receives a plain `&str` too, so one string rule serves both front ends and
+/// `context_overflow_message` stays a leaf function with no `anyhow` in its
+/// signature. The cost is that a `.context(...)` added between the provider
+/// adapter and either `map_err(explain_chat_error)` above replaces the
+/// `Display` this reads, the rewrite silently stops firing, and nothing in
+/// this module notices: every test here constructs the adapter's own message
+/// and so is blind to a wrap added above it.
+///
+/// How well each call site is guarded against that differs, and it is worth
+/// knowing which is which:
+///
+/// - `provider_chat` is guarded end to end. chat-36 runs the real `rocm chat
+///   --prompt` against `MockServer::start_refusing_as_context_overflow` and
+///   asserts the plain-language sentence, so a `.context(...)` added there
+///   turns it red. Verified by making that exact edit (ROCMAI-1407).
+/// - `provider_stream_chat_with_callback` is **not**. Its only production
+///   caller is `rocm serve`'s post-launch smoke test in `serve_summary.rs`,
+///   and no scenario drives that path to a context overflow. A wrap added at
+///   that call site would reach CI silently.
+///
+/// chat-24 is no help to either: it drives the dashboard, which reaches
+/// `context_overflow_message` through `chat_runtime.rs`'s own
+/// `chat_error_message` and never passes through here.
 fn explain_chat_error(error: anyhow::Error) -> anyhow::Error {
     match rocm_dash_core::chat_error::context_overflow_message(&error.to_string()) {
         Some(message) => {
