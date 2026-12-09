@@ -501,7 +501,7 @@ fn subcommand_refusal(parent: &str) -> String {
             parent
                 .get_subcommands()
                 .filter(|subcommand| !subcommand.is_hide_set())
-                .map(|subcommand| subcommand.get_name())
+                .map(clap::Command::get_name)
                 .collect::<Vec<_>>()
                 .join(", ")
         })
