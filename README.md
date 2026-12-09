@@ -783,6 +783,15 @@ closing line names the first cause listed.
   violation in `MSVCP140.dll` on an older one. `rocm examine --json` shows the
   version it read as `msvc_redist_version`. `rocm fix` only prints the update
   plan, including a `winget install` line; it never runs the install.
+- Where the text report prints a path or version read from the host (a
+  finding's evidence, a fix's lines, the `--python` header) or names one in
+  the `--python` refusal or the activated-environment note, each non-ASCII
+  character is written as an escape such as `\u{e9}`, so a Windows console
+  on the OEM code page shows no mojibake. A fix command that would need one
+  is printed commented out, since the escaped name would not paste back; the
+  same `rocm diagnose` command with `--json` holds it exactly once the JSON
+  is decoded. A verify line that would need one says it is not runnable as
+  printed.
 - `--top` caps how many matches are shown in the human-readable output
   (default 5). `--json` always emits the full, untruncated report.
 - `--python PATH` points the PyTorch checks at a Python environment of your
@@ -791,7 +800,11 @@ closing line names the first cause listed.
   directly). Without it, the active managed runtime's interpreter is read, or
   else the `python` on `PATH`. An activated environment of your own
   (`VIRTUAL_ENV`) is never read as a project environment: a note on stderr
-  names the `--python` command for it. (With no managed runtime its
+  names the `--python` command for it. Where the path would not paste back
+  as written (outside plain ASCII, or on Windows holding `$`, a backtick, `%`
+  or `"`), the command names the variable instead: `"$VIRTUAL_ENV"`, or on
+  Windows one command with `$env:VIRTUAL_ENV` for PowerShell and one with
+  `"%VIRTUAL_ENV%"` for `cmd.exe`. (With no managed runtime its
   interpreter is still the `python` on `PATH`, which is read as such.) An
   environment the CLI manages, such as the
   one `rocm engines shell` activates, gets no note. The

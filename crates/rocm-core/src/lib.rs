@@ -130,7 +130,7 @@ pub use crypto::{
 pub use diagnose::{
     DiagnoseReport, Diagnosis, Fix, PythonEnvironment, Route, SymptomEngine, SymptomProvenance,
     VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM, VLLM_IMPORT_CANONICAL_SYMPTOM,
-    VLLM_OOM_CANONICAL_SYMPTOM, diagnose as run_diagnose,
+    VLLM_OOM_CANONICAL_SYMPTOM, ascii_for_display, diagnose as run_diagnose,
     diagnose_with_engine as run_diagnose_with_engine, hip_library_is_in_python_packages,
     render_report_json as render_diagnose_json, render_report_text as render_diagnose_text,
     vllm_extension_load_symptom_is_diagnosable, vllm_import_symptom_is_diagnosable,

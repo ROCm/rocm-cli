@@ -234,7 +234,7 @@ fn project_environment_interpreter(
         bail!(
             "--python: no Python interpreter at {}. Pass the interpreter itself, or an \
              environment folder that holds {} or {}.",
-            resolved.display(),
+            rocm_core::ascii_for_display(&resolved.to_string_lossy()),
             Path::new(rocm_core::runtime_python_bin_dir_name())
                 .join(rocm_core::runtime_python_executable_name())
                 .display(),
@@ -268,10 +268,37 @@ fn activated_environment_hint(
     }
     Some(format!(
         "Note: an environment is activated ({}). It is not read as a project \
-         environment; to check its torch as one, run `rocm diagnose --python {}`.",
-        env_root.display(),
-        quote_path_to_paste(&env_root.to_string_lossy(), cfg!(windows))
+         environment; to check its torch as one, run {}.",
+        rocm_core::ascii_for_display(&env_root.to_string_lossy()),
+        python_flag_command(&env_root, cfg!(windows))
     ))
+}
+
+/// The `rocm diagnose --python` command, in backticks, that reads `env_root`.
+///
+/// The path itself when it is printable ASCII and pastes back as itself.
+/// Otherwise the command names the `VIRTUAL_ENV` variable the path came from,
+/// as each shell spells it: a non-ASCII path would break the ASCII-only rule
+/// for what `rocm diagnose` prints (ROCMAI-543), and an escaped one would not
+/// paste back. On Windows that also covers `$`, a backtick, `%` and `"`, which
+/// PowerShell or `cmd.exe` expand or end inside the double quotes
+/// [`quote_path_to_paste`] adds; POSIX single quotes keep every character.
+fn python_flag_command(env_root: &Path, windows: bool) -> String {
+    let pastes_back =
+        |c: char| c.is_ascii() && !c.is_ascii_control() && !(windows && "$`%\"".contains(c));
+    let printable = env_root
+        .to_str()
+        .filter(|path| path.chars().all(pastes_back));
+    match printable {
+        Some(path) => format!(
+            "`rocm diagnose --python {}`",
+            quote_path_to_paste(path, windows)
+        ),
+        None if windows => "`rocm diagnose --python $env:VIRTUAL_ENV` in PowerShell, or \
+             `rocm diagnose --python \"%VIRTUAL_ENV%\"` in cmd.exe"
+            .to_owned(),
+        None => "`rocm diagnose --python \"$VIRTUAL_ENV\"`".to_owned(),
+    }
 }
 
 /// `path` as one word of a command line to paste.
@@ -1036,6 +1063,14 @@ mod tests {
                 "{error}"
             );
         }
+        // The refusal is printed, so a path under an accented folder is
+        // escaped in it (ROCMAI-543).
+        let accented = root.join("jos\u{e9}");
+        std::fs::create_dir_all(&accented).unwrap();
+        let error = project_environment_interpreter(Some(&accented))
+            .expect_err("no interpreter there")
+            .to_string();
+        assert!(error.is_ascii() && error.contains("jos\\u{e9}"), "{error}");
     }
 
     /// A relative path, a bare `python` included, is the file it names from
@@ -1092,11 +1127,11 @@ mod tests {
             &ManagedEnvironments::default(),
         )
         .expect("the user is told how to ask about the environment");
-        let command = format!(
-            "rocm diagnose --python {}",
-            quote_path_to_paste(&root.path().to_string_lossy(), cfg!(windows))
+        // The temp folder's own path decides which form the command takes.
+        assert!(
+            hint.contains(&python_flag_command(root.path(), cfg!(windows))),
+            "{hint}"
         );
-        assert!(hint.contains(&format!("`{command}`")), "{hint}");
         // The command the hint names reads that environment.
         let named = project_environment_interpreter(Some(root.path()))
             .unwrap()
@@ -1110,6 +1145,14 @@ mod tests {
         let parent = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv-spaced");
         let root = parent.join("my project").join(".venv");
         plant_env_interpreter(&root);
+        if !root
+            .to_str()
+            .is_some_and(|path| path.chars().all(|c| c.is_ascii_graphic() || c == ' '))
+        {
+            // A temp folder outside plain ASCII takes the variable form, which
+            // `a_non_ascii_environment_path_is_named_through_its_variable` covers.
+            return;
+        }
         let hint = activated_environment_hint(
             Some(root.clone().into_os_string()),
             &ManagedEnvironments::default(),
@@ -1128,6 +1171,86 @@ mod tests {
                 root.display().to_string(),
             ]),
             "{hint}"
+        );
+    }
+
+    /// What `rocm diagnose` prints stays ASCII (ROCMAI-543), so a path that is
+    /// not is escaped where the note shows it, and the command names the
+    /// variable it came from rather than a path no shell would read back.
+    #[test]
+    fn a_non_ascii_environment_path_is_named_through_its_variable() {
+        let parent = crate::test_support::TestRoot::new("rocm-cli-diagnose-venv-accented");
+        let root = parent.join("jos\u{e9}").join(".venv");
+        plant_env_interpreter(&root);
+        let hint = activated_environment_hint(
+            Some(root.clone().into_os_string()),
+            &ManagedEnvironments::default(),
+        )
+        .expect("a hint");
+        assert!(hint.is_ascii(), "{hint}");
+        assert!(hint.contains("jos\\u{e9}"), "{hint}");
+        let posix = python_flag_command(&root, false);
+        assert_eq!(posix, "`rocm diagnose --python \"$VIRTUAL_ENV\"`");
+        let windows = python_flag_command(&root, true);
+        assert!(
+            windows.contains("`rocm diagnose --python $env:VIRTUAL_ENV`")
+                && windows.contains("`rocm diagnose --python \"%VIRTUAL_ENV%\"`"),
+            "{windows}"
+        );
+        assert!(
+            hint.contains(&python_flag_command(&root, cfg!(windows))),
+            "{hint}"
+        );
+        // An ASCII path is still named as itself.
+        let plain = Path::new("/home/me/proj/.venv");
+        assert_eq!(
+            python_flag_command(plain, false),
+            "`rocm diagnose --python /home/me/proj/.venv`"
+        );
+        // A line break is escaped where the note shows the path, and the
+        // command names the variable. Unix only: Windows refuses a file name
+        // holding one.
+        #[cfg(unix)]
+        {
+            let broken = parent.join("a\nb").join(".venv");
+            plant_env_interpreter(&broken);
+            let hint = activated_environment_hint(
+                Some(broken.into_os_string()),
+                &ManagedEnvironments::default(),
+            )
+            .expect("a hint");
+            assert!(!hint.contains('\n') && hint.contains("a\\nb"), "{hint}");
+        }
+        assert_eq!(
+            python_flag_command(Path::new("/tmp/a\nb/.venv"), false),
+            "`rocm diagnose --python \"$VIRTUAL_ENV\"`"
+        );
+    }
+
+    /// Inside the double quotes a Windows path gets, PowerShell expands `$name`
+    /// and backtick escapes and `cmd.exe` expands `%NAME%`, so such a path is
+    /// named through the variable; POSIX single quotes keep it as it is.
+    #[test]
+    fn a_windows_path_a_shell_would_expand_is_named_through_its_variable() {
+        for path in [
+            "C:\\work\\$proj\\.venv",
+            "C:\\work\\a`b\\.venv",
+            "C:\\work\\%USERNAME%\\.venv",
+        ] {
+            let command = python_flag_command(Path::new(path), true);
+            assert!(command.contains("$env:VIRTUAL_ENV"), "{path}: {command}");
+            assert_eq!(
+                python_flag_command(Path::new(path), false),
+                format!(
+                    "`rocm diagnose --python {}`",
+                    crate::shell_quote::shell_quote(path)
+                ),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            python_flag_command(Path::new("C:\\My Projects\\.venv"), true),
+            "`rocm diagnose --python \"C:\\My Projects\\.venv\"`"
         );
     }
 

@@ -47,7 +47,8 @@ pub use engine::{
 };
 pub use linux::{AMDGPU_MISSING_EVIDENCE, dkms_driver_plan_is_supported};
 pub use report::{
-    SYMPTOM_DID_NOT_CONTRIBUTE_NOTE, render_report_json, render_report_text, upstream_route,
+    ESCAPED_COMMAND_NOTE, SYMPTOM_DID_NOT_CONTRIBUTE_NOTE, ascii_for_display, render_report_json,
+    render_report_text, upstream_route,
 };
 pub use scoring::hip_library_is_in_python_packages;
 
