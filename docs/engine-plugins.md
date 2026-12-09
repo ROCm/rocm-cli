@@ -237,17 +237,19 @@ that the same install verified a moment earlier (under `downloads/` next to the
 runtime tree). If that copy is gone or no longer matches its digest, the restore
 is skipped, a warning says why, and the original install error is reported. The
 same applies when the pin file exists but cannot be read (it is left as it is,
-never treated as absent), when the pins already hold the packaged values, or when the
-restore fails for any other reason: there is no second attempt and the original
-install error is reported unchanged.
+never treated as absent), when the pins already hold the packaged values, when the
+install failed after Lemonade had said it was complete (a second request for the
+same backend can be answered as done from the runtime already in place), or when
+the restore fails for any other reason: there is no second attempt and the
+original install error is reported unchanged.
 
 The retry is a forced reinstall of the selected backend into the shared tree.
 Like alignment's own revert, it sets the existing ROCm backend directories aside
 first and puts them back if the retry fails. The ROCm backend entries are listed
 before the first attempt, and after a failed retry anything that was not in that
 list (a partial build the failed attempts left) is removed once the directories
-are back. Any install failure starts the restore, including a transient network
-or disk error, so when the second attempt fails too, its error is reported (the
+are back. Any install failure but one after Lemonade said it was complete starts
+the restore, including a transient network or disk error, so when the second attempt fails too, its error is reported (the
 first error is in the warning) and the previous `backend_versions.json` is put
 back.
 

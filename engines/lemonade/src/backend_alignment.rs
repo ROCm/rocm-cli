@@ -303,8 +303,8 @@ fn prepare_llamacpp_backend_for_active_rocm_impl(
 /// Install the backend `backend_versions.json` already pins. When that fails,
 /// put the pin file back to what the embeddable ships and install once more
 /// against it, unless the install client reports that it failed after Lemonade said
-/// it was complete: a second install is then answered as done from the runtime
-/// already in place, so the failure is returned as it is.
+/// it was complete: a second request for the same backend can then be answered as
+/// done from the runtime already in place, so the failure is returned as it is.
 ///
 /// This is the recovery for a pin an earlier alignment kept and that can no
 /// longer be installed. It is deliberately a no-op when the file already holds
@@ -370,9 +370,11 @@ fn install_pinned_backend_or_restore_packaged_pins(
     let Err(install_error) = fallback_install(manifest, false) else {
         return Ok(None);
     };
-    // The install client says a second request would be answered as done for an
-    // install that failed after `complete` (`NotRetried` in `backend_install.rs`),
-    // and restoring the pins does not change that. The other `NotRetried` case, an
+    // The install client says a second request for the same backend can be answered
+    // as done for an install that failed after `complete` (`NotRetried` in
+    // `backend_install.rs`). Whether restored pins would make it do the runtime step
+    // again is not established, so that failure is returned as it is. The other
+    // `NotRetried` case, an
     // install that may still be running, cannot hold here: `fallback_install` runs
     // each install in its own `lemond`, which `install_best_llamacpp_backend`
     // (`llamacpp_backend.rs`) force-stops and waits for before it returns.

@@ -1374,7 +1374,7 @@ async fn lemonade_backend_stops_sending(world: &mut E2eWorld) {
 /// The text `NOT_RETRIED_STREAM_LOST` in `engines/lemonade/src/backend_install.rs`
 /// ends an install whose stream failed before it finished with; a test there ties it
 /// to this file.
-const NOT_RETRIED_STREAM_LOST_TEXT: &str = "Lemonade's install stream failed before it finished, and a second request could overlap an install Lemonade is still running, so the request was not repeated";
+const NOT_RETRIED_STREAM_LOST_TEXT: &str = "Lemonade's install request failed before it finished, and a second request could overlap an install Lemonade is still running, so the request was not repeated";
 /// The text `NOT_RETRIED_AFTER_COMPLETE` in the same file ends an install that failed
 /// after Lemonade said it was complete with, tied to this file the same way.
 const NOT_RETRIED_AFTER_COMPLETE_TEXT: &str =

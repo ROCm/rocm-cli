@@ -212,8 +212,11 @@ fn install_backend_at(
         ),
         Err(error) => {
             // A failure that can come after the request was sent leaves the install
-            // possibly running, as a stream lost later does (`NotRetried`). The read
-            // timeout also covers waiting for the response head, so a server that
+            // possibly running, as a stream lost later does (`NotRetried`). These
+            // kinds can also arise before a byte is written (`ureq` raises `BadHeader`
+            // for a header it cannot write, which `key_fits_a_header` rules out first),
+            // and then the install is not running; not retrying is the safe side. The
+            // read timeout also covers waiting for the response head, so a server that
             // took the request and never answered is a stall too.
             let sent = matches!(
                 &error,
@@ -254,11 +257,11 @@ fn refusal_reason(response: ureq::Response) -> String {
         .unwrap_or_else(|| body.trim().to_owned())
 }
 
-/// Why the request was not repeated, after a failure on the stream that no `error`
+/// Why the request was not repeated, after a failure of the request or its stream that no `error`
 /// event reported.
 pub(crate) const NOT_RETRIED_AFTER_COMPLETE: &str =
     "the install failed after Lemonade said it was complete, so the request was not repeated";
-pub(crate) const NOT_RETRIED_STREAM_LOST: &str = "Lemonade's install stream failed before it finished, and a second request could overlap an install Lemonade is still running, so the request was not repeated";
+pub(crate) const NOT_RETRIED_STREAM_LOST: &str = "Lemonade's install request failed before it finished, and a second request could overlap an install Lemonade is still running, so the request was not repeated";
 
 /// A failure of an install request that must not be followed by a second one, which
 /// [`install_llamacpp_backend_with_retry`] honours. `context` says why. The pin
@@ -276,8 +279,8 @@ pub(crate) const NOT_RETRIED_STREAM_LOST: &str = "Lemonade's install stream fail
 ///   runtime step only while `is_therock_installed_for_current_arch` is false or the
 ///   backend awaits an update. So a second request for the same backend finds the
 ///   runtime in place and answers `complete`: a failed install reported as done.
-/// - **The stream failing before `complete`** (it broke, or went silent for the stall
-///   limit). `lemond` runs the install inside the request and notices a client that
+/// - **The request or its stream failing before `complete`** (it broke, or went
+///   silent for the stall limit, once the request had been sent). `lemond` runs the install inside the request and notices a client that
 ///   left only when its next write fails (`Server::stream_download_operation` in
 ///   `src/cpp/server/server.cpp`); a request with `subscribe` true, as this one is,
 ///   has no deduplication, and `install_backend` takes no lock of its own. So the
@@ -320,7 +323,8 @@ impl std::fmt::Display for NotRetried {
 
 impl std::error::Error for NotRetried {}
 
-/// A failure of the stream itself (it broke or went silent), as a [`NotRetried`].
+/// A failure of the request or its stream (it broke or went silent), as a
+/// [`NotRetried`].
 fn lost_stream(error: anyhow::Error, completed: bool) -> anyhow::Error {
     let context = if completed {
         NOT_RETRIED_AFTER_COMPLETE
@@ -1041,6 +1045,28 @@ mod tests {
             !rendered.contains("could not reach"),
             "a server that answered the connection is reachable: {rendered}"
         );
+        assert_eq!(
+            error.downcast_ref::<NotRetried>().map(NotRetried::context),
+            Some(NOT_RETRIED_STREAM_LOST),
+            "a server that took the request may be installing, so it is not retried: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_response_head_that_cannot_be_read_is_not_retried() {
+        let (endpoint, server) = serve(|stream| {
+            stream.write_all(b"this is not http\r\n\r\n").unwrap();
+        });
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            None,
+            Duration::from_secs(5),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        let rendered = format!("{error:#}");
         assert_eq!(
             error.downcast_ref::<NotRetried>().map(NotRetried::context),
             Some(NOT_RETRIED_STREAM_LOST),
