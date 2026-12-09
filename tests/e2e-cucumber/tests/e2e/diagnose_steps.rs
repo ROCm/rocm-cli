@@ -7078,17 +7078,41 @@ async fn machine_with_a_planted_amd_gpu(world: &mut E2eWorld) {
 
 #[given("a project Python environment whose torch is a CPU-only build")]
 async fn project_env_with_a_cpu_only_torch(world: &mut E2eWorld) {
-    // A stand-in interpreter that answers the CLI's torch probe as a CPU-only
-    // wheel does: no HIP and no CUDA version, no HIP library loaded. It sits
-    // where a venv keeps its interpreter, so `--python` is given the folder.
+    // A CPU-only wheel has no HIP and no CUDA version and loads no HIP library.
+    plant_project_interpreter_answering(
+        world,
+        r#"{"ok":true,"version":"2.9.0+cpu","hip":null,"cuda":null,"is_available":false,"device_count":0,"arch_list":[],"directml":false,"hip_library":null}"#,
+    );
+}
+
+#[given("a project Python environment whose torch is a CUDA build")]
+async fn project_env_with_a_cuda_torch(world: &mut E2eWorld) {
+    plant_project_interpreter_answering(
+        world,
+        r#"{"ok":true,"version":"2.9.0+cu126","hip":null,"cuda":"12.6","is_available":false,"device_count":0,"arch_list":[],"directml":false,"hip_library":null}"#,
+    );
+}
+
+#[given(
+    "a project Python environment whose torch is a CPU-only build with torch-directml beside it"
+)]
+async fn project_env_with_a_directml_torch(world: &mut E2eWorld) {
+    plant_project_interpreter_answering(
+        world,
+        r#"{"ok":true,"version":"2.4.1","hip":null,"cuda":null,"is_available":false,"device_count":0,"arch_list":[],"directml":true,"hip_library":null}"#,
+    );
+}
+
+/// A stand-in interpreter that answers the CLI's torch probe with `answer`. It
+/// sits where a venv keeps its interpreter, so `--python` is given the folder.
+fn plant_project_interpreter_answering(world: &mut E2eWorld, answer: &str) {
     let python = rocm_core::runtime_python_executable_in_env(&project_python_env(world));
     std::fs::create_dir_all(python.parent().expect("a bin dir"))
         .expect("failed to create the project environment");
+    assert!(!answer.contains('\''), "the answer is single-quoted below");
     rocm_core::fake_executable::write_fake_executable(
         &python,
-        "#!/bin/sh\nprintf '%s' '{\"ok\":true,\"version\":\"2.9.0+cpu\",\"hip\":null,\"cuda\":null,\
-         \"is_available\":false,\"device_count\":0,\"arch_list\":[],\"directml\":false,\
-         \"hip_library\":null}'\n",
+        format!("#!/bin/sh\nprintf '%s' '{answer}'\n"),
     )
     .expect("failed to write the project interpreter");
 }
@@ -7334,6 +7358,33 @@ async fn assert_activated_env_hint(world: &mut E2eWorld) {
     "the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter --python named"
 )]
 async fn assert_wheel_cause_names_the_cpu_torch(world: &mut E2eWorld) {
+    assert_wheel_cause_names(
+        world,
+        "torch 2.9.0+cpu is a CPU-only build: it runs on the CPU and never uses this AMD GPU",
+    );
+}
+
+#[then(
+    "the wheel mismatch cause names the CUDA torch and says to reinstall with the interpreter --python named"
+)]
+async fn assert_wheel_cause_names_the_cuda_torch(world: &mut E2eWorld) {
+    assert_wheel_cause_names(
+        world,
+        "torch 2.9.0+cu126 is a CUDA 12.6 build, not a ROCm build: it cannot use this AMD GPU",
+    );
+}
+
+#[then(
+    "the wheel mismatch cause names the DirectML torch and says to reinstall with the interpreter --python named"
+)]
+async fn assert_wheel_cause_names_the_directml_torch(world: &mut E2eWorld) {
+    assert_wheel_cause_names(
+        world,
+        "torch 2.4.1 is a CPU-only build with torch-directml beside it: it runs on DirectML, not ROCm",
+    );
+}
+
+fn assert_wheel_cause_names(world: &E2eWorld, evidence: &str) {
     let output = world.cli_output.as_ref().expect("no diagnose output");
     let block = cause_block(output, "fix-8-wheel-rocm");
     assert!(
@@ -7341,12 +7392,7 @@ async fn assert_wheel_cause_names_the_cpu_torch(world: &mut E2eWorld) {
         "no `fix-8-wheel-rocm` cause was reported:\n{output}"
     );
     let text = block.join("\n");
-    assert!(
-        text.contains(
-            "torch 2.9.0+cpu is a CPU-only build: it runs on the CPU and never uses this AMD GPU"
-        ),
-        "{text}"
-    );
+    assert!(text.contains(evidence), "{text}");
     assert!(
         text.contains("the interpreter --python named") && text.contains("<interpreter> -m pip"),
         "{text}"

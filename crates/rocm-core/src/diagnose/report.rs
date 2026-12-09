@@ -923,7 +923,14 @@ mod tests {
     /// A named environment with no torch to read is still reported, as itself.
     #[test]
     fn a_named_environment_without_torch_is_still_described() {
-        let e = linux_base();
+        // The version and build are set on purpose: the probe sets them with
+        // the framework name, so only the "is it pytorch" gate in
+        // `from_examination` keeps another framework's values out of the
+        // environment's torch fields.
+        let mut e = linux_base();
+        e.framework = "llama-cpp".to_owned();
+        e.framework_version = "b4000".to_owned();
+        e.framework_rocm_version = "hip=6.4.43482".to_owned();
         let environment = crate::diagnose::PythonEnvironment::from_examination(
             &interpreter("/env/bin/python", crate::InterpreterOrigin::PythonFlag),
             &e,
@@ -931,5 +938,6 @@ mod tests {
         .expect("a project environment");
         assert_eq!(environment.source, "python-flag");
         assert!(environment.torch_version.is_empty());
+        assert!(environment.torch_build.is_empty());
     }
 }

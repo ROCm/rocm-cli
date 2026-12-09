@@ -307,7 +307,9 @@ fn python_flag_command(env_root: &Path, windows: bool) -> String {
 /// (`activate.bat`) as often as from PowerShell (`Activate.ps1`), and `cmd.exe`
 /// keeps single quotes as part of the word, so a path is left bare when every
 /// character in it is inert to both, and is otherwise wrapped in double
-/// quotes, which both read as one word. A Windows path cannot hold a `"`.
+/// quotes, which both read as one word. A Windows path cannot hold a `"`, but
+/// it can end in a `\`, which would escape the closing quote when the program
+/// splits its command line, so a trailing run of them is doubled.
 fn quote_path_to_paste(path: &str, windows: bool) -> String {
     if !windows {
         return crate::shell_quote::shell_quote(path);
@@ -316,7 +318,8 @@ fn quote_path_to_paste(path: &str, windows: bool) -> String {
     if !path.is_empty() && path.chars().all(inert) {
         path.to_owned()
     } else {
-        format!("\"{path}\"")
+        let trailing = path.len() - path.trim_end_matches('\\').len();
+        format!("\"{path}{}\"", "\\".repeat(trailing))
     }
 }
 
@@ -1275,6 +1278,17 @@ mod tests {
             quote_path_to_paste("/home/me/My Projects/.venv", false),
             "'/home/me/My Projects/.venv'"
         );
+    }
+
+    /// `"C:\My Projects\"` would end in `\"`, which a Windows program reads as
+    /// a literal quote, so the argument would run on past the closing quote.
+    #[test]
+    fn a_windows_path_ending_in_a_backslash_keeps_its_closing_quote() {
+        assert_eq!(
+            quote_path_to_paste("C:\\My Projects\\.venv\\", true),
+            "\"C:\\My Projects\\.venv\\\\\""
+        );
+        assert_eq!(quote_path_to_paste("C:\\venv\\", true), "C:\\venv\\");
     }
 
     /// `rocm engines shell` and a ComfyUI launch export their own environment,

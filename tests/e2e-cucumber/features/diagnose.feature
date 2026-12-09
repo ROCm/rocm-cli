@@ -1614,3 +1614,19 @@ Feature: Diagnosing failures and listing fixes
     When the user diagnoses that machine with a rocminfo not found symptom, as text and as JSON
     Then the PATH cause prints its commands naming that folder escaped and commented out, and prints only ASCII
     And the JSON from the same diagnosis holds those commands with the folder's real name
+
+  # The other two builds with no ROCm in them: a CUDA wheel, and a CPU-only one
+  # that runs on DirectML. Each is a different cause text for the same fix.
+  @id:diagnose-python-flag-reads-a-project-envs-cuda-torch @requires-os:linux
+  Scenario: diagnose-106 - Diagnosing a project's own Python environment reports its CUDA torch
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CUDA build
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause names the CUDA torch and says to reinstall with the interpreter --python named
+
+  @id:diagnose-python-flag-reads-a-project-envs-directml-torch @requires-os:linux
+  Scenario: diagnose-107 - Diagnosing a project's own Python environment reports its DirectML torch
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build with torch-directml beside it
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause names the DirectML torch and says to reinstall with the interpreter --python named

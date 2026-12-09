@@ -70,7 +70,9 @@ pub(super) fn check_13_hip_sdk_missing(e: &Examination, symptom: &str) -> Diagno
     // llama.cpp binary built with GGML_HIP=ON, or -- scored first below -- the
     // user's own pasted error. The CLI's own default (Lemonade's bundled
     // llama.cpp on Vulkan) never touches the system HIP SDK, and a
-    // managed-runtime PyTorch wheel brings its own runtime too. Scoring the
+    // PyTorch wheel that brings its own runtime does not either: a
+    // managed runtime's, or one in a project environment whose loaded HIP
+    // library lies in its Python packages (`framework_loads_system_rocm`). Scoring the
     // SDK's absence unconditionally used to rank this fix first on exactly
     // those hosts: the ones least likely to need it.
     //

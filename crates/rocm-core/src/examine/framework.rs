@@ -877,6 +877,87 @@ mod tests {
         );
     }
 
+    /// The probe's Windows branch, run by a real Python on a lane that is not
+    /// Windows: the fake `torch` claims `sys.platform == 'win32'` and swaps
+    /// `ctypes.WinDLL` for a stand-in whose process module list holds the HIP
+    /// runtime's DLL. This reads the branch's logic (the module walk, the name
+    /// match, the result), not the Win32 calls themselves, which only a Windows
+    /// lane with a real torch exercises.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_probe_reads_the_hip_library_from_the_windows_module_list() {
+        assert!(
+            which("python3"),
+            "this test runs the probe script with the real python3"
+        );
+        let site = std::env::temp_dir().join(format!(
+            "rocm-core-examine-win-modules-{}",
+            crate::test_support::unique_suffix()
+        ));
+        std::fs::create_dir_all(site.join("torch")).unwrap();
+        std::fs::write(
+            site.join("torch").join("__init__.py"),
+            r#"import sys, ctypes
+from ctypes import wintypes
+sys.platform = 'win32'
+__version__ = '2.7.1+rocm7.1'
+class version:
+    hip = '7.1.0'
+    cuda = None
+class cuda:
+    @staticmethod
+    def is_available(): return True
+    @staticmethod
+    def device_count(): return 1
+    @staticmethod
+    def get_arch_list(): return ['gfx1151']
+
+NAMES = {
+    1: 'C:\\Windows\\System32\\kernel32.dll',
+    2: 'C:\\Program Files\\AMD\\ROCm\\7.1\\bin\\amdhip64_7.dll',
+}
+
+class Fn:
+    def __init__(self, f):
+        self.f = f
+        self.argtypes = None
+        self.restype = None
+    def __call__(self, *a):
+        return self.f(*a)
+
+def enum_modules(handle, mods, size, ref):
+    mods[0] = 1
+    mods[1] = 2
+    ref._obj.value = 2 * ctypes.sizeof(wintypes.HMODULE)
+    return 1
+
+def module_name(module, buf, size):
+    buf.value = NAMES[module]
+    return len(buf.value)
+
+class Dll:
+    def __init__(self, path):
+        self.GetCurrentProcess = Fn(lambda: 1)
+        self.GetModuleFileNameW = Fn(module_name)
+        self.EnumProcessModules = Fn(enum_modules)
+
+ctypes.WinDLL = Dll
+"#,
+        )
+        .unwrap();
+        let interpreter = project_interpreter_running_python3_with(&site);
+
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::Auto, Some(&interpreter));
+        std::fs::remove_dir_all(&site).ok();
+
+        assert_eq!(e.framework, "pytorch", "{:?}", e.framework_notes);
+        assert_eq!(
+            e.framework_hip_library,
+            "C:\\Program Files\\AMD\\ROCm\\7.1\\bin\\amdhip64_7.dll"
+        );
+    }
+
     /// A CPU-only torch has neither a HIP nor a CUDA version, and says so
     /// rather than leaving the build blank.
     #[test]

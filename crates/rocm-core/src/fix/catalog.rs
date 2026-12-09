@@ -2587,6 +2587,27 @@ mod tests {
         }
     }
 
+    /// `fix-8-wheel-rocm` also answers a torch with no ROCm build at all, and
+    /// its note tells the user which interpreter to run `pip` as. The note names
+    /// `python_environment`, the `diagnose --json` field that holds it.
+    #[test]
+    fn the_fix_8_recipe_covers_a_torch_with_no_rocm_build_and_names_the_interpreter() {
+        let recipe = find_recipe("fix-8-wheel-rocm").expect("the recipe is registered");
+        assert!(
+            recipe.rationale.contains("no ROCm build at all")
+                && recipe
+                    .rationale
+                    .contains("CPU-only, DirectML or CUDA torch"),
+            "{}",
+            recipe.rationale
+        );
+        let [note] = recipe.notes else {
+            panic!("expected the one interpreter note, got {:?}", recipe.notes);
+        };
+        assert!(note.contains("`<interpreter> -m pip ...`"), "{note}");
+        assert!(note.contains("python_environment"), "{note}");
+    }
+
     #[test]
     fn the_old_display_driver_recipe_is_print_only_advice_on_windows() {
         let recipe = RECIPES
