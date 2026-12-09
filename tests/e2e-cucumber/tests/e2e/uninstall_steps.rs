@@ -781,7 +781,7 @@ async fn review_leaves_cache_behind_link(world: &mut E2eWorld) {
     let cache = link.join("cache");
     let left = format!(
         "  - cache {} is behind the link {}, which is removed without being followed, so it is \
-         left in place (really at {})",
+         left in place (really at {}); delete it yourself if you no longer need it",
         cache.display(),
         link.display(),
         crate::e2e::runtime_steps::canonical_without_verbatim(

@@ -758,7 +758,7 @@ fn leave_entries_behind_planned_links(plan: &mut UninstallPlan) {
             )),
             None => plan.skipped.push(format!(
                 "{} {} is behind the link {}, which is removed without being followed, so it is \
-                 left in place{really}",
+                 left in place{really}; delete it yourself if you no longer need it",
                 entry.kind,
                 entry.path.display(),
                 link.display()
@@ -1692,7 +1692,7 @@ mod tests {
         assert!(
             text.contains(&format!(
                 "cache {} is behind the link {}, which is removed without being followed, so it \
-                 is left in place (really at {})",
+                 is left in place (really at {}); delete it yourself if you no longer need it",
                 link.join("cache").display(),
                 link.display(),
                 canonical_cache.display()
@@ -1884,7 +1884,7 @@ mod tests {
         assert!(
             note.ends_with(&format!(
                 "config {} is behind the link {}, which is removed without being followed, so it \
-                 is left in place",
+                 is left in place; delete it yourself if you no longer need it",
                 link.join("x").display(),
                 link.display()
             )),

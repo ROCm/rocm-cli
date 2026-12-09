@@ -2853,9 +2853,9 @@ When that link is itself being removed, a folder spelled through it, like the
 default cache at `~/.rocm/cache` when `~/.rocm` is the link, cannot be reached by
 that path once the link is gone (the link is removed first, because removals run
 in the order of the paths as written), so `rocm uninstall` does not remove it by
-that path: the review lists it under `Left alone:` with where it really is, and
-the run does not report it as removed. It stays there unless another folder
-being removed holds it, for example a config or data folder set to the link's
+that path: the review lists it under `Left alone:` with where it really is and says
+it can be deleted by hand, and the run does not report it as removed. It stays
+there unless another folder being removed holds it, for example a config or data folder set to the link's
 target, and then the review says under `Please review:` that it goes with that
 folder. This follows how the settings are written: the same cache written as its
 real location is removed, and so is a cache spelled through the link when no

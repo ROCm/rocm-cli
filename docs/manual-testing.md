@@ -2413,7 +2413,8 @@ Expected result:
   ```
 
   The review lists the config link for removal and says under `Left alone:`
-  that the cache is `behind the link` and `really at` the other folder; the run
+  that the cache is `behind the link` and `really at` the other folder, and that
+  you can delete it yourself; the run
   prints `removed config` and no `removed cache` line. For the case where a
   data folder holds the cache (scenario `uninstall-30`), make a fresh scratch
   home as above and run the same command with the data folder set to where the

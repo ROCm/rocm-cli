@@ -234,8 +234,7 @@ pub(crate) fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<()> {
 /// A fish completion script that cannot be removed is reported as a warning
 /// and the rest goes on. An entry cut off by a link removed earlier is reported
 /// once the others have had their turn, because a later entry can remove the
-/// place it is at; a later removal that fails returns first, so those lines are
-/// then not reported.
+/// place it is at, and is reported even when a later removal fails.
 fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<()> {
     if let Some(error) = plan.refusal_error() {
         bail!(error);
@@ -257,10 +256,40 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
         }
     }
 
+    let mut cut_off: Vec<&UninstallPlanEntry> = Vec::new();
+    let removed = remove_entries(plan, report, &mut cut_off);
+    // Said whether or not a later removal failed, so a failure partway still
+    // leaves the user told what was left in place.
+    report_cut_off(&cut_off, report);
+    removed?;
+    // The install record and the running executable are not plan entries: they
+    // sit in the installer's folder, which the config, data and cache settings do
+    // not name, so no planned link cuts them off and they are not rechecked. A
+    // setting that put that folder inside a linked root would make these removals
+    // no-ops that still print `removed`; that case is not handled.
+    if let Some(record) = &plan.path_record {
+        remove_path(record).with_context(|| format!("failed to remove {}", record.display()))?;
+        report(format!("removed install record {}", record.display()));
+    }
+
+    if let Some(exe) = &plan.self_delete {
+        report(delete_running_executable(exe)?);
+    }
+    Ok(())
+}
+
+/// Remove every config, data and cache entry of `plan`, then the binaries,
+/// reporting each as it is done. An entry cut off from its spelled path by a link
+/// removed earlier goes into `cut_off` unreported, because a later entry can
+/// still remove the place it is at (`report_cut_off` says what became of it).
+fn remove_entries<'a>(
+    plan: &'a UninstallPlan,
+    report: &mut dyn FnMut(String),
+    cut_off: &mut Vec<&'a UninstallPlanEntry>,
+) -> Result<()> {
     let is_binary = |kind: &str| kind == "binary";
     let non_binaries = plan.actions.iter().filter(|entry| !is_binary(entry.kind));
     let binaries = plan.actions.iter().filter(|entry| is_binary(entry.kind));
-    let mut cut_off: Vec<&UninstallPlanEntry> = Vec::new();
     for entry in non_binaries.chain(binaries) {
         // A fish completion script keeps its own, softer check: the review may
         // have sat at a prompt, so it is looked at again, only the regular file
@@ -313,6 +342,12 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
             .with_context(|| format!("failed to remove {}", entry.path.display()))?;
         report(format!("removed {} {}", entry.kind, entry.path.display()));
     }
+    Ok(())
+}
+
+/// Say what became of each entry `remove_entries` found cut off, looking at the
+/// place the review recorded for it as it is now.
+fn report_cut_off(cut_off: &[&UninstallPlanEntry], report: &mut dyn FnMut(String)) {
     for entry in cut_off {
         match recorded_place(entry) {
             RecordedPlace::Present(real) => report(format!(
@@ -335,20 +370,6 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
             RecordedPlace::NotRecorded => report(untold_line(entry)),
         }
     }
-    // The install record and the running executable are not plan entries: they
-    // sit in the installer's folder, which the config, data and cache settings do
-    // not name, so no planned link cuts them off and they are not rechecked. A
-    // setting that put that folder inside a linked root would make these removals
-    // no-ops that still print `removed`; that case is not handled.
-    if let Some(record) = &plan.path_record {
-        remove_path(record).with_context(|| format!("failed to remove {}", record.display()))?;
-        report(format!("removed install record {}", record.display()));
-    }
-
-    if let Some(exe) = &plan.self_delete {
-        report(delete_running_executable(exe)?);
-    }
-    Ok(())
 }
 
 /// What is known of the place the review recorded for an entry whose spelled
@@ -1584,6 +1605,76 @@ mod tests {
                 ]
             );
             assert!(cache_real.join("blob").is_file(), "the cache was removed");
+            Ok(())
+        }
+
+        /// A removal that fails after an entry was cut off must not take that
+        /// entry's line with it: `execute_plan` promises a line for each step, so
+        /// a failure partway still leaves the user told what was left in place.
+        /// The later entry here is a folder that cannot be emptied, which is a hard
+        /// failure that is not "not found". Root ignores directory permissions, so
+        /// the removal would not fail there and the test returns early.
+        #[test]
+        #[cfg(unix)]
+        fn a_later_failing_removal_still_reports_an_entry_cut_off_before_it() -> Result<()> {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let layout = layout()?;
+            let real = layout.home.join("bigdisk").join("rocm");
+            fs::create_dir_all(real.join("cache"))?;
+            let link = layout.home.join(".rocm");
+            std::os::unix::fs::symlink(&real, &link)?;
+            let spelled = link.join("cache");
+            let blocked = layout.home.join("zz-blocked");
+            fs::create_dir_all(&blocked)?;
+            fs::write(blocked.join("file"), "x")?;
+            if fs::metadata(&blocked)?.uid() == 0 {
+                return Ok(());
+            }
+            let cache_real = rocm_core::canonicalize_for_compare(&spelled)?;
+            let blocked_real = rocm_core::canonicalize_for_compare(&blocked)?;
+            let plan = UninstallPlan {
+                actions: vec![
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "config",
+                        path: link.clone(),
+                        planned: PlannedAs::Link {
+                            parent: Some(rocm_core::canonicalize_for_compare(&layout.home)?),
+                        },
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "cache",
+                        path: spelled.clone(),
+                        planned: PlannedAs::Dir(cache_real.clone()),
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "data",
+                        path: blocked.clone(),
+                        planned: PlannedAs::Dir(blocked_real),
+                    },
+                ],
+                ..UninstallPlan::default()
+            };
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o555))?;
+
+            let (lines, result) = run(&plan);
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755))?;
+
+            assert!(
+                result.is_err(),
+                "the blocked removal should fail: {lines:?}"
+            );
+            assert_eq!(
+                lines,
+                vec![
+                    format!("removed config {}", link.display()),
+                    format!(
+                        "warning: left cache {} in place: it can no longer be reached by that \
+                         path, and is still at {}",
+                        spelled.display(),
+                        cache_real.display()
+                    ),
+                ]
+            );
             Ok(())
         }
 
