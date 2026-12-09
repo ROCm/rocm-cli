@@ -1923,15 +1923,16 @@ instead of `ready`, and a note gives the reason and points at
 still exits 0.
 
 The smoke test is one small chat request. It fails on a refused connection, a
-timeout, an HTTP error status other than 200, an error reported inside the
-response stream, or a response that ends before its declared length or chunked
-framing is complete. It also fails on errors on ROCm CLI's own side: it finds
-no ready local service to send the request to, cannot read an entry in the
-services directory, or cannot write its audit-log entry after the stream. An
-answer with no text is not a failure, because a reasoning model can spend its
-small token budget before emitting any; the figures are then empty. It cannot detect a 200 response that carries no stream
-data (an HTML page or plain JSON) or a stream that is closed after its first
-token without such framing, so the summary reads `ready` for those. The
+timeout, an HTTP error status other than 200, a streamed `data:` line that is
+not valid JSON, an error reported inside the response stream, or a response
+that ends before its declared length or chunked framing is complete. It also
+fails on errors on ROCm CLI's own side: it finds no ready local service to send
+the request to, cannot read an entry in the services directory, or cannot write
+its audit-log entry after the stream. An answer with no text is not a failure,
+because a reasoning model can spend its small token budget before emitting any;
+the figures are then empty. It cannot detect a 200 response that carries no
+stream data (an HTML page or plain JSON) or a stream that is closed after its
+first token without such framing, so the summary reads `ready` for those. The
 request is addressed by model name, so when the new server is dead but an older
 ready server serves the same model name, that server answers and the summary
 reads `ready` with its figures.

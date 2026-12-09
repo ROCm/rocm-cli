@@ -120,7 +120,9 @@ pub(crate) enum SmokeOutcome {
     /// 200 stream, a chunked or `Content-Length` stream cut short, or
     /// a failure in the provider plumbing around the request (the ones
     /// [`run_smoke_test`] lists). Carries a one-line
-    /// reason. It does not by itself prove the engine failed.
+    /// reason. It does not by itself prove the engine failed. The README's
+    /// "Model serving" section restates these causes for users: change both
+    /// together.
     Failed(String),
 }
 
