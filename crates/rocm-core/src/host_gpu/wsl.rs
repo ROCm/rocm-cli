@@ -121,13 +121,17 @@ pub(super) fn detect_wsl_windows_display_probe_text() -> Option<String> {
         ],
         WINDOWS_INVENTORY_QUERY_TIMEOUT,
     )
-    .map(|output| {
-        parse_windows_examine_inventory(&output)
-            .display_gfx_probe_text()
-            .trim()
-            .to_owned()
-    })
-    .filter(|output| !output.is_empty())
+    .and_then(|output| wsl_display_probe_text(&output))
+}
+
+/// The `name\tPNP id` probe text for the host's video-controller inventory
+/// output, or `None` when it lists no adapter.
+///
+/// Not trimmed: a first adapter with no name starts with the tab that separates
+/// its name from its PNP id, and without it the id would be read as the name.
+fn wsl_display_probe_text(inventory_output: &str) -> Option<String> {
+    Some(parse_windows_examine_inventory(inventory_output).display_gfx_probe_text())
+        .filter(|text| !text.trim().is_empty())
 }
 
 /// Whether this host is WSL2 — the one answer, for every caller.
@@ -454,6 +458,23 @@ mod tests {
     use super::*;
     use crate::host_gpu::tests::{CountingSources, pnputil_host};
     use crate::host_gpu::windows_inventory::{InventoryScope, assemble_windows_inventory};
+
+    /// A first adapter with no name keeps its tab in the probe text, so the
+    /// guest reads the host's GPU from its PNP id rather than not at all.
+    #[test]
+    fn the_wsl_probe_text_keeps_the_id_of_a_first_adapter_with_no_name() {
+        let text = wsl_display_probe_text(
+            "GPU\t\t32.0.21045.16010\tPCI\\VEN_1002&DEV_7550&SUBSYS_2435148C\n\
+             GPU\tAMD Radeon(TM) Graphics\t32.0.21045.16010\tPCI\\VEN_1002&DEV_13C0\n",
+        )
+        .expect("two adapters");
+        assert_eq!(
+            crate::gfx_target::parse_windows_display_gfx_target(&text).as_deref(),
+            Some("gfx1201"),
+            "{text:?}"
+        );
+        assert_eq!(wsl_display_probe_text("CPU\tAMD Ryzen 7 9800X3D\n"), None);
+    }
 
     /// A host that answers but has no AMD adapter reads as `NoAmdDisplay`; a host
     /// where no source answers reads as `Unreachable`. The CPU and RAM answer is

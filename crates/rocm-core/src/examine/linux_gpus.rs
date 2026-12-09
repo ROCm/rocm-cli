@@ -48,9 +48,9 @@ pub(super) fn classify_amd_marketing_name(name: &str) -> (String, bool) {
 ///
 /// APUs: the Vega iGPUs gfx902 / gfx909 (Raven Ridge, Picasso / Raven2) and
 /// gfx90c (Renoir / Lucienne / Cezanne / Barcelo), the RDNA2 iGPUs gfx1033 /
-/// gfx1035 / gfx1036 / gfx1037 (Van Gogh, Rembrandt / Yellow Carp, Raphael,
-/// Mendocino), gfx1103 (Phoenix / Hawk Point) and the gfx115x parts (Strix Point
-/// / Strix Halo / Krackan Point).
+/// gfx1035 / gfx1036 / gfx1037 (Van Gogh, Rembrandt / Yellow Carp, Raphael /
+/// Granite Ridge, Mendocino), gfx1103 (Phoenix / Hawk Point) and the gfx115x
+/// parts (Strix Point / Strix Halo / Krackan Point).
 ///
 /// Their neighbours on both prefixes are *discrete* parts and must not match:
 /// gfx1100 / gfx1101 / gfx1102 (Navi 31 / 32 / 33) on gfx110x, and gfx1030 /
@@ -61,14 +61,18 @@ pub(super) fn classify_amd_marketing_name(name: &str) -> (String, bool) {
 /// product per LLVM AMDGPUUsage; `pnp_device_id_table_agrees_about_apus` holds
 /// this list against `gfx_target`'s PCI-id table, part by part.)
 ///
-/// Two consumers rely on this, for different reasons:
+/// Every caller of this relies on the list being exact. Among them:
 ///
 /// - the doctor, to tell an integrated GPU from a discrete one when diagnosing
 ///   iGPU+dGPU device-visibility collisions;
 /// - serve's VRAM reporting, because an APU has no private VRAM — see
-///   `vram_capacity_is_meaningful` in the `rocm` binary.
+///   `vram_capacity_is_meaningful` in the `rocm` binary;
+/// - the Windows adapter choice (`windows_display_candidate` in `gfx_target`),
+///   which ranks a recognized discrete card above an iGPU, so the GPU name,
+///   driver and gfx target the host reports, and the TheRock family install
+///   resolves from that target, are that card's.
 ///
-/// The second consumer is on **every** platform, not just Windows where the
+/// The serve consumer is on **every** platform, not just Windows where the
 /// gfx103x arm was added for: a Linux gfx1035 host now skips serve's VRAM
 /// warning. That is the intended reading of the change and not a side effect to
 /// be narrowed away — Rembrandt has no private VRAM on Linux either, so warning
@@ -1931,13 +1935,15 @@ mod tests {
             ("PCI\\VEN_1002&DEV_164C&SUBSYS_380D103C", "gfx90c", true),
             ("PCI\\VEN_1002&DEV_1638&SUBSYS_0A2E1025", "gfx90c", true),
             ("PCI\\VEN_1002&DEV_15E7&SUBSYS_8A431043", "gfx90c", true),
-            // RDNA2 iGPUs: Van Gogh, Rembrandt / Yellow Carp, Raphael.
+            // RDNA2 iGPUs: Van Gogh, Rembrandt / Yellow Carp, Raphael, Granite Ridge.
             ("PCI\\VEN_1002&DEV_163F&SUBSYS_11111111", "gfx1033", true),
             ("PCI\\VEN_1002&DEV_164D&SUBSYS_22222222", "gfx1035", true),
             ("PCI\\VEN_1002&DEV_1681&SUBSYS_33333333", "gfx1035", true),
             ("PCI\\VEN_1002&DEV_164E&SUBSYS_44444444", "gfx1036", true),
-            // RDNA3 / RDNA3.5 iGPUs: Phoenix and Strix.
+            ("PCI\\VEN_1002&DEV_13C0&SUBSYS_88771043", "gfx1036", true),
+            // RDNA3 / RDNA3.5 iGPUs: Phoenix, Strix Point, Krackan.
             ("PCI\\VEN_1002&DEV_15BF&SUBSYS_55555555", "gfx1103", true),
+            ("PCI\\VEN_1002&DEV_150E&SUBSYS_00301F66", "gfx1150", true),
             ("PCI\\VEN_1002&DEV_1114&SUBSYS_66666666", "gfx1152", true),
             // Discrete cards through the same door, so a blanket `true` fails
             // here too: Navi 21 / 22 / 23 / 24 and Navi 48.
@@ -2329,6 +2335,19 @@ mod tests {
             [Some(true), Some(true), Some(true), None, None],
             "{:?}",
             e.gpus
+        );
+    }
+
+    /// `lspci` names the Ryzen 9000 desktop iGPU after its die, so without KFD
+    /// (amdgpu unbound, or a container) or a device id the name is all that
+    /// marks it integrated, and fix-9's gate needs it marked.
+    #[test]
+    fn marketing_name_marks_the_granite_ridge_igpu_integrated() {
+        assert_eq!(
+            classify_amd_marketing_name(
+                "Advanced Micro Devices, Inc. [AMD/ATI] Granite Ridge [Radeon Graphics]"
+            ),
+            ("gfx1036".to_owned(), true)
         );
     }
 

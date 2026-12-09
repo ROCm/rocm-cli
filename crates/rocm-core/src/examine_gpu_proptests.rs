@@ -97,6 +97,7 @@ const AMD_LSPCI_DEVICES: &[(&str, &str, &str, bool)] = &[
     ("VanGogh [AMD Custom GPU 0405]", "163f", "gfx1033", true),
     ("Rembrandt [Radeon 680M]", "1681", "gfx1035", true),
     ("Raphael", "164e", "gfx1036", true),
+    ("Granite Ridge [Radeon 610M]", "13c0", "gfx1036", true),
     // No device-id row: only the codename identifies it.
     ("Mendocino", "1506", "gfx1037", true),
     ("Phoenix1", "15bf", "gfx1103", true),
@@ -192,8 +193,18 @@ const AMD_MARKETING_NAMES: &[(&str, &str, bool, Option<&str>)] = &[
         true,
         Some("1114"),
     ),
-    ("AMD Radeon(TM) 880M Graphics", "gfx1150", true, None),
-    ("AMD Radeon(TM) 890M Graphics", "gfx1150", true, None),
+    (
+        "AMD Radeon(TM) 880M Graphics",
+        "gfx1150",
+        true,
+        Some("150e"),
+    ),
+    (
+        "AMD Radeon(TM) 890M Graphics",
+        "gfx1150",
+        true,
+        Some("150e"),
+    ),
     ("AMD Radeon 8040S Graphics", "gfx1151", true, None),
     ("AMD Radeon 8050S Graphics", "gfx1151", true, None),
     ("AMD Radeon 8060S Graphics", "gfx1151", true, None),
@@ -479,6 +490,7 @@ const GENERIC_NAME_WINDOWS_ROWS: &[(&str, &str, bool, &str)] = &[
     ("AMD Radeon(TM) Graphics", "gfx90c", true, "1638"),
     ("AMD Radeon(TM) Graphics", "gfx90c", true, "164c"),
     ("AMD Radeon(TM) Graphics", "gfx1036", true, "164e"),
+    ("AMD Radeon(TM) Graphics", "gfx1036", true, "13c0"),
 ];
 
 /// The Windows rows the display-probe property draws from: every
@@ -770,8 +782,8 @@ proptest! {
     ///
     /// They share the device-id and name tables but not the wiring: `examine`
     /// splits `name<TAB>driver<TAB>pnp` and asks the PNP id first, the install
-    /// side reads `name<TAB>pnp` rows and ranks a gfx90c iGPU below every other
-    /// adapter. Each side is also held to ground truth, so a change to either
+    /// side reads `name<TAB>pnp` rows and ranks them with
+    /// `windows_display_candidate`. Each side is also held to ground truth, so a change to either
     /// wiring that stops reading the PNP id -- reads it from the wrong column,
     /// or resolves from the name alone -- fails on the generic-name rows
     /// ([`GENERIC_NAME_WINDOWS_ROWS`]), whose name resolves nothing.
@@ -780,9 +792,9 @@ proptest! {
     /// on every real row the id and the name agree, so "id first" and "name
     /// first" give the same target. That order is pinned by the hand-built
     /// disagreeing pair in `windows_gpu_probe_prefers_the_pci_id_match_when_one_exists`.
-    /// Nor does it reach the install side's name-tier ranking, which a row
-    /// whose id resolves never enters: that is held by the `windows_inventory`
-    /// ranking tests.
+    /// Nor does it reach the install side's ranking between adapters, which a
+    /// single row never exercises: that is held by the ranking tests in
+    /// `gfx_target` and `windows_inventory`.
     #[test]
     fn examine_and_the_install_probe_read_a_windows_row_alike(
         (name, gfx, apu, device_id) in proptest::sample::select(windows_corpus()),
