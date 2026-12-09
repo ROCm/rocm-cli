@@ -67,7 +67,7 @@ use crate::affected::{self, Graph, Selection};
 ///   file name and the reinstall command the steps hard-code still match the
 ///   engine's.
 /// - `apps/rocm/src/serve_cmd.rs`: `rocm-engine-lemonade`'s `backend_install` test
-///   (built with the e2e hooks) `include_str!`s it to check that the variable name
+///   `include_str!`s it to check that the variable name
 ///   the serve waiver spells still matches the engine's scripted-install seam.
 /// - `apps/rocm/Cargo.toml`: xtask's `e2e-test-hooks` contract in
 ///   `workflow_contract` reads `rocm`'s `e2e-test-hooks` feature list, which

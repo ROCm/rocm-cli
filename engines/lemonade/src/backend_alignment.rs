@@ -683,6 +683,11 @@ fn try_llamacpp_backend_alignment(
         "every alignment attempt must force a reinstall; see the doc comment above"
     );
     let aside_dirs = set_aside_rocm_llamacpp_backend_dirs(manifest);
+    // No `NotRetried` check here, unlike `install_pinned_backend_or_restore_packaged_pins`:
+    // every install runs in its own `lemond`, which `install_best_llamacpp_backend`
+    // (`llamacpp_backend.rs`) force-stops and waits for before it returns, so a later
+    // attempt cannot overlap this one; and any `Err` fails the attempt below, whatever
+    // the install client reported (`llamacpp_backend_alignment_succeeded`).
     let install_result = install_best_llamacpp_backend(manifest, force_reinstall);
     // `ensure_best_llamacpp_backend` records the backend it attempted into
     // `manifest.backend_name` before the fallible install step runs, so this is accurate

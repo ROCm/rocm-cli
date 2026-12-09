@@ -1136,11 +1136,14 @@ fn serve_stderr(world: &E2eWorld) -> &str {
     world.cli_stderr.as_deref().unwrap_or("")
 }
 
-/// The progress lines of the backend install, in the order they were printed.
+/// The progress lines of the backend install, in the order they were printed: the
+/// label and a colon, which neither the "still running" heartbeat nor the line that
+/// announces the install carries.
 fn install_progress_lines(world: &E2eWorld) -> Vec<&str> {
+    let prefix = format!("{BACKEND_INSTALL_LABEL}:");
     serve_stderr(world)
         .lines()
-        .filter(|line| line.starts_with(BACKEND_INSTALL_LABEL))
+        .filter(|line| line.starts_with(&prefix))
         .collect()
 }
 

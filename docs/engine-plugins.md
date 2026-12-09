@@ -355,7 +355,8 @@ beside those digests; a unit test fails until that record names the new Linux
 archive. A bump also means re-reading the `POST /api/v1/install` request and the
 `progress`, `complete` and `error` events that
 [backend_install.rs](../engines/lemonade/src/backend_install.rs) sends and follows
-itself: nothing fails if a newer release changes them. On Linux, `rocm engines install lemonade` refuses a host whose glibc
+itself: nothing fails if a newer release changes them. On Linux,
+`rocm engines install lemonade` refuses a host whose glibc
 or OpenSSL is older than that before downloading anything, and the engine
 refuses to start that `lemond` on such a host
 ([host_libraries.rs](../engines/lemonade/src/host_libraries.rs)). For each

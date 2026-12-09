@@ -227,7 +227,7 @@ Feature: Lemonade installs on disk
   # `an_extraction_is_reported_from_its_start_to_the_engine_being_in_place` in
   # engines/lemonade/src/install.rs cover them.
   @id:lemonade-installs-backend-download-shows-progress @requires-no-gpu
-  Scenario: lemonade-installs-14 - A Lemonade backend download shows which file is arriving and how much of it has
+  Scenario: lemonade-installs-14 - A Lemonade backend download shows which file is arriving and how much of it has arrived
     Given Lemonade's backend install downloads two files and does not know the size of the second
     When the user serves a model and Lemonade installs its backend
     Then the user sees the first file, which of the two it is, and how much of it has arrived with its percentage
