@@ -43,12 +43,12 @@
 //! [`EstimateOutcome::CannotEstimate`] rather than guessed at.
 //!
 //! This is the one place the figures above -- which loads, and how close the
-//! estimate came to them -- are written down. The README and
-//! `docs/manual-testing.md` point here for them. The GPU and engine build are
-//! also named, without figures, in [`ESTIMATE_CAVEAT`], the README and the
-//! calibration tests' comments, so a recalibration on other hardware changes
-//! those names as well as this paragraph, the constants below and the tests
-//! under "Calibration against measured loads".
+//! estimate came to them -- are written down. `docs/manual-testing.md` points
+//! here for them. The GPU and engine build are also named, without figures, in
+//! [`ESTIMATE_CAVEAT`], the README and the calibration tests' comments, so a
+//! recalibration on other hardware changes those names as well as this
+//! paragraph, the constants below and the tests under "Calibration against
+//! measured loads".
 
 use crate::gguf::{GgufHeader, MAX_BLOCK_COUNT};
 use crate::gguf_source::ProjectorNamed;

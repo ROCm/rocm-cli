@@ -984,9 +984,10 @@ summary that predates it reads as unknown rather than as a false "no Vulkan".
 
 The probe runs wherever ROCm CLI gathers the full host summary, not on
 `rocm examine` alone: the text and JSON of `rocm examine`, `rocm install driver`
-and its `--reconcile` form, the assistant's host snapshots and answers, the MCP
-tools, and the host snapshot and sandbox of `rocmd`. Each of those pays one
-`vulkaninfo` run (or, on Windows, one registry read) per gather.
+and its `--reconcile` form, the assistant's free-form answers, its MCP tools and
+its bridge snapshot, and the host snapshot, MCP tools and sandbox of `rocmd`.
+Each of those pays one `vulkaninfo` run (or, on Windows, one registry read) per
+gather.
 
 A runtime install that only needs the GPU target skips the probe. Nothing is
 recorded for `vulkan` then, which reads as unknown rather than as a false "no
@@ -1924,9 +1925,11 @@ still exits 0.
 The smoke test is one small chat request. It fails on a refused connection, a
 timeout, an HTTP error status other than 200, an error reported inside the
 response stream, or a response that ends before its declared length or chunked
-framing is complete. An answer with no text is not a failure, because a
-reasoning model can spend its small token budget before emitting any; the
-figures are then empty. It cannot detect a 200 response that carries no stream
+framing is complete. It also fails on errors on ROCm CLI's own side: it finds
+no ready local service to send the request to, cannot read an entry in the
+services directory, or cannot write its audit-log entry after the stream. An
+answer with no text is not a failure, because a reasoning model can spend its
+small token budget before emitting any; the figures are then empty. It cannot detect a 200 response that carries no stream
 data (an HTML page or plain JSON) or a stream that is closed after its first
 token without such framing, so the summary reads `ready` for those. The
 request is addressed by model name, so when the new server is dead but an older
@@ -2010,7 +2013,7 @@ adapters treat a server that a termination signal ended as an unsuccessful exit
 and write `failed` to the engine state file themselves, and ROCm CLI reads that
 status back into the record. A deliberate stop of a Lemonade or vLLM server can
 therefore still show `failed`. That status is the engine adapter's report, not
-the result of the stop-versus-crash check above: `rocm services logs
+the result of the stop-versus-crash check above: `rocm logs --service
 <service-id>` shows how the server ended.
 
 The distinction is made from the stop's own recorded evidence, not from the
@@ -2561,8 +2564,8 @@ read-only status question can still be answered from the CLI's own checks and
 exits 0.
 
 In the interactive chat session, if no local engine is reachable and no API
-key or URL is configured, chat falls back to the no-key ChatGPT sign-in. That
-backend ignores all three sampling flags and logs a warning saying so. The
+key or URL is configured, chat falls back to the no-key ChatGPT OAuth sign-in.
+That backend ignores all three sampling flags and logs a warning saying so. The
 non-interactive `--prompt` and piped-input path never reaches this fallback.
 
 ### ComfyUI
