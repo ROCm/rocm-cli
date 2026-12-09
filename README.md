@@ -478,9 +478,6 @@ over, so the others reconnect and keep their chart history. After that
 hand-off the GPU figures can stay empty for a while (up to about 15 seconds on
 some hosts) while the new daemon detects the GPU again.
 
-Known issue: a dashboard that reconnects to the same daemon can show up to about
-30 recent chart points twice.
-
 If the daemon was failing when you quit the dashboard
 (it could not start, or stopped serving and had not recovered), and no other
 dashboard's daemon is serving by then, the dashboard says why after you quit
