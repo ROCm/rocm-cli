@@ -35,7 +35,7 @@
 //! its stderr forwarding (the module doc of `rocm-engine-protocol`'s `stdio_client`).
 //!
 //! What this module adds to a line is ASCII, so redirected output is never
-//! misdecoded; a file name is written as its source gave it. Dropping a
+//! misdecoded; a label or file name is written as its caller gave it. Dropping a
 //! [`StepProgress`] stops its thread before returning, so a finished step
 //! prints nothing further.
 
@@ -582,6 +582,29 @@ mod tests {
             core.on_tick(base + 2 * HEARTBEAT_PERIOD).as_deref(),
             Some("Installing backend still running (16s elapsed)")
         );
+    }
+
+    #[test]
+    fn everything_the_module_adds_to_a_line_is_ascii() {
+        let base = Instant::now();
+        let mut core = core(base);
+        let mut lines = Vec::new();
+        lines.extend(core.on_sample(base, &sample(0, Some(60 * 1024 * 1024))));
+        lines.extend(core.on_sample(
+            base + 6 * SECOND,
+            &sample(6 * 1024 * 1024, Some(60 * 1024 * 1024)),
+        ));
+        lines.extend(core.on_sample(base + 12 * SECOND, &sample(7 * 1024 * 1024, None)));
+        lines.extend(core.on_tick(base + 20 * SECOND));
+        lines.extend(core.on_tick(base + Duration::from_hours(2)));
+        let mut quiet = self::core(base);
+        lines.extend(quiet.on_tick(base + HEARTBEAT_PERIOD));
+        // One line of each shape: progress with and without a total, with rate
+        // and ETA, and the heartbeat with and without a byte count.
+        assert_eq!(lines.len(), 6, "{lines:#?}");
+        for line in &lines {
+            assert!(line.is_ascii(), "{line}");
+        }
     }
 
     #[test]

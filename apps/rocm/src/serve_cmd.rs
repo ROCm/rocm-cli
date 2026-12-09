@@ -735,8 +735,10 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     // (probe returns `None`). The E2E-only
     // backend-failure scenario bypasses this host precondition so the black-box
     // test reaches Lemonade's backend boundary without real GPU hardware, and the
-    // E2E-only launch fault injection (either mode) and the startup-exit
-    // stand-in engine likewise stand in for the GPU they do not have.
+    // E2E-only launch fault injection (either mode), the startup-exit
+    // stand-in engine and the switch that makes the managed engine die during
+    // startup (`scripted_managed_engine_startup_failure`) likewise stand in for
+    // the GPU they do not have.
     //
     // The scripted free-space override opens the same waiver: it exists to refuse a
     // Lemonade install on a drive that cannot hold it, which `rocm serve` only
