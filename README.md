@@ -54,9 +54,9 @@ serving is Linux or WSL2 only (see [docs/vllm.md](docs/vllm.md)).
 The minimum supported Linux release, native or under WSL2, is Ubuntu 24.04. On
 other distributions the equivalent requirement is glibc 2.38 with
 `GLIBCXX_3.4.32`, and OpenSSL 3.0.0 or newer (`libssl.so.3`): that is what the
-Lemonade engine is linked against. Every stable Lemonade release from 11.5.1
-through 2026.44.1, the one ROCm CLI pins, needs those versions. Lemonade
-2026.45.3 needs glibc 2.43 and OpenSSL 3.2.0, which is why it is not pinned.
+Lemonade release ROCm CLI pins is linked against. A newer Lemonade release can
+need a newer glibc and OpenSSL than this, which is why ROCm CLI installs the
+pinned release and not the latest.
 Ubuntu 22.04 ships glibc 2.35 and cannot run the Lemonade engine; Ubuntu 24.04
 provides glibc 2.39, `GLIBCXX_3.4.33` and OpenSSL 3.0.13.
 
@@ -281,7 +281,7 @@ A binary that a Python package manager installed is left alone by
 ## Build from source
 
 Building requires [Rust](https://rustup.rs/); the pinned toolchain in
-`rust-toolchain.toml` (currently 1.96.0) installs automatically through `rustup`.
+`rust-toolchain.toml` installs automatically through `rustup`.
 
 ```bash
 git clone https://github.com/ROCm/rocm-cli
