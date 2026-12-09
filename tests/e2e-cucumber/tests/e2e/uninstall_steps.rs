@@ -344,6 +344,22 @@ async fn uninstall_linked_config_and_cache_with_dotdot(world: &mut E2eWorld) {
     run_uninstall(world, &["--yes", "--keep-data"]);
 }
 
+#[then("the review lists the cache for removal")]
+async fn review_lists_cache_for_removal(world: &mut E2eWorld) {
+    // The plan does not match this spelling to the link, so unlike uninstall-29
+    // the cache is not set aside: it is listed, and only the run finds it cut off.
+    let spelled = stepping_stone(world)
+        .join("..")
+        .join("linked-rocm")
+        .join("cache");
+    let line = format!("  - cache: {}", spelled.display());
+    assert!(
+        screen_lines(world).contains(&line),
+        "expected a `{line}` line:\n{}",
+        output(world)
+    );
+}
+
 #[then("the run says it left the cache in place where it still is")]
 async fn run_leaves_cache_in_place(world: &mut E2eWorld) {
     let spelled = stepping_stone(world)

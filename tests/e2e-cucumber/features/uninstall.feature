@@ -433,6 +433,7 @@ Feature: Uninstall
     And a plain folder in the home folder
     When the user uninstalls the linked config and the cache written with a step back out of that folder
     Then the uninstall succeeds
+    And the review lists the cache for removal
     And the run says it left the cache in place where it still is
     And the linked config folder is gone
     And the cache behind the link still holds its files

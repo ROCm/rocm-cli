@@ -11,7 +11,10 @@
 //! - undoing the PATH change the installer recorded making;
 //! - removing the fish completion script the Linux installer recorded writing,
 //!   when it is still the installer's own file;
-//! - deleting the running `rocm.exe` on Windows, which cannot unlink itself.
+//! - deleting the running `rocm.exe` on Windows, which cannot unlink itself;
+//! - saying what became of an entry cut off from its path by a link removed
+//!   earlier in the plan: left in place, removed after all, or not known
+//!   (`recorded_place`).
 //!
 //! [`apply_uninstall_plan`] lives here too: it is the one step that deletes,
 //! and it refuses a plan with a protected root on its own.
@@ -231,7 +234,8 @@ pub(crate) fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<()> {
 /// A fish completion script that cannot be removed is reported as a warning
 /// and the rest goes on. An entry cut off by a link removed earlier is reported
 /// once the others have had their turn, because a later entry can remove the
-/// place it is at.
+/// place it is at; a later removal that fails returns first, so those lines are
+/// then not reported.
 fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<()> {
     if let Some(error) = plan.refusal_error() {
         bail!(error);
@@ -297,9 +301,11 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
             // link's target does.
             match recorded_place(entry) {
                 RecordedPlace::Present(_) | RecordedPlace::Unverified(..) => cut_off.push(entry),
-                RecordedPlace::Gone | RecordedPlace::NotRecorded => {
+                RecordedPlace::Gone => {
                     report(format!("removed {} {}", entry.kind, entry.path.display()));
                 }
+                // Nothing later can settle it: there is no place to look at.
+                RecordedPlace::NotRecorded => report(untold_line(entry)),
             }
             continue;
         };
@@ -323,11 +329,17 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
                 entry.path.display(),
                 real.display()
             )),
-            RecordedPlace::Gone | RecordedPlace::NotRecorded => {
+            RecordedPlace::Gone => {
                 report(format!("removed {} {}", entry.kind, entry.path.display()));
             }
+            RecordedPlace::NotRecorded => report(untold_line(entry)),
         }
     }
+    // The install record and the running executable are not plan entries: they
+    // sit in the installer's folder, which the config, data and cache settings do
+    // not name, so no planned link cuts them off and they are not rechecked. A
+    // setting that put that folder inside a linked root would make these removals
+    // no-ops that still print `removed`; that case is not handled.
     if let Some(record) = &plan.path_record {
         remove_path(record).with_context(|| format!("failed to remove {}", record.display()))?;
         report(format!("removed install record {}", record.display()));
@@ -347,11 +359,22 @@ enum RecordedPlace {
     /// Looking the place up says nothing is there (not found, or a folder on the
     /// way is not one).
     Gone,
-    /// The review recorded no place, so nothing says it is still there.
+    /// The review recorded no place, so there is nothing to look at: it is
+    /// neither confirmed present nor confirmed gone.
     NotRecorded,
     /// Looking the place up failed some other way, so it is neither confirmed
     /// present nor confirmed gone.
     Unverified(PathBuf, std::io::Error),
+}
+
+/// The line for an entry the run cannot tell the fate of because the review
+/// recorded no place for it.
+fn untold_line(entry: &UninstallPlanEntry) -> String {
+    format!(
+        "warning: could not tell whether {} {} was removed: the review recorded no place for it",
+        entry.kind,
+        entry.path.display()
+    )
 }
 
 /// [`RecordedPlace`] of `entry`, from the place `uninstall_plan::real_location`
@@ -1564,6 +1587,37 @@ mod tests {
             Ok(())
         }
 
+        /// An entry the review recorded no place for, whose spelled path no longer
+        /// names anything, cannot be told from one that was removed: only a
+        /// confirmed "not found" selects `removed`, so the run says it could not
+        /// tell. A link with no recorded folder is such an entry, and needs no
+        /// symbolic link to build, so this runs on every platform.
+        #[test]
+        fn an_entry_with_no_recorded_place_is_not_reported_removed() -> Result<()> {
+            let layout = layout()?;
+            let gone = layout.home.join("not-there");
+            let plan = UninstallPlan {
+                actions: vec![crate::uninstall_plan::UninstallPlanEntry {
+                    kind: "cache",
+                    path: gone.clone(),
+                    planned: PlannedAs::Link { parent: None },
+                }],
+                ..UninstallPlan::default()
+            };
+
+            let (lines, result) = run(&plan);
+            result?;
+            assert_eq!(
+                lines,
+                vec![format!(
+                    "warning: could not tell whether cache {} was removed: the review recorded \
+                     no place for it",
+                    gone.display()
+                )]
+            );
+            Ok(())
+        }
+
         /// A recorded location that cannot be read is neither confirmed present
         /// nor confirmed gone, so the run says it could not check, never
         /// `removed`: only a confirmed "not found" selects `removed`. The location
@@ -1655,12 +1709,18 @@ mod tests {
 
             let (lines, result) = run(&plan);
             result?;
-            assert_eq!(lines.len(), 3, "{lines:?}");
-            assert!(lines.contains(&format!("removed config {}", link.display())));
-            assert!(lines.contains(&format!("removed cache {}", spelled.display())));
-            assert!(
-                !lines.iter().any(|line| line.contains("left cache")),
-                "{lines:?}"
+            // In this order: the cache's line comes last because it is decided
+            // after the data folder that holds it has been removed.
+            assert_eq!(
+                lines,
+                vec![
+                    format!("removed config {}", link.display()),
+                    format!(
+                        "removed data {}",
+                        layout.home.join("bigdisk").join("rocm").display()
+                    ),
+                    format!("removed cache {}", spelled.display()),
+                ]
             );
             assert!(!real.exists(), "the holder was not removed");
             Ok(())
