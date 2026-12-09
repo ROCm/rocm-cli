@@ -587,7 +587,7 @@ pub struct Included {
 ///    `@requires-os:<os>` scenario on a different OS, a
 ///    `@requires-case-sensitive-fs` scenario whose temp root folds letter case,
 ///    a scenario whose effective engine can't start, or a vLLM-serving scenario
-///    on a lane whose pre-warm recorded that vLLM has no build for its SDK
+///    on a lane whose pre-warm recorded that vLLM has no install route for its SDK
 ///    ([`HostCapability::engine_not_applicable`]).
 /// 2. First `expectations.toml` row that applies ([`Expectations::applicable_entries`])
 ///    → `ExpectXfail`.

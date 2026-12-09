@@ -851,12 +851,12 @@ const MAX_CROSS_LINE_VLLM_BUILDS: usize = 64;
 /// 10.2 row's `.rocm102` ones, and the series match (`vllm==0.32.*`) takes the
 /// highest version of them. PEP 440 has no local-version wildcard, but `!=` with
 /// a local version excludes exactly that build, so each such build found is
-/// excluded and the series asked again. A pin with no local version at all is
-/// returned as `vllm===<release>` once anything was excluded: the dependency
-/// probe ([`resolve_vllm_dependencies`]) and the real install
-/// ([`vllm_rocm10_discover_remaining_install_args`]) receive only the pin, and
-/// `==<release>` would also match an excluded `<release>+<local>` build there.
-/// The guard still checks every pin before the install.
+/// excluded and the series asked again. Once anything was excluded, only a pin
+/// whose `rocm` local version names `build`'s line is accepted
+/// ([`local_rocm_matches`] is `Some(true)`); a pin with no `rocm` segment (`+cpu`,
+/// a git-only local version, or none at all) is refused, as the series match
+/// refused the excluded build before this existed, rather than installed in the
+/// place of a ROCm build. The guard still checks every pin before the install.
 ///
 /// Errors carry `uv`'s cause and the excluded builds in their own message, not as
 /// an `anyhow` context: the engine sends an error to the CLI with plain `{}`,
@@ -891,12 +891,20 @@ fn discover_vllm_pin_for_line(
             if skipped.is_empty() {
                 return Ok((pin, None));
             }
-            let pin = match pin.split_once("==") {
-                Some((name, version)) if split_local_version(version).1.is_none() => {
-                    format!("{name}==={version}")
-                }
-                _ => pin,
-            };
+            let names_this_line = pin
+                .split_once("==")
+                .and_then(|(_, version)| split_local_version(version).1)
+                .and_then(|local| local_rocm_matches(local, build.rocm_sdk_version))
+                == Some(true);
+            if !names_this_line {
+                bail!(
+                    "after excluding the vLLM builds whose local version does not name ROCm {} \
+                     ({}), `uv` resolved `{pin}`, which names no ROCm line; refusing it rather \
+                     than installing a build that may not be for ROCm",
+                    build.rocm_sdk_version,
+                    skipped.join(", ")
+                );
+            }
             let note = format!(
                 "Skipped vLLM {}, whose local version does not name ROCm {}; installing \
                  `{pin}`.",
@@ -2944,22 +2952,30 @@ esac"#,
         Ok(())
     }
 
-    /// A plain build found once another line's build of the same release was
-    /// excluded is pinned with `===`, so the probe and the install cannot match
-    /// the excluded `+rocm103` build through `==`.
+    /// After an exclusion, a build that names no ROCm line (plain, `+cpu`, or a
+    /// git-only local version) is refused, as the series match refused the
+    /// excluded build before, rather than installed in place of a ROCm build.
     #[cfg(unix)]
     #[test]
-    fn a_plain_vllm_found_after_a_skip_is_pinned_without_its_local_builds() -> Result<()> {
-        let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(
-            r#"case "$last" in
-  *'!='*) echo ' + vllm==0.32.1' >&2 ;;
+    fn a_vllm_build_naming_no_rocm_line_after_a_skip_is_refused() -> Result<()> {
+        for untagged in ["0.32.1", "0.32.0+cpu", "0.32.1.dev0+gfffffff00.d20261210"] {
+            let (outcome, asked) = discover_ten_two_vllm_with_fake_uv(&format!(
+                r#"case "$last" in
+  *'!='*) echo ' + vllm=={untagged}' >&2 ;;
   *) echo ' + vllm==0.32.1+rocm103' >&2 ;;
-esac"#,
-        )?;
-        let (pin, note) = outcome?;
-        assert_eq!(pin, "vllm===0.32.1");
-        assert!(note.is_some_and(|note| note.contains("`vllm==0.32.1+rocm103`")));
-        assert_eq!(asked, ["vllm==0.32.*", "vllm==0.32.*,!=0.32.1+rocm103"]);
+esac"#
+            ))?;
+            let rendered = outcome
+                .expect_err("an untagged build is refused")
+                .to_string();
+            assert!(
+                rendered.contains(&format!(
+                    "`uv` resolved `vllm=={untagged}`, which names no ROCm line"
+                )) && rendered.contains("`vllm==0.32.1+rocm103`"),
+                "{rendered}"
+            );
+            assert_eq!(asked.len(), 2, "{asked:?}");
+        }
         Ok(())
     }
 

@@ -208,9 +208,9 @@ For `vllm`, the series match takes the highest version in the series, which
 can be a build for another ROCm line when one index serves two lines in one
 series. When the build that discovery finds names another ROCm line, the
 installer excludes that exact build (`vllm==<series>.*,!=<version>+<local>`)
-and asks again, until it finds a build for the SDK's own line. A plain build
-found that way is installed as `vllm===<release>`, so the excluded local build
-of the same release cannot come back. The install output notes the builds it
+and asks again, until it finds a build for the SDK's own line. A build found
+that way whose local version names no ROCm line (a plain, `+cpu` or git-only
+build) is refused rather than installed. The install output notes the builds it
 skipped. Past a fixed number of exclusions it stops, and the error still names
 the cross-line build. When nothing for the SDK's line is left in the series,
 the error lists the builds it excluded, followed by `uv`'s own error.

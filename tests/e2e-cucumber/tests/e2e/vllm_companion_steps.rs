@@ -118,7 +118,6 @@ case "$*" in
         flash-attn==*) echo '2.8.3+rocm{other}' > "{state}/flash-attn" ;;
         amd-aiter===0.1.24.post1) echo 0.1.24.post1 > "{state}/amd-aiter" ;;
         amd-aiter==*) echo '0.1.24.post1+rocm{other}' > "{state}/amd-aiter" ;;
-        vllm===*) echo "${{arg#vllm===}}" > "{state}/vllm" ;;
         vllm==*) echo "${{arg#vllm==}}" > "{state}/vllm" ;;
       esac
     done ;;
