@@ -897,7 +897,7 @@ mod tests {
         std::fs::create_dir_all(site.join("torch")).unwrap();
         std::fs::write(
             site.join("torch").join("__init__.py"),
-            r#"import sys, ctypes
+            r"import sys, ctypes
 from ctypes import wintypes
 sys.platform = 'win32'
 __version__ = '2.7.1+rocm7.1'
@@ -942,7 +942,7 @@ class Dll:
         self.EnumProcessModules = Fn(enum_modules)
 
 ctypes.WinDLL = Dll
-"#,
+",
         )
         .unwrap();
         let interpreter = project_interpreter_running_python3_with(&site);
