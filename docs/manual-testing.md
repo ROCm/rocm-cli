@@ -3359,10 +3359,11 @@ Inside the chat, `/provider <name>` switches the provider. Repeat with
 
 ## 25. Diagnosing A Project's Own Python Environment
 
-The automated scenarios (`diagnose-98` to `diagnose-100`) answer the torch
-probe with a stand-in interpreter, so a real torch is checked here, on a
-machine with an AMD GPU ROCm supports and no NVIDIA GPU. Make two environments
-outside any managed runtime.
+The automated scenarios (`diagnose-98`, `diagnose-99`, `diagnose-103` and
+`diagnose-104`) answer the torch probe with a stand-in interpreter, and
+`diagnose-100` to `diagnose-102` are refusals that run no probe, so a real
+torch is checked here, on a machine with an AMD GPU ROCm supports and no
+NVIDIA GPU. Make two environments outside any managed runtime.
 
 Linux:
 
@@ -3410,3 +3411,11 @@ Expected result:
 - `rocm diagnose --python no-such-dir` prints `--python: no Python interpreter
   at ...` and exits non-zero. With `VIRTUAL_ENV` set to a folder that holds no
   interpreter, `rocm diagnose` prints no note.
+- On Windows, make a third environment as `cpu-env` was made, inside a folder
+  whose name has an accented letter (an `e` with an acute accent), and repeat
+  the `--python` run and the activated run with it from a console on the OEM
+  code page (`chcp 437`). Every line is plain ASCII: the letter prints as
+  `\u{e9}`, and in place of the path the note gives two
+  commands, one with `$env:VIRTUAL_ENV` for PowerShell and one with
+  `"%VIRTUAL_ENV%"` for `cmd.exe`. Pasting the one for your shell reads that
+  environment.

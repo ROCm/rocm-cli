@@ -134,6 +134,10 @@ pub struct E2eWorld {
     /// its stderr by the first step that follows that advice, so later steps
     /// can follow it again after other commands have replaced `cli_stderr`.
     pub suggested_data_dir: Option<String>,
+    /// The folder of the project Python environment a diagnose scenario
+    /// planted, when it is not the default one (`project_python_env` in the
+    /// diagnose steps).
+    pub project_python_env: Option<PathBuf>,
     /// The file a refusal told the user to rename and the name to give it,
     /// read from its stderr by the step that checks the refusal, for the step
     /// that follows that advice after other commands have replaced `cli_stderr`.
@@ -464,6 +468,7 @@ impl Default for E2eWorld {
             serve_runs: None,
             cli_elapsed: None,
             suggested_data_dir: None,
+            project_python_env: None,
             suggested_settings_rename: None,
             concurrent_settings_findings: None,
             remote_env: Vec::new(),

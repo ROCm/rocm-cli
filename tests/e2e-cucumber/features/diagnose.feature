@@ -1565,3 +1565,52 @@ Feature: Diagnosing failures and listing fixes
   Scenario: diagnose-100 - Naming a Python environment that holds no interpreter is refused
     When the user diagnoses this machine for a Python environment that does not exist
     Then the CLI refuses, naming the path where it found no Python interpreter
+
+  # `--python` reads an environment on this machine, so it is refused beside
+  # `--distro`, which examines another machine, and beside `--report`, whose
+  # payload describes the host and never one project. Both are usage errors
+  # refused before the path is looked at, so the environment need not exist and
+  # every lane runs them.
+  @id:diagnose-python-flag-is-refused-with-distro
+  Scenario: diagnose-101 - Naming a Python environment while examining another machine is refused
+    When the user names a Python environment together with --distro
+    Then the CLI refuses it as a usage error naming --python and --distro, before the path is looked at
+
+  @id:diagnose-python-flag-is-refused-with-report
+  Scenario: diagnose-102 - Naming a Python environment for a shared report is refused
+    When the user names a Python environment together with --report
+    Then the CLI refuses it as a usage error naming --python and --report, before the path is looked at
+
+  # What `rocm diagnose` prints stays ASCII (ROCMAI-543), or a Windows console
+  # on the OEM code page shows mojibake, and an environment's path is the
+  # user's: an accented user or project name puts one outside ASCII. The report
+  # escapes the letter; the hint names the `VIRTUAL_ENV` variable, since an
+  # escaped path would not paste back. Linux only, as diagnose-98 and
+  # diagnose-99 are.
+  @id:diagnose-python-flag-reports-a-non-ascii-path-in-ascii @requires-os:linux
+  Scenario: diagnose-103 - Diagnosing a Python environment in a folder with a non-ASCII name prints only ASCII
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment in a folder with a non-ASCII name, whose torch is a CPU-only build
+    When the user diagnoses this machine for that Python environment
+    Then the report names that environment's interpreter with the non-ASCII letter escaped, and prints only ASCII
+
+  @id:diagnose-virtual-env-with-a-non-ascii-path-is-named-through-the-variable @requires-os:linux
+  Scenario: diagnose-104 - An activated environment in a folder with a non-ASCII name is named through VIRTUAL_ENV
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment in a folder with a non-ASCII name, whose torch is a CPU-only build
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the CLI names the command that diagnoses the activated environment through VIRTUAL_ENV, and prints only ASCII
+
+  # A fix command naming that kind of folder cannot be both ASCII and runnable:
+  # pasted, the escaped name adds a folder that does not exist. fix-6 builds its
+  # `export PATH` line from the ROCm install, so the install is planted in such
+  # a folder; the line is printed escaped and commented out, and `--json` from
+  # the same command holds it as built.
+  @id:diagnose-a-fix-command-naming-a-non-ascii-folder-is-commented-out @requires-os:linux
+  Scenario: diagnose-105 - A fix command that names a folder with a non-ASCII name is printed commented out, and --json holds it
+    Given a simulated Linux machine with ROCm missing from PATH
+    And the ROCm install it names is in a folder with a non-ASCII name
+    When the user diagnoses that machine with a rocminfo not found symptom, as text and as JSON
+    Then the PATH cause prints its commands naming that folder escaped and commented out, and prints only ASCII
+    And the JSON from the same diagnosis holds those commands with the folder's real name

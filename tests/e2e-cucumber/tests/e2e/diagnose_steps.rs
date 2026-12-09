@@ -11,7 +11,7 @@ use crate::e2e::tui_driver::{TuiSession, default_timeout};
 // to (diagnose-63/-64) is read from the library's own constant rather than
 // typed again here, so the real binary's output is held to the one string the
 // renderer prints from.
-use rocm_core::diagnose::SYMPTOM_DID_NOT_CONTRIBUTE_NOTE;
+use rocm_core::diagnose::{ESCAPED_COMMAND_NOTE, SYMPTOM_DID_NOT_CONTRIBUTE_NOTE};
 use rocm_core::gguf_fit::{DEDICATED_VRAM_OPENING, SHARED_POOL_OPENING};
 
 /// A symptom string that scores a catalog match on both Linux and Windows. It
@@ -4560,6 +4560,112 @@ async fn user_diagnoses_rocminfo_not_found(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
+/// The ROCm install diagnose-105 plants under [`NON_ASCII_FOLDER`].
+fn non_ascii_rocm_root(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join(NON_ASCII_FOLDER)
+        .join("rocm")
+}
+
+#[given("the ROCm install it names is in a folder with a non-ASCII name")]
+async fn rocm_install_in_a_non_ascii_folder(world: &mut E2eWorld) {
+    // An install root as discovery recognises one, named by ROCM_PATH, which
+    // outranks any install the runner has. Its `bin` is not on PATH.
+    let root = non_ascii_rocm_root(world);
+    std::fs::create_dir_all(root.join(".info")).expect("failed to create the ROCm root");
+    std::fs::write(root.join(".info/version"), "7.14.0\n")
+        .expect("failed to write the ROCm version");
+    world.command_env.push(("ROCM_PATH", root.into_os_string()));
+}
+
+#[when("the user diagnoses that machine with a rocminfo not found symptom, as text and as JSON")]
+async fn user_diagnoses_rocminfo_not_found_text_and_json(world: &mut E2eWorld) {
+    let env = world.command_env.clone();
+    let args = [
+        "diagnose",
+        "--symptom",
+        "rocminfo: command not found",
+        "--top",
+        "20",
+    ];
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+    // The same command with `--json`, as the report's note says to run.
+    world.command_env = env;
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let (json, json_stderr, json_rc) = crate::run_rocm_with_scenario_env(world, &json_args);
+    assert_eq!(json_rc, 0, "{json_stderr}");
+    world.cli_other_output = Some(json);
+}
+
+#[then(
+    "the PATH cause prints its commands naming that folder escaped and commented out, and prints only ASCII"
+)]
+async fn assert_path_cause_commands_commented_out(world: &mut E2eWorld) {
+    assert_printed_ascii(world);
+    let output = world.cli_output.as_ref().expect("no diagnose output");
+    let block = cause_block(output, "fix-6-path").join("\n");
+    let escaped_bin = non_ascii_rocm_root(world)
+        .join("bin")
+        .display()
+        .to_string()
+        .replace(NON_ASCII_FOLDER, NON_ASCII_FOLDER_ESCAPED);
+    assert!(
+        block.contains(&format!("     $ # export PATH=\"{escaped_bin}:$PATH\"\n"))
+            && block.contains(&format!("     $ {ESCAPED_COMMAND_NOTE}")),
+        "the export line must be commented out, with the note under the commands:\n{block}"
+    );
+    assert!(
+        !block
+            .lines()
+            .any(|line| line.contains(NON_ASCII_FOLDER_ESCAPED)
+                && line
+                    .trim_start()
+                    .strip_prefix("$ ")
+                    .is_some_and(|rest| !rest.starts_with('#'))),
+        "no runnable line may name the escaped folder:\n{block}"
+    );
+}
+
+#[then("the JSON from the same diagnosis holds those commands with the folder's real name")]
+async fn assert_path_cause_json_holds_the_real_commands(world: &mut E2eWorld) {
+    let json = world
+        .cli_other_output
+        .as_ref()
+        .expect("no diagnose --json output");
+    let report: serde_json::Value = serde_json::from_str(json).expect("--json is JSON");
+    let fix = &report["matched"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["id"] == "fix-6-path")
+        .unwrap_or_else(|| panic!("no fix-6-path in --json:\n{json}"))["fix"];
+    assert!(json.is_ascii(), "--json must be ASCII on the wire:\n{json}");
+    let bin = non_ascii_rocm_root(world).join("bin").display().to_string();
+    let export = format!("export PATH=\"{bin}:$PATH\"");
+    let commands: Vec<&str> = fix["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    // The export line itself, and the line that saves it to the shell's rc.
+    assert_eq!(commands.first(), Some(&export.as_str()), "{fix}");
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.starts_with("echo ") && c.contains(&export)),
+        "{fix}"
+    );
+}
+
 #[then("the PATH cause prints a verify line that shows the GPU with rocminfo alone")]
 async fn assert_diagnose_path_verify_is_rocminfo_alone(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no diagnose output");
@@ -6919,9 +7025,12 @@ async fn assert_named_groups_exist(world: &mut E2eWorld) {
 
 // ── A project's own Python environment (ROCMAI-915) ────────────────
 
-/// The folder of the project environment diagnose-98 to diagnose-100 use,
-/// under the isolated root.
+/// The folder of the project environment diagnose-98 to diagnose-104 use,
+/// under the isolated root, unless a step planted it elsewhere.
 fn project_python_env(world: &E2eWorld) -> std::path::PathBuf {
+    if let Some(env) = &world.project_python_env {
+        return env.clone();
+    }
     world
         .isolated_root
         .as_ref()
@@ -6984,6 +7093,97 @@ async fn project_env_with_a_cpu_only_torch(world: &mut E2eWorld) {
     .expect("failed to write the project interpreter");
 }
 
+#[given(
+    "a project Python environment in a folder with a non-ASCII name, whose torch is a CPU-only build"
+)]
+async fn project_env_in_a_non_ascii_folder(world: &mut E2eWorld) {
+    // An accented user or project name, as a home folder on Windows often has.
+    world.project_python_env = Some(
+        world
+            .isolated_root
+            .as_ref()
+            .expect("no isolated root")
+            .path()
+            .join(NON_ASCII_FOLDER)
+            .join(".venv"),
+    );
+    project_env_with_a_cpu_only_torch(world).await;
+}
+
+/// The non-ASCII folder diagnose-103 to diagnose-105 plant their environment
+/// or ROCm install in, and how `rocm diagnose` spells it in ASCII. The space
+/// makes a command that leaves the folder unquoted split it in two.
+const NON_ASCII_FOLDER: &str = "my proj\u{e9}t";
+const NON_ASCII_FOLDER_ESCAPED: &str = "my proj\\u{e9}t";
+
+/// What a run of `rocm diagnose` printed, both streams, must be ASCII
+/// (ROCMAI-543).
+fn assert_printed_ascii(world: &E2eWorld) {
+    let stdout = world.cli_output.as_ref().expect("no diagnose output");
+    let stderr = world.cli_stderr.as_ref().expect("no diagnose stderr");
+    assert_eq!(world.cli_rc, Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.is_ascii(), "stdout is not ASCII:\n{stdout}");
+    assert!(stderr.is_ascii(), "stderr is not ASCII:\n{stderr}");
+}
+
+#[then(
+    "the report names that environment's interpreter with the non-ASCII letter escaped, and prints only ASCII"
+)]
+async fn assert_non_ascii_env_reported_in_ascii(world: &mut E2eWorld) {
+    assert_printed_ascii(world);
+    let stdout = world.cli_output.as_ref().expect("no diagnose output");
+    let python = rocm_core::runtime_python_executable_in_env(&project_python_env(world))
+        .display()
+        .to_string()
+        .replace(NON_ASCII_FOLDER, NON_ASCII_FOLDER_ESCAPED);
+    assert!(
+        stdout.starts_with(&format!("Python environment: {python} (from --python)\n")),
+        "{stdout}"
+    );
+}
+
+#[then(
+    "the CLI names the command that diagnoses the activated environment through VIRTUAL_ENV, and prints only ASCII"
+)]
+async fn assert_non_ascii_env_hint_names_the_variable(world: &mut E2eWorld) {
+    assert_printed_ascii(world);
+    let stderr = world.cli_stderr.as_ref().expect("no diagnose stderr");
+    let command = stderr
+        .lines()
+        .find(|line| line.contains("rocm diagnose --python"))
+        .and_then(|line| line.split('`').nth(1))
+        .unwrap_or_else(|| panic!("no `rocm diagnose --python` command on stderr:\n{stderr}"));
+    assert_eq!(
+        shlex::split(command),
+        Some(
+            ["rocm", "diagnose", "--python", "$VIRTUAL_ENV"]
+                .map(str::to_owned)
+                .to_vec()
+        ),
+        "{stderr}"
+    );
+    // Pasted into the shell the environment is activated in, the argument
+    // expands to the environment's folder, which diagnose-103 shows `--python`
+    // reads. A single-quoted `'$VIRTUAL_ENV'` splits the same way above and
+    // would not expand.
+    let argument = command
+        .strip_prefix("rocm diagnose --python ")
+        .unwrap_or_else(|| panic!("the command names something else: {command}"));
+    let env = project_python_env(world);
+    let expanded = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("printf '%s' {argument}"))
+        .env("VIRTUAL_ENV", &env)
+        .output()
+        .expect("failed to run sh");
+    assert_eq!(
+        std::ffi::OsStr::new(&String::from_utf8_lossy(&expanded.stdout).into_owned()),
+        env.as_os_str(),
+        "{command}"
+    );
+    assert!(stderr.contains(NON_ASCII_FOLDER_ESCAPED), "{stderr}");
+}
+
 #[when("the user diagnoses this machine for that Python environment")]
 async fn user_diagnoses_project_python_env(world: &mut E2eWorld) {
     let env = project_python_env(world).display().to_string();
@@ -7041,6 +7241,37 @@ async fn assert_missing_python_env_refused(world: &mut E2eWorld) {
         "{stderr}"
     );
     // Nothing was diagnosed in its place.
+    let stdout = world.cli_output.as_ref().expect("no diagnose output");
+    assert!(stdout.trim().is_empty(), "{stdout}");
+}
+
+#[when(regex = r"^the user names a Python environment together with (--distro|--report)$")]
+async fn user_names_python_env_with(world: &mut E2eWorld, other: String) {
+    let missing = project_python_env(world).display().to_string();
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["diagnose", "--python", &missing, &other]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then(
+    regex = r"^the CLI refuses it as a usage error naming --python and (--distro|--report), before the path is looked at$"
+)]
+async fn assert_python_env_refused_with(world: &mut E2eWorld, other: String) {
+    let stderr = world.cli_stderr.as_ref().expect("no diagnose stderr");
+    // clap's usage-error exit code, not a refusal from reading the path.
+    assert_eq!(world.cli_rc, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("cannot be used with")
+            && stderr.contains("--python")
+            && stderr.contains(&other),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("no Python interpreter at"),
+        "the path was looked at before the conflict was refused: {stderr}"
+    );
     let stdout = world.cli_output.as_ref().expect("no diagnose output");
     assert!(stdout.trim().is_empty(), "{stdout}");
 }
