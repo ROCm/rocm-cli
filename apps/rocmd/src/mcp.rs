@@ -561,7 +561,7 @@ pub(crate) fn handle_mcp_tool_call(paths: &AppPaths, params: &Value) -> Result<V
     match name {
         "examine" => {
             let examine = ExamineSummary::gather()?;
-            let output = run_rocm_capture(&["examine"])?;
+            let output = run_rocm_capture(&["examine", "--verbose"])?;
             let text = command_capture_text(&output);
             if output.exit_status == 0 {
                 Ok(tool_success(text, json!(examine)))

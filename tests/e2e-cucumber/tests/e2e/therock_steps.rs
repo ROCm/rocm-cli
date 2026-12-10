@@ -2427,7 +2427,7 @@ async fn assert_install_used_next_source(world: &mut E2eWorld) {
 
 #[then("the install requested the device extras for this host's detected GPU")]
 async fn assert_install_used_detected_device_target(world: &mut E2eWorld) {
-    let (examine_stdout, _, _) = crate::run_rocm(world, &["examine"]);
+    let (examine_stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
     let detected = examine_stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("detected_gfx_target: "))

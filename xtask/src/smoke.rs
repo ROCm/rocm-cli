@@ -759,7 +759,7 @@ fn checks_for(host: Host) -> Vec<Check> {
 
 fn checks_before_platform_gate(host: Host) -> Vec<Check> {
     vec![
-        Check::new("rocm examine", Bin::Rocm, &["examine"])
+        Check::new("rocm examine", Bin::Rocm, &["examine", "--verbose"])
             .contains("rocm examine")
             .contains("default_engine:")
             .contains("managed_runtimes: 0")
@@ -1297,7 +1297,7 @@ mod tests {
     fn pinned_table(host: Host) -> Vec<&'static str> {
         let windows = host == Host::NativeWindows;
         let mut table = vec![
-            r#"rocm examine | rocm ["examine"] | =contains["rocm examine", "default_engine:", "managed_runtimes: 0", "managed_services: 0"]"#,
+            r#"rocm examine | rocm ["examine", "--verbose"] | =contains["rocm examine", "default_engine:", "managed_runtimes: 0", "managed_services: 0"]"#,
             r#"rocm engines list | rocm ["engines", "list"] | =contains["lemonade", "vllm"]"#,
             r#"rocm config set telemetry off | rocm ["config", "set-telemetry", "off"] | =contains["telemetry mode set to off", "policy: disabled"]"#,
             r#"rocm config show | rocm ["config", "show"] | =contains["telemetry_mode: off", "telemetry_policy: disabled"]"#,
