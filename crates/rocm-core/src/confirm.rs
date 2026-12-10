@@ -43,8 +43,9 @@ use std::io::{BufRead, IsTerminal, Write, stdin, stdout};
 ///
 /// A script can tell "the user declined, nothing the question guarded changed"
 /// from success (0) and from a failure (1). It is `rocm fix`'s published
-/// `declined` code ([`crate::fix_exit::DECLINED`], which the manifest test holds
-/// to a literal), taken from there so the two cannot differ.
+/// `declined` code ([`crate::fix_exit::DECLINED`]), taken from there so the two
+/// cannot differ; `the_declined_exit_code_is_five_and_is_fixs_declined_code` below
+/// pins the number to a literal.
 ///
 /// Today `rocm fix`, `rocm uninstall`, `rocm runtimes uninstall` and
 /// `rocm storage remove-downloads` / `remove-old-installs` end a typed no with
