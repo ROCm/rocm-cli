@@ -133,7 +133,9 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         /// `rocm runtimes list` shows which is which.
         #[arg(long)]
         devel: bool,
-        /// Resolve the install plan without changing files.
+        /// Resolve the install plan without changing files. If no exact GPU
+        /// target can be determined, which a real install refuses, the plan
+        /// prints with a `dry_run_refusal:` line and the command exits 1.
         ///
         /// Downloads no uv and prepares no Python. For ROCm 10 and newer on a
         /// host with no uv installed, the plan marks the package versions it
@@ -437,12 +439,8 @@ pub(crate) enum ComfyuiCommand {
     },
 }
 
-// The doc comments below are `--help` output, one of the four user-facing
-// surfaces that describe these commands. When a command's flags, defaults,
-// arguments, or observable behaviour change here, change the other three in the
-// same commit too (AGENTS.md section 5): README.md, docs/testing.md, and
-// docs/manual-testing.md. `--help` is the one most often left behind, because
-// it is the only one of the four that is not a Markdown file.
+// The doc comments below are `--help` output; AGENTS.md section 5 says what
+// changes in the same change when a command's behaviour changes here.
 #[derive(Subcommand, Debug)]
 pub(crate) enum ServicesCommand {
     /// Show currently running local model servers, and count the records that

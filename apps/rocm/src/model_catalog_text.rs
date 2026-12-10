@@ -310,7 +310,7 @@ fn recipe_engine_allowed(
 /// host", so an unmeasured host filters nothing here — the same rule the
 /// memory gate follows when `fit` is `None`. The verdict is
 /// [`engine_recipe_gfx_support`] rather than a second comparison of the family
-/// strings, so this listing and `serve_cmd`'s own AIM gate cannot drift into
+/// strings, so this listing and `serve_aim.rs`'s AIM pre-flight cannot drift into
 /// disagreeing about which host can run a recipe.
 fn recipe_engine_gfx_unsupported(
     recipe: &ModelRecipeRecord,

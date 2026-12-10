@@ -193,7 +193,7 @@ pub(super) fn check_16_vllm_oom(
         "{} If instead the model genuinely does not fit in this GPU's VRAM, lowering the \
          reservation will not help - use a smaller or quantized model (rocm-cli serves one \
          model on a single GPU; it does not shard a model across GPUs).",
-        crate::VLLM_GPU_MEMORY_UTILIZATION_HINT
+        crate::vllm_oom_hint_without_launch_context()
     );
     let fix = Fix {
         summary,
@@ -205,6 +205,10 @@ pub(super) fn check_16_vllm_oom(
             "# or steer vLLM onto a less-busy device:".to_owned(),
             "rocm serve <model> --gpu-memory-utilization 0.5".to_owned(),
             "rocm serve <model> --gpu <index>".to_owned(),
+            "# A GPU that shares system memory is already reserved at 0.3 by `rocm serve`".to_owned(),
+            "# when you chose no value. There, try a smaller fraction instead, or free memory".to_owned(),
+            "# other applications hold:".to_owned(),
+            "rocm serve <model> --engine vllm --gpu-memory-utilization <fraction below 0.3>".to_owned(),
             "# Case 2 -- the model genuinely does not fit: the reservation is not the".to_owned(),
             "# problem; pick a smaller or quantized model (single-GPU serving only).".to_owned(),
         ],
@@ -774,13 +778,19 @@ pub(super) fn check_24_vllm_gpu_memory_fault(
         return zero(ID, TITLE);
     }
     let fix = Fix {
-        summary: "vLLM faulted on the GPU while filling its KV cache. A smaller reservation can avoid it: re-run with --gpu-memory-utilization set well below vLLM's default, which is a workaround, not a fix for the underlying fault.".to_owned(),
+        summary: format!(
+            "vLLM faulted on the GPU while filling its KV cache. A smaller reservation can avoid it: re-run with --gpu-memory-utilization set well below vLLM's default, which is a workaround, not a fix for the underlying fault. `rocm serve` already reserves {} on a GPU that shares system memory when you chose no value, so if the fault happened there, try a smaller fraction or free memory other applications hold.",
+            crate::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION
+        ),
         commands: vec![
             "# Reserve a smaller share of GPU memory for the KV cache:".to_owned(),
             "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3".to_owned(),
+            "# `rocm serve` already reserves 0.3 on a GPU that shares system memory, when you".to_owned(),
+            "# chose no value. If the fault persists there, try a smaller fraction:".to_owned(),
+            "rocm serve <model> --engine vllm --gpu-memory-utilization <fraction below 0.3>".to_owned(),
         ],
         fix_id: ID.to_owned(),
-        verify: "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3   # re-run and watch for a clean startup".to_owned(),
+        verify: "rocm serve <model> --engine vllm <case-appropriate options above>   # re-run and watch for a clean startup".to_owned(),
         notes: vec![
             "This lowers how much memory vLLM asks for; it does not repair the fault. If it still fails at a small value, or you need the larger cache, the fault is in the GPU runtime or driver stack underneath vLLM (on WSL2, ROCDXG and the host driver), so report it with the runtime version and the full log.".to_owned(),
             "This entry is keyword-matched from the error text alone; it does not look at this machine's GPU or memory, so pass the failure with --symptom and include the lines around it that name vLLM.".to_owned(),
@@ -2502,6 +2512,48 @@ mod tests {
                 assert!(!top.fix.as_ref().expect("a plan").auto_applicable);
             }
         }
+    }
+
+    #[test]
+    fn the_oom_summary_carries_the_shared_memory_caveat() {
+        // `diagnose` reads a pasted error, not a launch, so it cannot tell whether
+        // the failed server was on vLLM's own ~90% default or on the smaller
+        // reservation `rocm serve` applies on a GPU that shares system memory. The
+        // summary says both, through `vllm_oom_hint_without_launch_context`; the
+        // bare constant would tell an APU user to lower a reservation that is
+        // already 0.3 as if it were ~90%.
+        let report = diagnose(&linux_base(), "vllm: HIP out of memory");
+        let oom = report
+            .matched
+            .iter()
+            .find(|d| d.id == "fix-16-vllm-oom")
+            .expect("HIP out of memory must match");
+        let summary = &oom.fix.as_ref().expect("a plan").summary;
+        assert!(
+            summary.contains(crate::VLLM_SHARED_MEMORY_DEFAULT_CAVEAT),
+            "{summary}"
+        );
+        assert!(
+            summary.starts_with(crate::VLLM_GPU_MEMORY_UTILIZATION_HINT),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn the_fault_summary_names_the_fraction_rocm_serve_applies() {
+        // Built from the constant the serve transform applies, like the
+        // `fix-24` catalog rationale (tied to it by
+        // `the_static_recipes_name_the_fraction_rocm_serve_applies`), so the
+        // `diagnose` summary cannot keep naming a number nobody applies.
+        let report = diagnose(&linux_base(), FAULT_APERTURE);
+        let top = &report.matched[0];
+        assert_eq!(top.id, "fix-24-vllm-gpu-memory-fault");
+        let summary = &top.fix.as_ref().expect("a plan").summary;
+        let figure = format!(
+            "already reserves {}",
+            crate::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION
+        );
+        assert!(summary.contains(&figure), "{summary}");
     }
 
     #[test]

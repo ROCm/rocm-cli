@@ -587,7 +587,7 @@ pub struct Included {
 ///    `@requires-os:<os>` scenario on a different OS, a
 ///    `@requires-case-sensitive-fs` scenario whose temp root folds letter case,
 ///    a scenario whose effective engine can't start, or a vLLM-serving scenario
-///    on a lane whose pre-warm recorded that vLLM has no build for its SDK
+///    on a lane whose pre-warm recorded that vLLM has no install route for its SDK
 ///    ([`HostCapability::engine_not_applicable`]).
 /// 2. First `expectations.toml` row that applies ([`Expectations::applicable_entries`])
 ///    → `ExpectXfail`.
@@ -811,12 +811,11 @@ mod tests {
                 is_wsl: false,
                 gfx_target: Some("gfx942".into()),
                 has_amd_gpu: true,
-                // A job reaching all eight of an MI300X host's GPUs. This is
-                // not the (retired) self-hosted MI300X lane, whose job had seen one KFD GPU
-                // node (docs/ci-hardware-testing.md, "GPU visibility on the
-                // hardware pool"), so a test resolving `ExpectPass` for a
-                // `@requires-multi-gpu` scenario here does not mean that lane
-                // runs it.
+                // A job reaching all eight of an MI300X host's GPUs. A real
+                // lane's job can reach fewer (the `w7900` arm below records a
+                // count that differs between runs), so a test resolving
+                // `ExpectPass` for a `@requires-multi-gpu` scenario here does
+                // not mean any lane runs it.
                 amd_gpu_count: Some(8),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "vllm".into(),
@@ -3121,7 +3120,7 @@ flaky = true
     }
 
     /// The pre-warm recorded that vLLM cannot be installed into the runtime
-    /// (the unpinned nightly SDK has no vLLM wheels yet): the scenarios that
+    /// (the unpinned nightly SDK has no vLLM install route yet): the scenarios that
     /// would serve with vLLM are not applicable, and nothing else changes.
     #[test]
     fn an_engine_the_prewarm_could_not_install_makes_its_scenarios_not_applicable() {

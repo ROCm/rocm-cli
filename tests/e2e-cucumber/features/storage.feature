@@ -20,3 +20,12 @@ Feature: Storage cleanup
     When the user removes the downloaded files without confirming
     Then the removal is refused and the user is told to confirm explicitly
     And the downloaded file is still there
+
+  # The assistant reads the same report through its `rocm_command` tool (here
+  # without a model, through the hidden `rocm mcp-call`). Both classifiers call
+  # `storage report` read-only, but the chat's in-process executor had no arm for
+  # it and refused it as unsupported.
+  @id:storage-assistant-reads-the-disk-report
+  Scenario: storage-02 - The assistant can read what ROCm CLI keeps on disk
+    When the assistant asks what ROCm CLI is keeping on disk
+    Then the report says which of its folders can be downloaded again

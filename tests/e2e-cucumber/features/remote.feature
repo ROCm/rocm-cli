@@ -200,3 +200,15 @@ Feature: Working with GPU machines over a private network
     When the user asks to stop the session on that machine by the name "gpu-box.example-tailnet.ts.net"
     Then the user is told "gpu-box.example-tailnet.ts.net" also matches the refused record
     And both session records are left in place
+
+  # `remote doctor` changes nothing, but it opens an ssh session to a machine
+  # the model named, so the assistant has to be approved before it runs it. Called
+  # here without approval, through the hidden `rocm mcp-call` the chat and the
+  # dashboard use for the assistant's `rocm_command` tool, it is refused. That
+  # `remote targets` and `remote status` are still read-only for the classifiers
+  # and not run by the assistant is held by the table in
+  # `apps/rocm/src/tool_policy.rs`, not by a scenario.
+  @id:remote-assistant-doctor-needs-approval
+  Scenario: remote-23 - The assistant has to be approved before it checks a remote machine
+    When the assistant asks to check the health of a remote machine
+    Then the call is refused as needing approval

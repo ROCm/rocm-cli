@@ -942,9 +942,15 @@ Feature: Diagnosing failures and listing fixes
   # however weak, so it is not a verdict that the entry explains the error. The
   # misconfiguration is an unneeded GPU override in the environment the CLI
   # examines, which every lane reads the same way, so this holds on Linux,
-  # Windows and WSL alike. The paste is an ISA error, which no host state scores
-  # on its own and which names nothing the override entry reads, so the two
-  # answers cannot depend on the runner.
+  # Windows and WSL alike. The paste is an ISA error, whose keyword weight
+  # outlasts what the runner's own torch can subtract from the cause it raises
+  # and which names nothing the override entry reads, so the two answers cannot
+  # depend on the runner. One
+  # runner would differ, and none in CI is known to: a desktop with an AMD APU
+  # beside a discrete AMD GPU, no device mask, and a torch that covers the
+  # discrete GPU only. There the architecture cause steps back for the
+  # integrated-GPU cause, which the paste is credited to instead (the unit test
+  # an_isa_error_beside_a_set_aside_igpu_ranks_fix_9_not_fix_1).
   @id:diagnose-json-says-which-causes-the-paste-contributed-to
   Scenario: diagnose-62 - A tool can tell which causes the pasted error contributed to
     Given a machine with a known misconfiguration in its environment
@@ -1524,3 +1530,167 @@ Feature: Diagnosing failures and listing fixes
     Given a user who pasted a GPU memory fault that does not name vLLM
     When the user asks the CLI to diagnose that symptom, naming vLLM as the engine it came from
     Then the CLI reports the vLLM GPU memory fault as an established cause
+
+  # A framework build that lacks this GPU's kernels also shows up as HIP
+  # refusing the kernel file it was given, and as rocBLAS or hipBLASLt not
+  # finding the TensileLibrary file for the GPU's target. The assertion is that
+  # the paste contributed to the architecture cause, not that the cause ranks
+  # or matches: on a lane whose own torch covers its GPU, check_1_arch_not_in_wheel
+  # subtracts 30, and each paste's keyword weight is above that, so the cause
+  # stays listed and credited to the paste on every lane. One
+  # runner would differ, and none in CI is known to: a desktop with an AMD APU
+  # beside a discrete AMD GPU, no device mask, and a torch that covers the
+  # discrete GPU only. There the architecture cause steps back for the
+  # integrated-GPU cause, which the paste is credited to instead (the unit test
+  # an_isa_error_beside_a_set_aside_igpu_ranks_fix_9_not_fix_1).
+  @id:diagnose-invalid-kernel-file-is-traced-to-the-build-arch-list
+  Scenario: diagnose-98 - An invalid kernel file error contributes to the framework-architecture cause
+    Given a pasted error saying the GPU's kernel file is invalid
+    When the user asks for a diagnosis with that paste, in machine-readable form
+    Then the paste is reported as contributing to the cause it describes
+
+  @id:diagnose-missing-tensile-library-is-traced-to-the-build-arch-list
+  Scenario: diagnose-99 - A missing math-library kernel file contributes to the framework-architecture cause
+    Given a pasted error saying the math library has no kernel file for the GPU
+    When the user asks for a diagnosis with that paste, in machine-readable form
+    Then the paste is reported as contributing to the cause it describes
+
+  # The architecture cause names a PyTorch build for the GPU's own target, as
+  # the alternative to reinstalling the torch that failed: a torch the CLI
+  # cannot import may be one of the user's own, which only a reinstall where it
+  # is fixes. The host is simulated as in diagnose-58, with a Strix Halo
+  # (gfx1151) as its only GPU, a Python with no torch and llama.cpp binaries
+  # that answer nothing ahead of the runner's, so neither the runner's card nor
+  # its frameworks decide the remedy. The named command is then held to
+  # existing and accepting the flag it is named with. A managed runtime's torch
+  # gets the install as the line to run, which diagnose-104 covers.
+  @id:diagnose-arch-remedy-installs-for-the-gpus-own-target @requires-os:linux
+  Scenario: diagnose-100 - With no PyTorch the CLI can read, the remedy for an ISA error names a build for the GPU's own target
+    Given a simulated Linux machine whose only GPU is a Strix Halo, with no PyTorch the CLI can import
+    When the user diagnoses that machine with an error saying the GPU code does not match the GPU
+    Then the architecture cause names the SDK install for that GPU's own target beside a reinstall of torch
+    And the named SDK install command accepts the flag it is named with
+
+  # On a desktop with an APU beside a discrete GPU, the integrated GPU is the
+  # one the integrated-GPU cause advises hiding, and upstream PyTorch wheels do
+  # not cover it. A torch that covers the discrete GPU is then not at fault,
+  # and the architecture cause must not rank "reinstall torch" first with
+  # nothing pasted. The desktop is simulated: a native Linux root whose kernel
+  # topology has a gfx1103 and a gfx1100, a `rocminfo` stand-in that reports
+  # the first as an APU, and a `python` stand-in whose torch lists gfx1100
+  # alone. Every device mask is cleared, so a runner's own mask cannot decide
+  # the answer.
+  @id:diagnose-arch-cause-sets-aside-the-integrated-gpu @requires-os:linux
+  Scenario: diagnose-101 - A PyTorch build that covers the discrete GPU is not blamed for the integrated one beside it
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with no GPU hidden from the runtime
+    Then the architecture cause is not reported, and the integrated-GPU cause is
+
+  # Once a device mask is set the user has chosen which GPU the runtime uses,
+  # and which one an index names is not read, so the integrated GPU is judged
+  # too. Its target is missing from the build, so the cause is reported, but
+  # every line of its remedy is a comment: an install keyed on the integrated
+  # GPU would leave a discrete GPU the user chose without kernels.
+  @id:diagnose-arch-cause-judges-every-gpu-behind-a-device-mask @requires-os:linux
+  Scenario: diagnose-102 - Behind a device mask, the architecture cause names the integrated GPU and runs nothing
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with a device mask set
+    Then the architecture cause names the integrated GPU's target and gives no command to run
+
+  # The HIP runtime honours CUDA_VISIBLE_DEVICES as well as its own masks, so a
+  # GPU picked through it may already leave the integrated GPU hidden, and the
+  # integrated-GPU cause cannot say the runtime sees both. It is still listed,
+  # since the pairing itself is still there.
+  @id:diagnose-igpu-cause-reads-cuda-visible-devices-as-a-mask @requires-os:linux
+  Scenario: diagnose-103 - With a GPU picked through CUDA_VISIBLE_DEVICES, the integrated-GPU cause does not claim the runtime sees both GPUs
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with the GPU picked through CUDA_VISIBLE_DEVICES
+    Then the integrated-GPU cause does not claim the runtime sees both GPUs
+
+  # Where the torch judged is a managed runtime's, the architecture cause's
+  # remedy installs PyTorch built for the GPU's own target as the line to run,
+  # and its verify line reads the managed runtime that install makes. The host
+  # is the simulated Strix Halo of diagnose-100, with a runtime record whose
+  # interpreter answers the torch probe with an arch list that lacks gfx1151.
+  # The advised command is then held to existing and accepting the flag it is
+  # advised with.
+  @id:diagnose-arch-remedy-installs-for-a-managed-runtime @requires-os:linux
+  Scenario: diagnose-104 - For a managed runtime's PyTorch, the remedy installs a build for the GPU's own target
+    Given a simulated Linux machine whose only GPU is a Strix Halo, with a managed runtime whose PyTorch lacks it
+    When the user diagnoses that machine with an error saying the GPU code does not match the GPU
+    Then the architecture cause tells the user to install the SDK for that GPU's own target
+    And the advised SDK install command accepts the flag it is advised with
+
+  # On the desktop of diagnose-101, an ISA error from the integrated GPU is
+  # that GPU's to answer, by hiding it. rocBLAS follows its failure with the
+  # list of library files it has, which names the discrete GPU's target too;
+  # the paste is still the integrated GPU's.
+  @id:diagnose-igpu-isa-error-goes-to-the-igpu-cause @requires-os:linux
+  Scenario: diagnose-105 - An ISA error from the integrated GPU is credited to the integrated-GPU cause
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with rocBLAS's error for the integrated GPU pasted
+    Then the paste is credited to the integrated-GPU cause, not the architecture cause
+
+  # A machine with an AMD GPU and an NVIDIA GPU, simulated rather than required:
+  # a stand-in `lspci` ahead on PATH lists one card of each vendor, and an empty
+  # host root (the mechanism diagnose-40 uses) keeps the runner's KFD nodes out
+  # and has a WSL2 lane examined as Linux. Every `rocm` run starts without the
+  # runner's GPU-visibility variables and gets only the ones the scenario sets.
+  # HIP reads CUDA_VISIBLE_DEVICES whenever HIP_VISIBLE_DEVICES is unset, so a
+  # list set for the NVIDIA card also picks the AMD ones. With no error pasted
+  # the entry is advice: it says what HIP reads without predicting which GPUs
+  # that leaves, so it scores below the match threshold. Linux only: Windows
+  # lists its GPUs through WMI, which no scenario stands in for, so the Windows
+  # side of `check_26_mixed_vendor_gpus` is covered by the unit tests in
+  # crates/rocm-core/src/diagnose/host.rs.
+  @id:diagnose-mixed-vendor-cuda-list-reaches-hip @requires-os:linux
+  Scenario: diagnose-106 - On a machine with AMD and NVIDIA GPUs, a CUDA device list that HIP reads is listed as advice with a plan that removes it
+    Given a machine with an AMD GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one
+    When the user asks the CLI to diagnose that simulated machine, in machine-readable form
+    Then the CLI lists the CUDA device list reaching HIP as advice, not as a cause
+    And the fix named for it prints a plan that takes the list away from ROCm programs
+    And once CUDA_VISIBLE_DEVICES is unset the entry is no longer listed
+
+  # fix-9 says the runtime sees both AMD GPUs only when nothing narrows what HIP
+  # sees, and a CUDA list HIP reads does. The simulated machine adds an AMD APU
+  # (a Radeon 780M, which the marketing-name table places as an APU) to the one
+  # in diagnose-106.
+  @id:diagnose-igpu-entry-counts-a-cuda-list-hip-reads @requires-os:linux
+  Scenario: diagnose-107 - With an APU, a discrete AMD GPU and an NVIDIA GPU, a CUDA device list keeps fix-9 from saying HIP sees both AMD GPUs
+    Given a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one
+    When the user asks the CLI to diagnose that simulated machine, in machine-readable form
+    Then the integrated-GPU entry does not say the runtime sees both AMD GPUs
+
+  # vLLM refuses to start when HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES
+  # differ, and `rocm serve` sets the first for its vLLM engine, so with a CUDA
+  # list in the shell the refusal is this setting's on any machine: the pasted
+  # error turns the advice into the cause, and the text report names its fix as
+  # the next step. Same simulated machine as diagnose-106. The advice side of the
+  # text report (never the top-ranked cause) is held by a unit test,
+  # `the_mixed_vendor_entry_is_advice_and_keeps_the_upstream_route` in
+  # diagnose/host.rs: on a real runner other host entries outrank the advice
+  # score, so a scenario could not tell the two apart.
+  @id:diagnose-mixed-vendor-vllm-refusal-is-the-cause @requires-os:linux
+  Scenario: diagnose-108 - On a machine with AMD and NVIDIA GPUs, vLLM's refusal of differing device lists is reported as caused by the CUDA list
+    Given a machine with an AMD GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one
+    When the user pastes "ValueError: Inconsistent GPU visibility env vars: HIP_VISIBLE_DEVICES='0' vs CUDA_VISIBLE_DEVICES='1'." into a diagnosis of that simulated machine, in machine-readable form
+    Then the CLI reports the CUDA device list "1" as the established cause
+    And the text report names its fix as the next step
+
+  # An empty CUDA list, with HIP_VISIBLE_DEVICES unset, is the list HIP reads,
+  # and it selects no GPU on any machine (rocclr's flag loader stores the empty
+  # value as a space). A no-device error pasted under it is that setting's.
+  @id:diagnose-mixed-vendor-empty-cuda-list-is-the-cause-of-no-device @requires-os:linux
+  Scenario: diagnose-109 - On a machine with AMD and NVIDIA GPUs, a no-device error under an empty CUDA device list is reported as caused by it
+    Given a machine with an AMD GPU and an NVIDIA GPU, with CUDA_VISIBLE_DEVICES set empty and no HIP one
+    When the user pastes "RuntimeError: No HIP GPUs are available" into a diagnosis of that simulated machine, in machine-readable form
+    Then the CLI reports the CUDA device list "" as the established cause
+
+  # An empty HIP_VISIBLE_DEVICES is set, not unset: HIP reads it and sees no
+  # GPU, so fix-9 must not say the runtime sees both AMD GPUs. Same simulated
+  # machine as diagnose-107.
+  @id:diagnose-igpu-entry-counts-an-empty-hip-list @requires-os:linux
+  Scenario: diagnose-110 - With an APU, a discrete AMD GPU and an NVIDIA GPU, an empty HIP_VISIBLE_DEVICES keeps fix-9 from saying HIP sees both AMD GPUs
+    Given a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with HIP_VISIBLE_DEVICES set empty
+    When the user asks the CLI to diagnose that simulated machine, in machine-readable form
+    Then the integrated-GPU entry does not say the runtime sees both AMD GPUs

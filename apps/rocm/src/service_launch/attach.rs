@@ -7,6 +7,7 @@
 
 use super::endpoint_auth::drop_orphaned_endpoint_key_on_already_running;
 use super::helper_autostart::ensure_background_helper_running_quiet;
+use super::launch_recipe::RequestedRecipe;
 use super::readiness::{
     StopWatch, managed_engine_exit_failure_detail, managed_service_stop_was_requested,
     mark_service_failed,
@@ -15,6 +16,7 @@ use super::spawn::{ManagedSpawn, spawn_managed_engine_child};
 use super::start::render_endpoint_client_config;
 use crate::record_cli_audit_event;
 use crate::serve_port;
+use crate::serve_recipe::print_shared_memory_default_note;
 use crate::service_hints;
 use crate::services_text::{
     render_service_action_result, render_service_action_result_with_helper_note,
@@ -64,6 +66,7 @@ pub(crate) fn run_attached_service(
     gpu_indices: &[u32],
     runtime_id: Option<&str>,
     env_id: Option<&str>,
+    shared_memory_default_wanted: bool,
     endpoint_api_key: Option<&str>,
     launch_lock: rocm_core::FileLock,
     require_api_key: bool,
@@ -82,7 +85,7 @@ pub(crate) fn run_attached_service(
         gpu_indices,
         runtime_id,
         env_id,
-        resolve.engine_recipe.as_ref(),
+        RequestedRecipe::new(resolve.engine_recipe.as_ref(), shared_memory_default_wanted),
         require_api_key,
         gpu_refusal_waived_for_reuse,
     )
@@ -114,6 +117,9 @@ pub(crate) fn run_attached_service(
         // did not start.
         ManagedSpawn::AlreadyRunning(report) => {
             println!("model already being served");
+            // This invocation launched nothing, so the reservation is the running
+            // server's: said only when it is the one `rocm serve` chose.
+            print_shared_memory_default_note(report.shared_memory_default);
             println!("  service_id: {}", report.service_id);
             println!("  endpoint: {}", report.endpoint_url);
             println!("  status: {}", report.status);
@@ -129,15 +135,20 @@ pub(crate) fn run_attached_service(
             record,
             child_pid,
             liveness,
-        } => (
-            service_id.to_owned(),
-            record.log_path.clone(),
-            record.engine_state_path.clone(),
-            record.port,
-            child_pid,
-            record.supervisor_start_ticks,
-            liveness,
-        ),
+            shared_memory_default,
+        } => {
+            // Before the log stream starts, where the plan block it extends ends.
+            print_shared_memory_default_note(shared_memory_default);
+            (
+                service_id.to_owned(),
+                record.log_path.clone(),
+                record.engine_state_path.clone(),
+                record.port,
+                child_pid,
+                record.supervisor_start_ticks,
+                liveness,
+            )
+        }
     };
 
     // The child is a managed service that outlives this session once detached.
@@ -893,6 +904,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
             Some("test-key"),
             launch_lock,
             false,
