@@ -173,9 +173,15 @@ pub(super) fn resolve_family(
         bail!("{message}\n\n{diagnostics}");
     }
 
+    // Only for "no AMD GPU is visible", the case `rocm diagnose` ranks a cause
+    // for; a detected GPU that maps to no family is not what it checks.
+    let top_cause = host_arch
+        .is_none()
+        .then(super::no_gpu_cause::top_cause)
+        .flatten();
     bail!(
         "{}\n\n{}",
-        unresolved_family_message(host_arch.as_deref(), is_wsl_host()),
+        unresolved_family_message(host_arch.as_deref(), is_wsl_host(), top_cause.as_deref()),
         detect_host_gpu_diagnostics()
     )
 }
@@ -195,8 +201,15 @@ pub(super) fn resolve_family(
 /// and `install_wheel_runtime` (`therock.rs`) refuses outside `--dry-run`.
 ///
 /// Both branches end on `rocm diagnose`, which names the failing check, and
-/// `rocm examine`, which prints what was detected.
-fn unresolved_family_message(host_arch: Option<&str>, wsl: bool) -> String {
+/// `rocm examine`, which prints what was detected. With no GPU visible,
+/// `top_cause` (`no_gpu_cause::top_cause`) is the cause `rocm diagnose` ranks
+/// first, quoted right after that pointer so the user need not run it; `None`
+/// leaves the message as it was. It is ignored when a GPU target was detected.
+fn unresolved_family_message(
+    host_arch: Option<&str>,
+    wsl: bool,
+    top_cause: Option<&str>,
+) -> String {
     let families = known_therock_families().join(", ");
     let inspect = "Run `rocm diagnose` to see which check fails, and `rocm examine` to see \
                    what was detected.";
@@ -210,9 +223,10 @@ fn unresolved_family_message(host_arch: Option<&str>, wsl: bool) -> String {
             "the `amdgpu` kernel driver is not loaded, or `/dev/kfd` is missing or not \
              readable by this user"
         };
+        let top_cause = top_cause.map_or_else(String::new, |text| format!("\n{text}"));
         return format!(
             "no AMD GPU was detected on this host, so `rocm install sdk` cannot choose a \
-             package family.\nLikely cause: {cause}.\n{inspect}\n\n\
+             package family.\nLikely cause: {cause}.\n{inspect}{top_cause}\n\n\
              To prepare an install for a GPU on another machine, pass its exact arch: run \
              `rocm examine` there and use `detected_gfx_target`, for example `rocm install sdk \
              --family gfx1100`. A group family such as `gfx110X-all` is refused unless you pin an \
@@ -484,7 +498,7 @@ mod tests {
     #[test]
     fn no_detected_gpu_message_names_cause_and_diagnose_before_families() {
         for wsl in [false, true] {
-            let message = unresolved_family_message(None, wsl);
+            let message = unresolved_family_message(None, wsl, None);
             let cause = message.find("no AMD GPU was detected").expect(&message);
             let diagnose = message.find("`rocm diagnose`").expect(&message);
             let families = message.find("Recognized families").expect(&message);
@@ -495,13 +509,32 @@ mod tests {
         }
     }
 
+    /// The quoted line sits right after the pointer to `rocm diagnose` and before
+    /// the family list, and leaving it out gives back the message as it was.
+    #[test]
+    fn no_detected_gpu_message_quotes_what_diagnose_ranks_first_after_the_pointer() {
+        let line = "Ranked first by `rocm diagnose`: a title (fix-x)\n  - evidence";
+        for wsl in [false, true] {
+            let with = unresolved_family_message(None, wsl, Some(line));
+            let pointer = with.find("Run `rocm diagnose`").expect(&with);
+            let quoted = with.find(line).expect(&with);
+            let families = with.find("Recognized families").expect(&with);
+            assert!(pointer < quoted && quoted < families, "{with}");
+            assert_eq!(
+                with.replace(&format!("\n{line}"), ""),
+                unresolved_family_message(None, wsl, None)
+            );
+        }
+    }
+
     #[test]
     fn unmapped_detected_gpu_message_keeps_families_and_points_at_diagnose() {
-        let message = unresolved_family_message(Some("gfx9999"), false);
+        let message = unresolved_family_message(Some("gfx9999"), false, Some("ignored"));
         assert!(message.contains("`gfx9999`"), "{message}");
         assert!(message.contains("`rocm diagnose`"), "{message}");
         assert!(message.contains("--family <FAMILY>"), "{message}");
         assert!(!message.contains("no AMD GPU was detected"), "{message}");
+        assert!(!message.contains("ignored"), "{message}");
     }
 
     #[test]
