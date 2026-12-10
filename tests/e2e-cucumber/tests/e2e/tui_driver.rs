@@ -334,6 +334,11 @@ impl TuiSession {
             .map(|(key, value)| (OsString::from(key), OsString::from(value)));
         // As `isolate_cmd` does for piped runs, the shell's own values of
         // `AMBIENT_ENV_TO_CLEAR` are not inherited; a scenario can still set one.
+        // `CommandBuilder::new` has already copied the process environment, so
+        // the copy is removed as well as left out of `inherited`.
+        for key in crate::AMBIENT_ENV_TO_CLEAR {
+            cmd.env_remove(key);
+        }
         let inherited = std::env::vars_os()
             .filter(|(key, _)| !crate::AMBIENT_ENV_TO_CLEAR.iter().any(|k| key == *k));
         apply_terminal_env(&mut cmd, inherited, scenario, step_overrides, ROWS, COLS);

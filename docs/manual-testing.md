@@ -3492,7 +3492,8 @@ rocm-env/bin/pip install torch --index-url https://download.pytorch.org/whl/rocm
 ```
 
 With `<X.Y>` the ROCm release `rocm examine` reports, or a different one to
-test a mismatch.
+test a mismatch. ROCm 10 has no released PyTorch index yet: use
+`--pre` and `whl/nightly/rocm10.0` for it.
 
 Windows (PowerShell), with the ROCm wheel from TheRock's Windows index for
 your HIP SDK release in place of the second install line:
