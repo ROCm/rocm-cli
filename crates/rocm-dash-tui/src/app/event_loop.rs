@@ -928,7 +928,12 @@ mod tests {
     /// A writer whose every write fails, for exercising
     /// `apply_mouse_capture_dispatch`'s failure-revert path without needing a
     /// real broken pipe.
+    ///
+    /// Unix-only alongside its one caller below, so it is not dead code on
+    /// Windows under `-D warnings`.
+    #[cfg(unix)]
     struct FailingWriter;
+    #[cfg(unix)]
     impl io::Write for FailingWriter {
         fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
             Err(io::Error::other("sink refuses every write"))
@@ -938,6 +943,15 @@ mod tests {
         }
     }
 
+    // Unix-only for the same reason as
+    // `write_mouse_capture_sequence_enables_and_disables` in `terminal.rs`, and
+    // as `apply_mouse_capture_dispatch`'s own doc records: crossterm's
+    // `EnableMouseCapture`/`DisableMouseCapture` return
+    // `is_ansi_code_supported() == false` on Windows, so `execute!` takes the
+    // `execute_winapi` console-mode branch and writes *nothing* to `out`. The
+    // sink therefore comes back empty there and the assertion below is about
+    // the platform, not about the call site's direction.
+    #[cfg(unix)]
     #[test]
     fn apply_mouse_capture_dispatch_writes_the_direction_it_reports() {
         // ROCMAI-405: closes the gap `drain_mouse_capture_dispatch`'s own test
@@ -990,6 +1004,13 @@ mod tests {
         );
     }
 
+    // Unix-only for the same reason as the direction test above, and more
+    // sharply: on Windows crossterm bypasses `out` entirely, so `FailingWriter`
+    // is never called and the write's success is decided by whether the CI
+    // runner has a real console to set a mode on. This test passed on Windows
+    // only because that console call happened to fail — it was green for a
+    // reason unrelated to the revert path it names.
+    #[cfg(unix)]
     #[test]
     fn apply_mouse_capture_dispatch_reverts_state_when_the_write_fails() {
         // The footer's claim about mouse-capture state must not outlive a
