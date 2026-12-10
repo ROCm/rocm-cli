@@ -94,6 +94,15 @@
 //! is what catches it there. It reuses `comfyui-03`'s argument-less `comfyui
 //! install` When step.
 //!
+//! `comfyui-23` runs the same planted install with a `fake-python` that reports a
+//! runtime holding a `triton` other than the one its torch requires (the
+//! `FAKE_PYTHON_STACK_VERSIONS` map it is given) and a `fake-uv` that logs its
+//! arguments (`FAKE_UV_LOG`), and adds a `triton` requirement to the checkout's. It
+//! asserts the constraint file and the override file the CLI wrote, that `uv` was
+//! pointed at both and that the install log records the `triton` requirement the
+//! override replaced; whether `uv` then resolves is `comfyui-14`'s question, on a
+//! real runtime.
+//!
 //! `comfyui-20` and `comfyui-21` cover a saved record of the ComfyUI
 //! rocm-cli started that cannot be parsed: they plant a `running.json` cut
 //! off mid-write. `comfyui-20` also plants the layout an install leaves: a
@@ -389,6 +398,72 @@ async fn uv_install_prints_progress_and_succeeds(world: &mut E2eWorld) {
     // second call, unlike `comfyui-01`, which fails before reaching it.
 }
 
+/// The installed versions `comfyui-23`'s runtime reports for its torch stack. The
+/// `triton` is the one vLLM's wheel requires; the torch beside it requires
+/// [`TORCH_REQUIRED_TRITON`], which is the mismatch that made the ComfyUI
+/// dependency install fail on a runtime with vLLM in it.
+const RUNTIME_TORCH: &str = "2.14.0+rocm10.2.0";
+const RUNTIME_TORCHVISION: &str = "0.29.2+rocm10.2.0";
+const RUNTIME_TORCHAUDIO: &str = "2.11.1+rocm10.2.0";
+const RUNTIME_TRITON: &str = "3.8.0+git669b31ac";
+const TORCH_REQUIRED_TRITON: &str = "3.9.0+git0a6e13e6.rocm10.2.0";
+
+/// Where the fake `uv` of `comfyui-23` appends the arguments of each call.
+fn uv_call_log(world: &E2eWorld) -> PathBuf {
+    root(world).join("comfyui-fixture").join("uv-calls.log")
+}
+
+#[given("the runtime holds torch 2.14.0 and a triton other than the one torch requires")]
+async fn runtime_holds_foreign_triton(world: &mut E2eWorld) {
+    assert_ne!(
+        RUNTIME_TRITON, TORCH_REQUIRED_TRITON,
+        "the scenario needs a triton torch does not require"
+    );
+    let versions = serde_json::json!({
+        "torch": RUNTIME_TORCH,
+        "torchvision": RUNTIME_TORCHVISION,
+        "torchaudio": RUNTIME_TORCHAUDIO,
+        "triton": RUNTIME_TRITON,
+    });
+    world
+        .command_env
+        .push(("FAKE_PYTHON_STACK_VERSIONS", versions.to_string().into()));
+}
+
+/// The requirement `comfyui-23`'s checkout adds to the one the pending-dependencies
+/// Given plants, and the line the install log must then carry.
+const TRITON_REQUIREMENT: &str = "triton>=3.0";
+
+#[given("ComfyUI's requirements ask for a triton version")]
+async fn comfyui_requirements_ask_for_triton(world: &mut E2eWorld) {
+    let requirements = install_root(world)
+        .join("apps")
+        .join("comfyui")
+        .join("source")
+        .join("requirements.txt");
+    let planted = std::fs::read_to_string(&requirements)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", requirements.display()));
+    write_fixture(
+        &requirements,
+        &format!("{}\n{TRITON_REQUIREMENT}\n", planted.trim_end()),
+    );
+}
+
+#[given("the ComfyUI dependency install with uv records its arguments and succeeds")]
+async fn uv_install_records_arguments_and_succeeds(world: &mut E2eWorld) {
+    let uv = root(world)
+        .join("comfyui-fixture")
+        .join("uv-bin")
+        .join(fixture_target_name("uv"));
+    world.command_env.extend(install_fake_uv(&uv, 0, None));
+    world
+        .command_env
+        .push(("ROCM_CLI_UV_BINARY", uv.into_os_string()));
+    world
+        .command_env
+        .push(("FAKE_UV_LOG", uv_call_log(world).into_os_string()));
+}
+
 #[when("the user installs ComfyUI")]
 async fn install_comfyui(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
@@ -458,6 +533,95 @@ async fn cli_succeeds_and_shows_progress(world: &mut E2eWorld) {
     assert!(
         stdout.contains("Resolved 3 packages"),
         "expected uv's progress output to be streamed through to stdout, got:\n{stdout}"
+    );
+}
+
+#[then("the CLI succeeds")]
+async fn cli_succeeds(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    let rc = world.cli_rc.unwrap_or(-1);
+    assert!(
+        rc == 0,
+        "expected the ComfyUI install to succeed, got rc={rc}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+/// The value following `flag` in the arguments of the one `uv pip install` call.
+/// `fake-uv` logs its arguments joined with spaces, so this assumes no argument
+/// holds one, which the scenario's own folders do not.
+fn uv_flag_value(call: &str, flag: &str) -> Option<String> {
+    let mut words = call.split(' ');
+    words.find(|word| *word == flag)?;
+    words.next().map(str::to_owned)
+}
+
+#[then(
+    "uv was told to hold the runtime's torch stack and take its installed triton as torch's requirement"
+)]
+async fn uv_told_to_take_installed_triton(world: &mut E2eWorld) {
+    let log = uv_call_log(world);
+    let calls = std::fs::read_to_string(&log)
+        .unwrap_or_else(|e| panic!("the fake uv logged no call to {}: {e}", log.display()));
+    let installs: Vec<&str> = calls
+        .lines()
+        .filter(|line| line.starts_with("pip install "))
+        .collect();
+    assert_eq!(
+        installs.len(),
+        1,
+        "expected one `uv pip install` call, got:\n{calls}"
+    );
+
+    // What the CLI left on disk for `uv` to read, and that `uv` was pointed at it.
+    let read_pin_file = |flag: &str| -> String {
+        let path = uv_flag_value(installs[0], flag)
+            .unwrap_or_else(|| panic!("`uv pip install` was given no {flag}: {}", installs[0]));
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read the {flag} file {path}: {e}"))
+    };
+    assert_eq!(
+        read_pin_file("--constraint"),
+        format!(
+            "torch=={RUNTIME_TORCH}\ntorchvision=={RUNTIME_TORCHVISION}\ntorchaudio=={RUNTIME_TORCHAUDIO}\n"
+        ),
+        "the torch stack must stay pinned to what the runtime holds"
+    );
+    assert_eq!(
+        read_pin_file("--override"),
+        format!("triton=={RUNTIME_TRITON}\n"),
+        "torch's requirement for triton must be replaced by the installed one, never the \
+         {TORCH_REQUIRED_TRITON} torch asks for"
+    );
+}
+
+#[then("the install log records the requirement the override replaced")]
+async fn install_log_records_overridden_requirement(world: &mut E2eWorld) {
+    let logs_dir = install_root(world)
+        .join("apps")
+        .join("comfyui")
+        .join("logs");
+    let logs: Vec<PathBuf> = std::fs::read_dir(&logs_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", logs_dir.display()))
+        .map(|entry| entry.expect("failed to read log dir entry").path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("install-"))
+        })
+        .collect();
+    assert_eq!(
+        logs.len(),
+        1,
+        "expected exactly one install log under {}, found {logs:?}",
+        logs_dir.display()
+    );
+    let log = std::fs::read_to_string(&logs[0])
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", logs[0].display()));
+    let expected = format!("ComfyUI's requirements name {TRITON_REQUIREMENT};");
+    assert!(
+        log.contains(&expected),
+        "expected the install log to say {expected:?}, got:\n{log}"
     );
 }
 
