@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 mod discover_builds;
 mod endpoint_auth;
+mod flash_attn_smoke;
 mod install;
 mod process;
 mod repair;

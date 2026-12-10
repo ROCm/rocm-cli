@@ -1350,8 +1350,8 @@ pub fn run_rocm_with_env(
 /// Shell variables cleared from every command a scenario runs.
 ///
 /// An activated Python environment adds a note to what `rocm diagnose` prints,
-/// and a `rocm engines shell` exports the others beside it. A scenario that wants
-/// one sets it through `command_env`.
+/// and the others change which environments the CLI counts as its own or where
+/// it looks for them. A scenario that wants one sets it through `command_env`.
 pub const AMBIENT_ENV_TO_CLEAR: [&str; 4] = [
     "VIRTUAL_ENV",
     "ROCM_CLI_ENV_ID",
@@ -1391,6 +1391,38 @@ pub fn run_rocm_with_env_and_unset(
         String::from_utf8_lossy(&output.stderr).to_string(),
         rc,
     )
+}
+
+/// Runs `command` as the assistant's `rocm_command` tool does.
+///
+/// It goes through the hidden `rocm mcp-call` the chat and the dashboard use,
+/// and returns what the command printed, then what `mcp-call` wrote to stderr,
+/// then its exit code.
+///
+/// The printed text is the tool result's `structuredContent.stdout`. It is empty
+/// when the call failed or its result is not JSON, so a scenario that expects
+/// output fails on that rather than on a parse error here, and the stderr says
+/// why.
+pub fn run_assistant_rocm_command(
+    world: &E2eWorld,
+    command: &[&str],
+    envs: &[(&str, &str)],
+) -> (String, String, i32) {
+    let arguments = serde_json::json!({ "args": command }).to_string();
+    let (stdout, stderr, rc) = run_rocm_with_env(
+        world,
+        &["mcp-call", "rocm_command", "--arguments-json", &arguments],
+        envs,
+    );
+    let printed = serde_json::from_str::<serde_json::Value>(&stdout)
+        .ok()
+        .and_then(|result| {
+            result["structuredContent"]["stdout"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    (printed, stderr, rc)
 }
 
 /// Like [`run_rocm`], but without `ROCM_CLI_DATA_DIR`, so the CLI has to work

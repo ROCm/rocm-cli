@@ -33,6 +33,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 
 use e2e_cucumber::paced_download::is_intermediate_download_progress_frame;
 use e2e_cucumber::panic_capture::panic_message;
+use e2e_cucumber::pty_parent_env::inherit_parent_env;
 use e2e_cucumber::quit_and_wait::{ExitPoll, QuitError, quit_and_wait as retry_quit_and_wait};
 use e2e_cucumber::reader_failure::{ReaderFailure, ReaderFailureObservation};
 use e2e_cucumber::send_until::{RetryTiming, TerminalState, send_until as retry_send_until};
@@ -312,17 +313,12 @@ impl TuiSession {
         // Inherit the parent environment first, then overlay the isolation and
         // deterministic-terminal vars — mirroring how the piped `run_rocm` path
         // (`std::process::Command`, which inherits by default) resolves PATH and
-        // shared libraries. One deliberate difference: this path drops the
-        // caller's `RUST_LOG`, which piped runs still inherit.
-        for (key, value) in std::env::vars_os() {
-            cmd.env(key, value);
-        }
-        // Steps read the client log and count the info-level lines `rocm`
-        // writes under its default filter, which a `RUST_LOG` in the shell
-        // running the suite would replace (e.g. `warn` drops every such line).
-        // Removed before the overlays below, so a scenario that sets its own
-        // filter still can.
-        cmd.env_remove("RUST_LOG");
+        // shared libraries. Deliberate differences: this path drops the
+        // caller's `DROPPED_HOST_VARS` (`e2e_cucumber::pty_parent_env` says why each)
+        // and the provider credentials (the removal below says why), which
+        // piped runs still inherit. The host variables go before the overlays
+        // below, so a scenario that sets one of them itself still can.
+        inherit_parent_env(&mut cmd, std::env::vars_os());
         // As `isolate_cmd` does for piped runs.
         for key in crate::AMBIENT_ENV_TO_CLEAR {
             cmd.env_remove(key);
