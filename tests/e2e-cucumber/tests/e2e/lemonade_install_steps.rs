@@ -1326,13 +1326,16 @@ async fn assert_failure_reason_shown(world: &mut E2eWorld) {
     );
 }
 
-#[then("Lemonade was asked to install the backend twice")]
-async fn assert_two_install_requests(world: &mut E2eWorld) {
-    let requests = world
+const fn stand_in_lemonade(world: &E2eWorld) -> &FakeLemond {
+    world
         .fake_lemond
         .as_ref()
         .expect("the stand-in Lemonade was started")
-        .requests();
+}
+
+#[then("Lemonade was asked to install the backend twice")]
+async fn assert_two_install_requests(world: &mut E2eWorld) {
+    let requests = stand_in_lemonade(world).requests();
     assert_eq!(requests.len(), 2, "install requests: {requests:?}");
     assert!(
         requests.iter().all(|request| request["backend"] == "rocm"),
@@ -1398,11 +1401,7 @@ async fn assert_stalled_install_is_given_up_on(world: &mut E2eWorld) {
         !stderr.contains("retrying once"),
         "a stalled install must not be retried:\n{stderr}"
     );
-    let requests = world
-        .fake_lemond
-        .as_ref()
-        .expect("the stand-in Lemonade was started")
-        .requests();
+    let requests = stand_in_lemonade(world).requests();
     assert_eq!(requests.len(), 1, "install requests: {requests:?}");
 }
 
@@ -1432,11 +1431,7 @@ async fn assert_failure_after_complete_is_final(world: &mut E2eWorld) {
         !stderr.contains("retrying once"),
         "a failure after `complete` must not be retried:\n{stderr}"
     );
-    let requests = world
-        .fake_lemond
-        .as_ref()
-        .expect("the stand-in Lemonade was started")
-        .requests();
+    let requests = stand_in_lemonade(world).requests();
     assert_eq!(requests.len(), 1, "install requests: {requests:?}");
 }
 
@@ -1474,11 +1469,7 @@ async fn environment_holds_lemonade_api_key(world: &mut E2eWorld) {
 /// presents the variable its `lemond` would have required.
 #[then("Lemonade was asked to install the backend with that key")]
 async fn assert_install_presented_environment_key(world: &mut E2eWorld) {
-    let authorizations = world
-        .fake_lemond
-        .as_ref()
-        .expect("the stand-in Lemonade was started")
-        .authorizations();
+    let authorizations = stand_in_lemonade(world).authorizations();
     assert_eq!(
         authorizations,
         vec![Some(format!("Bearer {ENVIRONMENT_API_KEY}"))],
@@ -1522,10 +1513,6 @@ async fn assert_unsendable_key_is_refused(world: &mut E2eWorld) {
 
 #[then("Lemonade was not asked to install the backend")]
 async fn assert_lemonade_was_not_asked_to_install(world: &mut E2eWorld) {
-    let requests = world
-        .fake_lemond
-        .as_ref()
-        .expect("the stand-in Lemonade was started")
-        .requests();
+    let requests = stand_in_lemonade(world).requests();
     assert!(requests.is_empty(), "install requests: {requests:?}");
 }
