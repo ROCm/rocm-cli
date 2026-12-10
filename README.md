@@ -391,8 +391,10 @@ Follow these steps:
    WSL2 no path to the Windows driver. For each match it prints an `id:` and an
    `apply with:` command. `rocm fix <fix-id>` makes the change when it can be
    automated, after asking, and otherwise prints the steps to run yourself. Run
-   `rocm examine` again once the GPU shows up. If nothing matches, the report
-   says where to file the problem.
+   `rocm examine` again once the GPU shows up. On a machine
+   with no AMD GPU installed, `rocm diagnose` can still list a driver cause,
+   such as `amdgpu` not loaded, whose fix does not make a GPU appear.
+   If nothing matches, the report says where to file the problem.
 
    If the GPU is detected but the `rocm_support` line says it is not supported
    by ROCm, step 3 stops with a message that no ROCm SDK build exists for it.

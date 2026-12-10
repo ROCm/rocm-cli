@@ -8,11 +8,12 @@ SPDX-License-Identifier: MIT
 
 ## Quickstart
 
-<!-- The introduction with its prerequisites, step 1 and the closing paragraph
-     are deliberate copies of the README text, with the cross-references
-     retargeted to this site. The include between them uses the end of README
-     step 1 and the start of its closing paragraph as anchors; edit both
-     together. -->
+<!-- The introduction with its prerequisites, step 1, the paragraph in step 2
+     about a GPU that ROCm does not support, and the closing paragraph are
+     deliberate copies of the README text, with the cross-references retargeted
+     to this site. The two includes between them use the end of README step 1,
+     the start of that step 2 paragraph, its closing link and the start of the
+     closing paragraph as anchors; edit both together. -->
 This quickstart takes you from installing ROCm CLI to getting a chat reply from
 a model served on your GPU.
 
@@ -55,6 +56,16 @@ Follow these steps:
 
 ```{include} ../../README.md
 :start-after: "`rocm version` prints the CLI version."
+:end-before: "If the GPU is detected but the `rocm_support` line says it is not supported"
+```
+
+   If the GPU is detected but the `rocm_support` line says it is not supported
+   by ROCm, step 3 stops with a message that no ROCm SDK build exists for it.
+   See "GPUs with no ROCm build" under
+   [ROCm installation](commands.md#rocm-installation).
+
+```{include} ../../README.md
+:start-after: "README.md#gpus-with-no-rocm-build)."
 :end-before: "For other models and engine options, see"
 ```
 
