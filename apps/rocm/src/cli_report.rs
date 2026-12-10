@@ -100,22 +100,25 @@ pub(crate) trait JsonOrText: Serialize {
 /// The whole output is built before the first byte is written, so a value that
 /// fails to serialize leaves `writer` untouched instead of half a document.
 /// Text mode does not render the JSON and JSON mode does not render the text.
+fn render_json_or_text(json: bool, value: &impl JsonOrText) -> Result<String> {
+    if json {
+        let mut document = value
+            .render_json()
+            .context("failed to serialize the command output as JSON")?;
+        document.push('\n');
+        Ok(document)
+    } else {
+        Ok(value.render_text())
+    }
+}
+
 fn write_json_or_text(
     writer: &mut impl std::io::Write,
     json: bool,
     value: &impl JsonOrText,
 ) -> Result<()> {
-    let rendered = if json {
-        let mut document = value
-            .render_json()
-            .context("failed to serialize the command output as JSON")?;
-        document.push('\n');
-        document
-    } else {
-        value.render_text()
-    };
     writer
-        .write_all(rendered.as_bytes())
+        .write_all(render_json_or_text(json, value)?.as_bytes())
         .context("failed to write the command output")
 }
 
@@ -130,9 +133,7 @@ pub(crate) fn print_json_or_text(json: bool, value: &impl JsonOrText) -> Result<
 /// on instead of printing it, such as the assistant's in-process read-only
 /// commands.
 pub(crate) fn json_or_text_string(json: bool, value: &impl JsonOrText) -> Result<String> {
-    let mut output = Vec::new();
-    write_json_or_text(&mut output, json, value)?;
-    String::from_utf8(output).context("the command output is not valid UTF-8")
+    render_json_or_text(json, value)
 }
 
 #[cfg(test)]
