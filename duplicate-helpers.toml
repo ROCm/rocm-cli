@@ -11,6 +11,9 @@
 # crates a shared helper may live in are the ones with a declared edge in
 # xtask/src/crate_edges.rs.
 #
+# Two groups of one kind, name and set of files (same-named functions in two
+# inline modules or under two `cfg`s) are two entries that look alike.
+#
 # kind = "clone": free functions in different files with identical signature and
 # body. kind = "shadow": a function with the name of a `pub` function in
 # crates/rocm-core or crates/rocm-engine-protocol and a different body.

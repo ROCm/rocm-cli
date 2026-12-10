@@ -56,10 +56,13 @@
 //! merged; a new entry should meet the bar of a copy that has to stay, with its
 //! comment and a test holding it equal to its original (AGENTS.md section 6).
 //!
-//! A group is identified by its kind, name and the set of files it spans, so a
-//! group that moves, loses a file or is renamed is a new group and its old entry
-//! is stale. The failure pairs the two (same kind and name, or same kind and
-//! files) and says to edit the old entry in place, keeping its reason.
+//! A group is identified by its kind, name and the set of files it spans, and
+//! counted: two groups of one identity (same-named functions in two inline
+//! modules, or under two `cfg`s, in the same files) need two entries, which are
+//! written out in full and may look alike. A group that moves, loses a file or is
+//! renamed is a new group and its old entry is stale. The failure pairs the two
+//! (same kind and name, or same kind and files) and says to edit the old entry in
+//! place, keeping its reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -251,10 +254,10 @@ fn evaluate(sources: &[(String, String)], baseline: &str) -> Result<Outcome> {
     for (file, text) in sources {
         helpers.extend(helpers_in(file, text)?);
     }
-    let found: BTreeSet<Group> = detect(&helpers, MIN_BODY_LINES).into_iter().collect();
-    let listed_groups: BTreeSet<Group> = listed.iter().map(|(group, _)| group.clone()).collect();
-    let new_groups: Vec<Group> = found.difference(&listed_groups).cloned().collect();
-    let stale: Vec<Group> = listed_groups.difference(&found).cloned().collect();
+    let found = count_groups(detect(&helpers, MIN_BODY_LINES));
+    let listed_counts = count_groups(listed.iter().map(|(group, _)| group.clone()).collect());
+    let new_groups = surplus(&found, &listed_counts);
+    let stale = surplus(&listed_counts, &found);
     let successors = pair_successors(&new_groups, &stale, &listed);
     Ok(Outcome {
         compared: helpers
@@ -262,30 +265,57 @@ fn evaluate(sources: &[(String, String)], baseline: &str) -> Result<Outcome> {
             .filter(|helper| helper.body_lines >= MIN_BODY_LINES)
             .count(),
         files: sources.len(),
-        listed: listed_groups.len(),
+        listed: listed.len(),
         new_groups,
         stale,
         successors,
     })
 }
 
+/// How many groups of each identity there are. Two functions of one name in
+/// different inline modules, or under different `cfg`s, make two groups with one
+/// kind, name and set of files, so a set would count them once.
+fn count_groups(groups: Vec<Group>) -> BTreeMap<Group, usize> {
+    let mut counts = BTreeMap::new();
+    for group in groups {
+        *counts.entry(group).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// The groups `have` holds more of than `other` does, each repeated as often as
+/// it exceeds it.
+fn surplus(have: &BTreeMap<Group, usize>, other: &BTreeMap<Group, usize>) -> Vec<Group> {
+    let mut extra = Vec::new();
+    for (group, count) in have {
+        let covered = other.get(group).copied().unwrap_or(0);
+        extra.extend(std::iter::repeat_n(
+            group.clone(),
+            count.saturating_sub(covered),
+        ));
+    }
+    extra
+}
+
 /// Pair each new group with the stale entry it most likely is: the same kind and
 /// either the same name (a move, or a merge of some of the copies) or the same
 /// files (a rename), preferring the same name and then the most files in common.
-/// A stale entry is paired at most once.
+/// A stale entry is paired at most once. Where several stale entries are the same
+/// group the first one's reason is printed, since nothing tells them apart.
 fn pair_successors(
     new_groups: &[Group],
     stale: &[Group],
     listed: &[(Group, String)],
 ) -> Vec<Successor> {
-    let mut taken: BTreeSet<&Group> = BTreeSet::new();
+    let mut taken = vec![false; stale.len()];
     let mut pairs = Vec::new();
     for new in new_groups {
         let best = stale
             .iter()
-            .filter(|old| !taken.contains(old) && old.kind == new.kind)
-            .filter(|old| old.name == new.name || old.locations == new.locations)
-            .max_by_key(|old| {
+            .enumerate()
+            .filter(|(index, old)| !taken[*index] && old.kind == new.kind)
+            .filter(|(_, old)| old.name == new.name || old.locations == new.locations)
+            .max_by_key(|(_, old)| {
                 let shared = old
                     .locations
                     .iter()
@@ -293,11 +323,11 @@ fn pair_successors(
                     .count();
                 (old.name == new.name, shared)
             });
-        let Some(old) = best else { continue };
+        let Some((index, old)) = best else { continue };
         let Some((_, reason)) = listed.iter().find(|(group, _)| group == old) else {
             continue;
         };
-        taken.insert(old);
+        taken[index] = true;
         pairs.push(Successor {
             old: old.clone(),
             new: new.clone(),
@@ -322,17 +352,11 @@ fn verdict(outcome: &Outcome) -> Result<()> {
 /// are gone, each with the edit that clears it. The printed entries come last in
 /// their section so a contributor can paste them.
 fn failed_text(outcome: &Outcome) -> String {
-    let changed: Vec<&Group> = outcome.successors.iter().map(|s| &s.new).collect();
-    let fresh: Vec<&Group> = outcome
-        .new_groups
-        .iter()
-        .filter(|group| !changed.contains(group))
-        .collect();
-    let gone: Vec<&Group> = outcome
-        .stale
-        .iter()
-        .filter(|group| !outcome.successors.iter().any(|s| &s.old == *group))
-        .collect();
+    let fresh = without_each_once(
+        &outcome.new_groups,
+        outcome.successors.iter().map(|s| &s.new),
+    );
+    let gone = without_each_once(&outcome.stale, outcome.successors.iter().map(|s| &s.old));
     let mut sections = Vec::new();
     if !fresh.is_empty() {
         sections.push(fresh_text(&fresh));
@@ -344,6 +368,21 @@ fn failed_text(outcome: &Outcome) -> String {
         sections.push(gone_text(&gone));
     }
     sections.join("\n\n")
+}
+
+/// `groups` less one occurrence of each group in `paired`; groups of one identity
+/// are not all removed because one of them was paired.
+fn without_each_once<'a>(
+    groups: &'a [Group],
+    paired: impl Iterator<Item = &'a Group>,
+) -> Vec<&'a Group> {
+    let mut rest: Vec<&Group> = groups.iter().collect();
+    for group in paired {
+        if let Some(index) = rest.iter().position(|candidate| *candidate == group) {
+            rest.remove(index);
+        }
+    }
+    rest
 }
 
 fn fresh_text(groups: &[&Group]) -> String {
@@ -418,13 +457,13 @@ fn gone_text(groups: &[&Group]) -> String {
     text
 }
 
-/// The baseline's entries as groups, each with its reason. A malformed file, an
-/// entry without a reason or with fewer than two locations, and an entry listed
-/// twice are errors.
+/// The baseline's entries as groups, each with its reason. A malformed file and
+/// an entry without a reason or with fewer than two locations are errors. The
+/// same entry may stand more than once, once for each group of that identity;
+/// `evaluate` reports an entry the tree has fewer groups for as stale.
 fn parse_baseline(text: &str) -> Result<Vec<(Group, String)>> {
     let baseline: Baseline =
         toml::from_str(text).with_context(|| format!("{BASELINE_FILE} is malformed"))?;
-    let mut seen = BTreeSet::new();
     let mut entries = Vec::new();
     for entry in baseline.group {
         let what = format!("{BASELINE_FILE}: {} `{}`", entry.kind.as_str(), entry.name);
@@ -445,9 +484,6 @@ fn parse_baseline(text: &str) -> Result<Vec<(Group, String)>> {
             name: entry.name,
             locations,
         };
-        if !seen.insert(group.clone()) {
-            bail!("{what} is listed twice");
-        }
         entries.push((group, entry.reason));
     }
     Ok(entries)
@@ -1087,13 +1123,92 @@ mod tests {
             let text = format!("{error:#}");
             assert!(text.contains(expected), "{baseline}: {text}");
         }
-        let twice = format!(
-            "{}{}",
-            listing("clone", "h", &[CLI_A, CLI_B], "r"),
-            listing("clone", "h", &[CLI_B, CLI_A], "r")
+    }
+
+    /// Two same-named functions with different bodies in each file, as two inline
+    /// modules or two `cfg` variants give: two groups with one name and one set
+    /// of files.
+    fn two_bodies_per_file(first: &str, second: &str) -> String {
+        format!(
+            "{first}{}{second}{}",
+            function("", "helper", MIN_BODY_LINES, 0),
+            function("", "helper", MIN_BODY_LINES, 1)
+        )
+    }
+
+    fn same_identity_trees() -> Vec<[(&'static str, String); 2]> {
+        let modules = two_bodies_per_file("mod one {\n", "}\nmod two {\n") + "}\n";
+        let variants = two_bodies_per_file("#[cfg(unix)]\n", "#[cfg(not(unix))]\n");
+        [modules, variants]
+            .into_iter()
+            .map(|text| [(CLI_A, text.clone()), (CLI_B, text)])
+            .collect()
+    }
+
+    #[test]
+    fn groups_with_one_name_and_one_set_of_files_are_counted_not_merged() {
+        for tree in same_identity_trees() {
+            let outcome = found(&tree, "");
+            assert_eq!(outcome.new_groups.len(), 2, "{tree:?}");
+            let one = listing("clone", "helper", &[CLI_A, CLI_B], "first");
+            let outcome = found(&tree, &one);
+            assert_eq!(
+                outcome.new_groups.len(),
+                1,
+                "one entry does not cover the second group: {tree:?}"
+            );
+            assert!(outcome.stale.is_empty());
+            let both = format!(
+                "{one}{}",
+                listing("clone", "helper", &[CLI_A, CLI_B], "second")
+            );
+            verdict(&found(&tree, &both)).expect("an entry per group passes");
+            let three = format!(
+                "{both}{}",
+                listing("clone", "helper", &[CLI_A, CLI_B], "third")
+            );
+            let outcome = found(&tree, &three);
+            assert_eq!(outcome.stale.len(), 1, "the extra entry is stale: {tree:?}");
+            assert!(outcome.new_groups.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_moved_group_does_not_hide_a_second_group_of_its_identity() {
+        let text = two_bodies_per_file("#[cfg(unix)]\n", "#[cfg(not(unix))]\n");
+        let tree = [(CLI_A, text.clone()), (THIRD, text)];
+        let baseline = listing("clone", "helper", &[CLI_A, CLI_B], REASON);
+        let outcome = found(&tree, &baseline);
+        assert_eq!(outcome.new_groups.len(), 2, "{outcome:?}");
+        assert_eq!(outcome.successors.len(), 1, "{outcome:?}");
+        let text = verdict(&outcome).expect_err("fails").to_string();
+        assert!(
+            text.contains("does not list"),
+            "the second group is new: {text}"
         );
-        let error = evaluate(&files(&clone_pair()), &twice).expect_err("a duplicate entry");
-        assert!(error.to_string().contains("listed twice"), "{error}");
+        let mut entries = String::new();
+        for block in text.split("[[group]]").skip(1) {
+            let end = block
+                .find("reason = ")
+                .expect("an entry ends in its reason");
+            let line_end = block[end..].find('\n').map_or(block.len(), |n| end + n + 1);
+            entries.push_str("[[group]]");
+            entries.push_str(&block[..line_end]);
+        }
+        assert_eq!(entries.matches("[[group]]").count(), 2, "{text}");
+        let filled = entries.replace("reason = \"\"", "reason = \"kept on purpose\"");
+        verdict(&found(&tree, &filled)).expect("both printed entries clear the failure");
+    }
+
+    #[test]
+    fn writing_every_printed_entry_clears_groups_with_one_identity() {
+        for tree in same_identity_trees() {
+            let text = verdict(&found(&tree, "")).expect_err("fails").to_string();
+            let printed = printed_entries(&text);
+            assert_eq!(printed.matches("[[group]]").count(), 2, "{text}");
+            let filled = printed.replace("reason = \"\"", "reason = \"kept on purpose\"");
+            verdict(&found(&tree, &filled)).expect("both entries clear the failure");
+        }
     }
 
     #[test]
