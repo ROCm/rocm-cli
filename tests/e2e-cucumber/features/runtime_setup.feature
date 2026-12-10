@@ -558,6 +558,7 @@ Feature: Runtime configuration
     When the user previews a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release
     Then the preview says a real install would prepare a managed Python
     And the preview prepared no Python, as it says
+    And the preview installed no runtime
 
   # A preview must not announce a plan the install would refuse.
   # `ROCM_CLI_MANAGED_PYTHON_VERSION` can name a Python other than the one the
@@ -674,6 +675,7 @@ Feature: Runtime configuration
     And a host with no uv and no usable Python
     When the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
     Then the preview says it did not resolve the ROCm 10 package versions, as it says
+    And the preview installed no runtime
 
   # ROCm 10 installs use Python 3.14 because vLLM, flash-attn and amd-aiter for
   # ROCm 10 exist for it alone, but the SDK and PyTorch wheels are published for

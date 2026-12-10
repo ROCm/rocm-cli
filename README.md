@@ -1144,8 +1144,11 @@ raw `gfx` code instead of a family label:
 rocm install sdk --version 10.1.0 --family gfx1200 --dry-run
 ```
 
-The `--dry-run` preview downloads no `uv` and creates no `tools` folder. For ROCm
-10 and newer, `uv pip compile` is what chooses the `torch` and `torchvision`
+The `--dry-run` preview installs nothing: it downloads no `uv`, prepares no
+Python, creates no `tools` folder and adds no runtime. It does fetch the package
+index to resolve the plan and keeps a copy in the cache folder, and, like the
+other install commands, writes ROCm CLI's log and audit entry. For ROCm 10 and
+newer, `uv pip compile` is what chooses the `torch` and `torchvision`
 versions, so the preview runs a `uv` that is already installed and gives the
 complete plan. With none installed it can't, and it says so in a
 `resolution_note:` line: the package specs, runtime key, install folder, manifest

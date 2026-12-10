@@ -1766,6 +1766,36 @@ fn assert_no_python_prepared(world: &E2eWorld) {
     );
 }
 
+/// What the `--dry-run` help and README promise beyond Python and `uv`: no
+/// runtime is added. A real install leaves a manifest in the runtimes folder's
+/// registry and its install root under that folder (the plan's `manifest:` and
+/// `target:` lines); the preview creates the folder empty but no file inside it.
+#[then("the preview installed no runtime")]
+async fn preview_installed_no_runtime(world: &mut E2eWorld) {
+    let runtimes = world.app_paths().data_dir.join("runtimes");
+    let mut files = Vec::new();
+    collect_files(&runtimes, &mut files);
+    assert!(
+        files.is_empty(),
+        "the preview added files to {}, which a runtime install would: {files:?}",
+        runtimes.display()
+    );
+}
+
+fn collect_files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
 /// Plants an interpreter on the empty `PATH` folder that cannot serve the
 /// install: `fake-python` answers the wheel-tag probe with `{}`, which is not
 /// the tag the layout needs, so the search finds a Python and rejects it.
