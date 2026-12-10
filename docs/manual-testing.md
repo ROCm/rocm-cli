@@ -1106,6 +1106,9 @@ Expected result:
 - `rocm storage report` lists these records under `local server records` with
   the folder that holds them; no `rocm storage` command deletes them, and the
   row's note points at `rocm services prune` to reclaim the space.
+- The assistant reads the same report without approval: `rocm mcp-call
+  rocm_command --arguments-json '{"args":["storage","report"]}'` prints it in
+  `structuredContent.stdout` (scenario `storage-02`).
 - Stop and restart require explicit approval:
 
 ```powershell
@@ -1594,6 +1597,23 @@ Expected result:
   return at once rather than hang.
 - Run as root with `sudo -E rocm remote status`, the records are refused as
   owned by another user, with advice to run `rocm remote` as that user.
+
+The assistant's `rocm_command` tool has to be approved before it runs `rocm
+remote doctor`, which opens an ssh session to a machine the model named. Without
+a model, the hidden `mcp-call` entry point makes the same call:
+
+```bash
+rocm mcp-call rocm_command --arguments-json '{"args":["remote","doctor","<machine>"]}'
+```
+
+Expected result: the call exits non-zero, saying it must be rerun with
+`--allow-mutation` only after explicit user approval (scenario `remote-23`); in
+the chat it is an approval card instead. No ssh session is opened to
+`<machine>`: `pgrep -a ssh` shows none while the call runs. `rocm remote
+targets` and `rocm remote status` are not run by the chat or dashboard
+assistant yet and are refused there as unsupported. `rocmd`'s `rocm_command`
+tool is a separate surface with no such executor, and it still runs both as
+read-only calls.
 
 ### 4a. Dashboard Doctor Report
 
