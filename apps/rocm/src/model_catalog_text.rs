@@ -12,11 +12,18 @@
 //! `format_bytes`, the human-readable size formatter the verbose listing uses,
 //! lives here too and is also read from `storage.rs` and `automations.rs`.
 //!
+//! Two items here exist so that nothing has to read a listing back as prose:
+//! `text_is_model_catalog_listing` recognises either listing from the header
+//! each one writes, and `model_recipe_engine_availability` answers "can this
+//! host run this recipe's preferred engines" as values. `chat/summaries.rs`
+//! uses both to build the chat's deterministic model summary, which used to be
+//! parsed out of the verbose listing's `aliases=[…] min_gpu_mem=…` rows.
+//!
 //! Relocated verbatim from `examine_report_text.rs`, which keeps the
 //! `rocm examine` report and the engine-inventory listing. The two halves do not
 //! call each other: this module reaches only the engine-availability helpers in
 //! `engine_ipc.rs`, `PlatformRuleOut` and the platform-gate functions that
-//! `main.rs` re-imports from `model_fit.rs`, and `serve_cmd.rs`'s
+//! `main.rs` re-imports from `model_fit.rs`, and `serve_engine_select.rs`'s
 //! `select_serve_engine`.
 //!
 //! The two renderers and `format_bytes` are `pub(crate)`; `main.rs` imports them
@@ -27,15 +34,128 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use rocm_core::{
-    AppPaths, ModelRecipeRecord, ModelRecipeRegistry, ModelRecipeRegistrySource,
-    builtin_model_recipes, detect_host_gfx_target, load_model_recipe_registry,
-    model_artifact_cache_status, model_catalog_platforms, model_recipe_featured,
-    model_recipe_target_platform_label, normalize_therock_family, platform_matches_gfx_family,
+    AppPaths, GfxSupport, ModelRecipeRecord, ModelRecipeRegistry, ModelRecipeRegistrySource,
+    builtin_model_recipes, detect_host_gfx_target, engine_recipe_gfx_support,
+    load_model_recipe_registry, model_artifact_cache_status, model_catalog_platforms,
+    model_recipe_featured, model_recipe_target_platform_label, normalize_therock_family,
+    platform_matches_gfx_family,
 };
 use rocm_engine_protocol::ENGINE_RECIPE_CONTRACT_VERSION;
 
 use crate::engine_ipc::{builtin_engine_available, resolve_engine_binary_path_with_paths};
+use crate::model_fit::ListingGpuMemory;
 use crate::{PlatformRuleOut, engine_ruled_out_by_platform_with};
+
+/// The first words of every curated `rocm model` heading, whichever recipe
+/// source produced it — see [`model_catalog_header`].
+const MODEL_CATALOG_HEADER_PREFIX: &str = "Recommended models";
+
+/// The first line of the `rocm model --verbose` listing.
+const MODEL_CATALOG_VERBOSE_HEADER: &str = "model recipes";
+
+/// What the figure an integrated GPU was weighed against actually is.
+///
+/// Held here because the unit tests and the e2e steps match it as a literal,
+/// and a sentence spelled out in four places drifts in three of them.
+///
+/// It does not say the GPU "has no dedicated VRAM". Such a part usually does
+/// report some: the BIOS carve-out, which the simulated hosts behind
+/// `model-catalog-10`, `-11` and `-13` plant as a VRAM counter -- all three
+/// through the one `plant_integrated_gpu` helper -- and which the docs call
+/// a carve-out. (`model-catalog-12` plants none, which is the other shape this
+/// wording has to stay true on.) The claim that is true, and the one that
+/// matters to a reader
+/// deciding whether a narrowed list will hold, is about the figure used: it is
+/// a ceiling on memory shared with the operating system rather than memory set
+/// aside for the model.
+pub(crate) const SHARED_POOL_NOTE: &str = " That figure is a ceiling on memory this GPU shares with the operating system, not memory \
+     set aside for it: how much is free depends on what else is running.";
+
+/// Whether `text` is one of the two `rocm model` listings this module renders.
+///
+/// Both headers are matched, because the chat tool renders the curated listing
+/// and `rocm model --verbose` renders the other, and a reader that recognises
+/// only one silently stops recognising the listing when the caller switches —
+/// which is how the chat's deterministic model summary disappeared in #1041.
+/// It is deliberately only an identification: everything a caller needs *about*
+/// the models comes from `load_model_recipe_registry`, not from this text.
+pub(crate) fn text_is_model_catalog_listing(text: &str) -> bool {
+    text.lines().map(str::trim).any(|line| {
+        line.starts_with(MODEL_CATALOG_HEADER_PREFIX) || line == MODEL_CATALOG_VERBOSE_HEADER
+    })
+}
+
+/// Where this host's adapter for one engine was found, before the platform
+/// gate has a say. The variants are what
+/// [`append_model_engine_support_lines`] prints as `built_in`, `available
+/// path=…`, `unavailable reason=…` and `not_checked`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelEngineLocation {
+    /// The adapter is compiled into this binary.
+    BuiltIn,
+    /// A discovered or installed engine plugin binary.
+    Plugin(std::path::PathBuf),
+    /// No adapter could be resolved; the string is the reason to show.
+    Unavailable(String),
+    /// Nothing was looked up, because the caller had no [`AppPaths`].
+    NotChecked,
+}
+
+/// One preferred engine's standing on this host: where its adapter is, and
+/// whether the platform gate rules it out regardless.
+///
+/// Returned instead of rendered so the `rocm model --verbose` listing and the
+/// chat's deterministic model summary answer the question the same way. The
+/// summary used to re-read the listing's `engine_support:` lines, which made a
+/// rewording of those lines silently change the summary.
+#[derive(Debug, Clone)]
+pub(crate) struct ModelEngineAvailability {
+    pub(crate) engine: String,
+    pub(crate) location: ModelEngineLocation,
+    pub(crate) platform_rule_out: PlatformRuleOut,
+}
+
+/// [`model_recipe_engine_availability_with`] with the real Docker probe, for a
+/// caller asking about a recipe or two rather than the whole catalog.
+pub(crate) fn model_recipe_engine_availability(
+    recipe: &ModelRecipeRecord,
+    paths: Option<&AppPaths>,
+) -> Vec<ModelEngineAvailability> {
+    let docker_reachable = once_per_call(rocm_engine_aim::builtin_docker_daemon_reachable);
+    model_recipe_engine_availability_with(recipe, paths, &docker_reachable)
+}
+
+/// Each of `recipe`'s preferred engines, in order, with where its adapter is
+/// and what the platform gate says. `docker_reachable` is injected so a caller
+/// listing the whole catalog answers one `docker info` for all of it.
+pub(crate) fn model_recipe_engine_availability_with(
+    recipe: &ModelRecipeRecord,
+    paths: Option<&AppPaths>,
+    docker_reachable: &dyn Fn() -> bool,
+) -> Vec<ModelEngineAvailability> {
+    recipe
+        .preferred_engines
+        .iter()
+        .map(|engine| ModelEngineAvailability {
+            engine: engine.clone(),
+            location: engine_adapter_location(engine, paths),
+            platform_rule_out: engine_ruled_out_by_platform_with(engine, docker_reachable),
+        })
+        .collect()
+}
+
+fn engine_adapter_location(engine: &str, paths: Option<&AppPaths>) -> ModelEngineLocation {
+    if builtin_engine_available(engine) {
+        return ModelEngineLocation::BuiltIn;
+    }
+    let Some(paths) = paths else {
+        return ModelEngineLocation::NotChecked;
+    };
+    match resolve_engine_binary_path_with_paths(engine, paths) {
+        Ok(path) => ModelEngineLocation::Plugin(path),
+        Err(error) => ModelEngineLocation::Unavailable(model_registry_reason(error.to_string())),
+    }
+}
 
 /// The per-hardware-group heading in `rocm model`, carrying the "this is the
 /// box you are on" marker when the group matches the detected host GPU.
@@ -53,12 +173,173 @@ fn model_catalog_platform_heading(label: &str, your_gpu: bool) -> String {
     }
 }
 
+/// How many models each hardware group offers.
+///
+/// `rocm model` is a recommendation, not an inventory: the built-in catalog
+/// showed two per group before this, and `--verbose` is where the whole list
+/// lives. Selecting by fit widens the candidate pool from the four `featured`
+/// recipes to every recipe that runs here, so without a cap a large GPU would
+/// get forty rows where it used to get two.
+const MAX_RECOMMENDATIONS_PER_PLATFORM: usize = 3;
+
+/// Whether this host's GPU memory is known to cover the recipe's minimum.
+///
+/// Same arithmetic as [`model_recipe_gpu_fit_label`], which words it for one
+/// row; this answers it for selection.
+///
+/// **A recipe with no declared minimum does not fit.** That reads backwards
+/// until you look at which recipes those are: every one of the seven in the
+/// built-in catalog is a model too large to size for a single GPU --
+/// Llama-3.1-405B, DeepSeek-V4-Flash, MiniMax-M3, GLM-5.2 and their like. The
+/// field is absent because nobody could put a single number on them, not
+/// because they are free. Reading the gap as "fits anything" recommended a 405B
+/// model to a quarter-gigabyte host, which is the same
+/// unknown-treated-as-a-fact error this listing exists to stop -- committed
+/// about the recipe instead of about the machine.
+///
+/// They stay reachable: `rocm serve` takes any model, and `rocm model
+/// --verbose` lists every recipe with what it needs. What they do not do is
+/// get *recommended* on the strength of a figure nobody supplied.
+fn recipe_fits_gpu(recipe: &ModelRecipeRecord, gpu_memory_gib: f64) -> bool {
+    recipe
+        .min_gpu_mem_gb
+        .is_some_and(|required| gpu_memory_gib >= f64::from(required))
+}
+
+/// The recommendation order within one hardware group: most capable first.
+///
+/// `featured` leads, because a curator marking a recipe still means something.
+/// It is the *primary* key, not a tie-break: a featured recipe that fits
+/// outranks a larger one that also fits. What changed is that it no longer
+/// decides *eligibility* — before, only `featured` recipes were offered at all,
+/// which is how a small host was shown four models it could not run and none of
+/// the ones it could. Ordering, not selection. After that the largest model
+/// that fits comes first, since a host that can run it generally should.
+fn recommendation_rank(recipe: &ModelRecipeRecord) -> (bool, u32) {
+    (
+        !model_recipe_featured(recipe),
+        u32::MAX - recipe.min_gpu_mem_gb.unwrap_or(0),
+    )
+}
+
+/// What a hardware group offers, and how much it left out.
+///
+/// `offered` is capped at [`MAX_RECOMMENDATIONS_PER_PLATFORM`]; `also_fit` is
+/// how many further recipes this host could run but the cap dropped. Reporting
+/// that count is what keeps the narrowing legible: a short list with nothing
+/// said about it reads as "the catalog is small" rather than "there is more
+/// behind `--verbose`".
+struct PlatformOffer<'a> {
+    offered: Vec<&'a ModelRecipeRecord>,
+    also_fit: usize,
+}
+
+/// Choose what one hardware group recommends for this host.
+///
+/// `fit` is `None` on a host whose GPU memory could not be read. That case
+/// falls back to the curated `featured` short list, uncapped and unnarrowed by
+/// memory, because a machine the CLI could not measure must not be told its
+/// options are narrow. It is the same `Unknown`-is-not-`Absent` rule
+/// `model_readiness` applies to a verdict, applied to a listing.
+///
+/// The engine gate still applies there. Whether vLLM can run is decided by
+/// [`engine_ruled_out_by_platform_with`] from the OS and Docker alone, so an
+/// unreadable memory figure says nothing about it — and two of the four
+/// `featured` recipes are vLLM-only, which native Windows cannot serve at any
+/// size.
+fn platform_offer<'a>(
+    candidates: &[&'a ModelRecipeRecord],
+    fit: Option<f64>,
+    engine_allowed: &dyn Fn(&ModelRecipeRecord) -> bool,
+) -> PlatformOffer<'a> {
+    let Some(available) = fit else {
+        return PlatformOffer {
+            offered: candidates
+                .iter()
+                .copied()
+                .filter(|recipe| model_recipe_featured(recipe))
+                .filter(|recipe| engine_allowed(recipe))
+                .collect(),
+            also_fit: 0,
+        };
+    };
+    let mut runnable = candidates
+        .iter()
+        .copied()
+        .filter(|recipe| recipe_fits_gpu(recipe, available))
+        .filter(|recipe| engine_allowed(recipe))
+        .collect::<Vec<_>>();
+    runnable.sort_by_key(|recipe| recommendation_rank(recipe));
+    let also_fit = runnable
+        .len()
+        .saturating_sub(MAX_RECOMMENDATIONS_PER_PLATFORM);
+    runnable.truncate(MAX_RECOMMENDATIONS_PER_PLATFORM);
+    PlatformOffer {
+        offered: runnable,
+        also_fit,
+    }
+}
+
+/// Whether the platform gate lets this recipe's engine run on this host.
+///
+/// Without it a native-Windows host is recommended vLLM models it cannot serve,
+/// which is the same class of wrong answer as recommending one that does not
+/// fit — the listing would just be confidently wrong about the engine instead
+/// of the memory.
+///
+/// The GPU family is the third way to be confidently wrong, and the heading
+/// above this listing claims the list is narrowed to what the machine can run.
+/// An engine recipe that names `supported_gfx_families` this host is not in
+/// cannot serve the model here at all, so offering it makes that heading false.
+fn recipe_engine_allowed(
+    recipe: &ModelRecipeRecord,
+    docker_reachable: &dyn Fn() -> bool,
+    host_gfx_family: Option<&str>,
+) -> bool {
+    recipe.preferred_engines.first().is_none_or(|engine| {
+        engine_ruled_out_by_platform_with(engine, docker_reachable) == PlatformRuleOut::Allowed
+            && !recipe_engine_gfx_unsupported(recipe, engine, host_gfx_family)
+    })
+}
+
+/// Whether this recipe's first-choice engine names GPU families and this host's
+/// is not among them.
+///
+/// Only [`GfxSupport::Unsupported`] narrows: `Unrestricted` already covers both
+/// "the engine recipe names no families" and "no family is known for this
+/// host", so an unmeasured host filters nothing here — the same rule the
+/// memory gate follows when `fit` is `None`. The verdict is
+/// [`engine_recipe_gfx_support`] rather than a second comparison of the family
+/// strings, so this listing and `serve_cmd`'s own AIM gate cannot drift into
+/// disagreeing about which host can run a recipe.
+fn recipe_engine_gfx_unsupported(
+    recipe: &ModelRecipeRecord,
+    engine: &str,
+    host_gfx_family: Option<&str>,
+) -> bool {
+    recipe
+        .engine_recipes
+        .iter()
+        .find(|record| record.engine.eq_ignore_ascii_case(engine))
+        .is_some_and(|record| {
+            matches!(
+                engine_recipe_gfx_support(record, host_gfx_family),
+                GfxSupport::Unsupported
+            )
+        })
+}
+
 #[allow(dead_code)]
 pub(crate) fn render_model_registry_text_with_context_and_host(
     _paths: Option<&AppPaths>,
-    aggregate_gpu_vram_gib: Option<f64>,
+    gpu_memory: Option<ListingGpuMemory>,
     _host_ram_gib: Option<f64>,
 ) -> String {
+    // Selection weighs the figure alone. The row label and the closing note
+    // both read the kind as well, which is why the whole value travels rather
+    // than only the number -- and why this local is not named for VRAM, which
+    // is exactly what it is not on half the hosts that reach here.
+    let measured_gib = gpu_memory.map(|gpu| gpu.total_gib);
     let mut output = String::new();
     let registry = match load_model_recipe_registry() {
         Ok(registry) => registry,
@@ -68,50 +349,115 @@ pub(crate) fn render_model_registry_text_with_context_and_host(
         }
     };
     let _ = writeln!(output, "{}", model_catalog_header(&registry));
-    // Curated view: for the built-in catalog show only the featured short list;
-    // a configured index is already curated, so show all of it. Group either way
-    // by the hardware path each model targets.
+    // A configured index is already curated by whoever signed it, so it is shown
+    // whole and not re-filtered here. The built-in catalog is the one this
+    // selection is for.
     let show_all = !matches!(registry.source, ModelRecipeRegistrySource::BuiltIn);
-    let visible = registry
-        .recipes
-        .iter()
-        .filter(|recipe| show_all || model_recipe_featured(recipe))
-        .collect::<Vec<_>>();
+    // Only the built-in catalog is narrowed to what runs here; `None` also means
+    // "do not filter", which is what an unmeasured host gets.
+    let fit = if show_all { None } else { measured_gib };
+    let visible = registry.recipes.iter().collect::<Vec<_>>();
     let platforms = model_catalog_platforms(&registry);
     let host_gfx_family = detect_host_gfx_target()
         .as_deref()
         .and_then(normalize_therock_family);
+    // One `docker info` answers every AIM recipe in the listing, as the verbose
+    // renderer already does.
+    let docker_reachable = once_per_call(rocm_engine_aim::builtin_docker_daemon_reachable);
+    let engine_allowed = |recipe: &ModelRecipeRecord| {
+        recipe_engine_allowed(recipe, &docker_reachable, host_gfx_family.as_deref())
+    };
+    let mut offered_any = false;
+    let mut also_fit_total = 0usize;
     for platform in &platforms {
-        let mut group = visible
+        let candidates = visible
             .iter()
+            .copied()
             .filter(|recipe| rocm_core::model_recipe_targets_platform(recipe, platform))
-            .peekable();
-        if group.peek().is_none() {
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
             continue;
         }
+        let offer = if show_all {
+            PlatformOffer {
+                offered: candidates.clone(),
+                also_fit: 0,
+            }
+        } else {
+            platform_offer(&candidates, fit, &engine_allowed)
+        };
+        if offer.offered.is_empty() {
+            continue;
+        }
+        offered_any = true;
+        also_fit_total += offer.also_fit;
         let your_gpu = host_gfx_family
             .as_deref()
             .is_some_and(|family| platform_matches_gfx_family(platform, family));
         let heading = model_catalog_platform_heading(&platform.label, your_gpu);
         let _ = writeln!(output, "\n{heading}");
-        for recipe in group {
+        for recipe in offer.offered {
             // Show the canonical Hugging Face id (the reliable serve target) and
-            // the quant that fits this hardware. Append a fit verdict only when the
-            // host GPU VRAM is known — otherwise every row would read "GPU fit
-            // unknown", which is noise.
+            // the quant that fits this hardware. Append a fit verdict only where
+            // both sides of the comparison are known — on an unmeasured host
+            // every row would read "GPU fit unknown", which is noise, and on a
+            // recipe with no declared minimum there is nothing to compare.
             let detail = recipe
                 .quantization
                 .clone()
                 .unwrap_or_else(|| model_recipe_memory_label(recipe));
-            let fit = if aggregate_gpu_vram_gib.is_some() {
-                format!(
-                    "  {}",
-                    model_recipe_gpu_fit_label(recipe, aggregate_gpu_vram_gib)
-                )
-            } else {
-                String::new()
-            };
-            let _ = writeln!(output, "  {}  {}{}", recipe.canonical_model_id, detail, fit);
+            let fit_label = gpu_memory
+                .and_then(|gpu| {
+                    model_recipe_gpu_fit_label(recipe, gpu.total_gib, gpu.is_shared_pool)
+                })
+                .map_or_else(String::new, |label| format!("  {label}"));
+            let _ = writeln!(
+                output,
+                "  {}  {}{}",
+                recipe.canonical_model_id, detail, fit_label
+            );
+        }
+    }
+    // Say why the list is the length it is. Without this a narrowed list reads
+    // as a small catalog, and an empty one reads as a broken command.
+    if !show_all {
+        // An integrated GPU was weighed against a ceiling on memory it shares
+        // with the operating system, not against memory set aside for the model.
+        // Every branch that reached a verdict carries that, because a narrowed
+        // list otherwise reads as a promise that the models left in it will fit
+        // whatever else the machine is doing -- the same
+        // unknown-presented-as-a-fact this listing exists to stop. The
+        // unmeasured branch below says nothing about it: no figure was weighed
+        // there, so there is no figure to qualify.
+        let shared_pool_note = if gpu_memory.is_some_and(|gpu| gpu.is_shared_pool) {
+            SHARED_POOL_NOTE
+        } else {
+            ""
+        };
+        if fit.is_none() {
+            let _ = writeln!(
+                output,
+                "\nThis machine's GPU memory could not be read, so these are not filtered to what \
+                 it can run. `rocm diagnose --model <model>` checks one against this host."
+            );
+        } else if !offered_any {
+            let _ = writeln!(
+                output,
+                "\nNone of the curated models fit this machine's GPU memory. You can still serve \
+                 a smaller model of your own, and `rocm model --verbose` lists every curated \
+                 recipe with what it needs.{shared_pool_note}"
+            );
+        } else if also_fit_total > 0 {
+            let _ = writeln!(
+                output,
+                "\nNarrowed to what this machine can run; {also_fit_total} more curated model(s) \
+                 also fit. `rocm model --verbose` lists them all.{shared_pool_note}"
+            );
+        } else {
+            let _ = writeln!(
+                output,
+                "\nNarrowed to what this machine can run.{shared_pool_note}"
+            );
         }
     }
     if matches!(registry.source, ModelRecipeRegistrySource::BuiltIn) {
@@ -135,25 +481,47 @@ fn model_recipe_memory_label(recipe: &ModelRecipeRecord) -> String {
     )
 }
 
+/// How a recipe's declared GPU minimum compares with this host's memory.
+///
+/// `None` where the recipe declares no minimum: the comparison has no subject,
+/// and saying "fits" on the strength of a figure nobody wrote down is the same
+/// unknown-read-as-a-fact that [`recipe_fits_gpu`] exists to refuse.
+///
+/// On a shared pool both labels change, for the two different reasons the rest
+/// of this file already gives. "fits this GPU" would claim of an integrated part
+/// exactly what `assess_model_readiness` refuses to claim about it — clearing an
+/// aperture the operating system also draws on is `Degraded`, never `Ready` —
+/// and "needs a larger GPU" would tell its owner to fit a card the machine has
+/// no slot for. The closing note qualifies the list as a whole, but a row is
+/// read on its own, and the signed-index path prints rows with no closing note
+/// at all.
 fn model_recipe_gpu_fit_label(
     recipe: &ModelRecipeRecord,
-    aggregate_gpu_vram_gib: Option<f64>,
-) -> &'static str {
-    match (recipe.min_gpu_mem_gb, aggregate_gpu_vram_gib) {
-        (Some(required), Some(available)) if available >= f64::from(required) => "fits this GPU",
-        (Some(_), Some(_)) => "needs a larger GPU",
-        (Some(_), None) => "GPU fit unknown",
-        (None, _) => "fits",
-    }
+    available_gib: f64,
+    is_shared_pool: bool,
+) -> Option<&'static str> {
+    let required = recipe.min_gpu_mem_gb?;
+    Some(
+        match (available_gib >= f64::from(required), is_shared_pool) {
+            (true, false) => "fits this GPU",
+            (true, true) => "fits this shared pool",
+            (false, false) => "needs a larger GPU",
+            (false, true) => "larger than this shared pool",
+        },
+    )
 }
 
 pub(crate) fn render_model_registry_verbose_text_with_context_and_host(
     paths: Option<&AppPaths>,
-    aggregate_gpu_vram_gib: Option<f64>,
+    gpu_memory: Option<ListingGpuMemory>,
     host_ram_gib: Option<f64>,
 ) -> String {
+    // `--verbose` lists every recipe whatever the host is, so the shared-pool
+    // distinction never changes *which* rows appear here -- but it does change
+    // what each row's `reason` line calls the figure, so the whole value is
+    // handed down rather than just the number.
     let mut output = String::new();
-    let _ = writeln!(output, "model recipes");
+    let _ = writeln!(output, "{MODEL_CATALOG_VERBOSE_HEADER}");
     let registry = match load_model_recipe_registry() {
         Ok(registry) => registry,
         Err(error) => {
@@ -213,13 +581,7 @@ pub(crate) fn render_model_registry_verbose_text_with_context_and_host(
         }
         append_model_recipe_metadata_lines(&mut output, recipe, paths);
         append_model_host_ram_fit_lines(&mut output, recipe, host_ram_gib);
-        append_model_fit_lines(
-            &mut output,
-            recipe,
-            aggregate_gpu_vram_gib,
-            &host_gpu,
-            paths,
-        );
+        append_model_fit_lines(&mut output, recipe, gpu_memory, &host_gpu, paths);
         append_model_engine_support_lines(&mut output, recipe, paths, &docker_reachable);
         if recipe.trust_remote_code {
             let _ = writeln!(output, "      trust_remote_code: true");
@@ -251,11 +613,11 @@ fn append_model_recipe_staleness_lines(
 fn model_catalog_header(registry: &ModelRecipeRegistry) -> String {
     match &registry.source {
         ModelRecipeRegistrySource::BuiltIn => {
-            "Recommended models - run one with `rocm serve <model>`".to_owned()
+            format!("{MODEL_CATALOG_HEADER_PREFIX} - run one with `rocm serve <model>`")
         }
         ModelRecipeRegistrySource::SignedIndex { index_path, .. } => {
             format!(
-                "Recommended models - from recipe index {}",
+                "{MODEL_CATALOG_HEADER_PREFIX} - from recipe index {}",
                 index_path.display()
             )
         }
@@ -590,10 +952,24 @@ fn append_model_host_ram_fit_lines(
 fn append_model_fit_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
-    aggregate_gpu_vram_gib: Option<f64>,
+    gpu_memory: Option<ListingGpuMemory>,
     host_gpu: &std::cell::OnceCell<rocm_core::HostGpuSummary>,
     paths: Option<&AppPaths>,
 ) {
+    let gpu_memory_gib = gpu_memory.map(|gpu| gpu.total_gib);
+    // Name what the figure *is*, not only how large it is. An integrated GPU's
+    // pool is not VRAM, so calling it that asserts memory private to the card
+    // -- the claim `assess_model_readiness` refuses for this very host, forcing
+    // `Degraded` rather than `Ready`. (The part may well report a VRAM counter;
+    // it is the BIOS carve-out, and it is not the figure weighed here.) Before
+    // this change an APU reached here with no figure and took the `unknown`
+    // arm; saying the wrong thing is worse than saying nothing, so the figure
+    // arrives labelled.
+    let memory_label = if gpu_memory.is_some_and(|gpu| gpu.is_shared_pool) {
+        "shared GPU memory pool"
+    } else {
+        "aggregate GPU VRAM"
+    };
     let engine_target = preferred_engine_action_target(recipe, host_gpu, paths);
     match recipe.min_gpu_mem_gb {
         None => {
@@ -610,15 +986,42 @@ fn append_model_fit_lines(
                 engine_target
             );
         }
-        Some(required) => match aggregate_gpu_vram_gib {
+        Some(required) => match gpu_memory_gib {
             Some(available) if available >= f64::from(required) => {
                 let _ = writeln!(output, "      gpu_fit: supported");
                 let _ = writeln!(
                     output,
-                    "      reason: aggregate GPU VRAM {} meets recipe minimum {}",
+                    "      reason: {memory_label} {} meets recipe minimum {}",
                     format_gib(available),
                     format_gib(f64::from(required))
                 );
+                // The row a user acts on, and the last place this qualification
+                // was missing. `assess_model_readiness` answers `Degraded` for
+                // this exact host and recipe and never `Ready`, because clearing
+                // a ceiling the operating system also draws on says nothing
+                // about what is free. Without this, `--verbose` reports a bare
+                // `supported` while `rocm diagnose --model` hedges about the
+                // same pair -- and the closing note that carries this everywhere
+                // else in the curated listing has no counterpart in this
+                // renderer.
+                //
+                // The `DEGRADED` half of the sentence is a claim about another
+                // command, so it is held by scenarios that run that command on
+                // a planted APU rather than by this renderer's own tests:
+                // `diagnose-81` on a host whose pool is read, and `diagnose-91`
+                // on one with no VRAM telemetry at all, both require
+                // `rocm diagnose --model` to answer degraded and say the pool is
+                // shared rather than set aside. `diagnose-85` pins the other
+                // side -- a CPU-only recipe is not softened by a pool it never
+                // allocates from -- so the claim cannot be satisfied by always
+                // degrading.
+                if gpu_memory.is_some_and(|gpu| gpu.is_shared_pool) {
+                    let _ = writeln!(
+                        output,
+                        "      note: that pool is shared with the operating system, so how much of it is free depends on what else is running; `rocm diagnose --model {}` weighs the same figure and will not promise more than DEGRADED",
+                        recipe_display_ref(recipe)
+                    );
+                }
                 let _ = writeln!(
                     output,
                     "      action: use /plan serve {} with {}",
@@ -630,34 +1033,53 @@ fn append_model_fit_lines(
                 let _ = writeln!(output, "      gpu_fit: unsupported");
                 let _ = writeln!(
                     output,
-                    "      reason: aggregate GPU VRAM {} is below recipe minimum {}",
+                    "      reason: {memory_label} {} is below recipe minimum {}",
                     format_gib(available),
                     format_gib(f64::from(required))
                 );
-                let _ = writeln!(
-                    output,
-                    "      action: choose a recipe with min_gpu_mem <= {} or use a GPU with at least {} before serving",
-                    format_gib(available),
-                    format_gib(f64::from(required))
-                );
-                append_manual_alternative_lines(output, recipe, aggregate_gpu_vram_gib);
+                // An integrated GPU's pool is BIOS and driver policy, not a
+                // card, so "use a GPU with at least N" is advice its owner
+                // cannot act on -- there is no card to swap. Both halves of the
+                // sentence move together, because the smaller-recipe half is
+                // the only one left that is actually actionable there.
+                let _ = if gpu_memory.is_some_and(|gpu| gpu.is_shared_pool) {
+                    writeln!(
+                        output,
+                        "      action: choose a recipe with min_gpu_mem <= {} -- the figure above is the pool this machine allows its integrated graphics, not a card that can be swapped for a larger one",
+                        format_gib(available)
+                    )
+                } else {
+                    writeln!(
+                        output,
+                        "      action: choose a recipe with min_gpu_mem <= {} or use a GPU with at least {} before serving",
+                        format_gib(available),
+                        format_gib(f64::from(required))
+                    )
+                };
+                append_manual_alternative_lines(output, recipe, gpu_memory_gib);
             }
             None => {
                 let _ = writeln!(output, "      gpu_fit: unknown");
+                // Pool-neutral on purpose, unlike the two branches above, which
+                // each have a measured figure in hand and so can say which kind
+                // it is. Reaching here means nothing was measured at all, so the
+                // renderer does not know whether this host has a card or an
+                // integrated GPU drawing on a pool it shares with the operating
+                // system. "aggregate GPU VRAM" named the dedicated shape of the
+                // very thing that could not be read -- the same claim-by-default
+                // the sibling branches were reworded to stop making.
                 let _ = writeln!(
                     output,
-                    "      reason: current telemetry has no aggregate GPU VRAM reading"
+                    "      reason: current telemetry has no GPU memory reading for this host"
                 );
                 // Not `/examine`: an `Examination` is a static host snapshot and
                 // carries no VRAM figure at all, so sending the user there for a
-                // missing VRAM reading is a confident dead end. But naming
-                // `amd-smi metric --json` directly is just as much of one here:
-                // every production caller of this function hardcodes
-                // `aggregate_gpu_vram_gib = None`, so the reading this function
-                // sees never changes no matter what the user runs. `rocm
-                // diagnose --model` is the command that actually threads a live
-                // reading through (`host_accelerator_memory`), so it is pointed
-                // at instead of a command this one cannot act on.
+                // missing VRAM reading is a confident dead end. Nor `amd-smi
+                // metric --json`: reaching this branch means the measurement
+                // this path already attempted came back empty, so repeating it
+                // raw answers nothing. `rocm diagnose --model` classifies the
+                // same reading against one model (`host_accelerator_memory`) and
+                // says why it is missing, which is what the user needs here.
                 let _ = writeln!(
                     output,
                     "      action: run `rocm diagnose --model {}` for a live reading",
@@ -672,9 +1094,9 @@ fn append_model_fit_lines(
 fn append_manual_alternative_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
-    aggregate_gpu_vram_gib: Option<f64>,
+    gpu_memory_gib: Option<f64>,
 ) {
-    let alternatives = manual_alternative_recommendations(recipe, aggregate_gpu_vram_gib);
+    let alternatives = manual_alternative_recommendations(recipe, gpu_memory_gib);
     if alternatives.is_empty() {
         let _ = writeln!(output, "      manual_alternatives: <none declared>");
     } else {
@@ -702,11 +1124,11 @@ fn append_manual_alternative_lines(
 #[allow(dead_code)]
 fn manual_alternative_recommendations(
     recipe: &ModelRecipeRecord,
-    aggregate_gpu_vram_gib: Option<f64>,
+    gpu_memory_gib: Option<f64>,
 ) -> Vec<String> {
     let catalog = builtin_model_recipes();
     rocm_core::model_readiness::curated_alternatives(Some(recipe), &catalog, &|candidate| {
-        recipe_is_manual_fit(candidate, aggregate_gpu_vram_gib)
+        recipe_is_manual_fit(candidate, gpu_memory_gib)
     })
     .into_iter()
     .map(|(candidate_ref, candidate)| {
@@ -736,12 +1158,10 @@ fn manual_alternative_recommendations(
 }
 
 #[allow(dead_code)]
-fn recipe_is_manual_fit(recipe: &ModelRecipeRecord, aggregate_gpu_vram_gib: Option<f64>) -> bool {
+fn recipe_is_manual_fit(recipe: &ModelRecipeRecord, gpu_memory_gib: Option<f64>) -> bool {
     match recipe.min_gpu_mem_gb {
         None => true,
-        Some(required) => {
-            aggregate_gpu_vram_gib.is_some_and(|available| available >= f64::from(required))
-        }
+        Some(required) => gpu_memory_gib.is_some_and(|available| available >= f64::from(required)),
     }
 }
 
@@ -769,45 +1189,39 @@ fn append_model_engine_support_lines(
     }
 
     let _ = writeln!(output, "      engine_support:");
-    for engine in &recipe.preferred_engines {
-        if builtin_engine_available(engine) {
-            if let Some(note) = model_registry_adapter_availability_note(engine, docker_reachable) {
+    for support in model_recipe_engine_availability_with(recipe, paths, docker_reachable) {
+        let engine = &support.engine;
+        let note = model_registry_adapter_availability_note(support.platform_rule_out);
+        match (&support.location, note) {
+            (ModelEngineLocation::BuiltIn, Some(note)) => {
                 let _ = writeln!(
                     output,
                     "        {engine}: adapter_available path=<built-in> {note}"
                 );
-            } else {
+            }
+            (ModelEngineLocation::BuiltIn, None) => {
                 let _ = writeln!(output, "        {engine}: built_in");
             }
-        } else if let Some(paths) = paths {
-            match resolve_engine_binary_path_with_paths(engine, paths) {
-                Ok(path) => {
-                    if let Some(note) =
-                        model_registry_adapter_availability_note(engine, docker_reachable)
-                    {
-                        let _ = writeln!(
-                            output,
-                            "        {engine}: adapter_available path={} {note}",
-                            path.display()
-                        );
-                    } else {
-                        let _ = writeln!(
-                            output,
-                            "        {engine}: available path={}",
-                            path.display()
-                        );
-                    }
-                }
-                Err(error) => {
-                    let _ = writeln!(
-                        output,
-                        "        {engine}: unavailable reason={}",
-                        model_registry_reason(error.to_string())
-                    );
-                }
+            (ModelEngineLocation::Plugin(path), Some(note)) => {
+                let _ = writeln!(
+                    output,
+                    "        {engine}: adapter_available path={} {note}",
+                    path.display()
+                );
             }
-        } else {
-            let _ = writeln!(output, "        {engine}: not_checked");
+            (ModelEngineLocation::Plugin(path), None) => {
+                let _ = writeln!(
+                    output,
+                    "        {engine}: available path={}",
+                    path.display()
+                );
+            }
+            (ModelEngineLocation::Unavailable(reason), _) => {
+                let _ = writeln!(output, "        {engine}: unavailable reason={reason}");
+            }
+            (ModelEngineLocation::NotChecked, _) => {
+                let _ = writeln!(output, "        {engine}: not_checked");
+            }
         }
     }
     let _ = writeln!(
@@ -817,11 +1231,10 @@ fn append_model_engine_support_lines(
 }
 
 #[allow(dead_code)]
-fn model_registry_adapter_availability_note(
-    engine: &str,
-    docker_reachable: &dyn Fn() -> bool,
+const fn model_registry_adapter_availability_note(
+    ruled_out: PlatformRuleOut,
 ) -> Option<&'static str> {
-    match engine_ruled_out_by_platform_with(engine, docker_reachable) {
+    match ruled_out {
         PlatformRuleOut::Allowed => None,
         PlatformRuleOut::AimDockerUnavailable => Some(
             "runtime_status=unsupported_docker_unavailable reason=Docker daemon not reachable; start Docker or choose a different engine; run /engine for adapter details",
@@ -859,7 +1272,7 @@ fn preferred_engine_action_target(
     // AIM is host-gated (GPU family, platform), so name the engine `rocm serve`
     // would pick on this host instead of assuming AIM.
     let host = host_gpu.get_or_init(|| rocm_core::detect_host_gpu_summary(paths));
-    crate::serve_cmd::select_serve_engine(None, None, Some(recipe), Some(host)).engine
+    crate::serve_engine_select::select_serve_engine(None, None, Some(recipe), Some(host)).engine
 }
 
 #[allow(dead_code)]
@@ -1040,12 +1453,31 @@ mod tests {
         // Featured current models are grouped under their hardware target, each
         // with the quant that fits a single GPU.
         assert!(rendered.contains("AMD Ryzen AI - Strix Halo (Lemonade / llama.cpp)"));
-        assert!(rendered.contains("AMD Instinct - MI300X, MI350X, MI355X (vLLM / AIM)"));
         // Strix Halo GGUF entries carry the servable owner/repo:variant ref.
         assert!(rendered.contains("unsloth/Qwen3.6-35B-A3B-GGUF:Q4_K_M"));
         assert!(rendered.contains("Q4_K_M GGUF"));
-        assert!(rendered.contains("Qwen/Qwen3.6-27B"));
-        assert!(rendered.contains("BF16"));
+        // The Instinct group's featured recipes are vLLM-only, which native
+        // Windows cannot serve at any size, so the group belongs in the listing
+        // exactly where the platform gate allows vLLM. Asserted both ways
+        // rather than skipped on Windows, so the gate is pinned on the platform
+        // it actually fires on. vLLM's rule-out does not consult Docker.
+        //
+        // Matched as a whole row, not by model id: the closing guidance names
+        // `Qwen/Qwen3.6-27B` as its `rocm serve` example and is printed whatever
+        // the platform, so a bare id is present even where the row is not.
+        let vllm_allowed =
+            engine_ruled_out_by_platform_with("vllm", || false) == PlatformRuleOut::Allowed;
+        for vllm_only in [
+            "AMD Instinct - MI300X, MI350X, MI355X (vLLM / AIM)",
+            "Qwen/Qwen3.6-27B  BF16",
+        ] {
+            assert_eq!(
+                rendered.contains(vllm_only),
+                vllm_allowed,
+                "`{vllm_only}` belongs in the listing exactly where vLLM is allowed \
+                 (allowed here: {vllm_allowed}):\n{rendered}"
+            );
+        }
         // Multi-GPU-only models are not featured (single-GPU serving only).
         assert!(!rendered.contains("GLM-5.2"));
         assert!(!rendered.contains("DeepSeek-V4-Flash"));
@@ -1066,13 +1498,525 @@ mod tests {
 
     #[test]
     fn render_model_registry_text_shows_fit_when_gpu_known() {
-        // With a known aggregate VRAM, each row gains a concrete fit verdict.
-        // 60 GiB fits Qwen3.6-27B (~54) but not Gemma-4-31B (~62).
-        let rendered = render_model_registry_text_with_context_and_host(None, Some(60.0), None);
+        // With a known aggregate VRAM the listing is narrowed to what this host
+        // can run, so every row that survives says so. 60 GiB fits Qwen3.6-27B
+        // (~54) but not Gemma-4-31B (~62), and the one that does not fit is no
+        // longer offered rather than offered with a refusal beside it --
+        // "recommended" and "needs a larger GPU" cannot both be true of a row.
+        let rendered = render_model_registry_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::dedicated(60.0)),
+            None,
+        );
 
         assert!(rendered.contains("fits this GPU"));
-        assert!(rendered.contains("needs a larger GPU"));
+        assert!(
+            !rendered.contains("needs a larger GPU"),
+            "a model this host cannot run must not be recommended to it: {rendered}"
+        );
         assert!(!rendered.contains("GPU fit unknown"));
+        assert!(
+            rendered.contains("Narrowed to what this machine can run"),
+            "the narrowing must be stated, or a short list reads as a small catalog: {rendered}"
+        );
+    }
+
+    /// An integrated GPU is narrowed on the pool it shares with the operating
+    /// system, and the listing says that is what the figure was.
+    ///
+    /// The same figure is rendered twice, once as a shared ceiling and once as a
+    /// discrete card's VRAM, because the selection is identical between them --
+    /// only the caveat differs. Asserting its presence alone would pass on a
+    /// build that printed it for every host, which would be a false claim on the
+    /// discrete majority.
+    #[test]
+    fn an_integrated_gpu_is_narrowed_on_its_shared_pool_and_told_the_pool_is_shared() {
+        const SHARED_CAVEAT: &str = SHARED_POOL_NOTE;
+
+        let shared = render_model_registry_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::shared_pool(60.0)),
+            None,
+        );
+        assert!(
+            shared.contains("Narrowed to what this machine can run"),
+            "a measured pool must narrow the listing the way measured VRAM does: {shared}"
+        );
+        assert!(
+            shared.contains(SHARED_CAVEAT),
+            "a narrowed shared pool reads as a promise of free memory unless it is \
+             qualified: {shared}"
+        );
+
+        let dedicated = render_model_registry_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::dedicated(60.0)),
+            None,
+        );
+        assert!(
+            !dedicated.contains(SHARED_CAVEAT),
+            "a discrete card's VRAM is not shared with the OS, so saying it is would be \
+             false: {dedicated}"
+        );
+    }
+
+    /// Each row says which kind of memory it was weighed against.
+    ///
+    /// The closing note qualifies the list as a whole, but a row is read on its
+    /// own — and the signed-index path prints rows with no closing note at all,
+    /// so on that path the label is the only thing that can carry it. Both
+    /// polarities move: "fits this GPU" would claim of an integrated part what
+    /// `assess_model_readiness` refuses to claim (clearing a shared aperture is
+    /// `Degraded`, never `Ready`), and "needs a larger GPU" would tell its owner
+    /// to fit a card the machine has no slot for.
+    #[test]
+    fn a_row_says_whether_it_was_weighed_against_a_card_or_a_shared_pool() {
+        let recipes = builtin_model_recipes();
+        let declared = recipes
+            .iter()
+            .find(|recipe| recipe.min_gpu_mem_gb.is_some())
+            .expect("the catalog ships recipes with declared GPU minimums");
+        let required = f64::from(declared.min_gpu_mem_gb.expect("a minimum"));
+
+        assert_eq!(
+            model_recipe_gpu_fit_label(declared, required, false),
+            Some("fits this GPU")
+        );
+        assert_eq!(
+            model_recipe_gpu_fit_label(declared, required, true),
+            Some("fits this shared pool"),
+            "a shared ceiling is not the card-of-its-own this phrasing implies"
+        );
+        assert_eq!(
+            model_recipe_gpu_fit_label(declared, required / 2.0, false),
+            Some("needs a larger GPU")
+        );
+        assert_eq!(
+            model_recipe_gpu_fit_label(declared, required / 2.0, true),
+            Some("larger than this shared pool"),
+            "there is no larger card to fit on a machine whose graphics allocate from a pool \
+             they share with the operating system"
+        );
+    }
+
+    /// `--verbose` names an integrated GPU's figure for what it is.
+    ///
+    /// Every per-recipe row weighs the same number, so before this the verdict
+    /// lines on an APU and on a discrete card of the same size were byte-for-byte
+    /// identical — both claiming "aggregate GPU VRAM", which is the one phrase
+    /// that asserts memory private to the card. An APU reached these rows with no
+    /// figure at all until the listing started measuring one, so this is a claim
+    /// the change introduced rather than one it inherited.
+    ///
+    /// Both the fits and the does-not-fit verdicts are checked, because they
+    /// build their reason lines separately and only one was wrong at a time while
+    /// this was being fixed.
+    #[test]
+    fn verbose_calls_a_shared_pool_a_pool_and_a_discrete_card_vram() {
+        let minimums = builtin_model_recipes()
+            .iter()
+            .filter_map(|recipe| recipe.min_gpu_mem_gb)
+            .collect::<Vec<_>>();
+        let smallest = f64::from(*minimums.iter().min().expect("a declared minimum"));
+        let largest = f64::from(*minimums.iter().max().expect("a declared minimum"));
+
+        // Above the smallest and below the largest, so one row reaches the
+        // "meets" verdict and another the "is below" verdict in the same render.
+        let figure = f64::midpoint(smallest, largest);
+
+        let shared = render_model_registry_verbose_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::shared_pool(figure)),
+            None,
+        );
+        assert!(
+            shared.contains("shared GPU memory pool") && !shared.contains("aggregate GPU VRAM"),
+            "this figure is a shared pool, not memory set aside for the card, so no row may \
+             call it VRAM: {shared}"
+        );
+
+        let dedicated = render_model_registry_verbose_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::dedicated(figure)),
+            None,
+        );
+        assert!(
+            dedicated.contains("aggregate GPU VRAM") && !dedicated.contains("shared GPU memory"),
+            "a discrete card's VRAM is its own, and calling it shared would be the same \
+             misstatement in reverse: {dedicated}"
+        );
+    }
+
+    /// The shared-memory caveat reaches the *other* two closing messages too.
+    ///
+    /// Three branches can report a verdict — nothing fits, narrowed with more
+    /// also fitting, and narrowed with no remainder — and only the middle one
+    /// was covered, because both earlier tests happened to pick figures landing
+    /// there. Deleting the caveat from either of the others left every test
+    /// green. The figures are derived from the catalog rather than written down,
+    /// so a recipe added tomorrow cannot silently move a case into an arm it was
+    /// not written for.
+    #[test]
+    fn the_shared_memory_caveat_reaches_the_nothing_fits_and_bare_narrowed_messages() {
+        const SHARED_CAVEAT: &str = SHARED_POOL_NOTE;
+
+        let minimums = builtin_model_recipes()
+            .iter()
+            .filter_map(|recipe| recipe.min_gpu_mem_gb)
+            .collect::<Vec<_>>();
+        let smallest = f64::from(
+            *minimums
+                .iter()
+                .min()
+                .expect("the catalog ships recipes with declared GPU minimums"),
+        );
+
+        // Below every declared minimum, so the listing offers nothing.
+        let nothing_fits = render_model_registry_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::shared_pool(smallest / 2.0)),
+            None,
+        );
+        assert!(
+            nothing_fits.contains("None of the curated models fit"),
+            "{nothing_fits}"
+        );
+        assert!(
+            nothing_fits.contains(SHARED_CAVEAT),
+            "a host told nothing fits is being told so about a shared ceiling, and the figure \
+             it was judged against has to say so: {nothing_fits}"
+        );
+
+        // Exactly the smallest minimum: the fewest recipes that can still be
+        // offered, which is what empties the "and N more also fit" remainder and
+        // reaches the bare narrowed message.
+        let bare = render_model_registry_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::shared_pool(smallest)),
+            None,
+        );
+        assert!(
+            bare.contains(&format!(
+                "Narrowed to what this machine can run.{SHARED_CAVEAT}"
+            )),
+            "the bare narrowed message must carry the caveat immediately, with no remainder \
+             clause between them: {bare}"
+        );
+    }
+
+    /// An APU whose aperture could not be read reaches the renderer as "no
+    /// figure", so it takes the unmeasured branch and is not narrowed. The
+    /// caveat has nothing to qualify there and must not appear: the listing
+    /// would otherwise explain a narrowing it did not perform.
+    #[test]
+    fn an_unreadable_pool_is_not_narrowed_and_carries_no_shared_caveat() {
+        let rendered = render_model_registry_text_with_context_and_host(None, None, None);
+
+        assert!(
+            rendered.contains("could not be read"),
+            "an unmeasured host must be told its list is not specific to it: {rendered}"
+        );
+        assert!(!rendered.contains(SHARED_POOL_NOTE.trim()), "{rendered}");
+        assert!(
+            !rendered.contains("Narrowed to what this machine can run"),
+            "{rendered}"
+        );
+    }
+
+    /// A signed index is shown whole rather than narrowed, so its rows are the
+    /// one place a recipe with no declared minimum still reaches the fit label
+    /// on a measured host. A bare "fits" there would assert something nobody
+    /// measured — the same reading [`recipe_fits_gpu`] refuses.
+    #[test]
+    fn a_recipe_with_no_declared_minimum_claims_no_fit() {
+        let recipes = builtin_model_recipes();
+        let undeclared = recipes
+            .iter()
+            .find(|recipe| recipe.min_gpu_mem_gb.is_none())
+            .expect("the catalog ships recipes with no declared GPU minimum");
+
+        assert_eq!(
+            model_recipe_gpu_fit_label(undeclared, 0.25, false),
+            None,
+            "a model with no declared minimum must not be labelled against a host's memory"
+        );
+        // Kept on purpose, and not branch coverage. `model_recipe_gpu_fit_label`
+        // reaches `recipe.min_gpu_mem_gb?` before it reads `is_shared_pool`, so
+        // against today's implementation this call cannot fail for a shared-pool
+        // reason and reads like a redundant repeat of the assertion above it.
+        // What it pins is the contract -- "no declared minimum claims no fit"
+        // has to hold whichever kind of figure the host offers -- and nothing
+        // else in the tree holds that. Measured, rather than argued: inserting
+        //
+        //     if recipe.min_gpu_mem_gb.is_none() && is_shared_pool {
+        //         return Some("fits this shared pool");
+        //     }
+        //
+        // above that `?` passes the whole `rocm` suite (2358 tests) with this
+        // assertion deleted, and fails here with it. The sibling test
+        // `a_row_says_whether_it_was_weighed_against_a_card_or_a_shared_pool`
+        // is not a substitute: every call in it uses a recipe that *does*
+        // declare a minimum, so it never reaches this case.
+        assert_eq!(
+            model_recipe_gpu_fit_label(undeclared, 0.25, true),
+            None,
+            "nor against a shared pool: a recipe with no declared minimum has nothing to \
+             weigh, whichever kind of figure the host offers"
+        );
+    }
+
+    /// The defect this whole change exists for: `featured` is a static flag, and
+    /// on the current catalog its four recipes need 17, 22, 54 and 62 GiB while
+    /// the eight recipes at or below 8 GiB carry it on none of them. A small or
+    /// integrated GPU was therefore recommended four models it cannot run, and
+    /// shown none of the ones it can.
+    #[test]
+    fn a_small_host_is_offered_models_it_can_actually_run() {
+        let recipes = builtin_model_recipes();
+        let candidates = recipes.iter().collect::<Vec<_>>();
+
+        let offer = platform_offer(&candidates, Some(8.0), &|_| true);
+
+        assert!(
+            !offer.offered.is_empty(),
+            "the catalog ships recipes an 8 GiB host can run; offering none would be wrong"
+        );
+        for recipe in &offer.offered {
+            assert!(
+                recipe_fits_gpu(recipe, 8.0),
+                "offered a model this host cannot run: {} needs {:?} GiB",
+                recipe.canonical_model_id,
+                recipe.min_gpu_mem_gb
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_host_still_sees_the_large_models() {
+        let recipes = builtin_model_recipes();
+        let candidates = recipes.iter().collect::<Vec<_>>();
+
+        let offer = platform_offer(&candidates, Some(640.0), &|_| true);
+
+        assert!(
+            offer
+                .offered
+                .iter()
+                .any(|recipe| recipe.min_gpu_mem_gb.is_some_and(|min| min >= 48)),
+            "a host with plenty of memory must still be offered the large models"
+        );
+    }
+
+    /// A machine the CLI could not measure must not be told its options are
+    /// narrow. This is the `Unknown`-is-not-`Absent` rule `model_readiness`
+    /// applies to a verdict, applied to a listing -- and it is the behaviour
+    /// most likely to regress silently, because an unmeasured host looks the
+    /// same as a host with no memory until you read what it was offered.
+    #[test]
+    fn an_unmeasured_host_is_not_filtered_at_all() {
+        let recipes = builtin_model_recipes();
+        let candidates = recipes.iter().collect::<Vec<_>>();
+
+        let offer = platform_offer(&candidates, None, &|_| true);
+
+        assert_eq!(
+            offer.also_fit, 0,
+            "nothing was narrowed, so nothing was left out"
+        );
+        assert!(
+            offer
+                .offered
+                .iter()
+                .all(|recipe| model_recipe_featured(recipe)),
+            "an unmeasured host keeps the curated short list"
+        );
+        assert!(
+            !offer.offered.is_empty(),
+            "the curated list is what an unmeasured host still gets"
+        );
+        assert!(
+            offer
+                .offered
+                .iter()
+                .any(|recipe| recipe.min_gpu_mem_gb.is_some_and(|needed| needed > 50)),
+            "a model far larger than any small host is still offered when no figure ruled it out"
+        );
+    }
+
+    /// An unreadable memory figure says nothing about whether vLLM can run, so
+    /// the relaxation in [`platform_offer`] must be to the memory filter alone.
+    /// Native Windows cannot serve a vLLM recipe at any size, and two of the
+    /// four `featured` recipes are vLLM-only.
+    #[test]
+    fn an_unmeasured_host_still_has_its_engine_gate_applied() {
+        let recipes = builtin_model_recipes();
+        let candidates = recipes.iter().collect::<Vec<_>>();
+        let not_lemonade = |recipe: &ModelRecipeRecord| {
+            recipe
+                .preferred_engines
+                .first()
+                .is_some_and(|engine| engine == "lemonade")
+        };
+
+        let offer = platform_offer(&candidates, None, &not_lemonade);
+
+        assert!(
+            !offer.offered.is_empty(),
+            "the recipes the gate allows are still offered"
+        );
+        assert!(
+            offer.offered.iter().all(|recipe| not_lemonade(recipe)),
+            "a recipe the platform rules out is not offered to an unmeasured host either: {:?}",
+            offer
+                .offered
+                .iter()
+                .map(|recipe| &recipe.canonical_model_id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The third way this listing could be confidently wrong, after memory and
+    /// the engine's platform. The heading says the list is narrowed to what the
+    /// machine can run, but the GPU family was never checked, so an engine
+    /// recipe naming `supported_gfx_families` without this host's was offered
+    /// anyway — a model that cannot be served here at all.
+    ///
+    /// All four arms together, because the gate must narrow in exactly one of
+    /// them. Narrowing on an unknown host would hide the whole catalog from
+    /// anyone whose GPU was not detected, and narrowing on a recipe that names
+    /// no families would hide most of the catalog outright; asserting only the
+    /// first arm would pass a gate that did both.
+    ///
+    /// Lemonade, not vLLM or AIM: those two are ruled out by the *platform*
+    /// gate inside [`recipe_engine_allowed`] whenever it runs on native
+    /// Windows, which would make the first arm below pass there for a reason
+    /// that has nothing to do with the GPU family, and make the other three
+    /// impossible. Lemonade is `PlatformRuleOut::Allowed` everywhere, so what
+    /// this asserts is the same on every runner — the same hazard
+    /// `unsupported_here_for` takes its `ruled_out` as a parameter to avoid.
+    #[test]
+    fn a_recipe_its_engine_cannot_run_on_this_gpu_is_not_offered() {
+        let mut recipe = resolve_builtin_model_recipe("qwen").expect("qwen recipe");
+        recipe.preferred_engines = vec!["lemonade".to_owned()];
+        let with_families = |families: &[&str]| rocm_core::ModelRecipeEngineRecord {
+            engine: "lemonade".to_owned(),
+            supported_gfx_families: families.iter().map(|f| (*f).to_owned()).collect(),
+            ..Default::default()
+        };
+        let allowed = |recipe: &ModelRecipeRecord, family: Option<&str>| {
+            recipe_engine_allowed(recipe, &|| true, family)
+        };
+        // The premise, asserted rather than trusted: `runtime_is_windows` is a
+        // `const fn`, so the platform gate cannot be simulated and this test is
+        // only as portable as its engine. If this engine ever becomes
+        // platform-gated, say so here instead of failing below as a baffling
+        // "offered a recipe it should not have".
+        assert!(
+            engine_ruled_out_by_platform_with("lemonade", || true) == PlatformRuleOut::Allowed,
+            "this test's engine must not be platform-gated on any runner, or the arms below \
+             stop being about the GPU family at all"
+        );
+
+        recipe.engine_recipes = vec![with_families(&["gfx94X-dcgpu"])];
+        assert!(
+            !allowed(&recipe, Some("gfx110X-all")),
+            "a host whose family the engine recipe does not list cannot run it, so it must \
+             not be offered"
+        );
+        assert!(
+            allowed(&recipe, Some("gfx94X-dcgpu")),
+            "the same recipe on a host it does list is offered"
+        );
+        assert!(
+            allowed(&recipe, None),
+            "an unmeasured host narrows nothing here, exactly as `fit: None` does for memory"
+        );
+
+        recipe.engine_recipes = vec![with_families(&[])];
+        assert!(
+            allowed(&recipe, Some("gfx110X-all")),
+            "a recipe naming no families runs anywhere and must stay offered"
+        );
+    }
+
+    /// Also the regression test for reading an absent `min_gpu_mem_gb` as "fits
+    /// anything": the seven recipes without one are the largest models in the
+    /// catalog, so that reading offered Llama-3.1-405B and DeepSeek-V4-Flash to
+    /// a quarter-gigabyte host.
+    #[test]
+    fn a_host_too_small_for_anything_is_offered_nothing_rather_than_the_wrong_thing() {
+        let recipes = builtin_model_recipes();
+        let candidates = recipes.iter().collect::<Vec<_>>();
+
+        let offer = platform_offer(&candidates, Some(0.25), &|_| true);
+
+        assert!(
+            offer.offered.is_empty(),
+            "a machine too small for every curated model must be offered none of them: {:?}",
+            offer
+                .offered
+                .iter()
+                .map(|recipe| &recipe.canonical_model_id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The same rule stated from the other side, so it survives a catalog that
+    /// one day sizes those models: a recipe with no declared minimum is never
+    /// recommended on a fit-filtered host, however much memory it has.
+    #[test]
+    fn a_recipe_with_no_declared_minimum_is_never_recommended_by_fit() {
+        let recipes = builtin_model_recipes();
+        let unsized_ids = recipes
+            .iter()
+            .filter(|recipe| recipe.min_gpu_mem_gb.is_none())
+            .map(|recipe| recipe.canonical_model_id.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            !unsized_ids.is_empty(),
+            "the catalog still ships recipes with no minimum; otherwise this test guards nothing"
+        );
+        let candidates = recipes.iter().collect::<Vec<_>>();
+
+        let offer = platform_offer(&candidates, Some(100_000.0), &|_| true);
+
+        for recipe in &offer.offered {
+            assert!(
+                !unsized_ids.contains(&recipe.canonical_model_id),
+                "{} declares no GPU minimum, so no host can be told it fits",
+                recipe.canonical_model_id
+            );
+        }
+    }
+
+    /// Without the platform gate a native-Windows host is recommended vLLM
+    /// models it cannot serve -- confidently wrong about the engine instead of
+    /// the memory, which is the same defect wearing a different hat.
+    #[test]
+    fn an_engine_the_platform_rules_out_is_never_offered() {
+        let recipes = builtin_model_recipes();
+        let candidates = recipes.iter().collect::<Vec<_>>();
+
+        let offer = platform_offer(&candidates, Some(640.0), &|_| false);
+
+        assert!(
+            offer.offered.is_empty(),
+            "no engine can run here, so nothing can be recommended"
+        );
+    }
+
+    #[test]
+    fn models_beyond_the_cap_are_counted_rather_than_silently_dropped() {
+        let recipes = builtin_model_recipes();
+        let candidates = recipes.iter().collect::<Vec<_>>();
+
+        let offer = platform_offer(&candidates, Some(640.0), &|_| true);
+
+        assert_eq!(offer.offered.len(), MAX_RECOMMENDATIONS_PER_PLATFORM);
+        assert!(
+            offer.also_fit > 0,
+            "a host that can run far more than the cap shows must be told how many more"
+        );
     }
 
     #[test]
@@ -1120,11 +2064,23 @@ mod tests {
         assert!(rendered.contains("recommended_system_ram: 16 GiB"));
         assert!(rendered.contains("system_ram_fit: unknown"));
         assert!(rendered.contains("gpu_fit: unknown"));
-        // Every production caller of this function hardcodes
-        // `aggregate_gpu_vram_gib = None` (see `Command::Model` and the `/model`
-        // assistant tool), so this branch is the only one `rocm model` ever
-        // actually reaches -- its remediation must name a command this same
-        // path can act on, not one whose reading this function never sees.
+        // The unmeasured branch holds no figure, so it cannot know whether this
+        // host has a card or an integrated GPU drawing on a shared pool, and
+        // must not name either. Written as a literal rather than built from the
+        // production string, so rewording one side without the other fails here
+        // instead of silently agreeing with itself.
+        assert!(
+            rendered.contains("reason: current telemetry has no GPU memory reading for this host"),
+            "{rendered}"
+        );
+        // The retired claim, asserted absent beside it: `memory_label`'s
+        // "aggregate GPU VRAM" is reachable only from the two arms that do hold
+        // a figure, so on this host the phrase can only come back by way of this
+        // branch naming VRAM again.
+        assert!(!rendered.contains("aggregate GPU VRAM"), "{rendered}");
+        // This branch is what a host whose VRAM could not be read reaches, and
+        // its remediation must name a command that explains the gap rather than
+        // the raw measurement this path already tried and got nothing from.
         assert!(rendered.contains("action: run `rocm diagnose --model"));
         assert!(!rendered.contains("amd-smi metric --json"));
         assert!(rendered.contains("engine_support:"));
@@ -1231,8 +2187,11 @@ mod tests {
 
     #[test]
     fn render_model_registry_text_reports_supported_and_unsupported_gpu_fit() {
-        let rendered =
-            render_model_registry_verbose_text_with_context_and_host(None, Some(16.0), None);
+        let rendered = render_model_registry_verbose_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::dedicated(16.0)),
+            None,
+        );
 
         assert!(rendered.contains("gpu_fit: supported"));
         assert!(rendered.contains("aggregate GPU VRAM 16 GiB meets recipe minimum 12 GiB"));
@@ -1413,13 +2372,119 @@ mod tests {
     /// keeps the `runtime:` label half of the same check.
     #[test]
     fn vllm_adapter_availability_note_is_explicit_on_native_windows() {
+        let ruled_out = engine_ruled_out_by_platform_with("vllm", || true);
         if cfg!(windows) {
             assert!(
-                model_registry_adapter_availability_note("vllm", &|| true)
+                model_registry_adapter_availability_note(ruled_out)
                     .is_some_and(|note| note.contains("unsupported_native_windows"))
             );
         } else {
-            assert!(model_registry_adapter_availability_note("vllm", &|| true).is_none());
+            assert!(model_registry_adapter_availability_note(ruled_out).is_none());
         }
+    }
+
+    /// The values the summary and the listing now share: every preferred
+    /// engine of every recipe answered for, in the recipe's order, and the
+    /// platform gate's verdict carried alongside the adapter's location rather
+    /// than folded into it — on native Windows a resolved vLLM adapter is
+    /// still ruled out. Run over the whole catalog because a summary that
+    /// names recipes by id must not depend on which one it asks about.
+    #[test]
+    fn engine_availability_answers_for_every_preferred_engine_in_order() {
+        let (_root, paths) = test_paths("engine-availability-values");
+        // Injected rather than probed: a real `docker info` per AIM recipe
+        // would make this test the slowest in the crate.
+        let docker_reachable = || true;
+        let mut multi_engine_recipes = 0_usize;
+        for recipe in builtin_model_recipes() {
+            let engines =
+                model_recipe_engine_availability_with(&recipe, Some(&paths), &docker_reachable);
+            assert_eq!(
+                engines
+                    .iter()
+                    .map(|engine| engine.engine.as_str())
+                    .collect::<Vec<_>>(),
+                recipe
+                    .preferred_engines
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                "{}",
+                recipe.canonical_model_id
+            );
+            multi_engine_recipes += usize::from(engines.len() > 1);
+            for engine in &engines {
+                assert_eq!(
+                    engine.platform_rule_out,
+                    engine_ruled_out_by_platform_with(&engine.engine, docker_reachable),
+                    "{}: {engine:?}",
+                    recipe.canonical_model_id
+                );
+                if cfg!(windows) && engine.engine == "vllm" {
+                    assert_eq!(
+                        engine.platform_rule_out,
+                        PlatformRuleOut::NativeWindowsVllm,
+                        "native Windows rules vLLM out however its adapter resolved"
+                    );
+                }
+            }
+        }
+        assert!(
+            multi_engine_recipes > 0,
+            "the catalog must still exercise a recipe with more than one preferred engine"
+        );
+    }
+
+    /// `None` paths means "nothing was looked up", not "unavailable": the
+    /// listing prints `not_checked` for it and the summary must not read it as
+    /// a missing engine. Driven with an engine name this build has no adapter
+    /// for, because every engine the catalog names is compiled in — with a
+    /// real one the lookup never leaves the `built_in` branch and this would
+    /// assert nothing.
+    #[test]
+    fn engine_availability_without_paths_is_not_checked_rather_than_unavailable() {
+        let (_root, paths) = test_paths("engine-availability-not-checked");
+        let mut recipe = resolve_builtin_model_recipe("meta-llama/Llama-3.2-3B-Instruct")
+            .expect("the catalog carries the 8 GiB-class recipe");
+        recipe.preferred_engines = vec!["not-a-built-in-engine".to_owned()];
+        assert!(
+            !builtin_engine_available("not-a-built-in-engine"),
+            "the stand-in engine must have no built-in adapter, or this proves nothing"
+        );
+
+        let unchecked = model_recipe_engine_availability_with(&recipe, None, &|| true);
+        assert_eq!(unchecked.len(), 1);
+        assert_eq!(unchecked[0].location, ModelEngineLocation::NotChecked);
+
+        let looked_up = model_recipe_engine_availability_with(&recipe, Some(&paths), &|| true);
+        assert_eq!(looked_up.len(), 1);
+        assert!(
+            matches!(looked_up[0].location, ModelEngineLocation::Unavailable(_)),
+            "a looked-up engine with no adapter is unavailable, not unchecked: {:?}",
+            looked_up[0]
+        );
+    }
+
+    /// Both listings have to be recognisable as the model catalog, because the
+    /// chat tool renders the curated one and `rocm model --verbose` the other.
+    /// Recognising only one is the #1041 regression.
+    #[test]
+    fn both_model_listings_are_recognised_as_the_model_catalog() {
+        let (_root, paths) = test_paths("model-listing-recognition");
+        for listing in [
+            render_model_registry_text_with_context_and_host(Some(&paths), None, None),
+            render_model_registry_verbose_text_with_context_and_host(Some(&paths), None, None),
+        ] {
+            assert!(
+                text_is_model_catalog_listing(&listing),
+                "unrecognised model listing:\n{listing}"
+            );
+        }
+        assert!(!text_is_model_catalog_listing(
+            "examine:\n  legacy_rocm_status: not_detected\n"
+        ));
+        assert!(!text_is_model_catalog_listing(
+            "* lemonade\n  runtime: gfx120X-all\n"
+        ));
     }
 }

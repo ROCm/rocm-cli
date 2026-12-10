@@ -11,7 +11,8 @@
 //! Originally a mechanical relocation from `main.rs` with no behavior change —
 //! the `dispatch()` call site stays byte-identical (`serve(ServeArgs { .. })`,
 //! re-imported via `use crate::serve_cmd::{ServeArgs, serve};`; `model_fit.rs`'s
-//! `assess_model_for_host` calls `select_serve_engine` directly).
+//! `assess_model_for_host` calls `select_serve_engine`, now in
+//! `serve_engine_select.rs`, directly).
 //! `Cli` is not referenced from this file; `DevicePolicyArg` (part of the clap arg tree)
 //! is, via `use crate::DevicePolicyArg`.
 //!
@@ -42,10 +43,9 @@
 
 use anyhow::{Context as _, Result, bail};
 use rocm_core::{
-    AppPaths, GfxSupport, ModelRecipeRecord, RocmCliConfig, default_engine_for_platform,
-    detect_host_gfx_target, detect_host_gpu_summary, engine_recipe_gfx_support,
-    generate_service_id, normalize_therock_family, preferred_serve_engine_for_host_gpu_summary,
-    resolve_model_recipe,
+    AppPaths, GfxSupport, ModelRecipeRecord, RocmCliConfig, detect_host_gfx_target,
+    detect_host_gpu_summary, engine_recipe_gfx_support, generate_service_id,
+    normalize_therock_family, resolve_model_recipe,
 };
 use rocm_engine_protocol::{
     DevicePolicy, EngineMethod, EngineRecipeHint, GpuSelection, ResolveModelRequest,
@@ -66,6 +66,11 @@ use crate::gpu_policy::{
     serve_gpu_low_memory_warning, validate_pinned_gpu_index, write_unchecked_index_warning,
 };
 use crate::managed_service_status::{find_live_managed_service, live_managed_services_for_model};
+use crate::serve_device_probe::serve_device_after_launch;
+use crate::serve_engine_select::{
+    model_recipe_supports_engine, select_serve_engine, serve_engine_selection_line,
+    serve_model_ref_for_engine,
+};
 use crate::serve_port;
 use crate::serve_progress::{self, ServeStartupView};
 use crate::serve_recipe::{
@@ -80,157 +85,13 @@ use crate::service_launch::{
     drop_orphaned_endpoint_key_on_already_running, e2e_simulate_oom_launch,
     ensure_background_helper_running_quiet, ensure_public_bind_engine_supported,
     managed_service_reuse_refusal, no_usable_gpu_refusal, print_managed_launch_plain,
-    resolve_endpoint_auth, run_attached_service, start_managed_service, validate_bind_host,
-    wait_begin_client_config,
+    resolve_endpoint_auth, run_attached_service, scripted_managed_engine_startup_failure,
+    start_managed_service, validate_bind_host, wait_begin_client_config,
 };
 use crate::{
     GatedEngineAction, SandboxToolArg, cli_progress, device_policy_name,
     ensure_engine_allowed_on_os, ensure_engine_allowed_on_platform,
 };
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct ServeEngineSelection {
-    pub(crate) engine: String,
-    pub(crate) source: &'static str,
-}
-
-pub(crate) fn select_serve_engine(
-    explicit_engine: Option<&str>,
-    configured_default: Option<&str>,
-    recipe: Option<&ModelRecipeRecord>,
-    host_gpu_summary: Option<&rocm_core::HostGpuSummary>,
-) -> ServeEngineSelection {
-    if let Some(engine) = explicit_engine.filter(|value| !value.trim().is_empty()) {
-        return ServeEngineSelection {
-            engine: engine.to_owned(),
-            source: "explicit --engine",
-        };
-    }
-
-    if let Some(engine) = configured_default.filter(|value| !value.trim().is_empty()) {
-        return ServeEngineSelection {
-            engine: engine.to_owned(),
-            source: "configured default_engine",
-        };
-    }
-
-    if let Some(engine) = host_gpu_summary.and_then(preferred_serve_engine_for_host_gpu_summary) {
-        // Only honor the GPU preference when the model's recipe can actually run on
-        // that engine. A recipe that exists but does not support the preferred engine
-        // (for example a GGUF model that only Lemonade can serve) must fall through to
-        // its own preferred engine instead of being forced onto an incompatible engine.
-        let recipe_supports_preferred =
-            recipe.is_none_or(|recipe| model_recipe_supports_engine(recipe, engine));
-        if recipe_supports_preferred {
-            return ServeEngineSelection {
-                engine: engine.to_owned(),
-                source: "detected ROCm GPU family prefers vLLM",
-            };
-        }
-    }
-
-    if let Some(engine) = recipe
-        .and_then(|recipe| recipe_preferred_engine(recipe, host_gpu_summary, cfg!(windows)))
-        .filter(|value| !value.trim().is_empty())
-    {
-        return ServeEngineSelection {
-            engine: engine.to_owned(),
-            source: "recipe preferred engine; pass --engine <engine> to override; no automatic fallback",
-        };
-    }
-
-    ServeEngineSelection {
-        engine: default_engine_for_platform().to_owned(),
-        source: "platform default",
-    }
-}
-
-/// The recipe's first preferred engine that can run on this host. AIM is only
-/// chosen on its own when the detected GPU family is one the image has a profile
-/// for and the host is Linux or WSL, so an undetected GPU or native Windows is not,
-/// and on native Windows vLLM is not an option once AIM has been passed over. When no listed engine fits, the
-/// platform default applies, as it did before the recipe was catalogued. An
-/// explicit `--engine aim` never comes through here, and still gets the refusal
-/// that names the supported GPUs.
-fn recipe_preferred_engine<'a>(
-    recipe: &'a ModelRecipeRecord,
-    host_gpu_summary: Option<&rocm_core::HostGpuSummary>,
-    windows: bool,
-) -> Option<&'a str> {
-    let is_aim = |engine: &str| engine.eq_ignore_ascii_case("aim");
-    let aim_usable = !windows
-        && recipe
-            .engine_recipes
-            .iter()
-            .find(|record| is_aim(&record.engine))
-            .is_none_or(|record| {
-                matches!(
-                    engine_recipe_gfx_support(
-                        record,
-                        host_gpu_summary.and_then(|summary| summary.therock_family.as_deref()),
-                    ),
-                    GfxSupport::Supported(_)
-                ) || record.supported_gfx_families.is_empty()
-            });
-    // Native Windows has no vLLM, but a recipe whose first engine is vLLM keeps
-    // it there, as it does without the AIM catalog: the skip applies only when
-    // falling past an AIM first choice that was not usable.
-    let mut passed_unusable_aim = false;
-    recipe
-        .preferred_engines
-        .iter()
-        .map(String::as_str)
-        .find(|engine| {
-            if is_aim(engine) {
-                passed_unusable_aim |= !aim_usable;
-                aim_usable
-            } else {
-                !(windows && passed_unusable_aim && engine.eq_ignore_ascii_case("vllm"))
-            }
-        })
-}
-
-fn model_recipe_supports_engine(recipe: &ModelRecipeRecord, engine: &str) -> bool {
-    recipe
-        .preferred_engines
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(engine))
-        || recipe
-            .engine_recipes
-            .iter()
-            .any(|candidate| candidate.engine.eq_ignore_ascii_case(engine))
-}
-
-fn serve_model_ref_for_engine(
-    model: &str,
-    recipe: Option<&ModelRecipeRecord>,
-    selected_engine: &str,
-) -> String {
-    let Some(recipe) =
-        recipe.filter(|recipe| model_recipe_supports_engine(recipe, selected_engine))
-    else {
-        return model.to_owned();
-    };
-    let engine_recipe = recipe
-        .engine_recipes
-        .iter()
-        .find(|engine_recipe| engine_recipe.engine.eq_ignore_ascii_case(selected_engine));
-    let base = engine_recipe
-        .and_then(|engine_recipe| engine_recipe.model_id_override.as_deref())
-        .filter(|value| !value.trim().is_empty())
-        .map_or_else(|| recipe.canonical_model_id.clone(), ToOwned::to_owned);
-    // Pins a container-based engine (e.g. AIM) to the catalog's `image_digest`
-    // rather than a floating tag, so a `docker pull`/`run` keyed on this ref
-    // actually enforces it instead of the field being purely informational.
-    match engine_recipe.and_then(|engine_recipe| engine_recipe.image_digest.as_deref()) {
-        Some(digest) if !digest.trim().is_empty() => format!("{base}@{digest}"),
-        _ => base,
-    }
-}
-
-fn serve_engine_selection_line(selection: &ServeEngineSelection) -> String {
-    format!("  engine_selection: {}", selection.source)
-}
 
 /// For AIM, refuses a GPU the catalog has no profile for and pins the catalog's
 /// `AIM_PROFILE_ID` for the detected GPU family. `host_family` is a normalized
@@ -422,12 +283,16 @@ fn aim_board_note(
 /// AMD GPU.
 ///
 /// Not "exactly when the bail fires", and the difference is only in test-hook
-/// builds: the bail also requires `!scripted_backend_failure` (see the `if`
-/// below it), which is `cfg!(feature = "e2e-test-hooks")`/env-gated. Under that
-/// scenario the gate can open while the bail cannot fire. That is deliberate —
-/// the hook stands in for the GPU the lane does not have, so the reuse path it
-/// exercises must still behave as it would on a real GPU-less host — and it
-/// costs nothing in a shipped binary, where the term can never be true.
+/// builds: the bail is also waived by `gpu_bail_waived_by_test_hook` in
+/// `serve()` — the scripted Lemonade backend failure or free-space override,
+/// the simulated OOM launch, the stand-in engine that exits during startup,
+/// and the scripted engine startup death — each
+/// compiled in only with a test feature and armed by an environment variable.
+/// Under any of them the gate can open while the bail cannot fire. That is
+/// deliberate — the hook stands in for the GPU the lane does not have, so the
+/// reuse path it exercises must still behave as it would on a real GPU-less
+/// host — and it costs nothing in a shipped binary, where none of the terms can
+/// be true.
 ///
 /// `host_has_no_usable_gpu` is therefore the bail's own predicate, computed once
 /// by the caller and handed to both, so the two cannot drift apart. They did:
@@ -768,7 +633,12 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             || selection.env_id.is_some()
             || engine_manages_own_runtime(&selected_engine);
         if can_resolve_model {
-            if engine_manages_own_runtime(&selected_engine) {
+            // Not under the scripted startup death, as for the same call below:
+            // that scenario asserts the launch, and a real runtime download is
+            // exactly what its ungated lane cannot do.
+            if engine_manages_own_runtime(&selected_engine)
+                && !scripted_managed_engine_startup_failure()
+            {
                 ensure_self_managed_engine_ready(&paths, &mut config, &selected_engine)?;
             }
             let probe = engine_request::<_, ResolveModelResponse>(
@@ -878,13 +748,25 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         ]
         .iter()
         .any(|variable| std::env::var_os(variable).is_some());
-    if !cpu_only
-        && !scripted_backend_failure
-        && !e2e_simulate_oom_launch()
-        && !crate::service_launch::e2e_simulate_startup_exit()
-        && !reuse_existing
-        && host_has_no_usable_gpu
-    {
+    // The scripted startup-death scenario bypasses the same host precondition, for
+    // the same reason: it asserts what happens *after* a spawn, so it must reach
+    // one without real GPU hardware.
+    //
+    // ROCMAI-541's scripted-engine scenario needs the same waiver for the
+    // opposite case: a real managed child that spawns and *survives* its early
+    // startup window on a no-GPU host. See `run_scripted_e2e_engine_serve_http`
+    // for what runs once the spawned child reaches it.
+    //
+    // Every test hook that waives this bail is named here once, so the bail and
+    // `gpu_refusal_waived_for_reuse` below cannot disagree about which ones do.
+    let scripted_engine_death =
+        cfg!(feature = "e2e-test-hooks") && std::env::var_os("ROCM_E2E_SCRIPTED_ENGINE").is_some();
+    let gpu_bail_waived_by_test_hook = scripted_backend_failure
+        || scripted_engine_death
+        || e2e_simulate_oom_launch()
+        || crate::service_launch::e2e_simulate_startup_exit()
+        || scripted_managed_engine_startup_failure();
+    if !cpu_only && !gpu_bail_waived_by_test_hook && !reuse_existing && host_has_no_usable_gpu {
         bail!("{}", no_usable_gpu_refusal(&device_policy));
     }
     // The Docker probe comes after every refusal that needs no daemon (the AIM
@@ -893,11 +775,11 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     ensure_engine_allowed_on_platform(&selected_engine, GatedEngineAction::Serve)?;
     // Whether the refusal above was waived *only* because a live service was
     // expected to be reused. `reuse_existing` already implies `!cpu_only` and
-    // `host_has_no_usable_gpu` (the pre-gate requires both), so the scripted
-    // backend failure is the one remaining term. Handed to the spawn, which
+    // `host_has_no_usable_gpu` (the pre-gate requires both), so the test-hook
+    // waiver is the one remaining term. Handed to the spawn, which
     // re-checks reuse authoritatively under the launch lock and raises the
     // refusal itself if the service is gone by then.
-    let gpu_refusal_waived_for_reuse = reuse_existing && !scripted_backend_failure;
+    let gpu_refusal_waived_for_reuse = reuse_existing && !gpu_bail_waived_by_test_hook;
     // `--gpu` selects by the amd-smi `gpu` ordinal but is exported via
     // `HIP_VISIBLE_DEVICES`; those orderings can diverge when
     // `ROCR_VISIBLE_DEVICES`/partitioning is in play, so warn at serve time.
@@ -998,10 +880,18 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             device_policy_name(&device_policy)
         );
     }
+    // Preparation is skipped for the scripted startup-death scenario too: it
+    // asserts the launch, not the install, and a real runtime download is exactly
+    // what the ungated lane cannot do.
     if !matches!(device_policy, DevicePolicy::CpuOnly)
         && engine_manages_own_runtime(&selected_engine)
         && resolved_model.is_none()
+        && !scripted_engine_death
+        && !scripted_managed_engine_startup_failure()
     {
+        // See `scripted_engine_death`'s own doc comment above: the scripted-engine
+        // scenario needs the spawn below to reach `run_builtin_engine_serve_http`
+        // without a real (and, for Lemonade, GPU-dependent) runtime install.
         ensure_self_managed_engine_ready(&paths, &mut config, &selected_engine)?;
     }
     // Reuse the `ResolveModel` answer the reuse pre-gate already paid for, so a
@@ -1036,6 +926,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         visible_gpu_indices.as_deref(),
         gpu_vram.as_deref(),
     )?;
+    crate::runtime_advisory::advise_serve(&paths, &selected_engine, cpu_only, &resolved_selection);
     let service_id = generate_service_id(&selected_engine, &resolve.canonical_model_id);
 
     // Attached foreground streaming is the debugging path, selected by `--verbose`
@@ -1177,8 +1068,8 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 spinner.borrow_mut().clear();
                 eprintln!(
                     "Waiting for {waiting_on}; Ctrl-C stops waiting, the server keeps running. \
-                     Follow: {} --follow",
-                    crate::service_hints::service_logs_hint(waiting_on)
+                     Follow: {}",
+                    crate::service_hints::service_logs_follow_hint(waiting_on)
                 );
                 if let Some(config) = wait_begin_client_config(
                     waiting_on,
@@ -1278,6 +1169,8 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 };
             spinner.clear();
 
+            let device = serve_device_after_launch(&paths, &selected_engine, &report);
+
             let mut notes = collect_serve_notes(
                 cpu_only,
                 &gpu_selection,
@@ -1324,11 +1217,11 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             // is machine-readable by design and is not the place to grow prose,
             // but it does mean the same failed launch is explained in one
             // invocation and not the other.
-            // The engine *name*, not `engine_serves_vllm`: the note's gate is
-            // derived inside `append_oom_serve_note` from the value it is about,
+            // The engine *name*, not `engine_serves_vllm`: the cause's gate is
+            // derived inside `launch_ended_cause` from the value it is about,
             // because a boolean here was a call-site seam no test could hold.
-            let notes = serve_summary::append_oom_serve_note(
-                notes,
+            let ended_launch = serve_summary::launch_ended_cause(
+                &notes,
                 &selected_engine,
                 report.already_running,
                 &report.status,
@@ -1342,11 +1235,13 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 anthropic_endpoint,
                 service_id: report.service_id.clone(),
                 status: report.status.clone(),
+                device,
                 already_running: report.already_running,
                 metrics,
                 smoke_failure,
                 api_key: launched_key,
                 notes,
+                ended_launch,
             };
             // Same intentional one-time key display as `print_managed_launch_plain`
             // in service_launch/start.rs; see its rationale for why the tag below is
@@ -1533,304 +1428,6 @@ mod tests {
         // reachable `serve()` input — see the `cpu_only` binding in `serve`.
         assert!(
             reuse_pregate_opens(true, host_has_no_usable_gpu(Some(&[])), || Some(())).is_none()
-        );
-    }
-
-    #[test]
-    fn serve_engine_selection_uses_shared_recipe_when_no_override_exists() {
-        let recipe = resolve_builtin_model_recipe("qwen32b").expect("qwen32b recipe");
-
-        let selection = select_serve_engine(None, None, Some(&recipe), None);
-
-        assert_eq!(
-            selection,
-            ServeEngineSelection {
-                engine: "vllm".to_owned(),
-                source: "recipe preferred engine; pass --engine <engine> to override; no automatic fallback",
-            }
-        );
-        assert_eq!(
-            serve_engine_selection_line(&selection),
-            "  engine_selection: recipe preferred engine; pass --engine <engine> to override; no automatic fallback"
-        );
-        assert_eq!(
-            serve_model_ref_for_engine("qwen32b", Some(&recipe), "vllm"),
-            "Qwen/Qwen3-32B-FP8"
-        );
-    }
-
-    #[test]
-    fn serve_engine_selection_prefers_vllm_for_supported_gpus() {
-        let summary = rocm_core::HostGpuSummary {
-            therock_family: Some("gfx90a".to_owned()),
-            ..rocm_core::HostGpuSummary::default()
-        };
-
-        let selection = select_serve_engine(None, None, None, Some(&summary));
-
-        // vLLM is unsupported on native Windows, so the GPU-family preference is gated
-        // off there and selection falls back to the platform default.
-        let expected = if cfg!(windows) {
-            ServeEngineSelection {
-                engine: "lemonade".to_owned(),
-                source: "platform default",
-            }
-        } else {
-            ServeEngineSelection {
-                engine: "vllm".to_owned(),
-                source: "detected ROCm GPU family prefers vLLM",
-            }
-        };
-        assert_eq!(selection, expected);
-    }
-
-    #[test]
-    fn serve_engine_selection_keeps_recipe_engine_when_gpu_preference_is_incompatible() {
-        // qwen-smoke is a tiny GGUF model that only Lemonade can serve and has no vLLM
-        // recipe. Even on a vLLM-preferred GPU it must stay on Lemonade rather than being
-        // forced onto vLLM (which cannot load the GGUF and fails to locate the model).
-        let recipe = resolve_builtin_model_recipe("qwen-smoke").expect("qwen-smoke recipe");
-        let summary = rocm_core::HostGpuSummary {
-            therock_family: Some("gfx90a".to_owned()),
-            ..rocm_core::HostGpuSummary::default()
-        };
-
-        let selection = select_serve_engine(None, None, Some(&recipe), Some(&summary));
-
-        assert_eq!(
-            selection,
-            ServeEngineSelection {
-                engine: "lemonade".to_owned(),
-                source: "recipe preferred engine; pass --engine <engine> to override; no automatic fallback",
-            }
-        );
-    }
-
-    #[test]
-    fn aim_catalogued_hf_ids_pick_aim_only_on_a_gpu_it_supports() {
-        // These ids had no recipe before the AIM catalog; cataloguing them must not
-        // move an Instinct host off vLLM, nor send a host the image has no profile
-        // for (or an undetected GPU, or native Windows) to an engine that refuses it.
-        let host = |family: Option<&str>| rocm_core::HostGpuSummary {
-            therock_family: family.map(str::to_owned),
-            ..rocm_core::HostGpuSummary::default()
-        };
-        let instinct = host(Some("gfx94X-dcgpu"));
-        let radeon = host(Some("gfx110X-all"));
-        let strix = host(Some("gfx1151"));
-        let undetected = host(None);
-
-        // An Instinct-only image (`Qwen/Qwen3-32B`) and a Radeon one
-        // (`Qwen/Qwen3.5-9B`) each get AIM on their own family and their next
-        // listed engine (vLLM) elsewhere, or the platform default on Windows.
-        let instinct_image = resolve_builtin_model_recipe("Qwen/Qwen3-32B").unwrap();
-        let radeon_image = resolve_builtin_model_recipe("Qwen/Qwen3.5-9B").unwrap();
-        for (recipe, family, windows, expected) in [
-            (&instinct_image, &instinct, false, Some("aim")),
-            (&instinct_image, &instinct, true, None),
-            (&instinct_image, &radeon, false, Some("vllm")),
-            (&instinct_image, &strix, false, Some("vllm")),
-            (&instinct_image, &undetected, false, Some("vllm")),
-            (&radeon_image, &radeon, false, Some("aim")),
-            (&radeon_image, &radeon, true, None),
-            (&radeon_image, &instinct, false, Some("vllm")),
-            (&radeon_image, &strix, false, Some("vllm")),
-        ] {
-            assert_eq!(
-                recipe_preferred_engine(recipe, Some(family), windows),
-                expected,
-                "{} on {:?} (windows: {windows})",
-                recipe.canonical_model_id,
-                family.therock_family
-            );
-        }
-        // No GPU summary at all is treated like an undetected GPU.
-        assert_eq!(
-            recipe_preferred_engine(&radeon_image, None, false),
-            Some("vllm")
-        );
-        // Recipes that do not prefer AIM are untouched.
-        let vllm_only = resolve_builtin_model_recipe("meta-llama/Llama-3.2-3B-Instruct").unwrap();
-        assert_eq!(
-            recipe_preferred_engine(&vllm_only, Some(&strix), false),
-            Some("vllm")
-        );
-        // A recipe that lists vLLM first keeps it on native Windows (the skip
-        // applies only past an unusable AIM first choice), as it does on main.
-        assert_eq!(
-            recipe_preferred_engine(&vllm_only, Some(&strix), true),
-            Some("vllm")
-        );
-
-        // End to end through the selector. A vLLM-preferred host keeps vLLM; the
-        // rest follow the table above (the platform default is OS-specific, so
-        // compare against it rather than a literal).
-        let on_instinct = select_serve_engine(None, None, Some(&instinct_image), Some(&instinct));
-        if !cfg!(windows) {
-            assert_eq!(on_instinct.engine, "vllm");
-            let on_radeon = select_serve_engine(None, None, Some(&radeon_image), Some(&radeon));
-            assert_eq!(on_radeon.engine, "aim");
-        }
-        let on_strix = select_serve_engine(None, None, Some(&radeon_image), Some(&strix));
-        // AIM has no profile for Strix Halo, so the recipe's next engine is used;
-        // native Windows has no vLLM either, so it takes the platform default.
-        assert_eq!(
-            on_strix.engine,
-            if cfg!(windows) {
-                default_engine_for_platform()
-            } else {
-                "vllm"
-            }
-        );
-        // An explicit engine is never overridden.
-        let explicit = select_serve_engine(Some("aim"), None, Some(&radeon_image), Some(&strix));
-        assert_eq!(explicit.engine, "aim");
-    }
-
-    #[test]
-    fn serve_qwen_uses_vllm_with_hf_repo_on_vllm_preferred_gpu() {
-        // The qwen alias serves the GGUF via Lemonade by default, but on a vLLM-preferred
-        // GPU it must serve the non-GGUF Hugging Face repo through vLLM.
-        let recipe = resolve_builtin_model_recipe("qwen").expect("qwen recipe");
-        let summary = rocm_core::HostGpuSummary {
-            therock_family: Some("gfx94X-dcgpu".to_owned()),
-            ..rocm_core::HostGpuSummary::default()
-        };
-
-        let selection = select_serve_engine(None, None, Some(&recipe), Some(&summary));
-        // On native Windows the vLLM preference is gated off, so the qwen recipe stays on
-        // its own preferred engine (Lemonade) instead of being routed to vLLM.
-        let expected = if cfg!(windows) {
-            ServeEngineSelection {
-                engine: "lemonade".to_owned(),
-                source: "recipe preferred engine; pass --engine <engine> to override; no automatic fallback",
-            }
-        } else {
-            ServeEngineSelection {
-                engine: "vllm".to_owned(),
-                source: "detected ROCm GPU family prefers vLLM",
-            }
-        };
-        assert_eq!(selection, expected);
-        assert_eq!(
-            serve_model_ref_for_engine("qwen", Some(&recipe), "vllm"),
-            "Qwen/Qwen3-4B-Instruct-2507"
-        );
-        // Lemonade keeps the GGUF canonical id.
-        assert_eq!(
-            serve_model_ref_for_engine("qwen", Some(&recipe), "lemonade"),
-            "Qwen3-4B-Instruct-2507-GGUF"
-        );
-    }
-
-    #[test]
-    fn serve_small_assistant_resolves_the_gguf_build_on_lemonade() {
-        // The small assistant recipe is published as safetensors under its
-        // canonical id and as GGUF under a companion repo. Lemonade can only
-        // serve the latter, and only with a quantization variant pinned, so
-        // every way of naming the recipe has to arrive at that ref.
-        for model in [
-            "qwen2.5",
-            "qwen2.5-1.5b",
-            "qwen2.5-1.5b-instruct",
-            "qwen-small",
-            "Qwen/Qwen2.5-1.5B-Instruct",
-        ] {
-            let recipe = resolve_builtin_model_recipe(model)
-                .unwrap_or_else(|| panic!("{model} resolves to a recipe"));
-            // With no engine named and no GPU family preferring one, automatic
-            // selection follows the recipe. A host whose family prefers vLLM
-            // takes the earlier branch in `select_serve_engine` and is not
-            // covered here; the ref each engine resolves to is, below.
-            assert_eq!(
-                select_serve_engine(None, None, Some(&recipe), None),
-                ServeEngineSelection {
-                    engine: "lemonade".to_owned(),
-                    source: "recipe preferred engine; pass --engine <engine> to override; no automatic fallback",
-                },
-                "{model}"
-            );
-            assert_eq!(
-                serve_model_ref_for_engine(model, Some(&recipe), "lemonade"),
-                "Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M",
-                "{model}"
-            );
-            // vLLM keeps the safetensors repo the canonical id names.
-            assert_eq!(
-                serve_model_ref_for_engine(model, Some(&recipe), "vllm"),
-                "Qwen/Qwen2.5-1.5B-Instruct",
-                "{model}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_lemonade_catalog_recipe_resolves_to_a_servable_ref() {
-        // Lemonade passes a Hugging Face `owner/repo` through untouched, and the
-        // engine then refuses it without a `:variant` -- on Windows from inside
-        // the detached engine process, where the user never sees the reason. The
-        // catalog is what has to supply the variant, so no recipe that lists
-        // Lemonade may resolve to a bare `owner/repo`. A bare registry name (no
-        // `/`) is a Lemonade model id, not a Hugging Face repo, and is fine.
-        //
-        // Scope: recipes that list Lemonade, and only those. Lemonade can still
-        // be reached for a recipe that does not -- an explicit `--engine
-        // lemonade`, a configured `default_engine`, or the platform default when
-        // nothing else fits -- and that recipe is handed its canonical id, which
-        // is what a recipe with no Lemonade build should get. Refusing a bare
-        // ref before the engine starts is the other half of that, and is not
-        // this test's job.
-        let offenders = rocm_core::builtin_model_recipes()
-            .into_iter()
-            .filter(|recipe| model_recipe_supports_engine(recipe, "lemonade"))
-            .map(|recipe| {
-                let resolved = serve_model_ref_for_engine(
-                    &recipe.canonical_model_id,
-                    Some(&recipe),
-                    "lemonade",
-                );
-                (recipe.canonical_model_id, resolved)
-            })
-            .filter(|(_, resolved)| {
-                // A trailing `:` is as unservable as no colon at all, so the
-                // variant has to be there, not merely the separator.
-                resolved.contains('/')
-                    && resolved
-                        .rsplit('/')
-                        .next()
-                        .and_then(|name| name.split_once(':'))
-                        .is_none_or(|(_, variant)| variant.trim().is_empty())
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            offenders.is_empty(),
-            "these recipes hand Lemonade a Hugging Face repo with no `:variant`, which the \
-             engine refuses after it has already been launched; give each one a lemonade \
-             engine_recipes entry whose model_id_override names the GGUF repo and variant: \
-             {offenders:?}"
-        );
-    }
-
-    #[test]
-    fn serve_model_ref_for_engine_pins_the_shipped_aim_image_to_its_digest() {
-        let recipe = resolve_builtin_model_recipe("aim-qwen3.5-9b").expect("aim catalog entry");
-        let pinned = serve_model_ref_for_engine("aim-qwen3.5-9b", Some(&recipe), "aim");
-        let (image, digest) = pinned
-            .split_once('@')
-            .expect("the AIM entry must be pinned");
-        assert_eq!(
-            image,
-            "amdenterpriseai/aim-radeon-qwen-qwen3-5-9b:0.12.0-preview"
-        );
-        assert!(
-            digest.starts_with("sha256:") && digest.len() == "sha256:".len() + 64,
-            "{digest}"
-        );
-        // Other engines are unaffected by the AIM entry's pin.
-        let qwen32b = resolve_builtin_model_recipe("qwen32b").expect("qwen32b recipe");
-        assert_eq!(
-            serve_model_ref_for_engine("qwen32b", Some(&qwen32b), "vllm"),
-            "Qwen/Qwen3-32B-FP8"
         );
     }
 
@@ -2102,96 +1699,6 @@ mod tests {
         assert!(
             aim_gpu_preflight("aim", "m", Some(&multi), hint(), true, || None).is_ok(),
             "cpu_only skips the multi-GPU check"
-        );
-    }
-
-    #[test]
-    fn recipe_preferred_engine_treats_unrestricted_and_missing_aim_records_as_usable() {
-        let host = rocm_core::HostGpuSummary {
-            therock_family: Some("gfx1151".to_owned()),
-            ..rocm_core::HostGpuSummary::default()
-        };
-        let mut recipe = resolve_builtin_model_recipe("Qwen/Qwen3-32B").unwrap();
-        assert_eq!(
-            recipe_preferred_engine(&recipe, Some(&host), false),
-            Some("vllm")
-        );
-        // Only a signed external index reaches these two arms, so they are built
-        // here: an AIM record that restricts no family is usable on any GPU, and
-        // a recipe that lists AIM first but carries no AIM record has nothing to
-        // gate it.
-        for record in &mut recipe.engine_recipes {
-            if record.engine == "aim" {
-                record.supported_gfx_families.clear();
-            }
-        }
-        assert_eq!(
-            recipe_preferred_engine(&recipe, Some(&host), false),
-            Some("aim")
-        );
-        recipe
-            .engine_recipes
-            .retain(|record| record.engine != "aim");
-        assert_eq!(
-            recipe_preferred_engine(&recipe, Some(&host), false),
-            Some("aim")
-        );
-        assert_eq!(recipe_preferred_engine(&recipe, Some(&host), true), None);
-    }
-
-    #[test]
-    fn explicit_engine_override_keeps_alias_when_shared_recipe_is_for_another_engine() {
-        // `qwen-smoke` is a Lemonade-only GGUF recipe (no vLLM engine recipe).
-        let recipe = resolve_builtin_model_recipe("qwen-smoke").expect("qwen-smoke recipe");
-
-        // Served under the engine it targets, the alias resolves to the canonical id.
-        assert_eq!(
-            serve_model_ref_for_engine("qwen-smoke", Some(&recipe), "lemonade"),
-            "Qwen3-0.6B-GGUF"
-        );
-        // Under an engine the recipe does not support, the raw alias flows through unchanged.
-        assert_eq!(
-            serve_model_ref_for_engine("qwen-smoke", Some(&recipe), "vllm"),
-            "qwen-smoke"
-        );
-    }
-
-    #[test]
-    fn serve_model_ref_for_engine_ignores_blank_image_digest() {
-        let mut recipe = resolve_builtin_model_recipe("qwen32b").expect("qwen32b recipe");
-        recipe
-            .engine_recipes
-            .iter_mut()
-            .find(|engine_recipe| engine_recipe.engine == "vllm")
-            .expect("vllm engine recipe")
-            .image_digest = Some("   ".to_owned());
-
-        assert_eq!(
-            serve_model_ref_for_engine("qwen32b", Some(&recipe), "vllm"),
-            "Qwen/Qwen3-32B-FP8"
-        );
-    }
-
-    #[test]
-    fn serve_engine_selection_respects_explicit_and_configured_engines() {
-        let recipe = resolve_builtin_model_recipe("qwen32b").expect("qwen32b recipe");
-
-        let explicit = select_serve_engine(Some("vllm"), Some("lemonade"), Some(&recipe), None);
-        let configured = select_serve_engine(None, Some("lemonade"), Some(&recipe), None);
-
-        assert_eq!(
-            explicit,
-            ServeEngineSelection {
-                engine: "vllm".to_owned(),
-                source: "explicit --engine",
-            }
-        );
-        assert_eq!(
-            configured,
-            ServeEngineSelection {
-                engine: "lemonade".to_owned(),
-                source: "configured default_engine",
-            }
         );
     }
 

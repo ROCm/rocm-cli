@@ -43,6 +43,13 @@ Feature: Runtime lifecycle state machine
     When the user dry-runs an uninstall of that runtime
     Then the dry run reports the plan without confirming or changing anything
 
+  # Of the paths that register a runtime without installing it (import, adopt,
+  # and the recovery of the runtime `rocm setup` created), only the import has a
+  # scenario; runtime-07 and runtime-26 cover adopt's refusals. A successful
+  # adopt needs a Python environment to probe, and the recovery needs a setup,
+  # so unit tests in apps/rocm/src/runtimes_cmd.rs assert each path's file set
+  # instead (`runtime_adopt_writes_the_registry_entry_only_and_refuses_a_duplicate`,
+  # `setup_recovery_restores_the_registry_entry_and_keeps_the_install_root_manifest`).
   @id:runtime-lifecycle-import-rejects-duplicate-unless-replacing
   Scenario: runtime-lifecycle-06 - Importing a runtime, then rejecting a duplicate unless replacing
     Given a runtime manifest to import
@@ -92,7 +99,10 @@ Feature: Runtime lifecycle state machine
   # keys that differ only in case are two registry files, so they can only
   # coexist on a case-sensitive filesystem — which Linux does not guarantee,
   # since the scenario's root follows $TMPDIR. Linux-only, and skipped where
-  # that temp root folds case.
+  # that temp root folds case. Two surfaces do not refuse yet: ComfyUI's
+  # installer (`comfyui install --runtime-id`) keeps its own lookup and takes the
+  # first case-insensitive match, and `config set-default-runtime` and
+  # `config set-engine --runtime-id` store a selector without resolving it.
   @id:runtime-lifecycle-case-twin-selector-refused @requires-os:linux @requires-case-sensitive-fs
   Scenario: runtime-lifecycle-09 - A selector matching two runtimes only by letter case is refused with both named
     Given two registered runtimes whose keys differ only in letter case
@@ -333,7 +343,11 @@ Feature: Runtime lifecycle state machine
   # one JSON document and nothing else; diagnostics belong on stderr. The active
   # and rollback flags are the facts the text marks with `*` and `-`, so the
   # scenario also lists the same state as text and checks that both forms mark
-  # the same runtimes.
+  # the same runtimes. No scenario checks the listing's order: these runtimes
+  # share one install time and the registry is read in filesystem order, which
+  # can match key order by chance. `registry_sort_is_newest_install_first_then_by_key`
+  # and `runtimes_list_json_has_exactly_the_documented_fields_newest_install_first`
+  # pin it.
   @id:runtime-lifecycle-list-json-marks-active-and-rollback
   Scenario: runtime-lifecycle-23 - A script reads the runtime list as JSON
     Given two registered runtimes with the second active after the first
@@ -455,3 +469,77 @@ Feature: Runtime lifecycle state machine
     And the JSON gives no value for each fact the older runtime did not record instead of guessing
     And the JSON gives no package source for the adopted runtime
     And the text listing names the same provenance as the JSON for every runtime
+
+  # Every `rocm` error report goes through the same cleaning as a chat reply,
+  # because an error can quote text a user, a model or a remote service
+  # supplied. Here the runtime the user names carries a window-title sequence
+  # and an erase-line sequence: the report still names that runtime, with the
+  # sequences removed, and nothing is activated. Mock lane: no SDK or GPU.
+  @id:runtime-lifecycle-error-report-carries-no-escape
+  Scenario: runtime-lifecycle-32 - An error naming a runtime prints the name without its terminal escape sequences
+    Given two registered runtimes and none active
+    When the user tries to activate a runtime whose name carries terminal escape sequences
+    Then the activation fails naming that runtime without its escape sequences
+    And the error report carries no terminal control character
+    And no runtime is active
+
+  # ROCm SDK 10.2.0 on WSL2 copied pageable host memory to the GPU at about
+  # 20 MiB/s (issue #1143), so a model load that takes seconds on 10.1.0 can take
+  # many minutes. The CLI cannot fix the runtime; it says so when the runtime is
+  # activated, and the way out it names has to work: activating a registered
+  # 10.1.0 runtime ends the warning. The host is simulated (`/dev/dxg` under a
+  # test host root), so the scenario holds on a machine that is not WSL2 and on
+  # one that is. The same warning is printed by `rocm runtimes rollback`
+  # (runtime-lifecycle-35 below), `rocm update --apply --activate`,
+  # `rocm install sdk` and a Lemonade `rocm serve` (runtime-lifecycle-36 below).
+  # The update and the install cannot run on the mock lane without a download, so
+  # their wiring is covered by unit tests (the planted-manifest lookup in
+  # apps/rocm/src/runtime_advisory.rs, the activation step of the update in
+  # apps/rocm/src/update_cmd.rs and the finalized install report in
+  # apps/rocm/src/runtime_install_finalize.rs).
+  @id:runtime-lifecycle-activate-warns-about-slow-sdk-on-wsl @requires-os:linux
+  Scenario: runtime-lifecycle-33 - Activating ROCm SDK 10.2.0 on WSL2 warns that loading a model can be slow, and activating 10.1.0 ends the warning
+    Given a WSL2 host
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    When the user activates the ROCm SDK 10.2.0 runtime
+    Then the activation succeeds and warns that model loading can be slow on WSL2 and names ROCm SDK 10.1.0
+    When the user activates the ROCm SDK 10.1.0 runtime
+    Then the activation succeeds without that warning
+    And the ROCm SDK 10.1.0 runtime is the active runtime
+
+  # The measurement was made on WSL2 only, so the same runtime elsewhere must not
+  # be called slow.
+  @id:runtime-lifecycle-slow-sdk-warning-is-wsl-only @requires-os:linux
+  Scenario: runtime-lifecycle-34 - Activating ROCm SDK 10.2.0 on a host that is not WSL2 prints no slow-loading warning
+    Given a host that is not WSL2
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    When the user activates the ROCm SDK 10.2.0 runtime
+    Then the activation succeeds without that warning
+
+  # `rocm runtimes rollback` is the other command that makes a runtime active again,
+  # so rolling back onto the slow runtime owes the same warning, and the rollback
+  # must really have switched to it.
+  @id:runtime-lifecycle-rollback-warns-about-slow-sdk-on-wsl @requires-os:linux
+  Scenario: runtime-lifecycle-35 - Rolling back to ROCm SDK 10.2.0 on WSL2 warns that loading a model can be slow
+    Given a WSL2 host
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    And the ROCm SDK 10.1.0 runtime is active after the ROCm SDK 10.2.0 runtime
+    When the user rolls back on that host
+    Then the rollback succeeds and warns that model loading can be slow on WSL2 and names ROCm SDK 10.1.0
+    And the ROCm SDK 10.2.0 runtime is the active runtime
+
+  # The serve is the command a user is staring at while a slow load runs, so it
+  # warns too. The mock lane cannot load a model, but it can reach the engine
+  # launch: the engine is scripted to die at startup, and the warning is printed
+  # before that launch. The warning has to be about the runtime the serve resolved
+  # (the plan names it) and has to go to stderr, which leaves stdout the plan.
+  # This is the only test that reaches `serve_cmd.rs`'s call to `advise_serve`:
+  # the unit tests drive `advise_serve` itself and stay green without the call.
+  @id:runtime-lifecycle-serve-warns-about-slow-sdk-on-wsl @requires-os:linux
+  Scenario: runtime-lifecycle-36 - Serving with Lemonade on ROCm SDK 10.2.0 on WSL2 warns on stderr that loading a model can be slow
+    Given a WSL2 host
+    And a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime
+    And the ROCm SDK 10.2.0 runtime is active
+    And the managed engine dies during startup
+    When the user serves a model with Lemonade on that host
+    Then the serve plan names the ROCm SDK 10.2.0 runtime and stderr warns that model loading can be slow on WSL2

@@ -38,7 +38,7 @@ use crate::e2e::tui_driver::TuiSession;
 /// The exact GFX arch the next layout needs. Not a group label: the aggregate
 /// source publishes one `rocm-sdk-device-<arch>` payload per arch, and
 /// `device-gfx120X-all` is not an extra it declares at all.
-const RAW_ARCH: &str = "gfx1200";
+pub(super) const RAW_ARCH: &str = "gfx1200";
 /// The family label `RAW_ARCH` normalizes to, used for the tarball file names
 /// and the canonical (non-next) resolution.
 const GROUP_FAMILY: &str = "gfx120X-all";
@@ -83,7 +83,7 @@ const NEXT_TORCHAUDIO_FOREIGN_WHEEL_VERSION: &str = "2.9.1.3+rocm10.0.0";
 const ANY_WHEEL_TAG: &str = "py3-none-any";
 const FOREIGN_WHEEL_TAG: &str = "cp39-cp39-macosx_11_0_arm64";
 
-const CURRENT_ROCM_VERSION: &str = "7.10.0";
+pub(super) const CURRENT_ROCM_VERSION: &str = "7.10.0";
 const CURRENT_TORCH_VERSION: &str = "2.9.0+rocm7.10.0";
 const CURRENT_TORCHVISION_VERSION: &str = "0.24.0+rocm7.10.0";
 const CURRENT_TORCHAUDIO_VERSION: &str = "2.9.0+rocm7.10.0";
@@ -271,7 +271,7 @@ async fn canonical_pip_index_fixture(world: &mut E2eWorld) {
 }
 
 /// File the recording `uv` appends to, one line per invocation.
-const UV_INVOCATION_LOG: &str = "uv-invocations.log";
+pub(super) const UV_INVOCATION_LOG: &str = "uv-invocations.log";
 
 /// The per-scenario cache folder, under the scenario root.
 const SCRATCH_CACHE_DIR: &str = "scratch-cache";
@@ -800,6 +800,33 @@ async fn tarball_index_fixtures(world: &mut E2eWorld) {
     world
         .command_env
         .push(("ROCM_CLI_THEROCK_NEXT_TARBALL_BASE", next.into()));
+}
+
+/// A host name that resolves nowhere, so a fixture behind it is reachable only
+/// by asking the proxy named in `HTTP_PROXY`.
+const PROXIED_CATALOG_HOST: &str = "sdk-catalog.invalid";
+
+fn proxied_next_tarball_base() -> String {
+    format!("http://{PROXIED_CATALOG_HOST}/tarball/next/")
+}
+
+#[given("the ROCm 10 tarball catalog is reachable only through the HTTP proxy setting")]
+async fn next_tarball_catalog_behind_proxy(world: &mut E2eWorld) {
+    let proxy = server_base(world);
+    // Later entries win, so this replaces the loopback catalog base the
+    // fixture step set with one that resolves nowhere.
+    world.command_env.push((
+        "ROCM_CLI_THEROCK_NEXT_TARBALL_BASE",
+        proxied_next_tarball_base().into(),
+    ));
+    // Lower-case names win over upper-case ones, and a host's own `NO_PROXY`
+    // could exempt the catalog, so name both spellings and clear the exemption.
+    for name in ["HTTP_PROXY", "http_proxy"] {
+        world.command_env.push((name, proxy.clone().into()));
+    }
+    for name in ["NO_PROXY", "no_proxy"] {
+        world.command_env.push((name, "".into()));
+    }
 }
 
 /// Size and pacing for the paced tarball fixture below: large enough (versus
@@ -1484,10 +1511,27 @@ const QUOTED_FOLDER_NAME: &str = "it's-here";
     "the user previews a wheel SDK install for arch gfx1200 into a folder whose name has a quote"
 )]
 async fn preview_unpinned_wheel_install_into_quoted_folder(world: &mut E2eWorld) {
-    let prefix = root(world)
-        .join(QUOTED_FOLDER_NAME)
-        .to_string_lossy()
-        .into_owned();
+    preview_unpinned_wheel_install_into(world, QUOTED_FOLDER_NAME);
+}
+
+/// The install folder chat-22's assistant asks for, inside the scenario's root:
+/// `&` starts a second command when a line holding it is pasted into `cmd.exe`,
+/// even inside the POSIX single quotes the CLI renders it in.
+pub(crate) const AMPERSAND_FOLDER_NAME: &str = "R&D-rocm";
+
+/// Where chat-22's folder lives, so the assistant's step and the user's own
+/// preview name the same one.
+pub(crate) fn ampersand_folder(world: &E2eWorld) -> std::path::PathBuf {
+    root(world).join(AMPERSAND_FOLDER_NAME)
+}
+
+#[when("the user previews that install into the same folder themselves")]
+async fn preview_install_into_the_ampersand_folder(world: &mut E2eWorld) {
+    preview_unpinned_wheel_install_into(world, AMPERSAND_FOLDER_NAME);
+}
+
+fn preview_unpinned_wheel_install_into(world: &mut E2eWorld, folder_name: &str) {
+    let prefix = root(world).join(folder_name).to_string_lossy().into_owned();
     preview_ok(
         world,
         &[
@@ -1508,6 +1552,15 @@ async fn preview_unpinned_wheel_install_into_quoted_folder(world: &mut E2eWorld)
 
 #[then("the dry-run command line names that folder as a single argument")]
 async fn assert_dry_run_command_keeps_quoted_folder_whole(world: &mut E2eWorld) {
+    assert_dry_run_command_names_folder(world, QUOTED_FOLDER_NAME);
+}
+
+#[then("the dry-run command line names the folder with an ampersand as a single argument")]
+async fn assert_dry_run_command_keeps_ampersand_folder_whole(world: &mut E2eWorld) {
+    assert_dry_run_command_names_folder(world, AMPERSAND_FOLDER_NAME);
+}
+
+fn assert_dry_run_command_names_folder(world: &E2eWorld, folder_name: &str) {
     let output = stdout(world);
     let line = output
         .lines()
@@ -1519,9 +1572,9 @@ async fn assert_dry_run_command_keeps_quoted_folder_whole(world: &mut E2eWorld) 
     // through symlinks, so the folder's parent may be spelled differently from
     // the one this step built. What must hold is that one whole word names it.
     assert!(
-        words.iter().any(|word| {
-            Path::new(word).file_name() == Some(std::ffi::OsStr::new(QUOTED_FOLDER_NAME))
-        }),
+        words
+            .iter()
+            .any(|word| { Path::new(word).file_name() == Some(std::ffi::OsStr::new(folder_name)) }),
         "the dry-run `command:` line must name the install folder as one argument, got `{line}`"
     );
 }
@@ -2052,6 +2105,21 @@ async fn preview_installs_verified_torchaudio(world: &mut E2eWorld) {
 #[then("the preview resolves the ROCm 10 tarball catalog")]
 async fn preview_resolves_next_tarball_catalog(world: &mut E2eWorld) {
     let base = next_tarball_base(world);
+    assert_contains(
+        world,
+        &format!("canonical_source: {base}"),
+        "next tarball catalog",
+    );
+    assert_contains(
+        world,
+        &format!("tarball_url: {base}{NEXT_REAL_TARBALL}"),
+        "selected artifact url",
+    );
+}
+
+#[then("the preview resolves the ROCm 10 tarball catalog behind the proxy")]
+async fn preview_resolves_next_tarball_catalog_behind_proxy(world: &mut E2eWorld) {
+    let base = proxied_next_tarball_base();
     assert_contains(
         world,
         &format!("canonical_source: {base}"),

@@ -15,8 +15,9 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # This scenario and comfyui-02/-03 below are hermetic and Windows-portable
   # (no `@requires-os:linux`), but nothing in required CI ran them on Windows
   # until the `windows-release` job of the required `windows-build-and-test` lane
-  # started selecting their ids explicitly via `E2E_ALSO_RUN_IDS` (see
-  # `docs/testing.md`'s "Install lifecycle" section) — before that, Windows
+  # started selecting their ids explicitly via `E2E_ALSO_RUN_IDS` (see the
+  # comment on that job's `Acceptance install lifecycle` step in `ci.yml`, and
+  # tests/e2e-cucumber/README.md to run it locally) — before that, Windows
   # coverage depended entirely on the optional, self-hosted
   # `e2e-selfhosted.yml` lane.
   @id:comfyui-uv-install-failure-names-log
@@ -293,7 +294,12 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   #
   # The contract: after installing an optional app, the machine's ROCm runtime must
   # still be a ROCm runtime — its torch, torchvision and torchaudio versions are unchanged and
-  # no `nvidia-*` CUDA distributions appear in it. Since #298 the install exits 0,
+  # no `nvidia-*` CUDA distribution is ADDED to it. The runtime may already carry
+  # `nvidia-*` wheels before the install (the gfx942/gfx950 lanes hold 15, issue
+  # #1154), so the scenario records that baseline and compares against it instead of
+  # requiring none. The consequence is a gap on such a runtime: a CUDA torch whose
+  # `nvidia-*` dependencies are names the baseline already has adds none, so there the
+  # exact torch-stack version comparison is the check that catches it. Since #298 the install exits 0,
   # so the scenario also requires that. It is also the step that catches a revert
   # of #298 (the post-install GPU probe then bails and the install exits non-zero),
   # so do not relax it as a mere premise: a bail-out (no runtime, download failure)
@@ -325,10 +331,16 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # tracks lifting that gate. Separately, if Windows is ever admitted, note the
   # `nvidia-*` check has no teeth there (PyPI's Windows torch wheels are CPU
   # builds).
+  #
+  # Never select it with `-n`/`--name` or the self-hosted dispatch's
+  # `name_filter`: either bypasses every gate above, so on WSL2, Windows or a
+  # host with no GPU it would still run the real install. Run it through the
+  # nightly opt-in (`E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e`) on a bare-metal
+  # Linux AMD GPU host.
   @id:comfyui-install-preserves-the-rocm-runtime @requires-gpu @nightly @requires-os:linux @requires-bare-metal
   Scenario: comfyui-14 - Installing ComfyUI does not replace the ROCm runtime with a CUDA one
     Given a machine with a managed ROCm runtime
-    And the runtime has torch and no CUDA packages
+    And the runtime has torch
     When the user installs ComfyUI without choosing a runtime
     Then the ComfyUI install succeeds
     And ComfyUI's dependencies were installed into the runtime

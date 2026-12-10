@@ -16,7 +16,7 @@
 //! stay behaviorally identical.
 //!
 //! This file keeps the public types, the two score thresholds, [`diagnose`]
-//! itself and the two `vllm_*_symptom_is_diagnosable` classifiers that run the
+//! itself and the `vllm_*_symptom_is_diagnosable` classifiers that run the
 //! whole catalog. The rest is in child modules: `catalog` holds the `CHECKERS` table,
 //! `scoring` the keyword tables and scoring helpers, `report` the routing and the
 //! text report, and `linux`, `windows`, `wsl`, `host` and `engine` the checks.
@@ -41,7 +41,10 @@ mod test_support;
 mod windows;
 mod wsl;
 
-pub use engine::{VLLM_IMPORT_CANONICAL_SYMPTOM, VLLM_OOM_CANONICAL_SYMPTOM};
+pub use engine::{
+    VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM, VLLM_IMPORT_CANONICAL_SYMPTOM,
+    VLLM_OOM_CANONICAL_SYMPTOM,
+};
 pub use linux::{AMDGPU_MISSING_EVIDENCE, dkms_driver_plan_is_supported};
 pub use report::{
     SYMPTOM_DID_NOT_CONTRIBUTE_NOTE, render_report_json, render_report_text, upstream_route,
@@ -136,6 +139,12 @@ pub struct Fix {
     pub needs: Option<String>,
     pub notes: Vec<String>,
     pub verify: String,
+    /// The host cannot take this fix as it stands, so `rocm fix <fix_id>` will
+    /// say why and change nothing (fix-4 when no group can be named). Not
+    /// serialized: it only steers `take_applicability_from_the_catalog`, which
+    /// then reports the class and `auto_applicable` the CLI will honour.
+    #[serde(skip)]
+    pub unavailable_here: bool,
 }
 
 /// A single scored match against the failure-mode catalog.
@@ -177,7 +186,11 @@ pub struct Route {
 /// The full diagnosis output (mirrors `diagnose.py --json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnoseReport {
-    /// All nonzero-score diagnoses, highest score first.
+    /// All nonzero-score diagnoses, ranked: those that cleared
+    /// [`MIN_SCORE_FOR_MATCH`] first, a finding that the process has no working
+    /// path to the GPU ahead of the others, each group by score descending; then
+    /// the rest by score descending. `run_all_checks` in `diagnose/catalog.rs`
+    /// sorts it, from each entry's `Precedence` there.
     ///
     /// Every checker that fired at all lands here, including ones scoring below
     /// [`MIN_SCORE_FOR_MATCH`] — so a non-empty `matched` does NOT mean a cause
@@ -287,6 +300,19 @@ pub fn vllm_import_symptom_is_diagnosable(symptom: &str) -> bool {
     })
 }
 
+/// Whether `symptom` clears [`MIN_SCORE_FOR_MATCH`] for a vLLM compiled
+/// extension that failed to load, on every host family the vLLM engine runs on.
+///
+/// The engine's hint for that failure calls this the way the import hint calls
+/// [`vllm_import_symptom_is_diagnosable`], and falls back to
+/// [`VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM`] when the user's line does not pass.
+#[must_use]
+pub fn vllm_extension_load_symptom_is_diagnosable(symptom: &str) -> bool {
+    scores_on_every_engine_host(symptom, "fix-23-vllm-extension-load", |e, s| {
+        run_all_checks(e, s, None)
+    })
+}
+
 /// Set [`Diagnosis::symptom_matched`] on every entry in `matched`.
 ///
 /// Decided by running the same catalog again on the same machine with no
@@ -334,12 +360,14 @@ pub fn diagnose(e: &Examination, symptom: &str) -> DiagnoseReport {
 
 /// [`diagnose`], with the engine the symptom came from when the user named it.
 ///
-/// `engine` changes only what an engine-specific entry may score: with
-/// [`SymptomEngine::Vllm`], every non-blank line of `symptom` counts as
-/// vLLM's, as if each of those lines carried the word `vllm` (a blank line is
-/// dropped, where a prefix would keep it; it scores nothing either way). The
-/// symptom itself is never
-/// edited, and it is recorded verbatim in [`DiagnoseReport::provenance`]
+/// `engine` changes only what an engine-specific entry may score, and only
+/// entries that take it (`Check::WithEngine`, `reads_engine_here`). With
+/// [`SymptomEngine::Vllm`], `fix-16-vllm-oom` counts every non-blank line of
+/// `symptom` as vLLM's, as if each of those lines carried the word `vllm` (a
+/// blank line is dropped, where a prefix would keep it; it scores nothing
+/// either way), while `fix-24-vllm-gpu-memory-fault` drops its requirement that
+/// the text name vLLM and scores the symptom as given. The symptom itself is
+/// never edited, and it is recorded verbatim in [`DiagnoseReport::provenance`]
 /// beside the engine.
 #[must_use]
 pub fn diagnose_with_engine(
@@ -351,9 +379,10 @@ pub fn diagnose_with_engine(
     // in the catalog now, with its own entries; what keeps the bare-metal checks
     // off it is `platform_family`, not a special case at this level.
     //
-    // `fix-16-vllm-oom` and `fix-17-torch-dlpack` opt into `wsl` in CHECKERS for
-    // that reason: they are keyword-only checks whose failure modes are just as
-    // real under WSL2, so they still answer there alongside the WSL entries.
+    // `fix-16-vllm-oom`, `fix-17-torch-dlpack`, `fix-23-vllm-extension-load` and
+    // `fix-24-vllm-gpu-memory-fault` opt into `wsl` in CHECKERS for that reason: they are keyword-only checks
+    // whose failure modes are just as real under WSL2, so they still answer
+    // there alongside the WSL entries.
     //
     // `out_of_scope` still exists, for the platforms that genuinely have no
     // entries. That case used to fall through to an empty catalog and report "no
@@ -601,6 +630,26 @@ mod tests {
             "File \"tvm_ffi/_optional_torch_c_dlpack.py\", line 42, in <module>"
         ));
         assert!(!vllm_import_symptom_is_diagnosable("an ordinary failure"));
+    }
+
+    #[test]
+    fn canonical_vllm_extension_load_symptom_is_diagnosable() {
+        // The engine always falls back to this constant for the extension-load
+        // hint, so it has to clear the threshold on Linux and on WSL2.
+        assert!(vllm_extension_load_symptom_is_diagnosable(
+            VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM
+        ));
+        // And it has to stay a valid single-quoted shell argument.
+        assert!(crate::quotable_in_single_quotes(
+            VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM
+        ));
+        // The import failure's symptom belongs to its own entry, not to this one.
+        assert!(!vllm_extension_load_symptom_is_diagnosable(
+            VLLM_IMPORT_CANONICAL_SYMPTOM
+        ));
+        assert!(!vllm_extension_load_symptom_is_diagnosable(
+            "an ordinary failure"
+        ));
     }
 
     #[test]

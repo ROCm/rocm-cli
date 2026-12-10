@@ -4,8 +4,9 @@
 
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    AppPaths, RocmCliConfig, active_managed_therock_environment, format_http_base_url,
-    http_get_text_with_auth, prepend_runtime_paths, runtime_is_linux, runtime_is_windows,
+    AppPaths, ManagedRuntimeEnvironment, RocmCliConfig, active_managed_therock_environment,
+    format_http_base_url, http_get_text_with_auth, prepend_runtime_paths, runtime_is_linux,
+    runtime_is_windows,
 };
 use rocm_engine_protocol::EngineRecipeHint;
 use serde_json::Value;
@@ -18,14 +19,27 @@ use std::time::Duration;
 use crate::device_policy::device_policy_name;
 use crate::install::LemonadeInstallManifest;
 use crate::runtime_dir::{ParentRuntimeEnvironment, child_runtime_dir_var};
+use crate::sdk_root::SdkOfferStatus;
 use crate::state::{MAX_TAIL_READ, parse_http_endpoint, resolve_lemonade_model_ref};
 use crate::{LLAMACPP_RECIPE, ServeHttpRequest};
 
 const STARTUP_FAILURE_LOG_TAIL_LINES: usize = 80;
 
+/// Environment variables to set on a child: a name and a value.
+#[cfg(any(windows, test))]
+type EnvironmentVars = Vec<(&'static str, OsString)>;
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LemonadeProcessEnvironment {
+    /// What `ROCM_PATH` is set to: the managed SDK's root, or a root staged for it
+    /// (see [`crate::sdk_root`]).
     rocm_root: Option<PathBuf>,
+    /// What offering the managed SDK came to: offered when `rocm_root` is a root
+    /// Lemonade's own probe accepts, so it can reuse the SDK instead of
+    /// downloading a ROCm runtime of its own; failed, with the reason, when the
+    /// root could not be staged (`rocm_root` is then the SDK's own root). The
+    /// install notice reports it.
+    pub(crate) sdk_offer: SdkOfferStatus,
     pub(crate) path_entries: Vec<PathBuf>,
     pub(crate) library_entries: Vec<PathBuf>,
     pub(crate) gpu_indices: Vec<u32>,
@@ -177,16 +191,8 @@ fn spawn_lemond_unchecked(
 ) -> Result<LemondChild> {
     #[cfg(windows)]
     if let Some(log_path) = log_path {
-        let args = vec![
-            child_process_path(&manifest.runtime_dir),
-            "--host".to_owned(),
-            host.to_owned(),
-            "--port".to_owned(),
-            port.to_string(),
-        ];
-        let pid = rocm_core::spawn_hidden_console_with_log(&manifest.lemond, &args, &[], log_path)
-            .with_context(|| format!("failed to start {}", manifest.lemond.display()))?;
-        return Ok(LemondChild::Pid(pid));
+        let (args, vars) = windows_logged_start(manifest, host, port, process_env, parent)?;
+        return spawn_lemond_logged(&manifest.lemond, &args, &vars, log_path);
     }
 
     let mut command = ProcessCommand::new(&manifest.lemond);
@@ -214,6 +220,96 @@ fn spawn_lemond_unchecked(
         .spawn()
         .with_context(|| format!("failed to start {}", manifest.lemond.display()))
         .map(LemondChild::Child)
+}
+
+/// The variables that name the managed SDK to `lemond`: the root, and the
+/// directories put on `PATH` in front of the parent's.
+#[cfg(any(windows, test))]
+const SDK_VARS: [&str; 2] = ["ROCM_PATH", "PATH"];
+
+/// `vars` without the ones that name the managed SDK ([`SDK_VARS`]).
+///
+/// A Windows `lemond` start that logs its output is given the rest of the
+/// Lemonade environment, `HIP_VISIBLE_DEVICES` (GPU pinning) and
+/// `LEMONADE_API_KEY` (how it is told to require a key), which it was given none
+/// of before. It is not given the SDK. With `ROCM_PATH` set, `lemond` 2026.44.1
+/// took the SDK as its ROCm runtime ("Explicitly-selected system ROCm") and
+/// refused to load any model from the runtime directory the managed install
+/// uses: "ROCm cannot run from this cache directory ... is 155 characters, but
+/// this ROCm install needs it to be 117 or fewer". The Windows end-to-end job
+/// for this change failed on that, and the same job without it, where `lemond`
+/// started with the parent's environment, loaded the model. The start therefore
+/// stays as it was for the SDK until that limit is understood; the start without
+/// a log, and the install, still apply the whole environment.
+#[cfg(any(windows, test))]
+fn without_sdk_vars(vars: EnvironmentVars) -> EnvironmentVars {
+    vars.into_iter()
+        .filter(|(name, _)| !SDK_VARS.contains(name))
+        .collect()
+}
+
+/// The arguments and the environment a Windows `lemond` start that logs its
+/// output runs with: the Lemonade environment the other start applies, less the
+/// variables that name the managed SDK ([`without_sdk_vars`] says why).
+#[cfg(any(windows, test))]
+fn windows_logged_start(
+    manifest: &LemonadeInstallManifest,
+    host: &str,
+    port: u16,
+    process_env: &LemonadeProcessEnvironment,
+    parent: &ParentRuntimeEnvironment,
+) -> Result<(Vec<String>, EnvironmentVars)> {
+    let args = vec![
+        child_process_path(&manifest.runtime_dir),
+        "--host".to_owned(),
+        host.to_owned(),
+        "--port".to_owned(),
+        port.to_string(),
+    ];
+    let vars = without_sdk_vars(lemonade_process_environment_vars(process_env, parent)?);
+    Ok((args, vars))
+}
+
+/// The variables in the form the Windows spawn helpers take them: a name and a
+/// value that is a path only in being an `OsStr`. The helper builds the
+/// child's environment block from the parent's plus these, replacing a variable
+/// of the same name whatever its case.
+///
+/// The helper's parameter is `&Path` because it was written for path-valued
+/// variables, and it writes each value with `Path::display()`, which is lossy
+/// for text that is not valid Unicode. That does not matter for what reaches it
+/// from here: `HIP_VISIBLE_DEVICES` is digits and commas, and `LEMONADE_API_KEY`
+/// comes from `rocm_engine_protocol::resolve_endpoint_api_key`, a `String`, so
+/// it is valid Unicode and prints unchanged. A value read from the environment
+/// as an `OsString` (the `PATH` the SDK adds to, withheld on this start by
+/// [`without_sdk_vars`]) could lose an unpaired surrogate, which is why this
+/// conversion is not given one.
+#[cfg(any(windows, test))]
+fn windows_env_overrides<'a>(
+    vars: &'a [(&'static str, OsString)],
+) -> Vec<(&'static str, &'a Path)> {
+    vars.iter()
+        .map(|(name, value)| (*name, Path::new(value)))
+        .collect()
+}
+
+/// Start `program` on Windows with its output going to `log_path` and `vars`
+/// in its environment.
+#[cfg(windows)]
+fn spawn_lemond_logged(
+    program: &Path,
+    args: &[String],
+    vars: &[(&'static str, OsString)],
+    log_path: &Path,
+) -> Result<LemondChild> {
+    let pid = rocm_core::spawn_hidden_console_with_log(
+        program,
+        args,
+        &windows_env_overrides(vars),
+        log_path,
+    )
+    .with_context(|| format!("failed to start {}", program.display()))?;
+    Ok(LemondChild::Pid(pid))
 }
 
 /// Open the service log in append mode, starting it over first for
@@ -353,12 +449,52 @@ pub(crate) fn lemonade_process_environment() -> Result<LemonadeProcessEnvironmen
     let Some(env) = active_managed_therock_environment(&paths, &config)? else {
         return Ok(LemonadeProcessEnvironment::default());
     };
-    Ok(LemonadeProcessEnvironment {
-        rocm_root: env.rocm_root,
+    Ok(process_environment_for(
+        &crate::install::lemonade_root(&paths, None),
+        env,
+        runtime_is_windows(),
+    ))
+}
+
+/// The Lemonade process environment for the active managed runtime `env`,
+/// offering its SDK to Lemonade as the ROCm runtime to use ([`crate::sdk_root`]).
+///
+/// A root that cannot be staged is not an error: `ROCM_PATH` is then the SDK's own
+/// root, which is what it was before the SDK was offered, and the reason is kept in
+/// `sdk_offer` for the install notice. Printing it here would repeat it for
+/// every environment built, and would claim a download in places (a server start)
+/// where none follows.
+fn process_environment_for(
+    lemonade_root: &Path,
+    env: ManagedRuntimeEnvironment,
+    windows: bool,
+) -> LemonadeProcessEnvironment {
+    let (rocm_root, sdk_offer) = match env.rocm_root {
+        None => (None, SdkOfferStatus::NotOffered),
+        Some(sdk_root) => {
+            match crate::sdk_root::offer_sdk(
+                lemonade_root,
+                &sdk_root,
+                &env.library_entries,
+                windows,
+            ) {
+                Ok(offer) => (
+                    Some(offer.rocm_root),
+                    offer
+                        .offered
+                        .map_or(SdkOfferStatus::NotOffered, SdkOfferStatus::Offered),
+                ),
+                Err(error) => (Some(sdk_root), SdkOfferStatus::Failed(format!("{error:#}"))),
+            }
+        }
+    };
+    LemonadeProcessEnvironment {
+        rocm_root,
+        sdk_offer,
         path_entries: env.path_entries,
         library_entries: env.library_entries,
         gpu_indices: Vec::new(),
-    })
+    }
 }
 
 /// Apply the Lemonade process environment to `command`, with the parent runtime
@@ -486,7 +622,7 @@ pub(crate) fn wait_for_lemonade_cli_status_with_parent(
     )
 }
 
-fn summarize_startup_log_tail(log_path: Option<&Path>, limit: usize) -> String {
+pub(crate) fn summarize_startup_log_tail(log_path: Option<&Path>, limit: usize) -> String {
     let Some(log_path) = log_path else {
         return "no Lemonade startup log path was configured".to_owned();
     };
@@ -715,7 +851,7 @@ fn model_reports_ready_backend(model: &Value, backend: &str) -> bool {
     }
 }
 
-fn lemonade_model_load_args(
+pub(crate) fn lemonade_model_load_args(
     host: &str,
     port: u16,
     model_ref: &str,
@@ -733,13 +869,67 @@ fn lemonade_model_load_args(
         backend.to_owned(),
         "--save-options".to_owned(),
     ];
-    if let Some(engine_recipe) = engine_recipe.filter(|recipe| !recipe.required_flags.is_empty()) {
-        args.extend([
-            "--llamacpp-args".to_owned(),
-            engine_recipe.required_flags.join(" "),
-        ]);
+    if let Some(engine_recipe) = engine_recipe {
+        let (context_size, llamacpp_flags) = split_context_size_flag(&engine_recipe.required_flags);
+        if let Some(context_size) = context_size {
+            args.extend(["--ctx-size".to_owned(), context_size]);
+        }
+        if !llamacpp_flags.is_empty() {
+            args.extend(["--llamacpp-args".to_owned(), llamacpp_flags.join(" ")]);
+        }
     }
     args
+}
+
+/// Separate a recipe's `--ctx-size N` from the rest of its flags.
+///
+/// Lemonade owns the context size: `lemonade load` has its own `--ctx-size`,
+/// and without it the router auto-tunes the value (it resolved to 4096 on a
+/// Vega iGPU for a 4B model, less than the assistant's own prompt). A
+/// `--ctx-size` inside `--llamacpp-args` would be a second, conflicting
+/// source, so the recipe's value goes to the option Lemonade reads and only
+/// the remaining flags are passed through to llama-server. The `--ctx-size=N`
+/// spelling is accepted too.
+///
+/// Only a value that parses as a count is taken, in either spelling. A
+/// `--ctx-size` that names anything else is left in place for llama-server to
+/// reject rather than guessed at: last in the list with nothing after it,
+/// `--ctx-size=` with nothing or nonsense after the `=`, or followed by a token
+/// that is not a number. The last is why the next token is inspected and not
+/// merely counted — swallowing it would send Lemonade `--ctx-size --temperature`
+/// and hand llama-server the orphaned `0.5`. The test is that the token parses
+/// as a count, not that it lacks a leading `--`: llama-server's short flags
+/// (`-ngl`, `-fa`, `-b`, `-np`) carry a single dash and would otherwise be
+/// swallowed by the same mistake in a different spelling. The two spellings are
+/// held to the same test deliberately — a `--ctx-size=-1` taken as a value would
+/// reach `lemonade load` as one *and* leave
+/// [`crate::context_size::recipe_pins_context`] true, so the host sizing would
+/// stand down for a window the recipe never actually named. Everything left in
+/// place leaves that predicate false, so the sizing still runs.
+///
+/// `-c`, llama-server's short spelling, is not recognized in either form; no
+/// catalog recipe uses it, and validating flag spellings at catalog-load time is
+/// the place to close that rather than a second spelling here.
+pub(crate) fn split_context_size_flag(flags: &[String]) -> (Option<String>, Vec<&str>) {
+    let mut context_size = None;
+    let mut rest = Vec::with_capacity(flags.len());
+    let mut iter = flags.iter().map(String::as_str).peekable();
+    while let Some(flag) = iter.next() {
+        if let Some(value) = flag.strip_prefix("--ctx-size=") {
+            if value.parse::<u64>().is_ok() {
+                context_size = Some(value.to_owned());
+            } else {
+                rest.push(flag);
+            }
+        } else if flag == "--ctx-size"
+            && iter.peek().is_some_and(|next| next.parse::<u64>().is_ok())
+        {
+            context_size = iter.next().map(str::to_owned);
+        } else {
+            rest.push(flag);
+        }
+    }
+    (context_size, rest)
 }
 
 fn query_health_json(host: &str, port: u16) -> Result<Value> {
@@ -835,7 +1025,7 @@ fn lemonade_backend_matches(value: &str, backend: &str) -> bool {
         .starts_with(&backend.to_ascii_lowercase())
 }
 
-pub(crate) fn serve_http_command_args(request: &ServeHttpRequest) -> Vec<String> {
+pub(crate) fn serve_http_command_args(request: &ServeHttpRequest) -> Result<Vec<String>> {
     let mut args = vec![
         "serve-http".to_owned(),
         request.service_id.clone(),
@@ -864,10 +1054,11 @@ pub(crate) fn serve_http_command_args(request: &ServeHttpRequest) -> Vec<String>
     if let Some(engine_recipe) = request.engine_recipe.as_ref() {
         args.extend([
             "--engine-recipe-json".to_owned(),
-            serde_json::to_string(engine_recipe).expect("engine recipe serializes"),
+            serde_json::to_string(engine_recipe)
+                .context("failed to serialize the engine recipe for serve-http")?,
         ]);
     }
-    args
+    Ok(args)
 }
 
 #[cfg(windows)]
@@ -898,6 +1089,9 @@ pub(crate) fn spawn_serve_http_background(
 mod tests {
     use super::*;
     use crate::DEFAULT_MODEL;
+    // Used by the Linux-only staging test, so unused (and denied) on other hosts.
+    #[cfg(target_os = "linux")]
+    use crate::sdk_root::OfferedSdk;
     use rocm_engine_protocol::DevicePolicy;
     use serde_json::json;
 
@@ -1063,8 +1257,292 @@ mod tests {
         );
     }
 
+    /// The Windows spawn helper takes the variables as a separate argument, and
+    /// the start that logs `lemond`'s output was passing it none. This is the
+    /// conversion of the variable set into that argument: every variable, with
+    /// its value, in order. Which variables the start passes is covered by
+    /// `the_logged_windows_start_withholds_only_the_sdk_variables` (the filter)
+    /// and `a_logged_windows_start_is_given_the_pinning_and_not_the_sdk` (the
+    /// arguments and variables it builds, Linux), and the spawn by the
+    /// Windows-only `a_logged_lemond_start_on_windows_receives_the_pinning_and_not_the_sdk`.
+    /// The one line that hands the first to the second, in
+    /// `spawn_lemond_unchecked`, compiles only on Windows and has no test of its own;
+    /// the Lemonade serve scenarios on a Windows lane (`serve-07` and others) are
+    /// what exercise serving with that environment.
+    #[test]
+    fn every_variable_becomes_a_windows_override_with_its_value() {
+        let vars = vec![
+            ("ROCM_PATH", OsString::from(r"C:\sdk\_rocm_sdk_core")),
+            ("PATH", OsString::from(r"C:\sdk\bin;C:\Windows")),
+            ("LEMONADE_API_KEY", OsString::from("secret")),
+        ];
+        let overrides = windows_env_overrides(&vars);
+        assert_eq!(
+            overrides,
+            [
+                ("ROCM_PATH", Path::new(r"C:\sdk\_rocm_sdk_core")),
+                ("PATH", Path::new(r"C:\sdk\bin;C:\Windows")),
+                ("LEMONADE_API_KEY", Path::new("secret")),
+            ]
+        );
+        assert!(windows_env_overrides(&[]).is_empty());
+    }
+
+    /// The real Windows spawn, with the real helper: a child started with a log
+    /// sees the variables it was given and not the ones withheld. The variables
+    /// are the ones `windows_logged_start` builds, which is what
+    /// `spawn_lemond_unchecked` passes. Runs on the Windows CI job, the only
+    /// place this code is compiled.
+    #[cfg(windows)]
+    #[test]
+    fn a_logged_lemond_start_on_windows_receives_the_pinning_and_not_the_sdk() {
+        let dir = crate::test_support::scratch_dir("lemond-logged-env");
+        let script = dir.join("emit.bat");
+        // A .bat run through cmd with one path argument, as rocm-core's own
+        // Windows log test does: `CreateProcessW` cannot run a .bat directly.
+        fs::write(
+            &script,
+            "@echo off\r\necho hip=%HIP_VISIBLE_DEVICES%\r\necho rocm_path=%ROCM_PATH%\r\necho path=%PATH%\r\n",
+        )
+        .unwrap();
+        let log = dir.join("lemond.log");
+        let sdk_bin = dir.join("sdk-bin");
+        fs::create_dir_all(&sdk_bin).unwrap();
+        let env = LemonadeProcessEnvironment {
+            rocm_root: Some(PathBuf::from(r"C:\sdk\_rocm_sdk_core")),
+            path_entries: vec![sdk_bin.clone()],
+            gpu_indices: vec![1],
+            ..LemonadeProcessEnvironment::default()
+        };
+        let (_, vars) = windows_logged_start(
+            &test_manifest(),
+            "127.0.0.1",
+            8000,
+            &env,
+            &ParentRuntimeEnvironment::current(),
+        )
+        .unwrap();
+        let comspec = std::env::var_os("COMSPEC")
+            .unwrap_or_else(|| OsString::from(r"C:\Windows\System32\cmd.exe"));
+        let mut child = spawn_lemond_logged(
+            Path::new(&comspec),
+            &["/c".to_owned(), script.to_string_lossy().into_owned()],
+            &vars,
+            &log,
+        )
+        .unwrap();
+        let status = child.wait().unwrap();
+        let output = fs::read_to_string(&log).unwrap();
+        fs::remove_dir_all(&dir).ok();
+        assert!(status.success(), "{status}: {output}");
+        assert!(
+            output.contains("hip=1"),
+            "the GPU pinning did not reach the child:\n{output}"
+        );
+        // The parent's own `ROCM_PATH` and `PATH` may be set, so what is asserted
+        // is that the SDK this start was built with is in neither.
+        assert!(
+            !output.contains(r"C:\sdk\_rocm_sdk_core"),
+            "ROCM_PATH reached the child:\n{output}"
+        );
+        assert!(
+            !output
+                .to_lowercase()
+                .contains(&sdk_bin.display().to_string().to_lowercase()),
+            "the SDK's directory reached the child's PATH:\n{output}"
+        );
+    }
+
+    /// The variables that name the managed SDK are dropped and every other one is
+    /// kept, in order: the pinning and the key are what the start gains by being
+    /// given an environment at all.
+    #[test]
+    fn the_logged_windows_start_withholds_only_the_sdk_variables() {
+        let vars: EnvironmentVars = vec![
+            ("ROCM_PATH", OsString::from(r"C:\sdk\_rocm_sdk_core")),
+            ("PATH", OsString::from(r"C:\sdk\bin;C:\Windows")),
+            ("HIP_VISIBLE_DEVICES", OsString::from("0,1")),
+            ("LEMONADE_API_KEY", OsString::from("secret")),
+        ];
+        assert_eq!(
+            without_sdk_vars(vars),
+            vec![
+                ("HIP_VISIBLE_DEVICES", OsString::from("0,1")),
+                ("LEMONADE_API_KEY", OsString::from("secret")),
+            ]
+        );
+    }
+
+    /// The Windows start that logs `lemond`'s output is given the arguments of
+    /// the server and the Lemonade environment less the managed SDK: the GPU
+    /// pinning, and neither `ROCM_PATH` nor the SDK's `PATH` entries (see
+    /// [`without_sdk_vars`] for why). Runs where a confined parent environment
+    /// exists (Linux); the Windows-only spawn test builds the same variables on
+    /// its own gate.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_logged_windows_start_is_given_the_pinning_and_not_the_sdk() {
+        let dir = crate::test_support::scratch_dir("windows-logged-start");
+        let sdk_bin = dir.join("bin");
+        fs::create_dir_all(&sdk_bin).unwrap();
+        let env = LemonadeProcessEnvironment {
+            rocm_root: Some(dir.join("_rocm_sdk_core")),
+            path_entries: vec![sdk_bin],
+            gpu_indices: vec![1],
+            ..LemonadeProcessEnvironment::default()
+        };
+        let parent = ParentRuntimeEnvironment::rooted_at(&dir);
+        let (args, vars) =
+            windows_logged_start(&test_manifest(), "127.0.0.1", 8123, &env, &parent).unwrap();
+        fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(args, ["rt", "--host", "127.0.0.1", "--port", "8123"]);
+        let var = |name: &str| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string_lossy().into_owned())
+        };
+        assert_eq!(var("ROCM_PATH"), None, "{vars:?}");
+        assert_eq!(var("PATH"), None, "{vars:?}");
+        assert_eq!(var("HIP_VISIBLE_DEVICES").as_deref(), Some("1"));
+    }
+
+    #[cfg(unix)]
+    fn managed_environment(
+        rocm_root: &Path,
+        library_entries: Vec<PathBuf>,
+    ) -> ManagedRuntimeEnvironment {
+        ManagedRuntimeEnvironment {
+            rocm_root: Some(rocm_root.to_path_buf()),
+            path_entries: vec![rocm_root.join("bin")],
+            library_entries,
+        }
+    }
+
+    /// With a Linux wheel-layout SDK active, `ROCM_PATH` is the root staged for
+    /// it, and that is what Lemonade is told: the environment variables carry
+    /// the staged root, the loader path still carries the SDK's libraries, and
+    /// the SDK is recorded as offered.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rocm_path_is_the_root_staged_for_the_active_sdk() {
+        let dir = crate::test_support::scratch_dir("process-env-staged");
+        let sdk = dir.join("_rocm_sdk_core");
+        fs::create_dir_all(sdk.join("lib")).unwrap();
+        fs::create_dir_all(sdk.join(".info")).unwrap();
+        fs::write(sdk.join("lib").join("libamdhip64.so.7"), b"hip").unwrap();
+        fs::write(sdk.join(".info").join("version"), "10.1.0\n").unwrap();
+        let lemonade_root = dir.join("lemonade");
+
+        let env = process_environment_for(
+            &lemonade_root,
+            managed_environment(&sdk, vec![sdk.join("lib")]),
+            false,
+        );
+        let staged = env.rocm_root.clone().expect("a ROCm root is set");
+        assert!(
+            staged.starts_with(lemonade_root.join("sdk-root")),
+            "{staged:?}"
+        );
+        assert_eq!(
+            env.sdk_offer,
+            SdkOfferStatus::Offered(OfferedSdk {
+                version: Some("10.1.0".to_owned())
+            })
+        );
+
+        let parent = ParentRuntimeEnvironment::rooted_at(&dir);
+        let vars = lemonade_process_environment_vars(&env, &parent).unwrap();
+        let var = |name: &str| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(var("ROCM_PATH"), Some(staged.into_os_string()));
+        let loader_path =
+            var("LD_LIBRARY_PATH").expect("the SDK's libraries are on the loader path");
+        assert!(
+            loader_path
+                .to_string_lossy()
+                .starts_with(&*sdk.join("lib").to_string_lossy()),
+            "{loader_path:?}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A root that cannot be staged falls back to the SDK's own, which is what
+    /// `ROCM_PATH` was before the SDK was offered, and the SDK is not recorded
+    /// as offered: the install notice must not claim a reuse that will not
+    /// happen.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_cannot_be_staged_leaves_rocm_path_at_the_sdk() {
+        let dir = crate::test_support::scratch_dir("process-env-unstaged");
+        let sdk = dir.join("_rocm_sdk_core");
+        fs::create_dir_all(sdk.join("lib")).unwrap();
+        fs::write(sdk.join("lib").join("libamdhip64.so.7"), b"hip").unwrap();
+        // The folder that would hold the staged root is a file.
+        let lemonade_root = dir.join("lemonade");
+        fs::write(&lemonade_root, b"not a folder").unwrap();
+        fs::create_dir_all(sdk.join(".info")).unwrap();
+        fs::write(sdk.join(".info").join("version"), "10.1.0\n").unwrap();
+
+        let env = process_environment_for(&lemonade_root, managed_environment(&sdk, vec![]), false);
+        assert_eq!(env.rocm_root, Some(sdk));
+        // The reason is kept for the install notice, which prints it (see
+        // `the_notice_says_when_the_active_sdk_could_not_be_offered` in
+        // `footprint.rs`); nothing is printed here, where it would repeat for
+        // every environment built.
+        assert!(
+            matches!(&env.sdk_offer, SdkOfferStatus::Failed(reason) if !reason.is_empty()),
+            "{:?}",
+            env.sdk_offer
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// No managed runtime means no `ROCM_PATH` and nothing offered.
+    #[test]
+    fn no_managed_runtime_offers_nothing() {
+        let env = process_environment_for(
+            Path::new("unused"),
+            ManagedRuntimeEnvironment::default(),
+            false,
+        );
+        assert_eq!(env.rocm_root, None);
+        assert_eq!(env.sdk_offer, SdkOfferStatus::NotOffered);
+    }
+
+    /// An SDK Lemonade would not accept, and for which nothing can be staged, is
+    /// neither offered nor reported as a failure: `ROCM_PATH` stays at the SDK's
+    /// own root and the install notice says nothing about it (the silent
+    /// outcomes documented on `offer_sdk`).
+    #[test]
+    fn an_sdk_lemonade_does_not_accept_leaves_the_notice_silent() {
+        let dir = crate::test_support::scratch_dir("process-env-silent");
+        let sdk = dir.join("_rocm_sdk_core");
+        fs::create_dir_all(sdk.join("bin")).unwrap();
+        fs::create_dir_all(sdk.join(".info")).unwrap();
+        fs::write(sdk.join("bin").join("amdhip64_backup.dll"), b"hip").unwrap();
+        fs::write(sdk.join(".info").join("version"), "10.1.0\n").unwrap();
+
+        let env = process_environment_for(
+            &dir.join("lemonade"),
+            ManagedRuntimeEnvironment {
+                rocm_root: Some(sdk.clone()),
+                ..ManagedRuntimeEnvironment::default()
+            },
+            true,
+        );
+        assert_eq!(env.rocm_root, Some(sdk));
+        assert_eq!(env.sdk_offer, SdkOfferStatus::NotOffered);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     /// Build the real backend-install command for a console state and report
-    /// whether the window was hidden, along with the command itself.
+    /// whether the window was hidden, along with the command itself. Whether the
+    /// progress then reaches a real Windows console is a manual check
+    /// (docs/manual-testing.md, the Windows Lemonade install in section 3).
     fn backend_install_for(consoles: OutputConsoles) -> (ProcessCommand, bool) {
         let mut hidden = false;
         let root = crate::test_support::scratch_dir("backend-install-command");
@@ -1404,6 +1882,175 @@ helper line
     }
 
     #[test]
+    fn lemonade_model_load_routes_recipe_context_size_to_its_own_option() {
+        let recipe = EngineRecipeHint {
+            required_flags: vec![
+                "--temperature".to_owned(),
+                "0.5".to_owned(),
+                "--ctx-size".to_owned(),
+                "8192".to_owned(),
+            ],
+            ..EngineRecipeHint::default()
+        };
+        let args =
+            lemonade_model_load_args("127.0.0.1", 11435, DEFAULT_MODEL, "vulkan", Some(&recipe));
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--ctx-size", "8192", "--llamacpp-args", "--temperature 0.5"]
+        );
+        assert!(
+            !args.iter().any(|arg| arg.contains("--ctx-size 8192")),
+            "the context size must not also reach llama-server: {args:?}"
+        );
+
+        let only_ctx = EngineRecipeHint {
+            required_flags: vec!["--ctx-size=4096".to_owned()],
+            ..EngineRecipeHint::default()
+        };
+        let args =
+            lemonade_model_load_args("127.0.0.1", 11435, DEFAULT_MODEL, "vulkan", Some(&only_ctx));
+        assert_eq!(args[args.len() - 2..], ["--ctx-size", "4096"]);
+        assert!(!args.contains(&"--llamacpp-args".to_owned()));
+    }
+
+    #[test]
+    fn split_context_size_flag_leaves_a_valueless_flag_for_llama_server() {
+        let owned = |list: &[&str]| {
+            list.iter()
+                .map(|flag| (*flag).to_owned())
+                .collect::<Vec<String>>()
+        };
+
+        // Last in the list, with nothing after it.
+        let flags = owned(&["--ctx-size"]);
+        let (context_size, rest) = split_context_size_flag(&flags);
+        assert_eq!(context_size, None);
+        assert_eq!(rest, ["--ctx-size"]);
+
+        // Followed by another flag rather than a number. Counting the next token
+        // instead of looking at it would send Lemonade `--ctx-size --temperature`
+        // and hand llama-server the orphaned `0.5`.
+        let flags = owned(&["--ctx-size", "--temperature", "0.5"]);
+        let (context_size, rest) = split_context_size_flag(&flags);
+        assert_eq!(context_size, None);
+        assert_eq!(rest, ["--ctx-size", "--temperature", "0.5"]);
+
+        // Followed by a *single*-dash llama-server flag. Excluding only `--`
+        // would consume `-ngl` as the window and orphan its `999`, which is the
+        // `--temperature` bug above wearing llama-server's short spelling.
+        let flags = owned(&["--ctx-size", "-ngl", "999"]);
+        let (context_size, rest) = split_context_size_flag(&flags);
+        assert_eq!(context_size, None);
+        assert_eq!(rest, ["--ctx-size", "-ngl", "999"]);
+
+        // A negative number is not a count either, and llama-server owns the
+        // refusal.
+        let flags = owned(&["--ctx-size", "-1"]);
+        let (context_size, rest) = split_context_size_flag(&flags);
+        assert_eq!(context_size, None);
+        assert_eq!(rest, ["--ctx-size", "-1"]);
+
+        // `--ctx-size=` names no value, and must not become `--ctx-size ""`.
+        let flags = owned(&["--ctx-size="]);
+        let (context_size, rest) = split_context_size_flag(&flags);
+        assert_eq!(context_size, None);
+        assert_eq!(rest, ["--ctx-size="]);
+
+        // The `=` spelling is held to the same test as the bare one. Taking
+        // these would both forward nonsense to `lemonade load` and leave
+        // `recipe_pins_context` true, standing the host sizing down for a window
+        // the recipe never named.
+        for flag in ["--ctx-size=abc", "--ctx-size=-1", "--ctx-size=8192x"] {
+            let flags = owned(&[flag]);
+            let (context_size, rest) = split_context_size_flag(&flags);
+            assert_eq!(context_size, None, "{flag}");
+            assert_eq!(rest, [flag], "{flag}");
+        }
+
+        // A real value is still taken, in either spelling, and does not reach
+        // llama-server a second time.
+        let flags = owned(&["--ctx-size", "8192"]);
+        let (context_size, rest) = split_context_size_flag(&flags);
+        assert_eq!(context_size, Some("8192".to_owned()));
+        assert!(rest.is_empty(), "{rest:?}");
+
+        let flags = owned(&["--temperature", "0.5", "--ctx-size=8192"]);
+        let (context_size, rest) = split_context_size_flag(&flags);
+        assert_eq!(context_size, Some("8192".to_owned()));
+        assert_eq!(rest, ["--temperature", "0.5"]);
+    }
+
+    /// The valueless spellings must not reach `lemonade load` as a `--ctx-size`
+    /// with a flag or an empty string after it.
+    ///
+    /// The last case carries a *usable* window alongside other flags, so the
+    /// whole test turns on the split actually happening: pass everything through
+    /// untouched — which is what this function did before the split existed, and
+    /// what satisfies the three valueless cases on its own — and that case fails.
+    #[test]
+    fn a_valueless_context_size_is_passed_through_to_llama_server_untouched() {
+        // A real value is extracted instead of passed through, so "do nothing"
+        // is not an answer that satisfies this test.
+        let pinned = EngineRecipeHint {
+            required_flags: vec![
+                "--temperature".to_owned(),
+                "0.5".to_owned(),
+                "--ctx-size".to_owned(),
+                "8192".to_owned(),
+            ],
+            ..EngineRecipeHint::default()
+        };
+        let args =
+            lemonade_model_load_args("127.0.0.1", 11435, DEFAULT_MODEL, "vulkan", Some(&pinned));
+        assert_eq!(
+            args[args.len() - 5..],
+            [
+                "--save-options".to_owned(),
+                "--ctx-size".to_owned(),
+                "8192".to_owned(),
+                "--llamacpp-args".to_owned(),
+                "--temperature 0.5".to_owned()
+            ],
+            "{args:?}"
+        );
+
+        for flags in [
+            vec!["--ctx-size".to_owned()],
+            vec![
+                "--ctx-size".to_owned(),
+                "--temperature".to_owned(),
+                "0.5".to_owned(),
+            ],
+            vec!["--ctx-size=".to_owned()],
+        ] {
+            let recipe = EngineRecipeHint {
+                required_flags: flags.clone(),
+                ..EngineRecipeHint::default()
+            };
+            let args = lemonade_model_load_args(
+                "127.0.0.1",
+                11435,
+                DEFAULT_MODEL,
+                "vulkan",
+                Some(&recipe),
+            );
+            // The whole recipe is passed through to llama-server and nothing is
+            // inserted between `--save-options` and it, so Lemonade is given no
+            // `--ctx-size` of its own. (Looking for the string alone would not
+            // say this: the pass-through *value* is `--ctx-size ...` here.)
+            assert_eq!(
+                args[args.len() - 3..],
+                [
+                    "--save-options".to_owned(),
+                    "--llamacpp-args".to_owned(),
+                    flags.join(" ")
+                ],
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
     fn health_parser_requires_loaded_requested_model() {
         let unloaded = json!({
             "status": "ok",
@@ -1442,7 +2089,7 @@ helper line
             log_path: Some(PathBuf::from("service.log")),
             engine_recipe: None,
         };
-        let args = serve_http_command_args(&request);
+        let args = serve_http_command_args(&request).expect("the request serializes");
         assert!(args.contains(&"--runtime-id".to_owned()));
         assert!(args.contains(&"runtime".to_owned()));
         assert!(args.contains(&"--env-id".to_owned()));

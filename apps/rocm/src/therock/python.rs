@@ -115,6 +115,52 @@ fn current_platform_wheel_tags() -> Result<Vec<String>> {
     Ok(vec![platform_tag.to_owned(), "any".to_owned()])
 }
 
+/// [`ensure_uv_venv`], marking `install_root` as ROCm CLI's own when this
+/// call is what created it. An SDK `--prefix` becomes the data folder
+/// `rocm uninstall` later judges; a folder that already existed is not
+/// marked, since ROCm CLI did not make it.
+///
+/// The folder is created here, by [`rocm_core::create_marked_root`], before
+/// `uv venv` runs: its `create_dir` fails when anything is already there, so
+/// a folder someone else makes at any moment before is never marked. `uv venv`
+/// then fills the folder, which holds only the marker
+/// ([`ensure_uv_venv`] passes `--allow-existing` for exactly that case).
+pub(super) fn ensure_marked_uv_venv(
+    paths: &AppPaths,
+    uv: &Path,
+    python_launcher: &Path,
+    install_root: &Path,
+) -> Result<()> {
+    let marker = install_root.join(rocm_core::ROCM_CLI_ROOT_MARKER);
+    // Decided BEFORE `ensure_uv_venv`, which may remove and recreate the
+    // folder (an incompatible venv is rebuilt) and so lose the marker: a
+    // folder ROCm CLI had already marked is marked again.
+    let was_marked = marker.is_file();
+    if !install_root.exists() {
+        rocm_core::create_marked_root(install_root)?;
+    }
+    let ours = was_marked || marker.is_file();
+    ensure_uv_venv(paths, uv, python_launcher, install_root)?;
+    if ours && !marker.is_file() {
+        rocm_core::mark_root(install_root);
+    }
+    Ok(())
+}
+
+/// Whether `install_root` holds ROCm CLI's marker and nothing else: the state
+/// [`ensure_marked_uv_venv`] leaves a folder in before `uv venv` fills it. Any
+/// other existing folder is still refused by `uv venv` itself, so a venv is
+/// never written over files that were already there.
+fn holds_only_the_marker(install_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(install_root) else {
+        return false;
+    };
+    let names: Vec<_> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .collect();
+    names.len() == 1 && names[0] == rocm_core::ROCM_CLI_ROOT_MARKER
+}
+
 pub(super) fn ensure_uv_venv(
     paths: &AppPaths,
     uv: &Path,
@@ -150,7 +196,10 @@ pub(super) fn ensure_uv_venv(
             )
         })?;
     }
-    let args = uv_venv_args(python_launcher, install_root);
+    let mut args = uv_venv_args(python_launcher, install_root);
+    if holds_only_the_marker(install_root) {
+        args.push("--allow-existing".to_owned());
+    }
     run_command_with_env(
         uv,
         args.iter()
@@ -402,6 +451,33 @@ pub(super) fn managed_python_version(requirement: PythonRequirement) -> String {
     PythonResolverEnv::from_process_env().managed_python_version(requirement)
 }
 
+/// Set on `uv python install` so uv writes no launcher (a `bin` entry for the interpreter) and,
+/// on Windows, no registry entry. These are uv's own switches for not installing the executable
+/// into its `bin` directory and not registering the interpreter, so neither is written
+/// anywhere, and none is left outside the data dir for `rocm uninstall` to miss.
+const UV_PYTHON_INSTALL_NO_LAUNCHER_ENV: [(&str, &str); 2] = [
+    ("UV_PYTHON_INSTALL_BIN", "0"),
+    ("UV_PYTHON_INSTALL_REGISTRY", "0"),
+];
+
+/// The environment `uv python install` is spawned with: the shared uv environment plus the
+/// switches that stop uv writing a launcher or registry entry at all.
+///
+/// Built here, apart from the `Command`, so a unit test can read it on every platform:
+/// `UV_PYTHON_INSTALL_REGISTRY` only does anything on Windows, but the spawn test
+/// `python_install_spawn_hands_uv_the_data_dir_and_the_launcher_switches` runs a fake
+/// `uv` script, and `write_fake_executable` in `rocm_core::fake_executable` writes bytes
+/// the OS can run as a program only on unix (its other arm is a plain `fs::write`).
+fn uv_python_install_env(paths: &AppPaths) -> Vec<(String, String)> {
+    let mut env = uv_command_env(paths);
+    env.extend(
+        UV_PYTHON_INSTALL_NO_LAUNCHER_ENV
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+    );
+    env
+}
+
 fn ensure_managed_python(
     paths: &AppPaths,
     requirement: PythonRequirement,
@@ -446,8 +522,12 @@ fn ensure_managed_python(
         }
     };
     let install_output = Command::new(&uv)
+        // uv would otherwise write a launcher under `~/.local/bin` (or a Windows
+        // registry entry) that outlives the data dir; these variables make it write
+        // neither. Environment variables rather than `--no-bin`/`--no-registry`,
+        // which uv before 0.8.0 rejects; older uv ignores unknown variables.
         .args(["python", "install", &version])
-        .envs(uv_command_env(paths))
+        .envs(uv_python_install_env(paths))
         .stdin(Stdio::null())
         .stdout(install_stdio())
         .stderr(install_stdio())
@@ -1192,6 +1272,15 @@ echo Python 3.12.10
         let script = format!(
             r#"#!/bin/sh
 if [ "$1" = "venv" ] && [ "$2" = "--python" ]; then
+  # Like `uv venv`: an existing folder is refused unless --allow-existing.
+  if [ -e "$4" ] && [ "$5" != "--allow-existing" ]; then
+    echo "A directory already exists at: $4" >&2
+    exit 2
+  fi
+  # Records whether ROCm CLI's marker was already in place when it ran.
+  if [ -f "$4/.rocm-cli-root" ]; then
+    /bin/mkdir -p "$4" && : > "$4/.marked-before-uv"
+  fi
   /bin/mkdir -p "$4/bin"
   /bin/cat > "$4/bin/python" <<PY
 #!/bin/sh
@@ -1234,6 +1323,8 @@ exit 1
     /// published for. ROCm 10 takes 3.10 to 3.14 (each with its own wheel tag and
     /// the version `uv` is asked for); the canonical layout takes only its own 3.12;
     /// everything else is refused with the allowed set named, not ignored.
+    /// Scenarios `runtime-29` and `runtime-30` cover the preview; no scenario
+    /// installs or updates a runtime on a non-default Python.
     #[test]
     fn python_version_is_a_choice_among_the_layouts_published_pythons() {
         for (version, tag) in [
@@ -1672,7 +1763,7 @@ exit 1
     /// prepares Python is visible as a marker instead of a download.
     #[cfg(unix)]
     struct PythonHost {
-        root: PathBuf,
+        _root: crate::test_support::TestRoot,
         paths: AppPaths,
         search_dir: PathBuf,
         uv_marker: PathBuf,
@@ -1699,7 +1790,7 @@ exit 1
                 ("ROCM_CLI_MANAGED_PYTHON_VERSION", None),
             ]);
             Ok(Self {
-                root,
+                _root: root,
                 paths,
                 search_dir,
                 uv_marker,
@@ -1747,13 +1838,6 @@ exit 1
                 },
             )?;
             Ok(fs::read(managed_python_manifest_path(&self.paths))?)
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for PythonHost {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.root).ok();
         }
     }
 
@@ -2929,5 +3013,176 @@ exit 1
             );
         }
         Ok(())
+    }
+
+    /// The environment `uv python install` is spawned with names the interpreter dir under the
+    /// data dir and carries the switches that stop uv writing a launcher or registry entry.
+    /// It shows the variables are handed to uv; no real uv runs here to show it honours them.
+    /// Pure, so it runs on the Windows job too, where `UV_PYTHON_INSTALL_REGISTRY` is the
+    /// variable that matters.
+    #[test]
+    fn python_install_env_turns_launchers_and_registry_off_on_every_platform() {
+        let _guard = PROCESS_ENV_TEST_LOCK.lock().unwrap();
+        let (root, paths) = test_paths("python-install-env");
+        let env = uv_python_install_env(&paths);
+        let ambient_dir = std::env::var_os("UV_PYTHON_INSTALL_DIR").is_some();
+        fs::remove_dir_all(root).ok();
+        let value_of = |key: &str| {
+            env.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value_of("UV_PYTHON_INSTALL_BIN"), Some("0"));
+        assert_eq!(value_of("UV_PYTHON_INSTALL_REGISTRY"), Some("0"));
+        if !ambient_dir {
+            // An ambient directory is passed through by leaving the variable out, so only
+            // an unset one means the managed `python` leaf must be handed to uv.
+            assert_eq!(
+                value_of("UV_PYTHON_INSTALL_DIR").map(PathBuf::from),
+                Some(
+                    rocm_core::runtime::normalize_runtime_path_for_host(&paths.data_dir)
+                        .join("python")
+                )
+            );
+        }
+    }
+
+    /// The `uv python install` call is given the interpreter directory `<data-dir>/python` and
+    /// the variables that stop uv writing a launcher or registry entry. Run against a fake `uv`
+    /// that logs its environment, so it shows what the CLI hands uv, not what a real uv then
+    /// writes: the fake does not read the two switches, and a real uv is not run here.
+    #[cfg(unix)]
+    #[test]
+    fn python_install_spawn_hands_uv_the_data_dir_and_the_launcher_switches() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        if current_platform_wheel_tags().is_err() {
+            return Ok(());
+        }
+        let _guard = PROCESS_ENV_TEST_LOCK.lock().unwrap();
+        if std::env::var_os("UV_PYTHON_INSTALL_DIR").is_some() {
+            // An ambient choice is deliberately passed through, so there is nothing to pin.
+            return Ok(());
+        }
+        let (root, paths) = test_paths("ensure-python-install-env");
+        let python_dir = root.join("uv-python");
+        fs::create_dir_all(&python_dir)?;
+        let python = write_fake_python_with_venv(&python_dir, "python")?;
+        let log = root.join("uv.log");
+        let dir = managed_tools_dir(&paths.data_dir).join("uv").join("latest");
+        fs::create_dir_all(&dir)?;
+        let script = format!(
+            "#!/bin/sh\necho \"$* dir=$UV_PYTHON_INSTALL_DIR bin=$UV_PYTHON_INSTALL_BIN reg=$UV_PYTHON_INSTALL_REGISTRY\" >> '{log}'\nif [ \"$1 $2\" = \"python find\" ]; then echo '{python}'; fi\nexit 0\n",
+            log = log.display(),
+            python = python.display(),
+        );
+        write_fake_executable(&dir.join(rocm_core::uv_binary_name()), script)?;
+
+        let requirement = python_requirement(SourceLayout::Canonical);
+        let version = managed_python_version(requirement);
+        let result = ensure_managed_python(&paths, requirement, version.clone());
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        let expected_dir = paths.data_dir.join("python");
+        fs::remove_dir_all(root).ok();
+        assert!(result.is_ok(), "install failed");
+        let install = calls
+            .lines()
+            .find(|line| line.starts_with("python install"))
+            .unwrap_or_else(|| panic!("uv python install never ran: {calls}"));
+        assert_eq!(
+            install,
+            format!(
+                "python install {version} dir={} bin=0 reg=0",
+                expected_dir.display()
+            )
+        );
+        Ok(())
+    }
+
+    /// The SDK folder an install creates is marked as ROCm CLI's own, and the
+    /// marker is already in place when `uv venv` runs, so there is no moment
+    /// in which a folder someone else made could be taken for ROCm CLI's. A
+    /// folder that was already there is not marked: a stale venv being
+    /// rebuilt, or an empty folder made just before, which `uv venv` refuses
+    /// as it always has.
+    #[test]
+    #[cfg(unix)]
+    fn a_created_install_root_is_marked_and_an_existing_one_is_not() {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-marked-venv-{}-{}",
+            std::process::id(),
+            unix_time_millis()
+        ));
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::create_dir_all(root.join("cache")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let python_launcher =
+            write_fake_python_reporting(&root, "python3.14", "cp314", "Python 3.14.5").unwrap();
+        let uv = write_fake_uv_creating_venv(&root, "uv", "cp314", "Python 3.14.5").unwrap();
+
+        let fresh = root.join("prefix");
+        ensure_marked_uv_venv(&paths, &uv, &python_launcher, &fresh).unwrap();
+        let fresh_marked_before_uv = fresh.join(".marked-before-uv").is_file();
+        let someone_elses = root.join("someone-elses");
+        fs::create_dir_all(&someone_elses).unwrap();
+        let someone_elses_result =
+            ensure_marked_uv_venv(&paths, &uv, &python_launcher, &someone_elses);
+        let someone_elses_marked = someone_elses.join(rocm_core::ROCM_CLI_ROOT_MARKER).exists();
+        let someone_elses_filled = venv_python_path(&someone_elses).exists();
+        let existing = root.join("existing");
+        fs::create_dir_all(existing.join("bin")).unwrap();
+        write_fake_python_reporting(&existing.join("bin"), "python", "cp312", "Python 3.12.10")
+            .unwrap();
+        ensure_marked_uv_venv(&paths, &uv, &python_launcher, &existing).unwrap();
+
+        // A stale venv ROCm CLI had already marked is rebuilt (removed and
+        // recreated) and must keep its marker.
+        let rebuilt = root.join("rebuilt");
+        fs::create_dir_all(rebuilt.join("bin")).unwrap();
+        write_fake_python_reporting(&rebuilt.join("bin"), "python", "cp312", "Python 3.12.10")
+            .unwrap();
+        fs::write(rebuilt.join(rocm_core::ROCM_CLI_ROOT_MARKER), b"").unwrap();
+        ensure_marked_uv_venv(&paths, &uv, &python_launcher, &rebuilt).unwrap();
+        let rebuilt_python = wheel_compatibility_for_python(&venv_python_path(&rebuilt))
+            .map(|compat| compat.python_tag);
+
+        let fresh_marked = fresh.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
+        let existing_marked = existing.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
+        let rebuilt_marked = rebuilt.join(rocm_core::ROCM_CLI_ROOT_MARKER).is_file();
+        fs::remove_dir_all(root).ok();
+        assert!(
+            fresh_marked,
+            "the install folder this install created is not marked"
+        );
+        assert!(
+            fresh_marked_before_uv,
+            "the marker was not in place when `uv venv` ran"
+        );
+        assert!(!existing_marked, "a folder that already existed was marked");
+        assert!(
+            someone_elses_result.is_err(),
+            "`uv venv` was let into a folder ROCm CLI did not make"
+        );
+        assert!(
+            !someone_elses_marked,
+            "a folder made by someone else was marked"
+        );
+        assert!(
+            !someone_elses_filled,
+            "a venv was written into someone else's folder"
+        );
+        assert_eq!(
+            rebuilt_python.ok().as_deref(),
+            Some("cp314"),
+            "the stale venv was not rebuilt, so this case proves nothing"
+        );
+        assert!(
+            rebuilt_marked,
+            "rebuilding a marked venv dropped its marker"
+        );
     }
 }

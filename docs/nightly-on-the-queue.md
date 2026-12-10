@@ -51,73 +51,143 @@ long it waited. The job waits until every lane has finished or been
 cancelled, then publishes the run as below. The job log starts with the run's inputs
 (below). Only one run goes at a time: a second
 dispatch waits for the first, and the queue side refuses one while another,
-however started, is unfinished. GitHub keeps at most one job waiting, so a
+however started, is unfinished (a pull request's run, below, is not one of them: it is another kind
+of run, with a limit of its own, and it does not hold the nightly back). GitHub keeps at most one job waiting, so a
 third dispatch, or the nightly schedule, replaces a dispatch still waiting
 and that one never runs. The branch must exist in this repository;
 otherwise the job fails at once.
 
 ## Pull requests
 
-A pull request from this repository also runs its MI300X check on the queue.
+A pull request from this repository also runs its gfx942 check on the queue, on
+an MI325X; it is the pull request's only gfx942 check, since the self-hosted
+MI300X runners are retired. The same gate runs for a push to `main` or to a
+`release/**` branch and for a manual dispatch from a branch (`platform` `all` or
+`gfx942-queue`), which would otherwise have no gfx942 lane.
 The gate job `e2e-gpu-queue` in
 [`e2e-selfhosted.yml`](../.github/workflows/e2e-selfhosted.yml) runs on a
-GitHub-hosted runner, holds no queue credential and needs only `actions: write`:
-it dispatches [`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml) on
-`main` with the pull request's branch, waits for that run, and publishes the
-release-channel report of the MI300X lane as `e2e-gpu-report`, the MI300X cell
-of the consolidated report. The run's files are the artifact
-`queue-pr-run-results` from `queue-pr-run.yml`, as `queue-run-results` is
-`queue-run.yml`'s.
-The self-hosted MI300X lane of the same pull request uploads
-`e2e-gpu-selfhosted-report`, shown beside it as "MI300X (self-hosted)": the queue
-run is the primary MI300X check and the self-hosted one the second.
+GitHub-hosted runner, holds no queue credential and needs only `actions: write`.
+It follows the run in short steps, each a dispatch of
+[`queue-pr-step.yml`](../.github/workflows/queue-pr-step.yml) on `main`, and
+does the waiting itself:
 
-A pull request's run is a preset of the queue side: one GPU model (MI300X), the
-`release` channel alone and no `@nightly` scenarios, a lane that waits at most 45
+- **start**, once, with the pull request's branch and, on a pull request, its
+  number. The step leaves `request.txt`, the run's request id, or `refused.txt`
+  when the queue did not take the run;
+- **status**, every 5 minutes, with the request id. The step leaves
+  `status.txt` (`running`, `ready` or `done`), or `pending.txt` when the queue
+  side could not answer;
+- **finish**, as soon as the status is `ready` or `done`, then every 2 minutes.
+  The step leaves `pending.txt` while the queue side finishes the run, then the
+  run's publication, and its job ends with the run's verdict.
+
+Each step holds the queue's runner only for its call, so the runners do not
+limit how many pull request runs go at once; the queue side does. The gate
+publishes the release-channel report of the MI325X lane as `e2e-gpu-report`.
+The consolidated report labels that cell MI300X, since an MI325X lane probes as
+`mi300x`. Every step uploads what it left as the artifact
+`queue-pr-run-results` from `queue-pr-step.yml`, and the finish step's is the
+run's files, as `queue-run-results` is `queue-run.yml`'s.
+[`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml), which waits for
+the whole run on the queue's runner and uploads
+`queue-pr-run-results` from `queue-pr-run.yml`, stays for a branch cut before
+the gate moved to the steps (a `release/**` branch), whose own copy of the gate
+still dispatches it.
+
+A pull request's run is a preset of the queue side: one GPU model (MI325X, which
+has the same gfx942 target as the MI300X), the
+`release` channel alone and no `@nightly` scenarios, a lane that waits at most 100
 minutes to be started and runs at most 75, and a limited number of such runs
-at once (the queue side sets the limit). The
-queue side does not take one while the nightly goes, or when it has no healthy
-MI300X worker: the gate job then fails with the reason the queue gave, which is
-capacity, not a failing test (the consolidated report's missing-report check
-then flags the lane too). The nightly window is the exception, being by design:
-the gate ends green with a note in its summary to re-run once the window has
-passed (the queue side defines the window), and
-the consolidated report reads the lane as skipped, not missing. A superseded push cancels the gate job, which cancels
-the run it started, freeing the runner; the queue side's lanes are left to their
-own budgets. The queue run tests the branch as it is when the run starts, not
-the pull request's merge with its base, which the self-hosted lane checks out.
+at once (the queue side sets the limit). The queue side has no nightly window
+(see *Merge order* below), so a pull request's run goes at any hour, the
+nightly's included: the nightly's MI325X lane takes one GPU, and a pull
+request's runs have a limit of their own on the queue side. The queue side does not
+take a run when too many are going, or when it has no healthy MI325X worker: the
+gate job then fails with the reason the queue gave, which is capacity, not a
+failing test (the consolidated report's gfx942 check,
+[`gfx942-gate.sh`](../.github/scripts/gfx942-gate.sh), counts a run the queue
+refused as a lane that ran and failed). No refusal is a skip: a lane the queue
+did not take is never a silent green. A superseded push to a pull request cancels the gate job, and
+with it the step that job had going. The run it started is not cancelled from
+here: the next push's start step carries the pull request's number, and once
+the new run's lanes are on the queue the queue side cancels that pull request's
+older runs of another commit. A gate cancelled with no new start after it (a
+closed pull request, a cancel by hand, or a new push whose gate does not run,
+such as one that changes nothing the lane tests) leaves its run's lanes to
+their own budgets. The queue run tests the branch as it is when the run starts, not
+the pull request's merge with its base. For a push or a dispatch the gate first
+reads the branch's tip and, when a newer commit has moved it since the run was
+started, skips with a note and dispatches nothing: the queue would test that newer
+commit (which has a run of its own where this is a push; a dispatch from a branch
+without one ends skipped). A tip it cannot read fails the job instead. A push's
+run carries no pull request number, so nothing supersedes it: the gate job runs
+one at a time per pushed branch (a job concurrency group that keeps every
+waiting gate, `queue: max`), so pushes to `main` hold one place under the
+queue's pull request cap, not one each, while each gate follows its run to the
+end; a push gate that fails or is cancelled leaves its run to its budgets
+beside the next one. A newer push's gate waits for the older
+one's, then starts and skips if the branch has moved on since. A dispatch's gate
+is not grouped.
 A pull request from a fork gets no queue run, since
 its token cannot dispatch, and neither does one from Dependabot, whose token is
 read-only whatever the workflow asks for (its gate is skipped) and the queue only checks out branches of this
-repository. `e2e-selfhosted.yml` is the only workflow that may name
-`queue-pr-run.yml`; the runner is set up to run `queue-pr-run.yml` only as it is
-on `main`, never the pull request's own copy of any workflow.
+repository; neither has any other gfx942 lane. `e2e-selfhosted.yml` is the only workflow that may name
+`queue-pr-step.yml`, and on `main` no workflow dispatches `queue-pr-run.yml`; the
+runner is set up to run them only as they are on `main`, never the pull
+request's own copy of any workflow.
 
 **Merge order.** The queue side (the runner's allow-list and the pull request
 run kind) goes live before the gate does anything. The gate is switched by the
 repository variable `QUEUE_PR_GATE`: until it is `true` the gate ends green with
-a note in its summary, as a skip, not a pass of the MI300X check, and the
-self-hosted `e2e-gpu` is the only MI300X check that runs. Set it once the queue
-side is deployed. Without it, merging `queue-pr-run.yml` first would turn every
-pull request red.
+a note in its summary, as a skip, not a pass of the gfx942 check, so on a pull
+request that check stays red while no other lane covers gfx942. Set it once the queue
+side is deployed.
 
-The gate and the queue side agree on two things, and the queue side is not in
+The gate taking a pull request's run at night has the same order and no switch:
+it needs the queue side to have dropped its nightly window, which the queue side
+did before the gate stopped reading a nightly refusal as a skip. A queue side that still refused a
+pull request's run at night would fail the gate with that reason, and the gfx942
+check with it. Neither the gate nor the consolidated report it feeds is a
+required check.
+
+The steps need more of the queue side than `queue-pr-run.yml` did: the runner
+must allow `queue-pr-step.yml`, and its publish command must take `--detach`,
+`--status` and `--finish`, and `--pr` with `--detach`. The switch cannot tell
+which queue side is live, so
+that queue side goes live before the gate's change to the steps reaches `main`;
+without it every pull request's start step is refused on the runner and its
+gate fails with "left no request id". To go back, revert the gate's change
+first; then, once no `queue-pr-step.yml` run is queued or going, the queue side
+may go back too. A run the steps started and nobody finished (its gate failed or
+was cancelled) can be finished and published by dispatching `nightly-queue.yml`
+by hand with its request id, which the gate's summary gives as `Run:`.
+
+The gate and the queue side agree on what follows, and the queue side is not in
 this repository, so the gate's tests pin the gate's half only (the
 `queue_gate_script_*` tests in
 [workflow_contract.rs](../xtask/src/workflow_contract.rs), whose fixtures use
-the same two constants the script is checked against):
+the constants the script is checked against):
 
-- **A refusal.** A run the queue did not take publishes `refused.txt` in
-  `queue-pr-run-results`, whose first line is the reason. A reason that starts
-  with `nightly:` is the nightly window and skips the gate; any other reason
-  fails it.
-- **The report.** The MI300X lane's release-channel report is
-  `mi300x/release/results/report.json` in that artifact, and its whole
+- **The steps' files.** One line each, in the step's `queue-pr-run-results`:
+  `request.txt` from the start, `status.txt` from a status, and `pending.txt`
+  from a status or a finish that is to be asked again (a line starting with
+  `unanswered:` when the queue side could not answer). A step job that ends
+  `4` ("ask again later") ends green; every other status stands, so a status
+  or finish step that failed and left none of these is the queue side's final
+  answer, which the gate takes after asking once more. A start is not asked
+  twice, since a second start would be a second run: a start whose dispatch
+  failed is sent again only once it has not appeared in 3 min.
+- **A refusal.** A run the queue did not take leaves `refused.txt` in the start
+  step's `queue-pr-run-results`, whose first line is the reason. Any reason
+  fails the gate, and the gate shows it.
+- **The report.** The MI325X lane's release-channel report is
+  `mi325x/release/results/report.json` in the finish step's
+  `queue-pr-run-results`, and its whole
   `results` directory is the job's report. A run with none fails the gate.
 
-GitHub cancels an older run of a branch that is still pending when a newer run
-of the same branch is dispatched; the gate of the older run then sees a run
-that left no report, and fails with that message.
+`queue-pr-step.yml` has no concurrency group: GitHub would cancel a step
+still pending when another one of the group was dispatched, and the gate would
+lose it.
 
 ## Publishing a finished run
 
@@ -202,10 +272,10 @@ model downloads are left to the tools doing them, so a model that downloads
 more slowly than its scenario waits fails that scenario. The lane fetches only
 the host's crates, so it refuses to start with `CARGO_BUILD_TARGET` set.
 
-The queue is the only scheduled run of the R9700, MI350P and W7900 lanes: their
-self-hosted nightly jobs were removed from `nightly.yml`. The MI300X nightly
-job is still there, and the queue's `mi300x` lane is an additional signal to it.
-The lanes write only into the queue artifact, and the
+The queue is the only scheduled run of the MI300X, R9700, MI350P and W7900 lanes:
+their self-hosted nightly jobs were removed from `nightly.yml`, the MI300X one
+(`e2e-gpu-nightly`, with the self-hosted MI300X runners it ran on) last. The
+lanes write only into the queue artifact, and the
 `e2e-gpu-<channel>-report` artifacts that `nightly.yml`'s consolidated report
 reads are not produced from them. The report fetches the queue's artifact
 itself instead, so the support matrix, the `E2E-Support-Matrix` and
@@ -237,6 +307,11 @@ default command writes each channel's suite results to `/out/<channel>/results`.
 
 Widening what is collected is not the fix for a missing file; writing the file
 to `/out` is.
+
+The default command, when it exits non-zero once its arguments are accepted,
+also writes `/out/lane-status.txt` (its exit status and the channels that
+failed). It is not written on a pass, for a refused argument (a bad
+`E2E_CHANNELS` or a set `CARGO_BUILD_TARGET`), or when a signal is sent to the script itself.
 
 A lane passes when its command exits zero. Capturing the command's output into
 `lane.log` does not affect that status.
@@ -290,14 +365,17 @@ queue has (MI325X, MI350X, MI355X) is on them.
   takes the first that tested `main`, so a run of another branch does not hide
   an earlier run of `main`.
 - **Which lanes, and whether each blocks.** The artifact holds the lanes'
-  files and nothing else about the run, so the job reads the run's job log, whose
-  lane matrix is the only place the queue prints which lanes it ran and which of
-  them can fail the run (the `GATE` column). Only the tested branch and commit
-  and each lane's name, phase, exit status and gate are taken from it, each
-  checked against a strict pattern first. A lane whose name is not a plain
-  lowercase word (letters, digits and dashes, and not ending in `-advisory`,
-  `-release` or `-nightly`) is shown as `unnamed-1` and so on, as a blocking
-  lane with no result. Without the log nothing is imported.
+  files and nothing else about the run, so the job reads the run's job log. Its
+  lane matrix, and the `blocking:` and `lanes:` lines the queue prints above it,
+  are the only place the queue says which lanes it ran or meant to run and which
+  of them can fail the run (the `GATE` column). Only the tested branch and commit,
+  those two header lines, the queue's "not in the fleet" warning, and each lane's
+  name, phase, exit status and gate are taken from it, each checked against a
+  strict pattern first. A lane whose name is not a plain lowercase word
+  (letters, digits and dashes, and not ending in `-advisory`, `-release` or
+  `-nightly`) is shown as `unnamed-row-1` (in the matrix), `unnamed-dir-1` (in
+  the artifact) or `unnamed-header-1` (in the `blocking:` line) and so on, as a
+  blocking lane with no result. Without the log nothing is imported.
 - **What is imported.** For each lane and channel,
   `<lane>/<channel>/results/{report.json,platform.json,commands.jsonl}`, the
   three files the report reads, as an artifact named
@@ -310,16 +388,28 @@ queue has (MI325X, MI350X, MI355X) is on them.
   has to keep writing those files to `/out/<channel>/results`, as
   [`scripts/run-e2e-lane.sh`](../scripts/run-e2e-lane.sh) does.
 - **How it reads.** A queue row is labelled `MI325X (queue) Linux (release)`,
-  so it is not confused with the self-hosted MI300X lane, and a lane the queue
+  so it is told apart from a lane of another model that reports the same slug, and a lane the queue
   does not block on is `MI325X (queue, advisory) Linux (release)`. The page
-  opens with a `Queue lanes` table: one row per lane the queue ran, with its
-  gate, phase, exit status and the channels that reported.
-- **What counts towards the verdict.** The same as for the queue's own run. A
-  blocking lane's failures are in the `E2E` failure count. An advisory lane's are
+  opens with a `Queue lanes` table: one row per lane the queue ran or named,
+  with its gate, phase, exit status and the channels that reported. A phase with
+  a space in it, such as `Cancelled(no capacity)`, is read whole.
+- **What counts towards the verdict.** The same as for the queue's own run,
+  except for a lane the matrix leaves out (below), which the queue only warns
+  about and this counts. A blocking lane's failures are in the `E2E` failure count. An advisory lane's are
   shown but left out of it. A lane that came back with no result, or whose
   channel is missing after it did not finish cleanly, is shown as `EMPTY` and
   counts for a blocking lane, because a blocking lane without a result is not
   a pass.
+- **A lane the matrix leaves out.** The queue prints a `blocking:` line and a
+  `lanes:` line above its lane matrix, and leaves a blocking lane that is not in
+  the fleet out of the matrix (its log warns that the lane "is not in the fleet
+  now"). The import counts every lane those two lines and that warning name, so such a lane is
+  shown as `EMPTY` with its gate, counts as a failure when blocking, and is named
+  with the reason under the `Queue lanes` table and below the
+  release-readiness table. A blocking lane that is away from the fleet therefore reads `NO-GO`
+  until it is back, though the queue's own run only warns. The `blocking:` line
+  is trusted for a lane's gate only beside a matrix that was read, and an empty
+  one is not trusted: a lane with no row then counts as blocking.
 - **When there is nothing to import.** No run in the window, a run of another
   branch, an artifact or log that cannot be downloaded or an import that fails
   never fails the nightly report: the page opens with a `Queue lanes` note
@@ -333,22 +423,76 @@ What is public follows from the queue's own rules: the artifact is public and
 already scanned, only three of its files are used, and the log is the public job
 log.
 
+## The jobs' time limits
+
+A job that waits for a run on the queue side must not reach its GitHub time
+limit before the publish command gives up: a job cut off by GitHub reads as
+cancelled, not as a result, and publishes nothing. The publish command is kept
+with the queue side, so its bounds are written here and held to the workflows
+by `the_queue_job_timeouts_cover_the_publish_commands_bound` in
+[workflow_contract.rs](../xtask/src/workflow_contract.rs). It follows a started
+run, and asks to start one, for at most:
+
+- the start, asked again for as long as the queue side is busy finishing another
+  job's run: 3600 s of retries, a pause of 30 s and one last start call of 600 s
+  (4230 s)
+- the wait for the run, where its lanes wait at most `W` to be started and run
+  at most `R`: `W` + `R` + 120 s for a cancelled lane to stop + 600 s for a
+  passed lane's files + one poll (60 s) + one finish (1800 s)
+- one more poll (60 s), one status call (60 s) and a last finish (1800 s)
+
+For `queue-run.yml`, with `W` 15000 s and `R` 10800 s, the wait is 28380 s and
+the whole is 34530 s, 576 min. Its `timeout-minutes` is 596: that, and 20 min
+for the runner's own delays and the upload of the lanes' files, which the same
+limit covers.
+
+For `queue-pr-run.yml`, with `W` 6000 s and `R` 4500 s (a pull request's lanes,
+as in "Pull requests" above), the wait is 13080 s and the whole is 19230 s, 321 min. Its
+`timeout-minutes` is 341, by the same 20 min.
+
+The gate job `e2e-gpu-queue` follows a pull request's run by its steps
+(`queue-pr-step.yml`), on a GitHub-hosted runner, which ends a job after 360
+min. The queue side's publish command gives the longest such wait, for the
+preset it runs now, with `W` 6000 s and `R` 4500 s:
+
+- the start step: 300 s for a dispatch to be found and its files read, and the
+  start asked again for 1200 s, a pause of 30 s and one last call of 600 s
+- the run: `W` + `R`
+- four looks, each up to an interval late: 300 s, plus the 300 s of a
+  dispatch, plus a finish call (120 s)
+- between them, 120 s for a cancelled lane to stop, 600 s for a passed lane's
+  files, and the finish's bound (1800 s)
+- the last finish step: 300 s for its dispatch and its call (120 s)
+
+So the whole is 18450 s, 308 min, and the gate's `timeout-minutes` is 350: that,
+and 42 min for looks that get no answer (a status call queued behind another
+job's start can wait up to 1830 s) and the upload. The margin covers a few such
+looks, not every give-up the gate allows: a run whose looks keep failing can
+reach the job's timeout before the gate's own error. A preset whose sum does not
+fit 360 min needs a gate that does not hold a job for the whole run. A step's
+own job, `queue-pr-step.yml`, has 40 min: a start's 1830 s and the upload.
+
 ## What the workflow requires
 
 - self-hosted Linux runners registered with the `queue-report` label alone,
   without GitHub's default `self-hosted`, OS and architecture labels, so only a
   job naming `queue-report` lands on them, each providing
   the queue side's publish command and read access to the queue side's results.
-  Each run holds a runner for as long as it lasts, so there are as many runners
-  as runs may go at once (the queue side limits pull request runs to that
-  number); a job beyond them waits in GitHub's queue, outside the queue side's
-  limits, and a gate job that waits for such a job can reach its own timeout
+  A full run's job (`queue-run.yml`) and a `queue-pr-run.yml` job hold a runner
+  for as long as their run lasts; a pull request's step holds one for its call,
+  up to 1830 s for a start queued behind other calls. So there is at least one
+  runner more than the jobs that hold one for a whole run at once, or every
+  step waits until one ends. A job beyond the runners
+  waits in GitHub's queue, outside the queue side's limits; the gate gives up on
+  a step that has waited 40 min for a runner, and on one that has not appeared
+  3 min after its dispatch, saying so
 - a registered runner name and host name that do not identify internal
   infrastructure, since GitHub prints both into every job log
 
-Both workflows require **no secret** and no permission, and contract tests in
+The queue workflows require **no secret** and no permission, and contract tests in
 [workflow_contract.rs](../xtask/src/workflow_contract.rs)
-(`queue_nightly_publisher_holds_no_credential`, `queue_run_holds_no_credential`)
+(`queue_nightly_publisher_holds_no_credential`, `queue_run_holds_no_credential`,
+`queue_pr_run_holds_no_credential`, `queue_pr_step_holds_no_credential`)
 keep it that way.
 
 That test reads the workflow files on `main`. A workflow on another branch of

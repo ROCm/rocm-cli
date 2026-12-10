@@ -30,7 +30,7 @@ const SECOND_KEY: &str = "release-tarball-gfx1100";
 /// The GPU families `FIRST_KEY` and `SECOND_KEY` are planted with; each family
 /// also names the runtime's install folder (see [`planted_install_root`]).
 const FIRST_FAMILY: &str = "gfx942";
-/// The version every planted runtime records: a dated nightly-style version, so
+/// The version a planted runtime records unless a scenario passes its own: a dated nightly-style version, so
 /// the JSON (which carries the version as recorded) and the text (which adds
 /// the build date) can be told apart.
 const PLANTED_VERSION: &str = "7.14.0a20260601";
@@ -67,8 +67,10 @@ const SERVICE_PORT: u16 = 58_921;
 
 /// Write a read-only `tarball` runtime manifest into the isolated registry and
 /// create its `install_root` (a dir with a payload file) so it validates as usable.
-/// Returns the install_root so a scenario can assert the folder's fate.
-fn plant_runtime(world: &E2eWorld, key: &str, family: &str) -> PathBuf {
+/// `version` is the SDK version the manifest records (`PLANTED_VERSION` unless a
+/// scenario is about one version). Returns the install_root so a scenario can
+/// assert the folder's fate.
+fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
     assert!(
         key.chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
@@ -81,7 +83,7 @@ fn plant_runtime(world: &E2eWorld, key: &str, family: &str) -> PathBuf {
 
     let registry = registry_dir(world);
     std::fs::create_dir_all(&registry).expect("failed to create registry dir");
-    let manifest = runtime_manifest_json(key, family, &install_root);
+    let manifest = runtime_manifest_json(key, family, version, &install_root);
     std::fs::write(registry.join(format!("{key}.json")), manifest)
         .expect("failed to write runtime manifest");
     install_root
@@ -126,7 +128,7 @@ fn services_dir(world: &E2eWorld) -> PathBuf {
 
 /// A minimal valid read-only tarball runtime manifest (matches the CLI's on-disk
 /// schema). Written as plain JSON — black-box, not a typed import from the crates.
-fn runtime_manifest_json(key: &str, family: &str, install_root: &Path) -> String {
+fn runtime_manifest_json(key: &str, family: &str, version: &str, install_root: &Path) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "runtime_key": key,
         // The human-facing identifier keeps the `therock-release:<family>` form (the
@@ -136,7 +138,7 @@ fn runtime_manifest_json(key: &str, family: &str, install_root: &Path) -> String
         "format": "tarball",
         "family": family,
         "family_source": "manual",
-        "version": PLANTED_VERSION,
+        "version": version,
         "install_root": install_root,
         "selected_artifact_url": format!("https://example.invalid/{key}.tar.gz"),
         "read_only": true,
@@ -215,7 +217,7 @@ const ADOPTED_VERSION: &str = "7.13.0";
 /// planted rather than adopted because adopting needs a real ROCm SDK
 /// environment to probe.
 fn plant_adopted_runtime(world: &E2eWorld) {
-    let install_root = plant_runtime(world, ADOPTED_KEY, "gfx1100");
+    let install_root = plant_runtime(world, ADOPTED_KEY, "gfx1100", PLANTED_VERSION);
     let manifest_path = registry_dir(world).join(format!("{ADOPTED_KEY}.json"));
     let mut manifest: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(&manifest_path).expect("failed to read planted manifest"),
@@ -450,7 +452,7 @@ fn write_import_manifest(world: &E2eWorld) -> PathBuf {
     let manifest_path = root.path().join("import-manifest.json");
     std::fs::write(
         &manifest_path,
-        runtime_manifest_json(IMPORT_KEY, "gfx1151", &install_root),
+        runtime_manifest_json(IMPORT_KEY, "gfx1151", PLANTED_VERSION, &install_root),
     )
     .expect("failed to write import manifest");
     manifest_path
@@ -460,14 +462,14 @@ fn write_import_manifest(world: &E2eWorld) -> PathBuf {
 
 #[given("two registered runtimes and none active")]
 async fn two_runtimes(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
 }
 
 #[given("two registered runtimes with the second active after the first")]
 async fn two_runtimes_second_active(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
     // Activate first, then second, so `previous_runtime_key` records the first —
     // the state rollback must return to.
     crate::run_rocm_ok(world, &["runtimes", "activate", FIRST_KEY]);
@@ -537,8 +539,8 @@ async fn config_names_unregistered_runtime(world: &mut E2eWorld) {
 #[given("two registered runtimes whose keys differ only in letter case")]
 async fn two_case_twin_runtimes(world: &mut E2eWorld) {
     // Distinct families only so each twin gets its own install root.
-    plant_runtime(world, LOWER_TWIN_KEY, "gfx942");
-    plant_runtime(world, UPPER_TWIN_KEY, "gfx1100");
+    plant_runtime(world, LOWER_TWIN_KEY, "gfx942", PLANTED_VERSION);
+    plant_runtime(world, UPPER_TWIN_KEY, "gfx1100", PLANTED_VERSION);
 
     // The two keys are two registry files only on a case-sensitive filesystem.
     // `@requires-case-sensitive-fs` skips hosts whose temp root folds case, so
@@ -565,8 +567,8 @@ async fn two_case_twin_runtimes(world: &mut E2eWorld) {
 
 #[given("two registered runtimes and a local server recorded on the first")]
 async fn two_runtimes_and_service_on_first(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
     // Planted BEFORE either activation, so the same record covers both halves of
     // the scenario: while the first runtime is the one being activated the
     // server is on it (nothing left behind), and activating the second leaves it
@@ -576,8 +578,8 @@ async fn two_runtimes_and_service_on_first(world: &mut E2eWorld) {
 
 #[given("two registered runtimes and a publicly bound local server recorded on the first")]
 async fn two_runtimes_and_public_service_on_first(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
     // `0.0.0.0` with no endpoint key file planted is the whole setup. Restarting
     // a public bind that has no key is refused before the stop, so the
     // activation's restart fails while the server is left up on the first
@@ -587,8 +589,8 @@ async fn two_runtimes_and_public_service_on_first(world: &mut E2eWorld) {
 
 #[given("two registered runtimes and a local server recording no runtime")]
 async fn two_runtimes_and_service_without_runtime(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
-    plant_runtime(world, SECOND_KEY, SECOND_FAMILY);
+    plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
+    plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
     // `runtime_id: None` is the whole setup — a record that predates runtime
     // pinning and so says nothing about which runtime its server loaded.
     write_service_record_with(
@@ -645,7 +647,7 @@ async fn services_cannot_be_read(world: &mut E2eWorld) {
 
 #[given("a registered read-only runtime")]
 async fn one_readonly_runtime(world: &mut E2eWorld) {
-    let install_root = plant_runtime(world, FIRST_KEY, FIRST_FAMILY);
+    let install_root = plant_runtime(world, FIRST_KEY, FIRST_FAMILY, PLANTED_VERSION);
     // Stash the install_root path so the uninstall scenario can assert it survives.
     world.model_name = Some(install_root.to_string_lossy().into_owned());
 }
@@ -662,7 +664,7 @@ async fn registered_nightly_exact_target_runtime(world: &mut E2eWorld) {
 /// the listing must not make.
 #[given("a registered runtime installed before its source layout and GPU target were recorded")]
 async fn registered_runtime_without_recorded_provenance(world: &mut E2eWorld) {
-    plant_runtime(world, FIRST_KEY, "gfx942");
+    plant_runtime(world, FIRST_KEY, "gfx942", PLANTED_VERSION);
 }
 
 #[given("a registered runtime adopted from an environment ROCm CLI did not install")]
@@ -704,6 +706,217 @@ async fn mark_service_on_other_runtime(world: &mut E2eWorld) {
 
 // ── When ───────────────────────────────────────────────────────────
 
+// ── Slow-copy SDK advisory (issue #1143) ───────────────────────────
+
+/// A planted ROCm SDK 10.2.0 runtime: the version with the slow pageable copies on
+/// WSL2. The key and family are distinct from [`GOOD_SDK_KEY`]'s because the install
+/// root is named after the family.
+const SLOW_SDK_KEY: &str = "release-wheel-multi-arch-10-2-0-aaaaaaaaaaaaaaaa";
+const SLOW_SDK_FAMILY: &str = "gfx1151";
+const SLOW_SDK_VERSION: &str = "10.2.0";
+/// The runtime the advisory sends users to: ROCm SDK 10.1.0.
+const GOOD_SDK_KEY: &str = "release-wheel-multi-arch-10-1-0-bbbbbbbbbbbbbbbb";
+const GOOD_SDK_FAMILY: &str = "gfx942";
+const GOOD_SDK_VERSION: &str = "10.1.0";
+
+/// The phrase that identifies the advisory in `rocm` output. Its full text is
+/// pinned by the unit tests in `apps/rocm/src/runtime_advisory.rs`; the scenarios
+/// here are about when it appears.
+const SLOW_SDK_ADVISORY: &str = "warning: ROCm SDK 10.2.0 on WSL2";
+
+/// Where the simulated host root of this scenario lives.
+fn simulated_host_root(world: &E2eWorld) -> PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root")
+}
+
+/// Hand the simulated host root to the next `rocm` run: `run_rocm_with_scenario_env`
+/// consumes the scenario env, so each run asks for it again.
+fn push_simulated_host_root(world: &mut E2eWorld) {
+    let root = simulated_host_root(world).into_os_string();
+    world.command_env.push(("ROCM_CLI_TEST_HOST_ROOT", root));
+}
+
+#[given("a WSL2 host")]
+async fn wsl2_host(world: &mut E2eWorld) {
+    // `/dev/dxg` alone makes the product read the host as WSL2 (`is_wsl_host`).
+    let host = simulated_host_root(world);
+    std::fs::create_dir_all(host.join("dev")).expect("failed to create planted /dev");
+    std::fs::write(host.join("dev/dxg"), "").expect("failed to plant /dev/dxg");
+}
+
+#[given("a host that is not WSL2")]
+async fn host_that_is_not_wsl2(world: &mut E2eWorld) {
+    // An empty simulated root, so the machine the suite happens to run on (which
+    // may be WSL2) cannot decide the scenario.
+    std::fs::create_dir_all(simulated_host_root(world)).expect("failed to create the host root");
+}
+
+#[given("a registered ROCm SDK 10.2.0 runtime and a registered ROCm SDK 10.1.0 runtime")]
+async fn slow_and_good_sdk_runtimes(world: &mut E2eWorld) {
+    plant_runtime(world, SLOW_SDK_KEY, SLOW_SDK_FAMILY, SLOW_SDK_VERSION);
+    plant_runtime(world, GOOD_SDK_KEY, GOOD_SDK_FAMILY, GOOD_SDK_VERSION);
+}
+
+#[when("the user activates the ROCm SDK 10.2.0 runtime")]
+async fn activate_slow_sdk(world: &mut E2eWorld) {
+    push_simulated_host_root(world);
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["runtimes", "activate", SLOW_SDK_KEY]);
+    record(world, stdout, stderr, rc);
+}
+
+/// The activation the advisory itself names (`rocm runtimes activate <runtime_key>`
+/// for a 10.1.0 runtime that `rocm runtimes list` shows).
+#[when("the user activates the ROCm SDK 10.1.0 runtime")]
+async fn activate_good_sdk(world: &mut E2eWorld) {
+    push_simulated_host_root(world);
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["runtimes", "activate", GOOD_SDK_KEY]);
+    record(world, stdout, stderr, rc);
+}
+
+#[then(
+    "the activation succeeds and warns that model loading can be slow on WSL2 and names ROCm SDK 10.1.0"
+)]
+async fn activation_warns_about_slow_sdk(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    assert!(
+        out.contains(&format!("runtime_key: {SLOW_SDK_KEY}")),
+        "expected {SLOW_SDK_KEY} activated, got:\n{out}"
+    );
+    let warning = out
+        .lines()
+        .find(|line| line.starts_with(SLOW_SDK_ADVISORY))
+        .unwrap_or_else(|| panic!("no slow-SDK warning in:\n{out}"));
+    assert!(
+        warning.contains("rocm install sdk --version 10.1.0")
+            && warning.contains("rocm runtimes activate <runtime_key>"),
+        "the warning names the way out: {warning}"
+    );
+}
+
+/// Following the warning's advice has to leave the 10.1.0 runtime the active one,
+/// not merely silence the warning.
+#[then("the ROCm SDK 10.1.0 runtime is the active runtime")]
+async fn good_sdk_is_active(world: &mut E2eWorld) {
+    assert_eq!(active_runtime_key(world), GOOD_SDK_KEY);
+}
+
+/// The state `runtimes rollback` returns from: 10.1.0 active, 10.2.0 recorded as the
+/// previous runtime. Run without the simulated host root: only the rollback that
+/// follows is about the host.
+#[given("the ROCm SDK 10.1.0 runtime is active after the ROCm SDK 10.2.0 runtime")]
+async fn good_sdk_active_after_slow_sdk(world: &mut E2eWorld) {
+    crate::run_rocm_ok(world, &["runtimes", "activate", SLOW_SDK_KEY]);
+    crate::run_rocm_ok(world, &["runtimes", "activate", GOOD_SDK_KEY]);
+}
+
+#[when("the user rolls back on that host")]
+async fn rollback_on_simulated_host(world: &mut E2eWorld) {
+    push_simulated_host_root(world);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["runtimes", "rollback"]);
+    record(world, stdout, stderr, rc);
+}
+
+#[then(
+    "the rollback succeeds and warns that model loading can be slow on WSL2 and names ROCm SDK 10.1.0"
+)]
+async fn rollback_warns_about_slow_sdk(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    assert!(
+        out.contains("runtime rolled back")
+            && out.contains(&format!("runtime_key: {SLOW_SDK_KEY}")),
+        "expected a rollback to {SLOW_SDK_KEY}, got:\n{out}"
+    );
+    let warning = out
+        .lines()
+        .find(|line| line.starts_with(SLOW_SDK_ADVISORY))
+        .unwrap_or_else(|| panic!("no slow-SDK warning in:\n{out}"));
+    assert!(
+        warning.contains("rocm install sdk --version 10.1.0")
+            && warning.contains("rocm runtimes activate <runtime_key>"),
+        "the warning names the way out: {warning}"
+    );
+}
+
+#[then("the ROCm SDK 10.2.0 runtime is the active runtime")]
+async fn slow_sdk_is_active(world: &mut E2eWorld) {
+    assert_eq!(active_runtime_key(world), SLOW_SDK_KEY);
+}
+
+#[given("the ROCm SDK 10.2.0 runtime is active")]
+async fn slow_sdk_is_made_active(world: &mut E2eWorld) {
+    crate::run_rocm_ok(world, &["runtimes", "activate", SLOW_SDK_KEY]);
+}
+
+/// `serving_steps.rs`'s "the user serves a model with Lemonade", on the simulated
+/// host: the same command, with the host root the advisory reads WSL2 from.
+#[when("the user serves a model with Lemonade on that host")]
+async fn serve_with_lemonade_on_simulated_host(world: &mut E2eWorld) {
+    push_simulated_host_root(world);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            "Qwen3-0.6B-GGUF",
+            "--engine",
+            "lemonade",
+            "--managed",
+        ],
+    );
+    record(world, stdout, stderr, rc);
+}
+
+#[then(
+    "the serve plan names the ROCm SDK 10.2.0 runtime and stderr warns that model loading can be slow on WSL2"
+)]
+async fn serve_warns_about_slow_sdk(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    // The scripted engine death is the way the serve ends; a serve that stopped
+    // earlier (no hooks build, a pre-flight) never reached the warning either.
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "the scripted engine death must fail the serve:\n{}",
+        combined(world)
+    );
+    assert!(
+        stdout.contains(&format!("runtime_id: {SLOW_SDK_KEY}")),
+        "the serve must have resolved the 10.2.0 runtime, got:\n{}",
+        combined(world)
+    );
+    let warning = stderr
+        .lines()
+        .find(|line| line.starts_with(SLOW_SDK_ADVISORY))
+        .unwrap_or_else(|| panic!("no slow-SDK warning on stderr:\n{}", combined(world)));
+    assert!(
+        warning.contains("rocm install sdk --version 10.1.0")
+            && warning.contains("rocm runtimes activate <runtime_key>"),
+        "the warning names the way out: {warning}"
+    );
+    assert!(
+        !stdout.contains(SLOW_SDK_ADVISORY),
+        "the warning belongs on stderr, not in the plan:\n{stdout}"
+    );
+}
+
+#[then("the activation succeeds without that warning")]
+async fn activation_has_no_slow_sdk_warning(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    assert!(out.contains("runtime activated"), "{out}");
+    assert!(
+        !combined(world).contains(SLOW_SDK_ADVISORY),
+        "unexpected slow-SDK warning:\n{}",
+        combined(world)
+    );
+}
+
 #[when("the user activates the first runtime")]
 async fn activate_first(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "activate", FIRST_KEY]);
@@ -727,6 +940,20 @@ async fn activate_second_again(world: &mut E2eWorld) {
 #[when("the user tries to activate the second runtime")]
 async fn try_activate_second(world: &mut E2eWorld) {
     activate_second(world).await;
+}
+
+/// A runtime name that is not registered, with a window-title sequence and an
+/// erase-line sequence inside it. The report quotes it, so it is printed with
+/// the sequences removed: [`ESCAPED_RUNTIME_NAME_SHOWN`].
+const ESCAPED_RUNTIME_NAME: &str = "release-tarball\u{1b}]0;rocm\u{7}-gfx9\u{1b}[2K42-copy";
+/// [`ESCAPED_RUNTIME_NAME`] with its sequences, and only them, removed.
+const ESCAPED_RUNTIME_NAME_SHOWN: &str = "release-tarball-gfx942-copy";
+
+#[when("the user tries to activate a runtime whose name carries terminal escape sequences")]
+async fn activate_escaped_name(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &["runtimes", "activate", ESCAPED_RUNTIME_NAME]);
+    record(world, stdout, stderr, rc);
 }
 
 #[when("the user tries to activate the first runtime restarting services without confirming")]
@@ -897,6 +1124,37 @@ async fn import_replace(world: &mut E2eWorld) {
 }
 
 // ── Then ───────────────────────────────────────────────────────────
+
+#[then("the activation fails naming that runtime without its escape sequences")]
+async fn activation_fails_naming_escaped_runtime(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "activating an unknown runtime must fail:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "installed runtime not found: {ESCAPED_RUNTIME_NAME_SHOWN}"
+        )),
+        "the report must name the runtime, its sequences removed:\n{stderr:?}"
+    );
+}
+
+#[then("the error report carries no terminal control character")]
+async fn error_report_has_no_control(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    let controls = stderr
+        .chars()
+        .filter(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+        .collect::<Vec<_>>();
+    assert!(
+        controls.is_empty(),
+        "control characters {controls:?} in:\n{stderr:?}"
+    );
+    // The title the sequence carried goes with it rather than being printed.
+    assert!(!stderr.contains("0;rocm"), "{stderr:?}");
+}
 
 #[then("that runtime becomes active having changed from nothing")]
 async fn active_changed_from_nothing(world: &mut E2eWorld) {

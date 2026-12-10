@@ -27,6 +27,8 @@
 
 use super::summaries::managed_service_running_state;
 use crate::automations::{render_automations_text, render_daemon_text};
+use crate::engine_runtime_select::rocm_child_app_path_env;
+use crate::examine_report_text::host_gpu_support_level;
 use crate::freeform_planner::{format_structured_tool_call, plan_freeform_request_with_context};
 use crate::managed_service_status::{load_managed_services, managed_service_is_live};
 use crate::rocm_argv::{chat_cli_arg_value, chat_cli_has_flag};
@@ -36,7 +38,7 @@ use crate::services_text::{
     render_services_text,
 };
 use crate::tool_policy::{
-    ChatRocmCommandAction, chat_install_prefix_is_system, chat_rocm_command_action,
+    ChatRocmCommandAction, chat_install_prefix_protection, chat_rocm_command_action,
     chat_tool_call_is_read_only, json_string, rocm_chat_tool_requested_args,
     validate_chat_tool_call,
 };
@@ -186,13 +188,9 @@ pub(crate) fn run_internal_mcp_call(
                 serde_json::json!(gpu),
             ))
         }
-        "engines" => {
-            let engines = builtin_codex_bridge_engine_inventory();
-            Ok(internal_mcp_tool_success(
-                format!("Found {} engine entries.", engines.len()),
-                serde_json::json!({ "engines": engines }),
-            ))
-        }
+        "engines" => Ok(internal_mcp_engines_tool_result(host_gpu_support_level(
+            Some(paths),
+        ))),
         "services" => {
             let services = load_managed_services(paths)?;
             Ok(internal_mcp_tool_success(
@@ -253,7 +251,8 @@ pub(crate) fn run_internal_mcp_call(
             // same `StructuredRequestPlan`, so a provider-assisted plan (not
             // guaranteed deterministic across calls) cannot describe one
             // command in `text` and a different one in `action`.
-            let (text, action) = plan_freeform_request_with_context(&request, paths, &config);
+            let (text, action, planned_args) =
+                plan_freeform_request_with_context(&request, paths, &config);
             let action = action.map(|action| {
                 serde_json::json!({
                     "args": action.args,
@@ -268,6 +267,10 @@ pub(crate) fn run_internal_mcp_call(
                     "request": request,
                     "text": text,
                     "action": action,
+                    // Every action's argv, as its `tool_call:` line in `text`
+                    // prints it, so a caller can hold a model's request to the
+                    // model-only rules (`tool_policy::validate_model_chosen_plan`).
+                    "planned_args": planned_args,
                 }),
             ))
         }
@@ -388,6 +391,24 @@ pub(crate) fn run_internal_mcp_call(
     }
 }
 
+/// The `engines` MCP tool result for a host at `gpu_support_level`.
+///
+/// Split from the match arm above only so the GPU-aware branch is reachable
+/// from a test: the arm's own argument is a live host probe, and no CI runner
+/// has a GPU that is detected *and* confirmed to have no ROCm build, so the
+/// Vulkan-only wording a bridge client would render could not otherwise be
+/// asserted on. Nothing else moved — the summary text, the `engines` key and
+/// the entries themselves are what the arm built inline.
+fn internal_mcp_engines_tool_result(
+    gpu_support_level: rocm_core::GpuSupportLevel,
+) -> serde_json::Value {
+    let engines = builtin_codex_bridge_engine_inventory(gpu_support_level);
+    internal_mcp_tool_success(
+        format!("Found {} engine entries.", engines.len()),
+        serde_json::json!({ "engines": engines }),
+    )
+}
+
 /// The validated tool call `run_internal_mcp_call` executes for `arguments`.
 ///
 /// `arguments` is used exactly as given: it is the object the dash approval
@@ -504,7 +525,12 @@ fn run_rocm_capture_for_paths(
     args: &[&str],
     timeout: Duration,
 ) -> Result<CommandCapture> {
-    rocm_core::run_rocm_capture_with_env(args, &paths.env_vars(), timeout)
+    let vars = rocm_child_app_path_env(paths);
+    let env = vars
+        .iter()
+        .map(|(key, value)| (*key, Path::new(value)))
+        .collect::<Vec<_>>();
+    rocm_core::run_rocm_capture_with_env(args, &env, timeout)
 }
 
 fn run_rocm_command_for_paths(
@@ -530,7 +556,7 @@ fn run_rocm_command_for_paths(
     }
 }
 
-fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<String> {
+pub(crate) fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<String> {
     let config = RocmCliConfig::load(paths).unwrap_or_default();
     match args {
         [] => bail!("rocm command requires at least one argument"),
@@ -553,13 +579,21 @@ fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<St
         // whole context, so the one tool call a small model reaches for when
         // asked what it can run ended the turn with a provider error. The
         // verbose dump is still reachable, but only when it was asked for.
+        //
+        // Both measure the host the same way `Command::Model` in `main.rs`
+        // does. An assistant asked what this machine can run must get the
+        // answer a person typing `rocm model` gets, and the recommendation
+        // list is narrowed to the host's memory — so passing no host facts
+        // here would hand the assistant the unnarrowed list while the terminal
+        // showed the narrowed one.
         [command]
             if command.eq_ignore_ascii_case("model") || command.eq_ignore_ascii_case("models") =>
         {
+            let facts = crate::model_fit::host_model_listing_facts();
             Ok(render_model_registry_text_with_context_and_host(
                 Some(paths),
-                None,
-                None,
+                facts.gpu,
+                facts.host_ram_gib,
             ))
         }
         [command, flag]
@@ -567,10 +601,11 @@ fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<St
                 || command.eq_ignore_ascii_case("models"))
                 && flag.eq_ignore_ascii_case("--verbose") =>
         {
+            let facts = crate::model_fit::host_model_listing_facts();
             Ok(render_model_registry_verbose_text_with_context_and_host(
                 Some(paths),
-                None,
-                None,
+                facts.gpu,
+                facts.host_ram_gib,
             ))
         }
         [command] if command.eq_ignore_ascii_case("daemon") => {
@@ -666,7 +701,7 @@ fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<St
             if command.eq_ignore_ascii_case("uninstall")
                 && rest.iter().any(|arg| arg.eq_ignore_ascii_case("--dry-run")) =>
         {
-            render_uninstall_dry_run(paths)
+            render_uninstall_dry_run(paths, rest)
         }
         [command] if command.eq_ignore_ascii_case("setup") => {
             render_setup_status_text(paths, &config)
@@ -749,9 +784,9 @@ fn internal_mcp_install_sdk_args(
     ];
     if let Some(prefix) = json_string(arguments, "prefix") {
         let prefix_path = Path::new(&prefix);
-        if chat_install_prefix_is_system(prefix_path) {
+        if let Some(why) = chat_install_prefix_protection(prefix_path) {
             bail!(
-                "install_sdk prefix `{}` is a system folder; choose a user folder instead",
+                "install_sdk prefix `{}` is {why}; choose a user folder instead",
                 prefix_path.display()
             );
         }
@@ -1361,6 +1396,73 @@ mod tests {
         assert!(text.lines().any(|line| line == version_line), "{text}");
     }
 
+    /// The bridge's `engines` tool carries the same claim `rocm engines` and
+    /// `rocm examine` carry, so it gets the same pair of tests. These assert on
+    /// the serialized payload because `structuredContent.engines[].summary` is
+    /// the exact string an MCP client renders to the operator.
+    #[test]
+    fn engines_mcp_tool_names_vulkan_for_a_gpu_with_no_rocm_support() {
+        let result = internal_mcp_engines_tool_result(rocm_core::GpuSupportLevel::VulkanOnly);
+
+        let summary = engines_tool_lemonade_summary(&result);
+        assert!(
+            summary.contains("no ROCm/HIP support") && summary.contains("Vulkan llama.cpp backend"),
+            "the MCP client must be handed the real backend: {summary}"
+        );
+        assert!(
+            !summary.contains("with ROCm llama.cpp backend"),
+            "the stale ROCm claim must not reach an MCP client: {summary}"
+        );
+        assert!(mcp_tool_result_text(&result).contains("engine entries"));
+    }
+
+    #[test]
+    fn engines_mcp_tool_keeps_rocm_note_for_a_rocm_capable_gpu() {
+        let result = internal_mcp_engines_tool_result(rocm_core::GpuSupportLevel::RocmHip);
+
+        assert_eq!(
+            engines_tool_lemonade_summary(&result),
+            "default embedded Lemonade server with ROCm llama.cpp backend"
+        );
+    }
+
+    /// Pins the wiring the two tests above cannot see: that the tool reaches
+    /// the host-aware inventory through the live probe rather than a level
+    /// nailed to a constant. A hard-coded level that disagrees with this host
+    /// fails here.
+    #[test]
+    fn engines_mcp_tool_answers_for_the_host_it_runs_on() {
+        let (_root, paths) = test_paths("mcp-engines-host-probe");
+
+        let result = run_internal_mcp_call(&paths, "engines", serde_json::json!({}), false)
+            .expect("the engines mcp tool is read-only and should run");
+
+        assert_eq!(
+            result.get("isError").and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            result.get("structuredContent"),
+            internal_mcp_engines_tool_result(host_gpu_support_level(Some(&paths)))
+                .get("structuredContent"),
+            "the `engines` tool must report this host's support level"
+        );
+    }
+
+    /// The lemonade `summary` as an MCP client reads it out of the tool result.
+    fn engines_tool_lemonade_summary(result: &serde_json::Value) -> String {
+        result
+            .pointer("/structuredContent/engines")
+            .and_then(serde_json::Value::as_array)
+            .expect("the engines tool must return an `engines` array")
+            .iter()
+            .find(|engine| engine.get("id").and_then(serde_json::Value::as_str) == Some("lemonade"))
+            .and_then(|engine| engine.get("summary"))
+            .and_then(serde_json::Value::as_str)
+            .expect("the engines tool must carry a lemonade summary")
+            .to_owned()
+    }
+
     /// What the chat `model` tool hands back has to be what `rocm model`
     /// prints, not the `--verbose` diagnostics. The verbose dump is every
     /// recipe with its aliases, engine recipes, flags and policy notes; on a
@@ -1369,8 +1471,13 @@ mod tests {
     /// context. Asking a small model "which LLMs can this machine support"
     /// makes it call exactly this, so the one question the tool exists for
     /// used to end in a provider context-overflow error.
+    ///
+    /// Scope, stated plainly because the first assertion below reads stronger
+    /// than it is: this pins *which renderer* the tool uses, not that the
+    /// listing was narrowed to the host. The narrowing is `model-catalog-09`'s,
+    /// on a lane that can plant a capacity.
     #[test]
-    fn chat_model_tool_returns_the_curated_list_rocm_model_prints() {
+    fn chat_model_tool_returns_the_curated_listing_not_the_verbose_dump() {
         let (_root, paths) = test_paths("mcp-model-curated");
 
         let result = run_internal_mcp_call(
@@ -1382,13 +1489,27 @@ mod tests {
         .expect("read-only rocm_command model should run");
         let text = mcp_tool_result_text(&result);
 
-        // The same recipes, from the same renderer `rocm model` calls.
-        let curated = render_model_registry_text_with_context_and_host(Some(&paths), None, None);
+        // A consistency check, and only that: the expected value is built from
+        // the same renderer, on the same host facts, that production just used,
+        // so the two agree whenever the tool calls that renderer at all. It
+        // cannot detect a MISSING narrowing -- on a host the test process reads
+        // no GPU for, both sides are the unnarrowed listing and this still
+        // passes. `model-catalog-09` is the guard for the narrowing itself, on
+        // a lane that can plant a capacity.
+        let facts = crate::model_fit::host_model_listing_facts();
+        let curated = render_model_registry_text_with_context_and_host(
+            Some(&paths),
+            facts.gpu,
+            facts.host_ram_gib,
+        );
         assert!(
             text.contains(curated.trim()),
             "the tool must return what `rocm model` prints:\n{text}"
         );
-        // And not the per-recipe diagnostics, which are what made it huge.
+        // This is the assertion that discriminates, and the one this test is
+        // named for: the per-recipe diagnostics are what made the dump huge, so
+        // a tool that fell back to `--verbose` fails here regardless of what
+        // the host measured.
         assert!(
             !text.contains("aliases=["),
             "the verbose dump must not be the default:\n{text}"
@@ -1558,6 +1679,38 @@ mod tests {
             !crate::driver_install::driver_install_state_path(&paths).exists(),
             "a refused call must not create driver install state"
         );
+    }
+
+    /// The seam #1041 broke: the chat `model` tool's own output has to be
+    /// something `deterministic_chat_tool_summary` recognises, or the "ROCm CLI
+    /// summary" block silently stops appearing for model questions. Asserted
+    /// through this dispatch rather than against a renderer, so re-pointing
+    /// these arms at a different renderer fails here instead of in review.
+    #[test]
+    fn the_chat_model_tool_output_still_produces_the_deterministic_summary() {
+        let (_root, paths) = test_paths("chat-model-tool-summary");
+        for args in [
+            vec!["model".to_owned()],
+            vec!["models".to_owned()],
+            vec!["model".to_owned(), "--verbose".to_owned()],
+        ] {
+            let text = run_rocm_read_only_in_process(&paths, &args)
+                .unwrap_or_else(|error| panic!("`rocm {args:?}` must run in process: {error}"));
+            let summary = super::super::summaries::deterministic_chat_tool_summary(&paths, &text)
+                .unwrap_or_else(|| panic!("`rocm {args:?}` output must summarize, got:\n{text}"));
+            assert!(
+                summary.contains("Recommended local assistant: qwen"),
+                "`rocm {args:?}`: {summary}"
+            );
+            assert!(
+                summary.contains("Tiny smoke test: qwen-smoke"),
+                "`rocm {args:?}`: {summary}"
+            );
+            assert!(
+                summary.contains("8 GiB-class option: llama"),
+                "`rocm {args:?}`: {summary}"
+            );
+        }
     }
 
     #[test]

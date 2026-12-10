@@ -185,9 +185,8 @@ fn default_permissions_mode() -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SetupConfig {
     /// Described in: `rocm setup status`/`reset` output, their `--help` doc
-    /// comments, README.md's Setup section, docs/testing.md,
-    /// docs/manual-testing.md, and the module doc comment in
-    /// `crates/rocm-dash-tui/src/ui/onboarding.rs`. Nothing reads this to
+    /// comments, README.md's Setup section, docs/manual-testing.md, and the
+    /// module doc comment in `crates/rocm-dash-tui/src/ui/onboarding.rs`. Nothing reads this to
     /// auto-open onboarding — grep this field, not a phrase, before touching
     /// any of those surfaces.
     #[serde(default)]
@@ -251,9 +250,8 @@ pub struct RocmCliConfig {
     #[serde(default)]
     pub planner_provider: Option<String>,
     /// Described in: `rocm setup status`/`reset` output, their `--help` doc
-    /// comments, README.md's Setup section, docs/testing.md,
-    /// docs/manual-testing.md, and the module doc comment in
-    /// `crates/rocm-dash-tui/src/ui/onboarding.rs`. Nothing reads this to
+    /// comments, README.md's Setup section, docs/manual-testing.md, and the
+    /// module doc comment in `crates/rocm-dash-tui/src/ui/onboarding.rs`. Nothing reads this to
     /// auto-open onboarding — grep this field, not a phrase, before touching
     /// any of those surfaces.
     #[serde(default)]
@@ -853,6 +851,9 @@ impl RocmCliConfig {
     ///   "no settings".
     fn write_file(&self, paths: &AppPaths) -> Result<()> {
         let path = paths.config_path();
+        // Saving the config is often what first brings the config folder into
+        // being, so it is created as ROCm CLI's own (marked) when this is.
+        crate::runtime::create_marked_root(&paths.config_dir)?;
         let bytes =
             serde_json::to_vec_pretty(self).context("failed to serialize rocm-cli config")?;
         serde_json::from_slice::<Self>(&bytes).with_context(|| {
@@ -1690,6 +1691,35 @@ last_installed_runtime_id = "therock-release"
         assert_eq!(migrated, None);
         assert!(!paths.config_path().is_file());
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// Saving the config often creates the config folder; when it does, the
+    /// folder is marked as ROCm CLI's own, so `rocm uninstall` can later remove
+    /// it outside the home folder. A config folder that already existed is not
+    /// marked.
+    #[test]
+    fn the_config_folder_a_save_creates_is_marked_and_an_existing_one_is_not() -> Result<()> {
+        let (root, fresh) = temp_app_paths("config-save-marks-root");
+        RocmCliConfig::default().save(&fresh)?;
+        let fresh_marked = fresh
+            .config_dir
+            .join(crate::runtime::ROCM_CLI_ROOT_MARKER)
+            .is_file();
+        let (other_root, existing) = temp_app_paths("config-save-keeps-existing-root");
+        fs::create_dir_all(&existing.config_dir)?;
+        RocmCliConfig::default().save(&existing)?;
+        let existing_marked = existing
+            .config_dir
+            .join(crate::runtime::ROCM_CLI_ROOT_MARKER)
+            .exists();
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&other_root);
+        assert!(
+            fresh_marked,
+            "the config folder a save created is not marked"
+        );
+        assert!(!existing_marked, "an existing config folder was marked");
         Ok(())
     }
 

@@ -25,6 +25,15 @@
 //!   CI uploads, because the tail cannot show the engine's STARTUP banner (which
 //!   backend and device it chose), and the temp directory holding the original is
 //!   deleted with the scenario.
+//!
+//! The file also holds the loopback-port probing the harness uses when a fixed
+//! port is not usable: [`port_is_bindable`] (does a bind succeed),
+//! [`wait_for_port_usable`] (poll until it does, or report who holds it),
+//! [`kill_listeners_on_port_async`] (the bounded kill that wait retries with) and
+//! [`port_holders`] / [`port_holders_async`] / [`probe_text`] (the holder listing
+//! a failure quotes). The serve steps call all but the listing; `http_server.rs`
+//! calls only [`port_holders_async`], from the bind-failure path of its in-process
+//! test servers, which is not a serve step.
 
 use std::path::Path;
 use std::time::Duration;
@@ -78,6 +87,41 @@ pub fn reported_engine(serve_stdout: &str) -> Option<&str> {
         .find_map(|line| line.trim().strip_prefix("engine:"))
         .map(str::trim)
         .filter(|engine| !engine.is_empty())
+}
+
+/// What `rocm serve` appends to the base URL on the summary table's `endpoint`
+/// row (`chat_endpoint` in `apps/rocm/src/serve_cmd.rs`'s `serve`).
+const CHAT_COMPLETIONS_SUFFIX: &str = "/chat/completions";
+
+/// The OpenAI-compatible base URL a serve printed for itself, if any.
+///
+/// `rocm serve` without `--port` takes the first bindable port from 11435
+/// upward, so a port something else holds moves the service (#1130); what it
+/// printed is the only account of where it went. Two renderings carry it, and
+/// both are read:
+///
+/// - the `endpoint: <base>/v1` row of a piped or `--verbose` launch
+///   (`print_managed_launch_plain` in `apps/rocm/src/service_launch/start.rs`);
+/// - the `endpoint  <base>/v1/chat/completions` row, with no colon, of the
+///   summary table an interactive launch leaves on a terminal
+///   (`render_summary` in `apps/rocm/src/serve_summary.rs`).
+///
+/// The last matching row wins, so a retried serve that reprints its banner is
+/// read at its final port, and `anthropic endpoint` rows are not matched.
+#[must_use]
+pub fn reported_endpoint(serve_output: &str) -> Option<&str> {
+    serve_output
+        .lines()
+        .filter_map(endpoint_row_base_url)
+        .next_back()
+}
+
+/// The `/v1` base URL on one `endpoint` row, in either rendering.
+fn endpoint_row_base_url(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix("endpoint")?;
+    let url = rest.strip_prefix(':').unwrap_or(rest).trim();
+    let base = url.strip_suffix(CHAT_COMPLETIONS_SUFFIX).unwrap_or(url);
+    (base.starts_with("http://") && base.ends_with("/v1")).then_some(base)
 }
 
 /// The engine named on a `rocm serve` command line.
@@ -142,9 +186,11 @@ pub fn service_log_tail(serve_stdout: &str) -> String {
 }
 
 /// A filename-safe form of a scenario name: lowercase, non-alphanumerics folded
-/// to single dashes. Only ever used to LABEL a file whose uniqueness comes from
-/// the service id already in its name, so collisions here cost nothing.
-fn slugify(name: &str) -> String {
+/// to single dashes. Different names can fold to the same slug. Where the
+/// filename also carries the service id (the serve archive) that id keeps the
+/// files apart; where the slug is the whole name (the Lemonade runtime
+/// evidence), a repeated or colliding scenario name overwrites the earlier file.
+pub(crate) fn slugify(name: &str) -> String {
     let mut slug = String::with_capacity(name.len());
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -360,13 +406,465 @@ pub fn serve_attempt_report(attempt: &ServeAttempt<'_>) -> String {
     report
 }
 
+/// Whether a loopback bind on `port` succeeds right now.
+///
+/// A refused `connect()` only proves nothing is *listening*; a socket that is
+/// bound but not listening refuses connections yet still fails every later
+/// `bind`, which is what a harness step that claims the port needs. Binding is
+/// the check that matches that use. The probe listener is dropped before
+/// returning.
+pub fn port_is_bindable(port: u16) -> std::io::Result<()> {
+    std::net::TcpListener::bind(("127.0.0.1", port)).map(drop)
+}
+
+/// How long each holder probe (`ss`, `fuser`) runs before it is killed.
+///
+/// Both answer in milliseconds on a healthy host; `fuser` walks every process's
+/// `/proc/<pid>/fd` and can stall on a descriptor that points at a hung mount,
+/// so the listing cannot be left unbounded: it is built on the branch that
+/// reports a timeout.
+#[cfg(target_os = "linux")]
+const HOLDER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a finished or killed holder probe gets for its output pipes to close
+/// ([`crate::capability::output_within`]'s `grace`).
+#[cfg(target_os = "linux")]
+const HOLDER_PROBE_DRAIN_GRACE: Duration = Duration::from_secs(1);
+
+/// Text naming whatever holds loopback TCP `port`, for a failure message.
+///
+/// Runs `ss` (every socket state, so a bound-but-not-listening or lingering
+/// socket shows too) and `fuser -v`, and reports each tool's output or why it
+/// could not run. Best-effort and Linux-only; elsewhere it says so. Each tool
+/// is killed after `HOLDER_PROBE_TIMEOUT` (5 s), so this returns within a few
+/// seconds, but it still blocks its thread for that long: async callers use
+/// [`port_holders_async`].
+pub fn port_holders(port: u16) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let ss = probe_text(
+            "ss",
+            &["-tanp", &format!("sport = :{port}")],
+            HOLDER_PROBE_TIMEOUT,
+            HOLDER_PROBE_DRAIN_GRACE,
+        );
+        let fuser = probe_text(
+            "fuser",
+            &["-v", &format!("{port}/tcp")],
+            HOLDER_PROBE_TIMEOUT,
+            HOLDER_PROBE_DRAIN_GRACE,
+        );
+        format!("ss -tanp 'sport = :{port}':\n{ss}\nfuser -v {port}/tcp:\n{fuser}")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!("no holder listing for port {port} on this platform")
+    }
+}
+
+/// [`port_holders`] off the async worker.
+///
+/// The probes block their thread while they wait, so they run under
+/// `spawn_blocking`. The deadline inside
+/// [`probe_text`] is what ends a stalled probe; `spawn_blocking` alone would only
+/// drop the join handle and leave it running.
+pub async fn port_holders_async(port: u16) -> String {
+    match tokio::task::spawn_blocking(move || port_holders(port)).await {
+        Ok(text) => text,
+        Err(error) => format!("(the holder listing for port {port} did not complete: {error})"),
+    }
+}
+
+/// Run `program args` for at most `timeout` and describe how it went.
+///
+/// The text is its output (stdout then stderr, because `fuser -v` prints its
+/// table on stderr and `ss` on stdout), or why there is none. A program still
+/// running at the deadline is killed and reaped by
+/// [`crate::capability::output_within`].
+pub fn probe_text(program: &str, args: &[&str], timeout: Duration, grace: Duration) -> String {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    describe_probe(
+        program,
+        crate::capability::output_within(command, timeout, grace),
+        timeout,
+    )
+}
+
+fn describe_probe(
+    program: &str,
+    result: std::io::Result<crate::capability::Finished>,
+    timeout: Duration,
+) -> String {
+    use crate::capability::Finished;
+    match result {
+        Err(e) => format!("(could not run {program}: {e})"),
+        Ok(Finished::WaitFailed(e)) => format!("({program} could not be waited on: {e})"),
+        Ok(Finished::TimedOut { stderr }) => {
+            let stderr = String::from_utf8_lossy(&stderr);
+            let stderr = stderr.trim_end();
+            if stderr.is_empty() {
+                format!("({program} did not exit within {timeout:?} and was killed)")
+            } else {
+                format!("({program} did not exit within {timeout:?} and was killed)\n{stderr}")
+            }
+        }
+        Ok(Finished::Exited { output, .. }) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            let text = text.trim_end();
+            if text.is_empty() {
+                format!("(no output, {})", output.status)
+            } else {
+                text.to_string()
+            }
+        }
+    }
+}
+
+/// How long the listener-kill command runs before it is killed.
+///
+/// `fuser -k` walks every process's `/proc/<pid>/fd` like the listing probes
+/// (see `HOLDER_PROBE_TIMEOUT`), and PowerShell's `Get-NetTCPConnection` is
+/// slow to start on a loaded Windows runner, so the bound is generous; it is
+/// only there so a stall cannot outlast the port wait that retries the kill.
+const KILL_LISTENERS_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a finished or killed kill command gets for its output pipes to close
+/// ([`crate::capability::output_within`]'s `grace`).
+const KILL_LISTENERS_DRAIN_GRACE: Duration = Duration::from_secs(1);
+
+/// The program and arguments that kill whatever listens on TCP `port`.
+fn kill_listeners_command(port: u16) -> (&'static str, Vec<String>) {
+    #[cfg(not(windows))]
+    {
+        // `fuser -k <port>/tcp` kills listeners; fall back to lsof→kill if absent.
+        (
+            "bash",
+            vec![
+                "-c".to_owned(),
+                format!(
+                    "fuser -k {port}/tcp 2>/dev/null || \
+                     (for p in $(lsof -t -iTCP:{port} -sTCP:LISTEN 2>/dev/null); do kill -9 \"$p\"; done)"
+                ),
+            ],
+        )
+    }
+    #[cfg(windows)]
+    {
+        (
+            "powershell",
+            vec![
+                "-NoProfile".to_owned(),
+                "-Command".to_owned(),
+                format!(
+                    "Get-NetTCPConnection -LocalPort {port} -State Listen -EA SilentlyContinue | \
+                     ForEach-Object {{ Stop-Process -Id $_.OwningProcess -Force -EA SilentlyContinue }}"
+                ),
+            ],
+        )
+    }
+}
+
+/// Run `program args` for at most `timeout` and say what went wrong, if anything.
+///
+/// `None` when the program ran to its end, whatever its exit status: the kill is
+/// best-effort, and the port wait that calls it is what decides whether the port
+/// came free. `Some` when it could not be started, could not be waited on, or was
+/// still running at the deadline and was killed
+/// ([`crate::capability::output_within`]). That kills the direct child only, so
+/// a grandchild stuck on a hung mount (the `fuser` under `bash`) can outlive it;
+/// the wait does not depend on it finishing.
+///
+/// Blocks its thread for up to `timeout`; async callers use
+/// [`kill_bounded_async`].
+pub fn kill_bounded(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    grace: Duration,
+) -> Option<String> {
+    use crate::capability::Finished;
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    match crate::capability::output_within(command, timeout, grace) {
+        Err(e) => Some(format!("(could not run {program}: {e})")),
+        Ok(Finished::WaitFailed(e)) => Some(format!("({program} could not be waited on: {e})")),
+        Ok(Finished::TimedOut { .. }) => Some(format!(
+            "({program} did not exit within {timeout:?} and was killed)"
+        )),
+        Ok(Finished::Exited { .. }) => None,
+    }
+}
+
+/// [`kill_bounded`] off the async worker.
+///
+/// The command blocks its thread while it waits, so it runs under
+/// `spawn_blocking`; the deadline inside [`kill_bounded`] is what ends a stalled
+/// one, since `spawn_blocking` alone would only drop the join handle.
+pub async fn kill_bounded_async(
+    program: &'static str,
+    args: Vec<String>,
+    timeout: Duration,
+    grace: Duration,
+) -> Option<String> {
+    match tokio::task::spawn_blocking(move || kill_bounded(program, &args, timeout, grace)).await {
+        Ok(note) => note,
+        Err(error) => Some(format!("({program} did not complete: {error})")),
+    }
+}
+
+/// Kill whatever process is listening on `port`, off the async worker.
+///
+/// Best-effort and platform-specific: the caller only needs the port eventually
+/// free, verified by polling, so a failure comes back as a note to print, never
+/// as an error. Bounded by `KILL_LISTENERS_TIMEOUT`.
+pub async fn kill_listeners_on_port_async(port: u16) -> Option<String> {
+    let (program, args) = kill_listeners_command(port);
+    kill_bounded_async(
+        program,
+        args,
+        KILL_LISTENERS_TIMEOUT,
+        KILL_LISTENERS_DRAIN_GRACE,
+    )
+    .await
+}
+
+/// Wait until loopback `port` both refuses connects and can be bound, or
+/// `budget` runs out.
+///
+/// `probe` answers one poll: `(connect_was_refused, bind_result)`. `retry` runs
+/// between polls and is awaited: the harness uses it to kill listeners again,
+/// which blocks a thread for up to `KILL_LISTENERS_TIMEOUT` and so must not run
+/// on the async worker. Returns `None` once the port is usable, or a note
+/// naming what was still wrong and who holds the port ([`port_holders`]) when
+/// the budget ran out. Never fails: a serve that follows reports the note in its
+/// own failure evidence.
+pub async fn wait_for_port_usable<P, Fut, R, RFut>(
+    port: u16,
+    budget: Duration,
+    poll: Duration,
+    mut probe: P,
+    mut retry: R,
+) -> Option<String>
+where
+    P: FnMut() -> Fut,
+    Fut: std::future::Future<Output = (bool, std::io::Result<()>)>,
+    R: FnMut() -> RFut,
+    RFut: std::future::Future<Output = ()>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let (refused, bindable) = probe().await;
+        if refused && bindable.is_ok() {
+            return None;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Some(format!(
+                "port {port} still unavailable after {budget:?} (connect refused: {refused}, bind: {bindable:?})\n{}",
+                port_holders_async(port).await
+            ));
+        }
+        retry().await;
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// How long the router's `/health` gets to answer while a chat failure is being
+/// reported. It is asked after the chat itself gave up, so a router that hangs
+/// must not hang the report as well.
+const HEALTH_PROBE_BUDGET: Duration = Duration::from_secs(5);
+
+/// How much of the `/health` reply to quote.
+const MAX_HEALTH_BYTES: usize = 2048;
+
+/// The log of the managed service whose record names `endpoint`, if there is
+/// exactly one.
+///
+/// A record is `<services_dir>/<service_id>.json` and the service's log is
+/// `<services_dir>/<service_id>.log`, the `log_path:` that `rocm serve --managed`
+/// prints. Matching by endpoint is what ties a chat to its service when the
+/// scenario's own steps did not keep the serve output.
+fn service_log_for_endpoint(
+    services_dir: &Path,
+    endpoint: &str,
+) -> Result<std::path::PathBuf, String> {
+    let entries = std::fs::read_dir(services_dir)
+        .map_err(|error| format!("cannot read {}: {error}", services_dir.display()))?;
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        if record["endpoint_url"].as_str() == Some(endpoint)
+            && let Some(id) = record["service_id"].as_str()
+        {
+            matches.push(services_dir.join(format!("{id}.log")));
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(format!(
+            "no service record in {} names {endpoint}",
+            services_dir.display()
+        )),
+        count => Err(format!(
+            "{count} service records in {} name {endpoint}",
+            services_dir.display()
+        )),
+    }
+}
+
+/// `GET {endpoint}/health`, spelled out for a failure report.
+///
+/// Lemonade's router answers it (under `/v1`, not at the server root) with each
+/// model it has loaded, whether that model's backend is alive and whether it is
+/// busy generating, which tells a backend that is still generating from a router
+/// that is gone.
+async fn health_report(endpoint: &str) -> String {
+    let url = format!("{}/health", endpoint.trim_end_matches('/'));
+    let client = match reqwest::Client::builder()
+        .timeout(HEALTH_PROBE_BUDGET)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return format!("GET {url}: <no HTTP client: {error}>"),
+    };
+    match client.get(&url).send().await {
+        Ok(response) => {
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|error| format!("<unreadable body: {error}>"));
+            let body: String = body.chars().take(MAX_HEALTH_BYTES).collect();
+            format!("GET {url}: {status} {body}")
+        }
+        Err(error) => format!(
+            "GET {url}: <failed within {}s: {error}>",
+            HEALTH_PROBE_BUDGET.as_secs()
+        ),
+    }
+}
+
+/// What a chat that never completed leaves to be read: the service's own log
+/// and the router's `/health`.
+///
+/// The harness only sees the client side of such a failure (a timeout reads the
+/// same whether the backend was generating, hung or gone), and the service log
+/// is deleted with the scenario's temp directory when teardown stops the
+/// service, so the log is copied into `results_dir` here, as a failed serve step
+/// does. Everything is reported as text rather than failed, because this only
+/// runs while another failure is being reported (see [`archive_service_log`]).
+pub async fn chat_failure_evidence(
+    endpoint: &str,
+    services_dir: &Path,
+    results_dir: &Path,
+    scenario: &str,
+) -> String {
+    use crate::section;
+
+    let health = health_report(endpoint).await;
+    let log = match service_log_for_endpoint(services_dir, endpoint) {
+        Ok(path) => {
+            let pointer = format!("log_path: {}", path.display());
+            let tail = service_log_tail(&pointer);
+            let archived = archive_service_log(&pointer, results_dir, scenario);
+            format!(
+                "{}\n{}",
+                section("service log (tail)", &tail),
+                section("service log (full)", &archived)
+            )
+        }
+        Err(reason) => section("service log", &format!("<not read: {reason}>")),
+    };
+    format!("{}\n{log}", section("router health", &health))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
         MAX_ARCHIVED_LOG_BYTES, SERVE_CLI_MARGIN_SECS, ServeAttempt, archive_service_log,
-        engine_from_serve_args, parse_log_path, read_clamped, read_clamped_file, reported_engine,
-        serve_attempt_report, serve_cli_budget, service_log_tail, slugify, tail_lines,
+        chat_failure_evidence, engine_from_serve_args, health_report, parse_log_path,
+        port_is_bindable, probe_text, read_clamped, read_clamped_file, reported_endpoint,
+        reported_engine, serve_attempt_report, serve_cli_budget, service_log_for_endpoint,
+        service_log_tail, slugify, tail_lines, wait_for_port_usable,
     };
+    use super::{
+        kill_bounded, kill_bounded_async, kill_listeners_command, port_holders, port_holders_async,
+    };
+
+    /// What an interactive `rocm serve` leaves on an 80-column terminal: the
+    /// rows `render_summary` writes (`apps/rocm/src/serve_summary.rs`; its
+    /// `summary_shows_endpoint_model_and_metrics` pins the endpoint row's
+    /// value), here with the endpoint on the port the serve moved to. The rows
+    /// were copied from that renderer's output for a ready, smoke-tested launch.
+    const SUMMARY_SCREEN: &str = "\
+Deployment summary
+  status               ready
+  engine               vllm
+  device               rocm gpu 0 (AMD Instinct MI300X)
+  model                Qwen/Qwen2.5-7B-Instruct
+  endpoint             http://127.0.0.1:11436/v1/chat/completions
+  anthropic endpoint   http://127.0.0.1:41000
+  time to first token  180 ms
+  throughput (approx)  42.1 tok/s
+  service              vllm-qwen-1720000000
+  stop                 rocm services stop vllm-qwen-1720000000 --yes
+  logs                 rocm logs --service vllm-qwen-1720000000
+";
+
+    #[test]
+    fn reported_endpoint_reads_the_port_the_serve_moved_to() {
+        let out = "Port: automatic; endpoint shown after launch\n  endpoint: http://127.0.0.1:11436/v1\n  anthropic endpoint: http://127.0.0.1:11436/anthropic\n";
+        assert_eq!(reported_endpoint(out), Some("http://127.0.0.1:11436/v1"));
+    }
+
+    #[test]
+    fn reported_endpoint_reads_the_interactive_summary_table_row() {
+        assert_eq!(
+            reported_endpoint(SUMMARY_SCREEN),
+            Some("http://127.0.0.1:11436/v1")
+        );
+    }
+
+    #[test]
+    fn reported_endpoint_takes_the_last_row_a_retried_serve_printed() {
+        let plain = "managed service already running\n  endpoint: http://127.0.0.1:11435/v1\n\
+                     launched again\n  endpoint: http://127.0.0.1:11437/v1\n  status: ready\n";
+        assert_eq!(reported_endpoint(plain), Some("http://127.0.0.1:11437/v1"));
+        let table = "  endpoint             http://127.0.0.1:11435/v1/chat/completions\n\
+                     retrying\n\
+                     \x20 endpoint             http://127.0.0.1:11438/v1/chat/completions\n";
+        assert_eq!(reported_endpoint(table), Some("http://127.0.0.1:11438/v1"));
+        // A later row of the other rendering still wins.
+        let mixed = format!("  endpoint: http://127.0.0.1:11435/v1\n{SUMMARY_SCREEN}");
+        assert_eq!(reported_endpoint(&mixed), Some("http://127.0.0.1:11436/v1"));
+    }
+
+    #[test]
+    fn reported_endpoint_is_none_without_a_usable_row() {
+        assert_eq!(reported_endpoint(""), None);
+        assert_eq!(reported_endpoint("endpoint: shown after launch\n"), None);
+        assert_eq!(
+            reported_endpoint("anthropic endpoint: http://127.0.0.1:1/v1\n"),
+            None
+        );
+        // The anthropic row of the summary table names a different service URL.
+        assert_eq!(
+            reported_endpoint("  anthropic endpoint   http://127.0.0.1:41000/v1\n"),
+            None
+        );
+    }
 
     #[test]
     fn cli_budget_outlasts_the_readiness_timeout_by_a_bounded_margin() {
@@ -714,5 +1212,414 @@ managed service launched
         }
         // A silent stream is a finding, so it is labelled rather than dropped.
         assert!(report.contains("stderr: (empty)"), "{report}");
+    }
+
+    #[test]
+    fn bindable_check_reports_a_held_port() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(port_is_bindable(port).is_err());
+        drop(held);
+        assert!(port_is_bindable(port).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn port_holders_lists_the_socket_holding_the_port() {
+        // Skip where `ss` is absent: the listing then holds only the failure text.
+        if std::process::Command::new("ss").arg("-V").output().is_err() {
+            return;
+        }
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let text = port_holders(port);
+        let ss_section = text.split("fuser -v").next().unwrap();
+        assert!(ss_section.contains("LISTEN"), "{text}");
+        assert!(ss_section.contains(&format!("127.0.0.1:{port}")), "{text}");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wait_for_port_usable_waits_out_a_bound_but_refused_port() {
+        let polls = std::cell::Cell::new(0u32);
+        let retries = std::cell::Cell::new(0u32);
+        let note = wait_for_port_usable(
+            1,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || {
+                polls.set(polls.get() + 1);
+                // Refused throughout, but bind fails for the first 3 polls.
+                let bind = if polls.get() <= 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+                } else {
+                    Ok(())
+                };
+                std::future::ready((true, bind))
+            },
+            || {
+                retries.set(retries.get() + 1);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(note, None);
+        assert_eq!((polls.get(), retries.get()), (4, 3));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wait_for_port_usable_reports_the_port_when_the_budget_runs_out() {
+        let note = wait_for_port_usable(
+            1,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            || {
+                std::future::ready((
+                    true,
+                    Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)),
+                ))
+            },
+            || std::future::ready(()),
+        )
+        .await
+        .expect("a port that never frees must produce a note");
+        assert!(note.contains("port 1 still unavailable"), "{note}");
+        assert!(note.contains("AddrInUse"), "{note}");
+    }
+
+    /// A stand-in for `fuser` stuck on a hung mount: a program that does not exit
+    /// by itself within the test.
+    #[cfg(unix)]
+    fn never_exits() -> (&'static str, &'static [&'static str]) {
+        ("sleep", &["30"])
+    }
+
+    #[cfg(windows)]
+    fn never_exits() -> (&'static str, &'static [&'static str]) {
+        ("ping.exe", &["-n", "30", "127.0.0.1"])
+    }
+
+    /// The deadline is what bounds a stalled holder probe: it returns at the
+    /// deadline with the text saying so, rather than at the program's own end.
+    /// Delete the deadline (pass a timeout longer than the program runs) and the
+    /// elapsed assertion fails after the stand-in exits on its own.
+    #[test]
+    fn a_probe_that_never_exits_is_killed_at_its_deadline() {
+        let (program, args) = never_exits();
+        let started = std::time::Instant::now();
+        let text = probe_text(
+            program,
+            args,
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "returned after {elapsed:?}, far past the 300ms deadline"
+        );
+        assert!(
+            text.contains("did not exit within 300ms and was killed"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_probe_that_is_not_installed_says_so() {
+        let text = probe_text(
+            "rocm-cli-test-no-such-holder-tool",
+            &[],
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        );
+        assert!(
+            text.starts_with("(could not run rocm-cli-test-no-such-holder-tool: "),
+            "{text}"
+        );
+    }
+
+    /// A tool that fails still gets its stderr into the listing, which is where
+    /// `fuser -v` prints. Unix only: it needs `sh`.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_writes_stderr_and_fails_keeps_both_streams() {
+        let text = probe_text(
+            "sh",
+            &["-c", "echo on-stdout; echo on-stderr >&2; exit 1"],
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+        );
+        assert_eq!(text, "on-stdout\non-stderr");
+    }
+
+    /// The async listing returns promptly on every platform and has the same
+    /// shape as the blocking one: on Linux both tools named, each followed by its
+    /// output or why not; elsewhere the fallback line.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_async_holder_listing_returns_promptly_and_names_its_source() {
+        let started = std::time::Instant::now();
+        let text = port_holders_async(1).await;
+        let elapsed = started.elapsed();
+        // Two probes at 5 s each is the worst case on Linux; the fallback is instant.
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "took {elapsed:?}: {text}"
+        );
+        if cfg!(target_os = "linux") {
+            assert!(text.contains("ss -tanp 'sport = :1':"), "{text}");
+            assert!(text.contains("fuser -v 1/tcp:"), "{text}");
+        } else {
+            assert_eq!(text, "no holder listing for port 1 on this platform");
+        }
+    }
+
+    /// Where there is no `ss`/`fuser` to run, the listing says so rather than
+    /// returning nothing: a failure message with an empty holder section would
+    /// read as "nothing holds the port".
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn port_holders_says_it_cannot_list_off_linux() {
+        assert_eq!(
+            port_holders(8080),
+            "no holder listing for port 8080 on this platform"
+        );
+    }
+
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// The deadline is what bounds the listener kill: a command that never exits
+    /// is killed and reported at it. Delete the deadline (a timeout longer than
+    /// the stand-in runs) and the elapsed assertion fails once the stand-in exits
+    /// on its own.
+    #[test]
+    fn a_kill_that_never_exits_is_killed_at_its_deadline() {
+        let (program, args) = never_exits();
+        let started = std::time::Instant::now();
+        let note = kill_bounded(
+            program,
+            &owned(args),
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "returned after {elapsed:?}, far past the 300ms deadline"
+        );
+        assert_eq!(
+            note.as_deref(),
+            Some(&*format!(
+                "({program} did not exit within 300ms and was killed)"
+            ))
+        );
+    }
+
+    /// A kill that ran to its end is not a problem to report, whatever it exited
+    /// with: `fuser -k` exits 1 when nothing listens, which is the normal case.
+    #[test]
+    fn a_kill_that_finishes_reports_nothing_even_when_it_fails() {
+        #[cfg(unix)]
+        let (program, args) = ("sh", owned(&["-c", "exit 1"]));
+        #[cfg(windows)]
+        let (program, args) = ("cmd.exe", owned(&["/C", "exit 1"]));
+        assert_eq!(
+            kill_bounded(
+                program,
+                &args,
+                Duration::from_secs(10),
+                Duration::from_secs(2)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_kill_that_is_not_installed_says_so() {
+        let note = kill_bounded(
+            "rocm-cli-test-no-such-kill-tool",
+            &[],
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        )
+        .expect("a missing program must be reported");
+        assert!(
+            note.starts_with("(could not run rocm-cli-test-no-such-kill-tool: "),
+            "{note}"
+        );
+    }
+
+    /// The kill command names the port it was asked about, on both platforms.
+    #[test]
+    fn the_kill_command_targets_the_port() {
+        let (program, args) = kill_listeners_command(11435);
+        assert_eq!(program, if cfg!(windows) { "powershell" } else { "bash" });
+        assert!(args.iter().any(|arg| arg.contains("11435")), "{args:?}");
+    }
+
+    /// The async kill runs the blocking command off the worker: on a
+    /// single-threaded runtime a ticker keeps ticking for the whole 300 ms the
+    /// stand-in is allowed. Replace `spawn_blocking` with a direct call and the
+    /// worker is held for those 300 ms, the ticker gets none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_async_kill_does_not_hold_the_worker() {
+        let (program, args) = never_exits();
+        let ticks = std::sync::atomic::AtomicU32::new(0);
+        let ticker = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let kill = kill_bounded_async(
+            program,
+            owned(args),
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+        );
+        let note = tokio::select! {
+            note = kill => note,
+            () = ticker => unreachable!("the ticker never ends"),
+        };
+        assert!(
+            note.is_some_and(|note| note.contains("was killed")),
+            "the stand-in must be killed at its deadline"
+        );
+        let ticks = ticks.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ticks >= 3, "the worker was held: only {ticks} ticks");
+    }
+
+    /// A scenario's services directory as `rocm serve --managed` leaves it: a
+    /// record and a log per service, named by the service id.
+    fn services_dir_with(records: &[(&str, &str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("cannot create a temp dir");
+        for (id, endpoint, log) in records {
+            std::fs::write(
+                dir.path().join(format!("{id}.json")),
+                serde_json::json!({"service_id": id, "endpoint_url": endpoint}).to_string(),
+            )
+            .expect("cannot write the record");
+            std::fs::write(dir.path().join(format!("{id}.log")), log)
+                .expect("cannot write the log");
+        }
+        dir
+    }
+
+    #[test]
+    fn the_log_found_is_the_one_of_the_service_serving_the_endpoint() {
+        let dir = services_dir_with(&[
+            ("svc-a", "http://127.0.0.1:1111/v1", "log a"),
+            ("svc-b", "http://127.0.0.1:2222/v1", "log b"),
+        ]);
+
+        let log = service_log_for_endpoint(dir.path(), "http://127.0.0.1:2222/v1")
+            .expect("one record names the endpoint");
+        assert_eq!(log, dir.path().join("svc-b.log"));
+
+        // No record, or two, is a reason in the report rather than a guess.
+        let missing = "http://127.0.0.1:3333/v1";
+        let reason = service_log_for_endpoint(dir.path(), missing).expect_err("no record");
+        assert!(reason.contains(missing), "{reason}");
+        let twice = services_dir_with(&[
+            ("svc-a", "http://127.0.0.1:1111/v1", ""),
+            ("svc-c", "http://127.0.0.1:1111/v1", ""),
+        ]);
+        let reason = service_log_for_endpoint(twice.path(), "http://127.0.0.1:1111/v1")
+            .expect_err("two records");
+        assert!(reason.starts_with("2 service records"), "{reason}");
+    }
+
+    /// Issue #1157: a chat that timed out left no trace of the router or backend.
+    /// The report quotes the log, archives it where CI uploads it, and says what
+    /// `/health` answered (here: nothing listens, which is itself the finding).
+    #[tokio::test]
+    async fn a_failed_chat_reports_the_service_log_and_archives_it() {
+        let endpoint = {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("cannot reserve a port")
+                .local_addr()
+                .expect("no local address")
+                .port();
+            format!("http://127.0.0.1:{port}/v1")
+        };
+        let services = services_dir_with(&[(
+            "lemonade-qwen",
+            &endpoint,
+            "router: loading\nbackend: llama-server stalled\n",
+        )]);
+        let results = tempfile::tempdir().expect("cannot create a results dir");
+
+        let report = chat_failure_evidence(
+            &endpoint,
+            services.path(),
+            results.path(),
+            "serve-57 - A registered vision GGUF",
+        )
+        .await;
+
+        assert!(report.contains("backend: llama-server stalled"), "{report}");
+        assert!(
+            report.contains(
+                "archived to service-logs/serve-57-a-registered-vision-gguf--lemonade-qwen.log"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("/health: <failed within"), "{report}");
+        let archived = results
+            .path()
+            .join("service-logs/serve-57-a-registered-vision-gguf--lemonade-qwen.log");
+        assert_eq!(
+            std::fs::read_to_string(archived).expect("the log was not archived"),
+            "router: loading\nbackend: llama-server stalled\n"
+        );
+    }
+
+    /// A chat with no service record still reports, with the reason, rather
+    /// than failing the failure report.
+    #[tokio::test]
+    async fn a_failed_chat_without_a_service_record_says_so() {
+        let services = tempfile::tempdir().expect("cannot create a temp dir");
+        let results = tempfile::tempdir().expect("cannot create a results dir");
+
+        let report = chat_failure_evidence(
+            "http://127.0.0.1:9/v1",
+            services.path(),
+            results.path(),
+            "scenario",
+        )
+        .await;
+
+        assert!(report.contains("<not read: no service record"), "{report}");
+        assert!(!results.path().join("service-logs").exists());
+    }
+
+    /// The probe asks `{endpoint}/health`, where Lemonade's router answers (the
+    /// server root has none, it is a 404), and quotes what it said: `is_busy`
+    /// is what tells a backend still generating from one that is gone.
+    #[tokio::test]
+    async fn the_health_report_quotes_what_the_endpoints_health_route_says() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("cannot bind");
+        let port = listener.local_addr().expect("no local address").port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().expect("no request");
+            let mut request = [0_u8; 1024];
+            let read = stream.read(&mut request).expect("cannot read the request");
+            let body = r#"{"all_models_loaded":[{"is_busy":true}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("cannot answer");
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+
+        let report = health_report(&format!("http://127.0.0.1:{port}/v1")).await;
+
+        let request = server.join().expect("the server thread panicked");
+        assert!(request.starts_with("GET /v1/health "), "{request}");
+        assert!(report.contains("200 OK"), "{report}");
+        assert!(report.contains(r#""is_busy":true"#), "{report}");
     }
 }

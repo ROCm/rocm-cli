@@ -73,6 +73,15 @@ const TALL_ROWS: u16 = 100;
 /// `COLS` because only the height is what ROCMAI-1042 is about.
 const SHORT_ROWS: u16 = 12;
 const SHORT_COLS: u16 = COLS;
+/// Narrow enough that the chat tab's transcript panel (`NARROW_CHAT_COLS - 4`
+/// once the outlined tab frame takes its border — see
+/// `ui::tabs::draw_tab_panel`) lands at panel width 30, the exact width
+/// `a_narrowed_placeholder_title_never_strands_the_bare_placeholder`
+/// (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`) uses for the narrowed
+/// "(model unknown)" stand-in. Rows are left at the default: only the width
+/// budget `transcript_title` reasons about is under test here.
+const NARROW_CHAT_COLS: u16 = 34;
+const NARROW_CHAT_ROWS: u16 = ROWS;
 
 /// The initial geometry as `vt100` wants it (`NonZeroU16`); the constants above
 /// stay `u16` because `PtySize` takes that. A zero here fails the build.
@@ -716,6 +725,13 @@ impl TuiSession {
         self.resize_to(SHORT_ROWS, SHORT_COLS)
     }
 
+    /// Shrink to [`NARROW_CHAT_ROWS`]x[`NARROW_CHAT_COLS`] — narrow enough
+    /// that the chat tab's transcript title can no longer carry the
+    /// unresolved-model suffix and has to fall back to its short stand-in.
+    pub fn use_narrow_chat_size(&mut self) -> Result<(), String> {
+        self.resize_to(NARROW_CHAT_ROWS, NARROW_CHAT_COLS)
+    }
+
     /// Write raw bytes to the terminal (keystrokes/text). `Enter` is `"\r"`.
     pub fn send(&mut self, bytes: &str) -> Result<(), String> {
         self.writer
@@ -1279,9 +1295,25 @@ impl TuiSession {
         Ok(())
     }
 
+    /// Send `bytes` once and wait for the TUI to exit, stashing the observed
+    /// code for the scenario's `Then` steps. Unlike
+    /// [`quit_and_wait`](Self::quit_and_wait) it never resends, so a key the TUI
+    /// ignores fails on the timeout instead of being covered by a later `q`.
+    pub async fn send_once_and_wait(
+        &mut self,
+        bytes: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.send(bytes)?;
+        let code = self.wait_for_exit_code(timeout).await?;
+        self.observed_exit_code = Some(code);
+        Ok(())
+    }
+
     /// The exit code recorded by the most recent
     /// [`deliver_signal_and_wait`](Self::deliver_signal_and_wait),
-    /// [`press_ctrl_c_and_wait`](Self::press_ctrl_c_and_wait) or
+    /// [`press_ctrl_c_and_wait`](Self::press_ctrl_c_and_wait),
+    /// [`send_once_and_wait`](Self::send_once_and_wait) or
     /// [`quit_and_wait`](Self::quit_and_wait), read back by the scenario's
     /// `Then` step (the expected `128 + signo` value, or 0 after a quit).
     #[must_use]

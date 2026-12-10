@@ -11,11 +11,19 @@
 //! the catalog in `fix/catalog.rs` names the entry point of each recipe's
 //! runner and the running OS decides which variant runs.
 
-use super::catalog::{IGPU_DGPU_ID, PATH_ID, RENDER_GROUP_ID, UNSET_OVERRIDE_ID};
+use super::catalog::{
+    IGPU_DGPU_ID, IGPU_PIN_LINUX, IGPU_PIN_WINDOWS, IGPU_QUERY_LINUX, IGPU_QUERY_WINDOWS, PATH_ID,
+    RENDER_GROUP_ID, UNSET_OVERRIDE_ID, path_export_line, with_device_index,
+};
 use super::consent::{
-    CheckIn, QUERY_TIMEOUT, RUN_TIMEOUT, Step, confirm, fail, read_failure, run_step,
+    CheckIn, DRY_RUN_NOTICE, QUERY_TIMEOUT, RUN_TIMEOUT, Step, StepFailure, confirm, fail,
+    read_failure, run_step,
 };
 use super::options::{FixOptions, exit};
+use super::render_group::{
+    DEVICE_STAT_FORMAT, PlanReader, getent_answered, getent_args, no_target_reason,
+    parse_device_stat, parse_getent_group, render_group_targets, usermod_args,
+};
 use crate::command_capture::{CommandCapture, CommandOutcome};
 use crate::probe_exec::{run, which};
 use crate::quoting::ps_single_quote_escape;
@@ -69,7 +77,7 @@ fn append_line(path: &Path, header: &str, line: &str) -> std::io::Result<()> {
 // Runners (one per auto-applicable fix)
 // ---------------------------------------------------------------------------
 
-/// fix-4: add the current user to the render group (and 'video' for safety).
+/// fix-4: add the current user to the groups [`render_group_targets`] names.
 pub(super) fn run_render_group(opts: &FixOptions) -> i32 {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
@@ -87,24 +95,109 @@ pub(super) fn run_render_group(opts: &FixOptions) -> i32 {
         fail!("`sudo` is not on PATH and we are not root; cannot add groups.");
         return exit::NOT_APPLICABLE;
     }
-    render_group_with(opts, &user, root, run_step, &mut std::io::stderr())
+    let kfd = crate::host_path("/dev/kfd");
+    let kfd = kfd.exists().then(|| kfd.to_string_lossy().into_owned());
+    render_group_with(
+        opts,
+        RenderGroupHost {
+            user: &user,
+            root,
+            kfd: kfd.as_deref(),
+        },
+        run_step,
+        |prompt| confirm(prompt, opts.yes),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
 }
 
-/// Does the plan/consent/run work for [`run_render_group`] once the user and
-/// the privilege route are known, with the command runner and the stderr sink
-/// injected so every way `usermod` can end is testable on any host.
+/// Who [`render_group_with`] adds to the groups, and how: the user, whether
+/// the process is root (so `usermod` runs without `sudo`), and the `/dev/kfd`
+/// node as the host stores it (`None` when there is none).
+struct RenderGroupHost<'a> {
+    user: &'a str,
+    root: bool,
+    kfd: Option<&'a str>,
+}
+
+/// The groups fix-4 adds the user to, read from the host through `run`: the
+/// group that owns `kfd` (the node as the host stores it, `None` when there is
+/// none) and which groups the host's group database names. The same two facts
+/// `rocm diagnose` reads from its examination, handed to the same
+/// [`render_group_targets`].
+///
+/// A `stat` that fails reads as no owning group, as it does in the
+/// examination. A `getent` that does not answer stops the fix: every group the
+/// fix names has to be one the host has, and that is what it would not know.
+fn read_render_group_targets(
+    kfd: Option<&str>,
+    run: &mut impl FnMut(&str, &[&str], Duration) -> CommandCapture,
+) -> Result<(String, Vec<String>), StepFailure> {
+    let owner = kfd
+        .map(|path| run("stat", &["-c", DEVICE_STAT_FORMAT, path], QUERY_TIMEOUT))
+        .filter(|capture| capture.outcome == CommandOutcome::Exited(0))
+        .and_then(|capture| parse_device_stat(&capture.stdout))
+        .map(|(_, _, group)| group)
+        .unwrap_or_default();
+    let capture = run("getent", &getent_args(&owner), QUERY_TIMEOUT);
+    match capture.outcome {
+        CommandOutcome::Exited(code) if getent_answered(code) => {
+            let known = parse_getent_group(&capture.stdout);
+            let targets = render_group_targets(&owner, |group| known.iter().any(|g| g == group));
+            Ok((owner, targets))
+        }
+        // "the current ...", as every read failure of a runner starts, which
+        // is the prefix the rocm-doctor skill reads it by.
+        outcome => Err(read_failure(
+            "the current group database",
+            "getent",
+            outcome,
+            QUERY_TIMEOUT,
+        )),
+    }
+}
+
+/// Does the read/plan/consent/run work for [`run_render_group`] once the user,
+/// the privilege route and the `/dev/kfd` path are known (`host`), with the command
+/// runner, the consent prompt and the stdout and stderr sinks injected so every
+/// way the reads and `usermod` can end, and every line the runner prints
+/// itself, is testable on any host. Two things still reach the real streams: a
+/// child's own output, which `Step::run` relays, and what `confirm` (which
+/// production passes in as `consent`) writes, its refusal line included.
+///
+/// The reads run under `--dry-run` too, so the `Will run:` line it previews is
+/// the one a real run would run. With no group to name it changes nothing and
+/// says why.
 ///
 /// A `usermod` stopped by the timeout is reported as such, not as an exit
 /// code: the executor stops only `sudo`, so `usermod` may still finish, and
 /// the line says how to find out (`id -nG`) and what to re-run.
 fn render_group_with(
     opts: &FixOptions,
-    user: &str,
-    root: bool,
+    host: RenderGroupHost<'_>,
     mut run: impl FnMut(&str, &[&str], Duration) -> CommandCapture,
+    consent: impl FnOnce(&str) -> bool,
+    out: &mut impl Write,
     err: &mut impl Write,
 ) -> i32 {
-    let usermod_args = ["-a", "-G", "render,video", user];
+    let RenderGroupHost { user, root, kfd } = host;
+    let (owner, targets) = match read_render_group_targets(kfd, &mut run) {
+        Ok(read) => read,
+        Err(failure) => {
+            let _ = writeln!(err, "{}", failure.line);
+            return failure.code;
+        }
+    };
+    if targets.is_empty() {
+        let _ = writeln!(
+            err,
+            "No group to add {user} to: {}. Nothing was changed.",
+            no_target_reason(&owner, PlanReader::Live)
+        );
+        return exit::NOT_APPLICABLE;
+    }
+    let groups = targets.join(",");
+    let usermod_args = usermod_args(&groups, user);
     let (program, label, args): (&str, &str, Vec<&str>) = if root {
         ("usermod", "usermod", usermod_args.to_vec())
     } else {
@@ -114,12 +207,12 @@ fn render_group_with(
             std::iter::once("usermod").chain(usermod_args).collect(),
         )
     };
-    println!("Will run: {program} {}", args.join(" "));
+    let _ = writeln!(out, "Will run: {program} {}", args.join(" "));
     if opts.dry_run {
-        println!("(dry-run; not executed)");
+        let _ = writeln!(out, "{DRY_RUN_NOTICE}");
         return exit::OK;
     }
-    if !confirm("Add user to render,video groups?", opts.yes) {
+    if !consent(&format!("Add user to {groups}?")) {
         return exit::DECLINED;
     }
     let check = format!("id -nG {user}");
@@ -137,11 +230,55 @@ fn render_group_with(
     if let Err(code) = step.run(&mut run, err) {
         return code;
     }
-    println!("Added {user} to render,video.");
-    println!(
-        "IMPORTANT: log out and back in (or reboot) for the membership to take effect in new shells and services. `newgrp render` patches the current shell only."
+    let _ = writeln!(out, "Added {user} to {groups}.");
+    let _ = writeln!(
+        out,
+        "IMPORTANT: log out and back in (or reboot) for the membership to take effect in new shells and services. `newgrp {}` patches the current shell only.",
+        targets[0]
     );
     exit::OK
+}
+
+/// What `rocm fix <fix_id>` prints on stdout on the platform `os`, less the
+/// `Will run:` line its runner adds, which names the user.
+///
+/// `pub` only so the eval-fixture generator in `xtask` replays this layout
+/// instead of writing its own; hidden from the docs because it is not an API to
+/// build on.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixPreview {
+    /// `rocm fix <fix_id> --dry-run`.
+    pub dry_run: String,
+    /// `rocm fix <fix_id>` with no `--yes`, refused because no terminal can be
+    /// asked: [`NON_INTERACTIVE_REFUSAL`](super::NON_INTERACTIVE_REFUSAL) goes
+    /// to stderr, and stdout is this.
+    pub refused: String,
+}
+
+/// The [`FixPreview`] of `fix_id` on `os`, or `None` for an unknown fix and for
+/// every fix but `fix-4-render-group`, whose runner is the only one this models.
+/// Another runner prints lines of its own around the plan (fix-6 a `Plan:`
+/// block, for one), which this would leave out.
+///
+/// Both start with `plan_preamble` (`fix/render.rs`), the plan and blank line
+/// `act_on` prints through `print_recipe`; after it, the dry run has the line
+/// [`render_group_with`] prints after `Will run:` under `--dry-run`, and the
+/// refusal has nothing, because that runner prints only `Will run:` before
+/// consent is refused. Whether a fix is `auto` on `os` is not checked here.
+/// `the_dry_run_replay_is_the_runner_output_without_its_will_run_line` holds
+/// this to the runner.
+#[doc(hidden)]
+#[must_use]
+pub fn fix_preview_text(fix_id: &str, os: &str) -> Option<FixPreview> {
+    if fix_id != RENDER_GROUP_ID {
+        return None;
+    }
+    let preamble = super::render::plan_preamble(super::catalog::find_recipe(fix_id)?, os);
+    Some(FixPreview {
+        dry_run: format!("{preamble}{DRY_RUN_NOTICE}\n"),
+        refused: preamble,
+    })
 }
 
 /// fix-2: help the user clear HSA_OVERRIDE_GFX_VERSION for future shells.
@@ -288,8 +425,8 @@ const OVERRIDE_VAR: &str = "HSA_OVERRIDE_GFX_VERSION";
 /// host -- same reason [`pin_device_in_rc_file`] takes its consent as a
 /// closure.
 ///
-/// A decline must still exit `5`: `skills/rocm-doctor/reference.md` documents
-/// `5` as "user declined", and a caller (human or agent) relies on that to
+/// A decline must still exit `5`: the manifest's `exit_codes` publishes `5` as
+/// `declined` (`exit::DECLINED`), and a caller (human or agent) relies on that to
 /// tell "nothing happened because you said no" apart from "nothing happened
 /// because there was nothing to do". Declining just the User scope can't
 /// short-circuit straight to `return exit::DECLINED`, though -- if the Machine scope is
@@ -341,7 +478,7 @@ fn report_and_clear_override_windows(
             shown.join(" ")
         );
         if opts.dry_run {
-            let _ = writeln!(out, "  (dry-run; not executed)");
+            let _ = writeln!(out, "  {DRY_RUN_NOTICE}");
         } else if consent("Clear HSA_OVERRIDE_GFX_VERSION from User scope?") {
             let check = env_scope_query(OVERRIDE_VAR, "User");
             let rerun = format!("rocm fix {UNSET_OVERRIDE_ID}");
@@ -413,7 +550,7 @@ fn run_path_export_linux(opts: &FixOptions) -> i32 {
         fail!("Could not determine your home directory.");
         return exit::NOT_APPLICABLE;
     };
-    let export_line = format!("export PATH=\"{bin_dir}:$PATH\"");
+    let export_line = path_export_line(bin_dir);
     if let Ok(existing) = std::fs::read_to_string(&rc_file)
         && existing
             .lines()
@@ -428,7 +565,7 @@ fn run_path_export_linux(opts: &FixOptions) -> i32 {
     println!("Plan: append the following line to {}:", rc_file.display());
     println!("  {export_line}");
     if opts.dry_run {
-        println!("(dry-run; not executed)");
+        println!("{DRY_RUN_NOTICE}");
         return exit::OK;
     }
     if !confirm(&format!("Append to {}?", rc_file.display()), opts.yes) {
@@ -541,7 +678,7 @@ fn path_export_windows(
         "  [Environment]::SetEnvironmentVariable('PATH', '{escaped_new_path}', 'User')"
     );
     if opts.dry_run {
-        let _ = writeln!(out, "(dry-run; not executed)");
+        let _ = writeln!(out, "{DRY_RUN_NOTICE}");
         return exit::OK;
     }
     if !confirm("Update User PATH?", opts.yes) {
@@ -592,7 +729,7 @@ fn run_hip_visible_devices_linux(opts: &FixOptions) -> i32 {
         // Print-only path: without an index the fix only prints the query that
         // helps the user identify N, so it succeeds like any other preview.
         println!(
-            "Run `rocminfo | grep -E 'Agent |Marketing|gfx'` and identify the row of your DISCRETE GPU (the iGPU is typically Agent 1). Then re-run with --device-index N."
+            "Run `{IGPU_QUERY_LINUX}` and identify the row of your DISCRETE GPU (the iGPU is typically Agent 1). Then re-run with --device-index N."
         );
         return exit::OK;
     };
@@ -609,19 +746,19 @@ fn run_hip_visible_devices_linux(opts: &FixOptions) -> i32 {
 /// the rc file already pins a device, honour `--dry-run`, ask for consent, and
 /// append.
 ///
-/// Taking the rc path and the consent decision as parameters keeps this — the
-/// one auto-fix path on Linux that really mutates a file — testable end to end
+/// Taking the rc path and the consent decision as parameters keeps this —
+/// unlike the fix-6 PATH runner, which derives both itself — testable end to end
 /// against a temp file, with no `$HOME` mutation and no dependency on whether
-/// stdin happens to be a terminal. Exit codes are the contract documented in
-/// `skills/rocm-doctor/reference.md`: 0 applied/dry-run/already-set, 4 write
-/// failed, 5 declined.
+/// stdin happens to be a terminal. Exit codes are the `exit` constants in
+/// `options.rs`, published as the manifest's `exit_codes`: 0 applied/dry-run/
+/// already-set, 4 write failed, 5 declined.
 fn pin_device_in_rc_file(
     rc_file: &Path,
     idx: i64,
     opts: &FixOptions,
     consent: impl FnOnce() -> bool,
 ) -> i32 {
-    let export_line = format!("export HIP_VISIBLE_DEVICES={idx}");
+    let export_line = with_device_index(IGPU_PIN_LINUX, idx);
     if let Ok(existing) = std::fs::read_to_string(rc_file)
         && existing.contains("HIP_VISIBLE_DEVICES=")
     {
@@ -634,7 +771,7 @@ fn pin_device_in_rc_file(
     println!("Plan: append the following line to {}:", rc_file.display());
     println!("  {export_line}");
     if opts.dry_run {
-        println!("(dry-run; not executed)");
+        println!("{DRY_RUN_NOTICE}");
         return exit::OK;
     }
     if !consent() {
@@ -660,9 +797,7 @@ fn run_hip_visible_devices_windows(opts: &FixOptions) -> i32 {
         // Print-only path: without an index the fix only prints the query that
         // helps the user identify N, so it succeeds like any other preview.
         println!("Run the following to identify the discrete GPU's index:");
-        println!(
-            "  & \"$env:HIP_PATH\\bin\\hipInfo.exe\" | Select-String \"device#|Name|gcnArchName\""
-        );
+        println!("  {IGPU_QUERY_WINDOWS}");
         println!(
             "Then re-run with --device-index N (the iGPU is typically device# 0; the dGPU is usually device# 1)."
         );
@@ -710,9 +845,9 @@ fn hip_visible_devices_windows(
         out,
         "Plan: persist HIP_VISIBLE_DEVICES in the User env scope:"
     );
-    let _ = writeln!(out, "  setx HIP_VISIBLE_DEVICES {idx}");
+    let _ = writeln!(out, "  {}", with_device_index(IGPU_PIN_WINDOWS, idx));
     if opts.dry_run {
-        let _ = writeln!(out, "(dry-run; not executed)");
+        let _ = writeln!(out, "{DRY_RUN_NOTICE}");
         return exit::OK;
     }
     if !confirm("Set HIP_VISIBLE_DEVICES in the User scope?", opts.yes) {
@@ -990,35 +1125,23 @@ mod tests {
 
     // ── Consent and mutation contract ──────────────────────────────
     //
-    // `skills/rocm-doctor/reference.md` documents six exit codes, and the skill
-    // tells an agent it may run an auto-fix because the CLI "refuses on a
-    // non-interactive shell without --yes" and "confirms before mutating".
+    // The manifest's `exit_codes` (the `exit` constants in `options.rs`) names six
+    // codes, and `skills/rocm-doctor/SKILL.md` tells an agent to go through
+    // `--dry-run`, the user's OK and `--yes` because the CLI refuses on a
+    // non-interactive shell without `--yes` and confirms before mutating.
     // Before these tests, codes 1, 4 and 5 were asserted nowhere in the repo and
     // no test ever reached a runner that writes to disk: the two that look like
     // they cover it don't — `dry_run_never_mutates_...` picks fix-2, whose Linux
     // runner takes no FixOptions and never prompts, and diagnose.feature's
     // preview scenario picks print-only fix-1, which returns before any runner.
     //
-    // fix-9 is the auto-fix used here because its Linux runner is the one that
-    // genuinely appends to a file, and `pin_device_in_rc_file` lets that run
-    // against a temp path with an injected consent verdict.
+    // fix-9 (class `needs-argument`, applied once `--device-index` is given) is
+    // used here because its rc path and consent decision are injectable
+    // (`pin_device_in_rc_file`), so its append can run against a temp path with an
+    // injected consent verdict.
 
-    /// A unique scratch path under the workspace's test-artifact dir, following
-    /// the convention in `lib.rs`'s tests (no `tempfile` dev-dependency here).
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("core")
-            .join(format!(
-                "fix-{name}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-        std::fs::create_dir_all(&dir).expect("failed to create scratch dir");
-        dir
+    fn scratch_dir(name: &str) -> crate::test_support::TestRoot {
+        crate::test_support::TestRoot::new(&format!("fix-{name}"))
     }
 
     fn pinning_opts() -> FixOptions {
@@ -1028,10 +1151,11 @@ mod tests {
         }
     }
 
-    /// `auto_applicable` means "the CLI has a runner", not "the runner mutates".
+    /// Having a runner is not the same as the `auto` class, and neither means
+    /// "the runner mutates".
     ///
     /// fix-2's Linux arm only reports where the override is persisted; it never
-    /// edits dotfiles. `auto_applicable_recipes_have_a_runner` cannot catch a
+    /// edits dotfiles. `a_recipe_that_acts_has_a_runner` cannot catch a
     /// regression here, because fix-2 does have a runner — so without this, a
     /// doc promising a `--dry-run` preview the Linux user never gets stays
     /// green. That is the drift `skills/rocm-doctor/` exists to prevent.
@@ -1188,10 +1312,70 @@ mod tests {
 
     const SUDO_USERMOD: [&str; 6] = ["sudo", "usermod", "-a", "-G", "render,video", "alice"];
 
+    /// Where the render-group tests say `/dev/kfd` is.
+    const KFD: Option<&str> = Some("/dev/kfd");
+
+    /// A runner that answers fix-4's two reads and hands every other command to
+    /// `inner`: `stat` with a node owned by `owner`, and `getent` with the
+    /// groups it was asked about that are in `existing`, exiting `2` as
+    /// `getent` does when one of them is not.
+    fn group_db<'a>(
+        owner: &'a str,
+        existing: &'a [&'a str],
+        mut inner: impl FnMut(&str, &[&str], Duration) -> CommandCapture + 'a,
+    ) -> impl FnMut(&str, &[&str], Duration) -> CommandCapture + 'a {
+        move |program, args, timeout| {
+            let answer = |code: i32, stdout: String| {
+                CommandCapture::from_run(
+                    std::iter::once(program)
+                        .chain(args.iter().copied())
+                        .map(str::to_owned)
+                        .collect(),
+                    exited(code),
+                    None,
+                    stdout.into_bytes(),
+                    Vec::new(),
+                    None,
+                )
+            };
+            match program {
+                "stat" => answer(0, format!("crw-rw----|root|{owner}\n")),
+                "getent" => {
+                    let asked = &args[1..];
+                    let found: Vec<&&str> = asked.iter().filter(|g| existing.contains(g)).collect();
+                    let code = if found.len() == asked.len() { 0 } else { 2 };
+                    answer(
+                        code,
+                        found
+                            .iter()
+                            .map(|g| format!("{g}:x:100:"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                }
+                _ => inner(program, args, timeout),
+            }
+        }
+    }
+
+    /// fix-4 run approved against a host whose `/dev/kfd` is owned by `render`
+    /// and which has `render` and `video`, with `usermod` ending in `write`.
     fn render_group(write: CommandOutcome) -> (i32, Vec<Vec<String>>, Duration, String) {
         let host = FakeHost::new(unset(), write);
         let mut err = Vec::new();
-        let code = render_group_with(&approved(), "alice", false, host.runner(), &mut err);
+        let run = group_db("render", &["render", "video"], host.runner());
+        let code = render_group_with(
+            &approved(),
+            RenderGroupHost {
+                user: "alice",
+                root: false,
+                kfd: KFD,
+            },
+            run,
+            |_| true,
+            &mut Vec::new(),
+            &mut err,
+        );
         let timeout = host
             .writes_with_timeouts()
             .first()
@@ -1210,7 +1394,19 @@ mod tests {
     #[test]
     fn render_group_as_root_runs_usermod_directly() {
         let host = FakeHost::new(unset(), exited(0));
-        let code = render_group_with(&approved(), "alice", true, host.runner(), &mut Vec::new());
+        let run = group_db("render", &["render", "video"], host.runner());
+        let code = render_group_with(
+            &approved(),
+            RenderGroupHost {
+                user: "alice",
+                root: true,
+                kfd: KFD,
+            },
+            run,
+            |_| true,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
         assert_eq!(code, exit::OK);
         assert_eq!(host.calls(), [SUDO_USERMOD[1..].to_vec()]);
     }
@@ -1260,9 +1456,337 @@ mod tests {
             dry_run: true,
             ..approved()
         };
-        let code = render_group_with(&opts, "alice", false, host.runner(), &mut Vec::new());
+        let mut out = Vec::new();
+        let run = group_db("render", &["render", "video"], host.runner());
+        let code = render_group_with(
+            &opts,
+            RenderGroupHost {
+                user: "alice",
+                root: false,
+                kfd: KFD,
+            },
+            run,
+            |_| panic!("a dry run asks for no consent"),
+            &mut out,
+            &mut Vec::new(),
+        );
         assert_eq!(code, exit::OK);
         assert!(host.calls().is_empty());
+        assert_eq!(
+            text(&out),
+            format!("Will run: {}\n{DRY_RUN_NOTICE}\n", SUDO_USERMOD.join(" "))
+        );
+    }
+
+    /// The group database is what makes every group the fix names one the
+    /// host has. A `getent` that does not answer stops the fix before it plans
+    /// anything and says nothing was changed.
+    #[test]
+    fn render_group_stops_when_the_group_database_cannot_be_read() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            exited(1),
+            CommandOutcome::TimedOut,
+        ] {
+            let host = FakeHost::new(unset(), exited(0));
+            let mut answered = group_db("render", &["render", "video"], host.runner());
+            let run = |program: &str, args: &[&str], timeout: Duration| {
+                if program == "getent" {
+                    CommandCapture::from_run(
+                        Vec::new(),
+                        outcome,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )
+                } else {
+                    answered(program, args, timeout)
+                }
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = render_group_with(
+                &approved(),
+                RenderGroupHost {
+                    user: "alice",
+                    root: false,
+                    kfd: KFD,
+                },
+                run,
+                |_| panic!("no consent is asked for here"),
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, exit::FAILED, "{outcome:?}");
+            assert!(host.calls().is_empty(), "{outcome:?}: nothing may run");
+            assert_eq!(
+                text(&out),
+                "",
+                "{outcome:?}: no plan from an unread database"
+            );
+            let err = text(&err);
+            assert!(
+                err.starts_with("Could not read the current group database: getent ")
+                    && err.ends_with("; nothing was changed.\n"),
+                "{outcome:?}: {err}"
+            );
+        }
+    }
+
+    /// No group can be named: `/dev/kfd`'s group has no name and the host has
+    /// no `render`. The fix runs nothing, says why on stderr, and exits 3
+    /// (not applicable here), under `--dry-run` as well.
+    #[test]
+    fn render_group_with_no_group_to_name_changes_nothing_and_says_why() {
+        for dry_run in [false, true] {
+            let host = FakeHost::new(unset(), exited(0));
+            let opts = FixOptions {
+                dry_run,
+                ..approved()
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let run = group_db("UNKNOWN", &["video"], host.runner());
+            let code = render_group_with(
+                &opts,
+                RenderGroupHost {
+                    user: "alice",
+                    root: false,
+                    kfd: KFD,
+                },
+                run,
+                |_| panic!("no consent is asked for here"),
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, exit::NOT_APPLICABLE);
+            assert!(host.calls().is_empty(), "nothing may run");
+            assert_eq!(text(&out), "", "no `Will run:` line without a group");
+            assert_eq!(
+                text(&err),
+                "No group to add alice to: /dev/kfd is owned by 'UNKNOWN', which is not a group \
+                 name, and the host has no 'render' group. Nothing was changed.\n"
+            );
+        }
+    }
+
+    /// With no `/dev/kfd` (or a `stat` that fails) there is no owning group to
+    /// read, and the live run says that in its own words, not the
+    /// examination's, then changes nothing: exit 3, no `usermod`, no consent.
+    #[test]
+    fn render_group_with_no_owning_group_says_so_in_live_wording() {
+        let ran = std::cell::RefCell::new(Vec::new());
+        let stat_fails = |program: &str, _: &[&str], _: Duration| {
+            ran.borrow_mut().push(program.to_owned());
+            // `stat` fails; `getent` answers that no group asked about exists.
+            let code = if program == "stat" { 1 } else { 2 };
+            CommandCapture::from_run(
+                vec![program.to_owned()],
+                exited(code),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+        };
+        for kfd in [KFD, None] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = render_group_with(
+                &approved(),
+                RenderGroupHost {
+                    user: "alice",
+                    root: false,
+                    kfd,
+                },
+                stat_fails,
+                |_| panic!("no consent is asked for here"),
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, exit::NOT_APPLICABLE);
+            assert!(
+                !ran.borrow().iter().any(|p| p == "usermod" || p == "sudo"),
+                "nothing may be changed: {:?}",
+                ran.borrow()
+            );
+            assert_eq!(text(&out), "", "no `Will run:` line without a group");
+            assert_eq!(
+                text(&err),
+                "No group to add alice to: no owning group of /dev/kfd could be read (the node is missing or `stat` failed on it), and the host has no 'render' group. Nothing was changed.\n"
+            );
+        }
+    }
+
+    /// The `usermod` line `rocm diagnose` prints for fix-4 is the command
+    /// `rocm fix fix-4-render-group` runs, for every owner of `/dev/kfd` and
+    /// every set of groups the host has. The diagnosis reads both facts from
+    /// its examination and the fix reads them live (stand-ins here), and both
+    /// hand them to one resolver; the groups are also listed per row, so a
+    /// resolver that went wrong on both sides at once still fails.
+    #[test]
+    fn the_render_group_plan_diagnose_prints_is_the_one_fix_runs() {
+        use crate::examine::{Device, Examination};
+        // (owner of /dev/kfd, None when there is no node; the groups the host
+        // has; the groups both must name, empty for none)
+        let rows: &[(Option<&str>, &[&str], &[&str])] = &[
+            (Some("render"), &["render", "video"], &["render", "video"]),
+            (Some("video"), &["render", "video"], &["video"]),
+            (Some("video"), &["video"], &["video"]),
+            (Some("UNKNOWN"), &["render", "video"], &["render", "video"]),
+            (Some("unknown"), &["render"], &["render"]),
+            (Some(""), &["render", "video"], &["render", "video"]),
+            (None, &["render", "video"], &["render", "video"]),
+            (
+                Some("110"),
+                &["render", "video", "110"],
+                &["render", "video"],
+            ),
+            (Some("kfd"), &["kfd", "render", "video"], &["kfd", "video"]),
+            (Some("gone"), &["render", "video"], &["render", "video"]),
+            (Some("gone"), &["video"], &[]),
+            (Some("UNKNOWN"), &["video"], &[]),
+        ];
+        for &(owner, existing, want) in rows {
+            let e = Examination {
+                os_family: "linux".to_owned(),
+                in_render_group: Some(false),
+                kfd: owner.map(|owner| Device {
+                    path: "/dev/kfd".to_owned(),
+                    exists: true,
+                    mode: "crw-rw----".to_owned(),
+                    owner_group: owner.to_owned(),
+                    user_can_write: Some(false),
+                    ..Device::default()
+                }),
+                groups_on_host: Some(existing.iter().map(|g| (*g).to_owned()).collect()),
+                ..Examination::default()
+            };
+            let report = crate::diagnose::diagnose(&e, "");
+            let fix = report
+                .matched
+                .iter()
+                .find(|d| d.id == RENDER_GROUP_ID)
+                .and_then(|d| d.fix.as_ref())
+                .unwrap_or_else(|| panic!("{owner:?} {existing:?}: fix-4 is diagnosed"));
+            let printed: Vec<&String> = fix
+                .commands
+                .iter()
+                .filter(|c| !c.starts_with('#'))
+                .collect();
+
+            let host = FakeHost::new(unset(), exited(0));
+            let opts = FixOptions {
+                dry_run: true,
+                ..approved()
+            };
+            let mut out = Vec::new();
+            let run = group_db(owner.unwrap_or(""), existing, host.runner());
+            let kfd = owner.map(|_| "/dev/kfd");
+            let code = render_group_with(
+                &opts,
+                RenderGroupHost {
+                    user: "alice",
+                    root: false,
+                    kfd,
+                },
+                run,
+                |_| panic!("no consent is asked for here"),
+                &mut out,
+                &mut Vec::new(),
+            );
+            let out = text(&out);
+            let will_run = out.lines().find_map(|l| l.strip_prefix("Will run: "));
+
+            if want.is_empty() {
+                assert!(printed.is_empty(), "{owner:?} {existing:?}: {printed:?}");
+                assert_eq!(code, exit::NOT_APPLICABLE, "{owner:?} {existing:?}");
+                assert_eq!(will_run, None, "{owner:?} {existing:?}");
+                continue;
+            }
+            let line = format!("sudo usermod -a -G {} \"$USER\"", want.join(","));
+            assert_eq!(printed, [&line], "{owner:?} {existing:?}: the diagnosis");
+            assert_eq!(code, exit::OK, "{owner:?} {existing:?}");
+            assert_eq!(
+                will_run,
+                Some(line.replace("\"$USER\"", "alice").as_str()),
+                "{owner:?} {existing:?}: the fix"
+            );
+        }
+    }
+
+    /// The eval replay of fix-4 (`fix_preview_text`) is what the command prints with
+    /// its `Will run:` line taken out: the plan and blank line `act_on` prints
+    /// (`plan_preamble`), then whatever the runner prints after `Will run:`. A
+    /// change to the runner's lines, or to the replay's, fails here, on every
+    /// platform. That `act_on` prints `plan_preamble` before the runner is not
+    /// tested here: both build on that one function by construction, and the
+    /// e2e scenario skill-08 (`rocm_doctor_skill.feature`) compares the real
+    /// command with the committed replay.
+    #[test]
+    fn the_dry_run_replay_is_the_runner_output_without_its_will_run_line() {
+        const WILL_RUN: &str = "Will run: sudo usermod -a -G render,video alice\n";
+        let preview = fix_preview_text(RENDER_GROUP_ID, "linux").expect("fix-4 is modelled");
+        let preamble = super::super::render::plan_preamble(
+            super::super::catalog::find_recipe(RENDER_GROUP_ID).expect("fix-4 is in the catalog"),
+            "linux",
+        );
+
+        // `--dry-run`: `Will run:`, then the notice, and nothing run or asked.
+        let host = FakeHost::new(unset(), exited(0));
+        let mut out = Vec::new();
+        let opts = FixOptions {
+            dry_run: true,
+            ..FixOptions::default()
+        };
+        let run = group_db("render", &["render", "video"], host.runner());
+        let code = render_group_with(
+            &opts,
+            RenderGroupHost {
+                user: "alice",
+                root: false,
+                kfd: KFD,
+            },
+            run,
+            |_| panic!("a dry run asks for no consent"),
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, exit::OK);
+        assert!(host.calls().is_empty());
+        let printed = text(&out);
+        let after = printed
+            .strip_prefix(WILL_RUN)
+            .unwrap_or_else(|| panic!("the runner starts with its Will run line: {printed:?}"));
+        assert_eq!(format!("{preamble}{after}"), preview.dry_run);
+
+        // No `--yes` and consent refused: only `Will run:`, the declined code,
+        // and nothing run.
+        let host = FakeHost::new(unset(), exited(0));
+        let mut out = Vec::new();
+        let run = group_db("render", &["render", "video"], host.runner());
+        let code = render_group_with(
+            &FixOptions::default(),
+            RenderGroupHost {
+                user: "alice",
+                root: false,
+                kfd: KFD,
+            },
+            run,
+            |_| false,
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, exit::DECLINED);
+        assert!(host.calls().is_empty());
+        assert_eq!(text(&out), WILL_RUN);
+        assert_eq!(preview.refused, preamble);
+    }
+
+    #[test]
+    fn only_fix_4_has_a_preview_to_replay() {
+        assert!(fix_preview_text(RENDER_GROUP_ID, "linux").is_some());
+        // fix-6 prints its own `Plan:` block, which the preview would leave out.
+        assert_eq!(fix_preview_text(PATH_ID, "linux"), None);
+        assert_eq!(fix_preview_text("fix-0-nope", "linux"), None);
     }
 
     // fix-2 (Windows) --------------------------------------------------
@@ -1836,9 +2360,8 @@ mod tests {
 
     /// The Windows arm of fix-2 does mutate (it runs `setx` to clear the User
     /// scope), so unlike the Linux arm above, a decline has to come back as
-    /// `5`, not `0` -- `skills/rocm-doctor/reference.md` documents `5` as
-    /// "user declined" and an agent tells that apart from "nothing to do"
-    /// this way.
+    /// `5`, not `0` -- the manifest's `exit_codes` publishes `5` as `declined`
+    /// and an agent tells that apart from "nothing to do" this way.
     #[test]
     fn windows_decline_on_user_scope_returns_5() {
         let host = FakeHost::new(unset(), exited(0));
@@ -2135,7 +2658,8 @@ mod tests {
 
     #[test]
     fn declining_consent_returns_5_and_writes_nothing() {
-        let rc = scratch_dir("declined").join(".bashrc");
+        let root = scratch_dir("declined");
+        let rc = root.join(".bashrc");
         std::fs::write(&rc, "# existing\n").expect("seed rc file");
 
         let code = pin_device_in_rc_file(&rc, 1, &pinning_opts(), || false);
@@ -2151,7 +2675,8 @@ mod tests {
 
     #[test]
     fn dry_run_returns_0_and_writes_nothing_even_with_consent() {
-        let rc = scratch_dir("dryrun").join(".bashrc");
+        let root = scratch_dir("dryrun");
+        let rc = root.join(".bashrc");
         std::fs::write(&rc, "# existing\n").expect("seed rc file");
         let opts = FixOptions {
             dry_run: true,
@@ -2174,7 +2699,8 @@ mod tests {
 
     #[test]
     fn granting_consent_appends_the_export_and_returns_0() {
-        let rc = scratch_dir("granted").join(".bashrc");
+        let root = scratch_dir("granted");
+        let rc = root.join(".bashrc");
         std::fs::write(&rc, "# existing\n").expect("seed rc file");
 
         let code = pin_device_in_rc_file(&rc, 3, &pinning_opts(), || true);
@@ -2194,7 +2720,8 @@ mod tests {
 
     #[test]
     fn an_rc_file_that_already_pins_a_device_is_left_alone() {
-        let rc = scratch_dir("already-pinned").join(".bashrc");
+        let root = scratch_dir("already-pinned");
+        let rc = root.join(".bashrc");
         let original = "export HIP_VISIBLE_DEVICES=0\n";
         std::fs::write(&rc, original).expect("seed rc file");
 

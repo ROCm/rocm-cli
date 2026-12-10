@@ -20,6 +20,12 @@
 //! daemon, so its reconcile is covered only by the unit tests next to the shared
 //! helper in `runner.rs`.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test crate: its helpers sit outside `#[test]` fns, and a failure must fail the test"
+)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -106,8 +112,8 @@ fn vllm_metrics() -> String {
 vllm:num_requests_running{model=\"mock\"} 1
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{model=\"mock\"} 0
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{model=\"mock\"} 0.25
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{model=\"mock\"} 0.25
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{model=\"mock\"} 100
 ",
