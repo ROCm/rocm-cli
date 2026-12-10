@@ -621,7 +621,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 | `rocm fix [<fix-id>]` | Apply a fix reported by `rocm diagnose` |
 | `rocm install sdk` | Install TheRock ROCm wheels into a managed Python environment |
 | `rocm install driver` | Install the AMD kernel driver on Linux; on Windows, report the display driver version and age (installs nothing) |
-| `rocm update` | Check for a newer ROCm package; `rocm update --apply` installs it |
+| `rocm update` | Check for a newer ROCm package; `rocm update --apply` installs it. The check installs no Python and changes no runtime, but on a ROCm 10 or newer wheel runtime it can download the managed `uv` |
 | `rocm runtimes list` | List the ROCm runtimes ROCm CLI knows about; the same command group activates, rolls back, uninstalls, imports and adopts them |
 | `rocm engines list` | List the local inference engines; the same command group installs an engine and opens a shell in its environment |
 | `rocm model` | Show recommended local models and what this machine can run |
@@ -1262,7 +1262,7 @@ old date is a hint to look at the driver, not a finding that it is broken. See
 | Flag | Description |
 | --- | --- |
 | `--apply` | Installs the update. Never prompts and needs no approval flag, because selecting a runtime to update is the approval. Leaves the active default alone unless you add `--activate`. |
-| `--dry-run` | Previews what `--apply` would do without changing anything. Doesn't require `--apply`. |
+| `--dry-run` | Previews what `--apply` would do and installs no runtime. Like the check, it can download the managed `uv` on a ROCm 10 or newer wheel runtime. Doesn't require `--apply`. |
 | `--runtime`, `--activate` | Require `--apply` or `--dry-run`. |
 | `--json` | Prints the check result as a single line of JSON instead of text. Conflicts with `--apply` and `--dry-run`. |
 | `--timeout-secs` | Bounds the network calls of the check. Requires `--json`. Conflicts with `--apply`. |

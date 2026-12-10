@@ -474,6 +474,9 @@ echo \"Summarize this\" | rocm chat --provider anthropic")]
     /// Check for a newer ROCm package and optionally install it.
     ///
     /// Without --apply or --dry-run, only reports whether an update is available.
+    /// The check, which --dry-run runs first, prepares no Python and changes no
+    /// installed runtime, but on a ROCm 10 or newer wheel runtime it can
+    /// download the managed `uv`.
     /// Pass --dry-run to preview what --apply would do, --apply to install it, and
     /// add --activate to make the new install the default afterward.
     #[command(after_help = "EXAMPLES:\n  \
@@ -492,7 +495,7 @@ rocm update --json")]
         /// Use the updated ROCm install as the default after installing it.
         #[arg(long)]
         activate: bool,
-        /// Show what would happen without changing files.
+        /// Show what would happen without installing a runtime.
         #[arg(long)]
         dry_run: bool,
         /// Accepted for consistency with other mutating commands; applying never prompts.
