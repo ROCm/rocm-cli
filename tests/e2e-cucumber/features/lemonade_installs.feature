@@ -205,8 +205,8 @@ Feature: Lemonade installs on disk
   # A stand-in Lemonade server answers the install request with a scripted
   # stream, so these download nothing, need no GPU and run on the blocking mock
   # lane. They need the `rocm/e2e-test-hooks` build `cargo xtask e2e` makes: it
-  # sends the install request to the stand-in, shortens the ten seconds of
-  # silence a user is allowed to one second, and shortens how long a silent
+  # sends the install request to the stand-in, shortens the eight-second heartbeat
+  # period to one second, and shortens how long a silent
   # Lemonade is waited on from fifteen minutes to two seconds. That the real
   # limit is no more than ten seconds is held by a unit test in
   # crates/rocm-core/src/step_progress.rs. The scripted install ends once the

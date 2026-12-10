@@ -257,10 +257,12 @@ fn refusal_reason(response: ureq::Response) -> String {
         .unwrap_or_else(|| body.trim().to_owned())
 }
 
-/// Why the request was not repeated, after a failure of the request or its stream that no `error`
-/// event reported.
+/// Why the request was not repeated when the install failed after Lemonade said it
+/// was complete, whether an `error` event or a lost stream reported it.
 pub(crate) const NOT_RETRIED_AFTER_COMPLETE: &str =
     "the install failed after Lemonade said it was complete, so the request was not repeated";
+/// Why the request was not repeated when the request or its stream failed before
+/// `complete` without an `error` event.
 pub(crate) const NOT_RETRIED_STREAM_LOST: &str = "Lemonade's install request failed before it finished, and a second request could overlap an install Lemonade is still running, so the request was not repeated";
 
 /// A failure of an install request that must not be followed by a second one, which
@@ -280,11 +282,14 @@ pub(crate) const NOT_RETRIED_STREAM_LOST: &str = "Lemonade's install request fai
 ///   backend awaits an update. So a second request for the same backend finds the
 ///   runtime in place and answers `complete`: a failed install reported as done.
 /// - **The request or its stream failing before `complete`** (it broke, or went
-///   silent for the stall limit, once the request had been sent). `lemond` runs the install inside the request and notices a client that
-///   left only when its next write fails (`Server::stream_download_operation` in
-///   `src/cpp/server/server.cpp`); a request with `subscribe` true, as this one is,
-///   has no deduplication, and `install_backend` takes no lock of its own. So the
-///   install can still be running when a second request starts beside it.
+///   silent for the stall limit, once the request had been sent). `lemond` runs the
+///   install inside the request and notices a client that left only when its next
+///   write fails (`Server::stream_download_operation` in
+///   `src/cpp/server/server.cpp`). At the pinned Lemonade the streamed request this
+///   client sends (`"stream": true` in `install_request_body`) is not deduplicated,
+///   and `install_backend` takes no lock of its own; that source is not in this
+///   repository, and `docs/engine-plugins.md` says to read it again on a bump. So
+///   the install can still be running when a second request starts beside it.
 ///
 /// An `error` event before `complete` is not this: the install has ended, and a
 /// second request is the retry it was written for.
@@ -898,6 +903,10 @@ mod tests {
             format!("{error}"),
             "Lemonade refused to install the llamacpp:rocm backend (HTTP 400): Cannot install llamacpp:rocm: unsupported"
         );
+        assert!(
+            error.downcast_ref::<NotRetried>().is_none(),
+            "a refusal ended the install, so the one retry may follow it: {error:#}"
+        );
     }
 
     #[test]
@@ -943,6 +952,10 @@ mod tests {
                 "could not reach Lemonade at http://127.0.0.1:{port}/api/v1/install"
             )),
             "{error:#}"
+        );
+        assert!(
+            error.downcast_ref::<NotRetried>().is_none(),
+            "nothing was sent to a Lemonade that could not be reached, so the retry may follow: {error:#}"
         );
     }
 
@@ -1049,6 +1062,33 @@ mod tests {
             error.downcast_ref::<NotRetried>().map(NotRetried::context),
             Some(NOT_RETRIED_STREAM_LOST),
             "a server that took the request may be installing, so it is not retried: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_response_head_with_too_many_header_fields_is_not_retried() {
+        let (endpoint, server) = serve(|stream| {
+            // More fields than `ureq` reads (100): its `BadHeader` comes after the
+            // request was sent, unlike the one it raises for a request header.
+            stream.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+            for index in 0..150 {
+                write!(stream, "X-Field-{index}: x\r\n").unwrap();
+            }
+            stream.write_all(b"\r\n").unwrap();
+        });
+        let error = install_backend_at(
+            &endpoint,
+            "rocm",
+            None,
+            Duration::from_secs(5),
+            &reporting(&SharedBuf::default()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            error.downcast_ref::<NotRetried>().map(NotRetried::context),
+            Some(NOT_RETRIED_STREAM_LOST),
+            "a server that took the request may be installing, so it is not retried: {error:#}"
         );
     }
 

@@ -695,9 +695,10 @@ fn try_llamacpp_backend_alignment(
     // every install runs in its own `lemond`, which `install_best_llamacpp_backend`
     // (`llamacpp_backend.rs`) force-stops and waits for before it returns, so a later
     // attempt cannot overlap this one. A later request answered `complete` for an install
-    // that failed after it (`NotRetried` in `backend_install.rs`) is not caught here
-    // either: the attempt counts only when `llamacpp_backend_alignment_succeeded` also
-    // finds a binary that resolves against the active ROCm SDK.
+    // that failed after it (`NotRetried` in `backend_install.rs`) is not guarded against
+    // here either; `llamacpp_backend_alignment_succeeded` only requires that the backend
+    // binary found resolves against the active ROCm SDK, which says nothing about
+    // whether Lemonade's own runtime step finished.
     let install_result = install_best_llamacpp_backend(manifest, force_reinstall);
     // `ensure_best_llamacpp_backend` records the backend it attempted into
     // `manifest.backend_name` before the fallible install step runs, so this is accurate
@@ -2060,6 +2061,10 @@ mod tests {
             "one install request, and no forced second one"
         );
         assert!(flow.warnings.is_empty(), "{:?}", flow.warnings);
+        assert_eq!(
+            flow.pin_file, "KEPT",
+            "the restore is skipped, so the pins stay as they were"
+        );
         fs::remove_dir_all(&flow.dir).ok();
     }
 
