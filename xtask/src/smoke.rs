@@ -363,7 +363,10 @@ fn is_release_tag(git_ref: &str) -> bool {
 /// tag `vX.Y.Z` (see [`is_release_tag`]) is reported with that one leading `v`
 /// removed, and every other resolved ref, `main` included, as `0.0.0-dev`
 /// rather than the workspace package version. It is derived from the ref
-/// alone, so a tag build that printed `0.0.0-dev` fails.
+/// alone, so a tag build that printed `0.0.0-dev` fails. It does not model a
+/// nightly, whose version comes from the highest `v*` tag: only the two "Build
+/// release binaries" steps of nightly.yml set `ROCM_CLI_NIGHTLY_DATE`, and
+/// neither runs this smoke test, which nightly.yml checks for itself instead.
 fn expected_version(git_ref: &str) -> &str {
     if is_release_tag(git_ref) {
         &git_ref[1..]

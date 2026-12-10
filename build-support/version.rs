@@ -5,10 +5,9 @@
 //! Shared by the `build.rs` of every crate that reports a version (`rocm`,
 //! `rocmd`, `rocm-dash-daemon`, `rocm-dash-tui`), each of which mounts this file
 //! with `#[path]`. Embeds the string `rocm version` and `-V`/`--version` print.
-//! `format_cli_version` turns the
-//! ref this file already resolves (the release tag for a tag build, otherwise
-//! the branch name, otherwise `unknown`) and the commit hash into one value,
-//! `ROCM_CLI_VERSION`:
+//! `format_cli_version` turns the ref this file already resolves (the release
+//! tag for a tag build, otherwise the branch name, otherwise `unknown`) and
+//! the commit hash into one value, `ROCM_CLI_VERSION`:
 //!
 //! - exact tag `vX.Y.Z`, optionally with a `-pre` or `+build` suffix of
 //!   ASCII letters, digits, `.`, `-` and `+` ([`RELEASE_TAG_PATTERN`]) →
@@ -17,13 +16,15 @@
 //!   `0.0.0-dev (branch <ref>, commit <hash>)`, which is not a release
 //! - unresolved ref (`unknown`: no tag, no branch, no git) →
 //!   `<CARGO_PKG_VERSION> (ref unknown, commit <hash>)`
-//!
 //! - a nightly (`ROCM_CLI_NIGHTLY_DATE=YYYYMMDD` set, ref not a release tag) →
 //!   `<X.(Y+1).0>-nightly.<date> (branch <ref>, commit <hash>)`, where `vX.Y.Z`
 //!   is the highest stable `v*` tag ([`nightly_version`])
 //!
 //! `ROCM_CLI_VERSION_NUMBER` is that leading version on its own, and
 //! `ROCM_CLI_VERSION_REF` and `ROCM_CLI_GIT_HASH` stay set to the inputs.
+//! A crate that prints only the number calls [`emit_version_number_env`]
+//! instead, which sets just `ROCM_CLI_VERSION_NUMBER` and so is not rebuilt
+//! by every commit.
 //!
 //! A ref that resolved to the literal name `unknown` (a branch or
 //! `ROCM_CLI_RELEASE_REF` of that name) is indistinguishable from one that did
@@ -42,12 +43,31 @@ use std::process::Command;
 /// crate whose build script calls it. Every crate that reports a version calls
 /// this one function, so they resolve the same ref and format the same string.
 pub fn emit_version_env() {
+    emit(true);
+}
+
+/// Like [`emit_version_env`], for a crate that prints only the leading
+/// version (`ROCM_CLI_VERSION_NUMBER`) and never the commit hash. It sets just
+/// that variable and does not watch the branch ref, so a new commit on the
+/// same branch does not rebuild the crate, which `ROCM_CLI_GIT_HASH` would.
+/// The number cannot change with a commit except by landing on a tagged one,
+/// and a tag created afterwards is watched through `refs/tags`. A fast-forward
+/// onto an already tagged commit is the one transition missed until another
+/// rebuild trigger fires; a release build starts from a clean checkout, so it
+/// is never affected.
+pub fn emit_version_number_env() {
+    emit(false);
+}
+
+/// `full` selects the whole set of variables and watches the branch ref;
+/// otherwise only `ROCM_CLI_VERSION_NUMBER` is set.
+fn emit(full: bool) {
     // Watch both HEAD and its resolved ref because HEAD itself does not change
     // when a commit advances the current branch, plus the tags directory so a
     // freshly created tag invalidates a build that ran before it existed.
     // Resolves the per-worktree and common Git directories instead of
     // assuming `.git` is a directory.
-    for path in git_watch_paths(Path::new(".")) {
+    for path in git_watch_paths(Path::new("."), full) {
         println!("cargo:rerun-if-changed={}", path.display());
     }
     println!("cargo:rerun-if-env-changed=ROCM_CLI_RELEASE_REF");
@@ -57,8 +77,6 @@ pub fn emit_version_env() {
     println!("cargo:rerun-if-env-changed=ROCM_CLI_NIGHTLY_DATE");
 
     let version_ref = ref_descriptor();
-    let git_hash =
-        run_git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
     // Cargo always sets this for the package whose build script is running.
     // An empty value is not a version; `format_cli_version` substitutes one.
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
@@ -77,19 +95,23 @@ pub fn emit_version_env() {
         nightly_version(latest, &date)
     });
 
-    println!("cargo:rustc-env=ROCM_CLI_VERSION_REF={version_ref}");
-    // Set only for a nightly build, so the test that ties the exports to the
-    // formatter can pass the same input the build used.
-    if let Some(nightly) = &nightly {
-        println!("cargo:rustc-env=ROCM_CLI_VERSION_NIGHTLY={nightly}");
+    if full {
+        let git_hash =
+            run_git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
+        println!("cargo:rustc-env=ROCM_CLI_VERSION_REF={version_ref}");
+        // Set only for a nightly build, so the test that ties the exports to the
+        // formatter can pass the same input the build used.
+        if let Some(nightly) = &nightly {
+            println!("cargo:rustc-env=ROCM_CLI_VERSION_NIGHTLY={nightly}");
+        }
+        println!("cargo:rustc-env=ROCM_CLI_GIT_HASH={git_hash}");
+        // The only string `-V`/`--version` and `rocm version` print. Formatting
+        // it here, once, is what keeps those surfaces from disagreeing.
+        println!(
+            "cargo:rustc-env=ROCM_CLI_VERSION={}",
+            format_cli_version(&version_ref, &git_hash, &pkg_version, nightly.as_deref())
+        );
     }
-    println!("cargo:rustc-env=ROCM_CLI_GIT_HASH={git_hash}");
-    // The only string `-V`/`--version` and `rocm version` print. Formatting
-    // it here, once, is what keeps those surfaces from disagreeing.
-    println!(
-        "cargo:rustc-env=ROCM_CLI_VERSION={}",
-        format_cli_version(&version_ref, &git_hash, &pkg_version, nightly.as_deref())
-    );
     // Its leading version on its own, for one-token fields (`rocm update`'s
     // `cli: installed=`, a problem report's `cli_version`). Exported from the
     // same function rather than cut back out of the string above, so no
@@ -175,8 +197,14 @@ fn displayed_version(version_ref: &str, cargo_pkg_version: &str, nightly: Option
 /// Anything but eight ASCII digits is ignored, so a typo cannot put free text
 /// into the version.
 fn nightly_date() -> Option<String> {
-    let date = env::var("ROCM_CLI_NIGHTLY_DATE").ok()?;
-    (date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())).then_some(date)
+    nightly_date_from(env::var("ROCM_CLI_NIGHTLY_DATE").ok().as_deref())
+}
+
+/// [`nightly_date`] for an already read value, so the eight-digit rule can be
+/// tested without touching the process environment.
+fn nightly_date_from(value: Option<&str>) -> Option<String> {
+    let date = value?;
+    (date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())).then(|| date.to_owned())
 }
 
 /// The highest stable release tag in `git tag --list 'v*' --sort=-v:refname`
@@ -299,7 +327,10 @@ fn ref_descriptor() -> String {
     }
 }
 
-fn git_watch_paths(cwd: &Path) -> Vec<PathBuf> {
+/// `follow_commits` adds the resolved branch ref and `packed-refs`, the files a
+/// commit on the current branch changes. [`emit_version_number_env`] leaves
+/// them out because no commit changes the number it embeds.
+fn git_watch_paths(cwd: &Path, follow_commits: bool) -> Vec<PathBuf> {
     // Production calls this with a relative `cwd` ("."); resolving to an
     // absolute base first is what makes every path below actually absolute,
     // rather than merely relative-looking-absolute (`./../../.git/...`) —
@@ -342,10 +373,12 @@ fn git_watch_paths(cwd: &Path) -> Vec<PathBuf> {
     // missed until some other rebuild trigger fires: a far smaller gap than
     // recompiling on every single build, forever.
     let mut watched_refs = Vec::new();
-    if let Some(reference) = run_git_at(&cwd, &["symbolic-ref", "-q", "HEAD"]) {
-        watched_refs.push(common_dir.join(reference));
+    if follow_commits {
+        if let Some(reference) = run_git_at(&cwd, &["symbolic-ref", "-q", "HEAD"]) {
+            watched_refs.push(common_dir.join(reference));
+        }
+        watched_refs.push(common_dir.join("packed-refs"));
     }
-    watched_refs.push(common_dir.join("packed-refs"));
     watched_refs.push(common_dir.join("refs").join("tags"));
     for watched in watched_refs {
         if watched.exists() {
@@ -383,7 +416,7 @@ fn run_git_at(cwd: &Path, args: &[&str]) -> Option<String> {
 mod tests {
     use super::{
         RELEASE_TAG_PATTERN, RELEASE_VERSION_MAX_LEN, cli_version_number, format_cli_version,
-        git_watch_paths, latest_stable_tag, nightly_version, release_version,
+        git_watch_paths, latest_stable_tag, nightly_date_from, nightly_version, release_version,
     };
     use std::fs;
     use std::path::Path;
@@ -477,7 +510,7 @@ mod tests {
         let relative_repo = repo
             .strip_prefix(manifest_dir)
             .expect("repo is under the manifest dir");
-        let paths = git_watch_paths(relative_repo);
+        let paths = git_watch_paths(relative_repo, true);
         fs::remove_dir_all(&repo).expect("remove temporary repository");
 
         assert_eq!(
@@ -503,7 +536,7 @@ mod tests {
         let relative_repo = repo
             .strip_prefix(manifest_dir)
             .expect("repo is under the manifest dir");
-        let paths = git_watch_paths(relative_repo);
+        let paths = git_watch_paths(relative_repo, true);
         fs::remove_dir_all(&repo).expect("remove temporary repository");
         assert_eq!(paths.len(), 4);
         assert!(
@@ -550,7 +583,7 @@ mod tests {
         let relative_repo = repo
             .strip_prefix(manifest_dir)
             .expect("repo is under the manifest dir");
-        let paths = git_watch_paths(relative_repo);
+        let paths = git_watch_paths(relative_repo, true);
         fs::remove_dir_all(&repo).expect("remove temporary repository");
 
         assert_eq!(
@@ -657,6 +690,96 @@ mod tests {
             format_cli_version("v1.2.3-rc.1+build.5", "abcdef1", "0.1.0", None),
             "1.2.3-rc.1+build.5 (tag v1.2.3-rc.1+build.5, commit abcdef1)"
         );
+    }
+
+    /// The number-only variant leaves the branch ref and `packed-refs` out,
+    /// which are the files a commit on the current branch changes; the full
+    /// one keeps them (the tests above). HEAD and `refs/tags` stay watched.
+    #[test]
+    fn git_watch_paths_without_follow_commits_skip_the_branch_ref_and_packed_refs() {
+        let repo = init_test_repo("number-only");
+        commit_something(&repo);
+        fs::write(repo.join(".git").join("packed-refs"), "").expect("create packed-refs");
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let relative_repo = repo
+            .strip_prefix(manifest_dir)
+            .expect("repo is under the manifest dir");
+        let paths = git_watch_paths(relative_repo, false);
+        fs::remove_dir_all(&repo).expect("remove temporary repository");
+
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths[0].ends_with(Path::new("HEAD")));
+        assert!(paths[1].ends_with(Path::new("refs").join("tags")));
+    }
+
+    /// The nightly date is exactly eight ASCII digits; anything else is
+    /// ignored so free text cannot reach the version. Each near miss breaks
+    /// one half of the rule (length, or the digit test).
+    #[test]
+    fn nightly_date_is_exactly_eight_ascii_digits() {
+        assert_eq!(
+            nightly_date_from(Some("20261203")),
+            Some("20261203".to_owned())
+        );
+        for ignored in [
+            None,
+            Some(""),
+            Some("2026120"),
+            Some("202612031"),
+            Some("2026-12-3"),
+            Some("2026120a"),
+            Some("20261203\n"),
+            // Eight characters, all numeric in Unicode, none ASCII digits.
+            Some("\u{0661}\u{0662}\u{0663}\u{0664}"),
+        ] {
+            assert_eq!(nightly_date_from(ignored), None, "{ignored:?}");
+        }
+    }
+
+    /// A nightly gets its version from `ROCM_CLI_NIGHTLY_DATE` and from the
+    /// `v*` tags in the checkout. Nothing else runs the build with both: the
+    /// first nightly after a change would be the first check. So this ties
+    /// the wiring in nightly.yml to the build script: each "Build release
+    /// binaries" step (the manylinux container, then Windows) receives the
+    /// date, and the checkout before it fetches tags.
+    #[test]
+    fn nightly_workflow_gives_both_builds_the_date_and_the_tags() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workflow = fs::read_to_string(root.join(".github/workflows/nightly.yml"))
+            .expect("read nightly.yml")
+            .replace("\r\n", "\n");
+        let step = "- name: Build release binaries\n";
+        let starts: Vec<usize> = workflow.match_indices(step).map(|(at, _)| at).collect();
+        assert_eq!(
+            starts.len(),
+            2,
+            "one build step per platform in nightly.yml"
+        );
+
+        let forwarded = [
+            // `docker run` does not inherit the step's environment.
+            r#"-e ROCM_CLI_NIGHTLY_DATE="${NIGHTLY_DATE}""#,
+            "ROCM_CLI_NIGHTLY_DATE: ${{ needs.nightly.outputs.date }}",
+        ];
+        for (at, needle) in starts.iter().zip(forwarded) {
+            let before = &workflow[..*at];
+            let checkout = before
+                .rfind("actions/checkout@")
+                .expect("a checkout before the build");
+            assert!(
+                before[checkout..].contains("fetch-tags: true"),
+                "the checkout before the build step at byte {at} does not fetch tags"
+            );
+            let build = &workflow[*at..];
+            let end = build[step.len()..]
+                .find("- name: ")
+                .map_or(build.len(), |next| next + step.len());
+            assert!(
+                build[..end].contains(needle),
+                "the build step at byte {at} lacks `{needle}`"
+            );
+        }
     }
 
     #[test]

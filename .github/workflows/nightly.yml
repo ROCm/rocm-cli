@@ -194,6 +194,23 @@ jobs:
               cargo build --release -p rocm -p rocmd -p xtask
             '
 
+      # build-support/version.rs only warns when no stable `v*` tag is found
+      # (an unfetched tag, or git unusable inside the manylinux container), and
+      # the binary then reports `0.0.0-nightly.<date>` while the asset names
+      # show only the date. Run the binary and fail instead. The same check
+      # shows the date reached the build.
+      - name: Check the nightly binary's version
+        if: steps.check.outputs.skip != 'true'
+        env:
+          NIGHTLY_DATE: ${{ steps.meta.outputs.date }}
+        run: |
+          OUTPUT="$(target/release/rocm --version)"
+          if [[ "${OUTPUT}" == "rocm-cli 0.0.0-"* || "${OUTPUT}" != "rocm-cli "*"-nightly.${NIGHTLY_DATE} ("*", commit "*")" ]]; then
+            echo "nightly binary reports '${OUTPUT}', expected 'rocm-cli X.Y.0-nightly.${NIGHTLY_DATE} (<ref>, commit <hash>)' with X.Y.0 from the latest v* tag" >&2
+            exit 1
+          fi
+          echo "nightly binary reports: ${OUTPUT}"
+
       - name: Package nightly bundle
         if: steps.check.outputs.skip != 'true'
         env:
@@ -301,6 +318,19 @@ jobs:
           # The date from the `nightly` job, so both platforms report one version.
           ROCM_CLI_NIGHTLY_DATE: ${{ needs.nightly.outputs.date }}
         run: cargo build --release -p rocm -p rocmd -p xtask
+
+      # See the Linux job's "Check the nightly binary's version" step.
+      - name: Check the nightly binary's version
+        shell: pwsh
+        env:
+          NIGHTLY_DATE: ${{ needs.nightly.outputs.date }}
+        run: |
+          $output = (& .\target\release\rocm.exe --version | Out-String).Trim()
+          $nightly = "-nightly.$($env:NIGHTLY_DATE) ("
+          if ($output.StartsWith('rocm-cli 0.0.0-', [StringComparison]::Ordinal) -or -not ($output.StartsWith('rocm-cli ', [StringComparison]::Ordinal) -and $output.Contains($nightly) -and $output.EndsWith(')', [StringComparison]::Ordinal))) {
+            throw "nightly binary reports '$output', expected 'rocm-cli X.Y.0$nightly<ref>, commit <hash>)' with X.Y.0 from the latest v* tag"
+          }
+          Write-Host "nightly binary reports: $output"
 
       - name: Package Windows bundle
         shell: pwsh

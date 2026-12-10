@@ -232,7 +232,10 @@ async fn user_previews_driver_install_plan(world: &mut E2eWorld) {
 /// characters after the `v` (`RELEASE_TAG_PATTERN` and
 /// `RELEASE_VERSION_MAX_LEN` there), is that version without its leading `v`; any other
 /// resolved ref (`main`, a feature branch, `vllm`, `v0.2`) is `0.0.0-dev`.
-/// The `unknown` ref is not covered: both callers reject it first.
+/// The `unknown` ref is not covered: both callers reject it first. A nightly is
+/// not modelled either: its version comes from the highest `v*` tag, and only
+/// the two "Build release binaries" steps of nightly.yml set
+/// `ROCM_CLI_NIGHTLY_DATE`, so no binary this harness builds is a nightly.
 pub(crate) fn expected_leading_version(reference: &str) -> &str {
     const NON_RELEASE: &str = "0.0.0-dev";
     let Some(rest) = reference.strip_prefix('v') else {

@@ -33,14 +33,11 @@ mod tests {
     /// version `build-support/version.rs` resolves for `rocm --version`, not the
     /// workspace package version, which is not bumped per release. Reverting
     /// `DAEMON_VERSION` to `CARGO_PKG_VERSION` fails this on any non-release
-    /// build, where the resolved version is `0.0.0-dev`.
+    /// build, where the resolved version is `0.0.0-dev`. That the CLI's whole
+    /// string leads with the same number is checked in `rocm`, which prints it
+    /// (`version_surfaces_share_one_build_script_string`).
     #[test]
     fn daemon_version_is_the_version_the_cli_reports() {
         assert_eq!(DAEMON_VERSION, env!("ROCM_CLI_VERSION_NUMBER"));
-        assert!(
-            env!("ROCM_CLI_VERSION").starts_with(&format!("{DAEMON_VERSION} (")),
-            "{DAEMON_VERSION} does not lead {}",
-            env!("ROCM_CLI_VERSION")
-        );
     }
 }

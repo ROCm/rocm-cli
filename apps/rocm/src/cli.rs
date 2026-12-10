@@ -1067,7 +1067,10 @@ mod tests {
         // all land here, and none of them may report the workspace package
         // version.
         if reference != "unknown" && reference.strip_prefix('v') != Some(number.as_str()) {
-            assert_eq!(number, "0.0.0-dev", "{full}");
+            // A build made with `ROCM_CLI_NIGHTLY_DATE` leads with the nightly
+            // version instead; the build script exports it for this check.
+            let expected = option_env!("ROCM_CLI_VERSION_NIGHTLY").unwrap_or("0.0.0-dev");
+            assert_eq!(number, expected, "{full}");
             assert_ne!(number, env!("CARGO_PKG_VERSION"));
         }
         if reference == "unknown" {
