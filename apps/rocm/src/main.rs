@@ -63,6 +63,7 @@ mod runtime_registry;
 mod runtime_services;
 mod runtime_uninstall;
 mod runtimes_cmd;
+mod serve_aim;
 mod serve_cmd;
 mod serve_device_probe;
 mod serve_engine_select;
@@ -1014,8 +1015,10 @@ fn dispatch(cli: Cli) -> Result<()> {
 /// internal verbs (e.g. `__engine-stdio`, `mcp-call`) into the completion
 /// scripts. clap 4.x has no API to remove a subcommand from an existing
 /// `Command`, so we rebuild the root from the derived definition while dropping
-/// every hidden subcommand. This keeps the generated completions in sync with
-/// what `--help` shows, at every nesting level.
+/// every hidden subcommand. The same holds for `hide = true` arguments (the
+/// bash generator offers a hidden `--chat-mock`), so those are dropped too. This
+/// keeps the generated completions in sync with what `--help` shows, at every
+/// nesting level.
 fn completion_command() -> clap::Command {
     without_hidden_subcommands(Cli::command())
 }
@@ -1039,7 +1042,8 @@ fn without_hidden_subcommands(cmd: clap::Command) -> clap::Command {
 }
 
 /// Rebuild a `Command` without any subcommands, preserving the fields that
-/// matter for completion generation (name, metadata, args, key settings).
+/// matter for completion generation (name, metadata, visible args, key
+/// settings).
 fn strip_subcommands(cmd: clap::Command) -> clap::Command {
     let mut bare = clap::Command::new(cmd.get_name().to_owned());
     if let Some(about) = cmd.get_about() {
@@ -1060,7 +1064,7 @@ fn strip_subcommands(cmd: clap::Command) -> clap::Command {
     for alias in cmd.get_visible_aliases() {
         bare = bare.visible_alias(alias.to_owned());
     }
-    for arg in cmd.get_arguments() {
+    for arg in cmd.get_arguments().filter(|arg| !arg.is_hide_set()) {
         bare = bare.arg(arg.clone());
     }
     if cmd.is_subcommand_required_set() {
@@ -1740,6 +1744,46 @@ pub(crate) mod tests {
         assert!(
             full_names.iter().any(|n| n == "__engine-stdio"),
             "runtime command tree must retain hidden verbs for dispatch; got {full_names:?}"
+        );
+    }
+
+    #[test]
+    fn completion_command_excludes_hidden_arguments() {
+        use clap_complete::Shell;
+        let mut completion = completion_command();
+        let has_arg = |command: &clap::Command, subcommand: &str, arg: &str| {
+            command
+                .find_subcommand(subcommand)
+                .unwrap_or_else(|| panic!("no `{subcommand}` subcommand"))
+                .get_arguments()
+                .any(|candidate| candidate.get_id() == arg)
+        };
+        // Visible arguments are preserved.
+        assert!(has_arg(&completion, "dash", "demo"));
+        assert!(has_arg(&completion, "uninstall", "force_dev_binaries"));
+        // Hidden arguments are excluded.
+        for (subcommand, arg) in [
+            ("chat", "chat_mock"),
+            ("dash", "chat_mock"),
+            ("uninstall", "force"),
+        ] {
+            assert!(
+                !has_arg(&completion, subcommand, arg),
+                "the completion tree still exposes hidden `{arg}` on `{subcommand}`"
+            );
+        }
+        // The full derived command (used for runtime dispatch) keeps them, so
+        // a hidden option is still accepted.
+        let full = Cli::command();
+        assert!(has_arg(&full, "dash", "chat_mock"));
+        assert!(has_arg(&full, "uninstall", "force"));
+        // And the generated script does not offer the flag.
+        let mut script = Vec::new();
+        clap_complete::generate(Shell::Bash, &mut completion, "rocm", &mut script);
+        let script = String::from_utf8(script).expect("completion output is valid UTF-8");
+        assert!(
+            !script.contains("--chat-mock"),
+            "the bash completions must not offer --chat-mock"
         );
     }
 

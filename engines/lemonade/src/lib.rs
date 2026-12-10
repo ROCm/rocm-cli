@@ -87,7 +87,7 @@ const BACKEND_INSTALL_FAILURE_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTAL
 /// production code. It is read here, in the install, because that is the run a
 /// mock lane can reach: the serve-time run needs a real `llama-server` under
 /// the runtime tree, which only a real Lemonade download puts there. See
-/// `serve-76` and `serve-77` in
+/// `serve-88` and `serve-89` in
 /// `tests/e2e-cucumber/features/model_serving.feature`.
 #[cfg(feature = "e2e-test-hooks")]
 const BACKEND_TEST_RUN_BINARY_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY";
