@@ -336,14 +336,7 @@ impl TuiSession {
         // `AMBIENT_ENV_TO_CLEAR` are not inherited; a scenario can still set one.
         let inherited = std::env::vars_os()
             .filter(|(key, _)| !crate::AMBIENT_ENV_TO_CLEAR.iter().any(|k| key == *k));
-        apply_terminal_env(
-            &mut cmd,
-            inherited,
-            scenario,
-            step_overrides,
-            ROWS,
-            COLS,
-        );
+        apply_terminal_env(&mut cmd, inherited, scenario, step_overrides, ROWS, COLS);
 
         let mut child = pair
             .slave

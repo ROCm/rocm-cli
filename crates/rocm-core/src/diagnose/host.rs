@@ -428,8 +428,8 @@ fn missing_plan(e: &Examination, targets: &Targets1<'_>) -> Plan1 {
 /// known. Where the arch list was not read (`arch_known` false), the targets
 /// are every GPU's, not ones the build is known to lack, and the lines say so.
 ///
-/// It carries no `project_env_notes`: it names no `pip` or `python` line to run,
-/// only the `rocm fix fix-1-arch` command whose own plan carries the note.
+/// It carries `project_env_notes` like `missing_plan`, since its comment lines
+/// point at the `pip` reinstall of a torch the user may have read from `--python`.
 fn masked_plan(e: &Examination, targets: &Targets1<'_>, arch_known: bool) -> Plan1 {
     let mut commands = vec![format!(
         "# {} picks the GPU torch runs on, and which one is not read here.",
@@ -2893,6 +2893,22 @@ mod tests {
                 .any(|c| c.starts_with("# gfx90c: rocm-cli installs no ROCm build")),
             "{:?}",
             fix.commands
+        );
+    }
+
+    #[test]
+    fn a_masked_host_diagnosed_through_python_carries_the_project_env_note() {
+        let mut e = igpu_dgpu_host_with_torch(vec!["gfx1030".to_owned()]);
+        e.env
+            .insert("HIP_VISIBLE_DEVICES".to_owned(), "1".to_owned());
+        e.framework_source = "python-flag".to_owned();
+        let fix = check_1_arch_not_in_wheel(&e, "").fix.expect("fix-1 fires");
+        assert!(
+            fix.notes
+                .iter()
+                .any(|n| n.contains("the interpreter --python named")),
+            "{:?}",
+            fix.notes
         );
     }
 

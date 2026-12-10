@@ -1038,6 +1038,9 @@ fn stop_managed_services(
         }
         let mut cmd = std::process::Command::new(rocm_binary());
         cmd.args(["services", "stop", service_id, "--yes"]);
+        for key in AMBIENT_ENV_TO_CLEAR {
+            cmd.env_remove(key);
+        }
         // The scenario's own environment (`E2eWorld::isolate_env`), not a rebuilt
         // subset of it: the cache directory in particular is not always
         // `root/cache` (a CI lane redirects it to a shared dir, see `cache_dir_for`),
@@ -1388,16 +1391,17 @@ pub fn run_rocm_with_env(
     run_rocm_with_env_and_unset(world, args, envs, &[])
 }
 
-/// Shell variables cleared from every command a scenario runs.
+/// Shell variables cleared from every command a scenario runs, and from the
+/// shell a PTY session inherits.
 ///
-/// An activated Python environment adds a note to what `rocm diagnose` prints,
-/// and the others change which environments the CLI counts as its own or where
-/// it looks for them. A scenario that wants one sets it through `command_env`.
-pub const AMBIENT_ENV_TO_CLEAR: [&str; 4] = [
+/// An activated Python environment (`VIRTUAL_ENV`) makes `rocm diagnose` print a
+/// hint on stderr, and the other two change which Python the CLI uses and where
+/// it looks for its own environments. A scenario that wants one sets it through
+/// `command_env`.
+pub const AMBIENT_ENV_TO_CLEAR: [&str; 3] = [
     "VIRTUAL_ENV",
-    "ROCM_CLI_ENV_ID",
     "ROCM_CLI_PYTHON",
-    "ROCM_CLI_ENGINE_ENVS_ROOT",
+    rocm_core::ENGINE_ENVS_ROOT_ENV,
 ];
 
 /// Like [`run_rocm_with_env`], but first removes each of `unset` from the env.

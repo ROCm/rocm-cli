@@ -3488,8 +3488,11 @@ Linux:
 python3 -m venv cpu-env
 cpu-env/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
 python3 -m venv rocm-env
-rocm-env/bin/pip install torch --index-url https://download.pytorch.org/whl/rocm7.14
+rocm-env/bin/pip install torch --index-url https://download.pytorch.org/whl/rocm<X.Y>
 ```
+
+With `<X.Y>` the ROCm release `rocm examine` reports, or a different one to
+test a mismatch.
 
 Windows (PowerShell), with the ROCm wheel from TheRock's Windows index for
 your HIP SDK release in place of the second install line:

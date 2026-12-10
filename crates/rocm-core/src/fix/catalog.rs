@@ -454,7 +454,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         verify: "python -c \"import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available())\"",
         verify_linux: None,
         notes: &[
-            "Run `pip` and `python` as the interpreter of the environment the diagnosis read (`<interpreter> -m pip ...`): a bare `pip` changes whichever environment is on PATH. When `--python` pointed the diagnosis at an environment, `rocm diagnose --json` names its interpreter under python_environment.",
+            "The commands here show a bare `pip` and `python`. Run each as the interpreter of the environment the diagnosis read (`<interpreter> -m pip ...`) instead: a bare `pip` changes whichever environment is on PATH. When `--python` pointed the diagnosis at an environment, `rocm diagnose --json` names its interpreter under python_environment.",
         ],
         doc_url: Some(
             "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html",
@@ -590,7 +590,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         verify: "powershell -NoProfile -Command \"& (Join-Path ([Environment]::GetEnvironmentVariable('HIP_PATH')) 'bin\\hipInfo.exe') | Select-Object -First 5\"",
         verify_linux: None,
         notes: &[
-            "If you only need PyTorch on Windows AMD and don't need the C/C++ HIP toolchain, the TheRock wheels bundle their own HIP runtime and may not require a system HIP SDK install.",
+            "If you only need PyTorch on Windows AMD and don't need the C/C++ HIP toolchain, the TheRock wheels bundle their own HIP runtime and may not require a system HIP SDK install. A torch that `rocm diagnose --python` read from a project environment and that loads a HIP library of its own needs no system SDK either.",
         ],
         doc_url: Some("https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html"),
         applies_on: PRINT_ON_WINDOWS,

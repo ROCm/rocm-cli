@@ -735,7 +735,8 @@ mod tests {
                 let diagnosis = check.run(examination, symptom, *engine);
                 let json = serde_json::to_string(&diagnosis).expect("a Diagnosis serializes");
                 assert!(
-                    json.is_ascii() || !hip_library_is_ascii,
+                    json.is_ascii()
+                        || (!hip_library_is_ascii && diagnosis.id == "fix-8-wheel-rocm"),
                     "{label}: diagnosis `{}` carries non-ASCII text, which renders as \
                      mojibake on a Windows console using the OEM code page (ROCMAI-543): {json}",
                     diagnosis.id

@@ -11,7 +11,10 @@
 //!
 //! Relocated from `main.rs` with no behavior change; see
 //! `docs/architecture.md`. Since then `--model` has gained the GGUF estimate's
-//! flags, and `--report` ignores a model question and says so on stderr.
+//! flags, `--report` ignores a model question and says so on stderr, and
+//! `--python` points the examination at a project's own interpreter
+//! (`project_environment_interpreter`); an activated `VIRTUAL_ENV` only prints
+//! a hint to pass it.
 //! `diagnose` and `fix` are `pub(crate)`: `dispatch()` calls them through the
 //! re-import `use crate::diagnose_cmd::{diagnose, fix};`. The other functions
 //! have no caller outside this module and stay private. `diagnose` gets its `--model` verdict from
@@ -324,6 +327,11 @@ fn python_flag_command(env_root: &Path, windows: bool) -> String {
 /// hands the line to the program, so a trailing run of them is doubled.
 /// PowerShell keeps backslashes in a double-quoted string as they are and so
 /// passes the doubled run on, which Windows reads as the same folder.
+///
+/// The shared quoters in `rocm_core::quoting` do not fit the Windows case:
+/// `powershell_quote` wraps in single quotes, which `cmd.exe` keeps as part of
+/// the word, and the POSIX one is for `sh`. A line to paste has to read the same
+/// in both Windows shells, so the Windows rule is its own.
 fn quote_path_to_paste(path: &str, windows: bool) -> String {
     if !windows {
         return crate::shell_quote::shell_quote(path);

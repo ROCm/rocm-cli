@@ -135,7 +135,7 @@ pub(super) fn check_13_hip_sdk_missing(e: &Examination, symptom: &str) -> Diagno
         ],
         fix_id: "fix-13-hip-sdk-missing".to_owned(),
         verify: "powershell -NoProfile -Command \"& (Join-Path ([Environment]::GetEnvironmentVariable('HIP_PATH')) 'bin\\hipInfo.exe') | Select-Object -First 5\"".to_owned(),
-        notes: vec!["If you only need PyTorch on Windows AMD and don't need the C/C++ HIP toolchain, the TheRock wheels bundle their own HIP runtime and may not require a system HIP SDK install.".to_owned()],
+        notes: vec!["If you only need PyTorch on Windows AMD and don't need the C/C++ HIP toolchain, the TheRock wheels bundle their own HIP runtime and may not require a system HIP SDK install. A torch that `rocm diagnose --python` read from a project environment and that loads a HIP library of its own needs no system SDK either.".to_owned()],
         ..Fix::default()
     };
     finalize(
