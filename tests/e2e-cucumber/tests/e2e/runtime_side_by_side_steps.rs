@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use cucumber::{given, then, when};
 use e2e_cucumber::cli_failure_report;
 use e2e_cucumber::fixture_binary::fixture_target_name;
+use rocm_core::crypto::hex_lower;
 use sha2::{Digest as _, Sha256};
 
 use super::comfyui_steps::disable_startup_update_check;
@@ -183,7 +184,7 @@ impl Role {
         hasher.update(b"rocm-sdk-target");
         hasher.update([0]);
         hasher.update(DEVICE_TARGET.as_bytes());
-        let fingerprint = format!("{:x}", hasher.finalize());
+        let fingerprint = hex_lower(&hasher.finalize());
         format!(
             "{}-wheel-multi-arch-{}-{}",
             self.channel(),

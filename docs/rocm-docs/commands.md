@@ -38,3 +38,9 @@ tab breakdown.
 :start-after: "for the tab breakdown."
 :end-before: "## Contributing"
 ```
+
+## Command pages
+
+Some commands have a page of their own:
+
+- [ComfyUI](commands/comfyui.md)

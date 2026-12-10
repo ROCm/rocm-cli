@@ -135,13 +135,32 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
                 ),
             ) {
                 Ok(result) => {
-                    let therock::SdkInstallResult { output, mutated } = result;
+                    let therock::SdkInstallResult {
+                        output,
+                        mutated,
+                        would_refuse,
+                    } = result;
                     let finalized = if mutated {
                         finalize_successful_sdk_install(&paths)?
                     } else {
                         None
                     };
                     print!("{output}");
+                    // A preview the real install would refuse prints its plan and
+                    // then fails, so a script cannot take it for an installable plan.
+                    if let Some(reason) = would_refuse {
+                        record_cli_audit_event(
+                            &paths,
+                            "runtime",
+                            "install_sdk_dry_run",
+                            "error",
+                            format!(
+                                "sdk install dry run would be refused channel={channel} format={format_name} prefix={prefix_display} version_selector={version_selector_display}: {reason}"
+                            ),
+                            None,
+                        );
+                        bail!("dry-run: a real install would fail: {reason}");
+                    }
                     if let Some(finalized) = &finalized {
                         print_sdk_install_success(finalized);
                         // The SDK runtime wheel bundles PyTorch, whose ROCm build
