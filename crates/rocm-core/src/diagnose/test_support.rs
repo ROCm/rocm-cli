@@ -77,6 +77,36 @@ pub(super) fn igpu_dgpu_host(os_family: &str) -> Examination {
     }
 }
 
+/// An AMD discrete GPU beside an NVIDIA one, on the OS family given, as the
+/// GPU probes record them, with `env` as the tracked variables.
+pub(super) fn mixed_vendor_host(os_family: &str, env: &[(&str, &str)]) -> Examination {
+    Examination {
+        os_family: os_family.to_owned(),
+        has_amd_gpu: true,
+        has_discrete_amd: true,
+        has_nvidia_gpu: true,
+        gpus: vec![
+            Gpu {
+                name: "NVIDIA Corporation Device".to_owned(),
+                is_amd: false,
+                is_apu: Some(false),
+                ..Gpu::default()
+            },
+            Gpu {
+                gfx_target: "gfx1201".to_owned(),
+                is_amd: true,
+                is_apu: Some(false),
+                ..Gpu::default()
+            },
+        ],
+        env: env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        ..Examination::default()
+    }
+}
+
 /// A WSL2 host with the GPU stack fully in place.
 pub(super) fn wsl_base() -> Examination {
     let mut e = linux_base();

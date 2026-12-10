@@ -32,6 +32,17 @@ async fn run_storage_report(world: &mut E2eWorld) {
     world.cli_output = Some(stdout);
 }
 
+#[when("the assistant asks what ROCm CLI is keeping on disk")]
+async fn run_assistant_storage_report(world: &mut E2eWorld) {
+    let (printed, said_by_the_call, rc) =
+        crate::run_assistant_rocm_command(world, &["storage", "report"], &[]);
+    assert_eq!(
+        rc, 0,
+        "the assistant's `storage report` call failed:\n{said_by_the_call}"
+    );
+    world.cli_output = Some(printed);
+}
+
 fn report(world: &E2eWorld) -> &str {
     world
         .cli_output

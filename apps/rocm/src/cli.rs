@@ -54,7 +54,8 @@ Commands marked [preview] work but are outside the Tech Preview's supported\n\
 scope: treat them as unfinished and do not depend on their behaviour yet.\n\n\
 Run `rocm <command> --help` for details and examples on any command."
 )]
-// No global flags, no subcommand aliases and no abbreviations: the logger gate in
+// No global flags, no abbreviations and no alias of `uninstall` (other commands do
+// have aliases, such as `comfy` and `models`): the logger gate in
 // `logging::is_enabled_for` reads the subcommand as `argv[1]` and relies on that
 // (guarded by `uninstall_stays_the_first_argument_the_logger_gate_reads`).
 pub(crate) struct Cli {
@@ -462,7 +463,7 @@ echo \"Summarize this\" | rocm chat --provider anthropic")]
         )]
         tools: bool,
         /// Use the offline chat mock when launching the interactive dash chat.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         chat_mock: bool,
     },
     /// Install ROCm, drivers, or related local AI components.
@@ -693,8 +694,13 @@ rocm serve qwen --verbose --device gpu_required")]
         tool_call_parser: Option<String>,
         /// Fraction of each GPU's TOTAL VRAM that vLLM may claim for weights and
         /// KV cache (`0.0 < value <= 1.0`). Omitted by default, so vLLM applies
-        /// its own default. Lower it when a small model should not reserve most
-        /// of a large card. Applies to vLLM only.
+        /// its own default, except on a GPU that shares system memory (an APU),
+        /// where 0.3 is used and the serve output says so (not on a host with more
+        /// than one usable GPU, nor when `HIP_VISIBLE_DEVICES` or
+        /// `ROCR_VISIBLE_DEVICES` is set; a host whose usable GPUs cannot be read
+        /// counts as having one, so the default still applies there). Lower it when
+        /// a small model should not reserve most of a large card. Applies to vLLM
+        /// only.
         // Taken as a string with `allow_hyphen_values` rather than a clap `f64` so a
         // negative fraction reaches `parse_gpu_memory_utilization` and gets the domain
         // error naming the valid range, instead of clap rejecting `-0.2` as an unknown
@@ -834,7 +840,7 @@ rocm logs --search error timeout")]
         #[arg(long, conflicts_with = "replay")]
         demo: bool,
         /// Use the offline mock chat backend (no live LLM).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         chat_mock: bool,
     },
     /// Saturate a local OpenAI-compatible endpoint and report rough client-side
@@ -913,6 +919,28 @@ mod tests {
     #[test]
     fn cli_command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// The `--gpu-memory-utilization` help says what `rocm serve` applies on a GPU
+    /// that shares system memory. A doc comment cannot be built from a constant,
+    /// so the figure in it is tied to the one the serve transform uses here.
+    #[test]
+    fn the_memory_flag_help_names_the_fraction_rocm_serve_applies() {
+        let command = Cli::command();
+        let serve = command
+            .find_subcommand("serve")
+            .expect("`rocm serve` is a subcommand");
+        let help = serve
+            .get_arguments()
+            .find(|arg| arg.get_id() == "gpu_memory_utilization")
+            .and_then(|arg| arg.get_long_help().or_else(|| arg.get_help()))
+            .expect("the flag has help")
+            .to_string();
+        let applied = format!(
+            "where {} is used",
+            rocm_core::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION
+        );
+        assert!(help.contains(&applied), "{help}");
     }
 
     /// The serve wizard in the dashboard lists "automatic" followed by the
@@ -1287,6 +1315,105 @@ mod tests {
                 !examples.contains(&format!("rocm {command}")),
                 "`{command}` is marked preview, so it must not headline the examples:\n{examples}"
             );
+        }
+    }
+
+    fn repo_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("apps/rocm sits two levels below the repo root")
+            .to_path_buf()
+    }
+
+    /// The command word and the description of each `rocm ...` row of the
+    /// README's Quick reference table. The bare launcher row (`rocm`) names no
+    /// command and is skipped.
+    fn quick_reference_rows(readme: &str) -> Vec<(String, String)> {
+        let (_, after) = readme
+            .split_once("\n## Quick reference\n")
+            .expect("README.md has a `## Quick reference` section");
+        let table = after.split_once("\n## ").map_or(after, |(table, _)| table);
+        table
+            .lines()
+            .filter_map(|line| {
+                let row = line.strip_prefix("| `rocm")?;
+                let (command, description) = row.split_once("` | ")?;
+                let name = command.split_whitespace().next()?;
+                Some((
+                    name.to_owned(),
+                    description.trim_end_matches(" |").to_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn readme_quick_reference_lists_every_visible_command_with_the_help_preview_marking() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let readme =
+            std::fs::read_to_string(repo_root().join("README.md")).expect("read README.md");
+        let rows = quick_reference_rows(&readme);
+
+        let root = Cli::command();
+        let visible: BTreeMap<String, bool> = root
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+            .map(|sub| {
+                let preview = sub
+                    .get_about()
+                    .is_some_and(|about| about.to_string().starts_with("[preview]"));
+                (sub.get_name().to_owned(), preview)
+            })
+            .collect();
+
+        let listed: BTreeSet<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        let missing: Vec<&str> = visible
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !listed.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "README.md's Quick reference must list every command `rocm --help` shows; missing: {missing:?}"
+        );
+        let unknown: Vec<&str> = listed
+            .iter()
+            .copied()
+            .filter(|name| !visible.contains_key(*name))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "README.md's Quick reference names commands `rocm --help` does not show: {unknown:?}"
+        );
+
+        for (name, description) in &rows {
+            let help_says_preview = visible[name.as_str()];
+            assert_eq!(
+                description.starts_with("[preview]"),
+                help_says_preview,
+                "the Quick reference row for `rocm {name}` must start with `[preview]` exactly when `rocm --help` marks the command [preview]: {description}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_mock_is_accepted_but_not_listed_in_help() {
+        for name in ["chat", "dash"] {
+            let mut root = Cli::command();
+            let help = root
+                .find_subcommand_mut(name)
+                .unwrap_or_else(|| panic!("no `{name}` subcommand"))
+                .render_long_help()
+                .to_string();
+            assert!(
+                !help.contains("--chat-mock"),
+                "`rocm {name} --help` must not list --chat-mock:\n{help}"
+            );
+            Cli::try_parse_from(["rocm", name, "--chat-mock"]).unwrap_or_else(|error| {
+                panic!("`rocm {name} --chat-mock` must still parse: {error}")
+            });
         }
     }
 

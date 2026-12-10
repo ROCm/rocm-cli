@@ -5,7 +5,7 @@
 //! The native Windows probes: the GPU query, the HIP SDK, the Adrenalin driver and
 //! the MSVC redistributable.
 
-use super::linux_gpus::{classify_amd_marketing_name, gfx_is_apu_family};
+use super::linux_gpus::{apu_verdict_from_target, classify_amd_marketing_name, gfx_is_apu_family};
 use super::{Examination, Gpu};
 use crate::probe_exec::{MEDIUM, run};
 use std::path::Path;
@@ -30,7 +30,7 @@ pub(super) fn probe_gpus_windows(e: &mut Examination) {
 /// Split out from [`probe_gpus_windows`] so the parsing can be driven with
 /// synthetic `Win32_VideoController` output -- there is no Windows host to run
 /// the real probe against in this test suite.
-fn parse_gpus_windows_output(out: &str, e: &mut Examination) {
+pub(super) fn parse_gpus_windows_output(out: &str, e: &mut Examination) {
     for line in out.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -70,17 +70,18 @@ fn parse_gpus_windows_output(out: &str, e: &mut Examination) {
         //
         // `Win32_VideoController` hands us `PCI\VEN_1002&DEV_1636&...` in the
         // same row as the name, and the PCI-id table in the `gfx_target` module
-        // answers for parts the name table has no arm for -- every Vega iGPU
-        // among them. This probe used to drop the id and ask the name alone,
-        // so a Renoir / Lucienne / Cezanne / Barcelo laptop reported an empty
-        // `gfx_target` unless a HIP SDK was installed for `hipInfo` to fill it
-        // in: exactly the host that has no HIP SDK to ask. A device id is also
-        // the stronger answer where both have one, being the ASIC rather than
-        // the brand.
+        // answers for parts whose Windows name resolves nothing -- every gfx90c
+        // Vega iGPU (Renoir / Lucienne / Cezanne / Barcelo) among them, which
+        // Windows names only "AMD Radeon(TM) Graphics" (the name table knows
+        // those codenames, but this string carries none). This probe used to drop
+        // the id and ask the name alone, so a Renoir / Lucienne / Cezanne /
+        // Barcelo laptop reported an empty `gfx_target` unless a HIP SDK was
+        // installed for `hipInfo` to fill it in: exactly the host that has no
+        // HIP SDK to ask. A device id is also the stronger answer where both
+        // have one, being the ASIC rather than the brand.
         let (gfx_target, is_apu) = match crate::host_gpu::gfx_target_from_pnp_device_id(&pnp) {
             // `gfx_is_apu_family` knows the answer whenever the id resolved a
-            // target; the name heuristic's `is_apu` guess is only consulted
-            // when nothing identified the part.
+            // target; the name table is only consulted when the id did not.
             Some(target) => (target.to_owned(), gfx_is_apu_family(target)),
             None => classify_amd_marketing_name(&name),
         };
@@ -154,18 +155,19 @@ pub(super) fn probe_hip_sdk_windows(e: &mut Examination) {
 /// prints a block for a card the PCI-id table resolved, but that card is no
 /// longer an empty slot, so a naive "first empty slot" walk hands *its*
 /// architecture to the next card along. The concrete case: a Radeon 680M
-/// (resolved to `gfx1035` from its device id) beside an RX 6800M (in neither
-/// table). `hipInfo` prints gfx1035 then gfx1031; the first line finds the 6800M
-/// as the only empty slot and makes it a `gfx1035` APU. That inverts both
-/// `has_apu` and `has_discrete_amd`, which gate `fix-9-igpu-dgpu`, and the
-/// second line is then dropped — the discrete card ends up described as the
-/// integrated one.
+/// (resolved to `gfx1035` from its device id) beside a discrete RX 5700 XT,
+/// whose name and device id are in neither table. `hipInfo` prints gfx1035 then
+/// gfx1010; the first line finds the 5700 XT as the only empty slot and makes it
+/// a `gfx1035` APU.
+/// That inverts both `has_apu` and `has_discrete_amd`, which gate
+/// `fix-9-igpu-dgpu`, and the second line is then dropped — the discrete card
+/// ends up described as the integrated one.
 ///
 /// So an architecture already held by an identified GPU is consumed rather than
 /// assigned: one line per holder, by count, not by presence. Counting matters —
 /// two identical cards print the same name twice, and dropping every repeat
 /// would leave the second one unidentified forever.
-fn fill_unidentified_gpus_from_hipinfo(gpus: &mut [Gpu], hipinfo_stdout: &str) {
+pub(super) fn fill_unidentified_gpus_from_hipinfo(gpus: &mut [Gpu], hipinfo_stdout: &str) {
     // What the earlier, better probes already answered. Each of these has a
     // `gcnArchName` block of its own coming, which belongs to it.
     let mut already_identified: Vec<String> = gpus
@@ -181,6 +183,14 @@ fn fill_unidentified_gpus_from_hipinfo(gpus: &mut [Gpu], hipinfo_stdout: &str) {
         let Some(gfx) = crate::extract_first_gfx_token(rest) else {
             continue;
         };
+        // A known limitation: only a block whose target an identified row
+        // already holds is consumed. A row whose target is a wrong name-table
+        // guess does not claim its block -- a Windows Mendocino named only
+        // "Radeon(TM) 610M" reads gfx1036 by name while `hipInfo` prints
+        // gfx1037 -- so that block goes to the next unidentified AMD row. It
+        // takes an iGPU guessed wrong beside a card nothing identifies. Device-
+        // id rows for such parts (Mendocino's `1506`, ROCm/rocm-cli#507) would
+        // remove the guess.
         if let Some(position) = already_identified.iter().position(|held| *held == gfx) {
             already_identified.swap_remove(position);
             continue;
@@ -191,7 +201,11 @@ fn fill_unidentified_gpus_from_hipinfo(gpus: &mut [Gpu], hipinfo_stdout: &str) {
         else {
             continue;
         };
-        gpu.is_apu = Some(gfx_is_apu_family(&gfx));
+        // A row reaches here only with an empty target, so this is the
+        // "fills an empty row target" case of the rule table at
+        // `apu_verdict_from_target`, the same one the KFD membership pass
+        // applies. The rule is stated there, not here.
+        gpu.is_apu = apu_verdict_from_target(gpu.is_apu, &gfx);
         gpu.gfx_target = gfx;
     }
 }
@@ -320,7 +334,7 @@ mod tests {
         // ROCMAI-546: the real host this ticket was filed against. Windows
         // reports Renoir/Cezanne's Vega iGPU under the generic marketing name
         // "AMD Radeon(TM) Graphics", which `classify_amd_marketing_name` does
-        // not recognize (it only maps Phoenix/Strix-and-newer names) -- so
+        // not resolve (the generic name names no part) -- so
         // without the PCI-id lookup this host's `gfx_target` stays empty and
         // `info-20-gpu-no-rocm-support` can never fire on it.
         let out = "AMD Radeon(TM) Graphics\t31.0.21004.7\tPCI\\VEN_1002&DEV_1636&SUBSYS_12341002&REV_C8\\4&1a2b3c4d&0&0008";
@@ -334,12 +348,35 @@ mod tests {
     }
 
     #[test]
+    fn windows_gpu_probe_records_an_nvidia_card_beside_an_amd_one() {
+        // `fix-26-mixed-vendor-gpus` reads both: the NVIDIA card through
+        // `has_nvidia_gpu`, the AMD one as an AMD entry in `gpus`.
+        let out = "NVIDIA GeForce RTX 3090\t32.0.15.6094\tPCI\\VEN_10DE&DEV_2204&SUBSYS_38811462&REV_A1\\4&2283f625&0&0019\n\
+                   AMD Radeon RX 9070 XT\t32.0.21013.1000\tPCI\\VEN_1002&DEV_7550&SUBSYS_24161002&REV_C0\\6&3a1b7c2&0&00000019";
+        let mut e = Examination::default();
+        parse_gpus_windows_output(out, &mut e);
+        assert!(e.has_nvidia_gpu, "{:?}", e.gpus);
+        assert_eq!(
+            e.gpus.iter().filter(|g| g.is_amd).count(),
+            1,
+            "{:?}",
+            e.gpus
+        );
+        assert_eq!(
+            e.gpus.iter().filter(|g| !g.is_amd).count(),
+            1,
+            "{:?}",
+            e.gpus
+        );
+    }
+
+    #[test]
     fn windows_gpu_probe_does_not_misclassify_a_rembrandt_apu_as_discrete() {
         // Regression: the PNP-id path resolves gfx1035 for a Rembrandt/
         // Barcelo-R laptop (PNP id 164d), but `gfx_is_apu_family` used to have
         // no gfx103x arm at all, so a real iGPU reported `is_apu: Some(false)`
         // -- the opposite of what the marketing-name path ("AMD Radeon 680M")
-        // would have said via `APU_KEYWORDS`. That silently suppressed
+        // would have said. That silently suppressed
         // `fix-9-igpu-dgpu` detection on exactly the iGPU+dGPU host shape this
         // PR is otherwise improving detection for.
         let out = "AMD Radeon 680M\t31.0.21012.9\tPCI\\VEN_1002&DEV_164D&SUBSYS_14F11002&REV_C8\\3&11583659&0&08";
@@ -364,8 +401,8 @@ mod tests {
         //
         // The two inputs are made to DISAGREE on purpose, and that disagreement
         // is the whole point: PNP id `73a0` is Navi 21 (gfx1030, discrete),
-        // while the name "AMD Radeon(TM) 8060S Graphics" is one of the handful
-        // `classify_amd_marketing_name` answers for, as gfx1151 and an APU. No
+        // while the name "AMD Radeon(TM) 8060S Graphics" is one the shared
+        // marketing-name table resolves, as gfx1151 and an APU. No
         // such part ships -- which is exactly why it is the input. A pair the
         // two paths agree about passes with the PNP lookup deleted, silently
         // re-testing the marketing fallback that `marketing_name_maps_strix_halo`
@@ -385,7 +422,7 @@ mod tests {
         assert_eq!(
             gpu.is_apu,
             Some(false),
-            "`is_apu` has to follow the id's target too, not the name heuristic: {gpu:?}"
+            "`is_apu` has to follow the id's target too, not the name's: {gpu:?}"
         );
     }
 
@@ -396,8 +433,8 @@ mod tests {
     /// (`check_9_igpu_dgpu_collision`), and both are derived from `is_apu` by
     /// `summarise_gpu_categories`. A Rembrandt iGPU reported as discrete does
     /// not merely carry a wrong field: it turns the gate off on the one host
-    /// shape the check exists for. Note the dGPU's marketing name carries no
-    /// APU keyword either way, so nothing here rests on `APU_KEYWORDS`.
+    /// shape the check exists for. Both rows resolve by device id here, so
+    /// nothing in this test rests on the marketing-name table.
     #[test]
     fn a_rembrandt_laptop_with_a_discrete_card_opens_the_igpu_dgpu_gate() {
         let out = "AMD Radeon 680M\t31.0.21012.9\tPCI\\VEN_1002&DEV_164D&SUBSYS_14F11002&REV_C8\n\
@@ -416,6 +453,36 @@ mod tests {
         );
     }
 
+    /// A Ryzen 9000 desktop with an RX 9070 XT, the host shape in which HIP
+    /// crashes on enumeration while the iGPU is enabled. Windows names the
+    /// Granite Ridge iGPU only "AMD Radeon(TM) Graphics", which no name rule
+    /// recognizes, so without its device id in the PCI table it came out as a
+    /// discrete GPU with no target: `has_apu` stayed false and
+    /// `fix-9-igpu-dgpu`, the one finding that tells this user to hide the
+    /// iGPU, never fired.
+    #[test]
+    fn a_granite_ridge_desktop_with_an_rx_9070_xt_raises_the_igpu_dgpu_finding() {
+        let out = "AMD Radeon(TM) Graphics\t32.0.21045.16010\tPCI\\VEN_1002&DEV_13C0&SUBSYS_88771043&REV_C1\\4&2b6ef5ee&0&0041\n\
+                   AMD Radeon RX 9070 XT\t32.0.21045.16010\tPCI\\VEN_1002&DEV_7550&SUBSYS_2435148C&REV_C0\\4&1a2b3c4d&0&0008";
+        let mut e = Examination {
+            os_family: "windows".to_owned(),
+            ..Examination::default()
+        };
+        parse_gpus_windows_output(out, &mut e);
+        assert_eq!(e.gpus.len(), 2, "{:?}", e.gpus);
+        assert_eq!(e.gpus[0].gfx_target, "gfx1036", "{:?}", e.gpus[0]);
+        assert_eq!(e.gpus[0].is_apu, Some(true), "{:?}", e.gpus[0]);
+        assert_eq!(e.gpus[1].gfx_target, "gfx1201", "{:?}", e.gpus[1]);
+        assert_eq!(e.gpus[1].is_apu, Some(false), "{:?}", e.gpus[1]);
+        summarise_gpu_categories(&mut e);
+        let report = crate::run_diagnose(&e, "");
+        assert!(
+            report.matched.iter().any(|d| d.id == "fix-9-igpu-dgpu"),
+            "{:?}",
+            report.matched.iter().map(|d| &d.id).collect::<Vec<_>>()
+        );
+    }
+
     /// The `hipInfo` fallback must not hand an identified GPU's architecture to
     /// the card next to it.
     ///
@@ -428,8 +495,8 @@ mod tests {
     /// identify.
     ///
     /// Concretely: a Radeon 680M resolved to gfx1035 from its device id, beside
-    /// an RX 6800M that is in neither table. `hipInfo` prints gfx1035 then
-    /// gfx1031. Unguarded, the 6800M becomes a gfx1035 APU, `has_discrete_amd`
+    /// an RX 5700 XT the probe left unidentified. `hipInfo` prints gfx1035 then
+    /// gfx1010. Unguarded, the 5700 XT becomes a gfx1035 APU, `has_discrete_amd`
     /// goes false, `has_apu` is the only flag left, and `fix-9-igpu-dgpu` is
     /// suppressed on the one host shape it exists for.
     #[test]
@@ -442,15 +509,21 @@ mod tests {
                 is_apu: Some(true),
                 ..Gpu::default()
             },
-            // In neither table: no device-id arm, and "RX 6800M" carries no APU
-            // keyword, so it arrives here genuinely unidentified.
+            // Unidentified on arrival: neither table knows this card (pinned
+            // below), so the probe resolved no target for it and it carries
+            // the "not an APU" default.
             Gpu {
-                name: "AMD Radeon RX 6800M".to_owned(),
+                name: "AMD Radeon RX 5700 XT".to_owned(),
                 is_amd: true,
                 is_apu: Some(false),
                 ..Gpu::default()
             },
         ];
+        assert_eq!(
+            crate::gfx_target::gfx_target_from_amd_marketing_name(&gpus[1].name),
+            None,
+            "the second row must be a card the name table cannot identify"
+        );
         fill_unidentified_gpus_from_hipinfo(
             &mut gpus,
             "--------------------------------------------------------------------------------\n\
@@ -458,8 +531,8 @@ mod tests {
              Name:                             AMD Radeon(TM) Graphics\n\
              gcnArchName:                      gfx1035\n\
              device#                           1\n\
-             Name:                             AMD Radeon RX 6800M\n\
-             gcnArchName:                      gfx1031\n",
+             Name:                             AMD Radeon RX 5700 XT\n\
+             gcnArchName:                      gfx1010\n",
         );
         assert_eq!(
             gpus[0].gfx_target, "gfx1035",
@@ -467,7 +540,7 @@ mod tests {
             gpus[0]
         );
         assert_eq!(
-            gpus[1].gfx_target, "gfx1031",
+            gpus[1].gfx_target, "gfx1010",
             "the discrete card must get its OWN architecture line, not the one \
              already spoken for by the iGPU: {:?}",
             gpus[1]

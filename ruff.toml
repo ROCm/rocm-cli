@@ -47,7 +47,7 @@ ignore = [
 # here is restored in a `finally`.
 "scripts/vllm_route_check.py" = ["PLC0415", "PLW0603"] # import-outside-top-level + global-statement
 # The skills/rocm-doctor/ entries stay waived rather than edited: a change there on
-# main opens a "Bump rocm-doctor" pull request in amd/skills through its nightly
+# main opens a "Bump rocm-doctor" pull request in amd/skills through its
 # workflow (see the `skills/rocm-doctor/` part of AGENTS.md).
 #
 # ARG001 covers only the unused `workspace` and `case` parameters of setup() and

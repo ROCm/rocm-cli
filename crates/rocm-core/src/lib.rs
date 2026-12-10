@@ -5,6 +5,21 @@
 use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The text of [`VLLM_SHARED_MEMORY_DEFAULT_CAVEAT`], as a macro so the static
+/// `fix-16` recipe rationale (`fix/catalog.rs`) can `concat!` the same literal
+/// into its own text: a `const` cannot be spliced into one, and a sentence typed
+/// twice drifts. Defined here, ahead of the modules that use it, because
+/// `macro_rules!` is textually scoped. The `0.3` is tied to
+/// [`VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION`] by
+/// `the_caveat_names_the_fraction_rocm_serve_applies`.
+macro_rules! shared_memory_default_caveat {
+    () => {
+        "On a GPU that shares system memory (an APU), `rocm serve` already reserves 0.3 unless \
+         you chose a value, so there the ~90% above does not apply: lower the reservation \
+         below 0.3, or free memory that other applications hold."
+    };
+}
+
 pub mod amd_smi;
 pub mod anthropic_endpoint;
 #[cfg(all(test, unix))]
@@ -163,13 +178,14 @@ pub use gfx_target::{
 pub use hardware_root::host_path;
 pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice, VulkanEvidence, VulkanStatus,
-    VulkanSupport, WSL_ROCDXG_READY, WindowsGpuListing, WslHostDriverProbe, WslSummary,
-    default_engine_for_host, default_engine_for_platform, detect_gpu_driver_version,
-    detect_host_gfx_target, detect_host_gpu_diagnostics, detect_host_gpu_summary,
-    detect_host_unified_memory_gib, detect_system_ram_gib, detect_vulkan_support,
-    has_usable_amd_gpu, is_amdgpu_device, is_wsl_host, pinned_gpu_name,
-    preferred_serve_engine_for_host_gpu_summary, usable_amd_gpu_indices, windows_amd_gpu_listing,
+    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice,
+    VulkanEvidence, VulkanStatus, VulkanSupport, WSL_ROCDXG_READY, WindowsGpuListing,
+    WslHostDriverProbe, WslSummary, default_engine_for_host, default_engine_for_platform,
+    detect_gpu_driver_version, detect_host_gfx_target, detect_host_gpu_diagnostics,
+    detect_host_gpu_summary, detect_host_unified_memory_gib, detect_system_ram_gib,
+    detect_vulkan_support, gpu_visibility_mask_in_effect, has_usable_amd_gpu, is_amdgpu_device,
+    is_wsl_host, pinned_gpu_name, preferred_serve_engine_for_host_gpu_summary,
+    usable_amd_gpu_indices, windows_amd_gpu_listing,
 };
 #[cfg(any(target_os = "linux", test))]
 use host_gpu::{KfdGpuNode, kfd_gpu_nodes_in};
@@ -434,11 +450,20 @@ pub(crate) fn command_failure_detail_or_else(
     fallback()
 }
 
-/// The `--gpu-memory-utilization` workaround for a shared/busy GPU.
+/// The `--gpu-memory-utilization` workaround for a shared/busy GPU, for a launch
+/// that ran with vLLM's own default reservation.
 ///
-/// Shared by the `rocm` CLI (pre-launch low-VRAM note), the vLLM engine adapter
-/// (post-failure OOM hint) and the `fix-16-vllm-oom` diagnosis summary, so those
-/// surfaces never drift into different wording for the same fix. The
+/// Shared so these surfaces never drift into different wording for the same fix:
+/// the `rocm` CLI's pre-launch low-VRAM note, which prints it as it is; the vLLM
+/// engine adapter and the CLI's post-failure summary, which know what the launch
+/// was given and ask [`VllmMemoryReservation::oom_hint`] (this text is its
+/// [`VllmMemoryReservation::VllmDefault`] case); and the `fix-16-vllm-oom`
+/// diagnosis summary, which cannot know (`rocm diagnose` reads a pasted error)
+/// and appends [`VLLM_SHARED_MEMORY_DEFAULT_CAVEAT`] through
+/// [`vllm_oom_hint_without_launch_context`]. The pre-launch warning in
+/// `serve_cmd.rs` (and its copy in `collect_serve_notes`) runs before any launch
+/// exists, so it prints this flat hint; it is withheld on a single-GPU APU host
+/// (`vram_capacity_is_meaningful`), the host where the default applies. The
 /// `rocm fix fix-16-vllm-oom` catalog rationale is deliberately NOT this text —
 /// it frames the same fault for a different reader — but its worked value is
 /// pinned to this one (see below). vLLM reserves a fixed fraction of each
@@ -462,6 +487,117 @@ pub const VLLM_GPU_MEMORY_UTILIZATION_HINT: &str = "vLLM reserves ~90% of the GP
      collide with memory already in use. Lower the reservation with `--gpu-memory-utilization \
      <fraction greater than 0 and at most 1>` (e.g. 0.5 for a small model), or target a less-busy \
      GPU with `--gpu <index>`.";
+
+/// The share of device memory `rocm serve` asks vLLM to reserve on a GPU that
+/// draws on system memory, when the user and the recipe have both left it unset.
+///
+/// 0.3 is the one value reported to avoid the startup fault (a ~98 GiB KV cache
+/// on a Strix Halo under WSL2 crashed the engine; 0.3 served, ROCm/rocm-cli#1132).
+/// It is a workaround for that fault, not a tuned figure: the trigger is not
+/// proven to be the size, and no other fraction was measured. Here rather than
+/// beside the serve recipe transform that applies it because the out-of-memory
+/// advice below and the static `fix-16`/`fix-24` recipe text name the same value,
+/// and a number printed in three places is one that drifts.
+pub const VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION: f64 = 0.3;
+
+/// What a vLLM launch asked for as its memory reservation, which decides what
+/// advice on an out-of-memory failure is true.
+///
+/// [`VLLM_GPU_MEMORY_UTILIZATION_HINT`] says vLLM reserves ~90% by default and to
+/// lower it. That is false advice for a launch that already carries a reservation:
+/// the default is not what it ran with, and on a GPU that shares system memory it
+/// would point the user at a value (`0.5`) above the one `rocm serve` applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VllmMemoryReservation {
+    /// No `--gpu-memory-utilization` reached the engine, so vLLM used its own
+    /// default (~90%).
+    VllmDefault,
+    /// The launch carried this fraction, whoever chose it (the user's flag or a
+    /// catalog recipe's own value).
+    Chosen(f64),
+    /// `rocm serve` applied this fraction itself because the GPU shares system
+    /// memory and nothing else chose one.
+    SharedMemoryDefault(f64),
+}
+
+impl VllmMemoryReservation {
+    /// The reservation `flags` (a recipe's `required_flags`, or the argv of a
+    /// launched engine) carry: [`Self::Chosen`] for the last
+    /// `--gpu-memory-utilization <value>` or `--gpu-memory-utilization=<value>`
+    /// whose value is a number, [`Self::VllmDefault`] when there is none. Never
+    /// [`Self::SharedMemoryDefault`], which a list of flags cannot tell from a
+    /// value somebody chose. A surface that only has the flags, such as the vLLM
+    /// engine reading its own argv, therefore cannot say `rocm-cli` applied the
+    /// fraction, and its advice (the [`Self::Chosen`] wording) states only that
+    /// the launch ran with it. Only a caller that applied the default itself
+    /// (`rocm serve`, from its launch report) can build the variant that says so.
+    #[must_use]
+    pub fn from_launch_flags<S: AsRef<str>>(flags: &[S]) -> Self {
+        const FLAG: &str = "--gpu-memory-utilization";
+        let mut found = None;
+        let mut iter = flags.iter().map(AsRef::as_ref);
+        while let Some(flag) = iter.next() {
+            let value = if flag == FLAG {
+                iter.next()
+            } else {
+                flag.strip_prefix(FLAG)
+                    .and_then(|rest| rest.strip_prefix('='))
+            };
+            if let Some(value) = value.and_then(|value| value.trim().parse::<f64>().ok()) {
+                found = Some(value);
+            }
+        }
+        found.map_or(Self::VllmDefault, Self::Chosen)
+    }
+
+    /// The remediation sentence for an out-of-memory failure of a launch that ran
+    /// with this reservation: [`VLLM_GPU_MEMORY_UTILIZATION_HINT`] verbatim for
+    /// [`Self::VllmDefault`], so every surface that prints it unconditionally
+    /// today keeps its wording, and a sentence about the fraction the launch
+    /// actually had otherwise: [`Self::Chosen`] states the fact without saying who
+    /// chose it, [`Self::SharedMemoryDefault`] says `rocm-cli` did. Neither variant with a fraction repeats the "~90%
+    /// by default" claim, which is not what that launch ran with.
+    #[must_use]
+    pub fn oom_hint(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::VllmDefault => std::borrow::Cow::Borrowed(VLLM_GPU_MEMORY_UTILIZATION_HINT),
+            Self::Chosen(value) => std::borrow::Cow::Owned(format!(
+                "This launch ran vLLM with a {value} reservation \
+                 (`--gpu-memory-utilization {value}`). If it still ran out, lower the reservation \
+                 further with `--gpu-memory-utilization <fraction greater than 0 and below \
+                 {value}>`, free GPU memory that other processes hold, or target a less-busy GPU \
+                 with `--gpu <index>`."
+            )),
+            Self::SharedMemoryDefault(value) => std::borrow::Cow::Owned(format!(
+                "rocm-cli already limited vLLM to {value} of this GPU's memory \
+                 (`--gpu-memory-utilization {value}`) because the GPU shares system memory, so \
+                 vLLM's own ~90% default is not what ran out. Lower the reservation further with \
+                 `--gpu-memory-utilization <fraction greater than 0 and below {value}>`, or free \
+                 memory that other applications hold."
+            )),
+        }
+    }
+}
+
+/// The out-of-memory advice for a surface that cannot tell what the failed launch
+/// reserved.
+///
+/// `rocm diagnose` and `rocm fix` read a pasted error, not a launch.
+/// [`VLLM_GPU_MEMORY_UTILIZATION_HINT`] followed by the one fact that changes it on
+/// the hosts where `rocm serve` chooses a reservation itself.
+#[must_use]
+pub fn vllm_oom_hint_without_launch_context() -> String {
+    format!("{VLLM_GPU_MEMORY_UTILIZATION_HINT} {VLLM_SHARED_MEMORY_DEFAULT_CAVEAT}")
+}
+
+/// The sentence [`vllm_oom_hint_without_launch_context`] adds.
+///
+/// Built from the `shared_memory_default_caveat!` literal, which `fix-16`'s
+/// rationale in `fix/catalog.rs` splices in too (`the_fix_16_rationale_carries_the_shared_caveat`
+/// holds them together); the `fix-24` text repeats only its figure, which
+/// `the_static_recipes_name_the_fraction_rocm_serve_applies` ties to
+/// [`VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION`].
+pub const VLLM_SHARED_MEMORY_DEFAULT_CAVEAT: &str = shared_memory_default_caveat!();
 
 pub fn sanitize_component(value: &str) -> String {
     value
@@ -494,6 +630,99 @@ mod tests {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn a_launch_is_read_for_the_reservation_it_carries() {
+        use VllmMemoryReservation::{Chosen, VllmDefault};
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags::<&str>(&[]),
+            VllmDefault
+        );
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&["--enable-auto-tool-choice"]),
+            VllmDefault
+        );
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&["--gpu-memory-utilization", "0.3"]),
+            Chosen(0.3)
+        );
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&["--gpu-memory-utilization=0.7"]),
+            Chosen(0.7)
+        );
+        // The last one wins, as vLLM's argument parser has it.
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&[
+                "--gpu-memory-utilization",
+                "0.8",
+                "--gpu-memory-utilization=0.4",
+            ]),
+            Chosen(0.4)
+        );
+        // A value that is not a number is no reservation to name.
+        assert_eq!(
+            VllmMemoryReservation::from_launch_flags(&["--gpu-memory-utilization", "lots"]),
+            VllmDefault
+        );
+    }
+
+    #[test]
+    fn the_default_reservation_keeps_the_shared_hint_verbatim() {
+        assert_eq!(
+            VllmMemoryReservation::VllmDefault.oom_hint(),
+            VLLM_GPU_MEMORY_UTILIZATION_HINT
+        );
+    }
+
+    #[test]
+    fn a_launch_that_carried_a_reservation_is_not_told_about_the_default_it_did_not_run_with() {
+        for (reservation, value) in [
+            (VllmMemoryReservation::Chosen(0.6), 0.6),
+            (
+                VllmMemoryReservation::SharedMemoryDefault(
+                    VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION,
+                ),
+                VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION,
+            ),
+        ] {
+            let hint = reservation.oom_hint();
+            assert!(
+                !hint.contains("reserves ~90%") && !hint.contains("e.g. 0.5"),
+                "a launch that reserved {value} was told about vLLM's default:\n{hint}"
+            );
+            assert!(
+                hint.contains(&format!("--gpu-memory-utilization {value}"))
+                    && hint.contains(&format!("below {value}")),
+                "the advice must name the fraction the launch had and point below it:\n{hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_shared_memory_default_says_rocm_cli_applied_it() {
+        let applied = VllmMemoryReservation::SharedMemoryDefault(0.3).oom_hint();
+        assert!(
+            applied.contains("rocm-cli already limited vLLM"),
+            "{applied}"
+        );
+        let chosen = VllmMemoryReservation::Chosen(0.3).oom_hint();
+        assert!(!chosen.contains("rocm-cli already"), "{chosen}");
+    }
+
+    #[test]
+    fn the_caveat_names_the_fraction_rocm_serve_applies() {
+        assert!(
+            VLLM_SHARED_MEMORY_DEFAULT_CAVEAT
+                .contains(&format!("{VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION}")),
+            "{VLLM_SHARED_MEMORY_DEFAULT_CAVEAT}"
+        );
+        let hint = vllm_oom_hint_without_launch_context();
+        assert!(
+            hint.starts_with(VLLM_GPU_MEMORY_UTILIZATION_HINT)
+                && hint.ends_with(VLLM_SHARED_MEMORY_DEFAULT_CAVEAT),
+            "{hint}"
+        );
     }
 
     #[test]

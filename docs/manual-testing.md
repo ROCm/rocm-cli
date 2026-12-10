@@ -213,8 +213,9 @@ Expected result:
   `--approve-replacing-active-default` as the flag to add.
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
-- `rocm install sdk ... --dry-run` never prompts or refuses, whatever the
-  active default is: the preview stops before the gate.
+- `rocm install sdk ... --dry-run` never prompts, whatever the active default
+  is: the preview stops before the consent gate. It does refuse what the install
+  would refuse before that gate: see the no-GPU line below.
 - Which source a preview reads follows the request, and the plan's
   `canonical_source:`, `index_url:` and `source_layout_generation:` lines say so.
   With no pin, `--channel release --family gfx1200` reads
@@ -294,8 +295,11 @@ Expected result:
   hardware-verified build for the ROCm line (the vLLM ROCm 10.x row's exact
   torchaudio pin, when that row has one) or the newest published one, which it
   marks as not hardware-verified (a real install also logs that as a `Note:`).
-  On a host with no detectable AMD GPU the preview reports `device_target: undetermined` and a real install refuses
-  rather than pulling every published device payload.
+  On a host with no detectable AMD GPU the preview prints its plan with
+  `device_target: undetermined`, adds a `dry_run_refusal: a real install would
+  fail: ...` line, and exits non-zero, because the real install refuses there
+  rather than pulling every published device payload. Scenario `runtime-34`
+  covers it; neither refusal tells you to use `--dry-run`.
 - rocm-cli chooses the newest exact ROCm build suffix common to the SDK package
   and the PyTorch stack for the current Python/platform wheel tags, then pins
   all four packages in one pip transaction.
@@ -428,6 +432,15 @@ fallback paired an architecture line with the wrong GPU. On that machine
 `rocm diagnose` must **not** report `info-20-gpu-no-rocm-support` at all — the
 discrete card does have ROCm support, so the whole-machine claim is false.
 
+On a Windows desktop with a supported RDNA2 iGPU and a discrete card (a Ryzen
+7000 or 9000 CPU, which Windows lists as `AMD Radeon(TM) Graphics` with
+`DEV_164E` or `DEV_13C0`, beside a Radeon card the tables recognize, such as
+an RX 9070 XT), run `rocm examine --json`. Whichever adapter Windows lists
+first, the summary's `detected_gfx_target` and the GPU name and version in
+`driver.detail` must be the discrete card's, while `gpus[]` lists the iGPU as
+`gfx1036` with `is_apu: true`. With `HIP_VISIBLE_DEVICES` and
+`ROCR_VISIBLE_DEVICES` unset, `rocm diagnose` must report `fix-9-igpu-dgpu`.
+
 On Linux, check that each GPU keeps its own identity when the ROCm runtime
 cannot see all of them. On a host with two or more AMD GPUs and ROCm installed,
 hide one card from the runtime and inspect:
@@ -497,6 +510,36 @@ A negative device index depends on how it is written. The parser accepts
 `3`, which the `not_applicable` description covers. With a space,
 `--device-index -1` is read as an unknown option and exits `2` like any other
 usage error, which the `unknown_id` description covers.
+
+## 2d. Integrated or discrete
+
+On a machine with an AMD integrated GPU, check what `rocm examine --json`
+reports for it under `gpus`:
+
+```bash
+rocm examine --framework skip --json
+```
+
+Expected result:
+
+- Each AMD GPU carries a `gfx_target`, and an integrated one carries
+  `is_apu: true`. On a Ryzen 7000 desktop without a `G` suffix (Raphael) the
+  iGPU is `gfx1036`; on a Ryzen 8000G desktop or a Ryzen 7040 or 8040 laptop
+  (Phoenix, Hawk Point) `gfx1103`; on a Ryzen 6000 laptop `gfx1035`; on a
+  Krackan Point laptop (Radeon 860M or 840M) `gfx1152`, never `gfx1150`; on a
+  Ryzen 4000 or 5000 machine `gfx90c`; on a Ryzen 2000 or 3000 laptop (Raven
+  Ridge or Picasso) `gfx902` or `gfx909`,
+  which today only the kernel reports, so an `is_apu: false` there means the
+  topology's target did not reach the verdict. With `amdgpu` not loaded such a
+  laptop still reports an empty `gfx_target` and `is_apu: false`: no lookup
+  table names Raven or Picasso, which is a known gap rather than a regression.
+- A discrete card beside it carries `is_apu: false`, and `has_apu` and
+  `has_discrete_amd` are both `true`. An iGPU reported with `is_apu: false`, or
+  an iGPU-only machine with `has_discrete_amd: true`, is a regression unless
+  the GPU's `gfx_target` is empty (an unidentified row is reported as discrete
+  on purpose).
+- On a machine whose only GPU is the iGPU, `rocm serve` does not warn about low
+  VRAM.
 
 ## 3. Lemonade GPU Verification
 
@@ -608,7 +651,10 @@ Linux with a GPU Lemonade runs its ROCm backend on, and an active managed ROCm
 SDK): build with `cargo build -p rocm --features rocm/e2e-test-hooks`, set
 `ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION=7.99.0` (a ROCm version Lemonade
 publishes no backend for), and run `rocm engines install lemonade --reinstall`,
-then `rocm engines install lemonade`. Expected result:
+then `rocm engines install lemonade`. The variable also stops the release lookup
+from answering, so the first install attempts the alignment instead of skipping it
+as it does for a version the lookup shows no build ships; it prints a `Warning:
+could not look up a llama.cpp build` line first. Expected result:
 
 - The first install prints `Warning: could not align Lemonade's ROCm backend to
   7.99.0; reverting to the default pinned version.`, exits 0, and leaves
@@ -952,8 +998,8 @@ Confirm the following through the dashboard and the external server:
 - Setting `enable_lemonade` to `false` disables external discovery on the next
   embedded-daemon launch; managed service records remain visible.
 
-Native Windows has no live dashboard telemetry. These dashboard checks apply to
-Linux and WSL, not the native Windows CLI.
+Native Windows runs no embedded daemon, so it has no external discovery. These
+dashboard checks apply to Linux and WSL, not the native Windows CLI.
 
 ## 4. Local Server Records
 
@@ -1049,6 +1095,9 @@ Expected result:
 - `rocm storage report` lists these records under `local server records` with
   the folder that holds them; no `rocm storage` command deletes them, and the
   row's note points at `rocm services prune` to reclaim the space.
+- The assistant reads the same report without approval: `rocm mcp-call
+  rocm_command --arguments-json '{"args":["storage","report"]}'` prints it in
+  `structuredContent.stdout` (scenario `storage-02`).
 - Stop and restart require explicit approval: `--yes` approves in advance, and
   at a terminal without it they ask `[y/N]` (default: no), naming the server:
 
@@ -1548,6 +1597,23 @@ Expected result:
 - Run as root with `sudo -E rocm remote status`, the records are refused as
   owned by another user, with advice to run `rocm remote` as that user.
 
+The assistant's `rocm_command` tool has to be approved before it runs `rocm
+remote doctor`, which opens an ssh session to a machine the model named. Without
+a model, the hidden `mcp-call` entry point makes the same call:
+
+```bash
+rocm mcp-call rocm_command --arguments-json '{"args":["remote","doctor","<machine>"]}'
+```
+
+Expected result: the call exits non-zero, saying it must be rerun with
+`--allow-mutation` only after explicit user approval (scenario `remote-23`); in
+the chat it is an approval card instead. No ssh session is opened to
+`<machine>`: `pgrep -a ssh` shows none while the call runs. `rocm remote
+targets` and `rocm remote status` are not run by the chat or dashboard
+assistant yet and are refused there as unsupported. `rocmd`'s `rocm_command`
+tool is a separate surface with no such executor, and it still runs both as
+read-only calls.
+
 ### 4a. Dashboard Doctor Report
 
 On a machine whose hardware `rocm diagnose --report` can describe (see
@@ -1960,8 +2026,10 @@ Expected result:
 
 - The summary reports the server did not become ready, and carries a `note:`
   saying the serve attempt ran out of GPU memory.
-- The note names both knobs: `--gpu-memory-utilization` (with its `(0, 1]`
-  domain spelled out) and `--gpu <index>`.
+- The note names both knobs: `--gpu-memory-utilization` and `--gpu <index>`. This
+  launch passed `--gpu-memory-utilization 1`, so the advice names that fraction
+  and says to go below it; on a launch that passed no value it is vLLM's own
+  default advice, with the `(0, 1]` domain spelled out and a worked `0.5`.
 - It states that lowering the reservation will not help if the model simply does
   not fit, and points at a smaller or quantized model instead.
 - It ends with a runnable `rocm diagnose --symptom '…'`. Paste that line
@@ -2148,6 +2216,70 @@ plain Python traceback) it is the same line and no vLLM cause follows. On native
 Windows it reads `Engine: vllm (named with --engine; no entry for vllm exists
 on this OS, so the flag changed nothing).`, and the rest of the report is the
 same as without `--engine`.
+
+### 6f. The APU memory default
+
+Needs an APU host (for example Strix Halo, native or WSL2) with no discrete GPU
+beside it and neither `HIP_VISIBLE_DEVICES` nor `ROCR_VISIBLE_DEVICES` set. Run
+without `--gpu-memory-utilization`:
+
+```bash
+rocm serve <small model> --engine vllm
+```
+
+Expected result:
+
+- The serve prints a `note:` saying vLLM was given a smaller memory reservation,
+  and the service record the launch wrote, `<data>/services/<service-id>.json`,
+  carries `--gpu-memory-utilization 0.3` among the `required_flags` of its
+  `engine_recipe_json`. Do not look for it on the plain form's
+  `engine_recipe_required_flags:` line: that line prints the recipe as requested,
+  before the launch decides the default under the launch lock, so it does not
+  show the 0.3.
+- With that server still running, run the same plain `rocm serve <small model>
+  --engine vllm` again: it reuses that server, because the server was started with
+  exactly the recipe this request produces (the default included), and the output
+  still carries the `note:` about the 0.3 reservation. The exemption that lets a
+  server started *without* the default be reused as it is needs one started by a
+  build that predates the default, so it has no manual step on a current build;
+  serve-79 and the unit tests in
+  [`launch_recipe.rs`](../apps/rocm/src/service_launch/launch_recipe.rs) cover it.
+- Still with that server running, run `rocm serve <small model> --engine vllm
+  --gpu-memory-utilization 0.8`: it is refused over "different serve options",
+  because the running server's recipe carries 0.3 and this request's carries 0.8.
+- Stop that server (`rocm services stop <service id> --yes`) and run the 0.8
+  command again: it launches a new server, whose recipe carries 0.8, and no
+  default note is printed.
+- The same note is printed on the other outputs. Piped (`rocm serve ... | cat`) it
+  is a `note:` line in the plain output; with `--verbose` (or `--foreground`) it
+  is printed before the engine log starts streaming; and `rocm serve <small model>
+  --engine vllm --verbose` against the server still running from above says the
+  model is already being served and notes the reservation it runs with.
+  Scenarios serve-84, serve-85 and serve-86 (respectively) cover these; this step
+  is for a real host.
+- On a host with more than one usable GPU (a discrete one beside the APU), no
+  default is applied and no note is printed. Neither is it when
+  `HIP_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` is set, whatever the mask leaves:
+  the APU's ordinal alone, the discrete card's alone, a UUID. An APU-only host
+  that sets a mask keeps vLLM's own default too; that is the cost of not guessing
+  which GPU a mask leaves. If the usable set cannot be read and no mask is set it
+  counts as one GPU and the default is applied. Scenarios serve-81 (two usable
+  GPUs), serve-82 (a mask keeping the APU), serve-87 (a mask keeping the discrete
+  card) and serve-80 (a UUID mask on an APU-only host) cover these against a
+  planted kernel topology (they are in
+  [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature),
+  where the comment above serve-80 says why); this step is for a real host.
+- A model whose catalog recipe already sets `--gpu-memory-utilization` keeps
+  that value and prints no default note. No recipe in
+  [model_catalog.json](../crates/rocm-core/src/model_catalog.json) sets one today,
+  so there is no manual step; the unit test
+  `the_default_never_overrides_a_value_the_user_or_recipe_chose` covers it.
+- A model larger than 0.3 of the machine's memory fails to start under the
+  default; the `note:` printed with the default says a larger value is needed.
+  The out-of-memory note that follows does not repeat that announcement as advice,
+  and does not say that vLLM reserves ~90%: the `note:` is the one place the
+  summary says `rocm-cli` limited the reservation to 0.3. The engine's own failure
+  message in the service log states the 0.3 and suggests a value below it.
 
 ## 7. vLLM Endpoint Key Coverage
 
@@ -2731,7 +2863,9 @@ HSA_OVERRIDE_GFX_VERSION=11.0.0 rocm diagnose --json
   `source:` line.
 
 The e2e scenarios `diagnose-62`, `diagnose-63` and `diagnose-64` run these three
-checks on every lane.
+checks on every lane. On a desktop with an AMD APU beside a discrete AMD GPU
+whose torch covers only the discrete one, `fix-9-igpu-dgpu` is credited with
+the paste instead of `fix-1-arch` (see 15b).
 
 ### 15a. A GPU the container cannot reach ranks first
 
@@ -2753,6 +2887,39 @@ docker run --rm -v "$(command -v rocm)":/usr/local/bin/rocm:ro ubuntu:24.04 rocm
 The e2e scenario `diagnose-90` runs the ranking on a planted host on every
 Linux lane, with a pasted out-of-memory error as the higher-scoring finding,
 because a planted host cannot shrink `/dev/shm`.
+
+### 15b. The architecture cause on an APU plus discrete GPU desktop
+
+On Linux with an AMD APU beside an AMD discrete GPU (a Ryzen 7000 desktop with a
+Radeon RX 7000 card, say), no managed runtime active for these three commands
+(`rocm examine --json` shows `framework_source` as `path`), and a PyTorch ROCm wheel on `PATH` whose
+`torch.cuda.get_arch_list()` names the discrete GPU's target and not the
+integrated one's, with no `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` or
+`CUDA_VISIBLE_DEVICES` in the environment:
+
+```bash
+rocm diagnose --json
+rocm diagnose --symptom 'HSA_STATUS_ERROR_INVALID_ISA' --json
+HIP_VISIBLE_DEVICES=0 rocm diagnose --symptom 'HSA_STATUS_ERROR_INVALID_ISA' --json
+```
+
+- In the first two, `fix-1-arch` is not in `matched` and `fix-9-igpu-dgpu` is:
+  the integrated GPU is the one `fix-9-igpu-dgpu` advises hiding, so a wheel
+  without it is not a fault, and an ISA error on this host is that GPU's.
+- In the third, with a device mask set, `fix-1-arch` names the integrated
+  GPU's target as missing from the arch list. Which GPU the mask leaves visible
+  is not read, so its commands are comments only.
+
+On a simulated desktop on every Linux lane, `diagnose-101` runs the first,
+`diagnose-105` runs the second with a rocBLAS paste, `diagnose-102` runs the
+third with `HIP_VISIBLE_DEVICES=1` and nothing pasted, and `diagnose-103`
+checks that `CUDA_VISIBLE_DEVICES` counts as a mask. `diagnose-104` checks the
+remedy for a managed runtime's torch, and the fix-1 unit tests in
+[host.rs](../crates/rocm-core/src/diagnose/host.rs) cover its other routes on
+fixtures. What a fixture cannot show is the install on real hardware: where
+`fix-1-arch` advises `rocm install sdk --family <target>` as the line to run
+(the torch it judged is a managed runtime's), run it, then check that `rocm
+examine --json`'s `framework_arch_list` names the target.
 
 ## 16. Dashboard Chat With A Small-Context Local Model
 
@@ -3189,7 +3356,7 @@ ROCM_CLI_CACHE_DIR=$SANDBOX/rocm-cache/ \
 Expected result: exit 0, `removed cache <sandbox>/rocm-cache`, the link is
 gone, and `real-cache/keep` is still there.
 
-## 22. vLLM SDK 10.1 Retained Stack
+## 22. vLLM SDK 10.1 Retained Stack and 10.2 Discovery
 
 On a Linux or WSL host with a supported AMD GPU and an installed ROCm 10.1
 wheel runtime, record that runtime's exact `torch`, `torchvision`, and
@@ -3210,6 +3377,14 @@ runtime and confirm GPU inference succeeds. The offline checks are the
 scenarios in
 [vllm_companion.feature](../tests/e2e-cucumber/features/vllm_companion.feature);
 they do not replace this live GPU acceptance check.
+
+Where a ROCm 10.2 wheel runtime is also installed, and the highest `0.32` vLLM
+build on the 10.2 row's `vllm_index_url` (in
+[discover_builds.rs](../engines/vllm/src/discover_builds.rs)) is a `.rocm103`
+one, run the same reinstall with that runtime's key. Check that the install
+output notes the skipped `.rocm103` builds, and that
+`<runtime>/bin/python -c "import importlib.metadata as m; print(m.version('vllm'))"`
+prints a version that does not end in `.rocm103`.
 
 ## 23. One-Shot Local Chat With No Built-In Assistant Running
 
@@ -3255,3 +3430,55 @@ when you quit the chat with `/quit` and the terminal returns to it.
 Inside the chat, `/provider <name>` switches the provider. Repeat with
 `rocm chat` (no flag): no note. Repeat with `rocm chat --provider anthropic
 --prompt "Hello"` or with input piped in: no note, and the flag is honored.
+
+## 25. A Machine With An AMD GPU And An NVIDIA GPU
+
+The automated scenarios (`diagnose-106` to `diagnose-110`) simulate this machine
+with a stand-in `lspci` on Linux. Repeat the checks below on a real machine with
+one card of each vendor, on Linux and on Windows, the platform no scenario
+covers; the entry does not run on WSL2, and on Linux it needs `lspci`
+(pciutils). Start from a shell with none of `CUDA_VISIBLE_DEVICES`,
+`HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` set, since a CUDA setup often
+exports the first from a shell profile.
+
+```bash
+rocm diagnose --json
+CUDA_VISIBLE_DEVICES=1 rocm diagnose --json
+CUDA_VISIBLE_DEVICES=1 HIP_VISIBLE_DEVICES=1 rocm diagnose --json
+CUDA_VISIBLE_DEVICES=1 HIP_VISIBLE_DEVICES=0 rocm diagnose --json
+CUDA_VISIBLE_DEVICES= rocm diagnose --json '--symptom=RuntimeError: No HIP GPUs are available'
+CUDA_VISIBLE_DEVICES=1 rocm diagnose --json "--symptom=ValueError: Inconsistent GPU visibility env vars: HIP_VISIBLE_DEVICES='0' vs CUDA_VISIBLE_DEVICES='1'."
+```
+
+On Windows, set each variable in PowerShell (`$env:CUDA_VISIBLE_DEVICES = '1'`)
+before the same command, and remove both with
+`Remove-Item Env:CUDA_VISIBLE_DEVICES, Env:HIP_VISIBLE_DEVICES -ErrorAction SilentlyContinue`
+before the next one. PowerShell cannot hold an empty variable (assigning `''`
+removes it), so skip the empty-list check there.
+
+Expected result:
+
+- With no variable set, and with the same list in both, `matched` does not list
+  `fix-26-mixed-vendor-gpus`.
+- With `CUDA_VISIBLE_DEVICES=1` alone, it is listed below `min_score_for_match`
+  with evidence containing `CUDA_VISIBLE_DEVICES=1 is set and
+  HIP_VISIBLE_DEVICES is unset`.
+- With `HIP_VISIBLE_DEVICES=0` beside it, it is listed on Linux with evidence
+  containing `are both set and differ`, and not listed on Windows.
+- With the pasted no-device error under an empty list, and with the pasted vLLM
+  refusal on Linux, it clears `min_score_for_match`, `has_match` is true, and
+  its evidence ends with `the pasted error is the failure this setting
+  produces`. On Windows the pasted vLLM refusal leaves it below
+  `min_score_for_match`: vLLM does not run there.
+
+On a machine that also has an AMD APU, `fix-9-igpu-dgpu` says `runtime sees BOTH
+GPUs` with no variable set, and not with any of them set; on Windows,
+`ROCR_VISIBLE_DEVICES` does not count, since Windows HIP has no ROCr layer.
+
+Then check the claim the entry rests on with `hipInfo`, which lists the devices
+HIP sees and reads no device variable of its own: on Windows
+`& "$env:HIP_PATH\bin\hipInfo.exe"`, on Linux `hipInfo` where the ROCm install
+has it. On a machine with one AMD GPU and `HIP_VISIBLE_DEVICES` unset, it lists
+no device with `CUDA_VISIBLE_DEVICES=1`, and the AMD GPU with the variable
+unset. Any other result means HIP no longer reads `CUDA_VISIBLE_DEVICES` the
+way the entry says it does.
