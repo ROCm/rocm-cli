@@ -12863,8 +12863,9 @@ permissions:
     }
 
     /// The queue side's half of the gate's contract, as the gate reads it: the
-    /// MI325X lane's release report sits at this path of the finish step's
-    /// `queue-pr-run-results` artifact. The queue side is not in this
+    /// lane's release report sits at `<model>/release/results/report.json` of
+    /// the finish step's `queue-pr-run-results` artifact, the model being the
+    /// one that took the lane's claim by GPU family; this is one such path. The queue side is not in this
     /// repository: these are the gate's half, shared by the script check, the
     /// mock runs and the doc check below so none can drift alone.
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
@@ -13342,8 +13343,7 @@ esac
             results: vec![
                 (QUEUE_REPORT_PATH, "{}"),
                 ("mi325x/release/results/platform.json", "{}"),
-                // Another lane's and another channel's files are not this job's.
-                ("w7900/release/results/report.json", "{}"),
+                // Another channel's files are not this job's.
                 ("mi325x/nightly/results/report.json", "{}"),
             ],
             ..Gate::default()
@@ -13351,6 +13351,12 @@ esac
         assert_eq!(run.code, 0, "{}", run.log);
         assert_eq!(run.report, ["platform.json", "report.json"], "{}", run.log);
         assert!(!run.output.contains("skipped"), "{}", run.output);
+        // The job says which model took the lane.
+        assert!(
+            run.summary.contains("Ran on a `mi325x` worker."),
+            "{}",
+            run.summary
+        );
         // Three steps, each dispatched from main with a caller of its own: the
         // start with the branch and the pull request's number, then the status
         // and the finish with the request id the start left.
@@ -13440,18 +13446,29 @@ esac
         });
         assert_eq!(failed.code, 1, "{}", failed.log);
         assert_eq!(failed.report, ["report.json"], "{}", failed.log);
-        // A run with no MI325X release report is red, whatever else it published.
+        // A run with no release report is red, whatever else it published.
         let none = run_gate_script(&Gate {
-            results: vec![("w7900/release/results/report.json", "{}")],
+            results: vec![("mi325x/nightly/results/report.json", "{}")],
             ..Gate::default()
         });
         assert_eq!(none.code, 1, "{}", none.log);
         assert!(none.report.is_empty());
         assert!(
-            none.log.contains("left no MI325X release report"),
+            none.log.contains("left no single release report"),
             "{}",
             none.log
         );
+        // So is one with a report in more than one lane's directory: which
+        // is this job's cannot be told.
+        let two = run_gate_script(&Gate {
+            results: vec![
+                ("mi325x/release/results/report.json", "{}"),
+                ("mi300x/release/results/report.json", "{}"),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(two.code, 1, "{}", two.log);
+        assert!(two.report.is_empty());
         // A start that left no request id is red, and nothing is followed.
         let lost = run_gate_script(&Gate {
             start: vec![],
@@ -14348,6 +14365,39 @@ esac
         assert_eq!(apart.code, 0, "{}", apart.log);
     }
 
+    /// The lane is claimed by GPU family, so its directory is named for whichever
+    /// model took it, and the gate follows that model rather than one it was
+    /// written for.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_reads_the_directory_of_the_model_that_took_the_lane() {
+        if !jq_available() {
+            return;
+        }
+        for model in ["mi300x", "mi350x", "mi355x", "mi350p"] {
+            let report = format!("{model}/release/results/report.json");
+            let platform = format!("{model}/release/results/platform.json");
+            let run = run_gate_script(&Gate {
+                results: vec![(report.as_str(), "{}"), (platform.as_str(), "{}")],
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 0, "{model}: {}", run.log);
+            assert_eq!(run.report, ["platform.json", "report.json"], "{model}");
+            assert!(
+                run.summary.contains(&format!("Ran on a `{model}` worker.")),
+                "{model}: {}",
+                run.summary
+            );
+        }
+        // A lane no worker took keeps the claim's own name and has no report.
+        let unclaimed = run_gate_script(&Gate {
+            results: vec![("instinct/release/results/lane.log", "x")],
+            ..Gate::default()
+        });
+        assert_eq!(unclaimed.code, 1, "{}", unclaimed.log);
+        assert!(unclaimed.report.is_empty());
+    }
+
     /// The gate's half of the queue contract is in the script and in the doc
     /// that tells the queue side's owners what the gate reads: the mock runs above
     /// use the same report path, so a changed path moves them all; the step files
@@ -14363,11 +14413,8 @@ esac
             );
         }
         assert!(
-            gate.contains(&format!(
-                "results=step-results/{}",
-                QUEUE_REPORT_PATH.trim_end_matches("/report.json")
-            )),
-            "the gate must read the MI325X release results directory"
+            gate.contains("for dir in step-results/*/release/results; do"),
+            "the gate must read the release results directory of whichever model took the lane"
         );
         let doc = docs_nightly_on_the_queue();
         for needle in std::iter::once(QUEUE_REPORT_PATH).chain(QUEUE_STEP_FILES) {

@@ -187,16 +187,18 @@ jobs:
     steps:
       - run: echo "PR closed; its earlier E2E runs are superseded by this run."
 
-  # The queue lane of a pull request: an MI325X (gfx942) on the shared GPU queue
-  # (docs/nightly-on-the-queue.md). It runs the queue run in short steps, each a
+  # The queue lane of a pull request: an Instinct GPU on the shared GPU queue,
+  # whichever model takes the claim (docs/nightly-on-the-queue.md). It runs the queue run in short steps, each a
   # dispatch of queue-pr-step.yml on main: a start with the PR's branch, then a
   # status look every 5 min until the run is ready, then a finish, which
   # publishes the run. The job does the waiting; each step holds the queue's
   # runner only for its call, so the runners do not limit how many pull request
   # runs go at once. It publishes the run's release-channel report as
-  # `e2e-gpu-report`. The consolidated grid labels that artifact "MI300X" (an
-  # MI325X lane probes as `mi300x`), so the cell reads MI300X though the queue
-  # ran it on an MI325X. The queue run is the pull request's only gfx942 check.
+  # `e2e-gpu-report`, from the directory of the model that took the lane, and
+  # says which model that was in the job summary. The consolidated grid labels
+  # that artifact "MI300X" (an MI325X lane probes as `mi300x`), so the cell reads
+  # MI300X though the queue ran it on another model. The queue run is the pull
+  # request's only gfx942 check.
   # This job runs on a GitHub-hosted runner and holds no queue credential:
   # dispatching needs `actions: write`, nothing more.
   #
@@ -562,15 +564,30 @@ jobs:
           echo "Finish: $(url "$step_run")" >> "$GITHUB_STEP_SUMMARY"
 
           # What the run published: the lanes' files, one directory per lane,
-          # each with a directory per channel. Only the MI325X lane's release
-          # channel is the report of this job.
+          # each with a directory per channel. The run's one lane is claimed by
+          # GPU family, not by one model, so its directory is named for the
+          # model that took it (`mi325x`, `mi300x`, ...): the one directory
+          # with a release report. Only that lane's release channel is the
+          # report of this job.
           mkdir -p report
-          results=step-results/mi325x/release/results
-          if [ -f "${results}/report.json" ]; then
+          results=""
+          found=0
+          for dir in step-results/*/release/results; do
+            if [ -f "${dir}/report.json" ]; then
+              results="$dir"
+              found=$((found + 1))
+            fi
+          done
+          model="${results#step-results/}"
+          model="${model%%/*}"
+          # The name is the queue side's, and is printed: a model name only.
+          if [ "$found" -eq 1 ] && [[ "$model" =~ ^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$ ]]; then
             cp -R "${results}/." report/
+            echo "queue lane ran on a ${model} worker"
+            echo "Ran on a \`${model}\` worker." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::error::the queue run left no MI325X release report (it ${conclusion}); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
-            echo "No MI325X release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::the queue run left no single release report (it ${conclusion}, ${found} found); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
+            echo "No release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           # A failing suite fails the finish step, and the report above shows

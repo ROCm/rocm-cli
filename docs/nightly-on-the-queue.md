@@ -83,7 +83,7 @@ does the waiting itself:
 
 Each step holds the queue's runner only for its call, so the runners do not
 limit how many pull request runs go at once; the queue side does. The gate
-publishes the release-channel report of the MI325X lane as `e2e-gpu-report`.
+publishes the release-channel report of the queue lane as `e2e-gpu-report`.
 The consolidated report labels that cell MI300X, since an MI325X lane probes as
 `mi300x`. Every step uploads what it left as the artifact
 `queue-pr-run-results` from `queue-pr-step.yml`, and the finish step's is the
@@ -94,15 +94,16 @@ the whole run on the queue's runner and uploads
 the gate moved to the steps (a `release/**` branch), whose own copy of the gate
 still dispatches it.
 
-A pull request's run is a preset of the queue side: one GPU model (MI325X, which
-has the same gfx942 target as the MI300X), the
+A pull request's run is a preset of the queue side: one lane claimed by GPU
+family (any Instinct worker may take it, and the run records which model did),
+the
 `release` channel alone and no `@nightly` scenarios, a lane that waits at most 100
 minutes to be started and runs at most 75, and a limited number of such runs
 at once (the queue side sets the limit). The queue side has no nightly window
 (see *Merge order* below), so a pull request's run goes at any hour, the
 nightly's included: the nightly's MI325X lane takes one GPU, and a pull
 request's runs have a limit of their own on the queue side. The queue side does not
-take a run when too many are going, or when it has no healthy MI325X worker: the
+take a run when too many are going, or when it has no healthy Instinct worker: the
 gate job then fails with the reason the queue gave, which is capacity, not a
 failing test (the consolidated report's gfx942 check,
 [`gfx942-gate.sh`](../.github/scripts/gfx942-gate.sh), counts a run the queue
@@ -180,10 +181,14 @@ the constants the script is checked against):
 - **A refusal.** A run the queue did not take leaves `refused.txt` in the start
   step's `queue-pr-run-results`, whose first line is the reason. Any reason
   fails the gate, and the gate shows it.
-- **The report.** The MI325X lane's release-channel report is
-  `mi325x/release/results/report.json` in the finish step's
-  `queue-pr-run-results`, and its whole
-  `results` directory is the job's report. A run with none fails the gate.
+- **The report.** The pull request's lane is claimed by GPU family, not by one
+  model, so its directory is named for the model that took it: the lane's
+  release-channel report is `<model>/release/results/report.json` (for example
+  `mi325x/release/results/report.json`) in the finish step's
+  `queue-pr-run-results`, and its whole `results` directory is the job's report.
+  The gate takes the one directory that has a release report, and says in the job
+  summary which model it was. A run with none, or with more than one, fails the
+  gate.
 
 `queue-pr-step.yml` has no concurrency group: GitHub would cancel a step
 still pending when another one of the group was dispatched, and the gate would
