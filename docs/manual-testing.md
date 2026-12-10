@@ -1097,7 +1097,7 @@ Expected result:
   row's note points at `rocm services prune` to reclaim the space.
 - The assistant reads the same report without approval: `rocm mcp-call
   rocm_command --arguments-json '{"args":["storage","report"]}'` prints it in
-  `structuredContent.stdout` (scenario `storage-02`).
+  `structuredContent.stdout` (scenario `storage-03`).
 - Stop and restart require explicit approval:
 
 ```powershell
