@@ -42,8 +42,8 @@ Before you start, you need:
   folder. The Lemonade engine, used on Ryzen AI and Radeon GPUs, installs on the
   first `rocm serve` and prints its size first: up to about 4.4 GiB to download
   and 25 GiB on disk when it brings its own ROCm runtime, and much less when it
-  can use the SDK from step 3 (one measured install was 1.4 GB; see
-  [Inference engines](commands.md#inference-engines)). `rocm serve` then
+  can use the SDK from step 3 (one install, on a Linux gfx1151 host, measured
+  1.4 GB; see [Inference engines](commands.md#inference-engines)). `rocm serve` then
   fetches the model, a few GB for the models in this quickstart. The compiler
   toolchain (`--devel`) is not needed here and roughly doubles the SDK
   download.
