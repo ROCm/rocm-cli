@@ -1931,11 +1931,11 @@ the request to, cannot read an entry in the services directory, or cannot write
 its audit-log entry after the stream. An answer with no text is not a failure,
 because a reasoning model can spend its small token budget before emitting any;
 the figures are then empty. It cannot detect a 200 response that carries no
-stream data (an HTML page or plain JSON) or a stream that is closed after its
-first token without such framing, so the summary reads `ready` for those. The
-request is addressed by model name, so when the new server is dead but an older
-ready server serves the same model name, that server answers and the summary
-reads `ready` with its figures.
+stream data (an HTML page or plain JSON) or a stream with no length or chunked
+framing that the server closes partway through, after any token, so the summary
+reads `ready` for those. The request is addressed by model name, so when the
+new server is dead but an older ready server serves the same model name, that
+server answers and the summary reads `ready` with its figures.
 
 A model that is still loading is not reported as a finished "not ready"
 summary. The wait fails, and `rocm serve` exits non-zero, when:
