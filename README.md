@@ -821,7 +821,7 @@ closing line names the first cause listed.
   as written (outside plain ASCII, or on Windows holding `$`, a backtick, `%`
   or `"`), the command names the variable instead: `"$VIRTUAL_ENV"`, or on
   Windows one command with `$env:VIRTUAL_ENV` for PowerShell and one with
-  `"%VIRTUAL_ENV%"` for `cmd.exe`. (With no managed runtime its
+  `"%VIRTUAL_ENV%\."` for `cmd.exe`. (With no managed runtime its
   interpreter is still the `python` on `PATH`, which is read as such.) An
   environment the CLI manages, such as the
   one `rocm engines shell` activates, gets no note. The

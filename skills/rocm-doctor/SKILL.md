@@ -392,10 +392,10 @@ Step 2 says when to route.
 - **Ollama** → https://github.com/ollama/ollama/issues
 - **LM Studio** → https://github.com/lmstudio-ai/lmstudio-bug-tracker/issues
 
-An app that brings its own Python environment (ComfyUI, for one) runs the torch
-installed there, which `rocm diagnose` reads only when pointed at it. Ask the user
-for that environment's folder or interpreter, then add `--python <path>`, quoted as
-step 1 quotes a symptom, to that command; a torch fault found there is diagnosed like any other.
+An app that brings its own Python environment (ComfyUI, for one) runs the torch installed there,
+which `rocm diagnose` reads only when pointed at it. Ask the user for that environment's folder or
+interpreter, then add `--python <path>`, the path in single quotes (double quotes in cmd.exe), to
+that command; a torch fault found there is diagnosed like any other.
 
 ## vLLM startup failures
 

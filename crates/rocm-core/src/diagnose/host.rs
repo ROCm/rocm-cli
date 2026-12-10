@@ -427,6 +427,9 @@ fn missing_plan(e: &Examination, targets: &Targets1<'_>) -> Plan1 {
 /// mask set: every line is a comment, since the GPU torch runs on is not
 /// known. Where the arch list was not read (`arch_known` false), the targets
 /// are every GPU's, not ones the build is known to lack, and the lines say so.
+///
+/// It carries no `project_env_notes`: it names no `pip` or `python` line to run,
+/// only the `rocm fix fix-1-arch` command whose own plan carries the note.
 fn masked_plan(e: &Examination, targets: &Targets1<'_>, arch_known: bool) -> Plan1 {
     let mut commands = vec![format!(
         "# {} picks the GPU torch runs on, and which one is not read here.",
@@ -3006,36 +3009,6 @@ mod tests {
             fix.summary.contains("arch list was not read"),
             "{}",
             fix.summary
-        );
-    }
-
-    #[test]
-    fn a_masked_plan_for_a_project_environments_torch_says_whose_pip_to_run() {
-        let mut e = igpu_dgpu_host("linux");
-        e.framework = "pytorch".to_owned();
-        e.framework_source = "python-flag".to_owned();
-        e.env
-            .insert("HIP_VISIBLE_DEVICES".to_owned(), "1".to_owned());
-        let fix = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA")
-            .fix
-            .expect("fix-1 fires on the keyword");
-        assert!(
-            fix.notes
-                .iter()
-                .any(|note| note.contains("the interpreter --python named")),
-            "{:?}",
-            fix.notes
-        );
-        e.framework_source = "path".to_owned();
-        let fix = check_1_arch_not_in_wheel(&e, "HSA_STATUS_ERROR_INVALID_ISA")
-            .fix
-            .expect("fix-1 fires on the keyword");
-        assert!(
-            fix.notes
-                .iter()
-                .all(|note| !note.contains("the interpreter --python named")),
-            "{:?}",
-            fix.notes
         );
     }
 
