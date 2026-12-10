@@ -7,8 +7,10 @@
 //!
 //! The ComfyUI install shells out to the runtime's Python twice. The first call
 //! is `-c <script>`, the pre-install torch-stack version probe in
-//! `apps/rocm/src/comfyui/install.rs`; this binary answers it with empty JSON,
-//! so the probe reads "nothing pinned". The second call is
+//! `apps/rocm/src/comfyui/install.rs`; this binary answers it with the JSON in
+//! `FAKE_PYTHON_STACK_VERSIONS` (a map from package name to installed version),
+//! or with empty JSON when that is unset, so the probe reads "nothing pinned". The
+//! second call is
 //! `<script-path> <result-path>`, the post-install GPU check in
 //! `apps/rocm/src/comfyui.rs`; this binary answers it by writing a fixed,
 //! GPU-having result to the given path. One binary answers
@@ -34,7 +36,10 @@ fn main() {
     match args.get(1).map(String::as_str) {
         // `python -c <script>`: the pre-install torch-stack version probe.
         Some("-c") if args.len() == 3 => {
-            print!("{{}}");
+            print!(
+                "{}",
+                std::env::var("FAKE_PYTHON_STACK_VERSIONS").unwrap_or_else(|_| "{}".to_owned())
+            );
         }
         // `python <probe.py> <result.json>`: the post-install GPU check.
         Some(script) if script.ends_with(".py") && args.len() == 3 => {
