@@ -9,6 +9,7 @@
 
 use cucumber::{given, then, when};
 use e2e_cucumber::mock_server::{MetricsMode, MockServer, ServiceRecordOptions, chat_message_text};
+use e2e_cucumber::polled_deadline::replay_entries_outlasting_cap;
 use std::time::{Duration, Instant};
 
 use crate::E2eWorld;
@@ -877,11 +878,20 @@ fn replay_idle_host(world: &mut E2eWorld, cores: usize, file_name: &str) {
 /// one screen row inside the popup and is found by a plain substring match.
 const RECORDED_WARNING: &str = "amd-smi unavailable (GPU device inaccessible)";
 
+/// Gap between the entries of a recording [`replay_recorded_snapshots_with_host`]
+/// writes, in microseconds. Replay caps the wait between entries at two seconds
+/// (`MAX_GAP_MS` in `crates/rocm-dash-tui/src/replay.rs`): change the two
+/// together, or the recording plays for less than its entry count says.
+const REPLAY_ENTRY_GAP_US: u64 = 2_000_000;
+
 /// Spawn `dash --replay` on a recording of identical snapshots. The dashboard
 /// forgets its latest snapshot the moment a replay ends, and replay caps the wait
 /// between entries at two seconds, so a single line would be gone before a
-/// scenario looked at it. Sixty entries two seconds apart keep the recording
-/// playing for two minutes, far longer than any scenario runs. `gpus`,
+/// scenario looked at it. The entries are two seconds apart and numerous enough
+/// to keep the recording playing for longer than one retry wait can last, which
+/// is far more than the wait's own timeout: nothing runs a wait while the
+/// suite's other steps hold the thread it is polled on (see
+/// `WALL_CLOCK_CAP_FACTOR` in `e2e_cucumber::polled_deadline`). `gpus`,
 /// `instances` and `warnings` are the JSON array bodies (without brackets) of
 /// the snapshot's fields of those names.
 fn replay_recorded_snapshots(
@@ -936,8 +946,11 @@ fn replay_recorded_snapshots_with_host(
             warnings = warnings
         )
     };
-    let recording_text: String = (0..60u64)
-        .map(|i| snapshot(1_700_000_000_000_000 + i * 2_000_000) + "\n")
+    let recording_text: String = (0..replay_entries_outlasting_cap(
+        default_timeout(),
+        Duration::from_micros(REPLAY_ENTRY_GAP_US),
+    ))
+        .map(|i| snapshot(1_700_000_000_000_000 + i * REPLAY_ENTRY_GAP_US) + "\n")
         .collect();
     let root = world
         .isolated_root
