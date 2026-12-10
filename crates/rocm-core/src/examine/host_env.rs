@@ -130,21 +130,59 @@ pub(super) fn parse_iommu_param(cmdline: &str) -> Option<String> {
     })
 }
 
-/// The value of the first `<key>=<number>` token on `cmdline`, for the keys in
-/// `keys`.
+/// What a `<key>=<value>` kernel parameter on `cmdline` resolves to, for the
+/// keys in `keys`, under two separate tie-breaks because the two collisions are
+/// different things.
 ///
-/// Decimal only: the amdgpu and TTM module parameters are `uint`/`ulong`
-/// parameters the kernel parses with `kstrtouint`, which accepts `0x`-prefixed
-/// and octal forms as well, but nothing in the wild writes them that way and
-/// accepting a form this function cannot round-trip into advice would be worse
-/// than reporting the parameter as unset. A token that does not parse reads as
-/// absent for the same reason.
-fn parse_u64_kernel_param(cmdline: &str, keys: &[&str]) -> Option<u64> {
-    cmdline.split_whitespace().find_map(|token| {
-        keys.iter()
-            .find_map(|key| token.strip_prefix(&format!("{key}=")))
-            .and_then(|value| value.parse::<u64>().ok())
-    })
+/// **The same key written twice: the last occurrence wins, which is the
+/// kernel's own rule rather than a choice made here.** `parse_args` in
+/// `kernel/params.c` walks the command line token by token and calls
+/// `parse_one` on every one of them, which invokes that parameter's own setter
+/// each time; the standard setters (`STANDARD_PARAM_DEF(int, ...)` and
+/// `(ulong, ...)`) are a bare `kstrto*` straight into the parameter's storage,
+/// so a later token overwrites an earlier one. A value the setter *rejects*
+/// leaves the earlier one standing, because `kstrtoint` and friends only write
+/// on success -- which is why `accept` answering `None` skips the token rather
+/// than clearing what is already held. An accumulated, untidied GRUB
+/// configuration is how a host ends up with
+/// `amdgpu.gttsize=100 ... amdgpu.gttsize=200`, and keeping the first would
+/// size the advice against a figure the kernel itself overrode.
+///
+/// **Two different keys: the first spelling on the command line wins.** That
+/// one *is* a choice this function cannot make correctly from a string, and
+/// [`parse_ttm_pages_limit`] -- the only caller with more than one key -- is
+/// where it is argued and pinned.
+///
+/// `accept` is the grammar of the kernel setter for the parameter in question,
+/// so each caller decides what counts as an assignment. Decimal only: these are
+/// `int`/`ulong` parameters the kernel parses with `kstrtoint`/`kstrtoul`,
+/// which accept `0x`-prefixed and octal forms as well, but nothing in the wild
+/// writes them that way and accepting a form this crate cannot round-trip into
+/// advice would be worse than reporting the parameter as unset.
+fn resolve_kernel_param<T>(
+    cmdline: &str,
+    keys: &[&str],
+    accept: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    let mut winning_key: Option<&str> = None;
+    let mut value = None;
+    for token in cmdline.split_whitespace() {
+        let Some((key, raw)) = keys.iter().find_map(|key| {
+            token
+                .strip_prefix(&format!("{key}="))
+                .map(|raw| (*key, raw))
+        }) else {
+            continue;
+        };
+        if winning_key.is_some_and(|winner| winner != key) {
+            continue;
+        }
+        if let Some(parsed) = accept(raw) {
+            winning_key = Some(key);
+            value = Some(parsed);
+        }
+    }
+    value
 }
 
 /// `amdgpu.gttsize=<MiB>`: the cap the amdgpu driver puts on the GTT aperture,
@@ -165,8 +203,17 @@ fn parse_u64_kernel_param(cmdline: &str, keys: &[&str]) -> Option<u64> {
 /// `an_explicit_auto_gttsize_reads_the_same_as_an_unset_one` pins it, and the
 /// evidence text the check prints for that case says the host *caps* nothing
 /// rather than that it *sets* nothing, which stays true of both.
+///
+/// So the token is read as `i64` and only then rejected for being negative,
+/// rather than left to fall out of an unsigned parse failure. The two agree on
+/// a command line carrying the parameter once, and disagree on one carrying it
+/// twice: `kstrtoint` *accepts* `-1`, so `amdgpu.gttsize=4096
+/// amdgpu.gttsize=-1` is a host that went back to auto, and an unsigned parse
+/// would skip the second token as unreadable and report the 4096 the kernel
+/// had already discarded.
 pub(super) fn parse_gttsize_mib(cmdline: &str) -> Option<u64> {
-    parse_u64_kernel_param(cmdline, &["amdgpu.gttsize"])
+    resolve_kernel_param(cmdline, &["amdgpu.gttsize"], |raw| raw.parse::<i64>().ok())
+        .and_then(|mib| u64::try_from(mib).ok())
 }
 
 /// `ttm.pages_limit=<pages>`: the cap TTM puts on the pages it will hand out,
@@ -178,10 +225,10 @@ pub(super) fn parse_gttsize_mib(cmdline: &str) -> Option<u64> {
 /// that set the parameter under the name its own driver uses must not read as
 /// not having set it at all.
 ///
-/// **Both spellings at once: the first token on the command line wins.** That
-/// is plausible after moving between an in-tree driver and `amdgpu-dkms`
-/// without tidying GRUB, and the token that wins is not necessarily the one in
-/// effect -- only the TTM module actually loaded reads its own name, and this
+/// **Both spellings at once: the first spelling on the command line wins.**
+/// That is plausible after moving between an in-tree driver and `amdgpu-dkms`
+/// without tidying GRUB, and the spelling that wins is not necessarily the one
+/// in effect -- only the TTM module actually loaded reads its own name, and this
 /// function is handed a string with no way to know which that is. The tie-break
 /// is therefore stated rather than discovered: first in command-line order, and
 /// pinned by `the_first_ttm_spelling_on_the_command_line_wins` so a refactor
@@ -189,8 +236,17 @@ pub(super) fn parse_gttsize_mib(cmdline: &str) -> Option<u64> {
 /// `/proc/modules` or `/sys/module`, which is a different probe; until then the
 /// one note this entry already prints -- set the name your own driver uses,
 /// the other has no effect -- is also the advice for this case.
+///
+/// **A repeat of one spelling is a different question and is not this
+/// tie-break.** `ttm` and `amdttm` are two parameters of two modules and only
+/// one of them is loaded, so neither reading is more correct and the choice is
+/// ours; `ttm.pages_limit` twice is one parameter assigned twice, which the
+/// kernel resolves to the later value. [`resolve_kernel_param`] does both, and
+/// `a_repeated_kernel_parameter_resolves_to_its_last_value` pins the second.
 pub(super) fn parse_ttm_pages_limit(cmdline: &str) -> Option<u64> {
-    parse_u64_kernel_param(cmdline, &["ttm.pages_limit", "amdttm.pages_limit"])
+    resolve_kernel_param(cmdline, &["ttm.pages_limit", "amdttm.pages_limit"], |raw| {
+        raw.parse::<u64>().ok()
+    })
 }
 
 /// Fill the CPU fields from the shared reader's answer. A CPU that could not be
@@ -523,6 +579,19 @@ const INTERESTING_DMESG_PHRASES: &[&str] = &[
 /// [`DMESG_HITS_KEPT`], and the survivors are returned in the order the kernel
 /// printed them rather than grouped by bucket, so timestamps still read
 /// forwards.
+///
+/// **The split is between SVM and everything else, not between the two SVM
+/// kinds, and that limit is deliberate rather than overlooked.** Both kinds
+/// share the one bucket newest-first, so more than [`DMESG_HITS_KEPT`]
+/// `SVM_ALREADY_ALLOCATED` collisions inside the same
+/// [`DMESG_LINES_SCANNED`]-line window would evict an older
+/// `SVM_MAPPING_FAILED` before `check_25_apu_unified_memory` could read it, and
+/// that check would report the weaker of the two states. The lines are siblings
+/// from one subsystem rather than unrelated chatter, so a flood of one with the
+/// other still in the window means both were printed within 400 lines of each
+/// other and the host is in trouble either way -- which is why this is recorded
+/// here rather than paid for with a third budget that would, in every other
+/// log, hold a slot empty against lines that never come.
 fn amdgpu_log_hits(text: &str) -> Vec<String> {
     // Position in the log, the line, and which bucket it belongs to.
     let mut hits: Vec<(usize, String, bool)> = Vec::new();
@@ -977,7 +1046,70 @@ mod tests {
         assert_eq!(mixed.dmesg_amdgpu_tail, vec![svm.to_owned()]);
     }
 
-    /// With both TTM spellings on one command line, the first token wins.
+    /// A parameter written twice resolves to its **last** value, as the kernel
+    /// resolves it.
+    ///
+    /// `parse_args` (`kernel/params.c`) calls the parameter's own setter on
+    /// every matching token, and the standard setters write straight through to
+    /// its storage, so the later assignment is the one in force. The untidied
+    /// GRUB configuration the two-spellings tie-break below already allows for
+    /// is how one command line ends up carrying the same key twice, and keeping
+    /// the first would size `check_25_apu_unified_memory`'s advice against a
+    /// figure the kernel itself discarded -- no error, just a wrong number.
+    ///
+    /// Every expectation is a literal, and the later value is the *smaller* one
+    /// wherever two compete, so neither a first-wins nor a largest-wins reading
+    /// can pass.
+    #[test]
+    fn a_repeated_kernel_parameter_resolves_to_its_last_value() {
+        assert_eq!(
+            parse_gttsize_mib("ro amdgpu.gttsize=65536 quiet amdgpu.gttsize=8192"),
+            Some(8192),
+            "the later gttsize is the one the kernel kept"
+        );
+        assert_eq!(
+            parse_ttm_pages_limit("amdttm.pages_limit=2097152 amdttm.pages_limit=524288"),
+            Some(524_288),
+            "the later pages_limit is the one the kernel kept"
+        );
+        // Three, so a reading that merely swapped first for second fails too.
+        assert_eq!(
+            parse_ttm_pages_limit("ttm.pages_limit=16 ttm.pages_limit=8 ttm.pages_limit=4"),
+            Some(4),
+            "the last of three, not the second"
+        );
+
+        // `-1` is a value `kstrtoint` *accepts*, so a later one puts the
+        // aperture back to auto. An unsigned parse would skip it as unreadable
+        // and report a cap the kernel had already discarded.
+        assert_eq!(
+            parse_gttsize_mib("amdgpu.gttsize=4096 amdgpu.gttsize=-1"),
+            None,
+            "a later explicit auto wins over an earlier cap"
+        );
+        // A later token the setter *rejects* leaves the earlier value standing:
+        // `kstrtoul` writes nothing when it fails.
+        assert_eq!(
+            parse_ttm_pages_limit("ttm.pages_limit=1048576 ttm.pages_limit=huge"),
+            Some(1_048_576),
+            "an unreadable later token clears nothing"
+        );
+
+        // The two tie-breaks are independent, and this pins both at once: the
+        // winning spelling is still the first one even though the other is
+        // written last, and within the winner the later value still wins.
+        // Reading this command line purely last-token-first would answer
+        // 2097152, and purely first-token-first would answer 1048576.
+        assert_eq!(
+            parse_ttm_pages_limit(
+                "ttm.pages_limit=1048576 ttm.pages_limit=262144 amdttm.pages_limit=2097152"
+            ),
+            Some(262_144),
+            "the first spelling wins, and its own last value wins within it"
+        );
+    }
+
+    /// With both TTM spellings on one command line, the first spelling wins.
     ///
     /// A real state after moving between an in-tree driver and `amdgpu-dkms`
     /// without tidying GRUB. Which module is actually loaded decides which

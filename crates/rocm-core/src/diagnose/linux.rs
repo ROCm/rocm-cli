@@ -1042,11 +1042,13 @@ fn svm_evidence(e: &Examination) -> (i32, String) {
     // and is sorted into the same two kinds the probe knows about, rather than
     // re-matched here against a second copy of the phrases.
     //
-    // Chosen by kind and not by position: a log holding both must report the
-    // refusal, which is the stronger finding and the one this entry is about.
-    // A collision can be a downstream symptom of a pool that is already full,
-    // never the other way round, so taking whichever the kernel happened to
-    // print first would sometimes drop a real cause to corroboration.
+    // Kind first, position second. A log holding both must report the refusal:
+    // a collision can be a downstream symptom of a pool that is already full,
+    // never the other way round, so going by position alone would sometimes
+    // drop a real cause to corroboration. Within one kind the **newest** line
+    // is quoted -- the window is oldest-to-newest, so each match overwrites the
+    // last -- because the sentence invites the reader to go and find this line
+    // in their own log, and the run they just made is the one they mean.
     let kinds = e
         .dmesg_amdgpu_tail
         .iter()
@@ -1055,13 +1057,8 @@ fn svm_evidence(e: &Examination) -> (i32, String) {
     let mut hit = None;
     for (kind, line) in kinds {
         match kind {
-            crate::examine::SvmLogKind::MappingFailed => {
-                hit = Some((kind, line));
-                break;
-            }
-            crate::examine::SvmLogKind::AlreadyAllocated => {
-                collision.get_or_insert((kind, line));
-            }
+            crate::examine::SvmLogKind::MappingFailed => hit = Some((kind, line)),
+            crate::examine::SvmLogKind::AlreadyAllocated => collision = Some((kind, line)),
         }
     }
     match hit.or(collision) {
@@ -3827,6 +3824,63 @@ mod tests {
                 && window.contains(&crate::examine::DMESG_LINES_SCANNED.to_string())
                 && window.contains("would not be seen here"),
             "the absence has to be bounded by the window that was read: {window}"
+        );
+    }
+
+    /// With more than one hit of the same kind in the window, the **newest**
+    /// line is the one quoted.
+    ///
+    /// `dmesg_amdgpu_tail` is oldest-to-newest, and the evidence sentence asks
+    /// the reader to go and find this line in their own log: a host that has
+    /// been failing for days would otherwise be shown a timestamp from the
+    /// start of the window rather than from the run that brought them here.
+    ///
+    /// Each line carries its own timestamp literal, and the kinds are planted
+    /// in both orders, so neither "first match" nor "last line of the window"
+    /// can pass by accident: for `MappingFailed` the newest is not the last
+    /// line in the vector, and for `AlreadyAllocated` it is not the first.
+    #[test]
+    fn the_newest_line_of_the_reported_kind_is_the_one_quoted() {
+        let old_fail = "[ 100.000001] amdgpu: SVM mapping failed, exceeds resident system \
+                        memory limit";
+        let new_fail = "[ 900.000009] amdgpu: SVM mapping failed, exceeds resident system \
+                        memory limit";
+        let old_busy = "[ 200.000002] amdgpu: Address: 0x7f00 already allocated by SVM";
+        let new_busy = "[ 800.000008] amdgpu: Address: 0x7f88 already allocated by SVM";
+
+        // Two refusals and a collision after them: the refusal still wins on
+        // kind, and the newest refusal is the one quoted.
+        let mut failing = apu_host();
+        failing.dmesg_amdgpu_tail = vec![
+            old_fail.to_owned(),
+            new_fail.to_owned(),
+            new_busy.to_owned(),
+        ];
+        let quoted = check_25_apu_unified_memory(&failing, "")
+            .evidence
+            .iter()
+            .find(|line| line.contains("SVM mapping failure"))
+            .expect("the log verdict is always stated")
+            .clone();
+        assert!(
+            quoted.contains("900.000009") && !quoted.contains("100.000001"),
+            "the newest refusal must be the one quoted: {quoted}"
+        );
+
+        // Collisions only: the newest of those, which is not the first match.
+        let mut colliding = apu_host();
+        colliding.amdgpu_gttsize_mib = Some(98_304);
+        colliding.ttm_pages_limit = Some(8_388_608);
+        colliding.dmesg_amdgpu_tail = vec![old_busy.to_owned(), new_busy.to_owned()];
+        let quoted = check_25_apu_unified_memory(&colliding, "")
+            .evidence
+            .iter()
+            .find(|line| line.contains("already allocated by SVM"))
+            .expect("the collision verdict is stated when there is one")
+            .clone();
+        assert!(
+            quoted.contains("800.000008") && !quoted.contains("200.000002"),
+            "the newest collision must be the one quoted: {quoted}"
         );
     }
 
