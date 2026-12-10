@@ -12,6 +12,9 @@ use crate::e2e::tui_driver::{TuiSession, default_timeout};
 // typed again here, so the real binary's output is held to the one string the
 // renderer prints from.
 use rocm_core::diagnose::{ESCAPED_COMMAND_NOTE, SYMPTOM_DID_NOT_CONTRIBUTE_NOTE};
+// fix-9's "sees both GPUs" line, read from the constant the check builds it
+// from, so diagnose-107 and diagnose-110 cannot pass on a reworded message.
+use rocm_core::diagnose::IGPU_BOTH_GPUS_VISIBLE_EVIDENCE;
 use rocm_core::gguf_fit::{DEDICATED_VRAM_OPENING, SHARED_POOL_OPENING};
 
 /// A symptom string that scores a catalog match on both Linux and Windows. It
@@ -178,6 +181,7 @@ const CATALOG_FIX_IDS: &[&str] = &[
     "info-20-gpu-no-rocm-support",
     "fix-23-vllm-extension-load",
     "fix-24-vllm-gpu-memory-fault",
+    "fix-26-mixed-vendor-gpus",
 ];
 
 /// The fixes the CLI carries out itself **on the host running the suite**.
@@ -1402,8 +1406,8 @@ async fn assert_no_vllm_oom_reported(world: &mut E2eWorld) {
 }
 
 /// Asserts that diagnose exited 0 and that `fix_id` is not among the causes it
-/// matched. `what` names the other failure the scenario feeds in, which must not
-/// be attributed to vLLM. The counterpart of [`assert_established_cause`].
+/// matched. `what` names the state the scenario feeds in, which must not be
+/// reported as that cause. The counterpart of [`assert_established_cause`].
 fn assert_no_cause_reported(world: &E2eWorld, fix_id: &str, what: &str) {
     assert_eq!(
         world.cli_rc,
@@ -1419,7 +1423,7 @@ fn assert_no_cause_reported(world: &E2eWorld, fix_id: &str, what: &str) {
         !matched
             .iter()
             .any(|d| d.get("id").and_then(serde_json::Value::as_str) == Some(fix_id)),
-        "{what} must not be attributed to vLLM ({fix_id}):\n{output}"
+        "{what} must not be reported as {fix_id}:\n{output}"
     );
 }
 
@@ -4562,7 +4566,7 @@ async fn user_diagnoses_rocminfo_not_found(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
-/// The ROCm install diagnose-113 plants under [`NON_ASCII_FOLDER`].
+/// The ROCm install diagnose-118 plants under [`NON_ASCII_FOLDER`].
 fn non_ascii_rocm_root(world: &E2eWorld) -> std::path::PathBuf {
     world
         .isolated_root
@@ -7442,9 +7446,383 @@ async fn assert_named_groups_exist(world: &mut E2eWorld) {
     );
 }
 
+// ── An AMD GPU beside an NVIDIA one (diagnose-106 to diagnose-110) ─────
+
+/// The catalog entry for a CUDA device list reaching ROCm programs on a
+/// machine with an AMD and an NVIDIA GPU.
+const MIXED_VENDOR_FIX_ID: &str = "fix-26-mixed-vendor-gpus";
+
+/// The CUDA device list these scenarios set.
+const MIXED_VENDOR_CUDA_LIST: &str = "1";
+
+/// The GPU-visibility variables the simulated machine's `rocm` runs start
+/// without, so the runner's own values cannot leak in. Each scenario then sets
+/// the ones it is about.
+const GPU_VISIBILITY_VARIABLES: [&str; 3] = [
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+];
+
+/// Plants the simulated machine and sets `vars` for its `rocm` runs.
+///
+/// An `lspci` that lists an NVIDIA card and a discrete AMD card, and with
+/// `apu` an AMD APU too, goes ahead of any real one on PATH, and an empty host
+/// root stands in for `/sys`, so no KFD node of the runner's is read and a WSL2
+/// runner is examined as Linux. `rocminfo` is not replaced, so a runner with an
+/// AMD GPU can add it, which changes nothing these scenarios read.
+fn plant_mixed_vendor_machine(world: &mut E2eWorld, apu: bool, vars: &[(&'static str, &str)]) {
+    let root = simulated_host_root(world);
+    std::fs::create_dir_all(&root).expect("failed to create the planted host root");
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", root.clone().into()));
+    let bin = root.with_file_name("mixed-vendor-bin");
+    std::fs::create_dir_all(&bin).expect("failed to create the fake PATH dir");
+    let apu_line = if apu {
+        "echo '0000:c5:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1 [Radeon 780M] [1002:15bf] (rev c1)'\n"
+    } else {
+        ""
+    };
+    rocm_core::fake_executable::write_fake_executable(
+        &bin.join("lspci"),
+        format!(
+            "#!/bin/sh\n\
+             echo '0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA102 [GeForce RTX 3090] [10de:2204] (rev a1)'\n\
+             echo '0000:03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070 XT] [1002:7550] (rev c0)'\n\
+             {apu_line}"
+        ),
+    )
+    .expect("failed to write the fake lspci");
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("PATH entries cannot hold a separator");
+    world.command_env.push(("PATH", path));
+    for (name, value) in vars {
+        world.command_env.push((*name, (*value).into()));
+    }
+}
+
+#[given("a machine with an AMD GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one")]
+async fn mixed_vendor_machine_with_cuda_list(world: &mut E2eWorld) {
+    plant_mixed_vendor_machine(
+        world,
+        false,
+        &[("CUDA_VISIBLE_DEVICES", MIXED_VENDOR_CUDA_LIST)],
+    );
+}
+
+#[given(
+    "a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one"
+)]
+async fn mixed_vendor_machine_with_apu_and_cuda_list(world: &mut E2eWorld) {
+    plant_mixed_vendor_machine(
+        world,
+        true,
+        &[("CUDA_VISIBLE_DEVICES", MIXED_VENDOR_CUDA_LIST)],
+    );
+}
+
+#[given(
+    "a machine with an AMD GPU and an NVIDIA GPU, with CUDA_VISIBLE_DEVICES set empty and no HIP one"
+)]
+async fn mixed_vendor_machine_with_empty_cuda_list(world: &mut E2eWorld) {
+    plant_mixed_vendor_machine(world, false, &[("CUDA_VISIBLE_DEVICES", "")]);
+}
+
+#[given(
+    "a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with HIP_VISIBLE_DEVICES set empty"
+)]
+async fn mixed_vendor_machine_with_apu_and_empty_hip_list(world: &mut E2eWorld) {
+    plant_mixed_vendor_machine(world, true, &[("HIP_VISIBLE_DEVICES", "")]);
+}
+
+#[when("the user asks the CLI to diagnose that simulated machine, in machine-readable form")]
+async fn user_diagnoses_mixed_vendor_machine_json(world: &mut E2eWorld) {
+    diagnose_mixed_vendor_machine(world, None).await;
+}
+
+#[when(
+    expr = "the user pastes {string} into a diagnosis of that simulated machine, in machine-readable form"
+)]
+async fn user_pastes_into_mixed_vendor_diagnosis(world: &mut E2eWorld, symptom: String) {
+    diagnose_mixed_vendor_machine(world, Some(&symptom)).await;
+    // Kept, as `user_diagnoses_json`'s symptom is, for a later text run.
+    world.model_name = Some(symptom);
+}
+
+/// Diagnoses the planted machine, with `symptom` when given, and keeps the
+/// inspection for the premise checks.
+async fn diagnose_mixed_vendor_machine(world: &mut E2eWorld, symptom: Option<&str>) {
+    let mut args = vec!["diagnose", "--json", "--top", "20"];
+    let flag = symptom.map(|text| format!("--symptom={text}"));
+    if let Some(flag) = &flag {
+        args.push(flag);
+    }
+    let (stdout, stderr, rc) = run_on_the_planted_machine(world, &args, &[]).await;
+    let (examined, _, _) = run_on_the_planted_machine(world, &["examine", "--json"], &[]).await;
+    world.cli_output = Some(stdout);
+    world.cli_outputs = Some(vec![examined]);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// Runs `rocm` on the planted machine, without the variables named in `drop`.
+///
+/// Not `run_rocm_with_scenario_env`, which can set a variable but not remove
+/// one: the run starts without every GPU-visibility variable and then gets the
+/// planted ones. The planted environment is read, not drained, so a later step
+/// can run on the same machine.
+///
+/// Waited for on a blocking thread, as `run_rocm_with_scenario_env_off_executor`
+/// is: `rocm diagnose` and `rocm examine` probe the host for seconds each, and a
+/// synchronous wait on the one executor the suite is polled on starves the
+/// dashboard scenarios running beside these, whose steps then time out unpolled.
+async fn run_on_the_planted_machine(
+    world: &mut E2eWorld,
+    args: &[&str],
+    drop: &[&str],
+) -> (String, String, i32) {
+    let binary = crate::rocm_binary();
+    let mut cmd = std::process::Command::new(&binary);
+    cmd.args(args);
+    world.isolate_cmd(&mut cmd);
+    for name in GPU_VISIBILITY_VARIABLES {
+        cmd.env_remove(name);
+    }
+    for (name, value) in &world.command_env {
+        if !drop.contains(name) {
+            cmd.env(name, value);
+        }
+    }
+    let output = tokio::task::spawn_blocking(move || cmd.output())
+        .await
+        .unwrap_or_else(|e| panic!("the thread running {binary} failed: {e}"))
+        .unwrap_or_else(|e| panic!("failed to run {binary}: {e}"));
+    crate::scenario_command_result(world, args, &output)
+}
+
+/// The inspection taken beside the diagnosis, as JSON.
+fn mixed_vendor_inspection(world: &E2eWorld) -> (serde_json::Value, String) {
+    let examined = world
+        .cli_outputs
+        .as_ref()
+        .and_then(|outputs| outputs.first())
+        .expect("the When step keeps the inspection")
+        .clone();
+    let e = serde_json::from_str(&examined)
+        .unwrap_or_else(|err| panic!("`rocm examine --json` is not JSON ({err}):\n{examined}"));
+    (e, examined)
+}
+
+/// Asserts that the inspection taken beside the diagnosis saw the planted
+/// machine: an NVIDIA GPU, an AMD GPU, and `cuda` as the CUDA device list.
+/// Without it, a scenario expecting no entry would also pass on a machine the
+/// stand-in `lspci` never reached.
+fn assert_examined_as_mixed_vendor(world: &E2eWorld, cuda: &str) {
+    assert_examined_cards(world);
+    let (e, examined) = mixed_vendor_inspection(world);
+    assert_eq!(
+        e.pointer("/env/CUDA_VISIBLE_DEVICES")
+            .and_then(serde_json::Value::as_str),
+        Some(cuda),
+        "the inspection must read the CUDA device list the scenario set:\n{examined}"
+    );
+}
+
+/// Asserts that the inspection saw the stand-in `lspci`'s NVIDIA and AMD cards.
+fn assert_examined_cards(world: &E2eWorld) {
+    let (e, examined) = mixed_vendor_inspection(world);
+    assert_eq!(
+        e.get("has_nvidia_gpu"),
+        Some(&serde_json::Value::Bool(true)),
+        "the stand-in lspci's NVIDIA card was not seen:\n{examined}"
+    );
+    assert!(
+        e.get("gpus")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|gpus| gpus
+                .iter()
+                .any(|g| g.get("is_amd") == Some(&serde_json::Value::Bool(true)))),
+        "the stand-in lspci's AMD card was not seen:\n{examined}"
+    );
+}
+
+#[then("the CLI lists the CUDA device list reaching HIP as advice, not as a cause")]
+async fn assert_mixed_vendor_advice_listed(world: &mut E2eWorld) {
+    assert_examined_as_mixed_vendor(world, MIXED_VENDOR_CUDA_LIST);
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "diagnose should exit 0 (it is a query)"
+    );
+    let (report, output) = parsed_diagnosis(world);
+    let threshold = report
+        .get("min_score_for_match")
+        .and_then(serde_json::Value::as_i64)
+        .expect("diagnose JSON must publish its match threshold");
+    let entry = find_matched(&report, MIXED_VENDOR_FIX_ID, &output);
+    let score = entry
+        .get("score")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| panic!("the entry must carry a score:\n{output}"));
+    // Advice: with no error pasted, it says what HIP reads and never claims to
+    // have found the cause, so it stays below the threshold the report
+    // publishes.
+    assert!(
+        0 < score && score < threshold,
+        "{MIXED_VENDOR_FIX_ID} is advice and must score below {threshold}, got {score}:\n{output}"
+    );
+    let evidence = entry
+        .get("evidence")
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    // The value the scenario set, named back: the user has to see which
+    // variable and which list the CLI read, or the advice cannot be checked.
+    assert!(
+        evidence.contains(&format!("CUDA_VISIBLE_DEVICES={MIXED_VENDOR_CUDA_LIST}")),
+        "the evidence must name the CUDA list that reaches HIP:\n{output}"
+    );
+}
+
+#[then(expr = "the CLI reports the CUDA device list {string} as the established cause")]
+async fn assert_mixed_vendor_cause_established(world: &mut E2eWorld, cuda: String) {
+    assert_examined_as_mixed_vendor(world, &cuda);
+    assert_established_cause(
+        world,
+        MIXED_VENDOR_FIX_ID,
+        "CUDA device list confirmed by the pasted error",
+    );
+    let (report, output) = parsed_diagnosis(world);
+    assert_eq!(
+        report.get("has_match"),
+        Some(&serde_json::Value::Bool(true)),
+        "a confirmed cause sets has_match:\n{output}"
+    );
+    let evidence = find_matched(&report, MIXED_VENDOR_FIX_ID, &output)
+        .get("evidence")
+        .map(ToString::to_string)
+        .expect("the cause must carry its evidence");
+    // The list the scenario planted, named back, or the empty one described.
+    let named = if cuda.is_empty() {
+        "CUDA_VISIBLE_DEVICES is set but empty".to_owned()
+    } else {
+        format!("CUDA_VISIBLE_DEVICES={cuda}")
+    };
+    assert!(
+        evidence.contains(&named),
+        "the cause's evidence must say `{named}`:\n{output}"
+    );
+}
+
+#[then("the text report names its fix as the next step")]
+async fn assert_mixed_vendor_text_names_the_fix(world: &mut E2eWorld) {
+    let symptom = world
+        .model_name
+        .clone()
+        .expect("the When step keeps the pasted symptom");
+    let flag = format!("--symptom={symptom}");
+    let (text, stderr, rc) =
+        run_on_the_planted_machine(world, &["diagnose", "--top", "20", &flag], &[]).await;
+    assert_eq!(rc, 0, "diagnose should exit 0 (it is a query):\n{stderr}");
+    assert!(
+        text.contains(&format!("Next step: run `rocm fix {MIXED_VENDOR_FIX_ID}`")),
+        "a confirmed cause at high confidence must be the next step:\n{text}"
+    );
+}
+
+#[then("once CUDA_VISIBLE_DEVICES is unset the entry is no longer listed")]
+async fn assert_mixed_vendor_gone_once_unset(world: &mut E2eWorld) {
+    // What the plan's last note promises, on the same planted machine.
+    let (stdout, stderr, rc) = run_on_the_planted_machine(
+        world,
+        &["diagnose", "--json", "--top", "20"],
+        &["CUDA_VISIBLE_DEVICES"],
+    )
+    .await;
+    assert_eq!(rc, 0, "diagnose should exit 0 (it is a query):\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("`rocm diagnose --json` is not JSON ({err}):\n{stdout}"));
+    let listed = report
+        .get("matched")
+        .and_then(serde_json::Value::as_array)
+        .expect("the report carries a `matched` array")
+        .iter()
+        .any(|d| d.get("id").and_then(serde_json::Value::as_str) == Some(MIXED_VENDOR_FIX_ID));
+    assert!(
+        !listed,
+        "with CUDA_VISIBLE_DEVICES unset, {MIXED_VENDOR_FIX_ID} must not be listed:\n{stdout}"
+    );
+}
+
+#[then("the fix named for it prints a plan that takes the list away from ROCm programs")]
+async fn assert_mixed_vendor_fix_unsets_the_list(world: &mut E2eWorld) {
+    let (report, output) = parsed_diagnosis(world);
+    let fix_id = find_matched(&report, MIXED_VENDOR_FIX_ID, &output)
+        .pointer("/fix/fix_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("the listed entry must name a fix id:\n{output}"))
+        .to_owned();
+    // Against the same simulated host: on a WSL2 runner an unrooted `rocm fix`
+    // reads the host as WSL2, where this entry does not apply (diagnose-40 says
+    // the same of its own entry), so `assert_fix_is_printable_here` cannot be
+    // used as it stands.
+    let (fix_output, fix_stderr, rc) =
+        run_on_the_planted_machine(world, &["fix", &fix_id], &[]).await;
+    assert_eq!(
+        rc,
+        0,
+        "{}",
+        e2e_cucumber::cli_failure_report(&["fix", &fix_id], rc, &fix_output, &fix_stderr)
+    );
+    assert!(
+        fix_output.to_lowercase().contains("print-only"),
+        "{fix_id} only prints its plan, and must say so:\n{fix_output}"
+    );
+    let commands = printed_commands(&fix_output);
+    for line in [
+        "unset CUDA_VISIBLE_DEVICES",
+        "Remove-Item Env:CUDA_VISIBLE_DEVICES",
+    ] {
+        assert!(
+            commands.contains(&line),
+            "`rocm fix {fix_id}` must print `{line}` under `Commands:`:\n{fix_output}"
+        );
+    }
+}
+
+#[then("the integrated-GPU entry does not say the runtime sees both AMD GPUs")]
+async fn assert_igpu_entry_counts_the_cuda_list(world: &mut E2eWorld) {
+    assert_examined_cards(world);
+    let (e, examined) = mixed_vendor_inspection(world);
+    assert!(
+        GPU_VISIBILITY_VARIABLES
+            .iter()
+            .any(|name| e.pointer(&format!("/env/{name}")).is_some()),
+        "the inspection must read the visibility variable the scenario set:\n{examined}"
+    );
+    assert_eq!(
+        e.get("has_apu"),
+        Some(&serde_json::Value::Bool(true)),
+        "the stand-in lspci's APU was not seen:\n{examined}"
+    );
+    let (report, output) = parsed_diagnosis(world);
+    let evidence = find_matched(&report, "fix-9-igpu-dgpu", &output)
+        .get("evidence")
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    // A visibility variable HIP reads, even an empty one, narrows what it
+    // sees, so it does not see both AMD GPUs.
+    assert!(
+        !evidence.contains(IGPU_BOTH_GPUS_VISIBLE_EVIDENCE),
+        "with a visibility variable set, fix-9 must not say the runtime sees both GPUs:\n{output}"
+    );
+}
+
 // ── A project's own Python environment (ROCMAI-915) ────────────────
 
-/// The folder of the project environment diagnose-106 to diagnose-112 use,
+/// The folder of the project environment diagnose-111 to diagnose-117 use,
 /// under the isolated root, unless a step planted it elsewhere.
 fn project_python_env(world: &E2eWorld) -> std::path::PathBuf {
     if let Some(env) = &world.project_python_env {
@@ -7553,7 +7931,7 @@ async fn project_env_in_a_non_ascii_folder(world: &mut E2eWorld) {
     project_env_with_a_cpu_only_torch(world).await;
 }
 
-/// The non-ASCII folder diagnose-111 to diagnose-113 plant their environment
+/// The non-ASCII folder diagnose-116 to diagnose-118 plant their environment
 /// or ROCm install in, and how `rocm diagnose` spells it in ASCII. The space
 /// makes a command that leaves the folder unquoted split it in two.
 const NON_ASCII_FOLDER: &str = "my proj\u{e9}t";
@@ -7606,7 +7984,7 @@ async fn assert_non_ascii_env_hint_names_the_variable(world: &mut E2eWorld) {
         "{stderr}"
     );
     // Pasted into the shell the environment is activated in, the argument
-    // expands to the environment's folder, which diagnose-111 shows `--python`
+    // expands to the environment's folder, which diagnose-116 shows `--python`
     // reads. A single-quoted `'$VIRTUAL_ENV'` splits the same way above and
     // would not expand.
     let argument = command

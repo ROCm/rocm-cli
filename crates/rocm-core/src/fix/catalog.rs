@@ -167,6 +167,12 @@ const DIAGNOSE_ONLY_ON_LINUX_AND_WINDOWS: &[Platform] = &[
     on("linux", FixClass::DiagnoseOnly),
     on("windows", FixClass::DiagnoseOnly),
 ];
+/// `fix-26-mixed-vendor-gpus`. Not "wsl": its checker reads the GPU list,
+/// which `Examination::probe_with_interpreter` leaves empty on WSL2.
+const PRINT_ON_LINUX_AND_WINDOWS: &[Platform] = &[
+    on("linux", FixClass::PrintOnly),
+    on("windows", FixClass::PrintOnly),
+];
 
 /// A remediation recipe keyed by the stable `fix-id`.
 pub(super) struct FixRecipe {
@@ -1098,6 +1104,33 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         applies_on: PRINT_ON_LINUX_AND_WSL,
         runner: None,
     },
+    // Print-only: the variable is the user's, set where they chose to set it,
+    // and the NVIDIA programs that read it are theirs to start with it.
+    FixRecipe {
+        fix_id: "fix-26-mixed-vendor-gpus",
+        title: "Keep CUDA_VISIBLE_DEVICES away from ROCm programs on a machine that also has an NVIDIA GPU",
+        rationale: "On a machine with an AMD GPU and an NVIDIA GPU, a CUDA_VISIBLE_DEVICES set for the NVIDIA GPU also reaches ROCm programs. HIP reads it as its own list of AMD GPUs whenever HIP_VISIBLE_DEVICES is unset, so it picks AMD GPUs by an index that counts different cards and can hide them all, and vLLM refuses to start when HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES are both non-empty and differ.",
+        commands: &[
+            "# Linux, in the shell you start ROCm programs from:",
+            "unset CUDA_VISIBLE_DEVICES",
+            "# Windows PowerShell, in the window you start ROCm programs from:",
+            "Remove-Item Env:CUDA_VISIBLE_DEVICES",
+        ],
+        needs_sudo: false,
+        needs_reboot: false,
+        needs_relogin: false,
+        verify: "rocm diagnose",
+        verify_linux: None,
+        notes: &[
+            "If a shell profile or the user environment sets CUDA_VISIBLE_DEVICES, remove it there and set it on the NVIDIA programs' own command lines instead, so ROCm programs never inherit it.",
+            "To choose among AMD GPUs, set HIP_VISIBLE_DEVICES. HIP numbers only the AMD GPUs, from 0, in the order rocminfo (Linux) or hipInfo (Windows) lists them; rocminfo also lists CPU agents, which HIP does not count.",
+            "Run the verify line in a shell that no longer has CUDA_VISIBLE_DEVICES: there rocm diagnose stops listing this entry.",
+        ],
+        doc_url: None,
+        // Matches `check_26_mixed_vendor_gpus`'s `["linux", "windows"]`.
+        applies_on: PRINT_ON_LINUX_AND_WINDOWS,
+        runner: None,
+    },
 ];
 
 /// Assert that a recipe whose steps span more than one shell says which shell
@@ -1778,13 +1811,31 @@ mod tests {
         let count = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), count, "duplicate fix-id in RECIPES");
-        // 24 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
+        // 25 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
         // fix-18-comgr-conflict, fix-19-shm-too-small,
         // fix-21-msvc-redist-outdated, fix-22-display-driver-old,
-        // fix-23-vllm-extension-load, fix-24-vllm-gpu-memory-fault and the
-        // informational info-20-gpu-no-rocm-support among them) plus the 7 WSL
-        // ones.
-        assert_eq!(count, 31, "expected 31 catalog entries");
+        // fix-23-vllm-extension-load, fix-24-vllm-gpu-memory-fault,
+        // fix-26-mixed-vendor-gpus and the informational
+        // info-20-gpu-no-rocm-support among them) plus the 7 WSL ones.
+        assert_eq!(count, 32, "expected 32 catalog entries");
+    }
+
+    #[test]
+    fn the_mixed_vendor_recipe_is_print_only_where_gpus_are_listed() {
+        // Where CUDA_VISIBLE_DEVICES is set, and which programs should keep it,
+        // is the user's, so there is no runner. Not WSL2, whose examination
+        // lists no GPUs.
+        let recipe = find_recipe("fix-26-mixed-vendor-gpus")
+            .expect("fix-26-mixed-vendor-gpus must be in the catalog");
+        assert!(recipe.runner.is_none());
+        assert_eq!(recipe.os_scope(), vec!["linux", "windows"]);
+        for os in recipe.os_scope() {
+            assert_eq!(
+                recipe.platform(os).map(|p| p.class),
+                Some(FixClass::PrintOnly),
+                "{os}: fix-26 must stay print-only"
+            );
+        }
     }
 
     #[test]

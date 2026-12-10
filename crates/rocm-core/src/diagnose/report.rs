@@ -63,11 +63,16 @@ pub(super) fn route_when_no_match(e: &Examination) -> Route {
 /// Whether a catalog entry is advice about the host rather than a candidate
 /// cause of the reported symptom.
 ///
-/// Such an entry reads only evidence, never the symptom, so it fires whatever
-/// the user reported. The text report must not call it "the top-ranked cause"
-/// nor let it stand in for the upstream escalation.
-fn is_advice_only(fix_id: &str) -> bool {
-    fix_id == crate::windows_driver::DISPLAY_DRIVER_OLD_FIX_ID
+/// Such an entry fires on host evidence whatever the user reported. The text
+/// report must not call it "the top-ranked cause" nor let it stand in for the
+/// upstream escalation.
+///
+/// fix-22 is always advice. fix-26 reads the symptom only to confirm itself:
+/// below the match threshold it is advice, and once the pasted error confirms
+/// it, it is a cause (`check_26_mixed_vendor_gpus`).
+fn is_advice_only(d: &super::Diagnosis) -> bool {
+    d.id == crate::windows_driver::DISPLAY_DRIVER_OLD_FIX_ID
+        || (d.id == super::host::MIXED_VENDOR_FIX_ID && d.score < super::MIN_SCORE_FOR_MATCH)
 }
 
 /// The note under a cause the symptom text did not contribute to.
@@ -260,7 +265,7 @@ pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
     // reported, so it is never an answer to the symptom. When it is all there is,
     // the upstream escalation still applies: it is printed first and the advice
     // follows. JSON is unaffected, `matched` and `has_match` stay as built.
-    let answers_symptom = report.matched.iter().any(|d| !is_advice_only(&d.id));
+    let answers_symptom = report.matched.iter().any(|d| !is_advice_only(d));
     if !answers_symptom {
         let route = &report.route_when_no_match;
         out.push_str("rocm diagnose: no known misconfiguration matched.\n\n");
@@ -392,7 +397,7 @@ pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
     // `matched` again by score. A search for the first HIGH_CONFIDENCE row named
     // a lower-ranked one whenever a cause with precedence (a GPU the process
     // cannot reach) ranked above a higher-scoring one (ROCMAI-785).
-    if let Some(first) = report.matched.iter().find(|d| !is_advice_only(&d.id)) {
+    if let Some(first) = report.matched.iter().find(|d| !is_advice_only(d)) {
         if first.score >= HIGH_CONFIDENCE {
             let _ = writeln!(out, "Next step: run `rocm fix {}`.", first.id);
         } else {
