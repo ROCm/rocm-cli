@@ -1054,7 +1054,7 @@ Feature: Model serving
   # skipped everywhere. To run it on a branch before merge, run
   # `cargo xtask e2e -- --name '^serve-61 '` on a gfx942 host: a name filter
   # bypasses the tag gates, `@nightly` included. `e2e-selfhosted.yml` cannot do
-  # it, since its `gfx942-queue` platform runs the queue's release-channel suite
+  # it, since its `instinct-queue` platform runs the queue's release-channel suite
   # and its `name_filter` input does not reach the queue.
   # Only vLLM (here) and AIM (serve-63) have a scenario showing the running
   # server refuse a keyless request; no test does that for Lemonade or a direct

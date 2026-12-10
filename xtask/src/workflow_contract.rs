@@ -1931,8 +1931,8 @@ jobs:
 
     const REPORT_CHECK_STEP: &str = "- name: Check every lane that ran uploaded its report";
 
-    /// The per-PR workflow's gfx942 lane: the queue lane, decided by its own gate.
-    const GFX942_LANES: &[&str] = &["e2e-gpu-queue"];
+    /// The per-PR workflow's Instinct lane: the queue lane, decided by its own gate.
+    const INSTINCT_LANES: &[&str] = &["e2e-gpu-queue"];
 
     /// A step block, found by its exact `- name:` line, including that line.
     fn named_step(block: &str, name_line: &str) -> String {
@@ -2064,19 +2064,19 @@ jobs:
             // The gate is found by what it dispatches; a gate that stopped
             // dispatching would otherwise drop out of this check unseen.
             if workflow == "e2e-selfhosted.yml" {
-                for lane in GFX942_LANES {
+                for lane in INSTINCT_LANES {
                     assert!(
                         lanes.iter().any(|(job, _)| job == lane),
                         "{workflow}: `{lane}` must be found as a lane"
                     );
                 }
             }
-            // The per-PR workflow's gfx942 lane is decided by
-            // `.github/scripts/gfx942-gate.sh`, which also reads a lane that
+            // The per-PR workflow's Instinct lane is decided by
+            // `.github/scripts/instinct-gate.sh`, which also reads a lane that
             // skipped itself on purpose, so it is not in LANE_REPORTS (see
-            // `gfx942_requirement_is_met_by_the_queue_lane`).
+            // `instinct_requirement_is_met_by_the_queue_lane`).
             let gated: &[&str] = if workflow == "e2e-selfhosted.yml" {
-                GFX942_LANES
+                INSTINCT_LANES
             } else {
                 &[]
             };
@@ -2992,12 +2992,12 @@ jobs:
             .to_owned()
     }
 
-    const GFX942_GATE_STEP: &str = "- name: Check the gfx942 requirement (queue lane)";
+    const INSTINCT_GATE_STEP: &str = "- name: Check the Instinct GPU requirement (queue lane)";
 
     #[test]
-    fn gfx942_requirement_is_met_by_the_queue_lane() {
-        // A pull request's gfx942 requirement is its queue lane, the only gfx942
-        // lane: there is no self-hosted MI300X lane to wait for, settle or cancel.
+    fn instinct_requirement_is_met_by_the_queue_lane() {
+        // A pull request's Instinct GPU requirement is its queue lane, the only
+        // Instinct lane: there is no self-hosted MI300X lane to wait for, settle or cancel.
         let sh = read_workflow("e2e-selfhosted.yml");
         let report = job_block(&sh, "e2e-report");
         let needs = job_needs(report);
@@ -3023,19 +3023,21 @@ jobs:
         );
 
         // The gate step reads the lane and runs even when it failed.
-        let step = named_step(report, GFX942_GATE_STEP);
+        let step = named_step(report, INSTINCT_GATE_STEP);
         let lines: Vec<&str> = step.lines().map(str::trim).collect();
         for required in [
             "if: ${{ !cancelled() }}",
             "QUEUE_RESULT: ${{ needs.e2e-gpu-queue.result }}",
             "QUEUE_SKIPPED: ${{ needs.e2e-gpu-queue.outputs.skipped }}",
-            "bash .github/scripts/gfx942-gate.sh",
+            "QUEUE_MODEL: ${{ needs.e2e-gpu-queue.outputs.model }}",
+            "QUEUE_GFX: ${{ needs.e2e-gpu-queue.outputs.gfx }}",
+            "bash .github/scripts/instinct-gate.sh",
             "export ARTIFACTS",
             "GH_TOKEN: ${{ github.token }}",
         ] {
             assert!(
                 lines.contains(&required),
-                "the gfx942 gate step must carry `{required}`:\n{step}"
+                "the Instinct gate step must carry `{required}`:\n{step}"
             );
         }
         // A failed artifact listing fails the check, rather than reading as a run
@@ -3043,7 +3045,7 @@ jobs:
         for required in ["--paginate \\", "exit 1"] {
             assert!(
                 step.contains(required),
-                "the gfx942 gate step must carry `{required}`:\n{step}"
+                "the Instinct gate step must carry `{required}`:\n{step}"
             );
         }
         // The artifact name is the lane's own upload step's.
@@ -3053,7 +3055,7 @@ jobs:
         );
         // Required only of a pull request the queue lane takes: the pull request
         // half of its own `if`.
-        let required = env_value(&step, "GFX942_REQUIRED");
+        let required = env_value(&step, "INSTINCT_REQUIRED");
         for part in [
             "github.event_name == 'pull_request'",
             "needs.changes.outputs.serve == 'true'",
@@ -3062,7 +3064,7 @@ jobs:
         ] {
             assert!(
                 required.contains(part) && job_block(&sh, "e2e-gpu-queue").contains(part),
-                "GFX942_REQUIRED must mirror the queue lane's `if`; missing `{part}`"
+                "INSTINCT_REQUIRED must mirror the queue lane's `if`; missing `{part}`"
             );
         }
         assert_eq!(
@@ -3070,22 +3072,37 @@ jobs:
             "${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' \
              && github.event.pull_request.head.repo.full_name == github.repository \
              && github.actor != 'dependabot[bot]' }}",
-            "GFX942_REQUIRED must hold the queue lane's pull request conditions, joined by `&&`"
+            "INSTINCT_REQUIRED must hold the queue lane's pull request conditions, joined by `&&`"
         );
     }
 
-    /// Run `gfx942-gate.sh` and return its exit code, log and step summary.
-    /// `queue` is the lane's `result`, or `success+skipped` for a lane that
-    /// skipped itself on purpose; `uploaded` names the artifacts the run holds.
+    /// Run `instinct-gate.sh` on an MI325X (gfx942) and return its exit code, log
+    /// and step summary. `queue` is the lane's `result`, or `success+skipped` for
+    /// a lane that skipped itself on purpose; `uploaded` names the artifacts the
+    /// run holds.
     #[cfg(unix)]
-    fn run_gfx942_gate(required: bool, queue: &str, uploaded: &[&str]) -> (i32, String, String) {
+    fn run_instinct_gate(required: bool, queue: &str, uploaded: &[&str]) -> (i32, String, String) {
+        run_instinct_gate_on(required, queue, uploaded, "mi325x", "gfx942")
+    }
+
+    /// `run_instinct_gate` for the GPU `model` and `gfx` target the lane recorded.
+    #[cfg(unix)]
+    fn run_instinct_gate_on(
+        required: bool,
+        queue: &str,
+        uploaded: &[&str],
+        model: &str,
+        gfx: &str,
+    ) -> (i32, String, String) {
         let dir = tempfile::tempdir().expect("temp dir");
         let summary = dir.path().join("summary.md");
         std::fs::write(&summary, "").expect("write summary");
         let (queue, queue_skipped) = queue.split_once('+').unwrap_or((queue, ""));
         let out = std::process::Command::new("bash")
-            .arg(repo_root().join(".github/scripts/gfx942-gate.sh"))
-            .env("GFX942_REQUIRED", required.to_string())
+            .arg(repo_root().join(".github/scripts/instinct-gate.sh"))
+            .env("INSTINCT_REQUIRED", required.to_string())
+            .env("QUEUE_MODEL", model)
+            .env("QUEUE_GFX", gfx)
             .env("QUEUE_RESULT", queue)
             .env(
                 "QUEUE_SKIPPED",
@@ -3095,7 +3112,7 @@ jobs:
             .env("ARTIFACTS", uploaded.join("\n") + "\n")
             .env("GITHUB_STEP_SUMMARY", &summary)
             .output()
-            .expect("running the gfx942 gate");
+            .expect("running the Instinct gate");
         let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
         log.push_str(&String::from_utf8_lossy(&out.stderr));
         (
@@ -3109,7 +3126,7 @@ jobs:
 
     #[test]
     #[cfg(unix)]
-    fn gfx942_gate_passes_only_on_a_queue_lane_with_a_report() {
+    fn instinct_gate_passes_only_on_a_queue_lane_with_a_report() {
         const Q: &str = "e2e-gpu-report";
         // (queue, artifacts, expected exit, why)
         let cases: &[(&str, &[&str], i32, &str)] = &[
@@ -3147,7 +3164,7 @@ jobs:
             ),
         ];
         for (queue, uploaded, want, why) in cases {
-            let (code, log, summary) = run_gfx942_gate(true, queue, uploaded);
+            let (code, log, summary) = run_instinct_gate(true, queue, uploaded);
             assert_eq!(code, *want, "{why} (required):\n{log}");
             let mark = if *want == 0 {
                 ":white_check_mark:"
@@ -3155,7 +3172,7 @@ jobs:
                 ":x:"
             };
             assert!(
-                summary.contains(&format!("gfx942: {mark}")),
+                summary.contains(&format!("Instinct GPU: {mark}")),
                 "{why}: the verdict mark is said in the summary: {summary}"
             );
             // The reason the log and summary give is the true one: a lane that ran
@@ -3181,9 +3198,12 @@ jobs:
         }
         // `::error::` is emitted when the requirement is not met, and the summary
         // says a skipped lane is never a pass.
-        let (code, log, summary) = run_gfx942_gate(true, "skipped", &[]);
+        let (code, log, summary) = run_instinct_gate(true, "skipped", &[]);
         assert_eq!(code, 1);
-        assert!(log.contains("::error::gfx942 requirement not met"), "{log}");
+        assert!(
+            log.contains("::error::Instinct GPU requirement not met"),
+            "{log}"
+        );
         assert!(
             summary.contains("a skipped lane is never a pass"),
             "{summary}"
@@ -3192,9 +3212,110 @@ jobs:
 
     #[test]
     #[cfg(unix)]
-    fn gfx942_gate_off_a_required_run_judges_the_lane_as_the_missing_report_check_does() {
+    fn instinct_gate_accepts_a_green_report_from_any_instinct_gpu_and_names_it() {
+        const Q: &str = "e2e-gpu-report";
+        // Every Instinct target the queue's GPUs carry passes, and the gate says
+        // which model and gfx target it got, in its log and its summary.
+        for (model, gfx) in [
+            ("mi325x", "gfx942"),
+            ("mi300x", "gfx942"),
+            ("mi350x", "gfx950"),
+            ("mi355x", "gfx950"),
+            ("mi350p", "gfx950"),
+            ("mi250x", "gfx90a"),
+            ("mi100", "gfx908"),
+        ] {
+            let (code, log, summary) = run_instinct_gate_on(true, "success", &[Q], model, gfx);
+            assert_eq!(code, 0, "{model} ({gfx}) must pass:\n{log}");
+            let gpu = format!("{model} ({gfx})");
+            assert!(
+                log.contains(&gpu) && summary.contains(&gpu),
+                "{model}: the log and summary must name the GPU `{gpu}`:\n{log}\n{summary}"
+            );
+            assert!(
+                summary.contains(&format!("GPU model: `{model}` · gfx target: `{gfx}`")),
+                "{model}: the summary must carry the model and gfx target:\n{summary}"
+            );
+            assert!(
+                !log.contains("gfx942 requirement") && !summary.contains("MI325X"),
+                "nothing may claim gfx942 or an MI325X for {gpu}:\n{log}\n{summary}"
+            );
+        }
+        // A green report from a GPU that is not an Instinct one, or whose target
+        // the report did not say, is not what is required.
+        for (model, gfx) in [
+            ("w7900", "gfx1100"),
+            ("strix", "gfx1151"),
+            ("mi325x", "unknown"),
+            ("mi325x", ""),
+            ("unknown", "unknown"),
+        ] {
+            let (code, log, summary) = run_instinct_gate_on(true, "success", &[Q], model, gfx);
+            assert_eq!(code, 1, "{model} ({gfx}) must not pass:\n{log}");
+            assert!(
+                log.contains("::error::Instinct GPU requirement not met")
+                    && summary.contains("Instinct GPU: :x:"),
+                "{model} ({gfx}): a refusal is an error and a red summary:\n{log}\n{summary}"
+            );
+        }
+        // A lane that ran and failed names the GPU it failed on.
+        let (code, log, summary) = run_instinct_gate_on(true, "failure", &[Q], "mi355x", "gfx950");
+        assert_eq!(code, 1, "{log}");
+        assert!(
+            log.contains("the queue lane ran and failed on mi355x (gfx950)")
+                && summary.contains("GPU model: `mi355x` · gfx target: `gfx950`"),
+            "{log}\n{summary}"
+        );
+        // Not required (a push, a dispatch): the gate does not judge the target.
+        let (code, log, _) = run_instinct_gate_on(false, "success", &[Q], "w7900", "gfx1100");
+        assert_eq!(code, 0, "{log}");
+        // Odd text from the queue side is read as unknown, never printed as is.
+        let (code, log, summary) =
+            run_instinct_gate_on(true, "success", &[Q], "MI325X`; echo hi", "gfx942");
+        assert_eq!(code, 0, "{log}");
+        assert!(
+            summary.contains("GPU model: `unknown`") && !summary.contains("echo hi"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn the_queue_lane_is_not_named_for_one_gpu_and_hands_its_model_to_the_gate() {
+        let sh = read_workflow("e2e-selfhosted.yml");
+        let lane = job_block(&sh, "e2e-gpu-queue");
+        assert!(
+            lane.contains("name: E2E tests (Instinct, queue)"),
+            "the lane's name must not say one GPU model: any Instinct GPU may take it"
+        );
+        for output in [
+            "model: ${{ steps.queue.outputs.model }}",
+            "gfx: ${{ steps.queue.outputs.gfx }}",
+        ] {
+            assert!(
+                lane.contains(output),
+                "the queue lane must expose `{output}` for the gate"
+            );
+        }
+        for written in [
+            "echo \"model=${model_label}\" >> \"$GITHUB_OUTPUT\"",
+            "echo \"gfx=${gfx}\" >> \"$GITHUB_OUTPUT\"",
+        ] {
+            assert!(
+                lane.contains(written),
+                "the queue step must write `{written}`"
+            );
+        }
+        assert!(
+            !job_block(&sh, "e2e-report").contains("gfx942-gate"),
+            "the gate script is `instinct-gate.sh`"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn instinct_gate_off_a_required_run_judges_the_lane_as_the_missing_report_check_does() {
         // A push or a dispatch (and a fork's pull request, which has no queue lane)
-        // does not require gfx942. A lane that ran fails if it exported no report,
+        // does not require an Instinct GPU. A lane that ran fails if it exported no report,
         // whatever its result (a lane cut off by its timeout reports `cancelled`),
         // and a lane that did not run is not an error.
         const Q: &str = "e2e-gpu-report";
@@ -3237,31 +3358,34 @@ jobs:
             ),
         ];
         for (queue, uploaded, want, why) in cases {
-            let (code, log, summary) = run_gfx942_gate(false, queue, uploaded);
+            let (code, log, summary) = run_instinct_gate(false, queue, uploaded);
             assert_eq!(code, *want, "{why} (not required):\n{log}");
             // Not required: an informational mark when it passes, a red one only
             // when a lane ran without a report, and the reason says which.
             let (mark, reason) = if *want == 0 {
-                (":information_source:", "gfx942 is not required of this run")
+                (
+                    ":information_source:",
+                    "an Instinct GPU is not required of this run",
+                )
             } else {
                 (":x:", "the queue lane ran and exported no report")
             };
             assert!(
-                summary.contains(&format!("gfx942: {mark} {reason}")),
+                summary.contains(&format!("Instinct GPU: {mark} {reason}")),
                 "{why}: the summary must say `{mark} {reason}`: {summary}"
             );
         }
         // A lane cut off with no report is named as that, not as an absent one,
-        // whether or not gfx942 is required of the run (the exit code is the same
-        // either way: `gfx942_gate_passes_only_on_a_queue_lane_with_a_report`).
-        let (code, log, summary) = run_gfx942_gate(false, "cancelled", &[]);
+        // whether or not an Instinct GPU is required of the run (the exit code is the same
+        // either way: `instinct_gate_passes_only_on_a_queue_lane_with_a_report`).
+        let (code, log, summary) = run_instinct_gate(false, "cancelled", &[]);
         assert_eq!(code, 1, "{log}");
         assert!(
             summary.contains("(`e2e-gpu-queue`): cut off, no report (result: cancelled)"),
             "{summary}"
         );
         assert!(log.contains("queue: cut off, no report"), "{log}");
-        let (code, log, summary) = run_gfx942_gate(true, "cancelled", &[]);
+        let (code, log, summary) = run_instinct_gate(true, "cancelled", &[]);
         assert_eq!(code, 1, "{log}");
         assert!(
             summary.contains("(`e2e-gpu-queue`): cut off, no report (result: cancelled)")
@@ -3271,7 +3395,7 @@ jobs:
         assert!(log.contains("queue: cut off, no report"), "{log}");
         // A lane that did not run at all stays absent, required or not.
         for required in [true, false] {
-            let (_, _, summary) = run_gfx942_gate(required, "skipped", &[]);
+            let (_, _, summary) = run_instinct_gate(required, "skipped", &[]);
             assert!(
                 summary.contains("(`e2e-gpu-queue`): absent (result: skipped)"),
                 "{summary}"
@@ -10901,7 +11025,7 @@ jobs:
             matrix_lane: true,
         };
         let expected = vec![
-            // The gfx942 queue lane: a `pull_request` from this repository (never
+            // The Instinct queue lane: a `pull_request` from this repository (never
             // on `closed`, which skips `changes` and so it), a push to a branch,
             // or a dispatch from a branch that selects it; never merge_group.
             PinnedIf {
@@ -10918,7 +11042,7 @@ jobs:
                             || (github.event_name == 'workflow_dispatch' \
                             && github.ref_type == 'branch' \
                             && (inputs.platform == 'all' \
-                            || inputs.platform == 'gfx942-queue')) )"
+                            || inputs.platform == 'instinct-queue')) )"
                     .to_owned(),
                 matrix_lane: false,
             },
@@ -10984,7 +11108,7 @@ jobs:
 
     #[test]
     fn the_queue_lane_is_skipped_in_the_merge_queue() {
-        // The gfx942 queue check is not required for merging, so a merge_group
+        // The Instinct queue check is not required for merging, so a merge_group
         // run's job is never waited for and, behind the queue's limited lanes,
         // outlives the PR it was queued for. The other lanes are unaffected.
         let sh = read_workflow("e2e-selfhosted.yml");
@@ -11047,7 +11171,7 @@ jobs:
                 "`{job}` must set E2E_MERGE_QUEUE for merge_group events only"
             );
         }
-        // A pull request runs one Linux node (the gfx942 queue lane) and one Windows
+        // A pull request runs one Linux node (the Instinct queue lane) and one Windows
         // pool (the Strix Halo pool). Strix Ubuntu is off pull_request AND merge_group (35%
         // of its merge-queue jobs hit the 45 min cap; the check is not required
         // and the queue does not wait for it) but still runs on push and dispatch.
@@ -12697,7 +12821,7 @@ permissions:
 
     /// What the pull request's gate job may and may not do: it holds no queue
     /// credential, dispatches the step workflow as it is on main, and publishes
-    /// only the queue run's release report as the gfx942 one.
+    /// only the queue run's release report as the Instinct one.
     #[test]
     fn the_pull_request_gate_dispatches_the_workflow_on_main_and_nothing_else() {
         let text = read_workflow("e2e-selfhosted.yml");
@@ -12759,7 +12883,7 @@ permissions:
         );
         assert!(
             gate.contains("outputs:\n      skipped: ${{ steps.queue.outputs.skipped }}"),
-            "the gate must expose `skipped` for the gfx942 check in gfx942-gate.sh"
+            "the gate must expose `skipped` for the Instinct check in instinct-gate.sh"
         );
         // Only a pull request from this repository: a fork cannot dispatch.
         for needed in [
@@ -12780,7 +12904,7 @@ permissions:
             "github.event_name == 'push'",
             "github.event_name == 'workflow_dispatch'",
             "github.ref_type == 'branch'",
-            "inputs.platform == 'all' || inputs.platform == 'gfx942-queue'",
+            "inputs.platform == 'all' || inputs.platform == 'instinct-queue'",
         ] {
             assert!(
                 gate.contains(needed),
@@ -12845,7 +12969,7 @@ permissions:
             gate.contains("=~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"),
             "the branch name must be checked before it is passed on"
         );
-        // Its one report, the gfx942 cell the queue's run stands for.
+        // Its one report, the Instinct cell the queue's run stands for.
         assert_eq!(
             uploaded_report_artifact("e2e-selfhosted.yml", &text, "e2e-gpu-queue"),
             "e2e-gpu-report"
@@ -14430,7 +14554,7 @@ esac
         );
         // What the steps wrote before it follows, in its order.
         assert!(
-            run.summary.contains("### gfx942 on the queue"),
+            run.summary.contains("### Instinct GPU on the queue"),
             "{}",
             run.summary
         );

@@ -59,11 +59,13 @@ otherwise the job fails at once.
 
 ## Pull requests
 
-A pull request from this repository also runs its gfx942 check on the queue, on
-an MI325X; it is the pull request's only gfx942 check, since the self-hosted
-MI300X runners are retired. The same gate runs for a push to `main` or to a
-`release/**` branch and for a manual dispatch from a branch (`platform` `all` or
-`gfx942-queue`), which would otherwise have no gfx942 lane.
+A pull request from this repository also runs its Instinct GPU check on the queue,
+on whichever Instinct GPU takes the lane (an MI325X, MI300X, MI350X, ...: the
+queue claims by GPU family, not by model); it is the pull request's only Instinct
+GPU check, since the self-hosted MI300X runners are retired. The same gate runs
+for a push to `main` or to a `release/**` branch and for a manual dispatch from a
+branch (`platform` `all` or `instinct-queue`), which would otherwise have no
+Instinct lane; the queue pins those runs to the MI325X.
 The gate job `e2e-gpu-queue` in
 [`e2e-selfhosted.yml`](../.github/workflows/e2e-selfhosted.yml) runs on a
 GitHub-hosted runner, holds no queue credential and needs only `actions: write`.
@@ -106,8 +108,8 @@ nightly's included: the nightly's MI325X lane takes one GPU, and a pull
 request's runs have a limit of their own on the queue side. The queue side does not
 take a run when too many are going, or when it has no healthy Instinct worker: the
 gate job then fails with the reason the queue gave, which is capacity, not a
-failing test (the consolidated report's gfx942 check,
-[`gfx942-gate.sh`](../.github/scripts/gfx942-gate.sh), counts a run the queue
+failing test (the consolidated report's Instinct GPU check,
+[`instinct-gate.sh`](../.github/scripts/instinct-gate.sh), counts a run the queue
 refused as a lane that ran and failed). No refusal is a skip: a lane the queue
 did not take is never a silent green. A superseded push to a pull request cancels the gate job, and
 with it the step that job had going. The run it started is not cancelled from
@@ -133,7 +135,7 @@ is not grouped.
 A pull request from a fork gets no queue run, since
 its token cannot dispatch, and neither does one from Dependabot, whose token is
 read-only whatever the workflow asks for (its gate is skipped) and the queue only checks out branches of this
-repository; neither has any other gfx942 lane. `e2e-selfhosted.yml` is the only workflow that may name
+repository; neither has any other Instinct lane. `e2e-selfhosted.yml` is the only workflow that may name
 `queue-pr-step.yml`, and on `main` no workflow dispatches `queue-pr-run.yml`; the
 runner is set up to run them only as they are on `main`, never the pull
 request's own copy of any workflow.
@@ -141,14 +143,14 @@ request's own copy of any workflow.
 **Merge order.** The queue side (the runner's allow-list and the pull request
 run kind) goes live before the gate does anything. The gate is switched by the
 repository variable `QUEUE_PR_GATE`: until it is `true` the gate ends green with
-a note in its summary, as a skip, not a pass of the gfx942 check, so on a pull
-request that check stays red while no other lane covers gfx942. Set it once the queue
+a note in its summary, as a skip, not a pass of the Instinct GPU check, so on a pull
+request that check stays red while no other lane covers an Instinct GPU. Set it once the queue
 side is deployed.
 
 The gate taking a pull request's run at night has the same order and no switch:
 it needs the queue side to have dropped its nightly window, which the queue side
 did before the gate stopped reading a nightly refusal as a skip. A queue side that still refused a
-pull request's run at night would fail the gate with that reason, and the gfx942
+pull request's run at night would fail the gate with that reason, and the Instinct GPU
 check with it. Neither the gate nor the consolidated report it feeds is a
 required check.
 
@@ -204,8 +206,15 @@ the constants the script is checked against):
   that name in the lane's own results, which the pull request's code writes, is
   removed before the report is uploaded. A value that is
   not a plain model name, id or version is not printed (the gate shows `unknown`).
-  The job's own name stays `E2E tests (MI325X, queue)`, so branch protection is
-  unaffected; the model is in the summary and the consolidated report.
+  The job is named `E2E tests (Instinct, queue)`, not for one model, since any
+  Instinct GPU may take the lane. It was `E2E tests (MI325X, queue)`; that name was
+  never a required status check of `main` (branch protection requires
+  `E2E tests` and `E2E consolidated report`, other jobs), so the rename blocks no
+  merge. The model and gfx target are in the summary and the consolidated report,
+  and `instinct-gate.sh` says them in its message.
+  The gate passes a pull request on a green report from any Instinct gfx target
+  (gfx908, gfx90a, gfx940, gfx941, gfx942, gfx950) and fails a green report from
+  any other, or whose target the report did not say.
 
 `queue-pr-step.yml` has no concurrency group: GitHub would cancel a step
 still pending when another one of the group was dispatched, and the gate would
