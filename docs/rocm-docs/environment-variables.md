@@ -242,3 +242,8 @@ variables for it. You do not set them, but you can read them there:
 The shell also gets `ROCM_CLI_PYTHON` set to the environment's Python interpreter,
 `ROCM_CLI_CONFIG_DIR`, `ROCM_CLI_DATA_DIR` and `ROCM_CLI_CACHE_DIR` set to the
 folders in use, and the environment's `bin` folder first on `PATH`.
+
+When the shell is zsh, ROCm CLI also points `ZDOTDIR` at a small folder of its own so
+that the prompt is marked, and sets `ROCM_CLI_ORIG_ZDOTDIR` to the `ZDOTDIR` you had,
+when that was not blank. The generated startup files read your own `.zshenv` and
+`.zshrc` from there, or from your home folder when it is not set.
