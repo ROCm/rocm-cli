@@ -46,7 +46,9 @@ fn linked_config(world: &E2eWorld) -> PathBuf {
 }
 
 /// The cache spelled through [`linked_config`] by way of a step back out of
-/// the plain folder, a spelling the plan does not match to the link.
+/// the plain folder, a spelling the plan does not match to the link:
+/// `leave_entries_behind_planned_links` in `uninstall_plan.rs` compares path
+/// components as written and does not fold the `..`.
 fn cache_with_step_back(world: &E2eWorld) -> PathBuf {
     let link_name = linked_config(world)
         .file_name()

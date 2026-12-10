@@ -232,9 +232,11 @@ pub(crate) fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<()> {
 /// config, data, and cache go, while `rocm` is still there to retry a failure
 /// with; then the binaries, and the record only once every change is undone.
 /// A fish completion script that cannot be removed is reported as a warning
-/// and the rest goes on. An entry cut off by a link removed earlier is reported
-/// once the others have had their turn, because a later entry can remove the
-/// place it is at, and is reported even when a later removal fails.
+/// and the rest goes on. An entry cut off by a link removed earlier and still
+/// at its recorded place, or at one that cannot be read, is reported once the
+/// others have had their turn, because a later entry can remove the place it is
+/// at, and is reported even when a later removal fails. One whose place is
+/// already gone, or that has no recorded place, is reported at its own turn.
 fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<()> {
     if let Some(error) = plan.refusal_error() {
         bail!(error);
@@ -401,8 +403,9 @@ fn untold_line(entry: &UninstallPlanEntry) -> String {
 /// [`RecordedPlace`] of `entry`, from the place `uninstall_plan::real_location`
 /// recorded. Only a confirmed "not found" is `Gone`, the rule `existing_entry`
 /// in `uninstall_plan.rs` applies to a path it cannot look at. `execute_plan`
-/// reports from this value, but only after every entry has had its turn, since a
-/// later entry can remove that place; it then says removed.
+/// reports from this value; for a place found present or unreadable only after
+/// every entry has had its turn, since a later entry can remove that place, and
+/// it then says removed.
 fn recorded_place(entry: &UninstallPlanEntry) -> RecordedPlace {
     let Some(real) = crate::uninstall_plan::real_location(entry) else {
         return RecordedPlace::NotRecorded;
