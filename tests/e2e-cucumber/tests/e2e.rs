@@ -679,8 +679,23 @@ impl E2eWorld {
     /// [`shared_runtimes_dir`]): replace its empty isolated `data/runtimes` with a
     /// directory link to the shared dir, so an `install sdk` here populates the
     /// shared tree once and later scenarios find the runtime already present.
+    ///
+    /// `data/python` — the managed, portable interpreter `install sdk` downloads
+    /// before it can run `uv` at all — is NOT linked here, deliberately. The venv
+    /// `install sdk` writes into the shared `runtimes` folder keeps a `bin/python`
+    /// that is a link to that interpreter, so an isolated `data/python` leaves the
+    /// shared runtime unusable (`runtime Python executable is missing`) for every
+    /// scenario after the one that installed it — but the fix for that is
+    /// [`e2e_cucumber::shared_runtime::python_install_dir_env`], which hands `uv`
+    /// the pre-warm's own folder through `UV_PYTHON_INSTALL_DIR` in
+    /// [`E2eWorld::isolate_env`] (rocm-cli#1260). Linking `data/python` as well
+    /// would be a second, redundant route to the same folder, and the link is made
+    /// before anything has created the shared tree's `python` folder — a dangling
+    /// link `uv` then fails to `mkdir` over (`os error 183` on the Windows lane).
+    /// See ROCMAI-1591.
+    ///
     /// No-op when `E2E_SHARED_RUNTIMES_DIR` is unset (local runs stay fully
-    /// isolated) or when the link can't be created (falls back to an isolated
+    /// isolated) or when a link can't be created (falls back to an isolated
     /// install). Only scenarios that need *a* runtime active should call this —
     /// never the clean-slate scenarios that assert "no CLI-managed runtimes".
     pub fn use_shared_runtimes(&self) {
@@ -1240,6 +1255,23 @@ pub fn run_rocm_ok(world: &E2eWorld, args: &[&str]) -> String {
     stdout
 }
 
+/// [`run_rocm_ok`] that lets an SDK preview fail only with `dry_run_refusal:`.
+///
+/// For a scenario about what an earlier-layout plan resolved, not about the GPU
+/// target. That layout takes its exact target from the host, so on a host with no
+/// matching GPU the preview prints its whole plan and then exits non-zero with a
+/// `dry_run_refusal:` line, the refusal a real install makes (scenario runtime-34
+/// asserts that itself). Any other failure still fails the step.
+pub fn run_rocm_sdk_plan(world: &E2eWorld, args: &[&str]) -> String {
+    let (stdout, stderr, rc) = run_rocm(world, args);
+    assert!(
+        rc == 0 || stdout.contains("\n  dry_run_refusal:"),
+        "{}",
+        cli_failure_report(args, rc, &stdout, &stderr)
+    );
+    stdout
+}
+
 /// Like [`run_rocm`], but writes `stdin` to the child's standard input and sets
 /// extra environment variables on the child.
 ///
@@ -1338,6 +1370,38 @@ pub fn run_rocm_with_env_and_unset(
     )
 }
 
+/// Runs `command` as the assistant's `rocm_command` tool does.
+///
+/// It goes through the hidden `rocm mcp-call` the chat and the dashboard use,
+/// and returns what the command printed, then what `mcp-call` wrote to stderr,
+/// then its exit code.
+///
+/// The printed text is the tool result's `structuredContent.stdout`. It is empty
+/// when the call failed or its result is not JSON, so a scenario that expects
+/// output fails on that rather than on a parse error here, and the stderr says
+/// why.
+pub fn run_assistant_rocm_command(
+    world: &E2eWorld,
+    command: &[&str],
+    envs: &[(&str, &str)],
+) -> (String, String, i32) {
+    let arguments = serde_json::json!({ "args": command }).to_string();
+    let (stdout, stderr, rc) = run_rocm_with_env(
+        world,
+        &["mcp-call", "rocm_command", "--arguments-json", &arguments],
+        envs,
+    );
+    let printed = serde_json::from_str::<serde_json::Value>(&stdout)
+        .ok()
+        .and_then(|result| {
+            result["structuredContent"]["stdout"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    (printed, stderr, rc)
+}
+
 /// Like [`run_rocm`], but without `ROCM_CLI_DATA_DIR`, so the CLI has to work
 /// out its data folder from its own settings file as it does for a user who
 /// never set it.
@@ -1379,7 +1443,31 @@ pub fn run_rocm_without_data_dir_override(
 /// Run `rocm` with the behavioral fixture established by a Given step, then
 /// consume it so it cannot leak into a later action in the same scenario.
 pub fn run_rocm_with_scenario_env(world: &mut E2eWorld, args: &[&str]) -> (String, String, i32) {
+    run_rocm_with_scenario_env_unsetting(world, args, &[])
+}
+
+/// [`run_rocm_with_scenario_env`] with each of `unset` removed from the
+/// child's environment.
+///
+/// For a scenario whose answer a variable the runner may carry would change
+/// (a device mask on a GPU runner, say). A variable the scenario sets itself
+/// must not be in `unset`: removing runs last, so it would drop the
+/// scenario's own value.
+pub fn run_rocm_with_scenario_env_unsetting(
+    world: &mut E2eWorld,
+    args: &[&str],
+    unset: &[&str],
+) -> (String, String, i32) {
+    for (key, _) in &world.command_env {
+        assert!(
+            !unset.contains(key),
+            "{key} is both set by the scenario and in `unset`"
+        );
+    }
     let (mut cmd, binary) = scenario_command(world, args);
+    for key in unset {
+        cmd.env_remove(key);
+    }
     let output = cmd
         .output()
         .unwrap_or_else(|e| panic!("failed to run {binary}: {e}"));
