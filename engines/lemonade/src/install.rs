@@ -1362,6 +1362,50 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_extraction_ends_its_report_and_leaves_no_engine_in_place() {
+        let env_root = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: env_root.path().join("config"),
+            data_dir: env_root.path().join("data"),
+            cache_dir: env_root.path().join("cache"),
+        };
+        let runtime_dir = runtime_dir_in(&lemonade_root(&paths, Some(env_root.path())));
+        // The digest matches, so the archive is accepted and then cannot be extracted.
+        let archive_bytes = b"not an archive";
+        let expected_sha256 = sha256_hex(archive_bytes);
+        let log = std::cell::RefCell::new(Vec::new());
+
+        let result = prepare_embeddable_with_progress(
+            &paths,
+            Some(env_root.path()),
+            false,
+            "1.2.3",
+            &expected_sha256,
+            |_, destination| {
+                fs::write(destination, archive_bytes)?;
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("started".to_owned());
+                ExtractionProbe {
+                    runtime_dir: runtime_dir.clone(),
+                    log: &log,
+                }
+            },
+        );
+
+        assert!(
+            result.is_err(),
+            "an unreadable archive must fail the install"
+        );
+        assert_eq!(
+            *log.borrow(),
+            ["started", "ended, engine in place: false"],
+            "the report ends when the extraction fails, and no engine is in place"
+        );
+    }
+
+    #[test]
     fn an_install_that_extracts_nothing_reports_no_extraction() {
         let env_root = tempfile::tempdir().unwrap();
         let paths = AppPaths {
