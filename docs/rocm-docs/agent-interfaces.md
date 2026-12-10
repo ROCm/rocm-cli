@@ -194,11 +194,27 @@ Eleven tools only read:
 | `update_check` | Run `rocm update` to check for updates. |
 | `install_sdk_dry_run` | Run `rocm install sdk --dry-run`. |
 
-`rocm_command` accepts `examine`, `version`, `model` (and its alias `models`),
-`logs`, `update` without `--apply`, the listing and status forms of `runtimes`,
-`engines`, `services`, `automations`, `config`, `comfyui`, `storage`, `setup`,
-and `remote`, and `uninstall --dry-run`. For `runtimes`, the dry-run forms
-`runtimes uninstall --dry-run` and `runtimes remove --dry-run` are accepted too.
+`rocm_command` accepts these `rocm` commands, and refuses every other one:
+
+- `examine`, `version`, `model` (and its alias `models`), and `logs`, with any
+  arguments;
+- `update`, unless `--apply` is among the arguments;
+- `uninstall`, only with `--dry-run`;
+- `runtimes`, alone or with `list`, and `runtimes uninstall` or
+  `runtimes remove` with `--dry-run`;
+- `engines`, only with `list`;
+- `services`, alone or with `list` or `logs`;
+- `automations`, alone or with `list`;
+- `config`, only with `show`;
+- `comfyui`, alone or with `status` or `logs`;
+- `storage`, alone or with `report`;
+- `setup`, alone or with `status`;
+- `remote`, only with `targets`, `doctor`, or `status`.
+
+Only some of these have a subcommand named `status`: `comfyui`, `setup`, and
+`remote`. The others take the `list`, `logs`, `show`, or `report` form shown
+above.
+
 It also accepts `daemon` with any arguments. That is a gap, not a read-only
 command: `rocm daemon --status` only prints a snapshot, but `rocm daemon` alone
 starts the automation supervisor in the foreground, so do not rely on
