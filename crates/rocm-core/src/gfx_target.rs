@@ -135,57 +135,99 @@ pub const fn known_therock_families() -> &'static [&'static str] {
     ]
 }
 
-pub(crate) fn parse_windows_display_gfx_target(text: &str) -> Option<String> {
-    let mut name_fallback = None;
-    let mut unsupported_match = None;
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let (name, pnp_id) = line.split_once('\t').unwrap_or((line, ""));
-        if let Some(device_id) = amd_pci_device_id_from_pnp_id(pnp_id)
-            && let Some(target) = gfx_target_from_amd_pci_device_id(&device_id)
-        {
-            if gfx_target_has_no_rocm_build(target) {
-                // A Vega iGPU listed ahead of a discrete card must not hide it:
-                // keep looking, and fall back to this target only if nothing
-                // else on the host is recognized.
-                unsupported_match = unsupported_match.or(Some(target));
-                continue;
-            }
-            return Some(target.to_owned());
-        }
-        if name_fallback.is_none()
-            && let Some(target) = gfx_target_from_amd_marketing_name(name)
-        {
-            // The same rule for a name: the marketing table names gfx90c by its
-            // codenames, and an iGPU recognised that way must not hide a
-            // discrete card further down the list either.
-            if gfx_target_has_no_rocm_build(target) {
-                unsupported_match = unsupported_match.or(Some(target));
-            } else {
-                name_fallback = Some(target.to_owned());
-            }
-        }
-    }
-    name_fallback.or_else(|| unsupported_match.map(str::to_owned))
+/// How strongly a Windows display adapter answers "which GPU is this host's",
+/// best first. Ordered, so the pickers take the minimum.
+///
+/// A recognized discrete card outranks an integrated one, whatever order
+/// Windows lists them in: an iGPU listed ahead of the discrete card must not
+/// hide it. Within a tier, a PCI device id outranks a marketing name, because
+/// it names the ASIC rather than the brand. A target with no ROCm build at all
+/// (gfx90c) ranks last, so it is reported only when nothing else is recognized.
+/// An adapter neither table recognizes gets no rank, so a discrete card the
+/// tables do not name still loses to a recognized iGPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WindowsDisplayRank {
+    DiscreteById,
+    DiscreteByName,
+    IntegratedById,
+    IntegratedByName,
+    NoRocmBuild,
 }
 
+/// The rank and gfx target of one `Win32_VideoController` row, or `None` when
+/// neither its PNP id nor its name is recognized.
+///
+/// The id is asked first and the name only when the id is not in the table.
+/// Every Windows adapter choice ranks with this: `preferred_amd_display` in
+/// `host_gpu/windows_inventory.rs` for the native inventory, and
+/// [`best_windows_display_line`] for the probe text the WSL guest reads. Each
+/// takes the name and the target from the one adapter it picked.
+pub(crate) fn windows_display_candidate(
+    name: &str,
+    pnp_id: &str,
+) -> Option<(WindowsDisplayRank, &'static str)> {
+    let (target, from_id) = match gfx_target_from_pnp_device_id(pnp_id) {
+        Some(target) => (target, true),
+        None => (gfx_target_from_amd_marketing_name(name)?, false),
+    };
+    let rank = if gfx_target_has_no_rocm_build(target) {
+        WindowsDisplayRank::NoRocmBuild
+    } else {
+        match (crate::examine::gfx_is_apu_family(target), from_id) {
+            (false, true) => WindowsDisplayRank::DiscreteById,
+            (false, false) => WindowsDisplayRank::DiscreteByName,
+            (true, true) => WindowsDisplayRank::IntegratedById,
+            (true, false) => WindowsDisplayRank::IntegratedByName,
+        }
+    };
+    Some((rank, target))
+}
+
+/// The highest-ranked row of `name\tPNP id` probe text, as its trimmed name and
+/// its gfx target, or `None` when no row is recognized.
+fn best_windows_display_line(text: &str) -> Option<(&str, &'static str)> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            // Split before trimming: a row with an empty name starts with the
+            // tab, and trimming first would read its PNP id as the name.
+            let (name, pnp_id) = line.split_once('\t').unwrap_or((line, ""));
+            let name = name.trim();
+            windows_display_candidate(name, pnp_id.trim())
+                .map(|(rank, target)| (rank, name, target))
+        })
+        // `min_by_key` returns the first of equal minima, so between two
+        // adapters of the same rank the one listed first still wins.
+        .min_by_key(|(rank, _, _)| *rank)
+        .map(|(_, name, target)| (name, target))
+}
+
+pub(crate) fn parse_windows_display_gfx_target(text: &str) -> Option<String> {
+    best_windows_display_line(text).map(|(_, target)| target.to_owned())
+}
+
+/// The name of the adapter [`parse_windows_display_gfx_target`] picks, so the
+/// two describe one GPU: `None` when that adapter has no name, rather than
+/// another adapter's. The first named row only when no row is recognized.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_windows_display_name(text: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .find_map(|line| {
+    match best_windows_display_line(text) {
+        Some((name, _)) => Some(name).filter(|name| !name.is_empty()),
+        None => text.lines().find_map(|line| {
             let (name, _) = line.split_once('\t').unwrap_or((line, ""));
             let name = name.trim();
-            (!name.is_empty()).then(|| name.to_owned())
-        })
+            (!name.is_empty()).then_some(name)
+        }),
+    }
+    .map(str::to_owned)
 }
 
 /// The gfx target for a Windows PNP device id such as
 /// `PCI\VEN_1002&DEV_1636&SUBSYS_...`, or `None` when the id is not an AMD
 /// device or its PCI device id is not in the table.
 ///
-/// The pair of private helpers this wraps is what `host_gpu`'s own Windows
-/// display probe already uses. It is public so `examine`'s Windows GPU probe
+/// Every Windows adapter choice asks the table through this, via
+/// [`windows_display_candidate`]. It is public so `examine`'s Windows GPU probe
 /// can answer from the same table rather than from marketing-name matching
 /// alone: `Win32_VideoController` hands that probe the PNP id in the same
 /// query that gives it the name, and without this it dropped the id on the
@@ -247,10 +289,19 @@ pub(crate) fn gfx_target_from_amd_pci_device_id(device_id: &str) -> Option<&'sta
         // RDNA2 APUs.
         "163f" => Some("gfx1033"),
         "164d" | "1681" => Some("gfx1035"),
-        "164e" => Some("gfx1036"),
+        // 164e Raphael (Ryzen 7000 desktop) and 13c0 Granite Ridge (Ryzen 9000
+        // desktop) carry the same two-CU RDNA2 iGPU. The PCI ID Repository
+        // names 13c0 "Granite Ridge [Radeon 610M]", and ROCm reports that
+        // device as gfx1036.
+        "164e" | "13c0" => Some("gfx1036"),
         // RDNA3 APUs.
         "15bf" | "164f" | "1900" | "1901" => Some("gfx1103"),
         // RDNA3.5 APUs with public PCI IDs that map cleanly to one gfx target.
+        // The PCI ID Repository names 150e Strix Point (Radeon 880M / 890M), and
+        // LLVM's AMDGPUUsage lists the 890M as gfx1150. 1902 (Krackan2) is left
+        // out on purpose: it ships as both the 820M (gfx1153) and the 840M
+        // (gfx1152).
+        "150e" => Some("gfx1150"),
         "1114" => Some("gfx1152"),
         // Navi 48: Radeon RX 9070 / 9070 XT / 9070 GRE.
         "7550" => Some("gfx1201"),
@@ -541,6 +592,11 @@ pub(crate) const AMD_MARKETING_GFX_TARGETS: &[AmdMarketingGfxTarget] = &[
     },
     AmdMarketingGfxTarget {
         pattern: "raphael",
+        gfx_target: "gfx1036",
+    },
+    // Granite Ridge (Ryzen 9000 desktop) carries Raphael's two-CU iGPU.
+    AmdMarketingGfxTarget {
+        pattern: "granite ridge",
         gfx_target: "gfx1036",
     },
     AmdMarketingGfxTarget {
@@ -1106,9 +1162,8 @@ mod tests {
     //
     // 1. Delete the gfx90c arm from `normalize_therock_family`: `runtime-19`
     //    goes red (the dry run resolves `gfx90X-dcgpu`), as do about 30
-    //    rocm-core tests, among them this test,
-    //    `normalize_therock_family_has_no_family_for_gfx90c` and
-    //    `windows_display_parser_prefers_a_supported_gpu_over_a_vega_igpu`, and
+    //    rocm-core tests, among them this test and
+    //    `normalize_therock_family_has_no_family_for_gfx90c`, and
     //    the `therock::` tests `gfx90c_resolves_to_no_family_instead_of_the_datacenter_one`
     //    and `requesting_gfx90c_by_name_fails_instead_of_installing_another_family`.
     //    `no_rocm_build_implies_no_therock_family` holds vacuously here.
@@ -1206,6 +1261,45 @@ mod tests {
         );
     }
 
+    /// A supported iGPU ranks below a discrete card too, not only gfx90c, and
+    /// on either source of the discrete card's target: its device id, or its
+    /// name when the id is not in the table (Navi 31's `744C` is not).
+    #[test]
+    fn windows_display_parser_prefers_a_discrete_gpu_over_a_supported_igpu() {
+        for (text, expected) in [
+            // Ryzen 9000 desktop: Granite Ridge iGPU listed ahead of an RX 9070 XT.
+            (
+                "AMD Radeon(TM) Graphics\tPCI\\VEN_1002&DEV_13C0\n\
+                 AMD Radeon RX 9070 XT\tPCI\\VEN_1002&DEV_7550",
+                "gfx1201",
+            ),
+            // Ryzen 7000 desktop: Raphael iGPU ahead of an RX 7900 XTX.
+            (
+                "AMD Radeon(TM) Graphics\tPCI\\VEN_1002&DEV_164E\n\
+                 AMD Radeon RX 7900 XTX\tPCI\\VEN_1002&DEV_744C",
+                "gfx1100",
+            ),
+            // Both known by name only: a Phoenix iGPU ahead of an RX 7900 XTX.
+            (
+                "AMD Radeon 780M Graphics\t\n\
+                 AMD Radeon RX 7900 XTX\t",
+                "gfx1100",
+            ),
+            // Two discrete cards: the device id outranks a name listed first.
+            (
+                "AMD Radeon RX 6800M\tPCI\\VEN_1002&DEV_9999\n\
+                 AMD Radeon RX 6600\tPCI\\VEN_1002&DEV_73E0",
+                "gfx1032",
+            ),
+        ] {
+            assert_eq!(
+                parse_windows_display_gfx_target(text).as_deref(),
+                Some(expected),
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn known_therock_families_all_round_trip() {
         for family in known_therock_families() {
@@ -1241,9 +1335,11 @@ mod tests {
             ("743F", "gfx1034"),
             ("1681", "gfx1035"),
             ("164E", "gfx1036"),
+            ("13C0", "gfx1036"),
             ("15BF", "gfx1103"),
             ("164F", "gfx1103"),
             ("1900", "gfx1103"),
+            ("150E", "gfx1150"),
             ("1114", "gfx1152"),
             // Vega APUs: Renoir, Cezanne, Lucienne, Barcelo.
             ("1636", "gfx90c"),
@@ -1269,8 +1365,75 @@ mod tests {
         );
     }
 
+    /// The WSL guest reads the host's GPU name and gfx target from the same
+    /// probe text; both must describe the adapter the ranking picked, not the
+    /// one Windows happened to list first.
     #[test]
-    fn windows_display_name_parser_uses_first_nonempty_adapter_name() {
+    fn windows_display_name_parser_names_the_adapter_the_target_comes_from() {
+        let text = "AMD Radeon(TM) Graphics\tPCI\\VEN_1002&DEV_13C0&SUBSYS_88771043\n\
+                    AMD Radeon RX 9070 XT\tPCI\\VEN_1002&DEV_7550&SUBSYS_2435148C";
+        assert_eq!(
+            parse_windows_display_gfx_target(text).as_deref(),
+            Some("gfx1201")
+        );
+        assert_eq!(
+            parse_windows_display_name(text).as_deref(),
+            Some("AMD Radeon RX 9070 XT")
+        );
+        // Nothing recognized: the first named adapter, as before.
+        assert_eq!(
+            parse_windows_display_name("ASPEED Graphics Family(WDDM)\tPCI\\VEN_1A03&DEV_2000"),
+            Some("ASPEED Graphics Family(WDDM)".to_owned())
+        );
+    }
+
+    /// A row with an empty name still starts with its tab; its PNP id must be
+    /// read as the id, not as a name. The name reported with that target is
+    /// unknown, never the other adapter's.
+    #[test]
+    fn windows_display_parser_reads_the_id_of_a_row_with_no_name() {
+        let text = "\tPCI\\VEN_1002&DEV_7550&SUBSYS_2435148C\n\
+                    AMD Radeon(TM) Graphics\tPCI\\VEN_1002&DEV_13C0";
+        assert_eq!(
+            parse_windows_display_gfx_target(text).as_deref(),
+            Some("gfx1201")
+        );
+        assert_eq!(parse_windows_display_name(text), None);
+    }
+
+    /// Between two adapters of the same rank, the one Windows lists first wins,
+    /// in both orders.
+    #[test]
+    fn windows_display_parser_breaks_a_tie_by_listing_order() {
+        let rx_9070_xt = "AMD Radeon RX 9070 XT\tPCI\\VEN_1002&DEV_7550";
+        let rx_6600 = "AMD Radeon RX 6600\tPCI\\VEN_1002&DEV_73E0";
+        for (text, target, name) in [
+            (
+                format!("{rx_9070_xt}\n{rx_6600}"),
+                "gfx1201",
+                "AMD Radeon RX 9070 XT",
+            ),
+            (
+                format!("{rx_6600}\n{rx_9070_xt}"),
+                "gfx1032",
+                "AMD Radeon RX 6600",
+            ),
+        ] {
+            assert_eq!(
+                parse_windows_display_gfx_target(&text).as_deref(),
+                Some(target),
+                "{text}"
+            );
+            assert_eq!(
+                parse_windows_display_name(&text).as_deref(),
+                Some(name),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_display_name_parser_skips_a_blank_line() {
         assert_eq!(
             parse_windows_display_name("\nAMD Radeon RX 9070 XT\tPCI\\VEN_1002&DEV_7550\n"),
             Some("AMD Radeon RX 9070 XT".to_owned())

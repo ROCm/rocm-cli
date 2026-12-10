@@ -1015,8 +1015,10 @@ fn dispatch(cli: Cli) -> Result<()> {
 /// internal verbs (e.g. `__engine-stdio`, `mcp-call`) into the completion
 /// scripts. clap 4.x has no API to remove a subcommand from an existing
 /// `Command`, so we rebuild the root from the derived definition while dropping
-/// every hidden subcommand. This keeps the generated completions in sync with
-/// what `--help` shows, at every nesting level.
+/// every hidden subcommand. The same holds for `hide = true` arguments (the
+/// bash generator offers a hidden `--chat-mock`), so those are dropped too. This
+/// keeps the generated completions in sync with what `--help` shows, at every
+/// nesting level.
 fn completion_command() -> clap::Command {
     without_hidden_subcommands(Cli::command())
 }
@@ -1040,7 +1042,8 @@ fn without_hidden_subcommands(cmd: clap::Command) -> clap::Command {
 }
 
 /// Rebuild a `Command` without any subcommands, preserving the fields that
-/// matter for completion generation (name, metadata, args, key settings).
+/// matter for completion generation (name, metadata, visible args, key
+/// settings).
 fn strip_subcommands(cmd: clap::Command) -> clap::Command {
     let mut bare = clap::Command::new(cmd.get_name().to_owned());
     if let Some(about) = cmd.get_about() {
@@ -1061,7 +1064,7 @@ fn strip_subcommands(cmd: clap::Command) -> clap::Command {
     for alias in cmd.get_visible_aliases() {
         bare = bare.visible_alias(alias.to_owned());
     }
-    for arg in cmd.get_arguments() {
+    for arg in cmd.get_arguments().filter(|arg| !arg.is_hide_set()) {
         bare = bare.arg(arg.clone());
     }
     if cmd.is_subcommand_required_set() {
@@ -1199,48 +1202,22 @@ const fn device_policy_name(policy: &DevicePolicy) -> &'static str {
 }
 
 fn treat_as_natural_language(args: &[String]) -> bool {
-    const STRUCTURED: &[&str] = &[
-        "examine",
-        "diagnose",
-        "fix",
-        "status",
-        "completions",
-        "bridge-snapshot",
-        "sandbox-run",
-        "mcp-call",
-        "__engine-serve-http",
-        "__engine-stdio",
-        "bootstrap",
-        "setup",
-        "chat",
-        "install",
-        "update",
-        "runtimes",
-        "storage",
-        "engines",
-        "model",
-        "models",
-        "serve",
-        "comfyui",
-        "comfy",
-        "services",
-        "remote",
-        "automations",
-        "config",
-        "logs",
-        "daemon",
-        "dash",
-        "bench",
-        "uninstall",
-        "help",
-        "--help",
-        "-h",
-        "version",
-        "--version",
-        "-V",
-    ];
+    let Some(first) = args.first() else {
+        return false;
+    };
+    !first.starts_with('-') && !is_structured_verb(first)
+}
 
-    !args.is_empty() && !args[0].starts_with('-') && !STRUCTURED.contains(&args[0].as_str())
+/// Whether `word` names a top-level `rocm` command: a subcommand of the real
+/// clap tree, hidden ones and aliases included, or `help`. Read from the tree
+/// so a verb added to [`Command`] is structured without being listed anywhere
+/// else. `help` is the one name not in the tree: clap adds it when it builds
+/// the command, after the tree this reads (the doc on `cli_command` says so).
+fn is_structured_verb(word: &str) -> bool {
+    word == "help"
+        || Cli::command().get_subcommands().any(|subcommand| {
+            subcommand.get_name() == word || subcommand.get_all_aliases().any(|alias| alias == word)
+        })
 }
 
 #[cfg(test)]
@@ -1745,6 +1722,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn completion_command_excludes_hidden_arguments() {
+        use clap_complete::Shell;
+        let mut completion = completion_command();
+        let has_arg = |command: &clap::Command, subcommand: &str, arg: &str| {
+            command
+                .find_subcommand(subcommand)
+                .unwrap_or_else(|| panic!("no `{subcommand}` subcommand"))
+                .get_arguments()
+                .any(|candidate| candidate.get_id() == arg)
+        };
+        // Visible arguments are preserved.
+        assert!(has_arg(&completion, "dash", "demo"));
+        assert!(has_arg(&completion, "uninstall", "force_dev_binaries"));
+        // Hidden arguments are excluded.
+        for (subcommand, arg) in [
+            ("chat", "chat_mock"),
+            ("dash", "chat_mock"),
+            ("uninstall", "force"),
+        ] {
+            assert!(
+                !has_arg(&completion, subcommand, arg),
+                "the completion tree still exposes hidden `{arg}` on `{subcommand}`"
+            );
+        }
+        // The full derived command (used for runtime dispatch) keeps them, so
+        // a hidden option is still accepted.
+        let full = Cli::command();
+        assert!(has_arg(&full, "dash", "chat_mock"));
+        assert!(has_arg(&full, "uninstall", "force"));
+        // And the generated script does not offer the flag.
+        let mut script = Vec::new();
+        clap_complete::generate(Shell::Bash, &mut completion, "rocm", &mut script);
+        let script = String::from_utf8(script).expect("completion output is valid UTF-8");
+        assert!(
+            !script.contains("--chat-mock"),
+            "the bash completions must not offer --chat-mock"
+        );
+    }
+
+    #[test]
     fn completions_command_is_structured_not_freeform() {
         use clap_complete::Shell;
         for &shell in Shell::value_variants() {
@@ -2075,12 +2092,50 @@ pub(crate) mod tests {
             .expect("services restart should accept --yes");
     }
 
+    /// Every top-level command name in the clap tree, hidden ones and aliases
+    /// included, dispatches as a structured command and never as a prose
+    /// request. The names are read from the tree, so a command added to
+    /// [`Command`] is covered without an edit here. It checks the commands
+    /// the tree has at the moment it runs, so reverting `is_structured_verb`
+    /// to a hand-written list holding the same names leaves it green; what
+    /// it adds over the hand-written guard test is the forward property,
+    /// that a command added later fails here until it routes as structured.
+    #[test]
+    fn every_top_level_command_is_structured_not_freeform() {
+        let cli = Cli::command();
+        let mut checked = 0_usize;
+        for subcommand in cli.get_subcommands() {
+            for name in std::iter::once(subcommand.get_name()).chain(subcommand.get_all_aliases()) {
+                assert!(
+                    !treat_as_natural_language(&[name.to_owned()]),
+                    "`{name}` is a top-level command but would be treated as a natural-language request"
+                );
+                checked += 1;
+            }
+        }
+        // The aliases are part of what is walked: `comfy` and `models` are
+        // aliases of `comfyui` and `model`, so there are more names than commands.
+        assert!(
+            checked > cli.get_subcommands().count(),
+            "no alias was walked, so the alias lookup is untested"
+        );
+        assert!(
+            !treat_as_natural_language(&["help".to_owned()]),
+            "`help` is added by clap when it builds the command, after the tree is read"
+        );
+        assert!(
+            treat_as_natural_language(&["please".to_owned(), "serve".to_owned()]),
+            "a prose request must still go to the natural-language planner"
+        );
+    }
+
     #[test]
     fn remote_is_structured_not_freeform() {
-        // `rocm remote …` reads like a plain-English request, so without an
-        // entry in the structured allowlist the natural-language planner
-        // swallows it and the real command becomes unreachable. This guards the
-        // allowlist against losing `remote`.
+        // `rocm remote …` reads like a plain-English request, so if `remote` were
+        // not a command of the clap tree (`is_structured_verb` reads it from
+        // there) the natural-language planner would swallow it and the real
+        // command would become unreachable. This pins that for `remote`, with a
+        // real invocation of it.
         let invocation = parse_freeform_invocation(&[
             "remote".to_owned(),
             "targets".to_owned(),
@@ -2100,41 +2155,12 @@ pub(crate) mod tests {
             .expect_err("bare `rocm remote` should require a subcommand");
     }
 
+    /// These nested forms and aliases parse as real commands. Which top-level
+    /// names route as structured is held by
+    /// `every_top_level_command_is_structured_not_freeform`, which reads them from
+    /// the tree.
     #[test]
-    fn top_level_cli_commands_are_not_treated_as_freeform() {
-        for command in [
-            "examine",
-            "bootstrap",
-            "version",
-            "setup",
-            "chat",
-            "install",
-            "update",
-            "runtimes",
-            "storage",
-            "engines",
-            "model",
-            "models",
-            "serve",
-            "comfyui",
-            "comfy",
-            "services",
-            "automations",
-            "config",
-            "logs",
-            "daemon",
-            "dash",
-            "bench",
-            "uninstall",
-            "completions",
-            "help",
-        ] {
-            let invocation = parse_freeform_invocation(&[command.to_owned()]);
-            assert!(
-                !should_treat_as_freeform(&invocation),
-                "{command} should parse as a structured CLI command, not natural language"
-            );
-        }
+    fn nested_cli_forms_parse() {
         Cli::try_parse_from(["rocm", "setup"]).expect("setup should parse");
         Cli::try_parse_from(["rocm", "bootstrap"]).expect("bootstrap setup should parse");
         Cli::try_parse_from(["rocm", "setup", "status"]).expect("setup status should parse");
