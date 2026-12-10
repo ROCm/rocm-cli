@@ -1782,13 +1782,23 @@ async fn preview_installed_no_runtime(world: &mut E2eWorld) {
     );
 }
 
+/// Every file under `dir`. A folder that does not exist holds none; any other
+/// failure to read one is a panic, because a folder that could not be read has
+/// not been shown to be empty.
 fn collect_files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("cannot read {}: {error}", dir.display()),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry
+            .unwrap_or_else(|error| panic!("cannot read an entry of {}: {error}", dir.display()));
         let path = entry.path();
-        if path.is_dir() {
+        let file_type = entry
+            .file_type()
+            .unwrap_or_else(|error| panic!("cannot read the type of {}: {error}", path.display()));
+        if file_type.is_dir() {
             collect_files(&path, found);
         } else {
             found.push(path);
