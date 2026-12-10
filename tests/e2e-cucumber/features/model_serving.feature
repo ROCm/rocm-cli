@@ -438,7 +438,7 @@ Feature: Model serving
   # `remove_fails_when_a_removal_in_progress_never_finishes` (docker.rs) and
   # `a_forced_stop_survives_a_removal_already_in_progress` (process.rs, the stop
   # `rocm services stop` sends) hold the retry and its bound. A stop that still
-  # fails with it carries `still in progress after` and the wait (30s) in the
+  # fails with it carries `still in progress after` and the wait in the
   # `not confirmed: the engine's own stop failed:` evidence line (the line is
   # built in apps/rocm/src/services_text.rs): the removal outlasted the wait.
   @id:serve-aim-lifecycle-parity @requires-gpu @requires-engine:aim @serve-timeout:1200 @nightly

@@ -1149,9 +1149,13 @@ exit 0
     fn remove_fails_when_a_removal_in_progress_never_finishes() {
         if in_subprocess() {
             let mut pauses = Vec::new();
+            // The wait is a real deadline, and the first refusal must land
+            // inside it for the loop to pause at all: a few seconds leave that
+            // true when the runner is starved enough to make one fake `docker`
+            // spawn take longer than a second.
             let error = remove_waiting(
                 "fake-container",
-                Duration::from_secs(1),
+                Duration::from_secs(3),
                 Duration::from_millis(50),
                 |pause| {
                     // A loop that ignores its deadline stops here, not in a hang.
