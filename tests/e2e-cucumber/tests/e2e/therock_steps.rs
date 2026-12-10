@@ -385,7 +385,8 @@ fn serve_pip_fixtures(world: &mut E2eWorld) {
 
 /// Points the next CLI call at the running pip fixtures. The scenario's
 /// environment is handed to one call and then dropped
-/// (`run_rocm_with_scenario_env`), so a scenario that runs the CLI twice has to
+/// (`scenario_command` in `tests/e2e.rs`, which `run_rocm_with_scenario_env_off_executor`
+/// calls), so a scenario that runs the CLI twice has to
 /// arm it again before the second; otherwise that call reads the live index.
 fn arm_pip_fixture_env(world: &mut E2eWorld) {
     allow_base_overrides(world);
