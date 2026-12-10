@@ -84,8 +84,8 @@ repository.
 | block-buffer | 0.12.2 | MIT OR Apache-2.0 |
 | block-padding | 0.3.3 | MIT OR Apache-2.0 |
 | blocking | 1.6.2 | Apache-2.0 OR MIT |
-| bollard | 0.21.1 | Apache-2.0 |
-| bollard-stubs | 1.53.1-rc.29.3.1 | Apache-2.0 |
+| bollard | 0.22.0 | Apache-2.0 |
+| bollard-stubs | 1.57.0-rc.29.10.0 | Apache-2.0 |
 | bstr | 1.12.3 | MIT OR Apache-2.0 |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 |
 | by_address | 1.2.1 | MIT OR Apache-2.0 |
@@ -231,7 +231,7 @@ repository.
 | humantime | 2.4.0 | MIT OR Apache-2.0 |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 |
 | hyper | 1.10.1 | MIT |
-| hyper-named-pipe | 0.1.0 | Apache-2.0 |
+| hyper-named-pipe | 0.1.1 | Apache-2.0 |
 | hyper-rustls | 0.27.9 | Apache-2.0 OR ISC OR MIT |
 | hyper-util | 0.1.20 | MIT |
 | hyperlocal | 0.9.1 | MIT |
