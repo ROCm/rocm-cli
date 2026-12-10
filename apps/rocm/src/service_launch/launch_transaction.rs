@@ -514,14 +514,14 @@ fn no_usable_gpu_refusal_text(policy: &str, on_wsl: bool) -> String {
     let remedy = if on_wsl {
         format!(
             "WSL reaches the GPU through /dev/dxg and ROCDXG rather than /dev/kfd: run \
-             `rocm examine` and check that `driver_status` is `{ready}` (`rocm diagnose` \
+             `rocm examine --verbose` and check that `driver_status` is `{ready}` (`rocm diagnose` \
              names what is missing; a ROCDXG library the loader reaches only through \
              LD_LIBRARY_PATH needs that variable exported in this shell, see docs/wsl.md), and ensure HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES \
              are not masking every device.",
             ready = rocm_core::WSL_ROCDXG_READY
         )
     } else {
-        "Check the driver with `rocm examine`, confirm /dev/kfd is present, and ensure \
+        "Check the driver with `rocm examine --verbose`, confirm /dev/kfd is present, and ensure \
          HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES are not masking every device."
             .to_owned()
     };
