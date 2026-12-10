@@ -55,14 +55,14 @@ Feature: vLLM installs keep the wheels selected for the runtime's ROCm line thro
     Then the install fails naming the flash-attn wheel and the import error
 
   @id:vllm-companion-flash-attn-failure-survives-a-second-install @requires-os:linux
-  Scenario: vllm-companion-08 - A second install does not report a flash-attn wheel that failed the check as installed
+  Scenario: vllm-companion-07 - A second install does not report a flash-attn wheel that failed the check as installed
     Given a ROCm 10.2.0 runtime whose flash-attn wheel does not import
     When the user reinstalls vLLM against the mixed companion index
     And the user installs vLLM again without reinstalling
     Then the second install fails naming the flash-attn wheel without installing anything
 
   @id:vllm-companion-flash-attn-without-a-gpu-warns @requires-os:linux
-  Scenario: vllm-companion-07 - A host with no visible GPU installs flash-attn and warns it was not exercised
+  Scenario: vllm-companion-08 - A host with no visible GPU installs flash-attn and warns it was not exercised
     Given a ROCm 10.2.0 runtime with no GPU visible
     When the user reinstalls vLLM against the mixed companion index
     Then the install succeeds and warns that the flash-attn wheel was not exercised on a GPU
