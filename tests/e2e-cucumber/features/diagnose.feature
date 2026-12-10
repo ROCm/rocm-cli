@@ -943,9 +943,15 @@ Feature: Diagnosing failures and listing fixes
   # however weak, so it is not a verdict that the entry explains the error. The
   # misconfiguration is an unneeded GPU override in the environment the CLI
   # examines, which every lane reads the same way, so this holds on Linux,
-  # Windows and WSL alike. The paste is an ISA error, which no host state scores
-  # on its own and which names nothing the override entry reads, so the two
-  # answers cannot depend on the runner.
+  # Windows and WSL alike. The paste is an ISA error, whose keyword weight
+  # outlasts what the runner's own torch can subtract from the cause it raises
+  # and which names nothing the override entry reads, so the two answers cannot
+  # depend on the runner. One
+  # runner would differ, and none in CI is known to: a desktop with an AMD APU
+  # beside a discrete AMD GPU, no device mask, and a torch that covers the
+  # discrete GPU only. There the architecture cause steps back for the
+  # integrated-GPU cause, which the paste is credited to instead (the unit test
+  # an_isa_error_beside_a_set_aside_igpu_ranks_fix_9_not_fix_1).
   @id:diagnose-json-says-which-causes-the-paste-contributed-to
   Scenario: diagnose-62 - A tool can tell which causes the pasted error contributed to
     Given a machine with a known misconfiguration in its environment
@@ -1526,6 +1532,170 @@ Feature: Diagnosing failures and listing fixes
     When the user asks the CLI to diagnose that symptom, naming vLLM as the engine it came from
     Then the CLI reports the vLLM GPU memory fault as an established cause
 
+  # A framework build that lacks this GPU's kernels also shows up as HIP
+  # refusing the kernel file it was given, and as rocBLAS or hipBLASLt not
+  # finding the TensileLibrary file for the GPU's target. The assertion is that
+  # the paste contributed to the architecture cause, not that the cause ranks
+  # or matches: on a lane whose own torch covers its GPU, check_1_arch_not_in_wheel
+  # subtracts 30, and each paste's keyword weight is above that, so the cause
+  # stays listed and credited to the paste on every lane. One
+  # runner would differ, and none in CI is known to: a desktop with an AMD APU
+  # beside a discrete AMD GPU, no device mask, and a torch that covers the
+  # discrete GPU only. There the architecture cause steps back for the
+  # integrated-GPU cause, which the paste is credited to instead (the unit test
+  # an_isa_error_beside_a_set_aside_igpu_ranks_fix_9_not_fix_1).
+  @id:diagnose-invalid-kernel-file-is-traced-to-the-build-arch-list
+  Scenario: diagnose-98 - An invalid kernel file error contributes to the framework-architecture cause
+    Given a pasted error saying the GPU's kernel file is invalid
+    When the user asks for a diagnosis with that paste, in machine-readable form
+    Then the paste is reported as contributing to the cause it describes
+
+  @id:diagnose-missing-tensile-library-is-traced-to-the-build-arch-list
+  Scenario: diagnose-99 - A missing math-library kernel file contributes to the framework-architecture cause
+    Given a pasted error saying the math library has no kernel file for the GPU
+    When the user asks for a diagnosis with that paste, in machine-readable form
+    Then the paste is reported as contributing to the cause it describes
+
+  # The architecture cause names a PyTorch build for the GPU's own target, as
+  # the alternative to reinstalling the torch that failed: a torch the CLI
+  # cannot import may be one of the user's own, which only a reinstall where it
+  # is fixes. The host is simulated as in diagnose-58, with a Strix Halo
+  # (gfx1151) as its only GPU, a Python with no torch and llama.cpp binaries
+  # that answer nothing ahead of the runner's, so neither the runner's card nor
+  # its frameworks decide the remedy. The named command is then held to
+  # existing and accepting the flag it is named with. A managed runtime's torch
+  # gets the install as the line to run, which diagnose-104 covers.
+  @id:diagnose-arch-remedy-installs-for-the-gpus-own-target @requires-os:linux
+  Scenario: diagnose-100 - With no PyTorch the CLI can read, the remedy for an ISA error names a build for the GPU's own target
+    Given a simulated Linux machine whose only GPU is a Strix Halo, with no PyTorch the CLI can import
+    When the user diagnoses that machine with an error saying the GPU code does not match the GPU
+    Then the architecture cause names the SDK install for that GPU's own target beside a reinstall of torch
+    And the named SDK install command accepts the flag it is named with
+
+  # On a desktop with an APU beside a discrete GPU, the integrated GPU is the
+  # one the integrated-GPU cause advises hiding, and upstream PyTorch wheels do
+  # not cover it. A torch that covers the discrete GPU is then not at fault,
+  # and the architecture cause must not rank "reinstall torch" first with
+  # nothing pasted. The desktop is simulated: a native Linux root whose kernel
+  # topology has a gfx1103 and a gfx1100, a `rocminfo` stand-in that reports
+  # the first as an APU, and a `python` stand-in whose torch lists gfx1100
+  # alone. Every device mask is cleared, so a runner's own mask cannot decide
+  # the answer.
+  @id:diagnose-arch-cause-sets-aside-the-integrated-gpu @requires-os:linux
+  Scenario: diagnose-101 - A PyTorch build that covers the discrete GPU is not blamed for the integrated one beside it
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with no GPU hidden from the runtime
+    Then the architecture cause is not reported, and the integrated-GPU cause is
+
+  # Once a device mask is set the user has chosen which GPU the runtime uses,
+  # and which one an index names is not read, so the integrated GPU is judged
+  # too. Its target is missing from the build, so the cause is reported, but
+  # every line of its remedy is a comment: an install keyed on the integrated
+  # GPU would leave a discrete GPU the user chose without kernels.
+  @id:diagnose-arch-cause-judges-every-gpu-behind-a-device-mask @requires-os:linux
+  Scenario: diagnose-102 - Behind a device mask, the architecture cause names the integrated GPU and runs nothing
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with a device mask set
+    Then the architecture cause names the integrated GPU's target and gives no command to run
+
+  # The HIP runtime honours CUDA_VISIBLE_DEVICES as well as its own masks, so a
+  # GPU picked through it may already leave the integrated GPU hidden, and the
+  # integrated-GPU cause cannot say the runtime sees both. It is still listed,
+  # since the pairing itself is still there.
+  @id:diagnose-igpu-cause-reads-cuda-visible-devices-as-a-mask @requires-os:linux
+  Scenario: diagnose-103 - With a GPU picked through CUDA_VISIBLE_DEVICES, the integrated-GPU cause does not claim the runtime sees both GPUs
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with the GPU picked through CUDA_VISIBLE_DEVICES
+    Then the integrated-GPU cause does not claim the runtime sees both GPUs
+
+  # Where the torch judged is a managed runtime's, the architecture cause's
+  # remedy installs PyTorch built for the GPU's own target as the line to run,
+  # and its verify line reads the managed runtime that install makes. The host
+  # is the simulated Strix Halo of diagnose-100, with a runtime record whose
+  # interpreter answers the torch probe with an arch list that lacks gfx1151.
+  # The advised command is then held to existing and accepting the flag it is
+  # advised with.
+  @id:diagnose-arch-remedy-installs-for-a-managed-runtime @requires-os:linux
+  Scenario: diagnose-104 - For a managed runtime's PyTorch, the remedy installs a build for the GPU's own target
+    Given a simulated Linux machine whose only GPU is a Strix Halo, with a managed runtime whose PyTorch lacks it
+    When the user diagnoses that machine with an error saying the GPU code does not match the GPU
+    Then the architecture cause tells the user to install the SDK for that GPU's own target
+    And the advised SDK install command accepts the flag it is advised with
+
+  # On the desktop of diagnose-101, an ISA error from the integrated GPU is
+  # that GPU's to answer, by hiding it. rocBLAS follows its failure with the
+  # list of library files it has, which names the discrete GPU's target too;
+  # the paste is still the integrated GPU's.
+  @id:diagnose-igpu-isa-error-goes-to-the-igpu-cause @requires-os:linux
+  Scenario: diagnose-105 - An ISA error from the integrated GPU is credited to the integrated-GPU cause
+    Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
+    When the user diagnoses that desktop with rocBLAS's error for the integrated GPU pasted
+    Then the paste is credited to the integrated-GPU cause, not the architecture cause
+
+  # A machine with an AMD GPU and an NVIDIA GPU, simulated rather than required:
+  # a stand-in `lspci` ahead on PATH lists one card of each vendor, and an empty
+  # host root (the mechanism diagnose-40 uses) keeps the runner's KFD nodes out
+  # and has a WSL2 lane examined as Linux. Every `rocm` run starts without the
+  # runner's GPU-visibility variables and gets only the ones the scenario sets.
+  # HIP reads CUDA_VISIBLE_DEVICES whenever HIP_VISIBLE_DEVICES is unset, so a
+  # list set for the NVIDIA card also picks the AMD ones. With no error pasted
+  # the entry is advice: it says what HIP reads without predicting which GPUs
+  # that leaves, so it scores below the match threshold. Linux only: Windows
+  # lists its GPUs through WMI, which no scenario stands in for, so the Windows
+  # side of `check_26_mixed_vendor_gpus` is covered by the unit tests in
+  # crates/rocm-core/src/diagnose/host.rs.
+  @id:diagnose-mixed-vendor-cuda-list-reaches-hip @requires-os:linux
+  Scenario: diagnose-106 - On a machine with AMD and NVIDIA GPUs, a CUDA device list that HIP reads is listed as advice with a plan that removes it
+    Given a machine with an AMD GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one
+    When the user asks the CLI to diagnose that simulated machine, in machine-readable form
+    Then the CLI lists the CUDA device list reaching HIP as advice, not as a cause
+    And the fix named for it prints a plan that takes the list away from ROCm programs
+    And once CUDA_VISIBLE_DEVICES is unset the entry is no longer listed
+
+  # fix-9 says the runtime sees both AMD GPUs only when nothing narrows what HIP
+  # sees, and a CUDA list HIP reads does. The simulated machine adds an AMD APU
+  # (a Radeon 780M, which the marketing-name table places as an APU) to the one
+  # in diagnose-106.
+  @id:diagnose-igpu-entry-counts-a-cuda-list-hip-reads @requires-os:linux
+  Scenario: diagnose-107 - With an APU, a discrete AMD GPU and an NVIDIA GPU, a CUDA device list keeps fix-9 from saying HIP sees both AMD GPUs
+    Given a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one
+    When the user asks the CLI to diagnose that simulated machine, in machine-readable form
+    Then the integrated-GPU entry does not say the runtime sees both AMD GPUs
+
+  # vLLM refuses to start when HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES
+  # differ, and `rocm serve` sets the first for its vLLM engine, so with a CUDA
+  # list in the shell the refusal is this setting's on any machine: the pasted
+  # error turns the advice into the cause, and the text report names its fix as
+  # the next step. Same simulated machine as diagnose-106. The advice side of the
+  # text report (never the top-ranked cause) is held by a unit test,
+  # `the_mixed_vendor_entry_is_advice_and_keeps_the_upstream_route` in
+  # diagnose/host.rs: on a real runner other host entries outrank the advice
+  # score, so a scenario could not tell the two apart.
+  @id:diagnose-mixed-vendor-vllm-refusal-is-the-cause @requires-os:linux
+  Scenario: diagnose-108 - On a machine with AMD and NVIDIA GPUs, vLLM's refusal of differing device lists is reported as caused by the CUDA list
+    Given a machine with an AMD GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one
+    When the user pastes "ValueError: Inconsistent GPU visibility env vars: HIP_VISIBLE_DEVICES='0' vs CUDA_VISIBLE_DEVICES='1'." into a diagnosis of that simulated machine, in machine-readable form
+    Then the CLI reports the CUDA device list "1" as the established cause
+    And the text report names its fix as the next step
+
+  # An empty CUDA list, with HIP_VISIBLE_DEVICES unset, is the list HIP reads,
+  # and it selects no GPU on any machine (rocclr's flag loader stores the empty
+  # value as a space). A no-device error pasted under it is that setting's.
+  @id:diagnose-mixed-vendor-empty-cuda-list-is-the-cause-of-no-device @requires-os:linux
+  Scenario: diagnose-109 - On a machine with AMD and NVIDIA GPUs, a no-device error under an empty CUDA device list is reported as caused by it
+    Given a machine with an AMD GPU and an NVIDIA GPU, with CUDA_VISIBLE_DEVICES set empty and no HIP one
+    When the user pastes "RuntimeError: No HIP GPUs are available" into a diagnosis of that simulated machine, in machine-readable form
+    Then the CLI reports the CUDA device list "" as the established cause
+
+  # An empty HIP_VISIBLE_DEVICES is set, not unset: HIP reads it and sees no
+  # GPU, so fix-9 must not say the runtime sees both AMD GPUs. Same simulated
+  # machine as diagnose-107.
+  @id:diagnose-igpu-entry-counts-an-empty-hip-list @requires-os:linux
+  Scenario: diagnose-110 - With an APU, a discrete AMD GPU and an NVIDIA GPU, an empty HIP_VISIBLE_DEVICES keeps fix-9 from saying HIP sees both AMD GPUs
+    Given a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with HIP_VISIBLE_DEVICES set empty
+    When the user asks the CLI to diagnose that simulated machine, in machine-readable form
+    Then the integrated-GPU entry does not say the runtime sees both AMD GPUs
+
   # ROCMAI-912. An integrated GPU has no VRAM of its own: what it may allocate
   # is capped by `amdgpu.gttsize` (MiB), by `ttm.pages_limit` (4 KiB pages) and
   # by the BIOS carve-out. The two kernel parameters are in different units, so
@@ -1551,12 +1721,12 @@ Feature: Diagnosing failures and listing fixes
   # (`a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so` in
   # `crates/rocm-core/src/diagnose/linux.rs`): it is a negative on a host shape
   # no fixture here plants, since these hosts carry either 128 GiB or, in
-  # diagnose-101, no parameters at all.
+  # diagnose-114, no parameters at all.
   #
   # Run this cluster alone with
   # `cargo xtask e2e -- -n 'diagnose-(9[89]|10[0128]) '`.
   @id:diagnose-apu-page-limit-caps-the-aperture @requires-os:linux
-  Scenario: diagnose-98 - An integrated GPU whose page limit undercuts its aperture is told which one decides
+  Scenario: diagnose-111 - An integrated GPU whose page limit undercuts its aperture is told which one decides
     Given an integrated-GPU machine whose GTT aperture and TTM page limit disagree with each other
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI names the page limit as the ceiling that really applies
@@ -1564,12 +1734,12 @@ Feature: Diagnosing failures and listing fixes
     And the BIOS carve-out is given as advice rather than as a command to run
     And the report does not blame a discrete card the machine does not have
 
-  # The other direction, and the reason diagnose-98 means anything: the same
+  # The other direction, and the reason diagnose-111 means anything: the same
   # planted machine with a page limit that covers its aperture, and the same
   # clean kernel log, is correctly configured. An entry that fired on the mere
-  # presence of the parameters would pass diagnose-98 and fail here.
+  # presence of the parameters would pass diagnose-111 and fail here.
   @id:diagnose-apu-agreeing-limits-are-not-a-fault @requires-os:linux
-  Scenario: diagnose-99 - An integrated GPU whose two limits agree is not told to change them
+  Scenario: diagnose-112 - An integrated GPU whose two limits agree is not told to change them
     Given an integrated-GPU machine whose GTT aperture and TTM page limit agree
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then no unified-memory cause is reported for that machine
@@ -1585,7 +1755,7 @@ Feature: Diagnosing failures and listing fixes
   # failure from an earlier run is not there to find. The report must say the
   # recent log was read rather than that the machine never failed.
   @id:diagnose-apu-svm-mapping-failure-is-detected @requires-os:linux
-  Scenario: diagnose-100 - An SVM mapping failure in the kernel log is reported, and its absence is not over-claimed
+  Scenario: diagnose-113 - An SVM mapping failure in the kernel log is reported, and its absence is not over-claimed
     Given an integrated-GPU machine whose kernel log reports an SVM mapping failure
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI reports the kernel's own SVM mapping failure as the cause
@@ -1603,7 +1773,7 @@ Feature: Diagnosing failures and listing fixes
   # is refused by arithmetic and would pass even if the floor did not exist.
   # Neither kernel parameter is set, which is the state such a machine ships in.
   @id:diagnose-apu-too-small-for-an-aperture @requires-os:linux
-  Scenario: diagnose-101 - An integrated GPU with too little RAM is told so instead of being given a figure
+  Scenario: diagnose-114 - An integrated GPU with too little RAM is told so instead of being given a figure
     Given an integrated-GPU machine with too little RAM to be given an aperture
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI declines to name an aperture and says the machine is too small
@@ -1615,10 +1785,10 @@ Feature: Diagnosing failures and listing fixes
   # attribute it to the APU -- the finding is still worth making, and the
   # alternative of suppressing it on every mixed machine loses a real diagnosis.
   #
-  # The parameters disagree exactly as in diagnose-98, so the only difference
+  # The parameters disagree exactly as in diagnose-111, so the only difference
   # between the two scenarios is the second card and the sentence it buys.
   @id:diagnose-apu-discrete-card-ambiguity-is-disclosed @requires-os:linux
-  Scenario: diagnose-102 - A discrete card beside the integrated one is disclosed as a possible owner of the fault
+  Scenario: diagnose-115 - A discrete card beside the integrated one is disclosed as a possible owner of the fault
     Given an integrated-GPU machine that also carries a discrete AMD card
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI names the page limit as the ceiling that really applies
@@ -1644,7 +1814,7 @@ Feature: Diagnosing failures and listing fixes
   # Run the repository cluster alone with
   # `cargo xtask e2e -- -n 'diagnose-(56|10[3-7]) '`.
   @id:diagnose-a-bare-repository-answers-for-every-quantization
-  Scenario: diagnose-103 - A repository named without a quantization is answered for every quantization it publishes
+  Scenario: diagnose-116 - A repository named without a quantization is answered for every quantization it publishes
     Given a Hugging Face repository publishing three quantizations and a multimodal projector
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then every quantization is answered in its own right, smallest first, and the projector is not among them
@@ -1669,7 +1839,7 @@ Feature: Diagnosing failures and listing fixes
   # the hub's own refusal from the clock. Said here so that comparing the three
   # reasons against this file does not read as two of them being forgotten.
   @id:diagnose-a-repository-past-the-probe-cap-says-which-were-not-read
-  Scenario: diagnose-104 - A repository with more quantizations than one command reads stops asking and says which it did not read
+  Scenario: diagnose-117 - A repository with more quantizations than one command reads stops asking and says which it did not read
     Given a Hugging Face repository publishing fifteen quantizations
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the quantizations past the cap are reported as not estimated, with the reason
@@ -1682,20 +1852,20 @@ Feature: Diagnosing failures and listing fixes
   # list alone settles it, as diagnose-52 relies on for a projector named
   # exactly.
   @id:diagnose-a-repository-of-only-projectors-has-nothing-to-size
-  Scenario: diagnose-105 - A repository whose only GGUF files are multimodal projectors is told it holds no language model
+  Scenario: diagnose-118 - A repository whose only GGUF files are multimodal projectors is told it holds no language model
     Given a Hugging Face repository that holds only a multimodal projector
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the CLI says the repository holds no language model, and no header was read
 
   # The two sentences a person reads off a repository answer, and the only ones
   # of it a machine never sees: the heading above the table and the plan under
-  # it. diagnose-103 to diagnose-105 ask in `--json`, where no heading is
+  # it. diagnose-116 to diagnose-118 ask in `--json`, where no heading is
   # rendered, and they plant no GPU -- so on a hosted runner nothing is
   # measured, every row reads "not compared", and both sentences take their
   # other branch. Neither was reached by any scenario before this one.
   #
   # So this plants a discrete card with memory of its own, and asks the
-  # fifteen-quantization repository of diagnose-104 in the form a person reads.
+  # fifteen-quantization repository of diagnose-117 in the form a person reads.
   # Both halves of the fixture are load-bearing. The card is what makes the
   # rows comparisons rather than bare requirements, so the heading exists at
   # all; and the cap leaves three of the fifteen unread, which is what makes
@@ -1709,7 +1879,7 @@ Feature: Diagnosing failures and listing fixes
   # card is planted through re-roots Linux paths only. It is otherwise ungated
   # and runs on the blocking mock lane.
   @id:diagnose-a-repository-answer-counts-and-plans-from-what-it-compared @requires-os:linux
-  Scenario: diagnose-106 - A repository answer on a machine with measurable memory counts and plans from what it actually compared
+  Scenario: diagnose-119 - A repository answer on a machine with measurable memory counts and plans from what it actually compared
     Given a Hugging Face repository publishing fifteen quantizations
     And a machine whose only GPU is a discrete card with memory of its own
     When the user asks the CLI whether that repository would run, and reads the report
@@ -1718,7 +1888,7 @@ Feature: Diagnosing failures and listing fixes
 
   # The other kind of nothing, and the likeliest one to meet a real user: an
   # ordinary repository that publishes no GGUF at all, named with
-  # `--model owner/repo` by someone who assumed it held one. diagnose-105 is
+  # `--model owner/repo` by someone who assumed it held one. diagnose-118 is
   # its sibling and covers the projectors-only half of the same branch; this is
   # the half that says "no GGUF file" instead, and the two send a reader
   # somewhere different -- "convert or find a GGUF build" against "this one has
@@ -1726,13 +1896,13 @@ Feature: Diagnosing failures and listing fixes
   #
   # It reads no header either, for the same reason: the file list settles it.
   @id:diagnose-a-repository-with-no-gguf-file-has-nothing-to-size
-  Scenario: diagnose-107 - A repository that publishes no GGUF file at all is told so, rather than told it holds only projectors
+  Scenario: diagnose-120 - A repository that publishes no GGUF file at all is told so, rather than told it holds only projectors
     Given a Hugging Face repository that publishes no GGUF file at all
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the CLI says the repository holds no GGUF file, and no header was read
 
   # The third of the three answers the kernel-log read can give, and the only
-  # one with no scenario until now: not "a failure was found" (diagnose-100's
+  # one with no scenario until now: not "a failure was found" (diagnose-113's
   # first half) and not "the window was read and held none" (its second), but
   # "there was no window". The code keeps the three apart deliberately --
   # `svm_evidence`'s own comment says so -- because the claim being corrected
@@ -1746,18 +1916,18 @@ Feature: Diagnosing failures and listing fixes
   # separates "could not be read" from "read, and empty" -- a fake exiting 0
   # with no output would plant the clean case and prove nothing.
   #
-  # The parameters disagree exactly as in diagnose-98, so the entry still has a
+  # The parameters disagree exactly as in diagnose-111, so the entry still has a
   # finding to carry; an unreadable log scores nothing and must neither create
   # a verdict nor destroy one. Numbered after the repository cluster rather
-  # than beside diagnose-98..102 because the indexes are declaration-ordered.
+  # than beside diagnose-111..115 because the indexes are declaration-ordered.
   @id:diagnose-apu-unreadable-kernel-log-is-not-reported-as-clean @requires-os:linux
-  Scenario: diagnose-108 - A kernel log that could not be read is reported as unread rather than as clean
+  Scenario: diagnose-121 - A kernel log that could not be read is reported as unread rather than as clean
     Given an integrated-GPU machine whose kernel log cannot be read at all
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the report says the kernel log could not be read, rather than that it was clean
 
   # The repository answer on the host it was built for, which no scenario asked
-  # before this one. diagnose-106 plants a discrete card, and the ones before it
+  # before this one. diagnose-119 plants a discrete card, and the ones before it
   # plant no GPU at all -- so every repository scenario so far has read the
   # dedicated-VRAM wording or no memory sentence at all, and the shared-pool
   # branch of the same sentence was never rendered end to end.
@@ -1774,10 +1944,10 @@ Feature: Diagnosing failures and listing fixes
   # a looser check without ever rendering the branch. The aperture is planted
   # readable for that reason, as diagnose-81 plants it.
   #
-  # @requires-os:linux for the reason diagnose-106 is: the seam the GPU is
+  # @requires-os:linux for the reason diagnose-119 is: the seam the GPU is
   # planted through re-roots Linux paths only.
   @id:diagnose-a-repository-answer-on-an-apu-discloses-the-shared-pool @requires-os:linux
-  Scenario: diagnose-109 - A repository answer on an integrated GPU says the pool it compared against is shared with the operating system
+  Scenario: diagnose-122 - A repository answer on an integrated GPU says the pool it compared against is shared with the operating system
     Given a Hugging Face repository publishing three quantizations and a multimodal projector
     And a machine whose only GPU is integrated and shares system memory
     When the user asks the CLI whether that repository would run, and reads the report

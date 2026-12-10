@@ -12,6 +12,7 @@ use super::engine::{
 use super::host::{
     check_1_arch_not_in_wheel, check_2_hsa_override_unneeded, check_6_path_missing,
     check_8_wheel_rocm_mismatch, check_9_igpu_dgpu_collision, check_20_gpu_unsupported_by_rocm,
+    check_26_mixed_vendor_gpus,
 };
 use super::linux::{
     check_3_rocm_kernel_unsupported, check_4_render_group, check_5_amdgpu_blacklisted,
@@ -275,6 +276,13 @@ const CHECKERS: &[Checker] = &[
     // reach it at all. The GPU is working here, so this must not outrank a
     // finding that says it is unreachable.
     (Check::Text(check_25_apu_unified_memory), &["linux"], OTHER),
+    // Not "wsl": `Examination::probe_with_interpreter` returns before the GPU
+    // probes on WSL2, so `gpus` is empty and there is no AMD GPU to find.
+    (
+        Check::Text(check_26_mixed_vendor_gpus),
+        &["linux", "windows"],
+        OTHER,
+    ),
 ];
 
 const WSL_ONLY: &[&str] = &["wsl"];
@@ -411,9 +419,10 @@ pub(super) fn uncovered_platform_message(e: &Examination) -> Option<String> {
 mod tests {
     use super::*;
     use crate::diagnose::engine::VLLM_OOM_CANONICAL_SYMPTOM;
+    use crate::diagnose::host::MIXED_VENDOR_FIX_ID;
     use crate::diagnose::test_support::{
         NON_ASCII_PASTE, every_engine, host_of_family, igpu_dgpu_host, linux_base,
-        windows_driver_exam, wsl_base,
+        mixed_vendor_host, windows_driver_exam, wsl_base,
     };
     use crate::diagnose::windows::DISPLAY_DRIVER_OLD_SCORE;
     use crate::diagnose::{
@@ -627,6 +636,27 @@ mod tests {
                 no_engine,
             ),
             (
+                "linux amd+nvidia, CUDA list read by HIP",
+                mixed_vendor_host("linux", &[("CUDA_VISIBLE_DEVICES", "1")]),
+                "",
+                no_engine,
+            ),
+            (
+                "linux amd+nvidia, HIP and CUDA lists differ",
+                mixed_vendor_host(
+                    "linux",
+                    &[("HIP_VISIBLE_DEVICES", "0"), ("CUDA_VISIBLE_DEVICES", "1")],
+                ),
+                "",
+                no_engine,
+            ),
+            (
+                "windows amd+nvidia, CUDA list read by HIP",
+                mixed_vendor_host("windows", &[("CUDA_VISIBLE_DEVICES", "1")]),
+                "",
+                no_engine,
+            ),
+            (
                 "linux vllm oom",
                 linux_base(),
                 VLLM_OOM_CANONICAL_SYMPTOM,
@@ -705,6 +735,15 @@ mod tests {
             everything_seen.contains("reservation will not help"),
             "the corpus no longer reaches check_16's does-not-fit wording, so it is unguarded"
         );
+        for marker in [
+            "reads it as its own list of AMD GPUs",
+            "are both set and differ",
+        ] {
+            assert!(
+                everything_seen.contains(marker),
+                "the corpus no longer reaches check_26's {marker:?} branch, so it is unguarded"
+            );
+        }
     }
 
     /// A docker container on WSL2 started without `/dev/dxg`, with the
@@ -1081,6 +1120,7 @@ mod tests {
         crate::windows_driver::DISPLAY_DRIVER_OLD_FIX_ID,
         "fix-23-vllm-extension-load",
         "fix-24-vllm-gpu-memory-fault",
+        MIXED_VENDOR_FIX_ID,
     ];
 
     /// The entries whose plan depends on the host, so their diagnosis cannot
@@ -1138,7 +1178,7 @@ mod tests {
 
     #[test]
     fn diagnosis_remediation_matches_the_fix_catalog_for_shared_fix_ids() {
-        // fix-13, fix-14, fix-15, fix-16, fix-21, info-20, fix-22, fix-23 and fix-24 live in two places: the `rocm fix`
+        // fix-13, fix-14, fix-15, fix-16, fix-21, info-20, fix-22, fix-23, fix-24 and fix-26 live in two places: the `rocm fix`
         // catalog (crate::fix::RECIPES) and the Fix these checks embed in a
         // Diagnosis. The prose *framing* legitimately differs by surface (a
         // catalog rationale vs a diagnosis summary), but the actionable
@@ -1227,6 +1267,10 @@ mod tests {
             "vllm: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION",
             None,
         );
+        let mixed_vendor = check_26_mixed_vendor_gpus(
+            &mixed_vendor_host("linux", &[("CUDA_VISIBLE_DEVICES", "1")]),
+            "",
+        );
         let diagnoses = [
             vllm_oom,
             msvc,
@@ -1237,6 +1281,7 @@ mod tests {
             display_driver_old,
             extension_load,
             gpu_memory_fault,
+            mixed_vendor,
         ];
         assert_eq!(
             diagnoses.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
@@ -1246,6 +1291,13 @@ mod tests {
         for diag in diagnoses {
             if diag.id == crate::windows_driver::DISPLAY_DRIVER_OLD_FIX_ID {
                 assert_eq!(diag.score, DISPLAY_DRIVER_OLD_SCORE);
+            } else if diag.id == MIXED_VENDOR_FIX_ID {
+                // Advice too on host state alone: below the threshold.
+                assert!(
+                    0 < diag.score && diag.score < MIN_SCORE_FOR_MATCH,
+                    "fix-26 on host state alone is advice, got {}",
+                    diag.score
+                );
             } else {
                 assert!(
                     diag.score >= MIN_SCORE_FOR_MATCH,
@@ -1294,7 +1346,8 @@ mod tests {
     fn windows_diagnosis_remediation_passes_the_powershell_text_rule() {
         // Host state that wakes the checkers which answer from the machine and
         // not from the symptom: an override set, a HIP SDK with no `hipInfo`,
-        // an APU beside a discrete GPU, and a runtime that is missing.
+        // an APU beside a discrete GPU, an NVIDIA GPU beside them with a CUDA
+        // device list set, and a runtime that is missing.
         let e = Examination {
             os_family: "windows".to_owned(),
             msvc_redist_present: Some(false),
@@ -1302,9 +1355,21 @@ mod tests {
             hipinfo_present: false,
             has_apu: true,
             has_discrete_amd: true,
+            has_nvidia_gpu: true,
+            gpus: igpu_dgpu_host("windows")
+                .gpus
+                .into_iter()
+                .chain(
+                    mixed_vendor_host("windows", &[])
+                        .gpus
+                        .into_iter()
+                        .filter(|g| !g.is_amd),
+                )
+                .collect(),
             env: [
                 ("HSA_OVERRIDE_GFX_VERSION".to_owned(), "11.0.0".to_owned()),
                 ("PATH".to_owned(), r"C:\Windows".to_owned()),
+                ("CUDA_VISIBLE_DEVICES".to_owned(), "1".to_owned()),
             ]
             .into_iter()
             .collect(),
@@ -1345,6 +1410,7 @@ mod tests {
             "fix-13-hip-sdk-missing",
             "fix-14-adrenalin-too-old",
             "fix-15-msvc-redist",
+            MIXED_VENDOR_FIX_ID,
         ] {
             assert!(
                 seen.iter().any(|id| id == expected),

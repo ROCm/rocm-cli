@@ -22,6 +22,10 @@ use std::path::{Path, PathBuf};
 
 /// The environment variable `fake-uv` reads the install directory from, as the real
 /// `uv` does. Tied to `rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV` by a unit test below.
+///
+/// `shared_runtime::python_install_dir_env` returns it too, as the variable the harness
+/// sets for a scenario that shares the runtimes tree: this library cannot reach
+/// `rocm-core`, so it takes the name from here.
 pub const INSTALL_DIR_ENV: &str = "UV_PYTHON_INSTALL_DIR";
 
 /// The file `fake-uv` leaves in the interpreter folder's `bin` folder.

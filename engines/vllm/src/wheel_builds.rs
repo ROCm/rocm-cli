@@ -572,7 +572,8 @@ mod tests {
     /// [`rocm_sdk_major_matches`] alongside the narrower row lookup.
     #[test]
     fn unknown_rocm10_line_still_fails_closed() {
-        let err = install_target(None, Some("10.3.0")).expect_err("10.3.0 has no vLLM build");
+        let err =
+            install_target(None, Some("10.3.0")).expect_err("10.3.0 has no vLLM install route");
         let rendered = format!("{err:#}");
         assert!(
             !rendered.contains("7.2.3"),

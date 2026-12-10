@@ -766,6 +766,15 @@ fn last_lines(text: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
+    /// `rocm diagnose` reads the device masks from what this probe captured,
+    /// so a mask variable it does not track could never count.
+    #[test]
+    fn every_device_mask_variable_is_captured() {
+        for name in crate::DEVICE_VISIBILITY_VARIABLES {
+            assert!(TRACKED_ENV_VARS.contains(&name), "{name}");
+        }
+    }
+
     /// A Linux host with an AMD GPU, so `compute_status` turns on the probe
     /// failures alone.
     fn linux_host_with_a_gpu() -> Examination {

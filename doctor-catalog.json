@@ -491,6 +491,23 @@
       "needs_sudo": true,
       "needs_reboot": true,
       "needs_relogin": false
+    },
+    {
+      "id": "fix-26-mixed-vendor-gpus",
+      "title": "Keep CUDA_VISIBLE_DEVICES away from ROCm programs on a machine that also has an NVIDIA GPU",
+      "platforms": [
+        {
+          "os": "linux",
+          "class": "print-only"
+        },
+        {
+          "os": "windows",
+          "class": "print-only"
+        }
+      ],
+      "needs_sudo": false,
+      "needs_reboot": false,
+      "needs_relogin": false
     }
   ],
   "exit_codes": {

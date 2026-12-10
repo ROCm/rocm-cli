@@ -45,9 +45,10 @@ use render::{
 use std::io::Write;
 
 pub(crate) use catalog::{
-    APU_UNIFIED_MEMORY_NOTES, APU_UNIFIED_MEMORY_VERIFY, COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED,
-    IGPU_PIN_LINUX, IGPU_PIN_WINDOWS, IGPU_QUERY_LINUX, IGPU_QUERY_WINDOWS, IGPU_VERIFY,
-    RENDER_GROUP_VERIFY, is_catalog_id, path_export_line,
+    APU_UNIFIED_MEMORY_NOTES, APU_UNIFIED_MEMORY_VERIFY, ARCH_SDK_INSTALL_NOTE, ARCH_SDK_VERIFY,
+    ARCH_TORCH_VERIFY, COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED, IGPU_PIN_LINUX, IGPU_PIN_WINDOWS,
+    IGPU_QUERY_LINUX, IGPU_QUERY_WINDOWS, IGPU_VERIFY, RENDER_GROUP_VERIFY, is_catalog_id,
+    path_export_line,
 };
 pub use catalog::{class_on, needs_on};
 pub use consent::{DRY_RUN_NOTICE, NON_INTERACTIVE_REFUSAL};
@@ -69,8 +70,8 @@ pub use runners::{FixPreview, fix_preview_text};
 pub(crate) use catalog::{
     OLDEST_ROCM_MAJOR_THE_CLI_INSTALLS, acting_fix_ids, assert_engine_shell_boundary_is_labelled,
     assert_needs_reboot_matches_the_catalog, assert_plan_matches_the_catalog_copy,
-    fails_in_windows_powershell, recipe_applies_on, recipe_linux_verify, recipe_rationale,
-    recipe_verify_notes_and_run_commands, torch_rocm_indexes_named_in,
+    fails_in_windows_powershell, recipe_applies_on, recipe_commands, recipe_linux_verify,
+    recipe_rationale, recipe_verify_notes_and_run_commands, torch_rocm_indexes_named_in,
 };
 #[cfg(all(test, windows))]
 pub(crate) use catalog::{ShellRun, run_typed_in_cmd_and_powershell};

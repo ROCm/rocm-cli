@@ -17,6 +17,10 @@
 
 use crate::gpu_policy::GpuVramUsage;
 use clap::ValueEnum;
+// The variables that hide GPUs from the runtime, the list `rocm diagnose`
+// reads too. The caveat text (`rocm_core::model_readiness::MASK_UNVERIFIED_NOTE`)
+// names each of them; a test holds the two together.
+use rocm_core::DEVICE_VISIBILITY_VARIABLES;
 use rocm_core::gguf_fit::KvCacheType;
 use rocm_core::gguf_source::GgufSource;
 use rocm_core::model_readiness::{
@@ -226,15 +230,6 @@ fn note_mask_for_rows(
 fn device_visibility_mask_is_set() -> bool {
     mask_set_where(|name| std::env::var_os(name).is_some())
 }
-
-/// The variables that hide GPUs from the runtime. The caveat text
-/// ([`rocm_core::model_readiness::MASK_UNVERIFIED_NOTE`]) names each of them;
-/// a test holds the two together.
-const DEVICE_VISIBILITY_VARIABLES: [&str; 3] = [
-    "HIP_VISIBLE_DEVICES",
-    "ROCR_VISIBLE_DEVICES",
-    "CUDA_VISIBLE_DEVICES",
-];
 
 /// Whether `is_set` holds for any of [`DEVICE_VISIBILITY_VARIABLES`].
 fn mask_set_where(is_set: impl Fn(&str) -> bool) -> bool {
