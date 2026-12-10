@@ -279,7 +279,9 @@ pub(crate) enum Command {
         /// Not combinable with `--distro`: a report describes this machine, and
         /// a WSL distribution reached remotely is not fully examined (see
         /// `--distro`'s own help), so it cannot back the disclosure guard's
-        /// architecture check.
+        /// architecture check. Not combinable with `--python` either: a report
+        /// is shared, and one that read a project's own environment would
+        /// describe that environment rather than the machine's runtime.
         #[arg(long, conflicts_with = "distro")]
         report: bool,
         /// Also offer a prefilled mail, so the report can be sent.

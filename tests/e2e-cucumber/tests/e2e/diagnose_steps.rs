@@ -7822,8 +7822,8 @@ async fn assert_igpu_entry_counts_the_cuda_list(world: &mut E2eWorld) {
 
 // ── A project's own Python environment (ROCMAI-915) ────────────────
 
-/// The folder of the project environment diagnose-111 to diagnose-117 use,
-/// under the isolated root, unless a step planted it elsewhere.
+/// The folder of the project environment a scenario plants, under the isolated
+/// root, unless a step planted it elsewhere.
 fn project_python_env(world: &E2eWorld) -> std::path::PathBuf {
     if let Some(env) = &world.project_python_env {
         return env.clone();

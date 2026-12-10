@@ -89,7 +89,8 @@ pub(crate) fn diagnose(
     //
     // Path discovery is best-effort, unlike `examine`'s: this command already
     // promises to answer on a degraded host, so a failure must cost only the
-    // managed-runtime lookup, never the diagnosis.
+    // managed-runtime lookup and the activated-environment hint (which then
+    // cannot tell a managed environment from a project's), never the diagnosis.
     let paths = AppPaths::discover().ok();
     let mut project_interpreter = None;
     let examination = if let Some(name) = distro {
@@ -113,26 +114,16 @@ pub(crate) fn diagnose(
         // runtime, activation still puts its interpreter first on PATH, so the
         // PATH probe reads that torch, as it did before `--python` existed.)
         if interpreter.is_none() {
-            let env_root_of =
-                |python: &Path| rocm_core::runtime_python_env_root_for_executable(python);
-            let managed = ManagedEnvironments {
-                roots: paths
+            let managed = managed_environments(
+                paths
                     .as_ref()
                     .map(|paths| vec![paths.data_dir.clone(), paths.engine_envs_root()])
                     .unwrap_or_default(),
-                envs: [
-                    runtime
-                        .as_ref()
-                        .and_then(|runtime| env_root_of(&runtime.python)),
-                    // `rocm engines shell` names its interpreter here, beside the
-                    // `VIRTUAL_ENV` it exports.
-                    std::env::var_os("ROCM_CLI_PYTHON")
-                        .and_then(|python| env_root_of(Path::new(&python))),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-            };
+                runtime.as_ref().map(|runtime| runtime.python.as_path()),
+                // `rocm engines shell` names its interpreter here, beside the
+                // `VIRTUAL_ENV` it exports.
+                std::env::var_os("ROCM_CLI_PYTHON"),
+            );
             if let Some(hint) =
                 activated_environment_hint(std::env::var_os("VIRTUAL_ENV"), &managed)
             {
@@ -193,6 +184,23 @@ struct ManagedEnvironments {
     /// which an adopted runtime keeps outside both, and the one a
     /// `rocm engines shell` was opened in.
     envs: Vec<PathBuf>,
+}
+
+/// The environments this CLI manages: everything under `roots`, and the
+/// environments the active runtime's interpreter and `ROCM_CLI_PYTHON` sit in.
+fn managed_environments(
+    roots: Vec<PathBuf>,
+    runtime_python: Option<&Path>,
+    rocm_cli_python: Option<OsString>,
+) -> ManagedEnvironments {
+    ManagedEnvironments {
+        roots,
+        envs: [runtime_python, rocm_cli_python.as_deref().map(Path::new)]
+            .into_iter()
+            .flatten()
+            .filter_map(rocm_core::runtime_python_env_root_for_executable)
+            .collect(),
+    }
 }
 
 impl ManagedEnvironments {
@@ -279,7 +287,8 @@ fn activated_environment_hint(
 /// The path itself when it is printable ASCII and pastes back as itself.
 /// Otherwise the command names the `VIRTUAL_ENV` variable the path came from,
 /// as each shell spells it: a non-ASCII path would break the ASCII-only rule
-/// for what `rocm diagnose` prints (ROCMAI-543), and an escaped one would not
+/// for what `rocm diagnose` prints (ROCMAI-543, kept by `ascii_for_display`), and
+/// an escaped one would not
 /// paste back. On Windows that also covers `$`, a backtick, `%` and `"`, which
 /// PowerShell or `cmd.exe` expand or end inside the double quotes
 /// [`quote_path_to_paste`] adds; POSIX single quotes keep every character.
@@ -294,8 +303,11 @@ fn python_flag_command(env_root: &Path, windows: bool) -> String {
             "`rocm diagnose --python {}`",
             quote_path_to_paste(path, windows)
         ),
+        // `\.` ends the cmd.exe word in a character other than a backslash,
+        // which `\"` would turn into a literal quote were the variable to end
+        // in one; it names the same folder.
         None if windows => "`rocm diagnose --python $env:VIRTUAL_ENV` in PowerShell, or \
-             `rocm diagnose --python \"%VIRTUAL_ENV%\"` in cmd.exe"
+             `rocm diagnose --python \"%VIRTUAL_ENV%\\.\"` in cmd.exe"
             .to_owned(),
         None => "`rocm diagnose --python \"$VIRTUAL_ENV\"`".to_owned(),
     }
@@ -373,7 +385,7 @@ impl Serialize for DiagnoseOutput<'_> {
 impl JsonOrText for DiagnoseOutput<'_> {
     // ASCII on the wire: the report can carry the user's paste verbatim
     // (`provenance.symptom`) and host paths in evidence, and a Windows console
-    // on the OEM code page shows raw UTF-8 as mojibake (ROCMAI-543). The value
+    // on the OEM code page shows raw UTF-8 as mojibake (ROCMAI-543, `ascii_for_display`). The value
     // is unchanged once the JSON is decoded.
     fn render_json(&self) -> serde_json::Result<String> {
         rocm_core::render_diagnose_json(self.report)
@@ -1079,7 +1091,7 @@ mod tests {
             );
         }
         // The refusal is printed, so a path under an accented folder is
-        // escaped in it (ROCMAI-543).
+        // escaped in it (ROCMAI-543, `ascii_for_display`).
         let accented = root.join("jos\u{e9}");
         std::fs::create_dir_all(&accented).unwrap();
         let error = project_environment_interpreter(Some(&accented))
@@ -1189,7 +1201,7 @@ mod tests {
         );
     }
 
-    /// What `rocm diagnose` prints stays ASCII (ROCMAI-543), so a path that is
+    /// What `rocm diagnose` prints stays ASCII (ROCMAI-543, `ascii_for_display`), so a path that is
     /// not is escaped where the note shows it, and the command names the
     /// variable it came from rather than a path no shell would read back.
     #[test]
@@ -1209,9 +1221,12 @@ mod tests {
         let windows = python_flag_command(&root, true);
         assert!(
             windows.contains("`rocm diagnose --python $env:VIRTUAL_ENV`")
-                && windows.contains("`rocm diagnose --python \"%VIRTUAL_ENV%\"`"),
+                && windows.contains("`rocm diagnose --python \"%VIRTUAL_ENV%\\.\"`"),
             "{windows}"
         );
+        // A variable that ends in a backslash expands to a word ending in `\.`,
+        // not in `\"`, which cmd.exe's argument parser reads as a literal quote.
+        assert!(windows.contains("\\.\""), "{windows}");
         assert!(
             hint.contains(&python_flag_command(&root, cfg!(windows))),
             "{hint}"
@@ -1353,6 +1368,51 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    /// The list `diagnose` builds from the live paths and the active runtime:
+    /// each way an environment can be the CLI's own suppresses the hint, and an
+    /// environment that is none of them does not.
+    #[test]
+    fn the_managed_environments_come_from_the_roots_the_runtime_and_the_shell() {
+        let data = crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-list");
+        let engine_envs = crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-engines");
+        let adopted =
+            crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-adopted").to_path_buf();
+        let shell =
+            crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-shell").to_path_buf();
+        let project =
+            crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-project").to_path_buf();
+        let under_data = data.join("runtime").join("venv");
+        let under_engines = engine_envs.join("vllm").join("venv");
+        for env in [&under_data, &under_engines, &adopted, &shell, &project] {
+            plant_env_interpreter(env);
+        }
+        let runtime_python = rocm_core::runtime_python_executable_in_env(&adopted);
+        let shell_python = rocm_core::runtime_python_executable_in_env(&shell);
+        let managed = managed_environments(
+            vec![data.to_path_buf(), engine_envs.to_path_buf()],
+            Some(&runtime_python),
+            Some(shell_python.into_os_string()),
+        );
+        for (why, env) in [
+            ("under the data folder", &under_data),
+            ("under the engine environments' root", &under_engines),
+            ("the active runtime's own", &adopted),
+            ("the one `rocm engines shell` opened", &shell),
+        ] {
+            assert!(
+                activated_environment_hint(Some(env.clone().into_os_string()), &managed).is_none(),
+                "{why}"
+            );
+        }
+        assert!(
+            activated_environment_hint(Some(project.into_os_string()), &managed).is_some(),
+            "a project environment is named"
+        );
+        // With no runtime and no shell variable, only the roots count.
+        let bare = managed_environments(vec![data.to_path_buf()], None, None);
+        assert!(activated_environment_hint(Some(adopted.into_os_string()), &bare).is_some());
     }
 
     /// An activated environment that is empty, unset, or whose interpreter is

@@ -3534,5 +3534,5 @@ Expected result:
   code page (`chcp 437`). Every line is plain ASCII: the letter prints as
   `\u{e9}`, and in place of the path the note gives two
   commands, one with `$env:VIRTUAL_ENV` for PowerShell and one with
-  `"%VIRTUAL_ENV%"` for `cmd.exe`. Pasting the one for your shell reads that
+  `"%VIRTUAL_ENV%\."` for `cmd.exe`. Pasting the one for your shell reads that
   environment.
