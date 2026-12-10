@@ -3020,3 +3020,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 - [JSON output](https://github.com/ROCm/rocm-cli/blob/main/docs/json-output.md)
 - [LLM tool use](https://github.com/ROCm/rocm-cli/blob/main/docs/llm-tool-use.md)
 - [Automations](https://github.com/ROCm/rocm-cli/blob/main/docs/automations.md)
+- [Release notes](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/release-notes.md)
