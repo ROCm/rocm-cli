@@ -45,7 +45,7 @@ to check that your GPU and ROCm install are ready, then `rocm serve <model>` to 
     // narrative and is in scope.
     after_help = "EXAMPLES:\n  \
 rocm examine                      Check GPU, ROCm install, and engines\n  \
-rocm install sdk                  Install ROCm wheels into a managed environment\n  \
+rocm install sdk                  Install ROCm into a managed environment\n  \
 rocm engines list                 Show the local inference engines available\n  \
 rocm model                        List models this machine can run\n  \
 rocm serve qwen                   Start a local OpenAI-compatible server\n  \
@@ -333,7 +333,9 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print the rocm-cli version, release tag or branch, and commit hash,
+    /// Print the rocm-cli version and the SDK and driver it would use.
+    ///
+    /// Prints the rocm-cli version, release tag or branch, and commit hash,
     /// plus the ROCm SDK and GPU driver this machine would use.
     ///
     /// A release tag `vX.Y.Z` is shown as `X.Y.Z (vX.Y.Z, <hash>)`. A build
@@ -843,8 +845,11 @@ rocm logs --search error timeout")]
         #[arg(long, hide = true)]
         chat_mock: bool,
     },
-    /// Saturate a local OpenAI-compatible endpoint and report rough client-side
-    /// throughput (local smoke-test, NOT an official ROCm/AMD benchmark).
+    /// Smoke-test a local endpoint (not an official ROCm benchmark).
+    ///
+    /// Saturates a local OpenAI-compatible endpoint and reports rough
+    /// client-side throughput. This is a local smoke-test, NOT an official
+    /// ROCm/AMD benchmark.
     Bench {
         #[command(subcommand)]
         command: BenchCommand,
@@ -1164,8 +1169,11 @@ mod tests {
             help.contains("--approve-replacing-active-default"),
             "`rocm install sdk --help` must document the narrow consent flag:\n{help}"
         );
+        // Whitespace collapsed: help wraps to the terminal, and the sentence can
+        // straddle the break.
+        let flowed = help.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            help.contains("does not approve system-package installs"),
+            flowed.contains("does not approve system-package installs"),
             "`rocm install sdk --help` must say the narrow flag excludes \
              system-package installs:\n{help}"
         );
@@ -1280,6 +1288,9 @@ mod tests {
             .expect("runtimes subcommand")
             .render_long_help()
             .to_string();
+        // Whitespace collapsed: help wraps to the terminal, and a phrase can
+        // straddle the break.
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             help.contains("ROCm runtimes"),
             "`rocm runtimes --help` should describe itself with the `runtime` noun:\n{help}"
@@ -2277,7 +2288,8 @@ mod tests {
             .unwrap()
             .render_long_help()
             .to_string();
-        assert!(!help.contains("Not an option"), "{help}");
+        let flowed = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!flowed.contains("Not an option"), "{help}");
     }
 
     /// The help leads with the safe preview, then the real run, as the tip a
@@ -2319,8 +2331,10 @@ mod tests {
             .find_subcommand_mut("uninstall")
             .expect("uninstall subcommand")
             .render_long_help()
-            .to_string()
-            .replace('\n', " ");
+            .to_string();
+        // Whitespace collapsed, not just newlines: help wraps to the terminal, and the
+        // hanging indent of a continuation line would otherwise sit inside the list.
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         let list = help
             .split_once("system location (")
             .and_then(|(_, rest)| rest.split_once(')'))
@@ -2570,6 +2584,59 @@ mod tests {
         }
 
         assert_ascii_help(&mut Cli::command(), "rocm");
+    }
+
+    /// Help is wrapped to the terminal (clap's `wrap_help`, enabled in the root
+    /// `Cargo.toml`), but an example is a command to copy: a row that wrapped
+    /// would continue at the example block's own indent and read as another
+    /// example. So the EXAMPLES block of every command renders the same in an
+    /// 80-column terminal as in a 200-column one, meaning every row fits 80.
+    #[test]
+    fn examples_in_every_help_text_fit_an_80_column_terminal() {
+        fn examples_at(cmd: &clap::Command, width: usize) -> Option<String> {
+            let help = cmd.clone().term_width(width).render_long_help().to_string();
+            let block: Vec<&str> = help
+                .lines()
+                .skip_while(|line| !matches!(line.trim_end(), "EXAMPLES:" | "Examples:"))
+                .take_while(|line| !line.trim().is_empty())
+                .collect();
+            (!block.is_empty()).then(|| block.join("\n"))
+        }
+        fn check(cmd: &clap::Command, path: &str, checked: &mut usize) {
+            let wide = examples_at(cmd, 200);
+            if wide.is_some() {
+                *checked += 1;
+            }
+            assert_eq!(
+                examples_at(cmd, 80),
+                wide,
+                "an example row of `{path} --help` does not fit 80 columns and wraps"
+            );
+            for sub in cmd.get_subcommands() {
+                check(sub, &format!("{path} {}", sub.get_name()), checked);
+            }
+        }
+
+        // Without clap's `wrap_help` the width is ignored and both renderings are
+        // equal, so the comparison below could not fail; this is what keeps the test
+        // meaningful if the feature is ever dropped.
+        let root = Cli::command();
+        let render = |width: usize| {
+            root.clone()
+                .term_width(width)
+                .render_long_help()
+                .to_string()
+        };
+        assert_ne!(
+            render(80),
+            render(200),
+            "help does not change with the terminal width: `wrap_help` is off"
+        );
+
+        let mut checked = 0;
+        check(&root, "rocm", &mut checked);
+        // Guards against an extraction that finds nothing and so compares nothing.
+        assert!(checked > 1, "found EXAMPLES in {checked} command(s)");
     }
 
     /// Sibling of `every_help_text_in_the_command_tree_is_ascii`, for the same

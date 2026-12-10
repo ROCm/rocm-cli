@@ -6218,9 +6218,9 @@ async fn user_asks_for_diagnose_help(world: &mut E2eWorld) {
 )]
 async fn assert_diagnose_help_runs_before_a_failure(world: &mut E2eWorld) {
     let help = world.cli_output.as_deref().expect("no diagnose help");
-    // Compared with every run of whitespace made one space: a build that
-    // unifies clap's features with this harness's (`cucumber` enables
-    // `wrap_help`) wraps the help at 100 columns, mid-sentence.
+    // Compared with every run of whitespace made one space: clap wraps the
+    // help at the terminal width (100 columns when no stream is a terminal
+    // and `COLUMNS` is unset), mid-sentence.
     let flowed = help.split_whitespace().collect::<Vec<_>>().join(" ");
     // The wording of `Command::Diagnose`'s doc comment in apps/rocm/src/cli.rs.
     // What it promises is held to the command by the two Thens after the

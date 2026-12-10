@@ -51,19 +51,90 @@ pub fn known_model_names(listing: &str) -> Vec<String> {
     names
 }
 
-/// The one-line summary the command list gives `name`, if the help lists it.
+/// The summary the command list gives `name`, if the help lists it, with any
+/// wrap of it undone.
 ///
 /// Takes the first line that starts with `name` and a space, so it is the
 /// command's own line only while the command list is the first place the help
 /// starts a line with a command name. The list's order is pinned by `examine-03`
 /// (`features/examine.feature`), and `examine-70` reads it through this function.
+/// The lines after it that are indented deeper than it are its continuation, and
+/// are joined on: a summary that wraps keeps its whole wording.
 #[must_use]
 pub fn command_summary(help: &str, name: &str) -> Option<String> {
-    help.lines()
-        .map(str::trim)
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-        .map(|summary| summary.trim().to_owned())
-        .filter(|summary| !summary.is_empty())
+    let lines: Vec<&str> = help.lines().collect();
+    let (at, first) = lines.iter().enumerate().find_map(|(at, line)| {
+        let summary = line.trim().strip_prefix(name)?.strip_prefix(' ')?;
+        Some((at, summary))
+    })?;
+    let indent = indent_of(lines[at]);
+    let mut summary = first.trim().to_owned();
+    for line in &lines[at + 1..] {
+        if line.trim().is_empty() || indent_of(line) <= indent {
+            break;
+        }
+        summary.push(' ');
+        summary.push_str(line.trim());
+    }
+    Some(summary).filter(|summary| !summary.is_empty())
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// The command names the help's command list shows, in order: the first word of
+/// each row of the `Commands:` block, not of its wrapped continuation lines.
+///
+/// A row starts at the indent of the block's first line, so only lines at that
+/// indent name a command; a continuation (deeper, or back at column 0) does not.
+/// Reading every line would take the first word of a wrapped description for a
+/// command. A continuation at column 0 is dropped here, not reported: `examine-74`
+/// and `examine-75` catch it, through [`description_layout`].
+#[must_use]
+pub fn listed_commands(help: &str) -> Vec<String> {
+    let mut rows = help
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("Commands:"))
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .peekable();
+    let Some(row_indent) = rows.peek().map(|line| indent_of(line)) else {
+        return Vec::new();
+    };
+    rows.filter(|line| indent_of(line) == row_indent)
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Where each wrapped description of the command list continues, and where its
+/// first line began: `(description column, continuation columns)`.
+///
+/// The description column is the column at which the first command's
+/// description starts; a continuation line is any line of the block that is not
+/// at a row's own indent, shallower ones (column 0) included. `None` when the
+/// help has no command list. The caller asserts that every continuation starts at
+/// the description column, which is what a hanging indent is.
+#[must_use]
+pub fn description_layout(help: &str) -> Option<(usize, Vec<usize>)> {
+    let block: Vec<&str> = help
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("Commands:"))
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .collect();
+    let row_indent = indent_of(block.first()?);
+    let first = block.first()?.trim_start();
+    let name_len = first.split_whitespace().next()?.len();
+    let description_column =
+        row_indent + name_len + (first[name_len..].len() - first[name_len..].trim_start().len());
+    let continuations = block
+        .iter()
+        .filter(|line| indent_of(line) != row_indent)
+        .map(|line| indent_of(line))
+        .collect();
+    Some((description_column, continuations))
 }
 
 /// The sentence of `help` that contains `phrase`, with any line wrap undone.
@@ -209,6 +280,36 @@ mod tests {
             Some("Launch the unified telemetry dashboard (TUI)")
         );
         assert_eq!(command_summary(help, "missing"), None);
+    }
+
+    const HANGING: &str = "Commands:\n  bench  Smoke-test\n  dash   Launch the unified\n         telemetry dashboard\n  help   Print this\n\nOptions:\n";
+    const AT_COLUMN_ZERO: &str = "Commands:\n  dash   Launch the unified\ntelemetry dashboard\n  help   Print this\n\nOptions:\n";
+
+    #[test]
+    fn a_wrapped_command_summary_is_read_whole() {
+        assert_eq!(
+            command_summary(HANGING, "dash").as_deref(),
+            Some("Launch the unified telemetry dashboard")
+        );
+        // The next row is not a continuation of the last one.
+        assert_eq!(
+            command_summary(HANGING, "bench").as_deref(),
+            Some("Smoke-test")
+        );
+    }
+
+    #[test]
+    fn listed_commands_skip_continuation_lines() {
+        assert_eq!(listed_commands(HANGING), ["bench", "dash", "help"]);
+        assert!(listed_commands("no command list here").is_empty());
+    }
+
+    #[test]
+    fn the_description_layout_reports_where_continuations_start() {
+        assert_eq!(description_layout(HANGING), Some((9, vec![9])));
+        assert_eq!(description_layout("no command list here"), None);
+        // A continuation back at column 0 is the defect this exists to catch.
+        assert_eq!(description_layout(AT_COLUMN_ZERO), Some((9, vec![0])));
     }
 
     #[test]

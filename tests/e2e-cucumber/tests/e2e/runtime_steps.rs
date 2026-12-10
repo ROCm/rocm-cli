@@ -1756,9 +1756,12 @@ async fn ask_rollback_help(world: &mut E2eWorld) {
 
 #[then("the help states that rollback remembers only one runtime")]
 async fn rollback_help_states_limit(world: &mut E2eWorld) {
+    // Whitespace collapsed: clap wraps the help at the terminal width, and the
+    // sentence can straddle the break.
     let out = world.cli_output.clone().unwrap_or_default();
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        out.contains("rollback remembers only the runtime you just left"),
+        flat.contains("rollback remembers only the runtime you just left"),
         "expected `rocm runtimes rollback --help` to state the single-level limit, got:\n{out}"
     );
 }
@@ -1779,8 +1782,9 @@ async fn install_sdk_help_separates_consents(world: &mut E2eWorld) {
     // The distinction is the point: without it a script author reads the flag as
     // a synonym for `--yes` and reaches for `--yes`, which on a host without
     // passwordless sudo raises a password prompt the script cannot answer.
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        out.contains("does not approve system-package installs"),
+        flat.contains("does not approve system-package installs"),
         "expected `rocm install sdk --help` to say the narrow flag excludes system-package installs, got:\n{out}"
     );
 }

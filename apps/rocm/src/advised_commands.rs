@@ -47,7 +47,9 @@
 //!   `\`, is not read as one literal, and a backtick span wrapped across lines
 //!   in Rust source is not seen (Markdown and `--help` join wrapped spans);
 //! - a `--help` EXAMPLES row an author breaks onto a second line is checked
-//!   only up to the break (clap is built without `wrap_help`);
+//!   only up to the break (clap's own wrapping does not break one: the scan
+//!   renders at a fixed width, and `examples_in_every_help_text_fit_an_80_column_terminal`
+//!   in `cli.rs` keeps every row on one line down to 80 columns);
 //! - a `{` or `}` inside a string in a `#[cfg(test)]` item can end the skipped
 //!   item early or late;
 //! - advice whose verb is a format argument (`{action}` in `service_hints.rs`,
@@ -562,7 +564,13 @@ pub(crate) fn help_text_advice() -> Vec<Advice> {
 /// [`help_text_advice`] for any command tree, so a fixture tree can test it.
 fn help_advice_of(mut root: clap::Command) -> Vec<Advice> {
     fn visit(command: &mut clap::Command, path: &str, out: &mut Vec<Advice>) {
-        let help = command.render_long_help().to_string();
+        // A fixed wide width: clap wraps help to the terminal the test runs in, and a
+        // narrow one would split an EXAMPLES row this reads one line at a time.
+        let help = command
+            .clone()
+            .term_width(200)
+            .render_long_help()
+            .to_string();
         let push_spans = |start: usize, prose: &str, out: &mut Vec<Advice>| {
             for raw in backtick_spans(prose) {
                 out.push(Advice {
