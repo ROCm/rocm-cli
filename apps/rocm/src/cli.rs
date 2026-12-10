@@ -54,7 +54,8 @@ Commands marked [preview] work but are outside the Tech Preview's supported\n\
 scope: treat them as unfinished and do not depend on their behaviour yet.\n\n\
 Run `rocm <command> --help` for details and examples on any command."
 )]
-// No global flags, no subcommand aliases and no abbreviations: the logger gate in
+// No global flags, no abbreviations and no alias of `uninstall` (other commands do
+// have aliases, such as `comfy` and `models`): the logger gate in
 // `logging::is_enabled_for` reads the subcommand as `argv[1]` and relies on that
 // (guarded by `uninstall_stays_the_first_argument_the_logger_gate_reads`).
 pub(crate) struct Cli {
