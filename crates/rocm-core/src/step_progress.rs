@@ -26,8 +26,16 @@
 //!   period, naming the step, the bytes last seen if any, and how long it has
 //!   been running.
 //!
+//! A line is written with SIGPIPE ignored ([`crate::with_sigpipe_ignored`]), so a
+//! reader that went away does not end the step the line only reports on. That
+//! disposition is process-wide: for as long as a write lasts, and a reader that
+//! stops draining a full pipe makes it last as long as it stays stopped, another
+//! thread's write to a closed pipe returns an error (a `println!` panics) instead of
+//! ending the process quietly. The engine stdio client accepts the same window for
+//! its stderr forwarding (the module doc of `rocm-engine-protocol`'s `stdio_client`).
+//!
 //! What this module adds to a line is ASCII, so redirected output is never
-//! misdecoded; a file name is written as its source gave it. Dropping a
+//! misdecoded; a label or file name is written as its caller gave it. Dropping a
 //! [`StepProgress`] stops its thread before returning, so a finished step
 //! prints nothing further.
 
@@ -529,10 +537,21 @@ mod tests {
     fn a_count_that_goes_backwards_is_a_retry_and_is_written_at_once() {
         let base = Instant::now();
         let mut core = core(base);
-        core.on_sample(base, &sample(900, Some(1000)));
+        let mib = 1024 * 1024;
+        core.on_sample(base, &sample(10 * mib, Some(60 * mib)));
         assert!(
-            core.on_sample(base + SECOND, &sample(100, Some(1000)))
+            core.on_sample(base + SECOND, &sample(mib, Some(60 * mib)))
                 .is_some()
+        );
+        // Six seconds later, 6 MiB further: the rate is counted from where the retry
+        // began, not from the 10 MiB the failed attempt had reached, and the ETA
+        // follows from it.
+        assert_eq!(
+            core.on_sample(base + 7 * SECOND, &sample(7 * mib, Some(60 * mib)))
+                .as_deref(),
+            Some(
+                "Installing backend: [1/2] llama.zip 7.0 MiB / 60.0 MiB (11%), 1.0 MiB/s, ETA 53s, 7s elapsed"
+            )
         );
     }
 
@@ -574,6 +593,29 @@ mod tests {
             core.on_tick(base + 2 * HEARTBEAT_PERIOD).as_deref(),
             Some("Installing backend still running (16s elapsed)")
         );
+    }
+
+    #[test]
+    fn everything_the_module_adds_to_a_line_is_ascii() {
+        let base = Instant::now();
+        let mut core = core(base);
+        let mut lines = Vec::new();
+        lines.extend(core.on_sample(base, &sample(0, Some(60 * 1024 * 1024))));
+        lines.extend(core.on_sample(
+            base + 6 * SECOND,
+            &sample(6 * 1024 * 1024, Some(60 * 1024 * 1024)),
+        ));
+        lines.extend(core.on_sample(base + 12 * SECOND, &sample(7 * 1024 * 1024, None)));
+        lines.extend(core.on_tick(base + 20 * SECOND));
+        lines.extend(core.on_tick(base + Duration::from_hours(2)));
+        let mut quiet = self::core(base);
+        lines.extend(quiet.on_tick(base + HEARTBEAT_PERIOD));
+        // One line of each shape: progress with and without a total, with rate
+        // and ETA, and the heartbeat with and without a byte count.
+        assert_eq!(lines.len(), 6, "{lines:#?}");
+        for line in &lines {
+            assert!(line.is_ascii(), "{line}");
+        }
     }
 
     #[test]
@@ -726,17 +768,22 @@ mod tests {
             .env(ARM, "1")
             .output()
             .expect("re-exec the test arm in a child process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "the child was ended by the write to a closed pipe: {:?}",
+            "the child failed (signal {:?}; SIGPIPE is {}): {:?}\nstdout: {stdout}\nstderr: {stderr}",
+            std::os::unix::process::ExitStatusExt::signal(&output.status),
+            libc::SIGPIPE,
             output.status
         );
         // A filter that matches no test also exits 0, so a renamed test would
         // pass here without the child having run.
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "the child did not run the test arm: {}",
-            String::from_utf8_lossy(&output.stdout)
+            stdout.contains(
+                "test step_progress::tests::a_progress_line_for_a_reader_that_has_gone_does_not_end_the_process ... ok"
+            ),
+            "the child did not run the test arm:\n{stdout}"
         );
     }
 }

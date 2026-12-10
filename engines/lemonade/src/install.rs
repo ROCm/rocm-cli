@@ -1339,7 +1339,10 @@ mod tests {
                 Ok(())
             },
             || {
-                log.borrow_mut().push("started".to_owned());
+                log.borrow_mut().push(format!(
+                    "started, engine in place: {}",
+                    lemond_path_in(&runtime_dir).is_file()
+                ));
                 ExtractionProbe {
                     runtime_dir: runtime_dir.clone(),
                     log: &log,
@@ -1350,7 +1353,10 @@ mod tests {
 
         assert_eq!(
             *log.borrow(),
-            ["started", "ended, engine in place: true"],
+            [
+                "started, engine in place: false",
+                "ended, engine in place: true"
+            ],
             "the report starts with the extraction and stays until the swap is done"
         );
     }
