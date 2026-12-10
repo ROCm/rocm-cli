@@ -3394,9 +3394,10 @@ Inside the chat, `/provider <name>` switches the provider. Repeat with
 
 ## 25. Diagnosing A Project's Own Python Environment
 
-The automated scenarios (`diagnose-98`, `diagnose-99`, `diagnose-103` and
-`diagnose-104`) answer the torch probe with a stand-in interpreter, and
-`diagnose-100` to `diagnose-102` are refusals that run no probe, so a real
+The automated scenarios `diagnose-106`, `diagnose-111`, `diagnose-113`,
+`diagnose-114` and `diagnose-115` answer the torch probe with a stand-in
+interpreter, and `diagnose-107` to `diagnose-110` and `diagnose-112` are hints
+and refusals that read no project torch, so a real
 torch is checked here, on a machine with an AMD GPU ROCm supports and no
 NVIDIA GPU. Make two environments outside any managed runtime.
 

@@ -252,7 +252,7 @@ pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
     }
     if let Some(reason) = &report.out_of_scope {
         out.push_str("rocm diagnose: out of scope for this platform.\n\n");
-        out.push_str(reason);
+        out.push_str(&ascii_for_display(reason));
         out.push('\n');
         return out;
     }
@@ -707,6 +707,26 @@ mod tests {
         );
         assert!(!out.contains("(fix-from-the-paste)"), "{out}");
         assert!(out.contains("Showing 1 of 2"), "{out}");
+    }
+
+    /// The out-of-scope reason can come from a remote peer's `examine --json`,
+    /// so it is printed in ASCII like every other line (ROCMAI-543).
+    #[test]
+    fn an_out_of_scope_reason_is_printed_in_ascii() {
+        let report = DiagnoseReport {
+            matched: Vec::new(),
+            has_match: false,
+            min_score_for_match: MIN_SCORE_FOR_MATCH,
+            high_confidence_threshold: HIGH_CONFIDENCE,
+            route_when_no_match: upstream_route("rocm-core"),
+            out_of_scope: Some("no support for jos\u{e9}'s platform".to_owned()),
+            model: None,
+            provenance: None,
+            python_environment: None,
+        };
+        let out = render_report_text(&report, 5);
+        assert!(out.is_ascii(), "{out}");
+        assert!(out.contains("jos"), "{out}");
     }
 
     #[test]

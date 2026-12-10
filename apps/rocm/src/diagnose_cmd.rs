@@ -308,8 +308,10 @@ fn python_flag_command(env_root: &Path, windows: bool) -> String {
 /// keeps single quotes as part of the word, so a path is left bare when every
 /// character in it is inert to both, and is otherwise wrapped in double
 /// quotes, which both read as one word. A Windows path cannot hold a `"`, but
-/// it can end in a `\`, which would escape the closing quote when the program
-/// splits its command line, so a trailing run of them is doubled.
+/// it can end in a `\`, which would escape the closing quote when `cmd.exe`
+/// hands the line to the program, so a trailing run of them is doubled.
+/// PowerShell keeps backslashes in a double-quoted string as they are and so
+/// passes the doubled run on, which Windows reads as the same folder.
 fn quote_path_to_paste(path: &str, windows: bool) -> String {
     if !windows {
         return crate::shell_quote::shell_quote(path);
@@ -323,7 +325,19 @@ fn quote_path_to_paste(path: &str, windows: bool) -> String {
     }
 }
 
-/// A file this process could start: on Unix, one with an execute bit set.
+/// Whether a file's name is one Windows starts as a program, as it has no
+/// execute bit: an executable or a batch file, whatever the case.
+#[cfg(any(not(unix), test))]
+fn has_windows_program_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        ["exe", "com", "bat", "cmd"]
+            .iter()
+            .any(|program| extension.eq_ignore_ascii_case(program))
+    })
+}
+
+/// A file this process could start: on Unix, one with an execute bit set; on
+/// Windows, one named as a program.
 fn is_runnable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -335,7 +349,7 @@ fn is_runnable_file(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        metadata.is_file()
+        metadata.is_file() && has_windows_program_extension(path)
     }
 }
 
@@ -1053,9 +1067,7 @@ mod tests {
         std::fs::write(root.join("pyvenv.cfg"), b"home = /usr/bin\n").unwrap();
         let mut refused = vec![root.join("bin").join("nope"), root.to_path_buf()];
         // A file that cannot be started, such as the venv's own config file.
-        if cfg!(unix) {
-            refused.push(root.join("pyvenv.cfg"));
-        }
+        refused.push(root.join("pyvenv.cfg"));
         for named in refused {
             let error =
                 project_environment_interpreter(Some(&named)).expect_err("no interpreter there");
@@ -1261,7 +1273,7 @@ mod tests {
     /// quotes as part of the word: bare when nothing in it needs quoting,
     /// double-quoted otherwise.
     #[test]
-    fn a_windows_path_is_quoted_for_cmd_and_powershell_alike() {
+    fn a_windows_path_is_quoted_as_one_word_for_cmd_and_powershell() {
         assert_eq!(
             quote_path_to_paste("C:\\Users\\me\\proj\\.venv", true),
             "C:\\Users\\me\\proj\\.venv"
@@ -1278,6 +1290,21 @@ mod tests {
             quote_path_to_paste("/home/me/My Projects/.venv", false),
             "'/home/me/My Projects/.venv'"
         );
+    }
+
+    /// Windows has no execute bit, so `--python` takes a file for an
+    /// interpreter by the name it is started under, not for being a file.
+    #[test]
+    fn only_a_file_named_as_a_program_is_a_windows_interpreter() {
+        for program in ["python.exe", "PYTHON.EXE", "python.bat", "py.cmd", "a.com"] {
+            assert!(
+                has_windows_program_extension(Path::new(program)),
+                "{program}"
+            );
+        }
+        for other in ["pyvenv.cfg", "python", "python.txt", "python.exe.bak", ""] {
+            assert!(!has_windows_program_extension(Path::new(other)), "{other}");
+        }
     }
 
     /// `"C:\My Projects\"` would end in `\"`, which a Windows program reads as

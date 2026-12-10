@@ -43,7 +43,11 @@ const PYTORCH_PROBE: &str = concat!(
     "      for line in f:\n",
     "        p=line.split(None,5)\n",
     "        if len(p)==6 and 'libamdhip64' in p[5]:\n",
-    "          hl=p[5].strip(); break\n",
+    // A library replaced on disk after it was mapped carries the kernel's
+    // own " (deleted)" after its path.
+    "          hl=p[5].strip()\n",
+    "          if hl.endswith(' (deleted)'): hl=hl[:-10]\n",
+    "          break\n",
     "  except Exception: pass\n",
     "  if hl is None and sys.platform=='win32':\n",
     "    try:\n",
@@ -1145,6 +1149,46 @@ ctypes.WinDLL = Dll
             "{:?}",
             e.framework_notes
         );
+    }
+
+    /// A HIP library replaced on disk after torch mapped it shows in the
+    /// memory map as `<path> (deleted)`: the report names the path alone.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_probe_names_a_deleted_hip_library_by_its_path_alone() {
+        assert!(
+            which("python3"),
+            "this test runs the probe script with the real python3"
+        );
+        let site = std::env::temp_dir()
+            .join(format!(
+                "rocm-core-examine-deleted-lib-{}",
+                crate::test_support::unique_suffix()
+            ))
+            .join("site-packages");
+        std::fs::create_dir_all(site.join("torch").join("lib")).unwrap();
+        let hip = site.join("torch").join("lib").join("libamdhip64.so");
+        std::fs::write(&hip, [0_u8; 4096]).unwrap();
+        std::fs::write(
+            site.join("torch").join("__init__.py"),
+            "import mmap, os\n\
+             __version__ = '2.7.1+rocm6.4'\n\
+             class version:\n    hip = '6.4.43482'\n    cuda = None\n\
+             class cuda:\n    held = []\n    @staticmethod\n    def is_available():\n        \
+             path = os.path.join(os.path.dirname(__file__), 'lib', 'libamdhip64.so')\n        \
+             f = open(path, 'rb')\n        \
+             cuda.held.append(mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ))\n        \
+             os.unlink(path)\n        \
+             return True\n",
+        )
+        .unwrap();
+        let interpreter = project_interpreter_running_python3_with(&site);
+
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+        std::fs::remove_dir_all(site.parent().unwrap()).ok();
+
+        assert_eq!(e.framework_hip_library, hip.display().to_string());
     }
 
     /// The probe script itself, run by a real Python against a stand-in
