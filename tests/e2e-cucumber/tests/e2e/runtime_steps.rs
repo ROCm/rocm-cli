@@ -2161,6 +2161,19 @@ async fn assert_refusal_orders_cause_before_families(world: &mut E2eWorld) {
     );
 }
 
+#[then("the refusal says no GPU target was detected and points at `rocm diagnose`")]
+async fn assert_target_refusal_points_at_diagnose(world: &mut E2eWorld) {
+    let err = world.cli_stderr.clone().unwrap_or_default();
+    assert!(
+        err.contains("no AMD GPU target was detected on this host"),
+        "the refusal should give the missing target as its reason:\n{err}"
+    );
+    assert!(
+        err.contains("Run `rocm diagnose` to see which check fails."),
+        "the refusal should point at `rocm diagnose`:\n{err}"
+    );
+}
+
 /// `rocm diagnose` is the command the refusal sends the user to, so it has to
 /// find what the refusal could only guess at.
 #[then("running `rocm diagnose` reports a ranked cause")]
