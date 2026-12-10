@@ -387,3 +387,16 @@ Feature: Uninstall
     When the user uninstalls
     Then the uninstall succeeds
     And the interpreter uv installed is gone
+
+  # With no `HF_HOME`, the report measured `~/.cache/huggingface`, the folder
+  # above the one Hugging Face downloads models into, while with `HF_HOME` set it
+  # measured `$HF_HOME/hub`. So the size it printed for the default install was
+  # not the size of the model cache, and the path beside it named the wrong
+  # folder. The unit test `model_cache_is_the_hub_folder_whether_or_not_hf_home_is_set`
+  # in `apps/rocm/src/storage.rs` covers the choice of folder; this is the
+  # command's own output. The report runs in the scenario's own HOME.
+  @id:uninstall-storage-report-names-the-default-hugging-face-hub-folder
+  Scenario: uninstall-29 - Without a Hugging Face setting, the storage report names the hub folder inside the user's home
+    Given a Hugging Face model cache in the user's home holds a downloaded model
+    When the user asks what ROCm CLI keeps on disk with no Hugging Face cache setting
+    Then the storage report names the Hugging Face model cache as the hub folder in the user's home
