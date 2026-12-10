@@ -491,7 +491,7 @@ under `/sys/class/drm`, the amdgpu PCI driver directory
 `/proc/modules`, `/proc/1/cgroup`, the
 container markers `/.dockerenv` and `/run/.containerenv`, the `/etc/os-release`
 (falling back to `/usr/lib/os-release` when absent, per `os-release(5)`) behind
-the distro fields and name `rocm examine` reports, the modprobe
+the distro fields and name `rocm examine --verbose` reports, the modprobe
 configuration directories `/etc/modprobe.d`, `/usr/lib/modprobe.d` and
 `/run/modprobe.d`, the WSL plumbing under `/usr/lib/wsl` (the `lib` directory and
 `lib/libdxcore.so`), and the WSL ROCDXG capability check, which looks for

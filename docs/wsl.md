@@ -51,8 +51,9 @@ touching anything, installs the release package, runs `ldconfig`, and then
 verifies that `/opt/rocm/lib/librocdxg.so` exists and is visible to the linker.
 No reboot is needed: ROCDXG is userspace.
 
-Confirm afterwards with `rocm examine`, which should report
-`driver_status: wsl_rocdxg_ready`.
+Confirm afterwards with `rocm examine --verbose`, which should report
+`driver_status: wsl_rocdxg_ready`. Plain `rocm examine` says the same in its
+`Driver:` line (`wsl rocdxg ready`).
 
 The download is verified before it is installed. `rocm install driver` carries a
 SHA-256 digest for each published ROCDXG release and checks the `.deb` against
@@ -391,9 +392,11 @@ Resolve that error first, then run `rocm diagnose --distro` again.
 
 ## What `rocm examine` Reports On WSL
 
-`rocm examine` detects WSL cheaply and reports the following. The text report
-shows a subset. Four items appear only in `rocm examine --json`, and are marked
-below.
+`rocm examine` detects WSL cheaply and reports the following. The default text
+report is short: the `Driver:` line and, when the driver is not ready, what is
+missing. The full text report (`rocm examine --verbose`) shows a subset of the
+list below, and four items appear only in `rocm examine --json`; they are marked
+below. The names in backticks are the keys of the full text report.
 
 - `wsl: true`
 - WSL distro and version
@@ -487,14 +490,14 @@ say which symbols the runtime needs.
 On WSL `rocm serve` does not look for `/dev/kfd`, which does not exist there.
 Under the default `gpu_required` policy it asks the same question
 `rocm examine` answers, whether the WSL GPU path is ready
-(`driver_status: wsl_rocdxg_ready`): one usable device when it is, none when it
+(`driver_status: wsl_rocdxg_ready` in `rocm examine --verbose`): one usable device when it is, none when it
 is not, with `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` still applied on
 top. `--gpu auto` therefore selects GPU 0 on a ready host.
 
 When the path is not ready, `serve` refuses with `no usable AMD GPU detected`
-before any engine is prepared. On WSL its advice is to run `rocm examine`, check
-that `driver_status` is `wsl_rocdxg_ready`, and run `rocm diagnose` to see what
-is missing.
+before any engine is prepared. On WSL its advice is to run `rocm examine --verbose`,
+check that `driver_status` is `wsl_rocdxg_ready`, and run `rocm diagnose` to see
+what is missing.
 
 A `librocdxg.so` that the loader finds through `LD_LIBRARY_PATH`, or beside the
 runtime that opens it, counts as ready wherever it lives. A library in a

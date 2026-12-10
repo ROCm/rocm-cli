@@ -277,7 +277,7 @@ fn render_driver_reconciliation(paths: &AppPaths, state: &DriverInstallState) ->
         } else {
             let _ = writeln!(
                 output,
-                "  action: reconciliation complete; run `rocm examine` for the full host summary"
+                "  action: reconciliation complete; run `rocm examine --verbose` for the full host summary"
             );
         }
     }
