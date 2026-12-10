@@ -2111,41 +2111,12 @@ pub(crate) mod tests {
             .expect_err("bare `rocm remote` should require a subcommand");
     }
 
+    /// These nested forms and aliases parse as real commands. Which top-level
+    /// names route as structured is held by
+    /// `every_top_level_command_is_structured_not_freeform`, which reads them from
+    /// the tree.
     #[test]
-    fn top_level_cli_commands_are_not_treated_as_freeform() {
-        for command in [
-            "examine",
-            "bootstrap",
-            "version",
-            "setup",
-            "chat",
-            "install",
-            "update",
-            "runtimes",
-            "storage",
-            "engines",
-            "model",
-            "models",
-            "serve",
-            "comfyui",
-            "comfy",
-            "services",
-            "automations",
-            "config",
-            "logs",
-            "daemon",
-            "dash",
-            "bench",
-            "uninstall",
-            "completions",
-            "help",
-        ] {
-            let invocation = parse_freeform_invocation(&[command.to_owned()]);
-            assert!(
-                !should_treat_as_freeform(&invocation),
-                "{command} should parse as a structured CLI command, not natural language"
-            );
-        }
+    fn nested_cli_forms_parse() {
         Cli::try_parse_from(["rocm", "setup"]).expect("setup should parse");
         Cli::try_parse_from(["rocm", "bootstrap"]).expect("bootstrap setup should parse");
         Cli::try_parse_from(["rocm", "setup", "status"]).expect("setup status should parse");
