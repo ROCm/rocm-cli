@@ -194,10 +194,15 @@ Eleven tools only read:
 | `update_check` | Run `rocm update` to check for updates. |
 | `install_sdk_dry_run` | Run `rocm install sdk --dry-run`. |
 
-`rocm_command` accepts `examine`, `version`, `model`, `logs`, `update` without
-`--apply`, the listing and status forms of `runtimes`, `engines`, `services`,
-`automations`, `config`, `comfyui`, `storage`, `setup`, and `remote`, and
-`uninstall --dry-run`.
+`rocm_command` accepts `examine`, `version`, `model` (and its alias `models`),
+`logs`, `update` without `--apply`, the listing and status forms of `runtimes`,
+`engines`, `services`, `automations`, `config`, `comfyui`, `storage`, `setup`,
+and `remote`, and `uninstall --dry-run`. For `runtimes`, the dry-run forms
+`runtimes uninstall --dry-run` and `runtimes remove --dry-run` are accepted too.
+It also accepts `daemon` with any arguments. That is a gap, not a read-only
+command: `rocm daemon --status` only prints a snapshot, but `rocm daemon` alone
+starts the automation supervisor in the foreground, so do not rely on
+`rocm_command` to refuse it.
 
 Six tools change state:
 
@@ -254,11 +259,10 @@ command's help describes the two values like this:
   device.
 - `off`: disable telemetry collection entirely.
 
-Today the setting controls the GPU data in two places:
+Today the setting gates whether `rocmd` collects GPU data, in two places:
 
-- the snapshots that the agent interfaces return: the `gpu_snapshot` and
-  `bridge_snapshot` tools of `rocmd mcp-server`, and the same tools in
-  `rocm chat`;
+- the snapshots that `rocmd mcp-server` returns: the `gpu_snapshot` and
+  `bridge_snapshot` tools;
 - the automation watchers that `rocmd` runs: `gpu-metrics` and
   `gpu-thermal-protect` read the same GPU snapshot each time an enabled one of
   them is due.
@@ -271,6 +275,12 @@ and `amd-smi` is not run. The `gpu-metrics` watcher then raises a
 has no readings, so it raises no thermal or memory pressure events. Turning
 telemetry off therefore also stops those two watchers from acting on GPU data.
 
+The tools of the same names in `rocm chat` do not collect GPU data in either
+mode: their GPU part is always empty and `amd-smi` is never run. The setting
+changes only the note they return, which is either that GPU telemetry is
+disabled by the configuration, or a pointer to `rocm examine` for the local GPU
+summary.
+
 `rocm config show` and `rocm config set-telemetry` print what the mode means:
 
 - `local`: `local amd-smi inspection only; no external reporting is implemented`
@@ -282,7 +292,7 @@ counts as `local`. Hand edits of `config.json` such as `""`, `"   "`, or
 without regard to case. Any other value, such as `"on"`, is treated as
 disabled, and `rocm config show` says so.
 
-Nothing else reads the setting. `rocm examine`, `rocm dash` and its daemon
+Nothing else reads the setting, apart from `rocm config` itself. `rocm examine`, `rocm dash` and its daemon
 (configured under `dashboard.daemon` in `config.json`), downloads, the update
 check, and the requests `rocm chat` sends to a provider you configured do not
 read it.
