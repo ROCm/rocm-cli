@@ -276,6 +276,23 @@ The check has two side effects:
 
 The probe and the upgrade each have a five-minute timeout.
 
+When the install discovered a `flash-attn` build (including the plain wheel
+that replaces a cross-line one), it then checks that the wheel loads. The
+check runs in the runtime's own interpreter, under the environment the server
+is launched with. It imports `flash_attn_2_cuda` and runs a small fp16
+`flash_attn_func` forward on a visible GPU. An import or forward that fails
+fails the install, and the message names the wheel file. The index serves
+`flash-attn` without a ROCm local version, so a rebuild of the same release
+replaces the wheel under the same name; this check is what notices one that no
+longer loads. The same check runs on a repeat `rocm engines install vllm`
+against a runtime on a discovery line that needs no install, so a wheel that
+failed once is not reported as installed on the next run. With no GPU visible, or a torch that does not import, the
+install keeps going with a warning that the wheel was not exercised. The
+check never runs the forward on the CPU. The install warnings also name the
+wheel file, the sha256 the index lists for that file (or why it is
+unavailable), and whether the version carries a ROCm tag. The check pins no
+hash and refuses no wheel.
+
 `flash-attn` and `amd-aiter` are the exception to the per-package series match
 above. The vLLM wheel declares the exact builds of both that it was built
 against, and the index keeps publishing newer ones it does not accept (for

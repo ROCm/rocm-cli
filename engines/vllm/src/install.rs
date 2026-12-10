@@ -16,6 +16,9 @@ use crate::discover_builds::{
     DiscoverVersion, TorchStack, VllmRocmDiscoverBuild, rocm_sdk_series_matches, rocm_series,
     vllm_rocm_discover_build,
 };
+use crate::flash_attn_smoke::{
+    FlashAttnInstall, existing_flash_attn, flash_attn_pin, smoke_test_flash_attn,
+};
 use crate::repair::{RepairAssessment, assess_runtime_repair};
 use crate::runtime::{
     VllmRuntime, assessed_python_for_repair, describe_skipped_managed_runtimes,
@@ -53,6 +56,7 @@ pub(crate) fn install_response(request: InstallRequest) -> Result<InstallRespons
     };
     let mut discover_pins: Vec<String> = Vec::new();
     let mut discover_notes: Vec<String> = Vec::new();
+    let mut flash_attn: Option<FlashAttnInstall> = None;
     // True whenever this run installed vLLM: a first install, `--reinstall` or a
     // repair pass. Only a runtime that was resolved as already installed skips it.
     let installed_vllm_now = already_installed.is_none();
@@ -87,6 +91,7 @@ pub(crate) fn install_response(request: InstallRequest) -> Result<InstallRespons
         )?;
         discover_pins = outcome.pins;
         discover_notes = outcome.notes;
+        flash_attn = outcome.flash_attn;
         resolve_vllm_runtime(Some(&managed.runtime_id)).with_context(|| {
             format!(
                 "vLLM install completed in {}, but runtime `{}` still could not be resolved",
@@ -96,6 +101,17 @@ pub(crate) fn install_response(request: InstallRequest) -> Result<InstallRespons
         })?
     };
     discover_notes.extend(ensure_runtime_tensorizer(&runtime, installed_vllm_now)?);
+    // After the tensorizer step: that one can fail on the same import of torch.
+    // Also on a runtime this run did not install into: a failed check leaves vLLM
+    // installed, so without it the next plain install would find the environment
+    // satisfied and report success with the broken wheel still in it.
+    let flash_attn = flash_attn.or_else(|| existing_flash_attn(&runtime));
+    if let Some(install) = flash_attn.filter(|_| runtime_is_managed(&runtime)) {
+        match smoke_test_flash_attn(&runtime, &install) {
+            Ok(notes) => discover_notes.extend(notes),
+            Err(err) => return Err(with_fallback_notes(err, &discover_notes)),
+        }
+    }
     let env_path = runtime
         .command
         .parent()
@@ -426,6 +442,9 @@ fn ensure_runtime_tensorizer_with(
 struct VllmInstallOutcome {
     pins: Vec<String>,
     notes: Vec<String>,
+    /// The `flash-attn` the route installed, which [`smoke_test_flash_attn`] checks
+    /// once the runtime resolves. `None` for the static-pin route, which installs none.
+    flash_attn: Option<FlashAttnInstall>,
 }
 /// Installs vLLM into `python`, returning the pins and fallback notes worth
 /// surfacing to the caller as install warnings.
@@ -1295,7 +1314,15 @@ fn install_vllm_rocm10_discover(
     // kept only for the success path would be lost exactly when the fallback it
     // describes is what failed.
     match install_vllm_rocm10_discover_collecting(uv, paths, python, reinstall, build, &mut notes) {
-        Ok(pins) => Ok(VllmInstallOutcome { pins, notes }),
+        Ok(pins) => Ok(VllmInstallOutcome {
+            flash_attn: flash_attn_pin(&pins).map(|pin| FlashAttnInstall {
+                pin: pin.to_owned(),
+                index_url: build.vllm_index_url.to_owned(),
+                just_installed: true,
+            }),
+            pins,
+            notes,
+        }),
         Err(err) => Err(with_fallback_notes(err, &notes)),
     }
 }

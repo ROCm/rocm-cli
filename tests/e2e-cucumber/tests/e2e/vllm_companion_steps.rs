@@ -35,20 +35,53 @@ async fn plant(world: &mut E2eWorld, sdk: String, availability: String) {
         &sdk,
         availability == "also serves plain wheels",
         false,
+        Smoke::Ok,
     );
+}
+
+/// What the stand-in interpreter answers the flash-attn smoke test with. The
+/// report is the one the script in `engines/vllm/src/flash_attn_smoke.rs` prints;
+/// that module's unit tests run the real script and its judging.
+#[derive(Clone, Copy)]
+enum Smoke {
+    Ok,
+    ImportFails,
+    NoGpu,
+}
+
+impl Smoke {
+    const fn report(self) -> &'static str {
+        match self {
+            Self::Ok => r#""stage": "ok""#,
+            Self::ImportFails => {
+                r#""stage": "import_failed", "detail": "ImportError: undefined symbol: _ZN3c10e2e""#
+            }
+            Self::NoGpu => r#""stage": "no_gpu""#,
+        }
+    }
+}
+
+#[given("a ROCm 10.2.0 runtime whose flash-attn wheel does not import")]
+async fn plant_unloadable_flash_attn(world: &mut E2eWorld) {
+    plant_runtime(world, "10.2.0", true, false, Smoke::ImportFails);
+}
+
+#[given("a ROCm 10.2.0 runtime with no GPU visible")]
+async fn plant_without_gpu(world: &mut E2eWorld) {
+    plant_runtime(world, "10.2.0", true, false, Smoke::NoGpu);
 }
 
 #[given("a ROCm 10.2.0 runtime whose vLLM index also publishes a newer vLLM build for ROCm 10.3")]
 async fn plant_ten_three_vllm(world: &mut E2eWorld) {
     // The companions are served as plain wheels too, so the install gets past
     // their recovery and the scenario turns on the vLLM build alone.
-    plant_runtime(world, "10.2.0", true, true);
+    plant_runtime(world, "10.2.0", true, true, Smoke::Ok);
 }
 
 /// Plants a ROCm `sdk` runtime and a stand-in `uv` whose index serves plain
 /// companion wheels when `plain`, and, when `ten_three_vllm`, a newer vLLM build
 /// for ROCm 10.3 that it answers until the requirement excludes it with `!=`.
-fn plant_runtime(world: &mut E2eWorld, sdk: &str, plain: bool, ten_three_vllm: bool) {
+fn plant_runtime(world: &mut E2eWorld, sdk: &str, plain: bool, ten_three_vllm: bool, smoke: Smoke) {
     let root = world.isolated_root.as_ref().expect("isolated root").path();
     let rt = runtime(world);
     let bin = rt.join("bin");
@@ -73,9 +106,15 @@ fn plant_runtime(world: &mut E2eWorld, sdk: &str, plain: bool, ten_three_vllm: b
 case "$*" in
   *sys.version_info*) echo cp314 ;;
   *find_spec*) echo '{{"present": true, "version": "{vllm}"}}' ;;
+  *flash_attn_2_cuda*)
+    # `read` is a builtin: the run's PATH is the shim directory alone.
+    read -r installed < '{state}/flash-attn'
+    printf 'ROCM_CLI_FLASH_ATTN_SMOKE {{"version": "%s", "tags": ["cp314-cp314-linux_x86_64"], {smoke_report}}}\n' "$installed" ;;
 esac
 exit 0
-"#
+"#,
+            state = rt.display(),
+            smoke_report = smoke.report()
         ),
     )
     .expect("Python shim");
@@ -156,19 +195,31 @@ exit 0
 
 #[when("the user reinstalls vLLM against the mixed companion index")]
 async fn reinstall(world: &mut E2eWorld) {
+    install_vllm(world, true);
+}
+
+#[when("the user installs vLLM again without reinstalling")]
+async fn install_again(world: &mut E2eWorld) {
+    // What the first run installed, for the step that checks nothing more was.
+    let rt = runtime(world);
+    std::fs::copy(rt.join("installs"), rt.join("installs-first-run")).expect("first install log");
+    install_vllm(world, false);
+}
+
+fn install_vllm(world: &mut E2eWorld, reinstall: bool) {
     let shim = runtime(world).join("shim");
+    let mut args = vec!["engines", "install", "vllm", "--runtime-id", KEY, "--yes"];
+    if reinstall {
+        args.push("--reinstall");
+    }
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
+        &args,
         &[
-            "engines",
-            "install",
-            "vllm",
-            "--runtime-id",
-            KEY,
-            "--yes",
-            "--reinstall",
-        ],
-        &[
+            // The smoke test reads the wheel's hash off the index page; a proxy
+            // nothing listens on makes that lookup fail at once, so the run never
+            // reaches the real index.
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
             ("PATH", shim.to_str().expect("shim path")),
             (
                 "ROCM_CLI_UV_BINARY",
@@ -261,6 +312,74 @@ async fn assert_stepped_past(world: &mut E2eWorld) {
             "Skipped vLLM `vllm=={TEN_THREE_VLLM}`, whose local version does not name ROCm \
              10.2.0; installing `vllm=={TEN_TWO_VLLM}`."
         )),
+        "{output}"
+    );
+}
+
+const RECOVERED_WHEEL: &str = "flash_attn-2.8.3-cp314-cp314-linux_x86_64.whl";
+
+#[then(
+    "the report names the installed flash-attn wheel, that it has no ROCm tag, and that the smoke test passed"
+)]
+async fn assert_wheel_named(world: &mut E2eWorld) {
+    let output = output(world);
+    assert_eq!(world.cli_rc, Some(0), "{output}");
+    // The wheel the report names is the one the install put there.
+    assert_eq!(
+        std::fs::read_to_string(runtime(world).join("flash-attn"))
+            .expect("installed flash-attn version")
+            .trim(),
+        "2.8.3",
+        "{output}"
+    );
+    for expected in [
+        RECOVERED_WHEEL,
+        "installed as `flash-attn===2.8.3`",
+        "carries no ROCm tag",
+        "flash-attn smoke test passed",
+    ] {
+        assert!(output.contains(expected), "missing `{expected}`: {output}");
+    }
+    // The lookup of the index's hash has no index to reach here, and says so
+    // rather than inventing one.
+    assert!(output.contains("sha256 unavailable"), "{output}");
+}
+
+#[then("the install fails naming the flash-attn wheel and the import error")]
+async fn assert_import_failure_names_wheel(world: &mut E2eWorld) {
+    let output = output(world);
+    assert_ne!(world.cli_rc, Some(0), "{output}");
+    for expected in [
+        RECOVERED_WHEEL,
+        "flash-attn smoke test failed",
+        "import flash_attn_2_cuda",
+        "undefined symbol: _ZN3c10e2e",
+    ] {
+        assert!(output.contains(expected), "missing `{expected}`: {output}");
+    }
+}
+
+#[then("the second install fails naming the flash-attn wheel without installing anything")]
+async fn assert_second_install_fails(world: &mut E2eWorld) {
+    let output = output(world);
+    assert_ne!(world.cli_rc, Some(0), "{output}");
+    assert!(output.contains(RECOVERED_WHEEL), "{output}");
+    assert!(output.contains("flash-attn smoke test failed"), "{output}");
+    let rt = runtime(world);
+    assert_eq!(
+        std::fs::read_to_string(rt.join("installs")).expect("install log"),
+        std::fs::read_to_string(rt.join("installs-first-run")).expect("first install log"),
+        "the second run must be the check alone: {output}"
+    );
+}
+
+#[then("the install succeeds and warns that the flash-attn wheel was not exercised on a GPU")]
+async fn assert_no_gpu_warning(world: &mut E2eWorld) {
+    let output = output(world);
+    assert_eq!(world.cli_rc, Some(0), "{output}");
+    assert!(output.contains(RECOVERED_WHEEL), "{output}");
+    assert!(
+        output.contains("no GPU is visible") && output.contains("not exercised on a GPU"),
         "{output}"
     );
 }
