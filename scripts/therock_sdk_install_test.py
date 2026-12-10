@@ -532,7 +532,10 @@ def main() -> int:
     env = isolated_env(test_root, bootstrap_python, args.family)
 
     examine = run(
-        "rocm examine before SDK install", [str(rocm), "examine"], env=env, timeout=120
+        "rocm examine before SDK install",
+        [str(rocm), "examine", "--verbose"],
+        env=env,
+        timeout=120,
     )
     assert_contains(examine, "rocm examine", "examine")
 
